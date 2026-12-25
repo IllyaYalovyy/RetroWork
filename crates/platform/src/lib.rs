@@ -29,6 +29,7 @@
 //! | A menu, menu item, toolbar button, shortcut | [`ActivationContext::menu`], [`ActivationContext::menu_item`], [`ActivationContext::toolbar_item`], [`ActivationContext::key_binding`] |
 //! | An item in the context menu of the editor, a document tab, a tree node or a list row | [`ActivationContext::context_menu_item`] with a [`MenuContext`] |
 //! | A docked panel | [`ActivationContext::view`] with a [`ViewProvider`] |
+//! | An arrangement of panels and buttons for one kind of work | [`ActivationContext::profile`] with a [`ProfileSpec`] |
 //! | A document type for the centre area | [`ActivationContext::document_factory`] |
 //! | Following open documents as they change | [`ActivationContext::observe_documents`] |
 //! | Source editor gutter clicks | [`ActivationContext::on_gutter_click`] |
@@ -72,6 +73,7 @@ pub mod recovery;
 pub use native::{NativeModel, NativeProvider, NativeValue};
 pub mod places;
 mod platform;
+pub mod profiles;
 mod registry;
 pub mod resolve;
 pub use registry::Registry;
@@ -95,7 +97,7 @@ pub use command::{
 pub use contribution::{
     ContextMenuItem, Contributions, DocumentFactory, DocumentObserver, KeyBinding, KeyChord,
     MenuContext, MenuItem, MenuSpec, OpenedDocument, SessionState, StatusAction, StatusLabel,
-    StatusPart, StatusProgress, ToolbarItem, ViewAction, ViewLocation, ViewSpec,
+    StatusPart, StatusProgress, ToolbarGroup, ToolbarItem, ViewAction, ViewLocation, ViewSpec,
 };
 pub use groups::{EditorGroup, EditorGroups, GroupId, SplitAxis};
 pub use gutter::{
@@ -119,6 +121,7 @@ pub use module::{
 pub use package::{Package, PackageError, load_packages};
 pub use palette::{PaletteCommand, PaletteMatch, matching_commands};
 pub use platform::{Platform, PlatformBuilder, RecoveryOffer, RefusedDraft, ViewTarget};
+pub use profiles::ProfileSpec;
 pub use services::{
     Completion, INBOX_CAPACITY, Inbox, ModuleResource, PostError, RejectedCompletion,
     ServiceAccess, Services,

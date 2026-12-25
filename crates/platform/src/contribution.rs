@@ -14,6 +14,7 @@ use crate::{
     command::{CommandContext, CommandError, CommandSpec, RegisteredCommand},
     id::{CommandId, DocumentKind, MenuId, ModuleId, ViewId},
     model::{Severity, Tone, ViewProvider},
+    profiles::ProfileSpec,
     shell::Shell,
 };
 
@@ -72,17 +73,24 @@ pub enum MenuContext {
     /// of its editor group and gives that group the focus before the menu
     /// opens, so the commands act on the tab's document.
     Tab,
+    /// The tab of a docked view. The front end brings the view to the front of
+    /// its dock before the menu opens, so the commands act on that view.
+    Panel,
+    /// The toolbar.
+    Toolbar,
     /// The lines of text in a view, such as the output of a program.
     Text,
 }
 
 impl MenuContext {
     /// The name used in automation ids: `editor`, `gutter.<kind>`,
-    /// `tree.<view>`, `list.<view>`, `tab` or `text`.
+    /// `tree.<view>`, `list.<view>`, `tab`, `panel`, `toolbar` or `text`.
     pub fn name(&self) -> String {
         match self {
             MenuContext::Editor => "editor".into(),
             MenuContext::Tab => "tab".into(),
+            MenuContext::Panel => "panel".into(),
+            MenuContext::Toolbar => "toolbar".into(),
             MenuContext::Text => "text".into(),
             MenuContext::Gutter(kind) => format!("gutter.{kind}"),
             MenuContext::TreeNode(view) => format!("tree.{view}"),
@@ -93,9 +101,12 @@ impl MenuContext {
     /// The docked view the context belongs to, if any.
     pub fn view(&self) -> Option<&ViewId> {
         match self {
-            MenuContext::Editor | MenuContext::Gutter(_) | MenuContext::Tab | MenuContext::Text => {
-                None
-            }
+            MenuContext::Editor
+            | MenuContext::Gutter(_)
+            | MenuContext::Tab
+            | MenuContext::Panel
+            | MenuContext::Toolbar
+            | MenuContext::Text => None,
             MenuContext::TreeNode(view) | MenuContext::ListRow(view) => Some(view),
         }
     }
@@ -143,11 +154,25 @@ pub struct ToolbarItem {
     pub args: Option<Value>,
     /// Position on the toolbar, lowest first.
     pub order: i32,
-    /// The button is shown only while this command can run, such as the
-    /// controls of a debugger while it can be stopped.
-    pub shown_while: Option<CommandId>,
+    /// The id of the [`ToolbarGroup`] it belongs to. A button without one is
+    /// always shown, before the groups.
+    pub group: Option<String>,
     /// The module that registered it.
     pub owner: ModuleId,
+}
+
+/// Toolbar buttons that are shown and hidden together. The profile in use
+/// decides which groups are shown; see [`crate::Shell::shown_buttons`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolbarGroup {
+    /// Unique within the toolbar.
+    pub id: String,
+    /// What the user reads.
+    pub title: String,
+    /// Position among the groups, lowest first.
+    pub order: i32,
+    /// Whether a profile that does not name the group shows it.
+    pub shown: bool,
 }
 
 /// A button beside the tabs of a dock, shown while its view is in front. Its
@@ -190,7 +215,10 @@ pub struct KeyBinding {
 }
 
 /// Where a docked view is placed in the workbench.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "kebab-case")]
 pub enum ViewLocation {
     /// The left dock: its only pane, or the one above [`Self::LeftLower`].
     Left,
@@ -198,8 +226,7 @@ pub enum ViewLocation {
     LeftLower,
     /// The bottom dock, shared by output-like views as tabs.
     Bottom,
-    /// The right dock, for views that are read beside the text. The user can
-    /// put views of the bottom dock here too. It is hidden while it has none.
+    /// The right dock, for views that are read beside the text.
     Right,
     /// Not docked: [`crate::Shell::show_view`] opens the view in a modal
     /// dialog, which stays until the user closes it.
@@ -237,7 +264,7 @@ pub struct ViewSpec {
     pub id: ViewId,
     /// Label shown on the view's tab or header.
     pub title: String,
-    /// Where the view is docked.
+    /// Where the view is docked until the user moves it.
     pub location: ViewLocation,
     /// Whether the empty editor can direct users here to open a document.
     pub opens_documents: bool,
@@ -632,6 +659,8 @@ pub struct Contributions {
     pub(crate) menu_items: Vec<MenuItem>,
     pub(crate) context_menu_items: Vec<ContextMenuItem>,
     pub(crate) toolbar: Vec<ToolbarItem>,
+    pub(crate) toolbar_groups: Vec<ToolbarGroup>,
+    pub(crate) profiles: Vec<ProfileSpec>,
     pub(crate) view_actions: Vec<ViewAction>,
     pub(crate) key_bindings: Vec<KeyBinding>,
     pub(crate) views: Vec<(ViewSpec, Rc<dyn ViewProvider>)>,
@@ -796,6 +825,8 @@ impl Contributions {
         self.menu_items.extend(staged.menu_items);
         self.context_menu_items.extend(staged.context_menu_items);
         self.toolbar.extend(staged.toolbar);
+        self.toolbar_groups.extend(staged.toolbar_groups);
+        self.profiles.extend(staged.profiles);
         self.view_actions.extend(staged.view_actions);
         self.key_bindings.extend(staged.key_bindings);
         self.views.extend(staged.views);

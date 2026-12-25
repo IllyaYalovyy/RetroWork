@@ -1,5 +1,5 @@
-//! Dock layout through the platform's public API: commands, resizing, the views
-//! on the right, revealing a hidden dock, and what survives a restart.
+//! Dock layout through the platform's public API: commands, resizing, moving
+//! views, revealing a hidden dock, and what survives a restart.
 
 use std::{fs, rc::Rc, time::Duration};
 
@@ -7,8 +7,9 @@ use retrowork_platform::{
     ActivationContext, ActivationError, CommandId, DockLayout, Module, ModuleManifest, Platform,
     Shell, StateStore, TextModel, ViewContent, ViewId, ViewLocation, ViewProvider,
     core::{
-        COMMAND_RESET_LAYOUT, COMMAND_SHOW_ON_RIGHT, COMMAND_SHOW_OUTPUT, COMMAND_SHOW_PANEL,
-        COMMAND_TOGGLE_BOTTOM_DOCK, COMMAND_TOGGLE_LEFT_DOCK, COMMAND_TOGGLE_RIGHT_DOCK, MENU_VIEW,
+        COMMAND_CLOSE_PANEL, COMMAND_MOVE_PANEL, COMMAND_RESET_LAYOUT, COMMAND_SHOW_ON_RIGHT,
+        COMMAND_SHOW_OUTPUT, COMMAND_SHOW_PANEL, COMMAND_TOGGLE_BOTTOM_DOCK,
+        COMMAND_TOGGLE_LEFT_DOCK, COMMAND_TOGGLE_RIGHT_DOCK, MENU_VIEW,
     },
 };
 use serde_json::{Value, json};
@@ -358,7 +359,11 @@ fn views_of_the_bottom_dock_move_to_the_right_one_and_back() {
         names.collect::<Vec<_>>().join(" ")
     };
     let toggle = CommandId::literal(COMMAND_TOGGLE_RIGHT_DOCK);
-    assert_eq!(offered(&platform), "output views.extra views.last");
+    let left = "views.one views.two views.lower";
+    assert_eq!(
+        offered(&platform),
+        format!("{left} output views.extra views.last")
+    );
     assert_eq!(right(&platform), "");
     assert_eq!(platform.command_checked(&toggle), Some(false));
     assert_eq!(
@@ -366,25 +371,31 @@ fn views_of_the_bottom_dock_move_to_the_right_one_and_back() {
         Some("The right dock is empty")
     );
 
-    // The front tab leaves the first one in front.
+    // The tab after the front one comes to the front when that leaves.
     assert!(platform.activate_view(&ViewId::literal("views.extra")));
     pick_right(&mut platform, "views.extra");
-    assert_eq!(bottom(&platform), "[output] last");
+    assert_eq!(bottom(&platform), "output [last]");
     assert_eq!(right(&platform), "[extra]");
     assert!(platform.shell().is_view_shown("views.extra"));
-    assert_eq!(offered(&platform), "output *views.extra views.last");
+    assert_eq!(
+        offered(&platform),
+        format!("{left} output *views.extra views.last")
+    );
     assert_eq!(platform.command_checked(&toggle), Some(true));
 
     // The next one joins it, and stays there when its command shows it.
     pick_right(&mut platform, "output");
     assert_eq!(bottom(&platform), "[last]");
-    assert_eq!(right(&platform), "[output] extra");
+    assert_eq!(right(&platform), "extra [output]");
     run(&mut platform, COMMAND_TOGGLE_RIGHT_DOCK);
     assert!(!platform.shell().is_view_shown("output"));
-    assert_eq!(offered(&platform), "output views.extra views.last");
+    assert_eq!(
+        offered(&platform),
+        format!("{left} output views.extra views.last")
+    );
     run(&mut platform, COMMAND_SHOW_OUTPUT);
     assert!(platform.shell().is_view_shown("output"));
-    assert_eq!(right(&platform), "[output] extra");
+    assert_eq!(right(&platform), "extra [output]");
 
     // Each returns to its own place, behind the front tab.
     pick_right(&mut platform, "output");
@@ -393,11 +404,7 @@ fn views_of_the_bottom_dock_move_to_the_right_one_and_back() {
     assert_eq!(bottom(&platform), "output extra [last]");
     assert_eq!(right(&platform), "");
 
-    for args in [
-        json!({"view": "views.one"}),
-        json!({"view": "views.none"}),
-        json!({}),
-    ] {
+    for args in [json!({"view": "views.none"}), json!({})] {
         assert!(platform.execute(&command, Some(&args)).is_err(), "{args}");
     }
     assert!(platform.execute(&command, None).is_err());
@@ -421,6 +428,78 @@ fn a_view_made_for_the_right_opens_there_and_hides_the_dock_when_it_closes() {
     // It has no other dock to go to.
     pick_right(&mut platform, "views.beside");
     assert_eq!(right(&platform), "");
+}
+
+#[test]
+fn a_panel_moves_to_any_place_and_stays_there_after_a_restart() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("state.json");
+    let bottom = |platform: &Platform| tabs(platform, ViewLocation::Bottom);
+    let id = ViewId::literal;
+    let mut platform = self::platform(&path);
+
+    // It takes the place of the tab it is put on, from either side.
+    platform.move_view(
+        &id("views.one"),
+        ViewLocation::Bottom,
+        Some(&id("views.extra")),
+    );
+    assert_eq!(bottom(&platform), "output [one] extra last");
+    assert_eq!(tabs(&platform, ViewLocation::Left), "[two]");
+    platform.move_view(
+        &id("views.one"),
+        ViewLocation::Bottom,
+        Some(&id("views.last")),
+    );
+    assert_eq!(bottom(&platform), "output extra last [one]");
+    platform.move_view(&id("views.one"), ViewLocation::Bottom, Some(&id("output")));
+    assert_eq!(bottom(&platform), "[one] output extra last");
+
+    // The commands act on the panel in front of the dock that was used last.
+    assert!(platform.activate_view(&id("views.extra")));
+    let command = CommandId::literal(COMMAND_MOVE_PANEL);
+    let choices = platform.command_choices(&command).unwrap();
+    let offered: Vec<_> = (choices.iter())
+        .map(|choice| (choice.label.as_str(), choice.selected))
+        .collect();
+    assert_eq!(
+        offered,
+        [
+            ("views.extra to the Left", false),
+            ("views.extra to the Lower Left", false),
+            ("views.extra to the Bottom", true),
+            ("views.extra to the Right", false),
+        ]
+    );
+    let to = |place: &str| json!({ "to": place });
+    assert_eq!(
+        (platform.command_disabled_reason(&command, Some(&to("bottom")))).as_deref(),
+        Some("views.extra is there already")
+    );
+    platform.execute(&command, Some(&to("left-lower"))).unwrap();
+    assert_eq!(
+        platform.shell().status(),
+        "views.extra moved to the lower left"
+    );
+    assert!(platform.execute(&command, Some(&to("dialog"))).is_err());
+
+    let check = |platform: &Platform| {
+        assert_eq!(tabs(platform, ViewLocation::LeftLower), "lower [extra]");
+        assert_eq!(bottom(platform), "one output [last]");
+        assert_eq!(tabs(platform, ViewLocation::Left), "[two]");
+    };
+    check(&platform);
+    flush(&platform);
+    drop(platform);
+    let mut platform = self::platform(&path);
+    check(&platform);
+
+    assert!(platform.activate_view(&id("views.one")));
+    run(&mut platform, COMMAND_CLOSE_PANEL);
+    assert_eq!(bottom(&platform), "[output] last");
+    run(&mut platform, COMMAND_RESET_LAYOUT);
+    assert_eq!(*platform.shell().layout(), DockLayout::default());
+    assert_eq!(bottom(&platform), "[output] extra last");
 }
 
 /// Picks `view` in View > Panel.

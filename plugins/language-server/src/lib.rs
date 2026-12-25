@@ -530,7 +530,11 @@ fn activate_navigation(
             cx.key_binding(key, CommandId::literal(id), None)?;
         }
     }
-    Ok(())
+    let buttons = [
+        (COMMAND_WORKSPACE_SYMBOLS, "Go to Symbol", "square-function"),
+        (COMMAND_REFERENCES, "Find References", "list-tree"),
+    ];
+    cx.toolbar_buttons(retrowork_editor::BUTTONS_SEARCH, 510, &buttons)
 }
 
 /// Contributes the Code menu, its commands and shortcuts, the same commands

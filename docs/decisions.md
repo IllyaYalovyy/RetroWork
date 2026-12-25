@@ -844,14 +844,30 @@ process-group cleanup. This change adds no dependencies or tools.
   coverage gate rely on, and saves the active view with the session. Using
   `DockArea` would mean a second description of every view and tab, a
   `Panel` entity per view that cannot reach the workbench's content rendering,
-  and the loss of those ids, to gain tab rearrangement that the workbench does
-  not offer. The part that matters here, resizing, is the `resizable` module the
-  dock itself is built on.
-- **Fixed places.** Navigation tabs are in the upper left pane and Outline in
-  the lower one, so both are in view together, and tabs cannot be rearranged.
-  The one choice is which bottom views the right dock shows. It is a command
-  with choices, Show on the Right, so the command palette offers it as well as
-  the View menu.
+  and the loss of those ids. The part that matters here, resizing, is the
+  `resizable` module the dock itself is built on. Dragging tabs did not change
+  this: the toolkit's own drag and drop does it in one small file, and where a tab
+  goes stays a command that works without a window or a mouse.
+- **Four places, any order.** A view is registered for a dock and the user can put
+  it into another one. The layout keeps only what differs: the dock of a moved
+  view and the order of a dock whose tabs were arranged. So a new module's view
+  appears where it was registered for, and one whose module is missing comes back
+  to where it was put. A hidden dock has no tabs to aim at, so its place is drawn
+  over the edge of the documents while a tab is carried.
+- **Profiles keep a whole arrangement each.** Sharing the places of panels between
+  profiles, with exceptions, would need rules nobody can predict. A profile that
+  is used for the first time takes over the sizes of the docks, so a debug session
+  does not make the text jump.
+- **A profile follows a command, not an event.** The debugger offers its profile
+  for as long as Stop is possible. So the profile cannot be left behind by a
+  session that failed to start or crashed, and other modules get the same with one
+  line.
+- **The user's profiles are settings.** What they look like at first is written to
+  the settings file, which people copy to other machines and keep under version
+  control. How they were left is session state.
+- **The panel that commands act on** is the one in front of the dock that was
+  used last. Naming every panel with every place would add about eighty lines to
+  the command palette.
 - **Submenus: `PopupMenu` of gpui-component 0.10.** The View menu has no room
   for every bottom view, so a command can ask for its choices in a submenu. It
   is the dropdown menu that toolbar selectors already use, anchored beside the

@@ -1,6 +1,7 @@
 //! The docks around the documents, with their tabs and dividers. Each dock is a
 //! resizable panel of the component library.
 
+use super::carry::{CarriedView, TabKind, Zone};
 use super::*;
 use gpui::component::{ResizablePanel, ResizableState, h_resizable, resizable_panel, v_resizable};
 use retrowork_platform::{
@@ -40,7 +41,7 @@ impl DockPanel {
 
 impl Workbench {
     /// Whether the dock at `location` is on screen.
-    fn is_dock_shown(&self, location: ViewLocation) -> bool {
+    pub(super) fn is_dock_shown(&self, location: ViewLocation) -> bool {
         let shell = self.platform.shell();
         shell.layout().is_visible(location) && shell.active_view(location).is_some()
     }
@@ -120,7 +121,8 @@ impl Workbench {
     }
 
     /// The panes of the left dock, the upper above the lower when both are
-    /// shown. `None` while neither is.
+    /// shown. `None` while neither is. While a view is carried, one pane shows
+    /// where the other one will be.
     fn render_left_dock(
         &mut self,
         layout: &DockLayout,
@@ -133,7 +135,15 @@ impl Workbench {
         };
         let (upper, lower) = match (pane(ViewLocation::Left), pane(ViewLocation::LeftLower)) {
             (Some(upper), Some(lower)) => (upper, lower),
-            (upper, lower) => return upper.or(lower),
+            (None, None) => return None,
+            (Some(pane), None) => {
+                let zone = self.view_zone(ViewLocation::LeftLower, Zone::Bottom, cx);
+                return Some(over(pane, zone));
+            }
+            (None, Some(pane)) => {
+                let zone = self.view_zone(ViewLocation::Left, Zone::Top, cx);
+                return Some(over(pane, zone));
+            }
         };
         let panel = DockPanel::new(layout, ViewLocation::LeftLower, height);
         Some(
@@ -207,6 +217,9 @@ impl Workbench {
             .flex()
             .flex_col()
             .bg(surface())
+            .capture_any_mouse_down(cx.listener(move |this, _: &MouseDownEvent, _, _| {
+                this.platform.shell_mut().use_dock(location);
+            }))
             .child(
                 div()
                     .flex_none()
@@ -214,8 +227,9 @@ impl Workbench {
                     .child(strip.flex_initial().min_w_0())
                     .children(more)
                     // The buttons get what the tabs leave. Those without room
-                    // go to a second line, which is not shown.
-                    .child(
+                    // go to a second line, which is not shown. A tab that is
+                    // let go here comes after the last one.
+                    .child(Self::takes_views(
                         div()
                             .flex_1()
                             .min_w_0()
@@ -229,9 +243,19 @@ impl Workbench {
                             .border_b_1()
                             .border_color(border())
                             .children(buttons),
-                    ),
+                        location,
+                        None,
+                        cx,
+                    )),
             )
-            .child(div().flex_1().min_h_0().children(content))
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .children(content)
+                    .children(self.view_zone(location, Zone::Whole, cx)),
+            )
             .child(
                 Probe::new(format!("dock.{name}"), Role::Dock, format!("{name} dock"))
                     .element(&self.frame),
@@ -239,8 +263,9 @@ impl Workbench {
             .into_any_element()
     }
 
-    /// The tab of `view` in the dock at `location`. Outside the left dock a
-    /// middle click closes it, and so does the button on the `front` one.
+    /// The tab of `view` in the dock at `location`. The pointer can carry it to
+    /// another place; a middle click closes it. Outside the left dock, which is
+    /// narrow, the `front` one has a button that closes it too.
     fn dock_tab(
         &self,
         location: ViewLocation,
@@ -262,11 +287,11 @@ impl Workbench {
                 this.platform.activate_view(&clicked);
                 this.after_change(window, cx);
             }));
-        if !matches!(location, ViewLocation::Bottom | ViewLocation::Right) {
-            return tab;
-        }
+        let tab = Self::carried(tab, CarriedView(view.clone()), TabKind::View, title, cx);
+        let tab = Self::takes_views(tab, location, Some(view.clone()), cx);
         let closed = view.clone();
-        let button = front.then(|| {
+        let has_button = front && matches!(location, ViewLocation::Bottom | ViewLocation::Right);
+        let button = has_button.then(|| {
             self.tab_close_button(
                 format!("dock.{name}.close"),
                 format!("Close {title}"),
@@ -274,11 +299,20 @@ impl Workbench {
                 move |this| this.platform.close_view(&closed),
             )
         });
+        let pointed = view.clone();
         tab.on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                this.panel_right_clicked(&pointed, event.position, window, cx);
+            }),
+        )
+        .on_mouse_down(
             MouseButton::Middle,
             cx.listener(move |this, _: &MouseDownEvent, window, cx| {
-                this.platform.close_view(&view);
-                this.after_change(window, cx);
+                if this.shutdown.is_none() {
+                    this.platform.close_view(&view);
+                    this.after_change(window, cx);
+                }
             }),
         )
         .children(button)
@@ -455,4 +489,14 @@ impl Workbench {
         self.platform.set_dock_size(panel.location, size);
         self.seen_docks = self.shown_docks();
     }
+}
+
+/// `pane` with `zone` drawn over a part of it.
+fn over(pane: AnyElement, zone: Option<Div>) -> AnyElement {
+    div()
+        .relative()
+        .size_full()
+        .child(pane)
+        .children(zone)
+        .into_any_element()
 }

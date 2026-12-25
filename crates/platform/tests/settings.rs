@@ -191,6 +191,7 @@ fn defaults_apply_without_files_and_are_documented() {
             "sample.mode",
             "tools.editor",
             "tools.program",
+            "workbench.profiles",
             SETTING_RESTORE_DOCUMENTS
         ]
     );

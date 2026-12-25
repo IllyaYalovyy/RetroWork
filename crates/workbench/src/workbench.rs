@@ -36,7 +36,7 @@ use gpui::{
     Div, ElementId, Entity, FocusHandle, Focusable, InteractiveElement as _, IntoElement,
     KeyDownEvent, Keystroke, MouseButton, MouseDownEvent, ParentElement as _, Pixels, Render,
     ScrollHandle, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Task, UniformListScrollHandle, Window, WindowOptions, canvas,
+    Subscription, Task, UniformListScrollHandle, WeakEntity, Window, WindowOptions, canvas,
     component::{
         Icon, Sizable as _, ThemeMode, WindowExt as _,
         button::{Button, ButtonVariants as _},
@@ -196,6 +196,8 @@ pub struct Workbench {
     open_menu: Option<MenuId>,
     /// The status label the open menu belongs to; `None` for the menu bar.
     menu_from_status: Option<String>,
+    /// The selector on the toolbar whose choices are on the screen.
+    open_selector: Option<String>,
     message: render::ShownMessage,
     menu_scope: Scope,
     /// What had the keyboard when the open menu was opened.
@@ -249,6 +251,8 @@ pub struct Workbench {
     /// The document that the user entered by its tab or by a command. The editor
     /// of a source file takes the keyboard from the window when it is next drawn.
     entered: Option<retrowork_platform::DocumentId>,
+    /// The title of the tab that the pointer carries, gone once it is let go.
+    carried: Option<WeakEntity<render::CarriedTitle>>,
     /// How the list at the caret is scrolled, for its rows and the selected one.
     source_choices_scroll: Option<((u64, Option<usize>), UniformListScrollHandle)>,
     /// The open reviews, one for each editor group that has it as a tab.
@@ -439,6 +443,7 @@ impl Workbench {
             dialog_open: false,
             dialog_view: false,
             open_menu: None,
+            open_selector: None,
             menu_from_status: None,
             message: render::ShownMessage::default(),
             menu_scope: Scope::Workbench,
@@ -469,6 +474,7 @@ impl Workbench {
             group_resized: false,
             center_size: None,
             entered: None,
+            carried: None,
             source_choices_scroll: None,
             reviews: HashMap::new(),
             native_focus: HashMap::new(),

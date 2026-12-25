@@ -151,6 +151,9 @@ pub const COMMAND_PASTE: &str = "editor.paste";
 pub const MENU_EDIT: &str = "edit";
 /// The Go menu, which the Editor module adds for navigation commands.
 pub const MENU_GO: &str = "go";
+/// The group of toolbar buttons that find files, text and symbols. Other
+/// modules fill it.
+pub const BUTTONS_SEARCH: &str = "search";
 
 /// Returns to the place the latest jump left.
 pub const COMMAND_BACK: &str = "editor.back";
@@ -378,6 +381,7 @@ fn register_history(
     history: Rc<history::History>,
 ) -> Result<(), ActivationError> {
     cx.menu(MenuId::literal(MENU_GO), "Go", 150)?;
+    cx.toolbar_group(BUTTONS_SEARCH, "Search", 50, false)?;
     let commands = [
         (
             COMMAND_BACK,

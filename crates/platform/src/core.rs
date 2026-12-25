@@ -52,14 +52,21 @@ pub const COMMAND_TOGGLE_LEFT_DOCK: &str = "view.toggle-left-dock";
 pub const COMMAND_TOGGLE_BOTTOM_DOCK: &str = "view.toggle-bottom-dock";
 /// Shows or hides the right dock (View > Right Dock, Ctrl+Shift+B).
 pub const COMMAND_TOGGLE_RIGHT_DOCK: &str = "view.toggle-right-dock";
-/// Brings a view of the bottom or right dock to the front, giving it a tab if
-/// it has none (View > Panel). Argument: `view`.
+/// Brings a view to the front of its dock, giving it a tab if it has none
+/// (View > Panel). Argument: `view`.
 pub const COMMAND_SHOW_PANEL: &str = "view.show-panel";
 /// Shows a view in the right dock, or takes it out of there when it is shown
 /// (View > Show on the Right). Argument: `view`.
 pub const COMMAND_SHOW_ON_RIGHT: &str = "view.show-on-right";
-/// Restores the docks of a fresh launch: default sizes and visibility, nothing
-/// on the right and the first tab of each in front (View > Reset Layout, Ctrl+0).
+/// Puts the view in front of the dock that was used last into another dock
+/// (View > Move Panel and the menu of its tab). Argument: `to`, which is
+/// `left`, `left-lower`, `bottom` or `right`.
+pub const COMMAND_MOVE_PANEL: &str = "view.move-panel";
+/// Takes away the tab in front of the dock that was used last (the menu of the
+/// tab).
+pub const COMMAND_CLOSE_PANEL: &str = "view.close-panel";
+/// Restores what the profile in use had at first: the docks with their sizes and
+/// tabs, and the toolbar (View > Reset Layout, Ctrl+0).
 pub const COMMAND_RESET_LAYOUT: &str = "view.reset-layout";
 /// Writes every module and its state to the Output (Help > List Modules).
 pub const COMMAND_LIST_MODULES: &str = "workbench.list-modules";
@@ -93,7 +100,7 @@ pub(crate) struct CoreModule {
 
 struct OutputView(Rc<OutputLog>);
 
-/// Every view of the bottom and the right dock. Those with a tab are selected.
+/// Every view of a dock. Those with a tab are selected.
 fn panel_choices(shell: &Shell) -> Vec<Choice> {
     (shell.panels())
         .map(|view| Choice {
@@ -112,16 +119,123 @@ fn show_panel(cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
     Ok(())
 }
 
-/// The view of the bottom or right dock that the argument `view` names.
+/// The view that the argument `view` names.
 fn panel<'a>(cx: &'a CommandContext<'_>) -> Result<&'a ViewSpec, CommandError> {
     let name = cx.string_arg("view")?;
     (cx.shell.panels())
         .find(|view| view.id.as_str() == name)
-        .ok_or_else(|| {
-            CommandError::InvalidArguments(format!(
-                "`{name}` is not a view of the bottom or the right dock"
-            ))
+        .ok_or_else(|| CommandError::InvalidArguments(format!("`{name}` is not a view of a dock")))
+}
+
+/// Where a panel can be moved, with the words for it.
+const PANEL_PLACES: [(ViewLocation, &str); 4] = [
+    (ViewLocation::Left, "the Left"),
+    (ViewLocation::LeftLower, "the Lower Left"),
+    (ViewLocation::Bottom, "the Bottom"),
+    (ViewLocation::Right, "the Right"),
+];
+
+/// The view that [`COMMAND_MOVE_PANEL`] and [`COMMAND_CLOSE_PANEL`] act on.
+fn current_panel(shell: &Shell) -> Result<&ViewSpec, String> {
+    shell
+        .current_panel()
+        .ok_or_else(|| "No panel is open".to_owned())
+}
+
+/// The docks that the current panel can go to. The one it is in is selected.
+fn place_choices(shell: &Shell) -> Vec<Choice> {
+    let Ok(panel) = current_panel(shell) else {
+        return Vec::new();
+    };
+    let current = shell.layout().place_of(panel);
+    PANEL_PLACES
+        .map(|(place, words)| Choice {
+            id: place.as_str().to_owned(),
+            label: format!("{} to {words}", panel.title),
+            args: json!({"to": place.as_str()}),
+            selected: place == current,
+            unavailable: None,
         })
+        .into()
+}
+
+fn move_panel(cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
+    let name = cx.string_arg("to")?;
+    let (place, words) = (PANEL_PLACES.into_iter())
+        .find(|(place, _)| place.as_str() == name)
+        .ok_or_else(|| CommandError::InvalidArguments(format!("`{name}` is not a dock")))?;
+    let panel = current_panel(cx.shell).map_err(CommandError::failed)?;
+    let (view, title) = (panel.id.clone(), panel.title.clone());
+    if cx.shell.layout().place_of(panel) != place {
+        cx.shell.move_view(&view, place, None);
+        cx.shell
+            .set_status(format!("{title} moved to {}", words.to_lowercase()));
+    }
+    Ok(())
+}
+
+/// Registers the commands that act on the current panel, with the menu of its
+/// tab.
+fn register_panel_commands(cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+    cx.register_command(
+        CommandDefinition::new(
+            CommandId::literal(COMMAND_MOVE_PANEL),
+            "Move Panel",
+            move_panel,
+        )
+        .requires_arguments()
+        .choices(|shell, _| place_choices(shell))
+        .choices_in_submenu()
+        .available_when(|shell, _, args| {
+            let panel = current_panel(shell)?;
+            let current = shell.layout().place_of(panel);
+            match args.and_then(|args| args.get("to")?.as_str()) {
+                Some(place) if place == current.as_str() => {
+                    Err(format!("{} is there already", panel.title))
+                }
+                _ => Ok(()),
+            }
+        }),
+    )?;
+    cx.menu_item(
+        MenuId::literal(MENU_VIEW),
+        "move-panel",
+        "Move Panel",
+        CommandId::literal(COMMAND_MOVE_PANEL),
+        None,
+        116,
+    )?;
+    for (order, (place, words)) in (10..).zip(PANEL_PLACES) {
+        cx.context_menu_item(
+            MenuContext::Panel,
+            &format!("move-{}", place.as_str()),
+            &format!("Move to {words}"),
+            CommandId::literal(COMMAND_MOVE_PANEL),
+            Some(json!({"to": place.as_str()})),
+            order,
+        )?;
+    }
+    cx.register_command(
+        CommandDefinition::new(
+            CommandId::literal(COMMAND_CLOSE_PANEL),
+            "Close Panel",
+            |cx| {
+                let panel = current_panel(cx.shell).map_err(CommandError::failed)?;
+                let view = panel.id.clone();
+                cx.shell.close_view_tab(&view);
+                Ok(())
+            },
+        )
+        .available_when(|shell, _, _| current_panel(shell).map(drop)),
+    )?;
+    cx.context_menu_item(
+        MenuContext::Panel,
+        "close",
+        "Close",
+        CommandId::literal(COMMAND_CLOSE_PANEL),
+        None,
+        100,
+    )
 }
 
 /// Every view that can be in the right dock. Those that are there are selected.
@@ -390,11 +504,13 @@ impl Module for CoreModule {
             115,
         )?;
 
+        let first = crate::profiles::contribute(cx)?;
         cx.command(
             CommandId::literal(COMMAND_RESET_LAYOUT),
             "Reset Layout",
-            |cx| {
-                cx.shell.reset_layout();
+            move |cx| {
+                let arrangement = first(cx.shell);
+                cx.shell.reset_layout(arrangement);
                 cx.shell.set_status("Layout reset");
                 Ok(())
             },
@@ -409,6 +525,7 @@ impl Module for CoreModule {
         )?;
         cx.key_binding("ctrl-0", CommandId::literal(COMMAND_RESET_LAYOUT), None)?;
 
+        register_panel_commands(cx)?;
         register_group_commands(cx)?;
         register_review_commands(cx)?;
         for (command, words) in [
@@ -419,6 +536,8 @@ impl Module for CoreModule {
             (COMMAND_TOGGLE_BOTTOM_DOCK, &["panel"] as &[_]),
             (COMMAND_TOGGLE_RIGHT_DOCK, &["pane", "sidebar"] as &[_]),
             (COMMAND_SHOW_ON_RIGHT, &["pane", "side by side"] as &[_]),
+            (COMMAND_MOVE_PANEL, &["pane", "dock", "tab"] as &[_]),
+            (COMMAND_CLOSE_PANEL, &["pane", "hide", "tab"] as &[_]),
             (COMMAND_SHOW_OUTPUT, &["console"] as &[_]),
             (COMMAND_RESET_LAYOUT, &["default windows"] as &[_]),
             (COMMAND_SPLIT_RIGHT, &["side by side", "columns"] as &[_]),

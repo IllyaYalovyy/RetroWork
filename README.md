@@ -15,16 +15,23 @@ demo application, and the test, coverage and performance gates. See [docs/archit
 
 The left dock has two panes: Projects, Files and Changes are tabs of the upper
 one, and Outline is below them. The right dock is for what is read beside the
-text, such as the documentation of the code at the caret. View > Show on the
-Right, also in the command palette (Ctrl+Shift+P), moves any view of the bottom
-dock there, or back. Tabs of the bottom and the right dock close with their ×
-or a middle click, and the ⋯ button after them lists every view that can be
-shown there. All panes resize by dragging their dividers. A table too wide for
+text, such as the documentation of the code at the caret. Drag a tab to put it
+somewhere else: before another tab, into another dock, or to the edge where a
+hidden dock will appear. The menu of a tab, View > Move Panel and the command
+palette (Ctrl+Shift+P) move it without the mouse. Tabs close with a middle click,
+those of the bottom and the right dock also with their ×, and the ⋯ button after
+them lists every view. All panes resize by dragging their dividers. A table too wide for
 its dock stacks the cells of each row. View > Outline (Ctrl+Alt+U), Left Dock
 (Ctrl+B), Bottom Dock (Ctrl+J) and Right Dock (Ctrl+Shift+B) hide and show their
-panes, and Reset Layout (Ctrl+0) restores the panes, sizes and front tabs of a
-fresh launch. Sizes, visibility, front views and the views on the right come
+panes, and Reset Layout (Ctrl+0) restores what the profile in use had at first. Sizes, visibility, front views and the places of the tabs come
 back after a restart. Tab rows that do not fit scroll with the mouse wheel.
+
+The selector at the right end of the toolbar chooses a **profile**, the panels
+and buttons for one kind of work: *Editing*, *Debug*, *Git* or *Search*. *Debug*
+comes by itself with a debug session, with the values beside the text and the
+step buttons on the toolbar, and goes away with it. Each profile keeps what you
+change while it is in use. **View > New Profile** makes your own from what is on
+screen. A right-click on the toolbar shows and hides its groups of buttons.
 
 Split Right (Ctrl+Alt+Shift+V) and Split Down (Ctrl+Alt+Shift+D), in the View
 menu and in a document tab's context menu, show the document in a second
@@ -35,7 +42,9 @@ Group and Shrink Group to resize the groups, and Close Group
 (Ctrl+Alt+Shift+W) to move a group's tabs into the other. A file shown in
 both groups has one text, save state and undo history, and each view keeps
 its own caret and scrolling. The groups come back after a restart; Reset
-Layout leaves one.
+Layout leaves one. Document tabs can be dragged too: along their row, into the
+other group, or to the right or lower edge of the text, which opens a second
+group with that document alone.
 
 Current behavior and acceptance evidence: [status](docs/status.md).
 Refactoring decisions: [foundation review](docs/refactoring-review.md).
@@ -571,7 +580,7 @@ Click a line number or left of it, or press **F9**, to toggle a breakpoint.
 It is a red disc, and hollow when the debugger cannot use it. An arrow and a
 band mark the execution line when the program stops. Breakpoints move with edits and
 are stored per project in the machine's state directory. The Debug menu and
-toolbar offer **Continue** (F8), **Pause** (Shift+F8), **Step Over** (F10),
+the toolbar of the *Debug* profile offer **Continue** (F8), **Pause** (Shift+F8), **Step Over** (F10),
 **Step Into** (Alt+F11), **Step Out** (Shift+F11) and **Stop Debugging**
 (Shift+F2). During the save or build phase, use **Run > Stop** (Ctrl+F2).
 
@@ -750,7 +759,8 @@ when the project has several, and its project, such as `Selection: bin app
 (app, workspace)`, or the project alone when the project itself is selected. A
 choice that Run cannot start, such as a library or a project without a binary,
 is marked with a warning and the reason in the selector, its menu and Run's
-tooltip. Run > Edit Configurations… (`Alt+Shift+F10`) opens a dialog
+tooltip. Run > Edit Configurations… (`Alt+Shift+F10`), also at the end of
+both lists on the toolbar, opens a dialog
 that creates, duplicates, renames, edits and deletes them: double-click an
 item to choose or switch it, or select it, type into the field above and
 press Enter. Each value says where it is stored: `[shared]` values go to

@@ -31,12 +31,15 @@ use serde_json::Value;
 use crate::MODULE_ID;
 use adapter::Adapter;
 use breakpoints::Breakpoints;
+use console::Console;
 use session::{Effect, Phase, Session};
 
 const MENU: &str = "debug";
 const START: &str = "rust.debug";
 const TOGGLE: &str = "rust.breakpoint";
 const STOP: &str = "rust.debug.stop";
+/// The group of toolbar buttons that control a debug session.
+const BUTTONS: &str = "debugger";
 const CURRENT: &str = "debug-current-line";
 
 #[derive(Clone, Copy, Debug)]
@@ -109,6 +112,8 @@ pub(super) struct Debugger {
     inbox: Inbox,
     breakpoints: RefCell<Breakpoints>,
     session: RefCell<Option<Session>>,
+    /// What the last session wrote, with its folder, until the next one starts.
+    written: RefCell<Option<(Console, PathBuf)>>,
     generation: Cell<u64>,
     timer: RefCell<Option<Sender<()>>>,
     ending: RefCell<Option<(String, bool)>>,
@@ -229,7 +234,7 @@ impl Debugger {
             .trace_mut()
             .record("debug.starting", session.client.pid().to_string());
         self.session.replace(Some(session));
-        views::open_tabs(cx.shell);
+        self.written.take();
         Ok(())
     }
 
@@ -339,7 +344,6 @@ impl Debugger {
             }
             Ok(Effect::Stopped) => {
                 self.timer.take();
-                views::show_values(cx.shell);
             }
             Ok(Effect::Finished(reason)) => {
                 if phase != Phase::Stopping {
@@ -357,8 +361,10 @@ impl Debugger {
     fn finish(&self, message: String, error: bool, cx: &mut CommandContext<'_>) {
         self.timer.take();
         self.ending.take();
-        self.session.take();
-        views::close_tabs(cx.shell);
+        if let Some(mut session) = self.session.take() {
+            let console = std::mem::take(&mut session.console);
+            (self.written).replace(Some((console, session.root.clone())));
+        }
         let tone = if error { Tone::Error } else { Tone::Normal };
         for line in message.lines() {
             cx.shell.output().append(line, tone);
@@ -565,6 +571,7 @@ pub(super) fn contribute(
         inbox: cx.inbox(),
         breakpoints: RefCell::default(),
         session: RefCell::default(),
+        written: RefCell::default(),
         generation: Cell::default(),
         timer: RefCell::default(),
         ending: RefCell::default(),
@@ -608,6 +615,9 @@ pub(super) fn contribute(
     )?;
     // After the button that runs the same target.
     cx.toolbar_item("rust.debug", "Debug", Some("bug"), start.clone(), None, 38)?;
+    cx.toolbar_item_in("rust.debug", retrowork_projects::BUTTONS_BUILD)?;
+    cx.toolbar_group(BUTTONS, "Debugger", 20, false)?;
+    cx.profile(views::profile())?;
     cx.context_menu_item(
         MenuContext::TreeNode(retrowork_platform::ViewId::literal(
             retrowork_projects::VIEW_TREE,
@@ -708,7 +718,7 @@ pub(super) fn contribute(
         let order = 10 + index as i32;
         cx.menu_item(menu.clone(), item, title, command.clone(), None, order)?;
         cx.toolbar_item(id, title, Some(icon), command.clone(), None, 200 + order)?;
-        cx.toolbar_item_while(id, CommandId::literal(STOP))?;
+        cx.toolbar_item_in(id, BUTTONS)?;
         cx.key_binding(shortcut, command, None)?;
     }
     let detach = CommandId::literal("rust.debug.detach");

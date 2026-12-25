@@ -376,17 +376,31 @@ fn context_menu_items_are_grouped_by_context_and_checked_like_menu_items() {
     assert_eq!(ids(&MenuContext::Editor), ["open:owner"]);
     let list = MenuContext::ListRow(ViewId::literal("owner.tree"));
     assert_eq!(ids(&list), ["build:declared"]);
-    // The core module's tab items come last.
+    // The core module's items come last.
     assert_eq!(
         contributions.menu_contexts(),
-        [&MenuContext::Editor, &tree(), &list, &MenuContext::Tab]
+        [
+            &MenuContext::Editor,
+            &tree(),
+            &list,
+            &MenuContext::Tab,
+            &MenuContext::Panel,
+            &MenuContext::Toolbar,
+        ]
     );
     let names: Vec<String> = (contributions.menu_contexts().into_iter())
         .map(MenuContext::name)
         .collect();
     assert_eq!(
         names,
-        ["editor", "tree.owner.tree", "list.owner.tree", "tab"]
+        [
+            "editor",
+            "tree.owner.tree",
+            "list.owner.tree",
+            "tab",
+            "panel",
+            "toolbar",
+        ]
     );
     assert_eq!(MenuContext::Editor.view(), None);
     assert_eq!(MenuContext::Tab.view(), None);

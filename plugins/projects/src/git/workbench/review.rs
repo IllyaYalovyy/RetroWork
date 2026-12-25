@@ -704,7 +704,9 @@ impl Git {
             id,
             None,
             400,
-        )
+        )?;
+        cx.toolbar_group("review", "Review", 30, true)?;
+        cx.toolbar_item_in("review", "review")
     }
 
     /// The review of the worktree at `root`, if it is open.

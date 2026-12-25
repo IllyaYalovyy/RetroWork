@@ -178,12 +178,15 @@ pub(super) fn debug_rust(ui: &mut Ui<'_>) -> Outcome {
         }
     }
     ui.expect_text("status.message", "Debugging stopped")?;
-    // The controls and tabs of the session are gone. The console stays, and
-    // the Debug menu opens the others.
+    // The controls and tabs of the session are gone with its profile. The
+    // console stays, with what the program wrote, and the Debug menu opens the
+    // others.
     ui.expect_absent("toolbar.rust.debug.stop")?;
+    ui.expect_text("toolbar.profile", "Editing")?;
     ui.expect_absent(&panel_tab("variables"))?;
-    ui.expect_present(&panel_tab("console"))?;
-    for panel in ["stack", "variables", "watches", "console"] {
+    select_panel_tab(ui, "console")?;
+    debug_row(ui, CONSOLE, "debug fixture output")?;
+    for panel in ["stack", "variables", "watches"] {
         open_debug_panel(ui, panel)?;
         select_panel_tab(ui, panel)?;
         ui.expect_text_contains(
@@ -202,12 +205,23 @@ fn open_debug_panel(ui: &mut Ui<'_>, item: &str) -> Outcome {
     ui.click(&format!("menu.debug.{item}"))
 }
 
+/// The tab of `panel` outside a session.
 fn panel_tab(panel: &str) -> String {
     format!("dock.bottom.tab.rust.debug.{panel}")
 }
 
 fn select_panel_tab(ui: &mut Ui<'_>, panel: &str) -> Outcome {
     reach_dock_tab(ui, "bottom", &panel_tab(panel)).map(drop)
+}
+
+/// Brings `panel` to the front where the Debug profile has it.
+fn select_session_tab(ui: &mut Ui<'_>, panel: &str) -> Outcome {
+    let dock = match panel {
+        "stack" => "left-lower",
+        "console" => "bottom",
+        _ => "right",
+    };
+    reach_dock_tab(ui, dock, &format!("dock.{dock}.tab.rust.debug.{panel}")).map(drop)
 }
 
 fn debug_row(ui: &mut Ui<'_>, prefix: &str, text: &str) -> Outcome<String> {
@@ -236,7 +250,7 @@ fn debug_row(ui: &mut Ui<'_>, prefix: &str, text: &str) -> Outcome<String> {
 
 fn inspect_debug_stop(ui: &mut Ui<'_>) -> Outcome {
     open_debug_panel(ui, "stack")?;
-    select_panel_tab(ui, "stack")?;
+    select_session_tab(ui, "stack")?;
     let main = debug_row(ui, THREADS, "debug-rust")?;
     ui.click(&main)?;
     ui.expect_selected(&main, true)?;
@@ -262,7 +276,7 @@ fn inspect_debug_stop(ui: &mut Ui<'_>) -> Outcome {
     debug_row(ui, FRAMES, "main.rs:13")?;
 
     open_debug_panel(ui, "variables")?;
-    select_panel_tab(ui, "variables")?;
+    select_session_tab(ui, "variables")?;
     let sample = debug_row(ui, VALUES, "sample =")?;
     ui.expect_text(&sample, "collapsed")?;
     let mark = ui.trace_mark()?;
@@ -292,7 +306,7 @@ fn inspect_debug_stop(ui: &mut Ui<'_>) -> Outcome {
     ui.expect_text(&sample, "collapsed")?;
 
     open_debug_panel(ui, "watches")?;
-    select_panel_tab(ui, "watches")?;
+    select_session_tab(ui, "watches")?;
     ui.click(&format!("{WATCHES}.node.new"))?;
     submit(ui, WATCHES, "1 + 2")?;
     debug_row(ui, WATCHES, "1 + 2 = 3")?;
@@ -302,7 +316,7 @@ fn inspect_debug_stop(ui: &mut Ui<'_>) -> Outcome {
     ui.checkpoint("debug-watch-error")?;
 
     open_debug_panel(ui, "console")?;
-    select_panel_tab(ui, "console")?;
+    select_session_tab(ui, "console")?;
     debug_row(ui, CONSOLE, "debug fixture output")?;
     submit(ui, CONSOLE, "1 + 2")?;
     debug_row(ui, &format!("{CONSOLE}.line."), "> 1 + 2")?;
@@ -335,7 +349,7 @@ fn submit(ui: &mut Ui<'_>, view: &str, text: &str) -> Outcome {
 }
 
 fn switch_debug_frame(ui: &mut Ui<'_>) -> Outcome {
-    select_panel_tab(ui, "stack")?;
+    select_session_tab(ui, "stack")?;
     let caller = debug_row(ui, FRAMES, "main.rs:13")?;
     let callee = debug_row(ui, FRAMES, "main.rs:3")?;
     ui.expect_selected(&callee, true)?;
@@ -383,10 +397,10 @@ fn select_caller(ui: &mut Ui<'_>, row: &str) -> Outcome {
 }
 
 fn inspect_arguments_and_watch(ui: &mut Ui<'_>) -> Outcome {
-    select_panel_tab(ui, "variables")?;
+    select_session_tab(ui, "variables")?;
     debug_row(ui, VALUES, "input = 10")?;
     debug_row(ui, VALUES, "result = 10")?;
-    select_panel_tab(ui, "watches")?;
+    select_session_tab(ui, "watches")?;
     debug_row(ui, WATCHES, "result = 10")?;
     ui.checkpoint("debug-watch-refreshed")?;
     ui.click(&format!("{WATCHES}.node.1"))?;

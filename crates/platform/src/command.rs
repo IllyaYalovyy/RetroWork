@@ -224,6 +224,7 @@ pub struct CommandDefinition {
     pub(crate) description: Option<CommandDescription>,
     pub(crate) checked: Option<CommandChecked>,
     pub(crate) choices_in_submenu: bool,
+    pub(crate) choice_changers: Vec<CommandId>,
     pub(crate) requires_arguments: bool,
     pub(crate) hide_when_unavailable: bool,
 }
@@ -243,6 +244,7 @@ impl CommandDefinition {
             description: None,
             checked: None,
             choices_in_submenu: false,
+            choice_changers: Vec::new(),
             requires_arguments: false,
             hide_when_unavailable: false,
         }
@@ -282,6 +284,12 @@ impl CommandDefinition {
         self.choices_in_submenu = true;
         self
     }
+    /// Names a command that changes what can be chosen, such as one that edits
+    /// the choices. A selector on the toolbar lists it after them.
+    pub fn choices_changed_by(mut self, command: CommandId) -> Self {
+        self.choice_changers.push(command);
+        self
+    }
     /// Lets controls say what the command would do now, such as
     /// `Build bin app (app, workspace) with Debug`, instead of only its title.
     pub fn described_by(
@@ -309,6 +317,7 @@ pub(crate) struct RegisteredCommand {
     pub(crate) choices: Option<CommandChoices>,
     pub(crate) description: Option<CommandDescription>,
     pub(crate) choices_in_submenu: bool,
+    pub(crate) choice_changers: Vec<CommandId>,
     pub(crate) requires_arguments: bool,
     pub(crate) hide_when_unavailable: bool,
 }

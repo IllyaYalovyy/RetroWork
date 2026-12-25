@@ -16,11 +16,11 @@ use serde_json::Value;
 
 use crate::{
     activation::ActivationContext,
-    command::{CommandContext, CommandError},
+    command::{CommandContext, CommandError, CommandSpec},
     contribution::{Contributions, ViewLocation},
     core::CoreModule,
     document_file::DocumentFile,
-    groups::GroupId,
+    groups::{GroupId, SplitAxis},
     id::{CommandId, DocumentKind, ViewId},
     layout::DockLayout,
     model::{Tone, ViewContent, ViewEvent},
@@ -254,6 +254,16 @@ impl PlatformBuilder {
             .cloned()
             .collect();
         platform.shell.dock_views(docked);
+        let items = &platform.contributions.toolbar;
+        let filled = (platform.contributions.toolbar_groups.iter()).filter(|group| {
+            items
+                .iter()
+                .any(|item| item.group.as_ref() == Some(&group.id))
+        });
+        (platform.shell).offer_profiles(
+            platform.contributions.profiles.clone(),
+            filled.cloned().collect(),
+        );
         let recovered_edit = self
             .recovery
             .as_deref()
@@ -536,6 +546,22 @@ impl Platform {
             .commands
             .get(command)
             .is_some_and(|command| command.choices_in_submenu)
+    }
+
+    /// The commands that change what `command` chooses from, without those that
+    /// are hidden now.
+    pub fn choice_changers(&self, command: &CommandId) -> Vec<&CommandSpec> {
+        let commands = &self.contributions.commands;
+        let changers = commands
+            .get(command)
+            .map(|command| &command.choice_changers);
+        (changers.into_iter().flatten())
+            .filter_map(|changer| Some(&commands.get(changer)?.spec))
+            .filter(|spec| {
+                !self.command_hidden_when_unavailable(&spec.id)
+                    || self.command_disabled_reason(&spec.id, None).is_none()
+            })
+            .collect()
     }
 
     /// What running `command` now would do, or `None` for a command that
@@ -958,6 +984,7 @@ impl Platform {
         let location = self.shell.dock_of(view).unwrap_or(spec.location);
         self.shell.set_active_view(location, view.clone());
         self.shell.set_dock_visible(location, true);
+        self.shell.use_dock(location);
         self.shell.set_view_context(location, context);
         self.save_if_changed();
         true
@@ -970,6 +997,17 @@ impl Platform {
             return;
         }
         self.shell.close_view_tab(view);
+        self.save_if_changed();
+    }
+
+    /// Puts `view` into the dock at `to`, as dropping its tab there does, and
+    /// saves state. It takes the place of the tab `at`, or comes after the last
+    /// one, and is in front then.
+    pub fn move_view(&mut self, view: &ViewId, to: ViewLocation, at: Option<&ViewId>) {
+        if self.shutting_down.get() {
+            return;
+        }
+        self.shell.move_view(view, to, at);
         self.save_if_changed();
     }
 
@@ -1025,6 +1063,28 @@ impl Platform {
             return;
         }
         self.shell.activate_tab(group, id);
+        self.save_if_changed();
+    }
+
+    /// Moves the tab of `id` from one group to another or within its own, as
+    /// dropping it there does, and saves state. It takes the place of the tab
+    /// `at`, or comes after the last one, and is in front then.
+    pub fn move_tab(&mut self, from: GroupId, id: DocumentId, to: GroupId, at: Option<DocumentId>) {
+        if self.shutting_down.get() {
+            return;
+        }
+        self.shell.move_tab(from, id, to, at);
+        self.save_if_changed();
+    }
+
+    /// Moves the tab of `id` into a second editor group in the direction of
+    /// `axis`, as dropping it there does, and saves state. It does nothing with
+    /// the only tab or when there are two groups.
+    pub fn split_tab(&mut self, axis: SplitAxis, id: DocumentId) {
+        if self.shutting_down.get() {
+            return;
+        }
+        self.shell.split_tab(axis, id);
         self.save_if_changed();
     }
 
@@ -1159,20 +1219,18 @@ impl Platform {
                 second_focused: groups.focused().id() == second.id(),
             }
         });
+        let (shown, profiles) = self.shell.kept_profiles();
         PersistedState {
             schema: STATE_SCHEMA_VERSION,
             documents,
             active_document: saved(groups.focused().active()),
             split,
-            active_views: (ViewLocation::DOCKS.into_iter())
-                .filter_map(|location| {
-                    self.shell
-                        .active_view(location)
-                        .map(|view| (location.as_str().to_owned(), view.to_string()))
-                })
+            active_views: (shown.front.iter())
+                .map(|(location, view)| (location.as_str().to_owned(), view.to_string()))
                 .collect(),
-            layout: serde_json::to_value(self.shell.layout()).ok(),
             window: self.shell.window_size(),
+            layout: serde_json::to_value(shown.layout).ok(),
+            profiles: Some(profiles),
             modules: self
                 .retained_sessions
                 .clone()
@@ -1254,6 +1312,10 @@ impl Platform {
         self.shell.finish_closing();
         self.shell.keep_edited_preview();
         if !self.shutting_down.get() {
+            for (profile, command) in self.shell.work_profiles() {
+                let goes_on = self.command_disabled_reason(&command, None).is_none();
+                self.shell.work_goes_on(&profile, goes_on);
+            }
             for (owner, observer) in &self.contributions.document_observers {
                 observer.update_documents(&mut CommandContext {
                     shell: &mut self.shell,
@@ -1831,6 +1893,9 @@ impl Platform {
             format!("{} documents", self.restoring.restored),
         );
         self.show_restore_status();
+        if let Some(saved) = state.profiles.take() {
+            self.shell.restore_profiles(saved);
+        }
         if let Some(saved) = &state.layout {
             self.restore_layout(saved);
         }

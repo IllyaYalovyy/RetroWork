@@ -2,6 +2,7 @@
 //! shows its front document; two groups are panels of the component library's
 //! resizable group, with a divider between them.
 
+use super::carry::{CarriedDocument, TabKind};
 use super::*;
 use gpui::component::{h_resizable, resizable_panel, v_resizable};
 use retrowork_platform::{DocumentId, EditorGroup, GroupId, SplitAxis, groups::MIN_SHARE};
@@ -74,6 +75,7 @@ impl Workbench {
             .relative()
             .size_full()
             .children(content)
+            .children(self.free_view_zones(cx))
             .child(self.watch_document_release(cx))
             .on_prepaint(move |bounds, window, cx| {
                 if measured != Some(bounds.size) {
@@ -133,7 +135,9 @@ impl Workbench {
                 self.document_tab(group_id, tab, selected, focused, cx)
             })
             .collect();
-        let tabs = strip.children(tabs);
+        // A tab that is let go behind the others comes after the last one.
+        let rest = div().flex_1().h_full().min_w(px(24.));
+        let tabs = (strip.children(tabs)).child(Self::takes_documents(rest, group_id, None, cx));
         let content = match active.and_then(|id| Some((id, self.platform.document_content(id)?))) {
             Some((document, content)) => {
                 let view = DocumentView {
@@ -160,7 +164,14 @@ impl Workbench {
                 }),
             )
             .child(tabs)
-            .child(div().flex_1().min_h_0().child(content))
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(content)
+                    .children(self.document_zones(group_id, prefix, cx)),
+            )
             .child(
                 Probe::new(format!("{prefix}.group"), Role::Dock, "Editor group")
                     .selected(focused)
@@ -169,8 +180,9 @@ impl Workbench {
             .into_any_element()
     }
 
-    /// The tab of a document in `group`, with its close button. The front
-    /// tab of the group with the focus is `emphasized`.
+    /// The tab of a document in `group`, with its close button. The pointer can
+    /// carry it to another place. The front tab of the group with the focus is
+    /// `emphasized`.
     fn document_tab(
         &self,
         group: GroupId,
@@ -194,8 +206,12 @@ impl Workbench {
                 this.platform.close_tab(group, document);
             },
         );
-        self.tab(element_id, &title, folder, selected, emphasized)
-            .when(preview, |tab| tab.italic())
+        let element = self
+            .tab(element_id, &title, folder, selected, emphasized)
+            .when(preview, |tab| tab.italic());
+        let carried = CarriedDocument { group, document };
+        let element = Self::carried(element, carried, TabKind::Document, &title, cx);
+        Self::takes_documents(element, group, Some(document), cx)
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 if this.shutdown.is_some() {
                     return;

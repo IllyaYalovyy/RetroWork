@@ -21,8 +21,8 @@ use std::{
 };
 
 use retrowork_platform::{
-    DocumentId, DocumentObserver, GutterMark, GutterShape, Inbox, MAX_GUTTER_MARKS, RowMark,
-    Severity, StatusLabel, StatusPart, changes::Staged,
+    DocumentId, DocumentObserver, GutterMark, GutterShape, Inbox, MAX_GUTTER_MARKS, ProfileSpec,
+    RowMark, Severity, StatusLabel, StatusPart, changes::Staged,
 };
 
 use super::{
@@ -194,6 +194,7 @@ impl Git {
         git.contribute_blame(cx)?;
         git.contribute_actions(cx)?;
         git.contribute_sync(cx)?;
+        contribute_profile(cx)?;
         Ok(git)
     }
 
@@ -694,6 +695,28 @@ pub(crate) fn deleted_file(id: &str) -> Option<(&str, PathBuf)> {
     let (project, row) = id.split_once('/')?;
     let path = navigation::file_id_path(row.strip_prefix(DELETED)?)?;
     Some((project, path.into_owned()))
+}
+
+/// Registers the Git buttons and the profile for looking through changes and
+/// committing them: the list of changes beside the documents, which get the
+/// room of the bottom dock.
+fn contribute_profile(cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+    const BUTTONS: &str = "git";
+    cx.toolbar_group(BUTTONS, "Git", 40, false)?;
+    let buttons = [
+        ("git.commit", "Commit…", "git-commit-horizontal"),
+        ("git.pull", "Pull", "arrow-down-to-line"),
+        ("git.push", "Push", "arrow-up-from-line"),
+        ("git.switch-branch", "Switch Branch…", "git-branch"),
+        ("git.show-blame", "Git Blame", "user-round-search"),
+    ];
+    cx.toolbar_buttons(BUTTONS, 410, &buttons)?;
+    cx.profile(
+        ProfileSpec::new("git", "Git", 20)
+            .view(ViewId::literal(VIEW), ViewLocation::Left)
+            .hide(ViewLocation::Bottom)
+            .buttons(BUTTONS),
+    )
 }
 
 #[cfg(test)]

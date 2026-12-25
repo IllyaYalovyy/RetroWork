@@ -39,12 +39,12 @@ use std::{
 
 use catalog::{Candidate, Limits};
 use finder::{Finder, Found, Results};
-use retrowork_editor::MENU_GO;
+use retrowork_editor::{BUTTONS_SEARCH, MENU_GO};
 use retrowork_platform::{
     ActivationContext, ActivationError, ChooserCommand, ChooserModel, ChooserRow, CommandContext,
     CommandDefinition, CommandError, CommandId, Dependency, DocumentObserver, MenuId, Module,
-    ModuleManifest, ModuleResource, RowKind, SessionState, Setting, SettingDefinition, Shell,
-    TextPoint, Tone, ViewContent, ViewEvent, ViewId, ViewLocation, ViewProvider,
+    ModuleManifest, ModuleResource, ProfileSpec, RowKind, SessionState, Setting, SettingDefinition,
+    Shell, TextPoint, Tone, ViewContent, ViewEvent, ViewId, ViewLocation, ViewProvider,
     places::name_and_place,
 };
 use retrowork_projects::ProjectWorkspace;
@@ -114,8 +114,34 @@ impl Module for FileFinderModule {
         cx.observe_documents(Rc::new(search.clone()));
         cx.session_state(Rc::new(search.clone()))?;
         cx.provide(Rc::new(search.clone()))?;
-        search.register_commands(cx)
+        search.register_commands(cx)?;
+        contribute_profile(cx)
     }
+}
+
+/// Registers the search buttons and the profile for finding one's way in a
+/// project.
+fn contribute_profile(cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+    let buttons = [
+        (COMMAND_FIND, "Find File", "file-search"),
+        (
+            project_search::COMMAND_SEARCH,
+            "Find in Projects",
+            "text-search",
+        ),
+        (
+            project_search::COMMAND_REPLACE,
+            "Replace in Projects",
+            "replace",
+        ),
+    ];
+    cx.toolbar_buttons(BUTTONS_SEARCH, 500, &buttons)?;
+    let files = ViewId::literal(retrowork_projects::VIEW_FILES);
+    cx.profile(
+        ProfileSpec::new("search", "Search", 30)
+            .view(files, ViewLocation::Left)
+            .buttons(BUTTONS_SEARCH),
+    )
 }
 
 #[derive(Default)]

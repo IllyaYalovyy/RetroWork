@@ -265,10 +265,13 @@ fn a_submenu_works_from_the_keyboard_and_closes_like_its_menu(cx: &mut TestAppCo
     // The arrow keys go to the first view.
     ui.click("doc.filter").unwrap();
     open(&mut ui);
+    let choices = ui.wait_for("the choices", |_| true).unwrap();
+    let first = choices.with_prefix(CHOICES)[0].id.replace(CHOICES, "");
     ui.press("down").unwrap();
     ui.press("enter").unwrap();
     ui.expect_count(ITEM, 0).unwrap();
-    ui.expect_selected("dock.right.tab.output", true).unwrap();
+    ui.expect_selected(&format!("dock.right.tab.{first}"), true)
+        .unwrap();
     ui.expect_focused("doc.filter").unwrap();
 }
 

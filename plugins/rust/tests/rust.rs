@@ -5396,7 +5396,7 @@ while True:
     debug_command(&mut platform, "rust.debug.stop");
     debug_status(&mut platform, "debug.ended", "", mark);
     assert!(!has_watch(&platform, "sample"));
-    assert!(!has_console(&platform, "requests held"));
+    assert!(has_console(&platform, "requests held"));
     assert!(!has_variable(&platform, "current child"));
     assert!(matches!(
         platform.view_content(&stack),

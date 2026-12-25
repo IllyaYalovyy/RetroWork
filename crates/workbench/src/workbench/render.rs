@@ -13,6 +13,7 @@ use gpui::component::{
 };
 use gpui::{assets::IconName, component::Icon};
 use retrowork_platform::{Choice, Severity};
+mod carry;
 mod components;
 mod content;
 mod docks;
@@ -23,6 +24,7 @@ mod tables;
 mod text;
 mod toolbar;
 mod tree;
+pub(super) use carry::CarriedTitle;
 pub(super) use components::{ComponentTable, ComponentTree, bind_keys as bind_table_keys};
 pub(super) use docks::ShownDocks;
 pub(super) use groups::DocumentView;

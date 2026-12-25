@@ -8,12 +8,12 @@ const FILE: &str = "view.projects.files.node.p1/files/file:";
 const FILES: &str = "view.projects.files.action.projects";
 const CHANGES: &str = "view.git.changes";
 
-fn row(file: &str) -> String {
+pub(super) fn row(file: &str) -> String {
     format!("{FILE}{file}")
 }
 
 /// Commits a few files in `root`, changes some, and opens the folder.
-fn project_window(cx: &mut TestAppContext, root: &Path) -> Headless {
+pub(super) fn project_window(cx: &mut TestAppContext, root: &Path) -> Headless {
     cx.background_executor.allow_parking();
     fs::create_dir(root.join("sub")).unwrap();
     for name in ["a.txt", "b.txt", "sub/c.txt"] {
@@ -33,6 +33,8 @@ fn project_window(cx: &mut TestAppContext, root: &Path) -> Headless {
         fs::write(root.join(name), format!("new text of {name}\n")).unwrap();
     }
     let mut platform = Platform::builder()
+        // A place that neither the files nor the changes show.
+        .user_settings(root.join(".git/retrowork.toml"))
         .module(retrowork_workbench::views::WorkbenchModule)
         .module(retrowork_editor::EditorModule)
         .module(retrowork_projects::ProjectsModule::default())

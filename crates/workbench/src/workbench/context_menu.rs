@@ -70,6 +70,8 @@ struct ContextRow {
     args: Option<Value>,
     /// Why the command cannot run now, if it cannot.
     disabled: Option<String>,
+    /// Whether the row is the choice in effect, which gets a check mark.
+    selected: bool,
     /// A line separates rows of different groups.
     group: i32,
     /// The document and text place a right-click in the editor landed on.
@@ -141,6 +143,26 @@ impl Workbench {
         self.platform.activate_tab(group, document);
         self.after_change(window, cx);
         self.open_context_menu(MenuContext::Tab, position, None, window, cx);
+        window.prevent_default();
+        cx.stop_propagation();
+    }
+
+    /// Opens the menu of the tab of `view` at `position`, with the view in front
+    /// of its dock.
+    pub(super) fn panel_right_clicked(
+        &mut self,
+        view: &ViewId,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.dialog_open || self.path_prompt.is_some() || self.shutdown.is_some() {
+            return;
+        }
+        self.menu_target = None;
+        self.platform.activate_view(view);
+        self.after_change(window, cx);
+        self.open_context_menu(MenuContext::Panel, position, None, window, cx);
         window.prevent_default();
         cx.stop_propagation();
     }
@@ -374,10 +396,29 @@ impl Workbench {
             None => (None, None),
         };
         (contributions.context_menu_items(context).into_iter())
-            .map(|item| {
+            .flat_map(|item| {
+                let id = format!("context.{name}.{}", item.id);
+                let choices = (item.args.is_none())
+                    .then(|| self.platform.command_choices(&item.command))
+                    .flatten();
+                // A command that is a choice among values has a row for each.
+                if let Some(choices) = choices {
+                    let rows = choices.into_iter().map(|choice| ContextRow {
+                        id: format!("{id}.{}", choice.id),
+                        title: choice.label,
+                        chord: String::new(),
+                        command: item.command.clone(),
+                        args: Some(choice.args),
+                        disabled: choice.unavailable,
+                        selected: choice.selected,
+                        group: item.order.div_euclid(100),
+                        clicked: None,
+                    });
+                    return rows.collect();
+                }
                 let args = gutter_args.clone().or_else(|| item.args.clone());
-                ContextRow {
-                    id: format!("context.{name}.{}", item.id),
+                vec![ContextRow {
+                    id,
                     title: item.title.clone(),
                     chord: self
                         .keymap
@@ -390,9 +431,10 @@ impl Workbench {
                         .platform
                         .command_disabled_reason(&item.command, args.as_ref()),
                     args,
+                    selected: false,
                     group: item.order.div_euclid(100),
                     clicked,
-                }
+                }]
             })
             .collect()
     }
@@ -426,6 +468,7 @@ impl ContextRow {
             command,
             args,
             disabled,
+            selected,
             group: _,
             clicked,
         } = self;
@@ -456,10 +499,12 @@ impl ContextRow {
                 .child(div().text_color(text_muted()).child(chord.clone()))
                 .child(
                     Probe::new(id.clone(), Role::MenuItem, title.clone())
+                        .selected(selected)
                         .disabled_reason(disabled.clone())
                         .element(&frame),
                 )
         })
+        .checked(selected)
         .disabled(!enabled)
         .on_click(move |_, window, cx| {
             let _ = owner.update(cx, |this, cx| {

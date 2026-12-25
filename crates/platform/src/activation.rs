@@ -19,12 +19,13 @@ use crate::{
     contribution::{
         ContextMenuItem, Contributions, DocumentFactory, DocumentObserver, KeyBinding, KeyChord,
         MenuContext, MenuItem, MenuSpec, SessionState, StatusAction, StatusItem, StatusLabel,
-        ToolbarItem, ViewAction, ViewLocation, ViewSpec,
+        ToolbarGroup, ToolbarItem, ViewAction, ViewLocation, ViewSpec,
     },
     core::CORE_MODULE_ID,
     id::{CommandId, DocumentKind, MenuId, ModuleId, ViewId},
     model::ViewProvider,
     module::{ActivationError, ModuleManifest},
+    profiles::ProfileSpec,
     services::{Inbox, ModuleResource, Services},
     settings::{Setting, SettingDefinition, Settings},
 };
@@ -277,6 +278,7 @@ impl<'a> ActivationContext<'a> {
                 checked: definition.checked,
                 requires_arguments: definition.requires_arguments,
                 choices_in_submenu: definition.choices_in_submenu,
+                choice_changers: definition.choice_changers,
                 hide_when_unavailable: definition.hide_when_unavailable,
                 keywords: &[],
             },
@@ -448,23 +450,85 @@ impl<'a> ActivationContext<'a> {
             command,
             args,
             order,
-            shown_while: None,
+            group: None,
             owner: self.manifest.id.clone(),
         });
         Ok(())
     }
 
-    /// Shows the toolbar button `id`, which this module added, only while
-    /// `command` can run.
-    pub fn toolbar_item_while(
+    /// Adds a named group of toolbar buttons, which the user can show and hide as
+    /// a whole. Groups are drawn by ascending `order`, then id. One that is not
+    /// `shown` appears in the profiles that name it, and when the user asks for
+    /// it.
+    pub fn toolbar_group(
         &mut self,
         id: &str,
-        command: CommandId,
+        title: &str,
+        order: i32,
+        shown: bool,
     ) -> Result<(), ActivationError> {
+        validate_item_id(id)?;
+        if self.toolbar_groups().any(|group| group.id == id) {
+            return Err(ActivationError::new(format!(
+                "the toolbar already has a group `{id}`"
+            )));
+        }
+        self.staged.toolbar_groups.push(ToolbarGroup {
+            id: id.to_owned(),
+            title: title.to_owned(),
+            order,
+            shown,
+        });
+        Ok(())
+    }
+
+    fn toolbar_groups(&self) -> impl Iterator<Item = &ToolbarGroup> {
+        (self.existing.toolbar_groups.iter()).chain(&self.staged.toolbar_groups)
+    }
+
+    /// Puts the toolbar button `id`, which this module added, into `group`. A
+    /// button without a group is always shown, before the groups.
+    pub fn toolbar_item_in(&mut self, id: &str, group: &str) -> Result<(), ActivationError> {
+        if !self.toolbar_groups().any(|known| known.id == group) {
+            return Err(ActivationError::new(format!(
+                "the toolbar has no group `{group}`"
+            )));
+        }
         let item = (self.staged.toolbar.iter_mut())
             .find(|item| item.id == id)
             .ok_or_else(|| ActivationError::new(format!("the toolbar has no item `{id}`")))?;
-        item.shown_while = Some(command);
+        item.group = Some(group.to_owned());
+        Ok(())
+    }
+
+    /// Adds `buttons`, each a command with a title and an icon, to `group` from
+    /// `order` on. A button has the id of its command.
+    pub fn toolbar_buttons(
+        &mut self,
+        group: &str,
+        order: i32,
+        buttons: &[(&'static str, &str, &str)],
+    ) -> Result<(), ActivationError> {
+        for (order, (id, title, icon)) in (order..).zip(buttons) {
+            let command = CommandId::literal(id);
+            self.toolbar_item(id, title, Some(icon), command, None, order)?;
+            self.toolbar_item_in(id, group)?;
+        }
+        Ok(())
+    }
+
+    /// Offers a profile, an arrangement of the workbench for one kind of work.
+    pub fn profile(&mut self, profile: ProfileSpec) -> Result<(), ActivationError> {
+        validate_item_id(&profile.id)?;
+        if (self.existing.profiles.iter().chain(&self.staged.profiles))
+            .any(|known| known.id == profile.id)
+        {
+            return Err(ActivationError::new(format!(
+                "there is a profile `{}` already",
+                profile.id
+            )));
+        }
+        self.staged.profiles.push(profile);
         Ok(())
     }
 
@@ -777,10 +841,11 @@ impl<'a> ActivationContext<'a> {
             check_command(&what, &item.command)?;
         }
         for item in &self.staged.toolbar {
-            let what = format!("toolbar item `{}`", item.id);
-            check_command(&what, &item.command)?;
-            if let Some(command) = &item.shown_while {
-                check_command(&what, command)?;
+            check_command(&format!("toolbar item `{}`", item.id), &item.command)?;
+        }
+        for profile in &self.staged.profiles {
+            if let Some(command) = &profile.during {
+                check_command(&format!("profile `{}`", profile.id), command)?;
             }
         }
         for action in &self.staged.view_actions {

@@ -4,12 +4,12 @@ use std::{cell::RefCell, path::PathBuf, rc::Rc};
 
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, CommandDefinition, CommandError, CommandId,
-    DocumentId, FocusTarget, InputModel, MenuId, Shell, TextLog, TextModel, TreeModel, TreeNode,
-    ViewContent, ViewEvent, ViewId, ViewLocation, ViewProvider,
+    DocumentId, FocusTarget, InputModel, MenuId, ProfileSpec, Shell, TextLog, TextModel, TreeModel,
+    TreeNode, ViewContent, ViewEvent, ViewId, ViewLocation, ViewProvider,
 };
 
 use super::{
-    Debugger, MENU,
+    BUTTONS, Debugger, MENU, STOP,
     inspection::StackRow,
     session::{Phase, Rule},
 };
@@ -129,23 +129,29 @@ impl ViewProvider for View {
                     ..TreeModel::default()
                 })
             }
-            Panel::Console => ViewContent::InputText(
-                TextModel {
-                    lines: session.map_or_else(TextLog::default, |session| session.console.lines()),
-                    unfinished: session
-                        .map_or_else(Vec::new, |session| session.console.unfinished()),
-                    folder: session.map(|session| session.root.clone()),
-                    empty_hint: if session.is_some() {
-                        "No debugger output yet".into()
-                    } else {
-                        inactive.into()
+            Panel::Console => {
+                // What the last program wrote can be read until the next starts.
+                let written = self.debugger.written.borrow();
+                let console = (active.as_ref())
+                    .map(|session| (&session.console, &session.root))
+                    .or_else(|| written.as_ref().map(|(console, root)| (console, root)));
+                ViewContent::InputText(
+                    TextModel {
+                        lines: console.map_or_else(TextLog::default, |(text, _)| text.lines()),
+                        unfinished: console.map_or_else(Vec::new, |(text, _)| text.unfinished()),
+                        folder: console.map(|(_, root)| root.clone()),
+                        empty_hint: if session.is_some() {
+                            "No debugger output yet".into()
+                        } else {
+                            inactive.into()
+                        },
+                        ..TextModel::default()
                     },
-                    ..TextModel::default()
-                },
-                stopped
-                    .filter(|session| session.inspection.frame.is_some())
-                    .map(|_| input("Evaluate in selected frame and press Enter")),
-            ),
+                    stopped
+                        .filter(|session| session.inspection.frame.is_some())
+                        .map(|_| input("Evaluate in selected frame and press Enter")),
+                )
+            }
             Panel::Breakpoint => {
                 let mut model = TreeModel {
                     empty_hint: "Breakpoint options are unavailable".into(),
@@ -353,32 +359,19 @@ fn breakpoint_target(debugger: &Debugger, shell: &Shell) -> Result<BreakpointEdi
     })
 }
 
-/// The docked views of a debug session, in the order of their tabs.
-const DOCKED: [&str; 4] = [STACK, VARIABLES, WATCHES, CONSOLE];
-
-/// Gives the views of a session their tabs when it starts.
-pub(super) fn open_tabs(shell: &mut Shell) {
-    for view in DOCKED {
-        shell.open_view_tab(&ViewId::literal(view));
-    }
-}
-
-/// Shows the variables when the program stops, unless the user already looks
-/// at another view of the session.
-pub(super) fn show_values(shell: &mut Shell) {
-    if !DOCKED.iter().any(|view| shell.is_view_shown(view)) {
-        shell.show_view(ViewId::literal(VARIABLES));
-    }
-}
-
-/// Takes away the tabs of a session that ended. The console stays, since it has
-/// what the program wrote.
-pub(super) fn close_tabs(shell: &mut Shell) {
-    for view in DOCKED {
-        if view != CONSOLE {
-            shell.close_view_tab(&ViewId::literal(view));
-        }
-    }
+/// The arrangement while a program is debugged: its values beside the text, the
+/// calls that led there below the projects and what it writes at the bottom, so
+/// that nothing covers another. The console stays behind, since it has what the
+/// program wrote.
+pub(super) fn profile() -> ProfileSpec {
+    ProfileSpec::new("debug", "Debug", 10)
+        .view(ViewId::literal(VARIABLES), ViewLocation::Right)
+        .view(ViewId::literal(WATCHES), ViewLocation::Right)
+        .view(ViewId::literal(STACK), ViewLocation::LeftLower)
+        .view(ViewId::literal(CONSOLE), ViewLocation::Bottom)
+        .buttons(BUTTONS)
+        .during(CommandId::literal(STOP))
+        .keep(ViewId::literal(CONSOLE))
 }
 
 pub(super) fn contribute(

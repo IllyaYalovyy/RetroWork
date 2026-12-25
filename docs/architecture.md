@@ -493,8 +493,9 @@ A front end:
 
 - draws `platform.contributions()` (menus, toolbar, dock tabs) and
   `platform.shell()` (documents, active views, status); a command with
-  choices (`platform.command_choices`) is drawn as a selector on the toolbar
-  and as marked items in menus, a choice with an `unavailable` reason is
+  choices (`platform.command_choices`) is drawn as a selector on the toolbar,
+  which also lists the commands that change what there is to choose
+  (`CommandDefinition::choices_changed_by`), and as marked items in menus, a choice with an `unavailable` reason is
   marked with it, a toolbar item's `icon` names an icon of the front end's
   catalog, a command's `platform.command_description` says what it would do
   now, and a view at `ViewLocation::Dialog` opens in
@@ -524,23 +525,21 @@ A front end:
   `shell.status_revision()` changes, and what failed until the next message;
 - draws the docks the way `shell.layout()` says (size and visibility), with
   the tabs of `shell.docked_views(location)`, and reports a finished resize with
-  `platform.set_dock_size(location, size)` and a closed tab with
-  `platform.close_view(view)`. The View commands that hide, show
-  and reset the docks and move views to the right one run in the platform. The layout
+  `platform.set_dock_size(location, size)`, a closed tab with
+  `platform.close_view(view)`, and one that the pointer carried to another place
+  with `platform.move_view(view, location, before)`. The View commands that hide,
+  show and reset the docks and move views run in the platform. The layout
   is saved in the state file with the active views and read back loosely, so an
   outdated or damaged layout gives the default layout and a message, never a
   lost session.
   A module registers a view in the upper or the lower pane of the left dock, in
-  the bottom dock or in the right dock. The user can move views of the bottom
-  dock to the right one, which the layout records. A view keeps its scroll
-  position and its context there, and returns to its place among the bottom
-  tabs. A dock without tabs is not drawn. A view that is empty until the user asks for
+  the bottom dock or in the right dock. The user can put any view into another
+  dock and arrange the tabs of each, which the layout records. A view keeps its
+  scroll position and its context there. A dock without tabs is not drawn. A view that is empty until the user asks for
   something is registered as shown on demand
   (`ActivationContext::view_on_demand`): it gets its tab when something shows it
   and keeps it until the user or its module closes it. View > Panel lists every
-  view of the bottom and the right dock. A toolbar button of a mode, such as a debugger's
-  controls, names the command that can run in it
-  (`ActivationContext::toolbar_item_while`) and is drawn only then. A module adds
+  view. A module adds
   buttons to the front view of a
   dock with `ActivationContext::view_action`; they stand beside its tabs, show
   an icon and are disabled with the reason of their command. A tree whose model
@@ -553,6 +552,17 @@ A front end:
   are plain scrolling rows (not the library's `TabBar`, which would replace
   the workbench's tab elements and their semantic ids); the selected tab is
   scrolled into view when the selection changes.
+
+A profile (`ActivationContext::profile` with a `ProfileSpec`) names the views, the
+hidden docks and the groups of toolbar buttons of one kind of work. The shell
+keeps an `Arrangement` for each: `DockLayout`, front views and shown groups. A
+switch puts the current one aside and the other one on screen; open documents and
+editor groups stay. With `ProfileSpec::during`, the platform looks after every turn
+whether a command is possible, and puts the profile into use for as long as it
+is. The state file keeps the arrangements, and a profile that came with some work
+is saved as if that had ended. A toolbar button belongs to a group
+(`ActivationContext::toolbar_group`, `toolbar_item_in`), which a profile or the
+user shows and hides as a whole.
 
 A `TreeNode` says what a row means and leaves the look to the front end: its
 `RowKind`, a muted detail beside the label, a mark with a sign and a tone such

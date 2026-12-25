@@ -108,6 +108,10 @@ pub struct PersistedState {
         skip_serializing_if = "Option::is_none"
     )]
     pub window: Option<WindowSize>,
+    /// The profile in use, which `active_views` and `layout` belong to, and how
+    /// the others were left. A session saved before there were profiles has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profiles: Option<crate::profiles::SavedProfiles>,
     /// The session of each module that keeps one, by module id. A module
     /// that is not loaded keeps its entry until it is loaded again.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -377,6 +381,11 @@ mod tests {
             }),
             active_views: BTreeMap::from([("bottom".into(), "output".into())]),
             layout: Some(serde_json::json!({ "version": 1 })),
+            profiles: Some(crate::profiles::SavedProfiles {
+                current: "debug".into(),
+                toolbar: BTreeMap::from([("git".into(), true)]),
+                left: BTreeMap::from([("editing".into(), serde_json::json!({ "layout": {} }))]),
+            }),
             window: Some(WindowSize {
                 width: 1400.,
                 height: 900.,

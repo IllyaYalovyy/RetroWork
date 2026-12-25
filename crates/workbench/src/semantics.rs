@@ -18,6 +18,8 @@
 //! | `menu.<menu>.<item>.<choice>` | choice of a choosing command in the open menu |
 //! | `toolbar.<item>` | toolbar button, whose value says what it would do; for a selector, its value is the selected choice |
 //! | `toolbar.<item>.<choice>` | item of a toolbar selector's open dropdown; its value is why the choice cannot run |
+//! | `toolbar.<item>.<command>` | a command that changes the choices of a selector, after them in its dropdown |
+//! | `toolbar.profile` | selector of the profile, at the right end of the toolbar |
 //! | `toolbar.<item>.tooltip`, `toolbar.<item>.unavailable` | shown tooltip; why a selector's choice cannot run |
 //! | `dialog.<view>.close` | Close button of a view's dialog |
 //! | `dialog.<question>.cancel`, `.confirm`, `.message` | buttons and wording of a yes-or-no question, such as `discard` |
@@ -26,6 +28,8 @@
 //! | `dock.area` | the area shared by the docks and documents |
 //! | `dock.<location>.tab.<view>` | tab of a docked view |
 //! | `dock.<location>.close` | button that closes the front tab of the bottom or right dock |
+//! | `dock.<location>.target` | the place that takes a view while its tab is carried by the pointer |
+//! | `doc.target`, `doc.target.<right\|down>` | the same for a document: the other editor group, or where a second one will be |
 //! | `dock.<bottom\|right>.more`, `.hide` | list of all views that can be in the dock, and the button that hides it |
 //! | `view.<view>.action.<command>` (`.<choice>`) | button of the view, beside the tabs of its dock, and an item of the list it opens |
 //! | `view.<view>.input` (`.caption`, `.<action>`) | text field above a view's content, what it is for, and its buttons |

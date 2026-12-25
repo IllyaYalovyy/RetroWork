@@ -129,6 +129,8 @@ pub const VIEW_OUTPUT: &str = "projects.output";
 pub const VIEW_TESTS: &str = "projects.tests";
 /// Id of the build and run configurations dialog.
 pub const VIEW_CONFIGURATIONS: &str = "projects.configurations";
+/// The group of toolbar buttons that build, run, test and debug.
+pub const BUTTONS_BUILD: &str = "build";
 /// Id of the Run menu.
 pub const MENU_RUN: &str = "run";
 /// The menu that opens from the Cargo label in the status bar.
@@ -1305,6 +1307,7 @@ impl Module for ProjectsModule {
             None,
             110,
         )?;
+        cx.toolbar_group(BUTTONS_BUILD, "Build and Run", 10, true)?;
         // Build and Run follow their configuration selectors on the toolbar.
         let actions = [
             (
@@ -1384,6 +1387,7 @@ impl Module for ProjectsModule {
                 None,
                 toolbar_order,
             )?;
+            cx.toolbar_item_in(&format!("projects.{item}"), BUTTONS_BUILD)?;
             cx.context_menu_item(
                 project_items.clone(),
                 item,
@@ -1500,6 +1504,7 @@ impl Module for ProjectsModule {
             None,
             70,
         )?;
+        cx.toolbar_item_in("projects.stop", BUTTONS_BUILD)?;
         cx.key_binding("ctrl-f2", CommandId::literal(COMMAND_STOP), None)?;
         Self::contribute_configurations(cx, &workspace)
     }
@@ -1564,7 +1569,8 @@ impl ProjectsModule {
                         .get::<ProjectWorkspace>()
                         .map(|workspace| workspace.choices(kind))
                         .unwrap_or_default()
-                }),
+                })
+                .choices_changed_by(CommandId::literal(COMMAND_EDIT_CONFIGURATIONS)),
             )?;
             cx.menu_item(
                 MenuId::literal(MENU_RUN),
@@ -1582,6 +1588,7 @@ impl ProjectsModule {
                 None,
                 order,
             )?;
+            cx.toolbar_item_in(&format!("projects.{item}"), BUTTONS_BUILD)?;
         }
         let edited = Rc::clone(workspace);
         cx.register_command(

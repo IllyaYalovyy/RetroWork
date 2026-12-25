@@ -175,9 +175,10 @@ to closed files, but the marks of such a file are right when it is opened.
   a current execution line. The Debug button on the toolbar starts what Run
   would run. Continue, Pause, Step Over, Step Into, Step Out
   and Stop are available through the Debug menu and shortcuts
-  according to the session state, and on the toolbar while a session lasts. The
-  debugger's views get their tabs when a session starts and lose them when it
-  ends, except the console. While stopped, Call Stack lists
+  according to the session state, and on the toolbar of the Debug profile,
+  which comes into use while a session lasts. It has Variables and Watches
+  beside the text, the call stack in the left dock and the console at the
+  bottom. While stopped, Call Stack lists
   threads and call frames, opens available local source, and labels frames
   without source. Variables shows arguments and locals with lazy expansion
   and the adapter's Rust formatting. Watches are editable and reevaluate
@@ -185,7 +186,8 @@ to closed files, but the marks of such a file are right when it is opened.
   adapter output and evaluates expressions in the selected frame.
 - Conditional and hit-count breakpoint options are available in a session
   when the adapter advertises support. Session end clears inspection data,
-  watches, console output and breakpoint options. GDB 18.1 drives the native
+  watches and breakpoint options. The console keeps what the program wrote until
+  the next session. GDB 18.1 drives the native
   `debug-rust` scenario. CodeLLDB
   1.12.1 is a configured stdio alternative for launches. On Linux a
   per-session supervisor reaps the adapter’s remaining descendants at
@@ -224,10 +226,28 @@ to closed files, but the marks of such a file are right when it is opened.
   [Save As over an existing file](#save-as-over-an-existing-file).
 - Projects, Files and Changes are tabs of the upper left pane, with Outline
   in a pane below them. View > Outline (Ctrl+Alt+U) hides or shows Outline
-  alone. The right dock holds the Documentation and Blame panes and any views
-  that View > Show on the Right moved there from the bottom dock. The same
-  choice moves a view back to its place among the bottom tabs. The dock is
-  hidden while it has no tabs.
+  alone. The right dock holds the Documentation and Blame panes, and is hidden
+  while it has no tabs.
+- Every tab of a dock can be dragged to another place: in front of another tab,
+  into another dock, or to the edge of the documents where a hidden dock will
+  appear. The menu of the tab and View > Move Panel do the same for the panel in
+  front of the dock used last. View > Show on the Right moves any view to the
+  right dock and back to its place. Any view can be closed and is found again in
+  View > Panel.
+- A profile is an arrangement for one kind of work: the panels with their
+  places, sizes and front tabs, and the groups of toolbar buttons. Editing,
+  Debug, Git and Search are built in. The selector at the right end of the
+  toolbar and View > Profile switch between them. Each keeps what is changed
+  while it is in use, and Reset Layout restores how it was at first. Debug
+  comes and goes with a debug session, unless another profile is chosen
+  meanwhile. View > New Profile makes one from what is on screen; those can be
+  renamed and deleted, and are kept as `workbench.profiles` in the user settings.
+- The toolbar shows groups of buttons: Build and Run, Debugger, Review, Git and
+  Search. View > Toolbar Buttons and the menu of the toolbar show and hide a
+  group in the profile in use.
+- Document tabs can be dragged along their row, into the other editor group, or
+  to the right or lower edge of the text, which opens a second group with that
+  document. A group whose last tab leaves closes.
 - Split Right and Split Down, in the View menu, a document tab's context menu
   and their shortcuts, divide the document area into two editor groups. Every
   way of opening a file, including Files, Find File and Problems, opens it in
@@ -250,9 +270,9 @@ to closed files, but the marks of such a file are right when it is opened.
   70 px high). View > Left Dock (Ctrl+B), Bottom Dock (Ctrl+J), Right Dock
   (Ctrl+Shift+B) and Reset Layout
   (Ctrl+0) hide, show and reset them; showing a view of a hidden dock shows the
-  dock. Reset Layout also empties the right dock and brings the first tab of
-  each dock to the front, as in a fresh launch. Sizes, visibility, the views on
-  the right, open and closed tabs and the front view of each dock are saved in the
+  dock. Reset Layout also puts every tab back and brings the first one of
+  each dock to the front, as in a fresh launch. Sizes, visibility, the place and
+  order of the tabs, open and closed ones and the front view of each dock are saved in the
   state folder and come back after a restart. A layout saved without the two newer panes keeps its
   sizes. A saved layout of
   another version, or one that cannot be read, is replaced by the default
@@ -262,8 +282,8 @@ to closed files, but the marks of such a file are right when it is opened.
   sideways with the mouse wheel, and a selected tab is scrolled into view.
 - The bottom dock starts with Output, Problems, Test Results and Build Output.
   Other views get a tab when something shows them: Navigation with the results
-  of a search for references, Assistance with an answer of the language server,
-  the debugger's views while a program runs under it. A tab closes with its ×
+  of a search for references, Assistance with an answer of the language server.
+  A tab closes with its ×
   or a middle click, View > Panel and the ⋯ button after the tabs list every
   view, and the arrow at the end hides the dock. The last tab does not close;
   its × hides the dock.

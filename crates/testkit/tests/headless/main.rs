@@ -49,6 +49,7 @@ mod review;
 mod search;
 mod sidebar;
 mod status;
+mod tabs;
 mod views;
 mod window;
 

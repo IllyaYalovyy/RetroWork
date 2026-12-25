@@ -203,6 +203,38 @@ impl EditorGroups {
         removed
     }
 
+    /// Moves the tab of `document` from the group `from` to the group `to`, into
+    /// the place of the tab `at` or after the last one, where it comes to the
+    /// front and gets the focus. A document that `to` shows already keeps one
+    /// tab there. A group left without tabs closes. Returns whether there was
+    /// such a tab.
+    pub(crate) fn move_tab(
+        &mut self,
+        from: GroupId,
+        document: DocumentId,
+        to: GroupId,
+        at: Option<DocumentId>,
+    ) -> bool {
+        let (Some(source), Some(target)) = (self.position(from), self.position(to)) else {
+            return false;
+        };
+        if !self.groups[source].shows(document) {
+            return false;
+        }
+        if source != target {
+            self.groups[source].remove(document);
+        }
+        let group = &mut self.groups[target];
+        let place = at.and_then(|at| group.tabs.iter().position(|tab| *tab == at));
+        group.tabs.retain(|tab| *tab != document);
+        let end = group.tabs.len();
+        (group.tabs).insert(place.unwrap_or(end).min(end), document);
+        group.active = Some(document);
+        self.focused = target;
+        self.close_empty();
+        true
+    }
+
     fn close_empty(&mut self) {
         if self.groups.len() == 2
             && let Some(empty) = self.groups.iter().position(|group| group.tabs.is_empty())
@@ -375,6 +407,37 @@ mod tests {
         assert_eq!(groups.focused().active(), Some(doc(1)));
         groups.remove_document(doc(1));
         assert_eq!(groups.focused().active(), None);
+    }
+
+    #[test]
+    fn a_tab_moves_within_its_group_and_to_the_other() {
+        let mut groups = groups_with(&[1, 2, 3]);
+        let first = groups.focused().id();
+        assert!(groups.move_tab(first, doc(1), first, Some(doc(3))));
+        assert_eq!(tabs(&groups), [vec![2, 3, 1]]);
+        assert!(groups.move_tab(first, doc(1), first, Some(doc(2))));
+        assert_eq!(tabs(&groups), [vec![1, 2, 3]]);
+        assert!(groups.move_tab(first, doc(1), first, None));
+        assert_eq!(tabs(&groups), [vec![2, 3, 1]]);
+        assert_eq!(groups.focused().active(), Some(doc(1)));
+
+        groups.split_with(SplitAxis::Right, doc(3));
+        let second = groups.focused().id();
+        assert!(groups.move_tab(first, doc(2), second, Some(doc(3))));
+        assert_eq!(tabs(&groups), [vec![3, 1], vec![2, 3]]);
+        assert_eq!(groups.focused().active(), Some(doc(2)));
+        // A document that is there already keeps one tab.
+        assert!(groups.move_tab(first, doc(3), second, None));
+        assert_eq!(tabs(&groups), [vec![1], vec![2, 3]]);
+        assert!(!groups.move_tab(first, doc(3), second, None), "it is gone");
+        // The last tab takes its group along.
+        assert!(groups.move_tab(first, doc(1), second, None));
+        assert_eq!(tabs(&groups), [vec![2, 3, 1]]);
+        assert_eq!(groups.focused().active(), Some(doc(1)));
+        assert!(
+            !groups.move_tab(first, doc(1), second, None),
+            "the group is closed"
+        );
     }
 
     #[test]

@@ -209,8 +209,13 @@ the headless driver advances its clock by the tooltip delay. Ids:
 | `doc.caret` | caret of the active source, where a right-click on that place aims |
 | `toolbar.<item>` | toolbar button or selector; a button's value says what it would start, a selector's is its choice |
 | `toolbar.<item>.tooltip`, `toolbar.<item>.unavailable` | shown tooltip; why the selected choice cannot run |
+| `toolbar.profile` | selector of the profile, at the right end of the toolbar |
+| `toolbar.<item>.<command>` | a command that changes the choices of a selector, after them in its dropdown |
+| `context.toolbar.buttons.<group>` | a group of toolbar buttons in the menu of the toolbar, selected while it is shown |
 | `dock.<left\|left-lower\|bottom\|right>` | shown dock or left pane |
 | `dock.<location>.tab.<view>`, `dock.<location>.close` | docked view tab, and the close button on the front one |
+| `dock.<location>.target` | the place that takes a view, drawn while the pointer carries its tab |
+| `doc.target`, `doc.target.<right\|down>` | the same for a document: the other editor group, or the place of a second one |
 | `dock.<bottom\|right>.more`, `….more.<view>`, `….hide` | button that lists every view that can be in the dock, a view in that list, selected while it has a tab there, and the button that hides the dock |
 | `view.<view>.action.<command>`, `….<choice>` | button of a view beside the tabs of its dock, and an item of the list that it opens |
 | `view.<view>.node.<node>` | tree node; value `expanded`, `collapsed` or `leaf` |

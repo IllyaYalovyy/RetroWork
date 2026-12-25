@@ -21,6 +21,7 @@ use crate::{
     layout::DockLayout,
     line_edit::LineCommand,
     model::{SourceChoices, TextPoint, Tone, ViewEvent, ViewProvider},
+    profiles::{Arrangement, Profiles},
     review::ReviewCommand,
     state::WindowSize,
     text_log::{TextLine, TextLog},
@@ -471,9 +472,12 @@ pub struct Shell {
     /// The views modules registered for a dock, in display order.
     dockable_views: Vec<ViewSpec>,
     active_views: BTreeMap<ViewLocation, ViewId>,
+    /// The dock that the user worked in last.
+    dock_in_use: Option<ViewLocation>,
     view_contexts: BTreeMap<ViewLocation, NativeValue>,
     layout: DockLayout,
     window_size: Option<WindowSize>,
+    pub(crate) profiles: Profiles,
     status: Status,
     output: Rc<OutputLog>,
     trace: Trace,
@@ -520,9 +524,11 @@ impl Default for Shell {
             source_choices: None,
             dockable_views: Vec::new(),
             active_views: BTreeMap::new(),
+            dock_in_use: None,
             view_contexts: BTreeMap::new(),
             layout: DockLayout::default(),
             window_size: None,
+            profiles: Profiles::default(),
             status: Status {
                 text: "Ready".to_owned(),
                 failure: false,
@@ -1124,6 +1130,40 @@ impl Shell {
         self.groups.activate(id);
         self.document_activations += 1;
         self.record_activation(before);
+    }
+
+    /// Moves the tab of `id` from the only group into a new one in the direction
+    /// of `axis`, which gets the focus. The only tab stays where it is, and so
+    /// does everything while there are two groups.
+    pub(crate) fn split_tab(&mut self, axis: SplitAxis, id: DocumentId) {
+        let [only] = self.groups.groups() else {
+            return;
+        };
+        let from = only.id();
+        if only.tabs().len() > 1 && only.tabs().contains(&id) {
+            self.split_document(axis, id);
+            self.groups.remove_tab(from, id);
+        }
+    }
+
+    /// Moves the tab of `id` from the group `from` to the group `to`, into the
+    /// place of the tab `at` or after the last one. It comes to the front there
+    /// and gets the focus. A group left without tabs closes. Records
+    /// `document.tab-moved`.
+    pub(crate) fn move_tab(
+        &mut self,
+        from: GroupId,
+        id: DocumentId,
+        to: GroupId,
+        at: Option<DocumentId>,
+    ) {
+        let before = self.active_document_index();
+        let name = self.group_name(to);
+        if self.groups.move_tab(from, id, to, at) {
+            self.trace.record("document.tab-moved", name);
+            self.document_activations += 1;
+            self.record_activation(before);
+        }
     }
 
     /// Gives the keyboard and the commands to `group`. Its front tab becomes
@@ -1776,15 +1816,19 @@ impl Shell {
 
     /// The views with a tab in the dock at `location`, in display order.
     pub fn docked_views(&self, location: ViewLocation) -> Vec<&ViewSpec> {
-        (self.views_of(location))
-            .filter(|view| self.layout.has_tab(view))
-            .collect()
+        let mut views = self.views_of(location);
+        views.retain(|view| self.layout.has_tab(view));
+        views
     }
 
     /// The views that belong in the dock at `location`, in display order, with
     /// or without a tab there.
-    pub fn views_of(&self, location: ViewLocation) -> impl Iterator<Item = &ViewSpec> {
-        (self.dockable_views.iter()).filter(move |view| self.place_of(view) == location)
+    fn views_of(&self, location: ViewLocation) -> Vec<&ViewSpec> {
+        let mut views: Vec<_> = (self.dockable_views.iter())
+            .filter(|view| self.layout.place_of(view) == location)
+            .collect();
+        self.layout.arrange(location, &mut views);
+        views
     }
 
     /// Whether `view` has a tab in its dock.
@@ -1803,23 +1847,61 @@ impl Shell {
         let Some(location) = self.dock_of(view) else {
             return;
         };
-        let views = self.docked_views(location);
-        let Some(position) = views.iter().position(|spec| &spec.id == view) else {
+        if !self.has_view_tab(view) {
             return;
-        };
-        let next = (views.get(position + 1))
-            .or_else(|| views.get(position.checked_sub(1)?))
-            .map(|spec| spec.id.clone());
-        let in_front = self.active_view(location) == Some(view);
-        match next {
+        }
+        match self.neighbor(location, view) {
             None => self.set_dock_visible(location, false),
             Some(next) => {
-                if in_front {
+                if self.active_view(location) == Some(view) {
                     self.set_active_view(location, next);
                 }
                 self.set_view_tab(view, false);
             }
         }
+    }
+
+    /// The view that comes to the front when `view` leaves the dock at
+    /// `location`: the next tab, or else the one before.
+    fn neighbor(&self, location: ViewLocation, view: &ViewId) -> Option<ViewId> {
+        let views = self.docked_views(location);
+        let position = views.iter().position(|spec| &spec.id == view)?;
+        (views.get(position + 1))
+            .or_else(|| views.get(position.checked_sub(1)?))
+            .map(|spec| spec.id.clone())
+    }
+
+    /// Puts `view` into the dock at `to`, in the place of the tab `at` or after
+    /// the last one, and brings it to the front there. A view that is not
+    /// docked stays as it is.
+    pub(crate) fn move_view(&mut self, view: &ViewId, to: ViewLocation, at: Option<&ViewId>) {
+        let Some(spec) = (self.dockable_view(view)).filter(|_| to != ViewLocation::Dialog) else {
+            return;
+        };
+        let from = self.layout.place_of(spec);
+        let mut order: Vec<ViewId> = (self.views_of(to).into_iter())
+            .map(|view| view.id.clone())
+            .collect();
+        let place = at.and_then(|at| order.iter().position(|id| id == at));
+        order.retain(|id| id != view);
+        order.insert(place.unwrap_or(order.len()).min(order.len()), view.clone());
+
+        let mut layout = self.layout.clone();
+        layout.put(spec, to, order);
+        layout.set_tab(spec, true);
+        layout.set_visible(to, true);
+        let was_in_front = self.active_view(from) == Some(view);
+        let context = (was_in_front.then(|| self.view_contexts.remove(&from))).flatten();
+        if was_in_front
+            && from != to
+            && let Some(next) = self.neighbor(from, view)
+        {
+            self.set_active_view(from, next);
+        }
+        self.set_layout(layout);
+        self.set_active_view(to, view.clone());
+        self.set_view_context(to, context);
+        self.use_dock(to);
     }
 
     fn set_view_tab(&mut self, view: &ViewId, open: bool) {
@@ -1831,28 +1913,33 @@ impl Shell {
         self.set_layout(layout);
     }
 
-    fn dockable_view(&self, view: &ViewId) -> Option<&ViewSpec> {
+    pub(crate) fn dockable_view(&self, view: &ViewId) -> Option<&ViewSpec> {
         self.dockable_views.iter().find(|spec| &spec.id == view)
     }
 
     /// Where `view` is docked; `None` for a view that is not docked.
     pub fn dock_of(&self, view: &ViewId) -> Option<ViewLocation> {
-        Some(self.place_of(self.dockable_view(view)?))
+        Some(self.layout.place_of(self.dockable_view(view)?))
     }
 
-    fn place_of(&self, view: &ViewSpec) -> ViewLocation {
-        let moved = self.layout.on_right.contains(&view.id);
-        if moved && view.location == ViewLocation::Bottom {
-            ViewLocation::Right
-        } else {
-            view.location
-        }
-    }
-
-    /// The views of the bottom and the right dock, in display order.
+    /// The views of all docks, in the order they were registered with.
     pub(crate) fn panels(&self) -> impl Iterator<Item = &ViewSpec> {
-        (self.dockable_views.iter())
-            .filter(|view| matches!(view.location, ViewLocation::Bottom | ViewLocation::Right))
+        self.dockable_views.iter()
+    }
+
+    /// Tells that the user works in the dock at `location`.
+    pub fn use_dock(&mut self, location: ViewLocation) {
+        self.dock_in_use = Some(location);
+    }
+
+    /// The view that commands without the name of a panel act on: the front one
+    /// of the dock that was used last, or else of the first dock from the right.
+    pub(crate) fn current_panel(&self) -> Option<&ViewSpec> {
+        let docks = ViewLocation::DOCKS.into_iter().rev();
+        let view = (self.dock_in_use.into_iter().chain(docks))
+            .filter(|location| self.layout.is_visible(*location))
+            .find_map(|location| self.active_view(location))?;
+        self.dockable_view(view)
     }
 
     /// Whether `view` can be seen, or brought to the front with a click, in the
@@ -1860,31 +1947,21 @@ impl Shell {
     pub(crate) fn is_on_right(&self, view: &ViewSpec) -> bool {
         self.layout.right.visible
             && self.layout.has_tab(view)
-            && self.place_of(view) == ViewLocation::Right
+            && self.layout.place_of(view) == ViewLocation::Right
     }
 
     /// Brings `view`, one of [`Self::panels`], to the front of the right dock.
     pub(crate) fn show_on_right(&mut self, view: &ViewId) {
-        let Some(spec) = self.dockable_view(view) else {
-            return;
-        };
-        let place = self.place_of(spec);
-        let mut layout = self.layout.clone();
-        layout.set_tab(spec, true);
-        layout.right.visible = true;
-        if spec.location == ViewLocation::Bottom {
-            layout.on_right.insert(view.clone());
+        if self.dock_of(view) == Some(ViewLocation::Right) {
+            self.set_active_view(ViewLocation::Right, view.clone());
+            self.set_dock_visible(ViewLocation::Right, true);
+        } else {
+            self.move_view(view, ViewLocation::Right, None);
         }
-        let context = (self.active_view(place) == Some(view))
-            .then(|| self.view_contexts.remove(&place))
-            .flatten();
-        self.set_layout(layout);
-        self.set_active_view(ViewLocation::Right, view.clone());
-        self.set_view_context(ViewLocation::Right, context);
     }
 
-    /// Takes `view` out of the right dock. A view of the bottom dock returns to
-    /// its place among the tabs there; another one loses its tab.
+    /// Takes `view` out of the right dock. It returns to its place in the dock
+    /// it was registered for; one that has no other dock loses its tab.
     pub(crate) fn take_from_right(&mut self, view: &ViewId) {
         let Some(spec) = self.dockable_view(view) else {
             return;
@@ -1893,7 +1970,7 @@ impl Shell {
         if spec.location == ViewLocation::Right {
             layout.set_tab(spec, false);
         }
-        layout.on_right.remove(view);
+        layout.send_home(spec);
         self.set_layout(layout);
     }
 
@@ -1944,30 +2021,20 @@ impl Shell {
             }
         }
         self.trace.record("layout.changed", layout.to_string());
-        let moved = self.layout.on_right != layout.on_right || self.layout.tabs != layout.tabs;
+        let moved = !self.layout.has_same_tabs(&layout);
         self.layout = layout;
         if moved {
             self.settle_active_views();
         }
     }
 
-    /// Returns the docks to their state at the first launch: the default
-    /// layout, with the first tab of every dock in front, and one editor
-    /// group that holds the tabs of both.
-    pub(crate) fn reset_layout(&mut self) {
+    /// Puts `arrangement` on screen, with one editor group that holds the tabs
+    /// of both.
+    pub(crate) fn reset_layout(&mut self, arrangement: Arrangement) {
         if let Some(second) = self.groups.groups().get(1).map(|group| group.id()) {
             self.close_group(second);
         }
-        self.set_layout(DockLayout::default());
-        for location in ViewLocation::DOCKS {
-            let first = self
-                .docked_views(location)
-                .first()
-                .map(|view| view.id.clone());
-            if let Some(first) = first {
-                self.set_active_view(location, first);
-            }
-        }
+        self.arrange(arrangement);
     }
 
     /// Shows or hides the dock at `location`. Records `layout.changed` when

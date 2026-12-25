@@ -1,9 +1,10 @@
-//! The size and visibility of the docks, and the views the user put in the
-//! right one.
+//! The size and visibility of the docks, and which views they hold in which
+//! order.
 //!
-//! The layout is shell state: commands show and hide docks and move views to
-//! the right, the front end reports a resize once a drag ends, and the platform
-//! saves the layout with the rest of the session. Sizes are logical pixels.
+//! The layout is shell state: commands show and hide docks and move views, the
+//! front end reports a resize or a dropped tab once a drag ends, and the
+//! platform saves the layout with the rest of the session. Sizes are logical
+//! pixels.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -54,10 +55,18 @@ pub struct DockLayout {
     /// The right dock's size and visibility. Without views it is not shown.
     #[serde(default = "default_right")]
     pub right: DockState,
-    /// The views registered for the bottom dock that are in the right dock
-    /// instead. The view of a module that is not loaded is kept.
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub(crate) on_right: BTreeSet<ViewId>,
+    /// The docks of the views that the user moved out of their own one. The
+    /// view of a module that is not loaded is kept.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    moved: BTreeMap<ViewId, ViewLocation>,
+    /// The order the user gave the views of a dock. Views that are not named
+    /// follow in the order they were registered with.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    order: BTreeMap<ViewLocation, Vec<ViewId>>,
+    /// What a layout has instead of `moved` that was saved when views could be
+    /// moved to the right dock only.
+    #[serde(default, skip_serializing)]
+    on_right: BTreeSet<ViewId>,
     /// The views whose tab was opened (`true`) or closed (`false`) against
     /// what [`ViewSpec::on_demand`] says.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -92,6 +101,8 @@ impl Default for DockLayout {
                 visible: true,
             },
             right: default_right(),
+            moved: BTreeMap::new(),
+            order: BTreeMap::new(),
             on_right: BTreeSet::new(),
             tabs: BTreeMap::new(),
         }
@@ -100,9 +111,10 @@ impl Default for DockLayout {
 
 impl std::fmt::Display for DockLayout {
     /// The layout in one line, e.g. `left 300 shown, left-lower 240 hidden,
-    /// bottom 260 shown, right 320 shown`, followed by the views moved to the
-    /// right and the tabs that were opened and closed, e.g. `, output on the
-    /// right, tab projects.coverage opened`.
+    /// bottom 260 shown, right 320 shown`, followed by the views that were
+    /// moved, the docks whose tabs were arranged and the tabs that were opened
+    /// and closed, e.g. `, output in right, right arranged, tab
+    /// projects.coverage opened`.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let word = |dock: &DockState| if dock.visible { "shown" } else { "hidden" };
         write!(
@@ -117,8 +129,11 @@ impl std::fmt::Display for DockLayout {
             self.right.size,
             word(&self.right),
         )?;
-        for view in &self.on_right {
-            write!(formatter, ", {view} on the right")?;
+        for (view, place) in &self.moved {
+            write!(formatter, ", {view} in {}", place.as_str())?;
+        }
+        for place in self.order.keys() {
+            write!(formatter, ", {} arranged", place.as_str())?;
         }
         for (view, open) in &self.tabs {
             let state = if *open { "opened" } else { "closed" };
@@ -141,6 +156,62 @@ impl DockLayout {
         } else {
             self.tabs.remove(&view.id);
         }
+    }
+
+    /// The dock that holds `view`.
+    pub fn place_of(&self, view: &ViewSpec) -> ViewLocation {
+        match view.location {
+            ViewLocation::Dialog => ViewLocation::Dialog,
+            own => self.moved.get(&view.id).copied().unwrap_or(own),
+        }
+    }
+
+    /// Brings `views` of the dock at `location` into the order the user gave
+    /// them.
+    pub(crate) fn arrange(&self, location: ViewLocation, views: &mut [&ViewSpec]) {
+        if let Some(order) = self.order.get(&location) {
+            views.sort_by_key(|view| {
+                (order.iter().position(|id| *id == view.id)).unwrap_or(usize::MAX)
+            });
+        }
+    }
+
+    /// Puts `view` in the dock at `location`, whose views are in `order` then.
+    pub(crate) fn put(&mut self, view: &ViewSpec, location: ViewLocation, order: Vec<ViewId>) {
+        self.forget_place(&view.id);
+        if location != view.location {
+            self.moved.insert(view.id.clone(), location);
+        }
+        self.order.insert(location, order);
+    }
+
+    /// Shows the dock at `location` with a tab for `view`, in no particular
+    /// place.
+    pub(crate) fn open(&mut self, view: &ViewSpec, location: ViewLocation) {
+        self.forget_place(&view.id);
+        if location != view.location {
+            self.moved.insert(view.id.clone(), location);
+        }
+        self.set_tab(view, true);
+        self.set_visible(location, true);
+    }
+
+    /// Sends `view` back to the dock it was registered for.
+    pub(crate) fn send_home(&mut self, view: &ViewSpec) {
+        self.forget_place(&view.id);
+    }
+
+    fn forget_place(&mut self, view: &ViewId) {
+        self.moved.remove(view);
+        self.order.retain(|_, views| {
+            views.retain(|id| id != view);
+            !views.is_empty()
+        });
+    }
+
+    /// Whether `other` holds the same views in the same tabs and order.
+    pub(crate) fn has_same_tabs(&self, other: &Self) -> bool {
+        self.moved == other.moved && self.order == other.order && self.tabs == other.tabs
     }
 
     /// The size of the dock at `location`; `None` for a location that is not a
@@ -249,6 +320,10 @@ impl DockLayout {
             }
             layout.set_size(location, size);
         }
+        for view in std::mem::take(&mut layout.on_right) {
+            layout.moved.insert(view, ViewLocation::Right);
+        }
+        layout.moved.retain(|_, dock| *dock != ViewLocation::Dialog);
         Ok(layout)
     }
 }
@@ -258,6 +333,58 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    fn view(id: &'static str, location: ViewLocation) -> ViewSpec {
+        ViewSpec {
+            id: ViewId::literal(id),
+            title: id.to_owned(),
+            location,
+            opens_documents: false,
+            on_demand: false,
+            order: 0,
+            owner: crate::ModuleId::literal("test"),
+        }
+    }
+
+    #[test]
+    fn views_keep_the_dock_and_the_order_the_user_gave_them() {
+        let (bottom, right) = (ViewLocation::Bottom, ViewLocation::Right);
+        let views = ["a", "b", "c"].map(|id| view(id, bottom));
+        let [a, b, c] = &views;
+        let ids = |names: &[&'static str]| -> Vec<ViewId> {
+            names.iter().map(|name| ViewId::literal(name)).collect()
+        };
+        let mut layout = DockLayout::default();
+        layout.put(c, bottom, ids(&["c", "a"]));
+        let mut shown = vec![a, b, c];
+        layout.arrange(bottom, &mut shown);
+        assert_eq!(shown, [c, a, b], "a view without a place goes to the end");
+
+        layout.put(a, right, ids(&["a"]));
+        assert_eq!([a, b].map(|view| layout.place_of(view)), [right, bottom]);
+        assert_eq!(
+            layout.to_string().split_once("right 320 shown").unwrap().1,
+            ", a in right, bottom arranged, right arranged"
+        );
+        let saved = serde_json::to_value(&layout).unwrap();
+        assert_eq!(DockLayout::restore(&saved), Ok(layout.clone()));
+
+        layout.send_home(a);
+        layout.send_home(c);
+        assert_eq!(layout, DockLayout::default());
+        let dialog = view("d", ViewLocation::Dialog);
+        assert_eq!(layout.place_of(&dialog), ViewLocation::Dialog);
+    }
+
+    #[test]
+    fn a_layout_saved_before_views_could_go_anywhere_is_still_read() {
+        let mut saved = serde_json::to_value(DockLayout::default()).unwrap();
+        saved["on_right"] = json!(["a"]);
+        let layout = DockLayout::restore(&saved).unwrap();
+        let moved = view("a", ViewLocation::Bottom);
+        assert_eq!(layout.place_of(&moved), ViewLocation::Right);
+        assert!(!serde_json::to_string(&layout).unwrap().contains("on_right"));
+    }
 
     #[test]
     fn sizes_stay_between_the_limits() {
@@ -298,8 +425,6 @@ mod tests {
             layout.to_string(),
             "left 300 shown, left-lower 240 shown, bottom 260 hidden, right 320 shown"
         );
-        layout.on_right.insert(ViewId::literal("a"));
-        assert!(layout.to_string().ends_with("shown, a on the right"));
     }
 
     #[test]
@@ -340,7 +465,6 @@ mod tests {
         layout.set_size(ViewLocation::LeftLower, 150.);
         layout.set_visible(ViewLocation::LeftLower, false);
         layout.set_size(ViewLocation::Right, 345.);
-        layout.on_right.insert(ViewId::literal("a"));
         let saved = serde_json::to_value(&layout).unwrap();
         assert_eq!(DockLayout::restore(&saved), Ok(layout));
     }
