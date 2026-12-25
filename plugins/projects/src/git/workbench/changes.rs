@@ -1,5 +1,7 @@
 //! The Changes view: every file that differs from the last commit, with a
 //! checkbox that puts it into the next one, below the field for the message.
+//! The files of a review since an older commit follow, each with a checkbox
+//! that tells whether the user reviewed it.
 
 use retrowork_platform::{CommandDefinition, FocusTarget, RowAction};
 
@@ -12,6 +14,10 @@ use crate::git::{mutation, repository::FileStatus};
 /// The most files listed for one worktree. The checkbox of the worktree is
 /// about all of them.
 const MAX_FILES: usize = 500;
+
+/// The ids of the rows of a review start with this. The rest names the place
+/// as the id of a row above them does.
+const REVIEW: &str = "review/";
 
 /// A changed file of a worktree.
 pub(super) struct Change {
@@ -104,6 +110,11 @@ pub(super) fn change_row_id(root: &Path, path: &Path) -> String {
 /// The worktree of a row, and the file if it is the row of one. The file may
 /// be unchanged by now.
 pub(super) fn row_place(id: &str) -> Option<(PathBuf, Option<PathBuf>)> {
+    change_place(id.strip_prefix(REVIEW).unwrap_or(id))
+}
+
+/// The same for a row that stands for uncommitted changes.
+fn change_place(id: &str) -> Option<(PathBuf, Option<PathBuf>)> {
     if let Some(root) = id.strip_prefix("repo:") {
         return Some((navigation::file_id_path(root)?.into_owned(), None));
     }
@@ -136,9 +147,9 @@ fn failed_row(root: &Path, error: &str) -> TreeNode {
 }
 
 impl Repositories {
-    /// The changed files that a row stands for.
+    /// The uncommitted changes that a row stands for.
     fn changes(&self, id: &str) -> Vec<Change> {
-        let Some((root, path)) = row_place(id) else {
+        let Some((root, path)) = change_place(id) else {
             return Vec::new();
         };
         let Some(Ok(status)) = self.worktrees.get(&root) else {
@@ -154,9 +165,9 @@ impl Repositories {
             .collect()
     }
 
-    /// The changed file of a row.
+    /// The uncommitted change of a row.
     pub(super) fn change(&self, id: &str) -> Option<Change> {
-        let (root, path) = row_place(id)?;
+        let (root, path) = change_place(id)?;
         let path = path?;
         let status = (self.worktrees.get(&root)?.as_ref().ok()?.files).get(&path)?;
         status.change()?;
@@ -184,15 +195,28 @@ impl ViewProvider for Git {
     fn content(&self, _: &Shell) -> ViewContent {
         let repos = self.repositories.borrow();
         let selection = self.selection.borrow();
-        let worktrees = repos.worktrees.iter().map(|(root, status)| match status {
-            Ok(status) => self.worktree_row(root, status, &repos, &selection),
-            Err(error) => failed_row(root, error),
-        });
+        let reviews = self.reviews.list();
+        let reviewed = |shown: &dyn Fn(&PathBuf) -> bool| -> Vec<_> {
+            (reviews.iter().filter(|review| shown(&review.root)))
+                .filter_map(|review| self.review_row(review, &repos, &selection))
+                .collect()
+        };
+        let mut roots = Vec::new();
+        for (root, status) in &repos.worktrees {
+            roots.push(match status {
+                Ok(status) => self.worktree_row(root, status, &repos, &selection),
+                Err(error) => failed_row(root, error),
+            });
+            roots.extend(reviewed(&|review| review == root));
+        }
+        // The project of a review may be closed.
+        roots.extend(reviewed(&|review| !repos.worktrees.contains_key(review)));
         let failed = (repos.projects.iter())
             .filter_map(|(project, result)| Some(failed_row(project, result.as_ref().err()?)));
+        roots.extend(failed);
         let (selected, follows) = (selection.follow).shown(VIEW, selection.selected.as_deref());
         ViewContent::Tree(TreeModel {
-            roots: worktrees.chain(failed).collect(),
+            roots,
             selected,
             follows,
             input: self.commit_input(),
@@ -209,6 +233,12 @@ impl ViewProvider for Git {
             ViewEvent::InputSubmitted(text) => return self.commit(false, &text, cx),
             ViewEvent::InputAction { action, text } => {
                 return self.commit(action == "amend", &text, cx);
+            }
+            ViewEvent::TreeCheck(id) if id.starts_with(REVIEW) => {
+                if let Some((root, Some(file))) = row_place(&id) {
+                    self.toggle_reviewed(&root, &file, cx);
+                }
+                id
             }
             ViewEvent::TreeCheck(id) => {
                 let changes = self.repositories.borrow().changes(&id);
@@ -348,6 +378,41 @@ impl Git {
         }
     }
 
+    /// The row of a review that marks what the user reviewed since an older
+    /// commit, with the files that it shows below.
+    fn review_row(
+        &self,
+        review: &review::Review,
+        repos: &Repositories,
+        selection: &ChangesSelection,
+    ) -> Option<TreeNode> {
+        let (root, model) = (&*review.root, review.marked()?);
+        let (reviewed, count) = model.progress?;
+        let id = format!("{REVIEW}{}", worktree_row_id(root));
+        let generated = repos.generated(root, &self.workspace.open_projects());
+        let rows = (model.files.iter()).filter_map(|file| {
+            let path = navigation::file_id_path(&file.id)?;
+            let row = file_row(
+                format!("{REVIEW}{}", change_row_id(root, &path)),
+                &path,
+                file.old_path.as_deref().map(Path::new),
+                review::kind_of(file.change),
+                review.reviewed(file),
+            );
+            Some(row.of_kind(navigation::file_kind(&generated, &path)))
+        });
+        Some(TreeNode {
+            detail: Some(format!("{reviewed} of {count} reviewed")),
+            ..TreeNode::folder(
+                id.clone(),
+                format!("Since {}", model.bases[model.base].label),
+                !selection.collapsed.contains(&id),
+                rows.collect(),
+            )
+            .of_kind(RowKind::Review)
+        })
+    }
+
     pub(super) fn shown_state(&self, change: &Change) -> Staged {
         (self.wishes.borrow()).shown(&change.root, &change.path, &change.status)
     }
@@ -483,10 +548,17 @@ impl Git {
         if selection.follow.update(shell, &[VIEW]).is_none() {
             return;
         }
-        let place = (selection.follow.path()).and_then(|path| self.listed_change(path));
-        selection.follow.row = place.map(|(root, path)| {
-            selection.collapsed.remove(&worktree_row_id(&root));
-            change_row_id(&root, &path)
+        let rows = selection.follow.path().and_then(|file| {
+            // The user is in one of the lists when a review is in front.
+            let (list, (root, path)) = (self.reviewed_file(shell, file))
+                .map(|place| (REVIEW, place))
+                .or_else(|| Some(("", self.listed_change(file)?)))?;
+            let above = format!("{list}{}", worktree_row_id(&root));
+            Some((above, format!("{list}{}", change_row_id(&root, &path))))
+        });
+        selection.follow.row = rows.map(|(above, row)| {
+            selection.collapsed.remove(&above);
+            row
         });
     }
 
@@ -512,10 +584,29 @@ impl Git {
     }
 }
 
-/// The row of a changed file: its name first and then its folder.
+/// The row of a file with uncommitted changes.
 fn change_row(root: &Path, path: &Path, file: &FileStatus, kind: Kind, staged: Staged) -> TreeNode {
+    TreeNode {
+        actions: vec![RowAction {
+            command: CommandId::literal("git.discard-file"),
+            args: None,
+            icon: "undo-2",
+            title: "Discard Changes",
+        }],
+        ..file_row(
+            change_row_id(root, path),
+            path,
+            file.renamed_from.as_deref(),
+            kind,
+            staged,
+        )
+    }
+}
+
+/// The row of a changed file: its name first and then its folder, or the path
+/// it had before.
+fn file_row(id: String, path: &Path, from: Option<&Path>, kind: Kind, check: Staged) -> TreeNode {
     let name = path.file_name().unwrap_or(path.as_os_str());
-    let from = file.renamed_from.as_ref();
     let folder = path
         .parent()
         .filter(|folder| !folder.as_os_str().is_empty());
@@ -531,15 +622,9 @@ fn change_row(root: &Path, path: &Path, file: &FileStatus, kind: Kind, staged: S
         detail,
         title: Some(title),
         mark: Some(kind.mark()),
-        check: Some(staged),
-        actions: vec![RowAction {
-            command: CommandId::literal("git.discard-file"),
-            args: None,
-            icon: "undo-2",
-            title: "Discard Changes",
-        }],
+        check: Some(check),
         previews: true,
-        ..TreeNode::leaf(change_row_id(root, path), name.to_string_lossy())
+        ..TreeNode::leaf(id, name.to_string_lossy())
     }
 }
 

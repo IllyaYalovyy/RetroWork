@@ -408,7 +408,7 @@ impl Workbench {
         let heading = depth == 0
             && matches!(
                 node.kind,
-                Some(RowKind::Project { .. } | RowKind::Repository)
+                Some(RowKind::Project { .. } | RowKind::Repository | RowKind::Review)
             );
         div()
             .flex_1()

@@ -220,6 +220,17 @@ impl Workbench {
         let Some(review) = self.reviews.get_mut(&key) else {
             return;
         };
+        let goes = matches!(
+            command,
+            ReviewCommand::NextChange
+                | ReviewCommand::PreviousChange
+                | ReviewCommand::NextFile
+                | ReviewCommand::PreviousFile
+        );
+        if goes && !review.focus.contains_focused(window, cx) {
+            // The keyboard was elsewhere, such as in the list of files.
+            review.focus.focus(window, cx);
+        }
         match command {
             ReviewCommand::NextChange | ReviewCommand::PreviousChange => {
                 let forward = command == ReviewCommand::NextChange;

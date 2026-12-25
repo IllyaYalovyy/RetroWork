@@ -102,7 +102,8 @@ closed may require a new measurement.
   what the user reviewed. They are kept for each branch by the text that was
   seen, so they outlast restarts, amended commits and rebases, and later edits
   are open again. Reviewed files collapse, and all that was reviewed can be
-  hidden.
+  hidden. Changes lists the files of such a comparison below the uncommitted
+  ones, with check boxes for the same marks.
 - The review tells why it cannot show a file: binary or non-UTF-8 content, an
   external filter, a link or submodule, or a size beyond its limits. It names
   the old path of a staged rename.

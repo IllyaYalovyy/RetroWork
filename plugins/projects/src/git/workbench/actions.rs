@@ -325,7 +325,7 @@ impl Git {
         let change = (selection.follow)
             .highlighted(selection.selected.as_deref())
             .and_then(|row| self.repositories.borrow().change(row))
-            .ok_or_else(|| CommandError::failed("Select a change first"))?;
+            .ok_or_else(|| CommandError::failed("Select an uncommitted change first"))?;
         match (action, self.shown_state(&change)) {
             (Action::Stage, Staged::Yes) => Err(CommandError::failed("The file is staged already")),
             (Action::Unstage, Staged::No) => Err(CommandError::failed("The file is not staged")),

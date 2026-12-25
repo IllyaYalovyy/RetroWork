@@ -190,6 +190,8 @@ pub enum RowKind {
     File,
     /// A Git worktree.
     Repository,
+    /// The files under review.
+    Review,
     /// A text search match.
     Match,
     /// A name that a program declares.

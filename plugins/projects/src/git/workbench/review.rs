@@ -266,7 +266,7 @@ impl State {
 
 /// An open review of one worktree. It lives as long as its document.
 pub(super) struct Review {
-    root: PathBuf,
+    pub(super) root: PathBuf,
     state: RefCell<State>,
 }
 
@@ -315,6 +315,21 @@ impl Review {
             }
         }
         (files, unsaved)
+    }
+
+    /// What the review shows, if its check marks tell what the user reviewed.
+    pub(super) fn marked(&self) -> Option<Rc<ReviewModel>> {
+        let model = &self.state.borrow().model;
+        (model.boxes == Boxes::Review).then(|| Rc::clone(model))
+    }
+
+    /// How much of a listed file the user reviewed, which never includes
+    /// unsaved edits.
+    pub(super) fn reviewed(&self, file: &ReviewFile) -> Staged {
+        match file.state {
+            Staged::Yes if self.state.borrow().unsaved.contains(&file.id) => Staged::Partly,
+            state => state,
+        }
     }
 
     /// Whether a checked change is one that the next commit has.
@@ -479,7 +494,7 @@ pub(super) struct Reviews {
 }
 
 impl Reviews {
-    fn list(&self) -> Vec<Rc<Review>> {
+    pub(super) fn list(&self) -> Vec<Rc<Review>> {
         let mut open = self.open.borrow_mut();
         open.retain(|review| review.strong_count() > 0);
         open.iter().filter_map(Weak::upgrade).collect()
@@ -579,18 +594,43 @@ impl Git {
         }
     }
 
+    /// The review whose document is in front.
+    fn front_review(&self, shell: &Shell) -> Option<Rc<Review>> {
+        let front = (shell.front_document()).filter(|front| front.kind.as_str() == KIND)?;
+        self.review_of(Path::new(&front.resource))
+    }
+
     /// Goes to `file` when the review of its worktree is in front.
     pub(super) fn show_in_front_review(&self, shell: &Shell, root: &Path, file: &Path) {
-        let front = shell.front_document();
-        if front
-            .is_some_and(|front| front.kind.as_str() == KIND && Path::new(&front.resource) == root)
+        if let Some(review) = self.front_review(shell)
+            && review.root == root
         {
-            for review in self.reviews.list() {
-                if review.root == root {
-                    review.show(navigation::file_id(file), None);
-                }
-            }
+            review.show(navigation::file_id(file), None);
         }
+    }
+
+    /// The worktree and relative path of `file` if the review in front marks
+    /// what was reviewed of it.
+    pub(super) fn reviewed_file(&self, shell: &Shell, file: &Path) -> Option<(PathBuf, PathBuf)> {
+        let review = self.front_review(shell)?;
+        let path = file.strip_prefix(&review.root).ok()?;
+        let id = navigation::file_id(path);
+        (review.marked()?.files.iter().any(|file| file.id == id))
+            .then(|| (review.root.clone(), path.to_owned()))
+    }
+
+    /// Marks all changes of a file as reviewed, or takes the marks if it was
+    /// reviewed as a whole.
+    pub(super) fn toggle_reviewed(&self, root: &Path, file: &Path, cx: &mut CommandContext<'_>) {
+        let review = self.review_of(root).filter(|review| !review.stages());
+        let Some((review, file)) = review.and_then(|review| {
+            let file = review.file(&navigation::file_id(file))?;
+            Some((review, file))
+        }) else {
+            return;
+        };
+        let reviewed = review.reviewed(&file) != Staged::Yes;
+        self.mark(&review, &file, None, reviewed, cx);
     }
 
     /// Takes note that changes of a worktree were committed, staged or
@@ -909,13 +949,7 @@ impl Git {
         let base = review.state.borrow().base.clone();
         let staged = base == Base::Commit && file.state != Staged::No;
         let mut target = target(review, file, false)?;
-        target.kind = match file.change {
-            FileChange::Added => Kind::Added,
-            FileChange::Deleted => Kind::Deleted,
-            FileChange::Modified => Kind::Modified,
-            FileChange::Conflicted => Kind::Conflicted,
-            FileChange::Renamed => Kind::Renamed,
-        };
+        target.kind = kind_of(file.change);
         let document = open_document(cx.shell, &file.file);
         let session = document.and_then(|document| document.provider.session());
         let (Kind::Modified, Some(session), Some(text)) = (target.kind, session, &file.base) else {
@@ -966,6 +1000,17 @@ pub(super) fn save_exactly(path: &Path, cx: &mut CommandContext<'_>) -> Result<b
 
 fn no_worktree() -> CommandError {
     CommandError::failed("Open a project inside a Git worktree")
+}
+
+/// The same change as the rows of Changes tell it.
+pub(super) fn kind_of(change: FileChange) -> Kind {
+    match change {
+        FileChange::Added => Kind::Added,
+        FileChange::Deleted => Kind::Deleted,
+        FileChange::Modified => Kind::Modified,
+        FileChange::Conflicted => Kind::Conflicted,
+        FileChange::Renamed => Kind::Renamed,
+    }
 }
 
 /// The kind of the marks beside changed lines of a source.
@@ -1024,7 +1069,7 @@ mod tests {
     };
 
     use super::{
-        super::tests::{await_git, platform},
+        super::tests::{await_git, changes_rows, platform, send},
         *,
     };
     use crate::git::repository::tests::{git, init};
@@ -1485,6 +1530,63 @@ mod tests {
         let model = review.model();
         assert_eq!((base(&model), model.boxes), ("Last commit", Boxes::Stage));
         assert_eq!(paths(&model), ["list.txt"]);
+    }
+
+    #[test]
+    fn the_files_of_a_branch_are_listed_with_their_marks() {
+        let mut review = Fixture::new(&[("list.txt", "old\n"), ("note.txt", "old\n")], |root| {
+            branch(root, &[("list.txt", "new\n"), ("note.txt", "new\n")]);
+        });
+        review.wait(|model| model.files.len() == 2);
+        review.platform.shell_mut().show_view(ViewId::literal(VIEW));
+        let rows = |review: &Fixture| -> Vec<_> {
+            let tree = changes_rows(&review.platform);
+            let row = |row: &TreeNode| (row.label.clone(), row.detail.clone(), row.check);
+            tree.visible().iter().map(|(_, node)| row(node)).collect()
+        };
+        let all = |detail: &str| ("Since main".to_owned(), Some(detail.to_owned()), None);
+        let file = |name: &str, check| (name.to_owned(), None, Some(check));
+        assert_eq!(
+            rows(&review),
+            [
+                all("0 of 2 reviewed"),
+                file("list.txt", Staged::No),
+                file("note.txt", Staged::No),
+            ]
+        );
+
+        // A checkbox marks the file in the review, and takes the marks again.
+        let row = |review: &Fixture, name: &str| {
+            let tree = changes_rows(&review.platform);
+            let row = (tree.visible().iter())
+                .find_map(|(_, row)| (row.label == name).then(|| row.id.clone()));
+            row.unwrap()
+        };
+        let note = row(&review, "note.txt");
+        send(&mut review.platform, ViewEvent::TreeCheck(note.clone())).unwrap();
+        assert_eq!(review.file("note.txt").state, Staged::Yes);
+        assert_eq!(rows(&review)[0], all("1 of 2 reviewed"));
+        send(&mut review.platform, ViewEvent::TreeCheck(note.clone())).unwrap();
+        assert_eq!(review.file("note.txt").state, Staged::No);
+
+        // The review goes to the file of a row, and the list to that of the
+        // user. It is not a change that could be staged.
+        send(&mut review.platform, ViewEvent::TreeSelect(note)).unwrap();
+        let shown = review.model().reveal.clone().unwrap().file;
+        assert_eq!(shown, review.file("note.txt").id);
+        let session = review.enter("list.txt");
+        let selected = changes_rows(&review.platform).selected;
+        assert_eq!(selected, Some(row(&review, "list.txt")));
+        let stage = CommandId::literal("git.stage-file");
+        assert!(review.platform.execute(&stage, None).is_err());
+
+        // Unsaved edits are new, also in a file that was reviewed.
+        let list = selected.unwrap();
+        send(&mut review.platform, ViewEvent::TreeCheck(list.clone())).unwrap();
+        assert_eq!(rows(&review)[1], file("list.txt", Staged::Yes));
+        session.edit("newer\n".into());
+        send(&mut review.platform, ViewEvent::TreeSelect(list)).unwrap();
+        assert_eq!(rows(&review)[1], file("list.txt", Staged::Partly));
     }
 
     #[test]

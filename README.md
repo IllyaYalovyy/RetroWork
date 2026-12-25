@@ -239,10 +239,11 @@ message. It also takes a revision such as `HEAD~3`.
 A check mark means there that you reviewed a change, and nothing is staged.
 Ctrl+Alt+A sets it at the caret and goes on to the next change that you have
 not reviewed. A file collapses once all of it is reviewed. The toolbar counts
-these files, and its eye button hides everything that you reviewed. The marks
-remember the text that you saw, for each branch. They are still there after a
-restart, an amended commit or a rebase, and a line that changes later is open
-again.
+these files, and its eye button hides everything that you reviewed. The files
+are listed with the same marks in Changes, below those that you can commit.
+The marks remember the text that you saw, for each branch. They are still
+there after a restart, an amended commit or a rebase, and a line that changes
+later is open again.
 
 Enter a message above the list and choose Commit, or press Ctrl+Enter. Git >
 Commit… (Ctrl+K) goes to the message from anywhere. Enter starts another line. A file is saved when you check it. Git makes the commit

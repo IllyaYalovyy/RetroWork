@@ -259,6 +259,13 @@ fn a_branch_is_reviewed_until_nothing_is_left(cx: &mut TestAppContext) {
     ui.expect_text("doc.review.base", "main").unwrap();
     ui.expect_text("doc.review.summary", "0 of 3 files reviewed, +62 −3")
         .unwrap();
+    ui.press("ctrl-alt-g").unwrap();
+    let place = format!("file:{}", root.display());
+    let listed = |file: &str| {
+        let length = place.len();
+        format!("view.git.changes.node.review/change:{length}:{place}:file:{file}.check")
+    };
+    ui.expect_text(&listed("list.txt"), "off").unwrap();
 
     // One change with a shortcut, which goes on to the next one, and that with
     // a click. The file is out of the way then.
@@ -271,6 +278,7 @@ fn a_branch_is_reviewed_until_nothing_is_left(cx: &mut TestAppContext) {
     ui.press("ctrl-alt-a").unwrap();
     ui.expect_text(&id(".change.1.stage"), "reviewed").unwrap();
     ui.expect_text(&id(".stage"), "partly reviewed").unwrap();
+    ui.expect_text(&listed("list.txt"), "partly").unwrap();
     ui.expect_text("doc.review.place", "3 of 4 changes")
         .unwrap();
     ui.click(&id(".change.2.stage")).unwrap();
@@ -302,7 +310,8 @@ fn a_branch_is_reviewed_until_nothing_is_left(cx: &mut TestAppContext) {
         .unwrap();
     ui.press("ctrl-alt-a").unwrap();
     ui.expect_absent(other).unwrap();
-    ui.click(&format!("{added}.stage")).unwrap();
+    ui.expect_absent(&listed("other.txt")).unwrap();
+    ui.click(&listed("added.txt")).unwrap();
     ui.expect_text("doc.review.summary", "3 of 3 files reviewed, +0 −0")
         .unwrap();
     ui.click("doc.review.reviewed").unwrap();
