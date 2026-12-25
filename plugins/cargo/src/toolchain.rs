@@ -491,6 +491,14 @@ fn inspect_on_path(
     (toolchain, version)
 }
 
+/// The source of the standard library that `command` compiles with, if the
+/// toolchain it is pinned to has the `rust-src` component.
+pub(super) fn library_source(command: &ProcessSpec) -> Option<PathBuf> {
+    let sysroot = command.path_tools.get("rustc")?.parent()?.parent()?;
+    let library = sysroot.join(RUST_SOURCE);
+    (library.is_dir()).then(|| retrowork_platform::document_file::identity(&library))
+}
+
 pub(super) fn check_cargo(
     root: &Path,
     query: &mut Query<'_>,

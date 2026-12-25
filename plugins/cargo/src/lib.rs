@@ -684,6 +684,7 @@ impl ProjectProvider for CargoProvider {
         mut invocation: ProcessSpec,
         query: &mut dyn FnMut(&ProcessSpec) -> Result<Captured, String>,
     ) {
+        let library = toolchain::library_source(&invocation);
         let caches = cargo_home(|name| {
             invocation
                 .env
@@ -712,10 +713,15 @@ impl ProjectProvider for CargoProvider {
         } else {
             Err("Cargo.lock is missing. Create it with Cargo, then reload to see resolved dependencies.".into())
         };
-        if let Err(reason) = result
-            && let Some(workspace) = &mut project.workspace
-        {
-            workspace.warning = Some(reason);
+        if let Some(workspace) = &mut project.workspace {
+            if let Err(reason) = result {
+                workspace.warning = Some(reason);
+            }
+            // Names lead there from every package.
+            if let Some(library) = library {
+                workspace.cache_roots.insert(library.clone());
+                (workspace.source_roots).insert(library, "Rust standard library".into());
+            }
         }
     }
 
