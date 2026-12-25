@@ -170,6 +170,20 @@ impl Workbench {
             .clone()
     }
 
+    /// The table or tree that has the keyboard and keeps it when a document
+    /// opens or its caret moves.
+    pub(in crate::workbench) fn list_with_keyboard(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> Option<FocusHandle> {
+        self.focused_component_table(window, cx).or_else(|| {
+            let mut trees = self.tree_focus.values();
+            let focused = trees.find(|tree| tree.is_focused(window))?;
+            self.tree_keeps_keyboard.then(|| focused.clone())
+        })
+    }
+
     fn tree_row(
         &self,
         tree: &Rc<Tree>,

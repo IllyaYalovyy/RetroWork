@@ -852,9 +852,7 @@ impl Workbench {
             // In a review the keyboard went to the new document already.
             if self.path_prompt.is_none()
                 && !self.review_focused(window, cx)
-                && self.focused_component_table(window, cx).is_none()
-                && !(self.tree_keeps_keyboard
-                    && (self.tree_focus.values()).any(|tree| tree.is_focused(window)))
+                && self.list_with_keyboard(window, cx).is_none()
             {
                 // The previous document's focused control may disappear in the next layout.
                 self.focus.focus(window, cx);

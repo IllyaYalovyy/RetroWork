@@ -405,7 +405,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> SyncedSource {
         let (place, id) = (view.place, view.document);
-        let table_focus = self.focused_component_table(window, cx);
+        let list_focus = self.list_with_keyboard(window, cx);
         let live = (self.source_editors.get(&id)).is_none_or(|editor| editor.place == place);
         let mut copied = None;
         if live && !self.source_editors.contains_key(&id) {
@@ -499,9 +499,9 @@ impl Workbench {
                     editor.reveal_caret(model.style.font_size, cx);
                 }
                 // Revealing the source moves the caret and focuses the editor
-                // of the group with the focus. A focused table must keep
+                // of the group with the focus. A table or tree must keep
                 // receiving navigation keys.
-                if let Some(focus) = table_focus {
+                if let Some(focus) = list_focus {
                     focus.focus(window, cx);
                 }
             }
