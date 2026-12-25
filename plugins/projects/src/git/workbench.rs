@@ -5,6 +5,7 @@ mod affected;
 mod blame;
 mod changes;
 mod compare;
+mod order;
 mod repeat;
 mod review;
 mod sync;
@@ -507,7 +508,8 @@ fn run(request: Arc<Mutex<Request>>, wake: Receiver<()>, inbox: &Inbox, marks: &
     let mut next_poll = Instant::now();
     let mut readers: BTreeMap<PathBuf, (Reader, Option<ReviewResult>)> = BTreeMap::new();
     loop {
-        let wait = if last.projects.is_empty() && last.source.is_none() {
+        let is_idle = last.projects.is_empty() && last.reviews.is_empty() && last.source.is_none();
+        let wait = if is_idle {
             wake.recv().map_err(|_| RecvTimeoutError::Disconnected)
         } else {
             wake.recv_timeout(next_poll.saturating_duration_since(Instant::now()))

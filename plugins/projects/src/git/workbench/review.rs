@@ -19,6 +19,7 @@ use retrowork_platform::{
 use super::{
     affected,
     compare::{self, CHOOSE},
+    order::ReadingOrder,
     trials::{self, Trying},
     uses::Uses,
     *,
@@ -143,6 +144,7 @@ struct State {
     /// elsewhere. It does not stay listed without changes.
     done: Option<String>,
     uses: Option<Uses>,
+    order: ReadingOrder,
     coverage: Coverage,
     /// What the tests say without single changes, by file.
     tried: BTreeMap<PathBuf, Arc<TriedChanges>>,
@@ -177,6 +179,7 @@ impl State {
                 self.show_since(since, snapshot, &mut model);
             }
         }
+        self.order.sort(&mut model.files, |file| &file.file);
         for file in &mut model.files {
             let measured = self.coverage.of(&file.file).map(Arc::clone);
             let tried = self.tried.get(&file.file).map(Arc::clone);
@@ -998,7 +1001,13 @@ impl Git {
             keep.extend((state.uses.iter()).flat_map(Uses::paths).cloned());
             let style = style.clone().unwrap_or_else(|| state.style.clone());
             let coverage = self.workspace.coverage_in(&review.root);
-            if state.unsaved != unsaved || state.style != style || state.coverage != coverage {
+            let project = self.workspace.project_near(&review.root);
+            let reordered = state.order.follow(project.as_ref());
+            if reordered
+                || state.unsaved != unsaved
+                || state.style != style
+                || state.coverage != coverage
+            {
                 (state.unsaved, state.style, state.coverage) = (unsaved, style, coverage);
                 state.refresh();
             }

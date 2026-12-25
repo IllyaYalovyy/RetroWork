@@ -152,6 +152,26 @@ impl Project {
         users
     }
 
+    /// How many units are below each unit, one built on the other. What only
+    /// tests need does not count.
+    pub(crate) fn levels(&self) -> BTreeMap<String, usize> {
+        let users = self.users();
+        let mut levels = BTreeMap::<&str, usize>::new();
+        // A chain has at most all units.
+        for _ in &self.units {
+            for (unit, users) in &users {
+                let above = levels.get(unit).map_or(1, |level| level + 1);
+                for (user, _) in users.iter().filter(|(_, only_tests)| !only_tests) {
+                    let level = levels.entry(*user).or_default();
+                    *level = above.max(*level);
+                }
+            }
+        }
+        (levels.into_iter())
+            .map(|(unit, level)| (unit.to_owned(), level))
+            .collect()
+    }
+
     /// The units whose tests can run the code in `files`: those that hold one
     /// of the files, and those that are built with such a unit. The tests of a
     /// unit, and what only they need, do not get into other units.
@@ -962,6 +982,10 @@ mod tests {
         assert_eq!(tested("/work/checks/src/lib.rs"), "checks tool");
         assert_eq!(tested("/work/core/extra/lib.rs"), "core/extra");
         assert_eq!(tested("/work/README"), "");
+        assert_eq!(
+            project.levels(),
+            [("app".to_owned(), 1), ("tool".to_owned(), 1)].into()
+        );
 
         let mut unit = project.units[2].clone();
         let target = |id: &str| Scope::Target {

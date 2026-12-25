@@ -648,6 +648,13 @@ impl ProjectWorkspace {
         Some(state.session_with(file)?.project()?.root.clone())
     }
 
+    /// The project that the user works on in the folder `root`.
+    pub(crate) fn project_near(&self, root: &Path) -> Option<Arc<Project>> {
+        let state = self.state.borrow();
+        let open = state.session_near(root)?.current.as_ref()?;
+        Some(Arc::clone(&open.project))
+    }
+
     /// Every open project, oldest first, with the paths it declares as
     /// generated. Cheap enough to call on every render.
     pub fn open_projects(&self) -> Vec<OpenProject> {

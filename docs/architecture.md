@@ -177,6 +177,11 @@ the text, caret and selection stay those of the file. Each edit is compared
 again before the next frame, which the size limit of a text keeps short. The
 rows above the caret keep their place.
 
+The plugin puts the files in the order to read them (`git/workbench/order.rs`).
+The dependencies between the units of the project tell which code comes first.
+Until the project is known, the files are listed by their paths. The front end
+keeps the text in view where it is when the order changes.
+
 Changes that make the same edit fold into the first of them. `edits` compares
 the words of each change and gives the text that goes and the text that comes,
 without the words around them. Two edits are the same if these texts agree in

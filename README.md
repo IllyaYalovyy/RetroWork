@@ -248,6 +248,10 @@ An undone change is an edit, so Ctrl+Z brings it back. Staging saves the file
 first, exactly as it is. Discarding a new file deletes it and asks before.
 The arrow at the end of a row in Changes discards the file as a whole.
 
+The files come in the order to read them. A package is listed before those that
+are built with it, then come the tests, then what is not built, such as
+documents, and at last lock files.
+
 When three or more changes make the same edit, such as a new name, the review
 shows the first one with their number beside it, for example **×12**. The
 others are in rows that tell what they do, and a click shows them. Staging the
