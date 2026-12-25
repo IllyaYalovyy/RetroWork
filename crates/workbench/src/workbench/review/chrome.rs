@@ -14,7 +14,7 @@ use gpui::{
 };
 use retrowork_platform::{
     changes::{Block, Staged},
-    review::{FileChange, ReviewCommand},
+    review::{Boxes, FileChange, ReviewBase, ReviewCommand},
 };
 
 use super::{
@@ -29,6 +29,8 @@ const TOOLBAR: f32 = 30.;
 const NARROW: f32 = 620.;
 /// Width of the marks beside the scrollbar.
 const MARK: f32 = 4.;
+/// The most of the name or of the description of a compared text.
+const MAX_BASE: f32 = 340.;
 
 /// The letter and the colour that stand for what happened to a file.
 fn badge(change: FileChange) -> (&'static str, Tone) {
@@ -104,12 +106,11 @@ impl Workbench {
         let split = review.sides() == Sides::Split;
         let any_open = review.files.values().any(|file| !file.collapsed);
         let key = drawn.key;
-        let summary = format!(
-            "{}, +{} −{}",
-            counted(model.files.len(), "file"),
-            total.0,
-            total.1
-        );
+        let files = match model.progress {
+            Some((done, count)) => format!("{done} of {} reviewed", counted(count, "file")),
+            None => counted(model.files.len(), "file"),
+        };
+        let summary = format!("{files}, +{} −{}", total.0, total.1);
         let narrow = drawn.width < NARROW;
         let place = review.place();
         let position = place.map(|(change, count)| match change {
@@ -136,7 +137,7 @@ impl Workbench {
                     .flex()
                     .flex_none()
                     .gap_2()
-                    .child(counted(model.files.len(), "file"))
+                    .child(files)
                     .child(counts(total))
                     .child(
                         Probe::new(format!("{}.summary", drawn.prefix), Role::Text, summary)
@@ -182,6 +183,17 @@ impl Workbench {
                 cx,
             ))
             .child(div().flex_none().w(px(1.)).h(px(16.)).bg(border()))
+            .children((model.boxes == Boxes::Review).then(|| {
+                let (icon, tip) = if model.hides_reviewed {
+                    (IconName::Eye, "Show what you reviewed")
+                } else {
+                    (IconName::EyeOff, "Hide what you reviewed")
+                };
+                let id = format!("{}.reviewed", drawn.prefix);
+                self.icon_button(id, icon, tip, cx, move |this, window, cx| {
+                    this.review_command_in(key, ReviewCommand::ToggleReviewed, window, cx);
+                })
+            }))
             .child(self.review_command(
                 drawn,
                 "sides",
@@ -231,8 +243,10 @@ impl Workbench {
     /// The choice of what the files are compared with.
     fn review_bases(&self, drawn: &Drawn, cx: &mut Context<Self>) -> Option<AnyElement> {
         let bases = &drawn.model.bases;
-        let chosen = bases.get(drawn.model.base)?.label.clone();
+        let ReviewBase { label, detail, .. } = bases.get(drawn.model.base)?.clone();
+        let chosen = label;
         let id = format!("{}.base", drawn.prefix);
+        let tip = format!("{detail}\nShows staged, saved and unsaved changes since then");
         let target = ViewTarget::Document(drawn.key.1);
         let (owner, frame) = (cx.weak_entity(), Rc::clone(&self.frame));
         let (bases, base, control) = (bases.clone(), drawn.model.base, id.clone());
@@ -244,22 +258,44 @@ impl Workbench {
         let button = Button::new(eid(id.clone()))
             .xsmall()
             .ghost()
-            .child(div().child(label))
+            .child(div().max_w(px(MAX_BASE)).truncate().child(label))
+            .tooltip(tip)
             .dropdown_caret(true)
             .disabled(bases.len() < 2)
             .dropdown_menu(move |menu, _, _| {
                 (bases.iter().enumerate()).fold(menu, |menu, (index, choice)| {
                     let item = format!("{control}.{}", choice.id);
                     let (label, frame) = (choice.label.clone(), Rc::clone(&frame));
+                    let detail = choice.detail.clone();
                     let (owner, target) = (owner.clone(), target.clone());
                     let (id, control) = (choice.id.clone(), control.clone());
                     menu.item(
                         PopupMenuItem::element(move |_, _| {
-                            div().relative().child(label.clone()).child(
-                                Probe::new(item.clone(), Role::MenuItem, label.clone())
-                                    .selected(index == base)
-                                    .element(&frame),
-                            )
+                            div()
+                                .relative()
+                                .flex()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .max_w(px(MAX_BASE))
+                                        .truncate()
+                                        .child(label.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .max_w(px(MAX_BASE))
+                                        .truncate()
+                                        .text_color(text_muted())
+                                        .child(detail.clone()),
+                                )
+                                .child(
+                                    Probe::new(item.clone(), Role::MenuItem, label.clone())
+                                        .value(detail.clone())
+                                        .selected(index == base)
+                                        .element(&frame),
+                                )
                         })
                         .checked(index == base)
                         .on_click(move |_, window, cx| {
@@ -339,6 +375,9 @@ impl Workbench {
         };
         let open = event(ReviewEvent::OpenTab(file.id.clone()));
         let exists = file.working.is_some() || drawn.documents[index].open().is_some();
+        // The text of an older commit comes back as an edit of the open file.
+        let discards = file.discards
+            && (drawn.model.boxes != Boxes::Review || drawn.documents[index].open().is_some());
         let discard = if file.change == FileChange::Deleted {
             "Restore the file"
         } else if file.change == FileChange::Added {
@@ -373,25 +412,13 @@ impl Workbench {
                     move |this, _, _| toggle(this)
                 }),
             )
-            .children((drawn.model.stages).then(|| {
-                self.stage_box(
-                    format!("{prefix}.stage"),
-                    state.file_staged(file),
-                    "the file",
-                    cx,
-                    {
-                        let id = file.id.clone();
-                        move |this, stage, window, cx| {
-                            let (file, lines) = (id.clone(), None);
-                            let event = if stage {
-                                ReviewEvent::Stage { file, lines }
-                            } else {
-                                ReviewEvent::Unstage { file, lines }
-                            };
-                            this.view_event(&ViewTarget::Document(key.1), event.into(), window, cx);
-                        }
-                    },
-                )
+            .children((drawn.model.boxes != Boxes::None).then(|| {
+                let id = file.id.clone();
+                let shown = (state.state, "the file");
+                let act = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                    this.check_file(key, &id, window, cx);
+                };
+                self.check_box(format!("{prefix}.stage"), drawn.model.boxes, shown, cx, act)
             }))
             .child(
                 div()
@@ -451,13 +478,15 @@ impl Workbench {
             .when(file.problem.is_none(), |row| {
                 row.child(counts((added, removed)))
             })
-            .child(self.icon_button(
-                format!("{prefix}.discard"),
-                IconName::Undo2,
-                discard,
-                cx,
-                event(ReviewEvent::Discard(file.id.clone())),
-            ))
+            .children(discards.then(|| {
+                self.icon_button(
+                    format!("{prefix}.discard"),
+                    IconName::Undo2,
+                    discard,
+                    cx,
+                    event(ReviewEvent::Discard(file.id.clone())),
+                )
+            }))
             .child(
                 Probe::new(prefix, Role::Row, file.path.clone())
                     .value(value)
@@ -466,19 +495,25 @@ impl Workbench {
             )
     }
 
-    /// A box that shows and chooses whether `what` is in the next commit.
-    fn stage_box(
+    /// A box that shows how much of `what` is checked. `act` changes that.
+    fn check_box(
         &self,
         id: String,
-        staged: Staged,
-        what: &str,
+        boxes: Boxes,
+        (state, what): (Staged, &str),
         cx: &Context<Self>,
-        act: impl Fn(&mut Self, bool, &mut Window, &mut Context<Self>) + 'static,
+        act: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> Div {
-        let (value, tip) = match staged {
-            Staged::No => ("not staged", format!("Stage {what}")),
-            Staged::Partly => ("partly staged", format!("Stage the rest of {what}")),
-            Staged::Yes => ("staged", format!("Unstage {what}")),
+        let (value, tip) = match (boxes, state) {
+            (Boxes::Review, Staged::No) => ("not reviewed", format!("Mark {what} as reviewed")),
+            (Boxes::Review, Staged::Partly) => (
+                "partly reviewed",
+                format!("Mark the rest of {what} as reviewed"),
+            ),
+            (Boxes::Review, Staged::Yes) => ("reviewed", format!("Mark {what} as not reviewed")),
+            (_, Staged::No) => ("not staged", format!("Stage {what}")),
+            (_, Staged::Partly) => ("partly staged", format!("Stage the rest of {what}")),
+            (_, Staged::Yes) => ("staged", format!("Unstage {what}")),
         };
         div()
             .relative()
@@ -488,15 +523,15 @@ impl Workbench {
             .child(
                 Checkbox::new(eid(id.clone()))
                     .xsmall()
-                    .checked(staged == Staged::Yes)
-                    .indeterminate(staged == Staged::Partly)
+                    .checked(state == Staged::Yes)
+                    .indeterminate(state == Staged::Partly)
                     .tooltip(tip.clone())
                     .on_change(cx.listener({
                         let id = id.clone();
                         move |this, _: &bool, window, cx| {
                             cx.stop_propagation();
                             this.activated(&id);
-                            act(this, staged != Staged::Yes, window, cx);
+                            act(this, window, cx);
                         }
                     })),
             )
@@ -508,7 +543,7 @@ impl Workbench {
     }
 
     /// The strip beside the working text: the colour of each change and, in
-    /// its first row in view, the controls to stage and to undo it.
+    /// its first row in view, the controls to check and to undo it.
     pub(super) fn review_strip(
         &self,
         drawn: &Drawn,
@@ -565,17 +600,13 @@ impl Workbench {
             }
             let at = top.max(0.).min(bottom - row);
             let id = format!("{}.{}.change.{}", drawn.prefix, file.path, number + 1);
-            let stage = state.staged.get(number).map(|staged| {
+            let stage = state.checks.get(number).map(|check| {
                 let file = file.id.clone();
-                self.stage_box(
-                    format!("{id}.stage"),
-                    *staged,
-                    "this change",
-                    cx,
-                    move |this, _, window, cx| {
-                        this.stage_change(key, &file, number, window, cx);
-                    },
-                )
+                let shown = (*check, "this change");
+                let act = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                    this.check_change(key, &file, number, window, cx);
+                };
+                self.check_box(format!("{id}.stage"), drawn.model.boxes, shown, cx, act)
             });
             let revert = self.icon_button(
                 format!("{id}.revert"),

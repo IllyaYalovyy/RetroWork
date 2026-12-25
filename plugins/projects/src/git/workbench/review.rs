@@ -1,5 +1,6 @@
-//! The review of a worktree: a document that shows its changed files, which
-//! the user edits, stages and undoes there.
+//! The review of a worktree: a document that shows its changed files. The user
+//! edits and undoes the changes there, stages those since the last commit, and
+//! marks those since an older one as reviewed.
 
 use std::{ops::Range, rc::Weak};
 
@@ -7,15 +8,16 @@ use retrowork_editor::{DOCUMENT_SOURCE, DefaultStyle};
 use retrowork_platform::{
     CommandDefinition, Document, DocumentFactory, DocumentKind, GutterClick, MenuContext,
     NativeValue, OpenedDocument, SourceStyle,
-    changes::{Staged, line_changes, take_changes},
+    changes::{Staged, take_changes},
     document_session::SourceEvent,
-    review::{FileChange, ReviewBase, ReviewEvent, ReviewFile, ReviewModel, ReviewPlace},
+    review::{Boxes, FileChange, ReviewBase, ReviewEvent, ReviewFile, ReviewModel, ReviewPlace},
 };
 
-use super::*;
+use super::{compare::CHOOSE, *};
 use crate::git::{
+    comparison::{Comparison, Since},
     mutation::{self, Target},
-    review::{Snapshot, is_worktree},
+    review::{Snapshot, Text, Wanted, changes, is_worktree},
 };
 
 /// The kind of a review. Its resource is the root of the worktree.
@@ -23,40 +25,37 @@ pub(super) const KIND: &str = "git.review";
 /// Opens the review at the file the user is in.
 pub(super) const REVIEW: &str = "git.review";
 
+const READING: &str = "Reading the changes…";
+
 /// Asks an open review to go to the file with this id, and there to a
 /// zero-based line of the working text.
 #[derive(Clone, Debug, PartialEq)]
 struct ShowFile(String, Option<usize>);
 
 /// What a review compares the files with.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum Base {
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) enum Base {
     #[default]
     Commit,
     Index,
+    Since(Since),
 }
 
 impl Base {
-    const ALL: [Self; 2] = [Self::Commit, Self::Index];
-
-    fn id(self) -> &'static str {
+    /// Names it in events.
+    pub(super) fn id(&self) -> String {
         match self {
-            Self::Commit => "commit",
-            Self::Index => "index",
+            Self::Commit => "commit".into(),
+            Self::Index => "index".into(),
+            Self::Since(since) => since.id(),
         }
     }
 
-    fn label(self) -> &'static str {
-        match self {
-            Self::Commit => "Last commit",
-            Self::Index => "Staged",
-        }
-    }
-
-    fn files(self, snapshot: &Snapshot) -> &[Arc<ReviewFile>] {
-        match self {
-            Self::Commit => &snapshot.commit,
-            Self::Index => &snapshot.index,
+    pub(super) fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "commit" => Some(Self::Commit),
+            "index" => Some(Self::Index),
+            _ => Since::from_id(id).map(Self::Since),
         }
     }
 }
@@ -85,7 +84,7 @@ pub(super) enum Progress {
 /// until a snapshot that was read after the write takes its place.
 #[derive(Clone)]
 struct Asked {
-    staged: Option<Arc<str>>,
+    staged: Text,
     in_index: Staged,
     write: Write,
     progress: Progress,
@@ -93,15 +92,14 @@ struct Asked {
 
 impl Asked {
     /// `file` as it is once this is staged.
-    fn apply(&self, file: &ReviewFile, base: Base) -> ReviewFile {
+    fn apply(&self, file: &ReviewFile, base: &Base) -> ReviewFile {
         let mut file = file.clone();
-        file.staged.clone_from(&self.staged);
-        file.in_index = self.in_index;
-        if base == Base::Index {
+        file.checked.clone_from(&self.staged);
+        file.state = self.in_index;
+        if *base == Base::Index {
             file.base.clone_from(&self.staged);
-            file.in_index = Staged::No;
-            let [old, new] = [&file.base, &file.working].map(|text| text.as_deref().unwrap_or(""));
-            file.changes = line_changes(old, new).into();
+            file.state = Staged::No;
+            file.changes = changes(&file.base, &file.working);
         }
         file
     }
@@ -112,6 +110,13 @@ struct State {
     /// What the worker read last, or why it could not.
     snapshot: Option<Result<Snapshot, String>>,
     base: Base,
+    /// The commit that the user chose beside the ones that are offered.
+    chosen: Option<Since>,
+    /// Whether a comparison with an older commit only shows what is left to
+    /// review.
+    hides_reviewed: bool,
+    /// The ids of the files with unsaved edits, which nobody reviewed yet.
+    unsaved: BTreeSet<String>,
     /// The ids of the index entries that the staged texts are from.
     entries: BTreeMap<String, Option<String>>,
     asked: BTreeMap<String, Asked>,
@@ -127,41 +132,135 @@ impl State {
     /// Brings the model up to date with the rest.
     fn refresh(&mut self) {
         let mut model = ReviewModel {
-            bases: (Base::ALL.iter())
-                .map(|base| ReviewBase {
-                    id: base.id().into(),
-                    label: base.label().into(),
-                })
-                .collect(),
-            base: self.base as usize,
-            stages: true,
             reveal: self.reveal.clone(),
             style: self.style.clone(),
             ..ReviewModel::default()
         };
-        match &self.snapshot {
-            None => model.empty_hint = "Reading the changes…".into(),
-            Some(Err(reason)) => model.empty_hint.clone_from(reason),
-            Some(Ok(snapshot)) => {
-                let files = self.base.files(snapshot).iter();
-                model.files = files
-                    .map(|file| match self.asked.get(&file.id) {
-                        Some(asked) => Arc::new(asked.apply(file, self.base)),
-                        None => Arc::clone(file),
-                    })
-                    .collect();
-                model.note.clone_from(&snapshot.note);
-                model.empty_hint = match self.base {
-                    Base::Index if !snapshot.commit.is_empty() => {
-                        "Every change is staged. Compare with the last commit to see them.".into()
-                    }
-                    _ => "There is nothing to review: no file differs from the last commit.".into(),
-                };
+        let read = self.snapshot.as_ref().and_then(|read| read.as_ref().ok());
+        (model.bases, model.base) = self.bases(read);
+        match (&self.snapshot, &self.base) {
+            (None, _) => model.empty_hint = READING.into(),
+            (Some(Err(reason)), _) => model.empty_hint.clone_from(reason),
+            (Some(Ok(snapshot)), Base::Commit) => {
+                self.show_uncommitted(&snapshot.commit, snapshot, &mut model);
+            }
+            (Some(Ok(snapshot)), Base::Index) => {
+                self.show_uncommitted(&snapshot.index, snapshot, &mut model);
+            }
+            (Some(Ok(snapshot)), Base::Since(since)) => {
+                self.show_since(since, snapshot, &mut model);
             }
         }
         if *self.model != model {
             self.model = Rc::new(model);
         }
+    }
+
+    /// What the files can be compared with, and the position of what they are
+    /// compared with now.
+    fn bases(&self, read: Option<&Snapshot>) -> (Vec<ReviewBase>, usize) {
+        let base = |base: Base, label: &str, detail: &str| ReviewBase {
+            id: base.id(),
+            label: label.into(),
+            detail: detail.into(),
+        };
+        let head = read.and_then(|snapshot| snapshot.head.as_deref());
+        let head = head.unwrap_or("There is no commit yet");
+        let mut bases = vec![
+            base(Base::Commit, "Last commit", head),
+            base(
+                Base::Index,
+                "Staged",
+                "Since what is staged for the next commit",
+            ),
+        ];
+        bases.extend(
+            read.iter()
+                .flat_map(|snapshot| &snapshot.choices)
+                .map(|choice| {
+                    let since = Base::Since(choice.since.clone());
+                    base(since, &choice.label, &choice.detail)
+                }),
+        );
+        let id = self.base.id();
+        let at = bases.iter().position(|base| base.id == id);
+        let at = at.unwrap_or_else(|| {
+            // It was chosen just now, or is not offered on this branch.
+            if let Base::Since(since) = &self.base {
+                bases.push(base(self.base.clone(), &since.label(), ""));
+            }
+            bases.len() - 1
+        });
+        bases.push(ReviewBase {
+            id: CHOOSE.into(),
+            label: "Another branch or commit…".into(),
+            detail: String::new(),
+        });
+        (bases, at)
+    }
+
+    fn show_uncommitted(
+        &self,
+        files: &[Arc<ReviewFile>],
+        snapshot: &Snapshot,
+        model: &mut ReviewModel,
+    ) {
+        model.boxes = Boxes::Stage;
+        model.files = (files.iter())
+            .map(|file| match self.asked.get(&file.id) {
+                Some(asked) => Arc::new(asked.apply(file, &self.base)),
+                None => Arc::clone(file),
+            })
+            .collect();
+        model.note.clone_from(&snapshot.note);
+        model.empty_hint = if self.base == Base::Index && !snapshot.commit.is_empty() {
+            "Every change is staged. Compare with the last commit to see them.".into()
+        } else {
+            "There is nothing to review: no file differs from the last commit.".into()
+        };
+    }
+
+    fn show_since(&self, since: &Since, snapshot: &Snapshot, model: &mut ReviewModel) {
+        model.boxes = Boxes::Review;
+        model.hides_reviewed = self.hides_reviewed;
+        let read = snapshot.since.as_ref().filter(|(read, _)| read == since);
+        let files = match read {
+            None => return model.empty_hint = READING.into(),
+            Some((_, Err(reason))) => return model.empty_hint.clone_from(reason),
+            Some((_, Ok(comparison))) => {
+                model.note.clone_from(&comparison.note);
+                &comparison.files
+            }
+        };
+        let left: Vec<_> = (files.iter())
+            .filter(|compared| {
+                let file = &compared.file;
+                file.state != Staged::Yes || self.unsaved.contains(&file.id)
+            })
+            .map(|compared| Arc::clone(&compared.open))
+            .collect();
+        model.progress = Some((files.len() - left.len(), files.len()));
+        model.files = if self.hides_reviewed {
+            left
+        } else {
+            (files.iter())
+                .map(|compared| Arc::clone(&compared.file))
+                .collect()
+        };
+        model.empty_hint = if files.is_empty() {
+            "There is nothing to review: no file differs from this commit.".into()
+        } else {
+            "You reviewed every change.".into()
+        };
+    }
+
+    /// The comparison with an older commit that is shown.
+    fn comparison(&mut self) -> Option<&mut Comparison> {
+        let (Some(Ok(snapshot)), Base::Since(since)) = (&mut self.snapshot, &self.base) else {
+            return None;
+        };
+        let (read, comparison) = snapshot.since.as_mut()?;
+        comparison.as_mut().ok().filter(|_| read == since)
     }
 }
 
@@ -192,6 +291,37 @@ impl Review {
         state.done.as_deref() != Some(id) && state.model.files.iter().any(|file| file.id == id)
     }
 
+    /// The files that stay listed although Git may call them unchanged, which
+    /// are the one that the user works in and those with unsaved edits. The
+    /// ids of the latter come second.
+    fn files_in_use(&self, shell: &Shell) -> (BTreeSet<PathBuf>, BTreeSet<String>) {
+        let front = shell.active_document().map(|document| document.id);
+        let (mut files, mut unsaved) = (BTreeSet::new(), BTreeSet::new());
+        for document in shell.documents() {
+            let Some(path) = (document.backing_file())
+                .filter(|_| document.kind.as_str() == DOCUMENT_SOURCE)
+                .and_then(|file| file.strip_prefix(&self.root).ok())
+            else {
+                continue;
+            };
+            let id = navigation::file_id(path);
+            let session = document.provider.session();
+            let dirty = session.is_some_and(|session| session.status().dirty);
+            if dirty || front == Some(document.id) && self.keeps(&id) {
+                files.insert(path.to_owned());
+            }
+            if dirty {
+                unsaved.insert(id);
+            }
+        }
+        (files, unsaved)
+    }
+
+    /// Whether a checked change is one that the next commit has.
+    fn stages(&self) -> bool {
+        self.state.borrow().model.boxes == Boxes::Stage
+    }
+
     /// The text of the file `id` in the last commit.
     fn committed(&self, id: &str) -> Option<Arc<str>> {
         let state = self.state.borrow();
@@ -204,9 +334,13 @@ impl Review {
     /// that lists the file.
     fn show(&self, id: String, line: Option<usize>) {
         self.update(|state| {
-            if let Some(Ok(snapshot)) = &state.snapshot {
-                let listed = |base: Base| base.files(snapshot).iter().any(|file| file.id == id);
-                if !listed(state.base) && listed(Base::Commit) {
+            let lists = |files: &[Arc<ReviewFile>]| files.iter().any(|file| file.id == id);
+            if !lists(&state.model.files) {
+                if (state.comparison()).is_some_and(|comparison| comparison.file(&id).is_some()) {
+                    state.hides_reviewed = false;
+                } else if let Some(Ok(snapshot)) = &state.snapshot
+                    && lists(&snapshot.commit)
+                {
                     state.base = Base::Commit;
                 }
             }
@@ -261,13 +395,42 @@ impl Review {
         });
     }
 
-    /// Shows what the worker read after the write `written`.
-    fn publish(&self, written: u64, snapshot: Result<Snapshot, String>) {
+    /// What the files can be compared with.
+    pub(super) fn offered(&self) -> Vec<ReviewBase> {
+        self.state.borrow().model.bases.clone()
+    }
+
+    /// Compares the files with another text.
+    pub(super) fn compare_with(&self, base: Base) {
+        self.update(|state| {
+            if let Base::Since(since) = &base
+                && !(state.model.bases.iter()).any(|offered| offered.id == since.id())
+            {
+                state.chosen = Some(since.clone());
+            }
+            state.base = base;
+        });
+    }
+
+    /// Shows what the worker read after the write `written`, with the present
+    /// `marks`.
+    fn publish(&self, written: u64, mut snapshot: Result<Snapshot, String>, marks: &Marks) {
         self.update(|state| {
             state.asked.retain(
                 |_, asked| !matches!(asked.progress, Progress::Written(number) if number <= written),
             );
-            if let Ok(snapshot) = &snapshot {
+            if let Ok(snapshot) = &mut snapshot {
+                if let Some((_, Ok(comparison))) = &mut snapshot.since {
+                    comparison.follow(marks);
+                }
+                // With nothing to commit there may still be a branch to review.
+                let ahead = snapshot.choices.iter().find(|choice| choice.ahead);
+                if let Some(choice) = ahead.filter(|_| snapshot.commit.is_empty())
+                    && state.snapshot.is_none()
+                    && state.base == Base::Commit
+                {
+                    state.base = Base::Since(choice.since.clone());
+                }
                 state.entries.clone_from(&snapshot.entries);
                 let unchanged =
                     |id: &str| (snapshot.commit.iter()).any(|f| f.id == id && f.changes.is_empty());
@@ -330,6 +493,12 @@ pub(super) fn open_document<'a>(shell: &'a Shell, path: &Path) -> Option<&'a Doc
     })
 }
 
+/// The text of the file at `path` as its editor shows it, if it is open.
+fn shown_text(shell: &Shell, path: &Path) -> Text {
+    let session = open_document(shell, path)?.provider.session()?;
+    Some(session.text().to_string().into())
+}
+
 fn target(review: &Review, file: &ReviewFile, staged: bool) -> Result<Target, CommandError> {
     let path = navigation::file_id_path(&file.id)
         .ok_or_else(|| CommandError::failed("The file is no longer listed"))?;
@@ -381,9 +550,14 @@ impl Git {
         )
     }
 
+    /// The review of the worktree at `root`, if it is open.
+    pub(super) fn review_of(&self, root: &Path) -> Option<Rc<Review>> {
+        (self.reviews.list().into_iter()).find(|review| review.root == root)
+    }
+
     /// The worktree to review and the file to go to: the one that was clicked
     /// or is in front, or the worktree chosen in Changes.
-    fn place_to_review(
+    pub(super) fn place_to_review(
         &self,
         shell: &Shell,
         clicked: Option<GutterClick>,
@@ -398,16 +572,10 @@ impl Git {
             let root = roots.max_by_key(|root| root.components().count())?;
             Some((root.clone(), path.strip_prefix(root).ok()?.to_owned()))
         });
+        drop(repos);
         match within {
-            Some((root, file)) => {
-                let status = repos.worktrees[&root].as_ref().ok();
-                let changed = status.is_some_and(|status| status.files.contains_key(&file));
-                Some((root, changed.then_some(file)))
-            }
-            None => {
-                drop(repos);
-                Some((self.commit_root()?, None))
-            }
+            Some((root, file)) => Some((root, Some(file))),
+            None => Some((self.commit_root()?, None)),
         }
     }
 
@@ -439,41 +607,32 @@ impl Git {
         }
     }
 
-    /// What the worker has to read: the worktree of each open review, and the
-    /// files that stay listed although Git may call them unchanged. These are
-    /// the ones with unsaved edits and the one that the user works in.
-    pub(super) fn wanted_reviews(
-        &self,
-        cx: &CommandContext<'_>,
-    ) -> BTreeMap<PathBuf, BTreeSet<PathBuf>> {
+    /// What the worker has to read for each open review.
+    pub(super) fn wanted_reviews(&self, cx: &CommandContext<'_>) -> BTreeMap<PathBuf, Wanted> {
         let reviews = self.reviews.list();
         if reviews.is_empty() {
             return BTreeMap::new();
         }
         let style = (cx.services.get::<DefaultStyle>()).map(|style| style.get());
-        let front = cx.shell.active_document().map(|document| document.id);
-        reviews
-            .into_iter()
-            .map(|review| {
-                if let Some(style) = &style
-                    && review.state.borrow().style != *style
-                {
-                    review.update(|state| state.style.clone_from(style));
-                }
-                let keep = (cx.shell.documents().iter())
-                    .filter(|document| document.kind.as_str() == DOCUMENT_SOURCE)
-                    .filter_map(|document| {
-                        let path = document.backing_file()?.strip_prefix(&review.root).ok()?;
-                        let unsaved = (document.provider.session())
-                            .is_some_and(|session| session.status().dirty);
-                        let used = front == Some(document.id);
-                        (unsaved || used && review.keeps(&navigation::file_id(path)))
-                            .then(|| path.to_owned())
-                    })
-                    .collect();
-                (review.root.clone(), keep)
-            })
-            .collect()
+        let wanted = |review: Rc<Review>| {
+            let (keep, unsaved) = review.files_in_use(cx.shell);
+            let mut state = review.state.borrow_mut();
+            let style = style.clone().unwrap_or_else(|| state.style.clone());
+            if state.unsaved != unsaved || state.style != style {
+                (state.unsaved, state.style) = (unsaved, style);
+                state.refresh();
+            }
+            let wanted = Wanted {
+                keep,
+                chosen: state.chosen.clone(),
+                since: match &state.base {
+                    Base::Since(since) => Some(since.clone()),
+                    Base::Commit | Base::Index => None,
+                },
+            };
+            (review.root.clone(), wanted)
+        };
+        reviews.into_iter().map(wanted).collect()
     }
 
     /// Shows what the worker read, unless it started before the last write.
@@ -489,7 +648,7 @@ impl Git {
         let reviews = self.reviews.list();
         for (root, snapshot) in snapshots {
             for review in reviews.iter().filter(|review| review.root == root) {
-                review.publish(written, snapshot.clone());
+                review.publish(written, snapshot.clone(), &self.marks);
             }
         }
     }
@@ -524,17 +683,32 @@ impl Git {
                 }
                 result
             }
+            ReviewEvent::Compare(id) if id == CHOOSE => self.choose_base(&review.root),
             ReviewEvent::Compare(id) => {
-                if let Some(base) = Base::ALL.into_iter().find(|base| base.id() == id) {
-                    review.update(|state| state.base = base);
+                if let Some(base) = Base::from_id(id) {
+                    review.compare_with(base);
                 }
                 Ok(())
             }
-            ReviewEvent::Stage { file, lines } => {
-                self.stage(review, &*listed(file)?, lines.as_ref(), cx)
+            ReviewEvent::ShowReviewed(shown) => {
+                review.update(|state| state.hides_reviewed = !shown);
+                Ok(())
             }
-            ReviewEvent::Unstage { file, lines } => {
-                self.unstage(review, &*listed(file)?, lines.as_ref(), cx);
+            ReviewEvent::Check { file, lines } => {
+                let (file, lines) = (listed(file)?, lines.as_ref());
+                if review.stages() {
+                    return self.stage(review, &file, lines, cx);
+                }
+                self.mark(review, &file, lines, true, cx);
+                Ok(())
+            }
+            ReviewEvent::Uncheck { file, lines } => {
+                let (file, lines) = (listed(file)?, lines.as_ref());
+                if review.stages() {
+                    self.unstage(review, &file, lines, cx);
+                } else {
+                    self.mark(review, &file, lines, false, cx);
+                }
                 Ok(())
             }
             ReviewEvent::Discard(file) => self.discard_file(review, &*listed(file)?, cx),
@@ -547,6 +721,48 @@ impl Git {
                 }
             }
         }
+    }
+
+    /// Marks changes of a file as reviewed, as the editor shows them, or takes
+    /// their marks.
+    fn mark(
+        &self,
+        review: &Review,
+        file: &ReviewFile,
+        lines: Option<&Range<usize>>,
+        reviewed: bool,
+        cx: &mut CommandContext<'_>,
+    ) {
+        let shown = shown_text(cx.shell, &file.file);
+        if reviewed {
+            // The marks are right without this, but the review tells what is
+            // reviewed from the text on disk.
+            let _ = save_exactly(&file.file, cx);
+        }
+        review.update(|state| {
+            let Some(comparison) = state.comparison() else {
+                return;
+            };
+            let branch = comparison.branch.clone();
+            let Some(compared) = comparison.file(&file.id) else {
+                return;
+            };
+            let mark = if reviewed {
+                if let Some(text) = shown {
+                    compared.expect(text);
+                }
+                let mark = compared.check(lines);
+                if mark.is_none() {
+                    return;
+                }
+                mark
+            } else {
+                compared.uncheck(lines)
+            };
+            self.marks.set(&branch, &file.id, mark);
+            comparison.follow(&self.marks);
+        });
+        self.wake(cx);
     }
 
     /// Stages changes of a file as the editor shows them. Unsaved edits are
@@ -563,9 +779,7 @@ impl Git {
                 "Resolve the conflicts first, then stage the whole file",
             ));
         }
-        let shown = open_document(cx.shell, &file.file)
-            .and_then(|document| document.provider.session())
-            .map(|session| session.text().to_string().into());
+        let shown = shown_text(cx.shell, &file.file);
         let saved = !save_exactly(&file.file, cx)?;
         let working = shown.or_else(|| file.working.clone());
         let (Some(lines), Some(text)) = (lines, &working) else {
@@ -577,7 +791,7 @@ impl Git {
             self.write_next(cx);
             return Ok(());
         };
-        let staged = file.staged.as_deref().unwrap_or_default();
+        let staged = file.checked.as_deref().unwrap_or_default();
         let Some(next) = take_changes(staged, text, lines) else {
             return Ok(());
         };
@@ -602,7 +816,7 @@ impl Git {
         cx: &mut CommandContext<'_>,
     ) {
         let committed = review.committed(&file.id);
-        let next = match (lines, &committed, &file.staged) {
+        let next = match (lines, &committed, &file.checked) {
             (Some(lines), Some(committed), Some(staged)) => {
                 match take_changes(staged, committed, lines) {
                     Some(next) if next != **committed => Some(Arc::<str>::from(next)),
@@ -692,8 +906,8 @@ impl Git {
         file: &ReviewFile,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
-        let from_commit = review.state.borrow().base == Base::Commit;
-        let staged = from_commit && file.in_index != Staged::No;
+        let base = review.state.borrow().base.clone();
+        let staged = base == Base::Commit && file.state != Staged::No;
         let mut target = target(review, file, false)?;
         target.kind = match file.change {
             FileChange::Added => Kind::Added,
@@ -704,8 +918,13 @@ impl Git {
         };
         let document = open_document(cx.shell, &file.file);
         let session = document.and_then(|document| document.provider.session());
-        let (Kind::Modified, Some(session), Some(base)) = (target.kind, session, &file.base) else {
-            return self.discard(target, staged, cx);
+        let (Kind::Modified, Some(session), Some(text)) = (target.kind, session, &file.base) else {
+            return match base {
+                Base::Commit | Base::Index => self.discard(target, staged, cx),
+                Base::Since(_) => Err(CommandError::failed(
+                    "Only changes in an open text can be undone from here",
+                )),
+            };
         };
         if let Some(reason) =
             (cx.shell).file_reservation_reason(&session.path(), session.file_identity())
@@ -713,7 +932,7 @@ impl Git {
             return Err(CommandError::failed(reason));
         }
         session
-            .replace(session.revision(), ropey::Rope::from_str(base), None)
+            .replace(session.revision(), ropey::Rope::from_str(text), None)
             .map_err(CommandError::failed)?;
         save_exactly(&file.file, cx)?;
         if staged {
@@ -912,11 +1131,15 @@ mod tests {
             String::from_utf8(output.stdout).unwrap()
         }
 
-        /// Waits until the file on disk has `text`. Saving ends on its own.
+        /// Waits until the file on disk has `text` and the editor knows that it
+        /// is saved. Saving ends on its own.
         fn wait_until_saved(&mut self, path: &str, text: &str) {
             let file = self.root.join(path);
-            await_git(&mut self.platform, |_| {
-                fs::read_to_string(&file).unwrap() == text
+            await_git(&mut self.platform, |platform| {
+                let session = open_document(platform.shell(), &file)
+                    .and_then(|document| document.provider.session());
+                session.is_none_or(|session| !session.status().dirty)
+                    && fs::read_to_string(&file).unwrap() == text
             });
         }
 
@@ -953,7 +1176,7 @@ mod tests {
         let model = review.model();
         let listed = |model: &ReviewModel| {
             (model.files.iter())
-                .map(|file| (file.path.clone(), file.change, file.in_index))
+                .map(|file| (file.path.clone(), file.change, file.state))
                 .collect::<Vec<_>>()
         };
         let row = |path: &str, change, staged| (path.to_owned(), change, staged);
@@ -972,7 +1195,7 @@ mod tests {
         );
         let both = review.file("both.txt");
         assert_eq!(both.base.as_deref(), Some("old\n"));
-        assert_eq!(both.staged.as_deref(), Some("next\n"));
+        assert_eq!(both.checked.as_deref(), Some("next\n"));
         assert_eq!(both.working.as_deref(), Some("new\n"));
         assert_eq!(both.changes.len(), 1);
         assert_eq!(review.file("to.txt").old_path.as_deref(), Some("from.txt"));
@@ -1008,7 +1231,7 @@ mod tests {
             fs::write(root.join("list.txt"), &new).unwrap();
         });
         let file = review.file("list.txt").id.clone();
-        let stage = |lines| ReviewEvent::Stage {
+        let stage = |lines| ReviewEvent::Check {
             file: file.clone(),
             lines,
         };
@@ -1019,7 +1242,7 @@ mod tests {
         session.edit(edited.as_str().into());
         review.send(stage(Some(17..18)));
         let shown = review.file("list.txt");
-        assert_eq!(shown.in_index, Staged::Partly, "shown before it is done");
+        assert_eq!(shown.state, Staged::Partly, "shown before it is done");
         let only_second = old.replace("18\n", "eighteen\n");
         review.settle();
         assert_eq!(review.staged("list.txt"), only_second);
@@ -1028,14 +1251,14 @@ mod tests {
         // Both changes, one of them out again, and then the other.
         review.send(stage(Some(2..3)));
         await_git(&mut review.platform, |_| true);
-        review.wait(|model| model.files[0].in_index == Staged::Yes);
-        let unstage = |lines| ReviewEvent::Unstage {
+        review.wait(|model| model.files[0].state == Staged::Yes);
+        let unstage = |lines| ReviewEvent::Uncheck {
             file: file.clone(),
             lines,
         };
         review.send(unstage(Some(17..18)));
         review.send(unstage(Some(2..3)));
-        assert_eq!(review.file("list.txt").in_index, Staged::No);
+        assert_eq!(review.file("list.txt").state, Staged::No);
         review.settle();
         assert_eq!(review.staged("list.txt"), old);
         assert_eq!(review.saved("list.txt"), edited);
@@ -1047,7 +1270,7 @@ mod tests {
         review.send(unstage(None));
         review.settle();
         assert_eq!(review.staged("list.txt"), old);
-        assert_eq!(review.file("list.txt").in_index, Staged::No);
+        assert_eq!(review.file("list.txt").state, Staged::No);
     }
 
     #[test]
@@ -1057,9 +1280,9 @@ mod tests {
             fs::write(root.join(".git/index.lock"), "").unwrap();
         });
         let file = review.file("note.txt").id.clone();
-        review.send(ReviewEvent::Stage { file, lines: None });
-        assert_eq!(review.file("note.txt").in_index, Staged::Yes);
-        review.wait(|model| model.files[0].in_index == Staged::No);
+        review.send(ReviewEvent::Check { file, lines: None });
+        assert_eq!(review.file("note.txt").state, Staged::Yes);
+        review.wait(|model| model.files[0].state == Staged::No);
         let shell = review.platform.shell();
         assert!(shell.status().contains("index.lock"), "{}", shell.status());
     }
@@ -1172,6 +1395,185 @@ mod tests {
         review.send(ReviewEvent::OpenTab(file));
         let (tab, name) = places(&review.platform);
         assert!(tab != front && name == "two.txt");
+    }
+
+    /// Commits `files` to a branch of its own.
+    fn branch(root: &Path, files: &[(&str, &str)]) {
+        git(root, &["switch", "-q", "-c", "topic"]);
+        for (name, text) in files {
+            fs::write(root.join(name), text).unwrap();
+        }
+        git(root, &["add", "."]);
+        git(root, &["commit", "-m", "Topic"]);
+    }
+
+    fn base(model: &ReviewModel) -> &str {
+        &model.bases[model.base].label
+    }
+
+    #[test]
+    fn changes_of_a_branch_are_reviewed_one_by_one() {
+        let old: String = (1..=20).map(|line| format!("{line}\n")).collect();
+        let new = old.replace("2\n3\n", "2\nthree\n");
+        let mut review = Fixture::new(&[("list.txt", &old), ("note.txt", "old\n")], |root| {
+            branch(root, &[("list.txt", &new), ("note.txt", "new\n")]);
+        });
+        // With nothing to commit, the review is about the whole branch.
+        review.wait(|model| model.files.len() == 2);
+        let model = review.model();
+        assert_eq!((base(&model), model.boxes), ("main", Boxes::Review));
+        assert_eq!(model.progress, Some((0, 2)));
+
+        // What was typed just now is saved and marked with the rest.
+        let list = review.file("list.txt").id.clone();
+        let check = |lines| ReviewEvent::Check {
+            file: list.clone(),
+            lines,
+        };
+        let session = review.enter("list.txt");
+        let edited = new.replace("18\n", "eighteen\n");
+        session.edit(edited.as_str().into());
+        review.send(check(Some(17..18)));
+        let shown = review.file("list.txt");
+        assert_eq!(shown.state, Staged::Partly);
+        let only_second = old.replace("18\n", "eighteen\n");
+        assert_eq!(shown.checked.as_deref(), Some(only_second.as_str()));
+        review.wait_until_saved("list.txt", &edited);
+        review.send(check(None));
+        assert_eq!(review.model().progress, Some((1, 2)));
+        assert_eq!(review.staged("list.txt"), new, "nothing is staged");
+
+        // An edit after that is left to review, also while it is not saved.
+        let more = format!("{edited}more\n");
+        session.edit(more.as_str().into());
+        review.send(ReviewEvent::ShowReviewed(false));
+        assert_eq!(review.model().progress, Some((0, 2)));
+        let paths = |model: &ReviewModel| {
+            let paths = model.files.iter().map(|file| file.path.clone());
+            paths.collect::<Vec<_>>()
+        };
+        assert_eq!(paths(&review.model()), ["list.txt", "note.txt"]);
+        review.send(check(None));
+        review.wait_until_saved("list.txt", &more);
+        review.wait(|model| paths(model) == ["note.txt"]);
+
+        // What another program changes is all that shows of a reviewed file.
+        fs::write(review.root.join("list.txt"), format!("0\n{more}")).unwrap();
+        review.wait(|model| model.files.len() == 2);
+        let left = review.file("list.txt");
+        assert_eq!(left.base.as_deref(), Some(more.as_str()));
+        assert_eq!(left.changes.len(), 1);
+
+        // Going to a file that is reviewed shows the reviewed ones again.
+        let note = review.file("note.txt").id.clone();
+        let lines = None;
+        review.send(ReviewEvent::Check { file: note, lines });
+        assert_eq!(paths(&review.model()), ["list.txt"]);
+        let git = review.platform.services().get::<Git>().unwrap();
+        git.show_in_front_review(review.platform.shell(), &review.root, "note.txt".as_ref());
+        assert!(!review.model().hides_reviewed);
+        let note = review.file("note.txt");
+        assert_eq!(note.state, Staged::Yes);
+        review.send(ReviewEvent::Uncheck {
+            file: note.id.clone(),
+            lines: None,
+        });
+        assert_eq!(review.model().progress, Some((0, 2)));
+
+        // A new file has no older text that the button could bring back.
+        assert!(note.discards);
+        review.send(ReviewEvent::Compare("commit".into()));
+        let model = review.model();
+        assert_eq!((base(&model), model.boxes), ("Last commit", Boxes::Stage));
+        assert_eq!(paths(&model), ["list.txt"]);
+    }
+
+    #[test]
+    fn the_changes_of_an_open_file_go_back_to_the_older_text() {
+        let mut review = Fixture::new(&[("note.txt", "old\n")], |root| {
+            branch(root, &[("note.txt", "new\n"), ("fresh.txt", "new\n")]);
+        });
+        review.wait(|model| model.files.len() == 2);
+        let note = review.file("note.txt").id.clone();
+        let refusal = review.try_send(ReviewEvent::Discard(note.clone()));
+        assert!(refusal.unwrap_err().to_string().contains("open text"));
+        assert!(!review.file("fresh.txt").discards);
+        let session = review.enter("note.txt");
+        review.send(ReviewEvent::Discard(note));
+        assert_eq!(session.text(), "old\n");
+        review.wait_until_saved("note.txt", "old\n");
+        assert_eq!(review.staged("note.txt"), "new\n", "the index stays");
+    }
+
+    #[test]
+    fn a_dialog_finds_any_other_text_to_compare_with() {
+        let mut review = Fixture::new(&[("note.txt", "old\n")], |root| {
+            git(root, &["tag", "v1"]);
+            branch(root, &[("note.txt", "new\n")]);
+            fs::write(root.join("note.txt"), "newer\n").unwrap();
+        });
+        assert_eq!(base(&review.model()), "Last commit");
+        let view = ViewId::literal("git.compare");
+        let rows = |review: &Fixture| match review.platform.view_content(&view) {
+            Some(ViewContent::Tree(tree)) => tree,
+            _ => panic!("the dialog has a list"),
+        };
+        let open = |review: &mut Fixture| {
+            review.send(ReviewEvent::Compare(CHOOSE.into()));
+            await_git(&mut review.platform, |platform| {
+                platform.shell().active_view(ViewLocation::Dialog).is_some()
+            });
+        };
+        let send = |review: &mut Fixture, event| {
+            let dialog = ViewTarget::View(view.clone());
+            review.platform.view_event(&dialog, event).unwrap();
+        };
+        open(&mut review);
+        let labels = |tree: &TreeModel| {
+            let labels = tree.roots.iter().map(|row| row.label.clone());
+            labels.collect::<Vec<_>>()
+        };
+        assert_eq!(
+            labels(&rows(&review)),
+            [
+                "Last commit",
+                "Staged",
+                "main",
+                "Topic",
+                "Base",
+                "topic",
+                "v1"
+            ]
+        );
+
+        // Enter takes the first match, and an exact name comes first.
+        send(&mut review, ViewEvent::InputEdited("TOPIC".into()));
+        let tree = rows(&review);
+        assert_eq!(labels(&tree), ["Topic", "topic", "Last commit"]);
+        assert_eq!(tree.selected.as_ref(), Some(&tree.roots[0].id));
+        send(&mut review, ViewEvent::InputEdited("v1".into()));
+        send(&mut review, ViewEvent::InputSubmitted("v1".into()));
+        let shell = review.platform.shell();
+        assert!(shell.active_view(ViewLocation::Dialog).is_none());
+        review.wait(|model| base(model).ends_with(" Base") && model.files.len() == 1);
+        assert_eq!(review.file("note.txt").base.as_deref(), Some("old\n"));
+
+        // Anything else is a revision in the way that Git writes it.
+        open(&mut review);
+        send(&mut review, ViewEvent::InputEdited("HEAD~7".into()));
+        assert!(rows(&review).roots.is_empty());
+        send(&mut review, ViewEvent::InputSubmitted("HEAD~7".into()));
+        await_git(&mut review.platform, |platform| {
+            match platform.view_content(&view) {
+                Some(ViewContent::Tree(tree)) => tree.input.unwrap().caption.is_some(),
+                _ => false,
+            }
+        });
+        let caption = rows(&review).input.unwrap().caption;
+        assert_eq!(caption.as_deref(), Some("There is no commit HEAD~7"));
+        send(&mut review, ViewEvent::InputSubmitted("HEAD~0".into()));
+        review.wait(|model| base(model).ends_with(" Topic"));
+        assert_eq!(review.file("note.txt").base.as_deref(), Some("new\n"));
     }
 
     #[test]

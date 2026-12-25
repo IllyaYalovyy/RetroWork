@@ -10,23 +10,36 @@ fn id(rest: &str) -> String {
     format!("{FILE}{rest}")
 }
 
-/// Commits files in `root`, changes them, and opens their review.
-fn review_window(cx: &mut TestAppContext, root: &Path) -> Headless {
-    cx.background_executor.allow_parking();
-    let lines: Vec<_> = (1..=60).map(|line| format!("line {line}\n")).collect();
-    let list = lines.concat();
-    let write = |name: &str, text: &str| fs::write(root.join(name), text).unwrap();
-    write("list.txt", &list);
-    write("other.txt", "one\ntwo\n");
+/// Runs Git commands in `root`.
+fn git(root: &Path, commands: &[&[&str]]) {
     let identity = [
         "-c",
         "user.name=RetroWork",
         "-c",
         "user.email=test@example.invalid",
     ];
-    for args in [&["init"][..], &["add", "."], &["commit", "-m", "Base"]] {
-        git_fixture(root, &[&identity, args].concat()).unwrap();
+    for args in commands {
+        git_fixture(root, &[&identity, *args].concat()).unwrap();
     }
+}
+
+/// Commits files in `root`, changes them, and opens their review. With a
+/// `branch` the changes are committed there.
+fn review_window(cx: &mut TestAppContext, root: &Path, branch: Option<&str>) -> Headless {
+    cx.background_executor.allow_parking();
+    let lines: Vec<_> = (1..=60).map(|line| format!("line {line}\n")).collect();
+    let list = lines.concat();
+    let write = |name: &str, text: &str| fs::write(root.join(name), text).unwrap();
+    write("list.txt", &list);
+    write("other.txt", "one\ntwo\n");
+    git(
+        root,
+        &[
+            &["init", "-b", "main"],
+            &["add", "."],
+            &["commit", "-m", "Base"],
+        ],
+    );
     // One line less, one other line, and a new file.
     write(
         "list.txt",
@@ -36,6 +49,16 @@ fn review_window(cx: &mut TestAppContext, root: &Path) -> Headless {
     );
     write("other.txt", "one\n2\n");
     write("added.txt", &lines.concat());
+    if let Some(branch) = branch {
+        git(
+            root,
+            &[
+                &["switch", "-c", branch],
+                &["add", "."],
+                &["commit", "-m", "Topic"],
+            ],
+        );
+    }
     let mut platform = Platform::builder()
         .module(retrowork_workbench::views::WorkbenchModule)
         .module(retrowork_editor::EditorModule)
@@ -58,7 +81,7 @@ fn top(ui: &mut Ui<'_>, id: &str) -> f32 {
 fn changes_are_edited_staged_and_undone_in_the_review(cx: &mut TestAppContext) {
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path().canonicalize().unwrap();
-    let mut driver = review_window(cx, &root);
+    let mut driver = review_window(cx, &root, None);
     let mut ui = Ui::new(&mut driver);
     let staged = || git_fixture(&root, &["show", ":list.txt"]).unwrap();
 
@@ -124,7 +147,7 @@ fn changes_are_edited_staged_and_undone_in_the_review(cx: &mut TestAppContext) {
 fn a_review_shows_and_hides_what_the_user_asks_for(cx: &mut TestAppContext) {
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path().canonicalize().unwrap();
-    let mut driver = review_window(cx, &root);
+    let mut driver = review_window(cx, &root, None);
     let mut ui = Ui::new(&mut driver);
     ui.expect_text("doc.review.place", "1 of 4 changes")
         .unwrap();
@@ -167,4 +190,75 @@ fn a_review_shows_and_hides_what_the_user_asks_for(cx: &mut TestAppContext) {
     ui.expect_focused("doc.source").unwrap();
     ui.press("ctrl-w").unwrap();
     ui.expect_focused(&id(".source")).unwrap();
+}
+
+#[gpui::test]
+fn a_branch_is_reviewed_until_nothing_is_left(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().canonicalize().unwrap();
+    let mut driver = review_window(cx, &root, Some("topic"));
+    let mut ui = Ui::new(&mut driver);
+    ui.expect_text("doc.review.base", "main").unwrap();
+    ui.expect_text("doc.review.summary", "0 of 3 files reviewed, +62 −3")
+        .unwrap();
+
+    // One change with a shortcut, which goes on to the next one, and that with
+    // a click. The file is out of the way then.
+    let added = "doc.review.added.txt";
+    ui.click(&format!("{added}.toggle")).unwrap();
+    ui.press("ctrl-alt-pagedown").unwrap();
+    ui.expect_focused(&id(".source")).unwrap();
+    ui.expect_text(&id(".change.1.stage"), "not reviewed")
+        .unwrap();
+    ui.press("ctrl-alt-a").unwrap();
+    ui.expect_text(&id(".change.1.stage"), "reviewed").unwrap();
+    ui.expect_text(&id(".stage"), "partly reviewed").unwrap();
+    ui.expect_text("doc.review.place", "3 of 4 changes")
+        .unwrap();
+    ui.click(&id(".change.2.stage")).unwrap();
+    ui.expect_text(&id(".stage"), "reviewed").unwrap();
+    ui.expect_absent(&id(".old")).unwrap();
+    ui.expect_text("doc.review.summary", "1 of 3 files reviewed, +62 −3")
+        .unwrap();
+
+    // What is left may be in a file that the user collapsed.
+    ui.press("ctrl-alt-j").unwrap();
+    let other = "doc.review.other.txt";
+    ui.expect_focused(&format!("{other}.source")).unwrap();
+    ui.press("ctrl-alt-a").unwrap();
+    ui.expect_text("doc.review.summary", "2 of 3 files reviewed, +62 −3")
+        .unwrap();
+    ui.expect_focused(&format!("{added}.source")).unwrap();
+
+    // A later edit is new, and shows alone when the reviewed changes are hidden.
+    ui.press("ctrl-alt-pageup").unwrap();
+    ui.click(&format!("{other}.toggle")).unwrap();
+    ui.click(&format!("{other}.source")).unwrap();
+    ui.type_text("new ").unwrap();
+    ui.expect_text(&format!("{other}.stage"), "partly reviewed")
+        .unwrap();
+    ui.click("doc.review.reviewed").unwrap();
+    ui.expect_absent(FILE).unwrap();
+    ui.expect_text_contains(other, "Modified +1 −1").unwrap();
+    ui.expect_text("doc.review.summary", "1 of 3 files reviewed, +61 −1")
+        .unwrap();
+    ui.press("ctrl-alt-a").unwrap();
+    ui.expect_absent(other).unwrap();
+    ui.click(&format!("{added}.stage")).unwrap();
+    ui.expect_text("doc.review.summary", "3 of 3 files reviewed, +0 −0")
+        .unwrap();
+    ui.click("doc.review.reviewed").unwrap();
+    ui.visible(FILE).unwrap();
+
+    // Any other revision from the dialog, which closes once it was looked up.
+    ui.click("doc.review.base").unwrap();
+    ui.click("doc.review.base.choose").unwrap();
+    ui.expect_focused("view.git.compare.input").unwrap();
+    ui.type_text("HEAD").unwrap();
+    ui.press("enter").unwrap();
+    ui.expect_absent("view.git.compare.input").unwrap();
+    ui.expect_text_contains("doc.review.base", " Topic")
+        .unwrap();
+    ui.expect_text("doc.review.summary", "0 of 1 file reviewed, +1 −1")
+        .unwrap();
 }

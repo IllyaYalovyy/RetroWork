@@ -214,7 +214,7 @@ tab, and Go to Definition stays in the review when the review shows the file.
 | Stage or unstage a change | Its check box, or Ctrl+Alt+A at the caret |
 | Undo a change | Its arrow button, or Ctrl+Alt+R at the caret |
 | Stage, open or discard a whole file | The buttons in its header |
-| Compare with the last commit or with what is staged | The list in the toolbar |
+| Compare with the last commit, with what is staged or with another branch | The list in the toolbar |
 | Show the texts in one column, or all unchanged lines | The other toolbar buttons |
 
 The View menu has these commands too while a review is in front. With lines
@@ -222,6 +222,21 @@ selected, Ctrl+Alt+A and Ctrl+Alt+R act on those lines only.
 An undone change is an edit, so Ctrl+Z brings it back. Staging saves the file
 first, exactly as it is. Discarding a new file deletes it and asks before.
 The arrow at the end of a row in Changes discards the file as a whole.
+
+To review a whole branch, choose the main branch in the list of the toolbar.
+The review then has everything that changed since your branch left it: its
+commits, what is staged or saved, and what you just typed. It starts that way
+when nothing is left to commit. **Another branch or commit…** in that list, or
+View > Compare With…, finds any branch, tag or commit by its name, id or
+message. It also takes a revision such as `HEAD~3`.
+
+A check mark means there that you reviewed a change, and nothing is staged.
+Ctrl+Alt+A sets it at the caret and goes on to the next change that you have
+not reviewed. A file collapses once all of it is reviewed. The toolbar counts
+these files, and its eye button hides everything that you reviewed. The marks
+remember the text that you saw, for each branch. They are still there after a
+restart, an amended commit or a rebase, and a line that changes later is open
+again.
 
 Enter a message above the list and choose Commit, or press Ctrl+Enter. Git >
 Commit… (Ctrl+K) goes to the message from anywhere. Enter starts another line. A file is saved when you check it. Git makes the commit

@@ -488,7 +488,8 @@ impl Workbench {
     }
 
     /// Finds the changes and the places of all files, and keeps the top of the
-    /// window and then the caret in view.
+    /// window and then the caret in view. A file opens when the user asked for
+    /// one of its lines.
     fn place_files(
         &mut self,
         drawn: &Drawn,
@@ -497,6 +498,16 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         let model = drawn.model;
+        if let Some(place) = &model.reveal
+            && review.revealed != Some(place.number)
+        {
+            review.revealed = Some(place.number);
+            review.goal = Some(Goal {
+                file: place.file.clone(),
+                line: place.line,
+                shown: false,
+            });
+        }
         let anchor = review.anchor();
         let sides = review.sides();
         for (file, document) in model.files.iter().zip(&drawn.documents) {
@@ -505,7 +516,10 @@ impl Workbench {
                 .entry(file.id.clone())
                 .or_insert_with(|| FileView::new(unchanged));
             state.set_document(document.open().map(|(view, _)| view.document));
-            state.update(file, document.session(), sides, model.stages);
+            state.update(file, document.session(), sides, model.boxes);
+            // Nobody sees a line of a collapsed file.
+            state.collapsed &= !(review.goal.as_ref())
+                .is_some_and(|goal| goal.file == file.id && goal.line.is_some() && !goal.shown);
         }
         // The caret shows the lines around it when it goes to hidden ones.
         let caret = active.and_then(|index| {
@@ -539,7 +553,7 @@ impl Workbench {
                     state.show_line(line);
                 }
                 let session = drawn.documents[index].session();
-                state.update(file, session, sides, model.stages);
+                state.update(file, session, sides, model.boxes);
             }
             moved = Some((index, line, entered));
         }
@@ -584,16 +598,6 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(place) = &drawn.model.reveal
-            && review.revealed != Some(place.number)
-        {
-            review.revealed = Some(place.number);
-            review.goal = Some(Goal {
-                file: place.file.clone(),
-                line: place.line,
-                shown: false,
-            });
-        }
         // A review starts at its first change.
         if review.spot.is_none() && review.goal.is_none() {
             let first = (drawn.model.files.iter())

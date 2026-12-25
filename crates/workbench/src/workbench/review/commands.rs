@@ -1,10 +1,10 @@
-//! What the user can do in a review: go from change to change, undo and stage
+//! What the user can do in a review: go from change to change, undo and check
 //! changes, and choose how the texts are shown.
 
 use gpui::component::input::{EditorState, RopeExt as _};
 use retrowork_platform::{
     changes::{Staged, undo_changes},
-    review::ReviewCommand,
+    review::{Boxes, ReviewCommand},
 };
 
 use super::*;
@@ -85,6 +85,34 @@ impl ReviewView {
                 let change = if forward { 0 } else { changes(index).len() - 1 };
                 (goal(index, change), wrapped)
             })
+    }
+
+    /// The next place with something unchecked, once `lines` of the file `id`
+    /// are checked, or all of it. After the last file the search goes on with
+    /// the first one.
+    fn next_unchecked(&self, id: &str, lines: Option<&Range<usize>>) -> Option<Goal> {
+        let current = self.order.iter().position(|file| file == id)?;
+        let mut places = Vec::new();
+        for (index, id) in self.order.iter().enumerate() {
+            let file = &self.files[id];
+            if file.checks.is_empty() {
+                let left = file.state != Staged::Yes && index != current;
+                places.extend(left.then_some((index, None)));
+                continue;
+            }
+            let left = (file.layout.changes.iter().zip(&file.checks)).filter(|(change, check)| {
+                let now = index == current && lines.is_none_or(|lines| change.touches(lines));
+                **check != Staged::Yes && !now
+            });
+            places.extend(left.map(|(change, _)| (index, Some(change.new.start))));
+        }
+        let here = (current, lines.map(|lines| lines.start));
+        let (index, line) = (places.iter().find(|place| **place > here)).or(places.first())?;
+        Some(Goal {
+            file: self.order[*index].clone(),
+            line: *line,
+            shown: false,
+        })
     }
 
     /// The file at the top of the window.
@@ -216,16 +244,23 @@ impl Workbench {
                     file.set_unchanged(review.unchanged);
                 }
             }
+            ReviewCommand::ToggleReviewed => self.toggle_reviewed(key, window, cx),
             ReviewCommand::RevertChange | ReviewCommand::StageChange => {
-                let Some((id, lines)) = self.chosen_lines(key, cx) else {
+                if let Some((id, lines)) = self.chosen_lines(key, cx) {
+                    if command == ReviewCommand::RevertChange {
+                        self.revert_lines(key, &id, lines, window, cx);
+                    } else if self.check_lines(key, &id, lines.clone(), window, cx) {
+                        self.go_on(key, &id, Some(&lines));
+                    }
+                } else if let Some(id) = self.file_without_editor(key)
+                    && command == ReviewCommand::StageChange
+                {
+                    if self.check_file(key, &id, window, cx) {
+                        self.go_on(key, &id, None);
+                    }
+                } else {
                     (self.platform.shell_mut())
                         .set_status("Place the caret in a change of the review first");
-                    return;
-                };
-                if command == ReviewCommand::RevertChange {
-                    self.revert_lines(key, &id, lines, window, cx);
-                } else {
-                    self.stage_lines(key, &id, lines, window, cx);
                 }
             }
         }
@@ -245,6 +280,69 @@ impl Workbench {
         }
         let change = file.layout.change_at_new(lines.start)?;
         Some((id.clone(), file.layout.changes[change].new.clone()))
+    }
+
+    /// The file that the user is at, if it has no text to place the caret in.
+    fn file_without_editor(&self, key: ReviewKey) -> Option<String> {
+        let review = self.reviews.get(&key)?;
+        let id = &review.order[review.spot()?.0];
+        matches!(review.files[id].panes, Panes::Old | Panes::Message).then(|| id.clone())
+    }
+
+    /// What the document of the review `key` shows now.
+    fn review_model(&self, key: ReviewKey) -> Option<Rc<ReviewModel>> {
+        match self.platform.document_content(key.1) {
+            Some(ViewContent::Review(model)) => Some(model),
+            _ => None,
+        }
+    }
+
+    /// Goes to what is still to be reviewed after the user reviewed `lines` of
+    /// the file `id`, or all of it. One key reviews change after change.
+    fn go_on(&mut self, key: ReviewKey, id: &str, lines: Option<&Range<usize>>) {
+        let reviews = (self.review_model(key)).is_some_and(|model| model.boxes == Boxes::Review);
+        let Some(review) = self.reviews.get_mut(&key).filter(|_| reviews) else {
+            return;
+        };
+        match review.next_unchecked(id, lines) {
+            Some(goal) => review.goal = Some(goal),
+            None => (self.platform.shell_mut()).set_status("You reviewed every change"),
+        }
+    }
+
+    /// Shows what was reviewed, or only what is left.
+    fn toggle_reviewed(&mut self, key: ReviewKey, window: &mut Window, cx: &mut Context<Self>) {
+        let model = self.review_model(key);
+        match model.filter(|model| model.boxes == Boxes::Review) {
+            Some(model) => {
+                let event = ReviewEvent::ShowReviewed(model.hides_reviewed).into();
+                self.view_event(&ViewTarget::Document(key.1), event, window, cx);
+            }
+            None => (self.platform.shell_mut())
+                .set_status("Compare with an older commit to mark changes as reviewed"),
+        }
+    }
+
+    /// Checks all of the file `id`, or takes the checks from it when it has
+    /// all. Returns whether it is checked now.
+    pub(super) fn check_file(
+        &mut self,
+        key: ReviewKey,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let view = (self.reviews.get(&key)).and_then(|review| review.files.get(id));
+        let Some(view) = view else { return false };
+        let checks = view.state != Staged::Yes;
+        let (file, lines) = (id.to_owned(), None);
+        let event = if checks {
+            ReviewEvent::Check { file, lines }
+        } else {
+            ReviewEvent::Uncheck { file, lines }
+        };
+        self.view_event(&ViewTarget::Document(key.1), event.into(), window, cx);
+        checks
     }
 
     /// Undoes a change of the file `id`.
@@ -306,8 +404,8 @@ impl Workbench {
         }
     }
 
-    /// Stages a change of the file `id`, or takes it out when it is staged.
-    pub(super) fn stage_change(
+    /// Checks a change of the file `id`, or takes the check that it has.
+    pub(super) fn check_change(
         &mut self,
         key: ReviewKey,
         id: &str,
@@ -318,44 +416,43 @@ impl Workbench {
         let file = (self.reviews.get(&key)).and_then(|review| review.files.get(id));
         let change = file.and_then(|file| file.layout.changes.get(change));
         if let Some(lines) = change.map(|change| change.new.clone()) {
-            self.stage_lines(key, id, lines, window, cx);
+            self.check_lines(key, id, lines, window, cx);
         }
     }
 
-    /// Stages what changed in `lines` of the working text, or takes these
-    /// changes out when all of them are staged.
-    fn stage_lines(
+    /// Checks what changed in `lines` of the working text, or takes the checks
+    /// from these changes when all of them have one. Returns whether they are
+    /// checked now.
+    fn check_lines(
         &mut self,
         key: ReviewKey,
         id: &str,
         lines: Range<usize>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let file = (self.reviews.get(&key)).and_then(|review| review.files.get(id));
-        let Some(file) = file.filter(|file| !file.staged.is_empty()) else {
-            let message = "Changes cannot be staged here";
+        let Some(file) = file.filter(|file| !file.checks.is_empty()) else {
+            let message = "Changes cannot be checked here";
             self.platform.shell_mut().set_status(message);
-            return;
+            return false;
         };
-        let touched: Vec<_> = (file.layout.changes.iter().zip(&file.staged))
+        let touched: Vec<_> = (file.layout.changes.iter().zip(&file.checks))
             .filter(|(change, _)| change.touches(&lines))
             .collect();
         let (Some((first, _)), Some((last, _))) = (touched.first(), touched.last()) else {
-            return;
+            return false;
         };
-        let id = id.to_owned();
-        let event = if touched.iter().all(|(_, staged)| **staged == Staged::Yes) {
-            ReviewEvent::Unstage {
-                file: id,
-                lines: Some(first.old.start..last.old.end),
-            }
+        let checks = touched.iter().any(|(_, check)| **check != Staged::Yes);
+        let file = id.to_owned();
+        let event = if checks {
+            let lines = Some(lines);
+            ReviewEvent::Check { file, lines }
         } else {
-            ReviewEvent::Stage {
-                file: id,
-                lines: Some(lines),
-            }
+            let lines = Some(first.old.start..last.old.end);
+            ReviewEvent::Uncheck { file, lines }
         };
         self.view_event(&ViewTarget::Document(key.1), event.into(), window, cx);
+        checks
     }
 }

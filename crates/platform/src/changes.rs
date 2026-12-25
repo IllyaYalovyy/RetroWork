@@ -5,14 +5,19 @@
 //! belong together stay level, and stands one row in for each long run of
 //! unchanged lines. [`take_changes`] moves chosen changes from one text into
 //! another, which is what staging and unstaging a part of a file come down to,
-//! and [`undo_changes`] tells the edit that undoes some.
+//! and [`undo_changes`] tells the edit that undoes some. [`Reviewed`] tells
+//! which changes the user has seen, although the texts went on changing.
 //!
 //! Lines are counted from zero, as an editor shows them: a text that ends with
 //! a line break has an empty last line.
 
+mod reviewed;
+
 use std::ops::Range;
 
 use gix_imara_diff::{Algorithm, Diff, InternedInput, sources};
+
+pub use reviewed::Reviewed;
 
 /// Unchanged lines that stay visible on each side of a change.
 pub const CONTEXT_LINES: usize = 3;
@@ -607,7 +612,7 @@ impl ChangeLayout {
     }
 }
 
-/// How much of a change is in the index.
+/// How much of a change is checked: in the index, or reviewed by the user.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Staged {
     /// None of it.
@@ -628,14 +633,12 @@ fn touches(a: &Range<usize>, b: &Range<usize>) -> bool {
     }
 }
 
-/// How much of `change`, which leads from the committed to the working text,
-/// the index has. `committed` are the changes from the committed text to the
-/// index and `working` those from the index to the working text.
-pub fn staged(change: &LineChange, committed: &[LineChange], working: &[LineChange]) -> Staged {
-    let left = working.iter().any(|other| touches(&other.new, &change.new));
-    let done = committed
-        .iter()
-        .any(|other| touches(&other.old, &change.old));
+/// How much of `change`, which leads from the old to the working text, is
+/// checked. `done` are the changes from the old text to the one with all that
+/// is checked, and `left` those from there to the working text.
+pub fn staged(change: &LineChange, done: &[LineChange], left: &[LineChange]) -> Staged {
+    let left = left.iter().any(|other| touches(&other.new, &change.new));
+    let done = done.iter().any(|other| touches(&other.old, &change.old));
     match (done, left) {
         (true, false) => Staged::Yes,
         (true, true) => Staged::Partly,

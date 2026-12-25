@@ -57,15 +57,18 @@ pub struct ReviewFile {
     pub change: FileChange,
     /// The text it is compared with. `None` when there was no such file.
     pub base: Option<Arc<str>>,
-    /// The text that the next commit would have. `None` when it would not
-    /// have the file.
-    pub staged: Option<Arc<str>>,
+    /// The base with the changes that are checked, which are those that the next
+    /// commit would have or that the user reviewed. `None` when it has no such
+    /// file.
+    pub checked: Option<Arc<str>>,
     /// The text on disk. `None` when the file is gone.
     pub working: Option<Arc<str>>,
     /// The changes between the base and the text on disk.
     pub changes: Arc<[LineChange]>,
-    /// How much of what changed on disk the next commit would have.
-    pub in_index: Staged,
+    /// How much of what changed on disk is checked.
+    pub state: Staged,
+    /// Whether [`ReviewEvent::Discard`] can undo all that changed.
+    pub discards: bool,
     /// Why the file cannot be shown as text; it then has no texts.
     pub problem: Option<String>,
 }
@@ -77,6 +80,20 @@ pub struct ReviewBase {
     pub id: String,
     /// What the user chooses, such as `Last commit`.
     pub label: String,
+    /// Which text that is now, such as the id and the subject of a commit.
+    pub detail: String,
+}
+
+/// What the boxes beside the files and the changes of a review stand for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Boxes {
+    /// There are no boxes.
+    #[default]
+    None,
+    /// The next commit has what is checked.
+    Stage,
+    /// The user reviewed what is checked.
+    Review,
 }
 
 /// The changed files of one review.
@@ -84,12 +101,17 @@ pub struct ReviewBase {
 pub struct ReviewModel {
     /// The files, in the order they are shown.
     pub files: Vec<Arc<ReviewFile>>,
-    /// The texts that the files can be compared with.
+    /// The texts that the files can be compared with, and other choices that
+    /// lead to one.
     pub bases: Vec<ReviewBase>,
     /// The position in `bases` of the chosen one.
     pub base: usize,
-    /// Whether changes can be staged. The files then have staged texts.
-    pub stages: bool,
+    /// What a checked change means.
+    pub boxes: Boxes,
+    /// How many files the user reviewed, and how many changed.
+    pub progress: Option<(usize, usize)>,
+    /// Whether the files only show what is left to review.
+    pub hides_reviewed: bool,
     /// Shown while there are no files, such as `No changes`.
     pub empty_hint: String,
     /// What the user should know about the list, such as a limit it reached.
@@ -118,17 +140,19 @@ pub enum ReviewEvent {
     Open(Vec<String>),
     /// Compare with the base of this id.
     Compare(String),
-    /// Put changes into the next commit: those that touch `lines` of the
-    /// working text, or the whole file without them.
-    Stage {
+    /// Show what was reviewed, or only what is left.
+    ShowReviewed(bool),
+    /// Check changes: those that touch `lines` of the working text, or the
+    /// whole file without them.
+    Check {
         /// The file.
         file: String,
         /// Zero-based lines of the working text.
         lines: Option<Range<usize>>,
     },
-    /// Take changes out of the next commit: those that touch `lines` of the
-    /// base, or the whole file without them.
-    Unstage {
+    /// Take the check from changes: those that touch `lines` of the base, or
+    /// the whole file without them.
+    Uncheck {
         /// The file.
         file: String,
         /// Zero-based lines of the base.
@@ -160,18 +184,20 @@ pub enum ReviewCommand {
     PreviousFile,
     /// Undo the change at the caret, or the selected lines of it.
     RevertChange,
-    /// Stage the change at the caret, or the selected lines of it. A change
-    /// that is staged already is taken out.
+    /// Check the change at the caret, or the selected lines of it: stage it or
+    /// mark it as reviewed. Takes the check from a change that has it.
     StageChange,
     /// Show the texts side by side, or the old lines above the new ones.
     ToggleSides,
     /// Show all unchanged lines, or hide them again.
     ToggleUnchanged,
+    /// Show what was reviewed, or only what is left.
+    ToggleReviewed,
 }
 
 impl ReviewCommand {
     /// Every command of a review, in the order menus list them.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::NextChange,
         Self::PreviousChange,
         Self::NextFile,
@@ -180,6 +206,7 @@ impl ReviewCommand {
         Self::StageChange,
         Self::ToggleSides,
         Self::ToggleUnchanged,
+        Self::ToggleReviewed,
     ];
 
     /// Id of the platform command that asks for it.
@@ -193,6 +220,7 @@ impl ReviewCommand {
             Self::StageChange => "review.stage-change",
             Self::ToggleSides => "review.toggle-sides",
             Self::ToggleUnchanged => "review.toggle-unchanged",
+            Self::ToggleReviewed => "review.toggle-reviewed",
         }
     }
 
@@ -204,9 +232,10 @@ impl ReviewCommand {
             Self::NextFile => "Next Changed File",
             Self::PreviousFile => "Previous Changed File",
             Self::RevertChange => "Undo Change",
-            Self::StageChange => "Stage or Unstage Change",
+            Self::StageChange => "Stage or Mark as Reviewed",
             Self::ToggleSides => "Toggle Side by Side",
             Self::ToggleUnchanged => "Toggle Unchanged Lines",
+            Self::ToggleReviewed => "Toggle Reviewed Changes",
         }
     }
 }

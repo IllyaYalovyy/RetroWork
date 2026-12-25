@@ -268,13 +268,16 @@ impl Operation {
     }
 }
 
-struct Branch {
-    reference: String,
-    label: String,
+pub(super) struct Branch {
+    /// Its full name.
+    pub(super) reference: String,
+    /// Its short name and whether it is a local or a remote one.
+    pub(super) label: String,
     search: String,
 }
 
-fn read_branches(root: &Path) -> Result<Vec<Branch>, String> {
+/// Lists the local and the remote branches. Performs repository I/O.
+pub(super) fn read_branches(root: &Path) -> Result<Vec<Branch>, String> {
     let read = || -> Result<Vec<Branch>, String> {
         let repo = repository::discover(root)
             .map_err(|error| error.to_string())?

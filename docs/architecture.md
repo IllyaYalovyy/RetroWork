@@ -153,9 +153,9 @@ gutter report that its content comparison is unavailable.
 
 The review is a document of the kind `git.review`, whose resource is the root
 of a worktree. Its model lists the changed files, each with the text of the
-chosen base, the working text and the changes between them. The base is the
-last commit or the index, and the check marks always say what of a change is
-in the index.
+chosen base, the working text and the changes between them. With the last
+commit or the index as the base, the check marks say what of a change is in
+the index. With an older commit they say what the user reviewed.
 
 The right side of a file is not a copy. The review *holds* the ordinary
 source document of the file: `Shell::hold_document` opens it without a tab,
@@ -190,6 +190,34 @@ A text is limited to 1 MiB and 20,000 lines, and a review to 500 files and
 and files that need an external filter are listed with the reason. The review
 cannot resolve conflicts yet; it lists the file, and staging it marks the
 conflict as solved.
+
+### Reviewing since an older commit
+
+A comparison with an older commit has every file that differs between that
+commit and the worktree, no matter whether the difference is committed, staged
+or only saved. Edits that are not saved follow in the editor. For a branch the
+commit is the merge base with HEAD, so changes that only the other branch has
+stay out. If a local branch is behind the remote branch that it follows, the
+nearer merge base counts. The trees are compared once per pair of commits. The
+status of the worktree adds the rest, and a rename keeps the path that the
+file had in the older commit.
+
+`Reviewed` in `retrowork_platform::changes` tells what the user has seen. It
+is a pair of texts: the file without the reviewed changes and with them.
+Applied to a comparison, it takes each change that has the same lines on both
+sides at the same place among the equal lines. The result is the older text
+with the reviewed changes, and what differs from the working text is left to
+review. Nothing depends on commits or line numbers. So the marks survive a
+commit, an amend, a rebase and another base, and an edit of a reviewed line
+opens that change again. A file that cannot be shown is marked as a whole, by
+the ids of its contents.
+
+Marks belong to a branch of a repository, or to a worktree without one, and
+all worktrees share them. They are in the folder `reviewed` of the state
+directory, one JSON file for each marked source file. The worker writes them
+after a change and before the program ends, and removes those of deleted
+branches. A review that is about to stage and one that marks what was seen use
+the same events, and `Boxes` tells the front end which words to use.
 
 ### Git writes
 

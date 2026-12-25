@@ -600,6 +600,14 @@ fn replace_file(
     .ok_or_else(|| format!("{} is being saved by another writer", path.display()))?
 }
 
+/// Stands for `path` in the name of a file or a folder of local state.
+pub(crate) fn digest(path: &Path) -> String {
+    let digest = sha2::Sha256::digest(path.as_os_str().as_encoded_bytes());
+    (digest.iter().take(8))
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 /// What is stored only on this machine for one project: the active choices
 /// and values that must not be shared, such as secret environment values
 /// and absolute paths. All maps are keyed by configuration name.
@@ -623,11 +631,7 @@ impl Local {
     /// The file under `folder` that holds the local state of the project
     /// at `root`, named by a digest of the root.
     pub(crate) fn path(folder: &Path, root: &Path) -> PathBuf {
-        let digest = sha2::Sha256::digest(root.as_os_str().as_encoded_bytes());
-        let name: String = (digest.iter().take(8))
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        folder.join(format!("{name}.toml"))
+        folder.join(format!("{}.toml", digest(root)))
     }
 
     /// Reads the local state of `root` from `path`. A missing file is empty

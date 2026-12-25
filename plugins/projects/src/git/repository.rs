@@ -560,7 +560,7 @@ impl SubmoduleStatus for SubmoduleHeads<'_> {
     }
 }
 
-fn path_from_git(path: &BStr) -> PathBuf {
+pub(super) fn path_from_git(path: &BStr) -> PathBuf {
     PathBuf::from(OsStr::from_bytes(path.as_ref()))
 }
 

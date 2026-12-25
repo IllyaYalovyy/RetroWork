@@ -11,7 +11,7 @@ use retrowork_platform::{
         line_changes, staged, word_changes,
     },
     document_session::DocumentSession,
-    review::ReviewFile,
+    review::{Boxes, ReviewFile},
 };
 
 use super::{
@@ -63,6 +63,10 @@ struct Made {
 pub(super) struct FileView {
     /// Whether only the header is shown.
     pub(super) collapsed: bool,
+    /// Whether the user reviewed all of the file.
+    reviewed: bool,
+    /// How much of what changed in the file is checked.
+    pub(super) state: Staged,
     /// Whether the file's document was asked for.
     pub(super) asked: bool,
     /// The document, while it is open.
@@ -71,8 +75,8 @@ pub(super) struct FileView {
     pub(super) sideways: Pixels,
     pub(super) panes: Panes,
     pub(super) layout: ChangeLayout,
-    /// How much of each change is staged.
-    pub(super) staged: Vec<Staged>,
+    /// How much of each change is checked.
+    pub(super) checks: Vec<Staged>,
     /// The working text that the layout is for.
     pub(super) text: Arc<str>,
     pub(super) old: Option<OldText>,
@@ -112,7 +116,7 @@ impl FileView {
         file: &Arc<ReviewFile>,
         session: Option<&DocumentSession>,
         sides: Sides,
-        stages: bool,
+        boxes: Boxes,
     ) {
         let revision = session.map(DocumentSession::revision);
         if let Some(made) = &self.made {
@@ -144,19 +148,30 @@ impl FileView {
             Panes::Both => Sides::Split,
             _ => Sides::Unified,
         };
-        self.staged = match &file.staged {
-            _ if !stages || self.panes == Panes::Old => Vec::new(),
-            Some(index) if **index == *self.text => vec![Staged::Yes; changes.len()],
-            index if index.as_deref().unwrap_or_default() == base => {
+        self.checks = match &file.checked {
+            _ if boxes == Boxes::None || self.panes == Panes::Old => Vec::new(),
+            Some(checked) if **checked == *self.text => vec![Staged::Yes; changes.len()],
+            checked if checked.as_deref().unwrap_or_default() == base => {
                 vec![Staged::No; changes.len()]
             }
-            index => {
-                let index = index.as_deref().unwrap_or_default();
-                let (done, left) = (line_changes(base, index), line_changes(index, &self.text));
+            checked => {
+                let checked = checked.as_deref().unwrap_or_default();
+                let (done, left) = (
+                    line_changes(base, checked),
+                    line_changes(checked, &self.text),
+                );
                 (changes.iter())
                     .map(|change| staged(change, &done, &left))
                     .collect()
             }
+        };
+        let alike = self.checks.windows(2).all(|pair| pair[0] == pair[1]);
+        self.state = match self.checks.first() {
+            Some(_) if !alike => Staged::Partly,
+            Some(Staged::Yes) if file.working.as_ref() != Some(&self.text) => Staged::Yes,
+            // A new name, for example, is not among the changes of the text.
+            Some(Staged::Yes) | None => file.state,
+            Some(first) => *first,
         };
         self.layout = ChangeLayout::new(
             changes,
@@ -170,6 +185,12 @@ impl FileView {
             revision,
             sides,
         });
+        // What was reviewed is out of the way until something in it is new.
+        let reviewed = boxes == Boxes::Review && self.state == Staged::Yes;
+        if self.reviewed != reviewed {
+            self.reviewed = reviewed;
+            self.collapsed = reviewed;
+        }
     }
 
     /// Rows below the header.
@@ -306,18 +327,6 @@ impl FileView {
             } else {
                 line.saturating_sub(OPEN_STEP / 2)..line + OPEN_STEP / 2 + 1
             });
-        }
-    }
-
-    /// How much of what changed in the file the next commit has.
-    pub(super) fn file_staged(&self, file: &ReviewFile) -> Staged {
-        let Some(first) = self.staged.first() else {
-            return file.in_index;
-        };
-        if self.staged.iter().all(|state| state == first) {
-            *first
-        } else {
-            Staged::Partly
         }
     }
 

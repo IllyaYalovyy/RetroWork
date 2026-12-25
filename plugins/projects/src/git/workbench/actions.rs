@@ -563,19 +563,21 @@ impl ModuleResource for Git {
         // The platform closes the inbox before joining this worker, so an
         // undelivered completion cannot keep the worker or index lock alive.
         let worker = self.actions.worker.borrow_mut().take();
-        let Some(process) = self.actions.process.borrow_mut().take() else {
-            return worker.map(Into::into);
-        };
-        if self.sync.running() {
+        let process = self.actions.process.borrow_mut().take();
+        if let Some(process) = &process
+            && self.sync.running()
+        {
             process.cancel();
         }
         let fetch_finished = self.sync.fetch_finished.borrow_mut().take();
+        let marks = self.marks.clone();
         Some(
             thread::spawn(move || {
+                let _ = marks.save();
                 if let Some(worker) = worker {
                     let _ = worker.join();
                 }
-                while !process.is_finished() {
+                while (process.as_ref()).is_some_and(|process| !process.is_finished()) {
                     thread::sleep(Duration::from_millis(10));
                 }
                 if let Some(finished) = fetch_finished {

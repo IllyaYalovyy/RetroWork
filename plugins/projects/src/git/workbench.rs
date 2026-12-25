@@ -3,6 +3,7 @@
 mod actions;
 mod blame;
 mod changes;
+mod compare;
 mod review;
 mod sync;
 
@@ -23,9 +24,10 @@ use retrowork_platform::{
 };
 
 use super::{
+    marks::Marks,
     mutation::Target,
     repository::{self, FileStatus, Kind, Status},
-    review::{Reader, Snapshot},
+    review::{Reader, Snapshot, Wanted},
 };
 use crate::*;
 
@@ -52,8 +54,8 @@ struct Request {
     source: Option<(Source, ropey::Rope)>,
     saved: u64,
     activation: u64,
-    /// The worktrees under review, each with files that stay listed.
-    reviews: BTreeMap<PathBuf, BTreeSet<PathBuf>>,
+    /// The worktrees under review.
+    reviews: BTreeMap<PathBuf, Wanted>,
     /// The number of the last write to an index.
     written: u64,
 }
@@ -149,6 +151,8 @@ pub(crate) struct Git {
     /// The file that each open document's marks are about.
     marked: RefCell<BTreeMap<DocumentId, PathBuf>>,
     reviews: review::Reviews,
+    marks: Arc<Marks>,
+    compare: compare::Compare,
     blame: blame::Blame,
     actions: actions::Actions,
     sync: sync::Sync,
@@ -159,6 +163,7 @@ impl Git {
         cx: &mut ActivationContext<'_>,
         workspace: Rc<ProjectWorkspace>,
     ) -> Result<Rc<Self>, ActivationError> {
+        let reviewed = (workspace.local_state.as_ref()).map(|folder| folder.join("reviewed"));
         let git = Rc::new(Self {
             workspace,
             inbox: cx.inbox().clone(),
@@ -172,6 +177,8 @@ impl Git {
             source_error: RefCell::default(),
             marked: RefCell::default(),
             reviews: review::Reviews::default(),
+            marks: Arc::new(Marks::new(reviewed)),
+            compare: compare::Compare::default(),
             blame: blame::Blame::default(),
             actions: actions::Actions::new(cx.inbox().clone()),
             sync: sync::Sync::default(),
@@ -181,6 +188,7 @@ impl Git {
         cx.observe_documents(git.clone());
         git.contribute_changes(cx)?;
         git.contribute_review(cx)?;
+        git.contribute_compare(cx)?;
         git.contribute_blame(cx)?;
         git.contribute_actions(cx)?;
         git.contribute_sync(cx)?;
@@ -387,10 +395,10 @@ impl Git {
         if worker.is_none() {
             let (send, receive) = mpsc::sync_channel(1);
             let request = self.request.clone();
-            let inbox = self.inbox.clone();
+            let (inbox, marks) = (self.inbox.clone(), self.marks.clone());
             match thread::Builder::new()
                 .name("retrowork-git".into())
-                .spawn(move || run(request, receive, &inbox))
+                .spawn(move || run(request, receive, &inbox, &marks))
             {
                 Ok(_) => *worker = Some(send),
                 Err(error) => {
@@ -471,7 +479,7 @@ impl DocumentObserver for Git {
 
 /// Debounces input into a single latest request. Polling also sees Git metadata
 /// outside the project watcher, including linked worktree and common refs.
-fn run(request: Arc<Mutex<Request>>, wake: Receiver<()>, inbox: &Inbox) {
+fn run(request: Arc<Mutex<Request>>, wake: Receiver<()>, inbox: &Inbox, marks: &Marks) {
     let mut last = Request::default();
     let mut repositories = Arc::new(Repositories::default());
     let mut published = false;
@@ -493,6 +501,13 @@ fn run(request: Arc<Mutex<Request>>, wake: Receiver<()>, inbox: &Inbox) {
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
+        }
+        if let Err(error) = marks.save() {
+            let _ = inbox.post_blocking(Box::new(move |cx| {
+                let message = format!("Cannot store what was reviewed: {error}");
+                cx.shell.output().append(&message, Tone::Error);
+                cx.shell.set_status(message);
+            }));
         }
         let current = request.lock().expect("Git request").clone();
         let poll = Instant::now() >= next_poll || current.saved != last.saved;
@@ -562,10 +577,10 @@ fn run(request: Arc<Mutex<Request>>, wake: Receiver<()>, inbox: &Inbox) {
             let status =
                 |root| (repositories.worktrees.get(root)).or_else(|| others.worktrees.get(root));
             let mut fresh = Vec::new();
-            for (root, keep) in &current.reviews {
+            for (root, wanted) in &current.reviews {
                 let (reader, known) = readers.entry(root.clone()).or_default();
                 let result = match status(root) {
-                    Some(Ok(status)) => reader.read(root, status, keep),
+                    Some(Ok(status)) => reader.read(root, status, wanted, marks),
                     Some(Err(error)) => Err(error.clone()),
                     None => Err("There is no Git worktree here any more".into()),
                 };

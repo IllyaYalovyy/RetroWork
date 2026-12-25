@@ -93,8 +93,14 @@ closed may require a new measurement.
 - Each change has a check box that stages or unstages it and a button that
   undoes it. Keys do the same for the change at the caret or the selected
   lines. A file's header stages, opens, discards or collapses it. The review
-  compares with the last commit or with the index, and comes back after a
-  restart.
+  compares with the last commit, the index or any older commit, and comes back
+  after a restart.
+- A comparison with a branch shows everything since the two parted: commits,
+  staged, saved and unsaved changes, all still editable. The check marks say
+  what the user reviewed. They are kept for each branch by the text that was
+  seen, so they outlast restarts, amended commits and rebases, and later edits
+  are open again. Reviewed files collapse, and all that was reviewed can be
+  hidden.
 - The review tells why it cannot show a file: binary or non-UTF-8 content, an
   external filter, a link or submodule, or a size beyond its limits. It names
   the old path of a staged rename.

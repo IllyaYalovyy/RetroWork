@@ -502,7 +502,9 @@ fn register_review_commands(cx: &mut ActivationContext<'_>) -> Result<(), Activa
             ReviewCommand::PreviousFile => "ctrl-alt-pageup",
             ReviewCommand::RevertChange => "ctrl-alt-r",
             ReviewCommand::StageChange => "ctrl-alt-a",
-            ReviewCommand::ToggleSides | ReviewCommand::ToggleUnchanged => continue,
+            ReviewCommand::ToggleSides
+            | ReviewCommand::ToggleUnchanged
+            | ReviewCommand::ToggleReviewed => continue,
         };
         cx.key_binding(chord, id, None)?;
     }
