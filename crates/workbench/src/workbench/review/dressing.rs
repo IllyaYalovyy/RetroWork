@@ -56,41 +56,42 @@ pub(super) struct Look {
     pub(super) colors: SideColors,
 }
 
-/// Takes the fold arrows away from the editor `input`, which comes after this
-/// in the same element: a review has its own controls for hidden lines. The
-/// component gives the editor its style on every render, before this.
-pub(super) fn without_fold_arrows(input: &Entity<EditorState>) -> impl IntoElement {
-    let input = input.downgrade();
-    canvas(
-        move |_, _, cx| {
-            let theme = cx.theme();
-            let highlight = theme.highlight_theme.clone();
-            let status = &highlight.style.status;
-            let style = InputEditorStyle {
-                foreground: theme.foreground,
-                muted_foreground: theme.muted_foreground,
-                background: (highlight.style.editor_background).unwrap_or(theme.background),
-                border: theme.border,
-                selection: theme.selection,
-                caret: theme.caret,
-                diagnostics: DiagnosticColors {
-                    error: status.error(cx),
-                    warning: status.warning(cx),
-                    info: status.info(cx),
-                    hint: status.hint(cx),
-                },
-                editor_invisible: highlight.style.editor_invisible,
-                editor_active_line: highlight.style.editor_active_line,
-                editor_gutter_background: highlight.style.editor_gutter_background,
-                highlight_styles: highlight,
-                fold_icon_renderer: Some(Rc::new(|_, _| Empty.into_any_element())),
-            };
-            let _ = input.update(cx, |state, _| state.set_editor_style(style));
+/// Hides only the lines in `folds`. The editor forgets some when it finds new
+/// places to fold.
+fn fold(input: &Entity<EditorState>, folds: &[FoldRange], cx: &mut App) {
+    if input.read(cx).display_map().folded_ranges() != folds {
+        input.update(cx, |state, cx| {
+            state.apply_highlighter_fold_candidates(folds.to_vec(), cx);
+            state.fold_all(cx);
+        });
+    }
+}
+
+/// The style of an editor in a review, which has its own controls for hidden
+/// lines.
+fn without_fold_arrows(cx: &App) -> InputEditorStyle {
+    let theme = cx.theme();
+    let highlight = theme.highlight_theme.clone();
+    let status = &highlight.style.status;
+    InputEditorStyle {
+        foreground: theme.foreground,
+        muted_foreground: theme.muted_foreground,
+        background: (highlight.style.editor_background).unwrap_or(theme.background),
+        border: theme.border,
+        selection: theme.selection,
+        caret: theme.caret,
+        diagnostics: DiagnosticColors {
+            error: status.error(cx),
+            warning: status.warning(cx),
+            info: status.info(cx),
+            hint: status.hint(cx),
         },
-        |_, _, _, _| {},
-    )
-    .absolute()
-    .size_0()
+        editor_invisible: highlight.style.editor_invisible,
+        editor_active_line: highlight.style.editor_active_line,
+        editor_gutter_background: highlight.style.editor_gutter_background,
+        highlight_styles: highlight,
+        fold_icon_renderer: Some(Rc::new(|_, _| Empty.into_any_element())),
+    }
 }
 
 /// Answers an editor's questions about its rows.
@@ -239,18 +240,28 @@ impl Dressing {
             .map(|hidden| FoldRange::new(hidden.first, hidden.last))
             .collect();
         self.look = Some(look);
-        // The editor forgets folds when it finds new places to fold after an
-        // edit, so they are compared every time.
-        if self.input.read(cx).display_map().folded_ranges() != self.folds {
-            let folds = self.folds.clone();
-            self.input.update(cx, |state, cx| {
-                state.unfold_all(cx);
-                state.apply_highlighter_fold_candidates(folds.clone(), cx);
-                for fold in folds {
-                    state.set_folded(fold.start_line, true, cx);
-                }
-            });
-        }
+        fold(&self.input, &self.folds, cx);
+    }
+
+    /// Keeps the look that the component changes whenever it renders the
+    /// editor. This element comes before the editor in the same parent, so it
+    /// has its turn after that, and before the editor lays out its lines.
+    pub(super) fn keep(&self) -> impl IntoElement + use<> {
+        let (input, folds) = (self.input.downgrade(), self.folds.clone());
+        canvas(
+            move |_, _, cx| {
+                let Some(input) = input.upgrade() else {
+                    return;
+                };
+                // A new editor takes the places to fold from its syntax tree.
+                fold(&input, &folds, cx);
+                let style = without_fold_arrows(cx);
+                input.update(cx, |state, _| state.set_editor_style(style));
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_0()
     }
 
     /// The hidden lines that a jump into them opened since they were hidden.
@@ -338,5 +349,79 @@ impl Dressing {
             state.set_cursor_surrounding_lines(None, window, cx);
             state.unfold_all(cx);
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{TestAppContext, component::input::Editor};
+    use retrowork_platform::changes::HiddenLines;
+
+    use super::*;
+
+    /// A page with one editor. It notes which lines each drawing hides.
+    struct Page {
+        input: Entity<EditorState>,
+        dressing: Dressing,
+        drawn: Rc<RefCell<Vec<Vec<FoldRange>>>>,
+    }
+
+    impl Render for Page {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let look = Look {
+                side: SideLayout {
+                    hidden: vec![HiddenLines { first: 0, last: 20 }],
+                    ..SideLayout::default()
+                },
+                lines: Vec::new(),
+                moved: Vec::new(),
+                words: Vec::new(),
+                names: Vec::new(),
+                colors: SideColors {
+                    line: gpui::red(),
+                    word: gpui::red(),
+                    moved: gpui::red(),
+                    blank: gpui::red(),
+                },
+            };
+            self.dressing.wear(look, cx);
+            let (input, drawn) = (self.input.clone(), self.drawn.clone());
+            let note = move |_, (), _: &mut Window, cx: &mut App| {
+                let folds = input.read(cx).display_map().folded_ranges().to_vec();
+                drawn.borrow_mut().push(folds);
+            };
+            div()
+                .size_full()
+                .child(self.dressing.keep())
+                .child(Editor::new(&self.input).h(gpui::relative(1.)))
+                .child(canvas(|_, _, _| {}, note).absolute().size_0())
+        }
+    }
+
+    /// The component forgets the hidden lines when it draws an editor for the
+    /// first time. The user must not see them flash up then.
+    #[gpui::test]
+    fn no_drawing_shows_the_hidden_lines(cx: &mut TestAppContext) {
+        let drawn = Rc::new(RefCell::new(Vec::new()));
+        let notes = drawn.clone();
+        cx.update(crate::init);
+        cx.add_window(|window, cx| {
+            let input = cx.new(|cx| EditorState::new(window, cx).line_number(true));
+            input.update(cx, |state, cx| {
+                state.set_highlighter("rust", cx);
+                state.set_value("fn item() {}\n".repeat(30), window, cx);
+            });
+            Page {
+                dressing: Dressing::new(&input, window, cx),
+                input,
+                drawn: notes,
+            }
+        });
+        cx.run_until_parked();
+        let drawn = drawn.take();
+        assert!(!drawn.is_empty());
+        for folds in drawn {
+            assert_eq!(folds, [FoldRange::new(0, 20)]);
+        }
     }
 }

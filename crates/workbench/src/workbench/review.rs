@@ -40,7 +40,7 @@ use super::{
     *,
 };
 pub(super) use dressing::Dressing;
-use dressing::{Look, SideColors, without_fold_arrows};
+use dressing::{Look, SideColors};
 use file::{ChangeId, FileView, OldText, Panes};
 use old_lines::{OldSource, old_lines};
 use stack::{GAP, HEADER, Section, Slice, StackScroll, in_window, stack};
@@ -1049,7 +1049,7 @@ impl Workbench {
                     .left(px(left.start))
                     .w(px(left.end - left.start))
                     .h_full()
-                    .child(without_fold_arrows(&input))
+                    .child(old.dressing.keep())
                     .child(
                         Editor::new(&input)
                             .xsmall()
@@ -1080,6 +1080,7 @@ impl Workbench {
             let mut synced = self.sync_source(view, source, window, cx);
             let down = above + skipped(&new_look.side);
             let sideways = state.sideways;
+            let mut kept = None;
             if let Some(editor) = self.editor_at(view) {
                 let mut dressing = (editor.dressing.take())
                     .unwrap_or_else(|| Dressing::new(&editor.input, window, cx));
@@ -1089,6 +1090,7 @@ impl Workbench {
                 } else {
                     dressing.park();
                 }
+                kept = Some(dressing.keep());
                 editor.dressing = Some(dressing);
             }
             let input = synced.input.clone();
@@ -1099,7 +1101,7 @@ impl Workbench {
                     .left(px(right.start))
                     .w(px(right.end - right.start))
                     .h_full()
-                    .child(without_fold_arrows(&input))
+                    .children(kept)
                     .child(area)
                     .children(painted.filter(|_| slice.is_some()).and_then(|look| {
                         self.painted_old_lines(
