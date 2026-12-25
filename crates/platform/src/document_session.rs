@@ -167,7 +167,7 @@ pub struct Diagnostic {
     pub message: String,
     /// The tool that reported it, such as `rust-analyzer`.
     pub source: String,
-    /// The rest of the tool's report, shown in Problem Details.
+    /// The rest of the tool's report, shown beside the list of problems.
     pub details: Arc<DiagnosticDetails>,
 }
 
@@ -179,7 +179,7 @@ pub struct DiagnosticDetails {
     pub code: Option<String>,
     /// Address of a page that explains the code.
     pub link: Option<String>,
-    /// The tool's own explanation of the code, possibly on several lines.
+    /// The tool's own explanation of the code, as Markdown.
     pub explanation: Option<String>,
     /// The whole report as the tool printed it, possibly on several lines.
     pub rendered: Option<String>,

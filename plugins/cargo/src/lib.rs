@@ -244,8 +244,12 @@ fn compiler_details(project: &Project, message: &Value) -> DiagnosticDetails {
         })
         .collect();
     let children = message.get("children").and_then(Value::as_array);
+    let mut link = None;
     for child in children.into_iter().flatten() {
         let mut text = child["message"].as_str().unwrap_or_default().to_owned();
+        if let Some(address) = text.strip_prefix("for further information visit ") {
+            link = Some(address.to_owned());
+        }
         let replacements: Vec<_> = spans(child)
             .filter_map(|span| span.get("suggested_replacement")?.as_str())
             .filter(|replacement| !replacement.is_empty())
@@ -264,8 +268,8 @@ fn compiler_details(project: &Project, message: &Value) -> DiagnosticDetails {
     }
     DiagnosticDetails {
         code: message["code"]["code"].as_str().map(str::to_owned),
-        link: None,
-        explanation: text_block(&message["code"]["explanation"]),
+        link,
+        explanation: text_block(&message["code"]["explanation"]).map(|text| explanation(&text)),
         rendered: text_block(&message["rendered"]),
         related,
     }
@@ -282,6 +286,25 @@ fn text_block(value: &Value) -> Option<String> {
         .map(|line| displayed_line(line, false))
         .collect();
     Some(lines.join("\n"))
+}
+
+/// What rustc says about a code, without the parts of its examples that only
+/// its own tests need: the hidden lines and the attributes after the language.
+fn explanation(text: &str) -> String {
+    let (mut in_code, mut in_rust) = (false, false);
+    let mut lines = Vec::new();
+    for line in text.lines() {
+        if let Some(attributes) = line.strip_prefix("```") {
+            in_code = !in_code;
+            let language = attributes.split([',', ' ']).next();
+            let others = ["text", "toml", "console", "sh", "none"];
+            in_rust = in_code && !language.is_some_and(|name| others.contains(&name));
+            lines.push(if in_rust { "```rust" } else { line });
+        } else if !(in_rust && (line == "#" || line.starts_with("# "))) {
+            lines.push(line);
+        }
+    }
+    lines.join("\n")
 }
 
 fn is_primary(span: &Value) -> bool {
@@ -2393,7 +2416,10 @@ mod tests {
             "message": {
                 "level": "error",
                 "message": "mismatched types",
-                "code": { "code": "E0308", "explanation": "Expected type did not match." },
+                "code": {
+                    "code": "E0308",
+                    "explanation": "Expected type did not match.\n\n```compile_fail,E0308\n# use std::fmt;\nlet x: u8 = \"a\";\n```\n\n```text\n# shown\n```\n"
+                },
                 "rendered": "error[E0308]: mismatched types\n --> app/src/main.rs:2:22\n\n",
                 "spans": [
                     span(2, 17, false, Some("arguments to this function are incorrect")),
@@ -2405,7 +2431,9 @@ mod tests {
                       "spans": [span(6, 9, false, Some("")), span(6, 4, true, None)] },
                     { "level": "help", "message": "try using a conversion method",
                       "spans": [suggestion] },
-                    { "level": "note", "message": "required by a bound", "spans": [] }
+                    { "level": "note", "message": "required by a bound", "spans": [] },
+                    { "level": "help", "spans": [],
+                      "message": "for further information visit https://example.invalid/E0308" }
                 ]
             }
         });
@@ -2432,8 +2460,11 @@ mod tests {
                     }),
                     details: Arc::new(DiagnosticDetails {
                         code: Some("E0308".into()),
-                        link: None,
-                        explanation: Some("Expected type did not match.".into()),
+                        link: Some("https://example.invalid/E0308".into()),
+                        explanation: Some(
+                            "Expected type did not match.\n\n```rust\nlet x: u8 = \"a\";\n```\n\n```text\n# shown\n```"
+                                .into()
+                        ),
                         rendered: Some(
                             "error[E0308]: mismatched types\n --> app/src/main.rs:2:22".into()
                         ),
@@ -2455,6 +2486,11 @@ mod tests {
                                 Some((3, 32))
                             ),
                             remark("note", "required by a bound", None),
+                            remark(
+                                "help",
+                                "for further information visit https://example.invalid/E0308",
+                                None
+                            ),
                         ],
                     }),
                 }),

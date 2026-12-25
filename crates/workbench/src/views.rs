@@ -19,16 +19,27 @@ use gpui::{
 };
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, Module, ModuleId, ModuleManifest, NameKind,
-    NativeModel, NativeValue, Registry, RowKind, SessionState, ViewEvent, ViewTarget,
+    NativeModel, NativeValue, Registry, RowKind, SessionState, Severity, ViewEvent, ViewTarget,
 };
 use serde_json::{Value, json};
 use std::{collections::HashMap, marker::PhantomData, rc::Rc};
 
 pub use crate::workbench::edit_preview::workspace_diff;
 
-/// Draws a row's kind in the label's text color using the bundled icon catalog.
+/// Draws a row's kind using the bundled icon catalog, in the label's text
+/// color unless the kind has its own.
 pub fn row_icon(kind: RowKind) -> Icon {
     let name = match kind {
+        RowKind::Problem(severity) => {
+            let name = match severity {
+                Severity::Error => IconName::CircleX,
+                Severity::Warning => IconName::TriangleAlert,
+                Severity::Note => IconName::Info,
+            };
+            return Icon::new(name)
+                .size(px(14.))
+                .text_color(crate::theme::tone(severity.tone()));
+        }
         RowKind::Project { .. } => IconName::Briefcase,
         RowKind::Package => IconName::Package,
         RowKind::Target => IconName::Target,

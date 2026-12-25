@@ -4,7 +4,10 @@ use super::*;
 use crate::views::formatted;
 use gpui::{
     ListOffset,
-    component::text::{TextView, TextViewState},
+    component::{
+        scroll::ScrollableElement as _,
+        text::{TextView, TextViewState},
+    },
 };
 use retrowork_platform::{MarkdownModel, TextLine};
 
@@ -15,6 +18,9 @@ const RECORDED: usize = 4_000;
 pub(in crate::workbench) struct ShownMarkdown {
     text: Rc<str>,
     state: Entity<TextViewState>,
+    /// The report above the text, and how far both are scrolled.
+    report: Rc<str>,
+    scroll: ScrollHandle,
 }
 
 impl Workbench {
@@ -27,7 +33,9 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let header = model.header.map(|line| self.text_header(&prefix, line));
-        let body = if model.text.is_empty() {
+        let body = if !model.report.is_empty() {
+            self.report_body(prefix, target, &model.report, &model.text, cx)
+        } else if model.text.is_empty() {
             self.hint(&prefix, &model.empty_hint)
         } else {
             self.markdown_body(prefix, target, &model.text, cx)
@@ -60,6 +68,36 @@ impl Workbench {
             )
     }
 
+    /// A report with formatted text below it, which scroll together.
+    fn report_body(
+        &mut self,
+        prefix: String,
+        target: ViewTarget,
+        report: &Rc<str>,
+        text: &Rc<str>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let view = self.markdown_view(&prefix, target, text, cx);
+        let shown = (self.markdown.get_mut(&prefix)).expect("the text was just parsed");
+        if shown.report != *report {
+            shown.report = Rc::clone(report);
+            shown.scroll.set_offset(gpui::Point::default());
+        }
+        let scroll = shown.scroll.clone();
+        div()
+            .id(eid(format!("{prefix}.scroll")))
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&scroll)
+            .px_2()
+            .py_1()
+            .child(self.report(&prefix, report, cx))
+            .child(self.text_block(&prefix, text, view).pt_2())
+            .vertical_scrollbar(&scroll)
+            .into_any_element()
+    }
+
+    /// Formatted text that fills the space it is given and scrolls in it.
     pub(in crate::workbench) fn markdown_body(
         &mut self,
         prefix: String,
@@ -67,9 +105,43 @@ impl Workbench {
         text: &Rc<str>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let shown = (self.markdown.entry(prefix.clone())).or_insert_with(|| ShownMarkdown {
+        let view = self.markdown_view(&prefix, target, text, cx);
+        self.text_block(&prefix, text, view.scrollable(true))
+            .size_full()
+            .px_2()
+            .pt_1()
+            .into_any_element()
+    }
+
+    /// `view` of `text` in the size of the other views, observed by automation.
+    fn text_block(&self, prefix: &str, text: &str, view: TextView) -> Div {
+        let recorded: String = text.chars().take(RECORDED).collect();
+        div()
+            .relative()
+            .text_size(px(FONT_SIZE))
+            .line_height(px(FONT_SIZE * 1.5))
+            .child(view)
+            .child(
+                Probe::new(format!("{prefix}.text"), Role::Text, "Text")
+                    .value(recorded)
+                    .element(&self.frame),
+            )
+    }
+
+    /// The formatted `text` of the view `prefix`. A link that the user follows
+    /// is reported to `target`.
+    fn markdown_view(
+        &mut self,
+        prefix: &str,
+        target: ViewTarget,
+        text: &Rc<str>,
+        cx: &mut Context<Self>,
+    ) -> TextView {
+        let shown = (self.markdown.entry(prefix.to_owned())).or_insert_with(|| ShownMarkdown {
             text: Rc::clone(text),
             state: cx.new(|cx| TextViewState::markdown(text, cx)),
+            report: "".into(),
+            scroll: ScrollHandle::new(),
         });
         if shown.text != *text {
             shown.text = Rc::clone(text);
@@ -83,21 +155,6 @@ impl Workbench {
             let event = ViewEvent::OpenLink(address);
             let _ = owner.update(cx, |this, cx| this.view_event(&target, event, window, cx));
         };
-        let view = formatted(TextView::new(&shown.state), follow, cx).scrollable(true);
-        let recorded: String = text.chars().take(RECORDED).collect();
-        div()
-            .relative()
-            .size_full()
-            .px_2()
-            .pt_1()
-            .text_size(px(FONT_SIZE))
-            .line_height(px(FONT_SIZE * 1.5))
-            .child(view)
-            .child(
-                Probe::new(format!("{prefix}.text"), Role::Text, "Text")
-                    .value(recorded)
-                    .element(&self.frame),
-            )
-            .into_any_element()
+        formatted(TextView::new(&shown.state), follow, cx)
     }
 }

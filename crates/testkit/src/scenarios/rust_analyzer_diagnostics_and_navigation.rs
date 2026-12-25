@@ -204,8 +204,8 @@ fn read_results_in_the_right_dock(ui: &mut Ui<'_>) -> Outcome {
 }
 
 /// Waits for a row of the table in the right dock whose top cell contains
-/// `text` and spans the dock, above the other cells of its row. Returns the
-/// row's element id.
+/// `text` and spans the dock beside the row's icon, above the other cells of
+/// the row. Returns the row's element id.
 fn expect_stacked(ui: &mut Ui<'_>, rows: &str, text: &str) -> Outcome<String> {
     let cells = rows.replace(".row.", ".stacked.");
     let snapshot = ui.wait_for(&format!("{text:?} in a row of stacked cells"), |snapshot| {
@@ -217,7 +217,7 @@ fn expect_stacked(ui: &mut Ui<'_>, rows: &str, text: &str) -> Outcome<String> {
     let id = top.id.replace(".stacked.", ".row.");
     let dock = snapshot.find("dock.right").ok_or("no right dock")?.bounds;
     let row = snapshot.find(&id).ok_or(format!("no `{id}`"))?.bounds;
-    if top.bounds.width < dock.width - 20. || row.height < top.bounds.height * 1.4 {
+    if top.bounds.width < dock.width - 40. || row.height < top.bounds.height * 1.4 {
         return Err(format!(
             "{top:?} does not span {dock:?} at the top of {row:?}"
         ));

@@ -25,8 +25,8 @@ use retrowork_language_server::{
 use retrowork_platform::workspace_edit::PreviewDecision;
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandError, CommandId, DocumentId, DocumentKind, Module,
-    ModuleManifest, Platform, Severity, SourceChoiceEvent, TextPoint, ViewContent, ViewEvent,
-    ViewId, ViewTarget,
+    ModuleManifest, Platform, RowKind, Severity, SourceChoiceEvent, TextPoint, ViewContent,
+    ViewEvent, ViewId, ViewTarget,
     document_session::{DocumentSession, SourceEvent},
     task::{Captured, OutputLine, Process, ProcessSpec},
 };
@@ -2512,10 +2512,10 @@ fn check_reports_when_the_diagnostic_limit_omits_records() {
     );
     assert!(cargo_status(&platform, "Check source errors"));
     let result = cargo_result(&mut platform, retrowork_projects::VIEW_PROBLEMS);
-    let ViewContent::ComponentTable(table) = result else {
+    let ViewContent::TableText(table, _) = result else {
         panic!("expected retained diagnostics in Problems");
     };
-    assert!(table.rows.iter().any(|row| row.cells[1] == "test error"));
+    assert!(table.rows.iter().any(|row| row.cells[0] == "test error"));
 }
 
 /// Whether the Cargo status shows `text` or names it in its detail.
@@ -3267,14 +3267,21 @@ fn saving_a_shared_target_checks_both_projects_but_an_excluded_package_checks_ne
     assert!(cargo_status(&platform, "Check source errors"));
 }
 
+/// The severity, message, place and tool of each row in Problems.
 fn problem_rows(platform: &Platform) -> Vec<Vec<String>> {
-    let ViewContent::ComponentTable(table) = platform
-        .view_content(&ViewId::literal(retrowork_projects::VIEW_PROBLEMS))
-        .unwrap()
+    let Some(ViewContent::TableText(table, _)) =
+        platform.view_content(&ViewId::literal(retrowork_projects::VIEW_PROBLEMS))
     else {
         panic!("missing Problems table");
     };
-    table.rows.iter().map(|row| row.cells.clone()).collect()
+    (table.rows.iter())
+        .map(|row| match row.kind {
+            Some(RowKind::Problem(severity)) => std::iter::once(severity.label().to_owned())
+                .chain(row.cells.clone())
+                .collect(),
+            _ => panic!("not a problem: {row:?}"),
+        })
+        .collect()
 }
 
 fn checked(platform: &mut Platform, tool: &str, message: &str) {
@@ -3886,7 +3893,7 @@ exec "$REAL_CARGO" "$@"
     );
     assert!(matches!(
         cargo_result(&mut platform, retrowork_projects::VIEW_PROBLEMS),
-        ViewContent::ComponentTable(_)
+        ViewContent::TableText(..)
     ));
     let started = trace(&platform, "rust.check.started").len();
     // Deliver the save without pumping the inbox that will reap the cancelled check.

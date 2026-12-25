@@ -1015,6 +1015,7 @@ impl ProjectWorkspace {
                     .push(PRIVATE_TOOL_PATH_NOTE.into(), Tone::Muted);
             }
             session.problems.clear();
+            session.chosen_problem.start_again();
             if showing_results {
                 let mut results = testing::TestRun::new(
                     generation,
@@ -1328,6 +1329,9 @@ impl ProjectWorkspace {
                 if is_active {
                     cx.shell.set_status(summary);
                 }
+                let has_errors = !result.outcome.succeeded()
+                    && !running.stopped
+                    && (session.problems.iter()).any(|problem| problem.severity == Severity::Error);
                 let debug = running
                     .debug
                     .take()
@@ -1339,6 +1343,14 @@ impl ProjectWorkspace {
                 });
                 session.last = Some(result);
                 drop(state);
+                // Problems shows each error in full. It replaces the view that
+                // the task brought up, not one the user turned to since.
+                let shows_task = [VIEW_OUTPUT, VIEW_TESTS]
+                    .iter()
+                    .any(|view| cx.shell.is_view_shown(view));
+                if is_active && has_errors && shows_task {
+                    cx.shell.show_view(ViewId::literal(VIEW_PROBLEMS));
+                }
                 if let Some(id) = reload {
                     self.reload_project(Some(id), cx).ok();
                 }

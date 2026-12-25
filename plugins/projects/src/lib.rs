@@ -20,8 +20,11 @@
 //! - **Build Output** (bottom dock): the running task's output, bounded, with
 //!   its state on top;
 //! - **Problems** (bottom dock): diagnostics from the last task and those
-//!   that tools such as language servers report for open documents; selecting
-//!   one opens its file at the reported line and column in the editor;
+//!   that tools such as language servers report for open documents, beside
+//!   everything the tool printed about the chosen one; selecting one opens its
+//!   file at the reported line and column in the editor. **Next Problem**,
+//!   **Previous Problem** and **Show Problem at Caret** (Go menu, Ctrl+.,
+//!   Ctrl+Shift+., Ctrl+F1) go through them from the editor;
 //! - **Test Results** (bottom dock): each test of the last test run with its
 //!   result, captured output and reported source location, and **Rerun
 //!   Tests** and **Rerun Failed Tests** (Run menu), which repeat that run's
@@ -71,7 +74,6 @@ pub use dep_info::{CompilerInputs, DependencyFiles};
 pub use dependencies::DependencyPackage;
 pub use files::{COMMAND_NEW_FILE, COMMAND_SELECT_OPENED};
 pub use health::ProjectIssue;
-use problems::{ProblemDetailsView, ProblemsView};
 pub use registry::ProjectRegistry;
 pub use session::MAX_RECENT_PROJECTS;
 pub use source_trees::{SourceLink, SourceTreeTarget, SourceTrees, TargetSourceTree};
@@ -118,8 +120,6 @@ pub const VIEW_TREE: &str = "projects.tree";
 pub const VIEW_FILES: &str = "projects.files";
 /// Id of the Problems view in the bottom dock.
 pub const VIEW_PROBLEMS: &str = "projects.problems";
-/// Id of the view that shows everything known about the selected problem.
-pub const VIEW_PROBLEM_DETAILS: &str = "projects.problem-details";
 /// Id of the Project Health view.
 pub const VIEW_HEALTH: &str = "projects.health";
 
@@ -330,8 +330,7 @@ struct Session {
     problems: Vec<Diagnostic>,
     tool_commands: BTreeMap<&'static str, TextLine>,
     background_problems: Option<(&'static str, Vec<Diagnostic>)>,
-    /// The problem last selected in Problems, kept while other rows come and go.
-    selected_problem: Option<problems::ProblemKey>,
+    chosen_problem: problems::Chosen,
     /// The build and run configurations and the active choices.
     configured: configured::Configured,
     argument_saves: argument_save::ArgumentSaves,
@@ -398,6 +397,11 @@ impl State {
         Ok(())
     }
 }
+impl Session {
+    fn project(&self) -> Option<&Project> {
+        self.current.as_ref().map(|current| &*current.project)
+    }
+}
 impl Default for Session {
     fn default() -> Self {
         Self {
@@ -427,7 +431,7 @@ impl Default for Session {
             problems: Vec::new(),
             tool_commands: BTreeMap::new(),
             background_problems: None,
-            selected_problem: None,
+            chosen_problem: problems::Chosen::default(),
             configured: configured::Configured::default(),
             argument_saves: argument_save::ArgumentSaves::default(),
             tests: None,
@@ -1084,22 +1088,7 @@ impl Module for ProjectsModule {
             Rc::new(health::HealthView(Rc::clone(&workspace))),
         )?;
         cx.view_on_demand(&ViewId::literal(VIEW_HEALTH))?;
-        cx.view(
-            ViewId::literal(VIEW_PROBLEMS),
-            "Problems",
-            ViewLocation::Bottom,
-            30,
-            Rc::new(ProblemsView(Rc::clone(&workspace))),
-        )?;
-        problems::contribute_status(cx, &workspace)?;
-        cx.view(
-            ViewId::literal(VIEW_PROBLEM_DETAILS),
-            "Problem Details",
-            ViewLocation::Bottom,
-            31,
-            Rc::new(ProblemDetailsView(Rc::clone(&workspace))),
-        )?;
-        cx.view_on_demand(&ViewId::literal(VIEW_PROBLEM_DETAILS))?;
+        problems::contribute(cx, &workspace)?;
         cx.view(
             ViewId::literal(VIEW_OUTPUT),
             "Build Output",

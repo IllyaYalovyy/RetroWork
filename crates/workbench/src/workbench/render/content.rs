@@ -1,12 +1,22 @@
 //! Native and built-in view content.
 
 use super::{
-    tables::{STACKED_ROW_HEIGHT, rest_width, stacked_row, stacked_title},
+    tables::{STACKED_ROW_HEIGHT, cut, rest_width, row_value, stacked_row, stacked_title},
     *,
 };
 use crate::views::row_icon;
-use gpui::component::Sizable as _;
-use retrowork_platform::{MenuContext, TableColumn, TableRow};
+use gpui::component::{Sizable as _, h_resizable, resizable_panel, v_resizable};
+use retrowork_platform::{MarkdownModel, MenuContext, TableColumn, TableRow};
+
+/// The least width that a table and the text beside it have each. In a place
+/// with less room the text is below the table.
+const LEAST_BESIDE: f32 = 320.;
+/// The share of the width that a table has at first when a text is beside it.
+const TABLE_SHARE: f32 = 0.45;
+/// The height that a table has at first above its text, and the least height
+/// of both.
+const TABLE_HEIGHT: f32 = 220.;
+const LEAST_BELOW: f32 = 80.;
 
 impl Workbench {
     pub(in crate::workbench) fn render_content(
@@ -42,6 +52,9 @@ impl Workbench {
             }
             ViewContent::ComponentTable(model) => {
                 self.render_component_table(prefix, target, model, window, cx)
+            }
+            ViewContent::TableText(table, text) => {
+                self.render_table_text(prefix, target, (table, text), window, cx)
             }
             ViewContent::InputText(model, input) => {
                 let field = self.render_view_input(&prefix, &target, input.as_ref(), window, cx);
@@ -82,6 +95,37 @@ impl Workbench {
             ViewContent::Markdown(model) => self.render_markdown(prefix, target, model, cx),
             ViewContent::Properties(model) => self.render_properties(prefix, model),
         }
+    }
+
+    /// A table with the text about its selected row beside it, or below it in
+    /// a narrow place. An empty table says so without a text.
+    fn render_table_text(
+        &mut self,
+        prefix: String,
+        target: ViewTarget,
+        (table, text): (TableModel, MarkdownModel),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let is_empty = table.rows.is_empty();
+        let table = self.render_component_table(prefix.clone(), target.clone(), table, window, cx);
+        if is_empty {
+            return table;
+        }
+        let text = self.render_markdown(prefix.clone(), target, text, cx);
+        self.fill_width(cx, move |_, width, _, _| {
+            let (parts, size, least) = if width >= 2. * LEAST_BESIDE {
+                let parts = h_resizable(eid(format!("{prefix}.beside")));
+                (parts, width * TABLE_SHARE, LEAST_BESIDE)
+            } else {
+                let parts = v_resizable(eid(format!("{prefix}.below")));
+                (parts, TABLE_HEIGHT, LEAST_BELOW)
+            };
+            let part = || resizable_panel().size_range(px(least)..Pixels::MAX);
+            (parts.child(part().size(px(size)).child(table)))
+                .child(part().child(text))
+                .into_any_element()
+        })
     }
 
     fn render_table(
@@ -272,7 +316,7 @@ impl Workbench {
                                     }
                                     let cells = row.cells.iter().zip(&columns).enumerate();
                                     line.children(cells.map(|(index, (text, column))| {
-                                        let cell = cell(column.width);
+                                        let cell = cut(cell(column.width), column);
                                         match (index, row.kind) {
                                             (0, Some(kind)) => cell
                                                 .flex()
@@ -290,7 +334,7 @@ impl Workbench {
                                         Role::Row,
                                         row.cells.last().cloned().unwrap_or_default(),
                                     )
-                                    .value(row.cells.join("\t"))
+                                    .value(row_value(row))
                                     .selected(is_selected)
                                     .element(&this.frame),
                                 )

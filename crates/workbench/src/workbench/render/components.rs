@@ -1,10 +1,11 @@
 //! Adapts platform inspection models to the component library's collection widgets.
 
 use super::{
-    tables::{STACKED_ROW_HEIGHT, rest_width, stacked_row, stacked_title},
+    tables::{STACKED_ROW_HEIGHT, cut, rest_width, row_value, stacked_row, stacked_title},
     tree::TREE_ROW_HEIGHT,
     *,
 };
+use crate::views::row_icon;
 use gpui::{
     KeyBinding,
     component::{
@@ -350,7 +351,7 @@ impl TableDelegate for Rows {
                 let cells = &row_data.cells;
                 element.child(
                     Probe::new(id, Role::Row, cells.last().cloned().unwrap_or_default())
-                        .value(cells.join("\t"))
+                        .value(row_value(row_data))
                         .selected(self.model.selected == Some(row))
                         .element(&self.frame),
                 )
@@ -371,11 +372,15 @@ impl TableDelegate for Rows {
             // error; the text of the row stays easy to read.
             let tone = if col == 0 { data.tone } else { Tone::Normal };
             let text = self.cell_label(row, col, cx).unwrap_or_default();
+            let icon = data.kind.filter(|_| col == 0).map(row_icon);
             div()
-                .truncate()
+                .flex()
+                .items_center()
+                .gap_1p5()
                 .line_height(px(TREE_ROW_HEIGHT))
                 .text_color(theme::tone(tone))
-                .child(text)
+                .children(icon)
+                .child(cut(div(), &self.model.columns[col]).child(text))
                 .into_any_element()
         } else {
             let id = format!("{}.stacked.{row}", self.prefix);

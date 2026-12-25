@@ -19,7 +19,7 @@ mod tints;
 use super::{find::SearchBar, render::DocumentView, review::Dressing, *};
 use gpui::component::{
     ActiveTheme as _, Rope, Sizable as _,
-    highlighter::{Diagnostic as EditorDiagnostic, DiagnosticSeverity, LanguageRegistry},
+    highlighter::LanguageRegistry,
     input::{
         AutoClosingPair, Editor, EditorState, InputEditsEvent, OverviewRulerDecoration,
         OverviewRulerDecorationCollection, OverviewRulerLane, Position, RangeDecoration,
@@ -36,7 +36,7 @@ use retrowork_platform::{
         Diagnostic, DocumentSession, SemanticColor, SemanticHighlighting, SemanticKind, SourceEdit,
     },
 };
-use std::sync::Arc;
+use std::{cmp::Reverse, sync::Arc};
 
 /// How long the caret stays in place before the modules are told.
 const CARET_REST: Duration = Duration::from_millis(100);
@@ -71,9 +71,12 @@ pub(super) struct SourceEditor {
     indentation: Option<Indentation>,
     /// How many session replacements the editor has shown.
     replacements: u64,
-    /// The diagnostics in the editor and the session revision they were
-    /// placed for.
-    diagnostics: Option<(Rc<[Diagnostic]>, u64)>,
+    /// The diagnostics in the editor, with the session revision and the
+    /// colours they were placed for.
+    diagnostics: Option<(Rc<[Diagnostic]>, u64, ThemeMode)>,
+    /// The lines under them. The component's own diagnostics would open a
+    /// popover over the text wherever the pointer passes.
+    underlines: Option<TextDecorationCollection>,
     /// The errors and warnings along the scroll bar.
     problems: Option<OverviewRulerDecorationCollection>,
     semantic: Option<TextDecorationCollection>,
@@ -241,6 +244,7 @@ impl Workbench {
             indentation: None,
             replacements: 0,
             diagnostics: None,
+            underlines: None,
             problems: None,
             semantic: None,
             semantic_colors: None,
@@ -834,22 +838,11 @@ impl Workbench {
         let position = text_point_at(state.text(), state.cursor());
         let selected = state.selected_text().chars().take(4096).collect::<String>();
         // One line per underlined diagnostic: severity, start and message.
-        let diagnostics = (state
-            .diagnostics()
-            .into_iter()
-            .flat_map(|shown| shown.iter()))
-        .map(|entry| {
-            let start = entry.diagnostic.range.start;
-            format!(
-                "{:?} {}:{} {}",
-                entry.diagnostic.severity,
-                start.line + 1,
-                start.character + 1,
-                entry.diagnostic.message
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+        let diagnostics = model.editing.as_ref().map(DocumentSession::diagnostics);
+        let diagnostics = (diagnostics.iter().flat_map(|shown| shown.iter()))
+            .map(|entry| format!("{:?} {} {}", entry.severity, entry.start, entry.message))
+            .collect::<Vec<_>>()
+            .join("\n");
         let save = model.editing.as_ref().map(|session| session.status());
         let save_state = save.as_ref().map_or("Read-only".to_owned(), |status| {
             if source.protected {
@@ -1073,63 +1066,89 @@ impl SourceEditor {
         self.semantic_colors = Some((Rc::clone(colors), mode));
     }
 
-    /// Places the session's diagnostics in the editor when they or the text
-    /// changed since they were placed. Lines past the end of the text are
-    /// moved to its last line; the editor clamps columns itself.
+    /// Underlines the session's diagnostics and marks errors and warnings
+    /// along the scroll bar, when they or the text changed since.
     fn show_diagnostics(&mut self, session: &DocumentSession, cx: &mut Context<Workbench>) {
-        let current = (session.diagnostics(), session.revision());
-        if (self.diagnostics.as_ref()).is_some_and(|(shown, revision)| {
-            Rc::ptr_eq(shown, &current.0) && *revision == current.1
+        let current = (session.diagnostics(), session.revision(), cx.theme().mode);
+        if (self.diagnostics.as_ref()).is_some_and(|(shown, revision, mode)| {
+            Rc::ptr_eq(shown, &current.0) && (*revision, *mode) == (current.1, current.2)
         }) {
             return;
         }
-        let problems = self.input.update(cx, |input, cx| {
-            let text = input.text().clone();
-            let last = text.lines_len().saturating_sub(1);
-            let place = |point: TextPoint| {
-                let position = editor_position(point);
-                Position::new(position.line.min(last as u32), position.character)
-            };
-            if let Some(shown) = input.diagnostics_mut() {
-                shown.reset(&text);
-                shown.extend(current.0.iter().map(|diagnostic| {
-                    EditorDiagnostic::new(
-                        place(diagnostic.start)..place(diagnostic.end),
-                        diagnostic.message.clone(),
-                    )
-                    .with_severity(match diagnostic.severity {
-                        Severity::Error => DiagnosticSeverity::Error,
-                        Severity::Warning => DiagnosticSeverity::Warning,
-                        Severity::Note => DiagnosticSeverity::Info,
-                    })
-                    .with_source(diagnostic.source.clone())
-                }));
-            }
-            cx.notify();
-            let marks = current.0.iter().filter_map(|diagnostic| {
-                let tone = match diagnostic.severity {
-                    Severity::Error => Tone::Error,
-                    Severity::Warning => Tone::Warning,
-                    Severity::Note => return None,
+        let text = self.input.read(cx).text().clone();
+        let mut places: Vec<_> = (current.0.iter())
+            .map(|diagnostic| (diagnostic.severity, underlined(&text, diagnostic)))
+            .collect();
+        // Where some overlap, the last one is seen.
+        places.sort_by_key(|(severity, _)| Reverse(*severity));
+        let color = |severity| match severity {
+            Severity::Error => crate::theme::tone(Tone::Error),
+            Severity::Warning => crate::theme::tone(Tone::Warning),
+            Severity::Note => crate::theme::tone(Tone::Info),
+        };
+        let lines = (places.iter())
+            .map(|(severity, range)| {
+                let line = gpui::UnderlineStyle {
+                    thickness: px(1.),
+                    color: Some(color(*severity).into()),
+                    wavy: true,
                 };
-                let start = text.position_to_offset(&place(diagnostic.start));
-                let end = text.position_to_offset(&place(diagnostic.end)).max(start);
-                Some(
-                    OverviewRulerDecoration::new(start..end)
-                        .with_lane(OverviewRulerLane::Right)
-                        .with_color(crate::theme::tone(tone).into()),
-                )
-            });
-            marks.collect()
-        });
+                let style = gpui::HighlightStyle {
+                    underline: Some(line),
+                    ..Default::default()
+                };
+                TextDecoration::new(range.clone(), style)
+            })
+            .collect();
+        let marks = (places.into_iter())
+            .filter(|(severity, _)| *severity != Severity::Note)
+            .map(|(severity, range)| {
+                OverviewRulerDecoration::new(range)
+                    .with_lane(OverviewRulerLane::Right)
+                    .with_color(color(severity).into())
+            })
+            .collect();
+        let input = &self.input;
+        self.underlines
+            .get_or_insert_with(|| {
+                input.update(cx, |input, cx| {
+                    input.create_decorations_collection(Vec::new(), cx)
+                })
+            })
+            .set(lines, cx);
         self.problems
             .get_or_insert_with(|| {
-                self.input.update(cx, |input, cx| {
+                input.update(cx, |input, cx| {
                     input.create_overview_ruler_decorations_collection(Vec::new(), cx)
                 })
             })
-            .set(problems, cx);
+            .set(marks, cx);
         self.diagnostics = Some(current);
+    }
+}
+
+/// The bytes of `text` to underline for `diagnostic`. A place without an
+/// extent, such as where a sign is missing, takes the character at it, or the
+/// one before it at the end of a line. Lines past the end of the text stand for
+/// its last line.
+fn underlined(text: &Rope, diagnostic: &Diagnostic) -> Range<usize> {
+    let last = text.lines_len().saturating_sub(1) as u32;
+    let offset = |point| {
+        let mut position = editor_position(point);
+        position.line = position.line.min(last);
+        text.position_to_offset(&position)
+    };
+    let (start, end) = (offset(diagnostic.start), offset(diagnostic.end));
+    if start < end {
+        return start..end;
+    }
+    let on_line = |character: &char| !matches!(character, '\r' | '\n');
+    match text.chars_at(start).next().filter(on_line) {
+        Some(at) => start..start + at.len_utf8(),
+        None => {
+            let before = text.chars_at(start).prev().filter(on_line);
+            start - before.map_or(0, char::len_utf8)..start
+        }
     }
 }
 

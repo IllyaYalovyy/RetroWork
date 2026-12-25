@@ -134,14 +134,8 @@ impl ViewProvider for Picker {
         let state = self.state.borrow();
         ViewContent::Table(TableModel {
             columns: vec![
-                TableColumn {
-                    title: "Process".into(),
-                    width: None,
-                },
-                TableColumn {
-                    title: "PID".into(),
-                    width: Some(100.),
-                },
+                TableColumn::new("Process", None),
+                TableColumn::new("PID", Some(100.)),
             ],
             rows: state.rows.clone(),
             selected: state.selected,

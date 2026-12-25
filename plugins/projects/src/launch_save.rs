@@ -1319,6 +1319,7 @@ impl DocumentObserver for ProjectWorkspace {
     fn update_documents(&self, cx: &mut CommandContext<'_>) {
         self.update_coverage(cx);
         self.follow(cx);
+        self.follow_problems(cx.shell);
 
         {
             let state = self.state.borrow();

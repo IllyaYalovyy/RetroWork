@@ -454,26 +454,11 @@ impl ViewProvider for LogDocumentView {
         let state = self.0.state.borrow();
         ViewContent::Table(TableModel {
             columns: vec![
-                TableColumn {
-                    title: "Line".into(),
-                    width: Some(56.),
-                },
-                TableColumn {
-                    title: "Time".into(),
-                    width: Some(176.),
-                },
-                TableColumn {
-                    title: "Level".into(),
-                    width: Some(64.),
-                },
-                TableColumn {
-                    title: "Component".into(),
-                    width: Some(150.),
-                },
-                TableColumn {
-                    title: "Message".into(),
-                    width: None,
-                },
+                TableColumn::new("Line", Some(56.)),
+                TableColumn::new("Time", Some(176.)),
+                TableColumn::new("Level", Some(64.)),
+                TableColumn::new("Component", Some(150.)),
+                TableColumn::new("Message", None),
             ],
             rows: Rc::clone(&state.rows),
             selected: state.selected,

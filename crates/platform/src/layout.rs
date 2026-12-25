@@ -88,7 +88,7 @@ impl Default for DockLayout {
             },
             left_lower: default_left_lower(),
             bottom: DockState {
-                size: 190.,
+                size: 260.,
                 visible: true,
             },
             right: default_right(),
@@ -100,7 +100,7 @@ impl Default for DockLayout {
 
 impl std::fmt::Display for DockLayout {
     /// The layout in one line, e.g. `left 300 shown, left-lower 240 hidden,
-    /// bottom 190 shown, right 320 shown`, followed by the views moved to the
+    /// bottom 260 shown, right 320 shown`, followed by the views moved to the
     /// right and the tabs that were opened and closed, e.g. `, output on the
     /// right, tab projects.coverage opened`.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -296,7 +296,7 @@ mod tests {
         layout.set_visible(ViewLocation::Bottom, false);
         assert_eq!(
             layout.to_string(),
-            "left 300 shown, left-lower 240 shown, bottom 190 hidden, right 320 shown"
+            "left 300 shown, left-lower 240 shown, bottom 260 hidden, right 320 shown"
         );
         layout.on_right.insert(ViewId::literal("a"));
         assert!(layout.to_string().ends_with("shown, a on the right"));

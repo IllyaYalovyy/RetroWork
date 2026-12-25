@@ -3142,6 +3142,8 @@ fn go_to_definition_opens_the_place_in_another_project() {
     assert_eq!(platform.shell().active_document().unwrap().id, id);
 
     // Several definitions are listed; none opens nothing.
+    let greet = TextPoint::new(1, 14);
+    session(&platform, id).unwrap().set_cursor(greet);
     let answers = json!({
         "textDocument/definition": [
             { "uri": project.uri("main.fake"), "range": range(0, 0) },
@@ -3561,8 +3563,8 @@ fn platform_with_problems(project: &Project, flags: &[&str]) -> Platform {
 /// The messages in the Problems view.
 fn problems(platform: &Platform) -> Vec<String> {
     match platform.view_content(&ViewId::literal(retrowork_projects::VIEW_PROBLEMS)) {
-        Some(ViewContent::ComponentTable(table)) => (table.rows.iter())
-            .map(|row| row.cells[1].clone())
+        Some(ViewContent::TableText(table, _)) => (table.rows.iter())
+            .map(|row| row.cells[0].clone())
             .collect(),
         other => panic!("not a table: {other:?}"),
     }

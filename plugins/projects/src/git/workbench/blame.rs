@@ -258,9 +258,8 @@ impl ViewProvider for Pane {
     fn content(&self, shell: &Shell) -> ViewContent {
         let shown = self.0.blame.shown.borrow();
         let hint = |hint: &str| MarkdownModel {
-            header: None,
-            text: "".into(),
             empty_hint: hint.to_owned(),
+            ..MarkdownModel::default()
         };
         // The last answer stays until the next one is there.
         ViewContent::Markdown(match (&*shown, active_line(shell, 0)) {
@@ -272,6 +271,7 @@ impl ViewProvider for Pane {
                 }),
                 text: shown.text.clone(),
                 empty_hint: shown.hint.clone(),
+                ..MarkdownModel::default()
             },
             _ => hint("Reading the history…"),
         })

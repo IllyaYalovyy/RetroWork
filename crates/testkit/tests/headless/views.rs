@@ -86,10 +86,7 @@ struct WideTable(
 
 impl ViewProvider for WideTable {
     fn content(&self, _: &Shell) -> ViewContent {
-        let column = |title: &str, width| retrowork_platform::TableColumn {
-            title: title.into(),
-            width,
-        };
+        let column = retrowork_platform::TableColumn::new;
         let row = |message: &str| retrowork_platform::TableRow {
             kind: None,
             cells: vec!["error".into(), message.into(), "main.rs:1".into()],
@@ -624,10 +621,7 @@ impl ViewProvider for ContextList {
             tone: Tone::Normal,
         };
         ViewContent::Table(retrowork_platform::TableModel {
-            columns: vec![retrowork_platform::TableColumn {
-                title: "Row".into(),
-                width: None,
-            }],
+            columns: vec![retrowork_platform::TableColumn::new("Row", None)],
             rows: Rc::new(vec![row("first"), row("second")]),
             selected: self.0.row.get(),
             filter: None,
@@ -830,9 +824,8 @@ impl ViewProvider for CaretPane {
     fn content(&self, _: &Shell) -> ViewContent {
         let line = self.0.get();
         ViewContent::Markdown(MarkdownModel {
-            header: None,
             text: format!("[Line {line}](https://example.com/{line})").into(),
-            empty_hint: String::new(),
+            ..MarkdownModel::default()
         })
     }
 

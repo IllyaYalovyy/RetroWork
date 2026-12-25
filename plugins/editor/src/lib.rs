@@ -164,17 +164,14 @@ pub const MAX_SOURCE_BYTES: u64 = 4 * 1024 * 1024;
 /// that one shows the file, such as a review, and else opens the file in a tab
 /// or switches to its tab. Moves the cursor. The place
 /// left is added to the navigation history when `path` is another file or
-/// `point` is far away. The status bar names the location. The file is read
-/// in the background; the request takes effect after the current command
-/// returns.
+/// `point` is far away. The file is read in the background; the request takes
+/// effect after the current command returns.
 pub fn open_source(shell: &mut Shell, path: &Path, point: TextPoint) {
-    shell.set_status(format!("Source: {}:{point}", path.display()));
     go(shell, path, ViewEvent::Jump(Some(point)));
 }
 
 /// Jumps to a resolved location and records the previous source location, even on the same line.
 pub fn open_search_match(shell: &mut Shell, path: &Path, point: TextPoint) {
-    shell.set_status(format!("Source: {}:{point}", path.display()));
     go(shell, path, native(SearchJump(point)));
 }
 
@@ -201,7 +198,7 @@ pub fn open_event() -> ViewEvent {
 /// Opens `path` in a tab, or switches to its tab, for the user to work in it.
 /// The cursor stays where it was when the file was open before.
 pub fn open_source_file(shell: &mut Shell, path: &Path) {
-    shell.set_status(format!("Source: {}", path.display()));
+    shell.set_status("");
     let resource = path.display().to_string();
     shell.open_document_with_event(source_kind(), resource, open_event());
 }
@@ -215,7 +212,6 @@ pub fn preview_source_file(shell: &mut Shell, path: &Path) {
 /// Finishes a navigation begun with [`go_to_source_file`]: moves the cursor of
 /// `path` to `point` without adding to the navigation history again.
 pub fn reveal_source(shell: &mut Shell, path: &Path, point: TextPoint) {
-    shell.set_status(format!("Source: {}:{point}", path.display()));
     go(shell, path, ViewEvent::Reveal(point));
 }
 
@@ -227,8 +223,10 @@ fn native<T: Clone + PartialEq + std::fmt::Debug + 'static>(event: T) -> ViewEve
     ViewEvent::Native(retrowork_platform::NativeValue::new(event))
 }
 
-/// Delivers `event`, a jump, to the source at `path`.
+/// Delivers `event`, a jump, to the source at `path`. What the status bar said
+/// about finding the place is over.
 fn go(shell: &mut Shell, path: &Path, event: ViewEvent) {
+    shell.set_status("");
     shell.go_to_document(source_kind(), path.display().to_string(), event);
 }
 

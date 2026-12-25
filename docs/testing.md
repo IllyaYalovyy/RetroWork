@@ -219,13 +219,14 @@ the headless driver advances its clock by the tooltip delay. Ids:
 | `view.<view>.line.<n>`, `view.<view>.prop.<name>` | text line, property row |
 | `source.choices`, `.row.<n>`, `.text`, `.empty` | list at the caret, a row in it valued with the type of the name, the documentation of the selected row, and what is said instead of rows |
 | `view.<view>.header`, `view.<view>.text` | line above a text that does not scroll; formatted text, valued with its first 4000 characters as Markdown |
+| `view.<view>.report` | text of a tool about the chosen row, valued with the text |
 | `doc.tab.<kind>:<resource>`, `….close` | document tab, valued with the folders that tell apart tabs of the same name, and its close button |
 | `doc.group`, `doc2.group`, `doc.divider` | first and second editor group, selected while it has the focus; the divider between them, recorded when a drag resizes them |
 | `doc2.…` | every `doc.…` id of a document's controls, in the second editor group |
 | `doc.filter`, `doc.summary`, `doc.row.<n>` | active document's filter field, summary, rows |
 | `doc.empty`, `view.<view>.empty` | placeholder text |
 | `status.message` | status bar message with paths shortened to their last part; absent once its time is over |
-| `status.<item>`, `….severity`, `….progress`, `….spinner` | status label (`workspace`, `git`, `problems`, `cargo`, `analysis`) with what it says in words, also when the bar draws icons; `error` or `warning` icon, bar with its percentage, spinner |
+| `status.<item>`, `….severity`, `….progress`, `….spinner` | status label (`workspace`, `git`, `problems`, `problem`, `cargo`, `analysis`) with what it says in words, also when the bar draws icons; `error` or `warning` icon, bar with its percentage, spinner |
 | `status.modules` | how many modules could not be loaded; absent when all were |
 | `status.position`, `status.indentation`, `status.language`, `status.read-only` | caret and selection, indentation and language of the text the user works on; present for a text that cannot be edited |
 | `doc.position`, `doc.save-state` | place, language and indentation, and full save state of an editor; recorded for tests, not drawn |

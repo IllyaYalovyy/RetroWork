@@ -473,13 +473,24 @@ View > Toolbar shows the buttons as icons with tooltips, the default, as icons
 with their titles below, or as titles alone; the choice is kept with the
 session. Tabs of files with the same name also show the folders that tell
 them apart, such as `alpha/src`. *Build Output* streams the tool's output with its state;
-*Problems* lists errors first, then warnings and notes, and selecting one
-opens the file at that line. Double-click a problem or press `Enter` on it to
-open *Problem Details*: its project, the tool that reported it, its code
-with the compiler's explanation or the language server's link, every
-labelled span, note, help and suggestion, and the compiler's complete text
-line for line. Click a place in the details to open it. The details keep following the selected problem when a build or the
-language server refreshes Problems, and are empty once it is gone.
+*Problems* lists errors first, then warnings and notes, and comes to the
+front when a build fails. Selecting a problem opens the file at that line and
+shows everything the compiler said about it beside the list: its text line for
+line and in colour, links to the other places it names, and the explanation of
+its error code. The text can be selected and copied. Double-click a problem or
+press `Enter` to go on in the editor.
+
+You do not need the list to go through problems:
+
+| Action | Shortcut |
+|---|---|
+| Go to the next or previous problem | Ctrl+., Ctrl+Shift+. |
+| Read the problem at the caret in full | Ctrl+F1 |
+
+The status bar names the problem on the line of the caret; click it to read all
+of it. The list follows the caret, and the choice stays on the same problem when
+a build or the language server refreshes the list. Nothing opens over the text
+while you work.
 
 ### Check, lint, clean and document Cargo projects
 

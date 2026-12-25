@@ -1027,8 +1027,8 @@ struct SourceDocument {
     path: RefCell<Option<PathBuf>>,
     /// Text from an interrupted session, waiting for the file to load.
     recovered: RefCell<Option<RecoveredText>>,
-    /// The cursor of the last session, until an editing session holds it.
-    restored_cursor: Cell<Option<TextPoint>>,
+    /// Where the cursor goes once the text is loaded and a session holds it.
+    wanted_cursor: Cell<Option<TextPoint>>,
 }
 impl SourceDocument {
     fn new(
@@ -1056,7 +1056,7 @@ impl SourceDocument {
             monitor,
             path: RefCell::new(None),
             recovered: RefCell::new(None),
-            restored_cursor: Cell::new(None),
+            wanted_cursor: Cell::new(None),
         }
     }
 }
@@ -1112,7 +1112,7 @@ impl SourceDocument {
                         } else {
                             let session = DocumentSession::new(file);
                             session.set_dependency_read_only(dependency);
-                            if let Some(cursor) = self.restored_cursor.take() {
+                            if let Some(cursor) = self.wanted_cursor.take() {
                                 session.set_cursor(cursor);
                             }
                             *self.editing.borrow_mut() = Some(session);
@@ -1195,12 +1195,7 @@ impl ViewProvider for SourceDocument {
         let (Some(line), Some(column)) = (number("line"), number("column")) else {
             return;
         };
-        let point = TextPoint::new(line, column);
-        match self.editing.borrow().as_ref() {
-            Some(session) => session.set_cursor(point),
-            None => self.restored_cursor.set(Some(point)),
-        }
-        self.reveal_at(point);
+        self.reveal_at(TextPoint::new(line, column));
     }
     fn can_close(&self) -> Result<(), retrowork_platform::CloseError> {
         if let Some(reason) = self.pending.get() {
@@ -1394,11 +1389,16 @@ impl SourceDocument {
     fn cursor(&self) -> Option<TextPoint> {
         (self.editing.borrow().as_ref())
             .map(DocumentSession::cursor)
-            .or(self.restored_cursor.get())
+            .or(self.wanted_cursor.get())
     }
 
-    /// Asks the editor to move the cursor to `point`.
+    /// Asks the editor to move the cursor to `point`. The modules see it there
+    /// at once, or as soon as the text is loaded.
     fn reveal_at(&self, point: TextPoint) {
+        match self.editing.borrow().as_ref() {
+            Some(session) => session.set_cursor(point),
+            None => self.wanted_cursor.set(Some(point)),
+        }
         let serial = self.serial.get() + 1;
         self.serial.set(serial);
         self.reveal.set(Some(Reveal { point, serial }));

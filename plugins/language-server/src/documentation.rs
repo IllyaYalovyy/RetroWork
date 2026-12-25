@@ -523,16 +523,15 @@ impl Answer {
                 tone: Tone::Muted,
             }),
             text: shown.text.clone(),
-            empty_hint: String::new(),
+            ..MarkdownModel::default()
         })
     }
 }
 
 fn hint(text: &str) -> ViewContent {
     ViewContent::Markdown(MarkdownModel {
-        header: None,
-        text: "".into(),
         empty_hint: text.to_owned(),
+        ..MarkdownModel::default()
     })
 }
 

@@ -305,7 +305,7 @@ pub struct Diagnostic {
     pub message: String,
     /// Where it is; `None` when the tool named no place.
     pub location: Option<Location>,
-    /// The rest of the tool's report, shown in Problem Details.
+    /// The rest of the tool's report, shown beside the list of problems.
     pub details: Arc<DiagnosticDetails>,
 }
 

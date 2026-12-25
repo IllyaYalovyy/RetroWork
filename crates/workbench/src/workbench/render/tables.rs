@@ -6,7 +6,7 @@
 
 use super::*;
 use gpui::canvas;
-use retrowork_platform::{TableColumn, TableRow};
+use retrowork_platform::{RowKind, TableColumn, TableRow};
 
 /// The least width of the column that takes the space the others leave, in a
 /// table that shows its columns side by side.
@@ -28,25 +28,46 @@ pub(super) fn rest_width(columns: &[TableColumn], width: f32) -> Option<f32> {
     (rest >= LEAST_REST || columns.iter().all(|column| column.width.is_some())).then_some(rest)
 }
 
+/// Cuts what does not fit into a cell of `column`.
+pub(super) fn cut<Cell: gpui::Styled>(cell: Cell, column: &TableColumn) -> Cell {
+    let cell = cell.min_w_0().overflow_hidden().whitespace_nowrap();
+    if column.keeps_end {
+        cell.text_ellipsis_start()
+    } else {
+        cell.text_ellipsis()
+    }
+}
+
+/// What `row` says in words: the meaning of its icon, then its cells.
+pub(super) fn row_value(row: &TableRow) -> String {
+    let severity = match row.kind {
+        Some(RowKind::Problem(severity)) => Some(severity.label()),
+        _ => None,
+    };
+    let cells = row.cells.iter().map(String::as_str);
+    (severity.into_iter().chain(cells).collect::<Vec<_>>()).join("\t")
+}
+
 /// Sorts what belongs to each column into the one on top and the others.
 fn top_and_others<'a>(
-    columns: &[TableColumn],
+    columns: &'a [TableColumn],
     cells: impl Iterator<Item = &'a String>,
-) -> (Vec<&'a str>, Vec<&'a str>) {
-    let (top, others): (Vec<_>, Vec<_>) =
-        (columns.iter().zip(cells)).partition(|(column, _)| column.width.is_none());
-    let text = |cells: Vec<(_, &'a String)>| {
-        (cells.into_iter().map(|(_, cell)| cell.as_str()))
-            .filter(|cell| !cell.is_empty())
-            .collect()
-    };
-    (text(top), text(others))
+) -> (String, Vec<(&'a TableColumn, &'a str)>) {
+    let (top, others): (Vec<_>, Vec<_>) = (columns.iter().zip(cells))
+        .map(|(column, cell)| (column, cell.as_str()))
+        .filter(|(_, cell)| !cell.is_empty())
+        .partition(|(column, _)| column.width.is_none());
+    let top: Vec<_> = top.into_iter().map(|(_, cell)| cell).collect();
+    (top.join(" · "), others)
 }
 
 /// Names the columns in the order in which a row stacks their cells.
 pub(super) fn stacked_title(columns: &[TableColumn]) -> String {
     let (top, others) = top_and_others(columns, columns.iter().map(|column| &column.title));
-    [top, others].concat().join(" · ")
+    let others = others.into_iter().map(|(_, title)| title);
+    (std::iter::once(top.as_str()).chain(others))
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 /// The cells of `row` one above the other, with the top cell observed as `id`.
@@ -59,11 +80,11 @@ pub(super) fn stacked_row(
 ) -> Stateful<Div> {
     let (top, others) = top_and_others(columns, row.cells.iter());
     // The longest cell gives way, so that short ones stay whole beside it.
-    let longest = others.iter().map(|cell| cell.len()).max();
-    let others = others.into_iter().map(|cell| {
+    let longest = others.iter().map(|(_, cell)| cell.len()).max();
+    let others = others.into_iter().map(|(column, cell)| {
         let cell_line = div().child(cell.to_owned());
         if Some(cell.len()) == longest {
-            cell_line.min_w_0().truncate()
+            cut(cell_line, column)
         } else {
             cell_line.flex_none()
         }
@@ -72,7 +93,6 @@ pub(super) fn stacked_row(
         .filter(|(_, cell)| !cell.is_empty())
         .map(|(column, cell)| format!("{}: {cell}", column.title))
         .collect();
-    let top = top.join(" · ");
     div()
         .id(eid(id.clone()))
         .size_full()

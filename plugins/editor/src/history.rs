@@ -191,8 +191,7 @@ impl History {
             if let Some(here) = here {
                 self.push(direction.reverse(), here);
             }
-            cx.shell
-                .set_status(format!("Source: {}:{}", place.resource, place.point));
+            cx.shell.set_status("");
             // A place in a review is shown there while the review is open.
             if let Some(host) = place.host {
                 cx.shell.activate_open_document(host);

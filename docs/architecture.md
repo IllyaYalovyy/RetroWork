@@ -651,19 +651,21 @@ Test and Stop, one running task at a time, Build Output with the task's
 state, and Problems, which also lists the diagnostics on open documents'
 editing sessions, errors first. Selecting a diagnostic or a target opens its file through
 the Editor module's `open_source`, the only part of the editor that Projects
-uses. Opening a problem (`ViewEvent::RowActivate`, from a double click or
-Enter in a component table) shows Problem Details. Its rows come from the
-`DiagnosticDetails` that a tool attaches to each diagnostic when it parses
+uses. Problems is a `ViewContent::TableText`: the list, and beside it (below
+it in a narrow dock) everything about the chosen problem. That text comes from
+the `DiagnosticDetails` that a tool attaches to each diagnostic when it parses
 the report: Cargo keeps rustc's code and its explanation, span labels, child
 notes and help with their suggestions, and rendered text; the Language
 Servers module keeps the code, its explanation link and the related
-locations. Problems remembers the selection by project, source and the whole
-diagnostic rather than by row, so a refresh that reorders rows keeps it, and
-a selection that is no longer listed shows nothing. Problem Details looks
-the selection up in the list Problems applies: the one Problems shows while
-it is in front, otherwise the one the details were opened from, which is a
-check or build result only when they were opened from it. A build tool connects to these workflows through a `ProjectProvider`, registered with the
-`ProjectRegistry` service:
+locations. The workbench colours the report by the marks compilers print, not
+by its language. Each project remembers its choice by source, severity,
+message, code and place rather than by row, so a refresh that reorders rows
+keeps it, and a problem that moved is found by the nearest line. Once it is
+gone, the problem that took its row is shown. An observer of documents lets the
+choice follow a caret that is moved, not one that moves because of typing.
+What several tools report about the same place and code is listed once. A build
+tool connects to these workflows through a `ProjectProvider`, registered with
+the `ProjectRegistry` service:
 
 | Provider method | Cargo |
 |---|---|
@@ -1552,11 +1554,11 @@ text, if they carry one. Others are stale and dropped: a delayed publication
 for version 1 never reaches a document that was sent version 2. At most 1000
 per document are kept, sorted by place, on the document's `DocumentSession`.
 That session is the one shared object both sides already hold: the workbench
-editor places the diagnostics into GPUI Kit's own `DiagnosticSet`, again after
-every edit so their offsets fall inside the text, and draws its underlines and
-hover text; Projects' Problems view lists them after the task problems of the
-same severity. No
-module depends on another for this. A restarted or failed server's
+editor underlines the diagnostics with GPUI Kit's text decorations, again after
+every edit so their offsets fall inside the text; Projects' Problems view lists
+them after the task problems of the same severity. The toolkit's own diagnostics
+are not used because they open a popover under the pointer. No module depends on
+another for this. A restarted or failed server's
 diagnostics are cleared; so are those of a document saved under a new name.
 
 rust-analyzer publishes diagnostics only when they change, so after a dropped

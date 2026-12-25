@@ -42,6 +42,7 @@ mod comments;
 mod editing;
 mod language;
 mod palette;
+mod problems;
 mod recovery;
 mod review;
 mod search;

@@ -33,7 +33,8 @@ native workbench views still need to be compiled into the application.
 
 Search covers open projects. Generated sources are excluded by default.
 Click the problem counts in the status bar after a compiler error to open
-Problems and jump to the reported source position. Build Output shows the compiler's full span.
+Problems and jump to the reported source position. Problems shows the compiler's
+full text beside the list.
 A tool failure can leave Problems empty. Project Health shows the failure and
 the Retry Check action. Cargo can execute build scripts and macros. Analysis
 of code that needs them requires workspace consent.
@@ -525,9 +526,13 @@ closed may require a new measurement.
   Project.
 - rust-analyzer's diagnostics are underlined in the editor and listed in
   Problems after the build's problems of the same severity, errors first.
-  Double-click or Enter on a problem opens Problem Details with its project,
-  source, code with rustc's explanation or the server's link, related places,
-  span labels, notes, help, suggestions and Cargo's complete compiler text. The Go menu offers Definition,
+  Beside the list stands everything about the chosen problem: Cargo's complete
+  compiler text in colour, links to the other places it names, and rustc's
+  explanation of its code or the server's link. Ctrl+. and Ctrl+Shift+. go
+  through the problems from the editor, the status bar names the one on the line
+  of the caret, and Ctrl+F1 shows it in the list. A failed build brings the list
+  to the front. No text opens over the source under the pointer. The Go menu
+  offers Definition,
   Declaration, Type Definition, Implementations, Call Hierarchy, References,
   and Document Symbols. Call Hierarchy lists direct incoming and outgoing
   calls. Ctrl+T opens a list over the window that finds functions, types
@@ -1259,34 +1264,36 @@ logs and log-stats was 95.07% of lines (11,845 of 12,459), measured with
 `scripts/coverage.sh`; this does not measure the whole application.
 Performance tests remain suspended. No commits or pushes were made.
 
-### Problem Details
+### Problems in full
 
-Problems uses the component table in both of its modes, so the arrow keys
-move the selection, and a double click or Enter opens Problem Details in the
-bottom dock, or wherever the user moved it. Cargo's parser keeps rustc's code
-and its explanation, span labels, child notes and help with their
-suggestions, and the rendered text on each diagnostic; the Language Servers module keeps the code, its
-explanation link and related locations. Nothing is read back from Build
-Output. The rendered text and the explanation are shown line for line in the
-fixed-width font so the marks under a quoted line stay aligned. Problems
-lists errors, then warnings, then notes, each in reported order. The
-selection is kept by project, source and everything the diagnostic reported,
-so reports that share a message and place but differ in code, notes or
-places each open their own details; a refresh keeps it on the same problem
-without opening its file again, and once that problem is gone nothing is
-selected and the details are empty. Only fully identical problems resolve to
-the first of them. The details look the selection up only in the list
-Problems applies, so a retained check or build result opened earlier from
-the Cargo indicator cannot bring back a problem that ordinary Problems no
-longer lists.
+Problems is a list with the text of the chosen problem beside it, or below it
+when the dock is narrow. The divider between them can be dragged. Cargo's parser
+keeps rustc's code and its explanation, span labels, child notes and help with
+their suggestions, and the rendered text on each diagnostic; the Language
+Servers module keeps the code, its explanation link and related locations.
+Nothing is read back from Build Output. The rendered text is shown line for line
+in the fixed-width font, so the marks under a quoted line stay aligned, with
+errors, warnings, notes and help in their colours. It can be selected, and a
+button copies all of it. A tool without such a text gets one in the same form.
+Below it are links to the other places it names and the explanation of the code.
+
+Problems lists errors, then warnings, then notes, each in reported order. What
+several tools report about the same place and code is listed once. The arrow keys
+move through the list and open each place while the keyboard stays there; Enter
+or a double click goes on in the editor. The choice is kept by project, source,
+severity, message, code and place, so a refresh keeps it on the same problem
+without opening its file again, and a problem that only moved is still found.
+Once it is gone, the problem that took its row is shown. A caret moved to a line
+with a problem chooses it; typing does not change the choice.
 
 Tests: `plugins/cargo/src/lib.rs` checks the details parsed from a rustc
 message; `plugins/language-server/tests/language_server.rs` checks codes,
 explanation links and related locations with UTF-16 columns;
-`plugins/projects/tests/projects.rs` checks ordering, details, places and the
-selection across refreshes in two projects with the same file names, reports
-that differ only in their details, and a retained check result that must not
-come back after a successful build.
+`plugins/projects/tests/projects.rs` checks ordering, texts, links and the
+choice across refreshes in two projects with the same file names, going through
+problems from the editor, and a retained check result that must not come back
+after a successful build. A headless test reads a report with the keyboard and
+the pointer.
 
 ### Rust declarations, types, implementations, calls and workspace symbols
 

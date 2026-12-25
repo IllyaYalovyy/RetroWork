@@ -1046,15 +1046,11 @@ impl ViewProvider for LocationsView {
                 }
             })
             .collect();
-        let column = |title: &str, width: Option<f32>| TableColumn {
-            title: title.into(),
-            width,
-        };
         ViewContent::Table(TableModel {
             columns: vec![
-                column("Symbol", Some(220.)),
-                column("Kind", Some(110.)),
-                column("Location", None),
+                TableColumn::new("Symbol", Some(220.)),
+                TableColumn::new("Kind", Some(110.)),
+                TableColumn::new("Location", None).keeping_end(),
             ],
             rows: Rc::new(rows),
             selected: results.selected,

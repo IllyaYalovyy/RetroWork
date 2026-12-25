@@ -282,18 +282,12 @@ impl Editor {
 struct CoverageView(Rc<ProjectWorkspace>);
 
 fn columns() -> Vec<TableColumn> {
-    [
-        ("File", None),
-        ("Line coverage", Some(120.)),
-        ("Covered / measured", Some(165.)),
-        ("State", Some(95.)),
+    vec![
+        TableColumn::new("File", None).keeping_end(),
+        TableColumn::new("Line coverage", Some(120.)),
+        TableColumn::new("Covered / measured", Some(165.)),
+        TableColumn::new("State", Some(95.)),
     ]
-    .into_iter()
-    .map(|(title, width)| TableColumn {
-        title: title.into(),
-        width,
-    })
-    .collect()
 }
 
 fn ratio(covered: u64, measured: u64) -> String {

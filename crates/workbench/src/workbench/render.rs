@@ -18,6 +18,7 @@ mod content;
 mod docks;
 mod groups;
 mod markdown;
+mod report;
 mod status;
 mod tables;
 mod toolbar;
@@ -912,8 +913,8 @@ mod tests {
     #[test]
     fn absolute_paths_are_shortened_to_their_last_part() {
         assert_eq!(
-            compact_paths("Source: /home/me/app/src/main.rs:5:9"),
-            "Source: main.rs:5:9"
+            compact_paths("Skipped /home/me/app/src/main.rs:5:9: it is gone"),
+            "Skipped main.rs:5:9: it is gone"
         );
         assert_eq!(
             compact_paths("Cannot save as /home/me/app/main.rs: it is open in another document"),

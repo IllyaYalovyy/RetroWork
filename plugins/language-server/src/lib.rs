@@ -721,17 +721,13 @@ impl ViewProvider for ServersView {
                 ],
             })
             .collect();
-        let column = |title: &str, width: Option<f32>| TableColumn {
-            title: title.into(),
-            width,
-        };
         ViewContent::Table(TableModel {
             columns: vec![
-                column("Server", Some(140.)),
-                column("Folder", Some(320.)),
-                column("State", None),
-                column("Documents", Some(90.)),
-                column("Restarts", Some(80.)),
+                TableColumn::new("Server", Some(140.)),
+                TableColumn::new("Folder", Some(320.)).keeping_end(),
+                TableColumn::new("State", None),
+                TableColumn::new("Documents", Some(90.)),
+                TableColumn::new("Restarts", Some(80.)),
             ],
             summary: match rows.len() {
                 0 => "No language server is running. Open a source file to start one.".into(),

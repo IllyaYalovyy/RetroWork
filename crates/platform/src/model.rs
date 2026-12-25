@@ -196,6 +196,8 @@ pub enum RowKind {
     Match,
     /// A name that a program declares.
     Name(NameKind),
+    /// A problem that a tool reported.
+    Problem(Severity),
     /// An explanation shown in full, on several lines in a narrow tree.
     Message,
     /// A line of tool output shown in full as the tool printed it, in a
@@ -416,12 +418,32 @@ impl TreeModel {
 }
 
 /// A column of a [`TableModel`].
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct TableColumn {
     /// Header text of the column.
     pub title: String,
     /// Width in logical pixels, or `None` to take the remaining space.
     pub width: Option<f32>,
+    /// Whether a cell that does not fit keeps its end, as the name of a file
+    /// after its folders.
+    pub keeps_end: bool,
+}
+
+impl TableColumn {
+    /// A column of `width`, or one that takes the space the others leave.
+    pub fn new(title: &str, width: Option<f32>) -> Self {
+        Self {
+            title: title.to_owned(),
+            width,
+            keeps_end: false,
+        }
+    }
+
+    /// Cuts a cell that does not fit at its start, for paths.
+    pub fn keeping_end(mut self) -> Self {
+        self.keeps_end = true;
+        self
+    }
 }
 
 /// A row of a [`TableModel`]: one cell per column.
@@ -591,10 +613,13 @@ pub struct PropertyModel {
 }
 
 /// Formatted text, such as the documentation of an item.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct MarkdownModel {
     /// A line above the text that stays in place while the text scrolls.
     pub header: Option<TextLine>,
+    /// What a compiler printed, shown above the text as in a terminal: in a
+    /// fixed-width font, with its marks in colour.
+    pub report: Rc<str>,
     /// The text as Markdown. A link in it that the user follows is reported as
     /// [`ViewEvent::OpenLink`]. Images are not loaded.
     pub text: Rc<str>,
@@ -669,6 +694,9 @@ pub enum ViewContent {
     ComponentTree(TreeModel),
     /// A row-selectable table with component-provided pointer and keyboard navigation.
     ComponentTable(TableModel),
+    /// Such a table with the text about its selected row beside it, or below it
+    /// in a narrow place.
+    TableText(TableModel, MarkdownModel),
     /// A scrolling text view with an optional expression or command field.
     InputText(TextModel, Option<InputModel>),
     /// Instructions and status lines above a single-line submission field.
