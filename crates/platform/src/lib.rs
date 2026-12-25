@@ -50,6 +50,7 @@ pub mod command;
 pub mod contribution;
 pub mod core;
 pub mod dap;
+mod diagnostics;
 pub mod document_file;
 pub mod document_session;
 pub mod external;

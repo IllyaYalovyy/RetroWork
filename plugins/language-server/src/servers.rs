@@ -2476,9 +2476,8 @@ fn details(
         }),
         link: (diagnostic.code_description.as_ref())
             .map(|description| description.href.to_string()),
-        explanation: None,
-        rendered: None,
         related: related.collect(),
+        ..DiagnosticDetails::default()
     }
 }
 

@@ -480,6 +480,12 @@ line and in colour, links to the other places it names, and the explanation of
 its error code. The text can be selected and copied. Double-click a problem or
 press `Enter` to go on in the editor.
 
+Where the compiler suggests a change, **Apply** below its text makes it in the
+editor, and one Undo takes it back. In the editor the same changes are the first
+in the list of Code Actions (`Alt+Enter`) on the line of the problem. They stay
+at hand while you edit around them; once the text that they are for changes,
+they are no longer offered.
+
 You do not need the list to go through problems:
 
 | Action | Shortcut |
@@ -491,6 +497,12 @@ The status bar names the problem on the line of the caret; click it to read all
 of it. The list follows the caret, and the choice stays on the same problem when
 a build or the language server refreshes the list. Nothing opens over the text
 while you work.
+
+What a build, a run, a test or a check found is underlined in the editor too,
+and moves with its text as you type, so the next problem is still found after
+the lines above it changed. Once you edit the text of a problem its underline
+goes, and the list shows it muted until the next build or check, or until an
+undo brings its text back.
 
 ### Check, lint, clean and document Cargo projects
 
@@ -885,8 +897,8 @@ Check on save can run **cargo check** or **cargo clippy** after a successful
 save of a Rust source file or Cargo manifest in the workspace, including a
 member outside the workspace root. Cargo can run
 scripts and macros during either check, independently of the analysis settings.
-The latest check result appears in *Problems* and is underlined in open
-editors whose saved text still matches. A newer save cancels the running
+The latest check result appears in *Problems*, where it replaces what the last
+build found, and is underlined in open editors. A newer save cancels the running
 check and replaces any pending request. Checks reuse private Cargo artifacts
 while enabled for an open project. Explicit Build uses its configured directories.
 RetroWork removes the private artifacts in the background after checks are
@@ -899,12 +911,14 @@ diagnostic count limit.
 buffers. It opens only when you ask for it. An icon tells what each name is, its
 type stands on the right, and the documentation of the selected name is shown
 beside the list. Type or press Backspace to refine it. Use the arrow keys or
-Page Up and Page Down to select
-a choice, then press Enter or Tab to accept it, or click a choice once.
-A function is inserted with its parentheses, and the caret between them if it
-takes arguments. Escape or a click outside closes the list. One editor undo removes the
-insertion and any import it added. Code Actions (`Alt+Enter`) lists the changes
-that the language server offers at the caret in the same way.
+Page Up and Page Down to select a choice, then press Enter or Tab to accept it,
+or click a choice once. A function is inserted with its parentheses, and the
+caret between them if it takes arguments. Escape or a click outside closes the
+list. One editor undo removes the insertion and any import it added.
+
+Code Actions (`Alt+Enter`) lists the changes that the compiler suggested for the
+problems on the line, and then those that the language server offers at the
+caret, in the same way. A change of the open file is made at once.
 
 **Show Documentation** (`Ctrl+Alt+D`) opens the *Documentation* pane on the
 right. It explains the code at the caret: its declaration, its documentation

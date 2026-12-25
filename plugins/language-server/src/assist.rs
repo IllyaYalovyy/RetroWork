@@ -3,8 +3,8 @@
 //! Assistance actions run from commands on the active document. The import
 //! probe only determines whether the Organize Imports command can be offered.
 //! Changes to the text still require a user command.
-//! Code actions and edits to multiple files or closed files require
-//! confirmation. Undo Language Edit takes a change back across all its files.
+//! Edits to multiple files or closed files require confirmation. Undo Language
+//! Edit takes a change back across all its files.
 
 mod completion;
 mod snippet;
@@ -23,7 +23,7 @@ use std::{
 use lsp_types::{
     CodeActionContext, CodeActionKind, CodeActionParams, CodeActionTriggerKind,
     Diagnostic as ProtocolDiagnostic, DiagnosticSeverity, Position, Range, RenameParams,
-    TextDocumentIdentifier, TextDocumentPositionParams,
+    TextDocumentIdentifier, TextDocumentPositionParams, TextEdit,
     request::{CodeActionRequest, Completion, Rename, Request as _},
 };
 use retrowork_platform::{
@@ -39,7 +39,7 @@ use serde_json::Value;
 use crate::{
     LanguageServers, RequestError, RequestHandle, VIEW_ASSIST, answers,
     answers::{Choice, Choices},
-    edits::{DiskSnapshot, EditError, Known, Operation},
+    edits::{DiskSnapshot, EditError, FileEdit, Known, Operation},
     found::file_name,
     navigation::{active_session, available},
     servers::OrganizeImports,
@@ -636,7 +636,7 @@ impl Assist {
                     files_text(changed)
                 ),
             };
-            self.offer(plan, summary, false, cx.shell)
+            self.offer(plan, summary, cx.shell)
                 .map(Some)
                 .map_err(|error| error.to_string())
         })();
@@ -813,9 +813,17 @@ impl Assist {
         if !current || self.servers.generation(spot.document) != Some(asked.generation) {
             return Err(RequestError::Outdated.to_string());
         }
-        let Choices { choices, hidden } = answers::code_actions(value, |kind| {
+        let Choices {
+            mut choices,
+            hidden,
+        } = answers::code_actions(value, |kind| {
             action != Action::OrganizeImports || is_organize_imports(kind)
         })?;
+        if action == Action::CodeActions
+            && let Some(session) = spot.session(shell)
+        {
+            choices.splice(..0, suggested_fixes(&session, spot));
+        }
         if choices.is_empty()
             && let Some(name) = loading
         {
@@ -849,15 +857,15 @@ impl Assist {
         )
     }
 
-    /// Confirms code actions and workspace changes through the same preview.
+    /// Applies an edit of the open document in front, which one undo takes
+    /// back. Shows any other for confirmation.
     fn offer(
         &self,
         mut edit: WorkspaceEdit,
         applied_summary: String,
-        preview: bool,
         shell: &mut Shell,
     ) -> Result<Shown, EditError> {
-        if edit.needs_preview() || (preview && !edit.is_empty()) {
+        if edit.needs_preview() {
             return Ok(Shown {
                 summary: format!("Review changes to {}", files_text(edit.len())),
                 preview: Some(Preview {
@@ -1085,7 +1093,7 @@ impl Assist {
             format!("Applied `{}` in {}", choice.label, files_text(plan.len()))
         };
         let mut shown = self
-            .offer(plan, summary, asked.action == Action::CodeActions, cx.shell)
+            .offer(plan, summary, cx.shell)
             .map_err(|e| not_applied(&e))?;
         if let Some(preview) = &mut shown.preview {
             preview.created = self.created_source(&choice.files).map(|path| Created {
@@ -1316,6 +1324,41 @@ fn files_text(count: usize) -> String {
         1 => "1 file".into(),
         count => format!("{count} files"),
     }
+}
+
+/// What the compiler suggests for the problems on the lines of `spot`, as
+/// actions that can be picked like those of the server.
+fn suggested_fixes(session: &DocumentSession, spot: &Spot) -> Vec<Choice> {
+    let text = session.text();
+    let line = |byte: usize| text::point_at(&text, byte.min(text.len())).line;
+    let lines = match &spot.selection {
+        Some(bytes) if !bytes.is_empty() => line(bytes.start)..=line(bytes.end),
+        _ => spot.point.line..=spot.point.line,
+    };
+    let position = |point| text::position(&text, point, spot.encoding);
+    (session.diagnostics().iter())
+        .filter(|problem| problem.start.line <= *lines.end() && problem.end.line >= *lines.start())
+        .flat_map(|problem| session.fixes(&problem.details))
+        .map(|fix| {
+            let edits = fix.parts.into_iter().map(|part| {
+                TextEdit::new(
+                    Range::new(position(part.start), position(part.end)),
+                    part.text,
+                )
+            });
+            Choice {
+                label: fix.title,
+                detail: CodeActionKind::QUICKFIX.as_str().to_owned(),
+                files: vec![Operation::Edit(FileEdit {
+                    path: spot.path.clone(),
+                    version: None,
+                    edits: edits.collect(),
+                    cursor: None,
+                })],
+                ambiguous: false,
+            }
+        })
+        .collect()
 }
 
 /// The diagnostics relevant to the requested selection or caret.

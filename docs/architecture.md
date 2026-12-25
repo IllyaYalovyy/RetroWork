@@ -658,14 +658,33 @@ the report: Cargo keeps rustc's code and its explanation, span labels, child
 notes and help with their suggestions, and rendered text; the Language
 Servers module keeps the code, its explanation link and the related
 locations. The workbench colours the report by the marks compilers print, not
-by its language. Each project remembers its choice by source, severity,
-message, code and place rather than by row, so a refresh that reorders rows
-keeps it, and a problem that moved is found by the nearest line. Once it is
-gone, the problem that took its row is shown. An observer of documents lets the
+by its language. Each project remembers its choice by severity, message, code
+and place rather than by row, so a refresh that reorders rows keeps it, and a
+problem that moved is found by the nearest line. Once it is gone, the problem
+that took its row is shown. An observer of documents lets the
 choice follow a caret that is moved, not one that moves because of typing.
-What several tools report about the same place and code is listed once. A build
-tool connects to these workflows through a `ProjectProvider`, registered with
-the `ProjectRegistry` service:
+What several tools report about the same line is listed once: an error by its
+line alone, because each tool words it in its own way, and a warning by its code.
+
+The same observer hands the problems of tasks and checks to the
+`DocumentSession` of each open document, which keeps them apart from those of a
+language server. The session moves both with every edit: by the edited range, or
+by comparing the lines when several were replaced at once. It leaves out a
+tool's problem whose own text was edited or whose suggested change was made,
+because only the next run can tell whether it is fixed. All are back where the
+tool found them once the text is the one that it read, as after an undo. A
+language server answers soon, so its problems stay until then. Problems shows
+the places of the session, and a save writes them back to the result, so they
+are still right after the editor is closed. The session moves the changes that
+the compiler suggests (`Fix`) in the same way. Each carries the lines that the
+compiler read, so it is only offered for a file that still has them, and it is
+dropped when the text that it replaces is edited. Problems and Code Actions both
+apply it to the document in front; one from Problems waits until the editor
+shows the file, because the editor can only undo what changes after that. A
+finished check of the whole project replaces what the last task found.
+
+A build tool connects to these workflows through a `ProjectProvider`, registered
+with the `ProjectRegistry` service:
 
 | Provider method | Cargo |
 |---|---|
@@ -1558,8 +1577,8 @@ editor underlines the diagnostics with GPUI Kit's text decorations, again after
 every edit so their offsets fall inside the text; Projects' Problems view lists
 them after the task problems of the same severity. The toolkit's own diagnostics
 are not used because they open a popover under the pointer. No module depends on
-another for this. A restarted or failed server's
-diagnostics are cleared; so are those of a document saved under a new name.
+another for this. A restarted or failed server's diagnostics are cleared; so are
+those of a document saved under a new name.
 
 rust-analyzer publishes diagnostics only when they change, so after a dropped
 publication it may publish nothing for the current text. A server that offers

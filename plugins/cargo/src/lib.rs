@@ -43,9 +43,9 @@ use retrowork_platform::{
     },
 };
 use retrowork_projects::{
-    ActionId, BuildConfiguration, DependencyFiles, Diagnostic, DiagnosticDetails, Interpretation,
-    Location, MENU_CARGO, Project, ProjectProvider, ProjectRegistry, RelatedInformation, Request,
-    Scope, SettingField, Severity, Target, TargetKind,
+    ActionId, BuildConfiguration, DependencyFiles, Diagnostic, DiagnosticDetails, Fix, FixPart,
+    Interpretation, Location, MENU_CARGO, Project, ProjectProvider, ProjectRegistry,
+    RelatedInformation, Request, Scope, SettingField, Severity, Target, TargetKind,
 };
 use semver::Version;
 use serde_json::Value;
@@ -175,17 +175,11 @@ fn compiler_message(project: &Project, message: &Value) -> Vec<Interpretation> {
             tone: tone(severity),
         })
         .collect();
-    items.extend(
-        compiler_diagnostic(project, message)
-            .map(|(diagnostic, _)| Interpretation::Diagnostic(diagnostic)),
-    );
+    items.extend(compiler_diagnostic(project, message).map(Interpretation::Diagnostic));
     items
 }
 
-fn compiler_diagnostic(
-    project: &Project,
-    message: &Value,
-) -> Option<(Diagnostic, Option<TextPoint>)> {
+fn compiler_diagnostic(project: &Project, message: &Value) -> Option<Diagnostic> {
     let severity = severity(message.get("level")?.as_str()?)?;
     // Summaries such as "aborting due to 2 previous errors" have no span and
     // are not problems of their own.
@@ -198,9 +192,7 @@ fn compiler_diagnostic(
         line: start.line,
         column: start.column,
     });
-    let end = location
-        .as_ref()
-        .map(|_| TextPoint::new(number(primary, "line_end"), number(primary, "column_end")));
+    let end = TextPoint::new(number(primary, "line_end"), number(primary, "column_end"));
     let mut text = message["message"].as_str().unwrap_or_default().to_owned();
     if let Some(code) = message["code"]["code"]
         .as_str()
@@ -208,28 +200,32 @@ fn compiler_diagnostic(
     {
         text.push_str(&format!(" [{code}]"));
     }
-    Some((
-        Diagnostic {
-            severity,
-            message: text,
-            location,
-            details: Arc::new(compiler_details(project, message)),
-        },
-        end,
-    ))
+    Some(Diagnostic {
+        severity,
+        message: text,
+        end: location.is_some().then_some(end),
+        details: Arc::new(compiler_details(project, message, location.as_ref())),
+        location,
+    })
 }
 
-/// What a compiler message says besides its text: its code and rustc's
-/// explanation of it, the labels of its spans, its notes, help and
+/// The entries of the list `key` of `value`, or none.
+fn entries<'a>(value: &'a Value, key: &str) -> impl Iterator<Item = &'a Value> {
+    value[key].as_array().into_iter().flatten()
+}
+
+fn spans(value: &Value) -> impl Iterator<Item = &Value> {
+    entries(value, "spans")
+}
+
+/// What a compiler message about `location` says besides its text: its code
+/// and rustc's explanation of it, the labels of its spans, its notes, help and
 /// suggestions, and the whole message as rustc printed it.
-fn compiler_details(project: &Project, message: &Value) -> DiagnosticDetails {
-    fn spans(value: &Value) -> impl Iterator<Item = &Value> {
-        value
-            .get("spans")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-    }
+fn compiler_details(
+    project: &Project,
+    message: &Value,
+    location: Option<&Location>,
+) -> DiagnosticDetails {
     let mut related: Vec<_> = spans(message)
         .filter_map(|span| {
             let label = span
@@ -243,24 +239,20 @@ fn compiler_details(project: &Project, message: &Value) -> DiagnosticDetails {
             })
         })
         .collect();
-    let children = message.get("children").and_then(Value::as_array);
     let mut link = None;
-    for child in children.into_iter().flatten() {
-        let mut text = child["message"].as_str().unwrap_or_default().to_owned();
+    let mut fixes = Vec::new();
+    for child in entries(message, "children") {
+        let text = child["message"].as_str().unwrap_or_default();
         if let Some(address) = text.strip_prefix("for further information visit ") {
             link = Some(address.to_owned());
         }
-        let replacements: Vec<_> = spans(child)
-            .filter_map(|span| span.get("suggested_replacement")?.as_str())
-            .filter(|replacement| !replacement.is_empty())
-            .map(|replacement| format!("`{replacement}`"))
-            .collect();
-        if !replacements.is_empty() {
-            text.push_str(&format!(": {}", replacements.join(", ")));
+        if let Some(location) = location {
+            fixes.extend(suggested_fixes(project, child, text, &location.file));
         }
+        let new = spans(child).filter_map(|span| span["suggested_replacement"].as_str());
         related.push(RelatedInformation {
             kind: child["level"].as_str().unwrap_or_default().to_owned(),
-            message: text,
+            message: with_new_text(text, new),
             place: (spans(child).find(|span| is_primary(span)))
                 .or_else(|| spans(child).next())
                 .and_then(|span| span_place(project, span)),
@@ -272,7 +264,58 @@ fn compiler_details(project: &Project, message: &Value) -> DiagnosticDetails {
         explanation: text_block(&message["code"]["explanation"]).map(|text| explanation(&text)),
         rendered: text_block(&message["rendered"]),
         related,
+        fixes,
     }
+}
+
+/// The words of a suggestion and the texts that it puts in, the way rustc
+/// writes them on one line.
+fn with_new_text<'a>(message: &str, new: impl Iterator<Item = &'a str>) -> String {
+    let new: Vec<_> = (new.map(str::trim))
+        .filter(|text| !text.is_empty())
+        .map(|text| format!("`{text}`"))
+        .collect();
+    if new.is_empty() {
+        message.to_owned()
+    } else {
+        format!("{message}: {}", new.join(", "))
+    }
+}
+
+/// The changes of `file` that the remark `child` of a compiler message
+/// suggests. Changes of other files and those with a blank for the user to
+/// fill in are left out.
+fn suggested_fixes(project: &Project, child: &Value, message: &str, file: &Path) -> Vec<Fix> {
+    let part = |span: &Value| {
+        let text = span["suggested_replacement"].as_str()?;
+        let certainty = span["suggestion_applicability"].as_str()?;
+        let (place, start) = span_place(project, span)?;
+        let lines = entries(span, "text").filter_map(|line| line["text"].as_str());
+        let is_whole = ["MachineApplicable", "MaybeIncorrect"].contains(&certainty);
+        (is_whole && place == file).then(|| FixPart {
+            start,
+            end: TextPoint::new(number(span, "line_end"), number(span, "column_end")),
+            lines: lines.map(str::to_owned).collect(),
+            text: text.to_owned(),
+        })
+    };
+    let Some(parts) = spans(child).map(part).collect::<Option<Vec<_>>>() else {
+        return Vec::new();
+    };
+    // A remark can offer several ways. The parts of each are in order, so the
+    // next way starts at the first part that does not follow the one before it.
+    parts
+        .chunk_by(|before, next| before.end <= next.start && before.start < next.start)
+        .map(|parts| {
+            let first_lines = parts
+                .iter()
+                .filter_map(|part| part.text.trim().lines().next());
+            Fix {
+                title: with_new_text(message, first_lines),
+                parts: parts.to_vec(),
+            }
+        })
+        .collect()
 }
 
 /// Text of several lines from a compiler message, with each line cut as in
@@ -328,11 +371,8 @@ fn number(span: &Value, key: &str) -> usize {
         .unwrap_or(1)
 }
 
-/// Reads a compiler or Clippy diagnostic and its end point from Cargo's JSON.
-pub fn check_diagnostic(
-    project: &Project,
-    line: &OutputLine,
-) -> Option<(Diagnostic, Option<TextPoint>)> {
+/// Reads a compiler or Clippy diagnostic from Cargo's JSON.
+pub fn check_diagnostic(project: &Project, line: &OutputLine) -> Option<Diagnostic> {
     if line.stream != Stream::Stdout || line.truncated {
         return None;
     }
@@ -2411,6 +2451,8 @@ mod tests {
         };
         let mut suggestion = span(3, 32, true, None);
         suggestion["suggested_replacement"] = json!(".to_string()");
+        suggestion["suggestion_applicability"] = json!("MaybeIncorrect");
+        suggestion["text"] = json!([{ "text": "the line", "highlight_start": 32 }]);
         let message = json!({
             "reason": "compiler-message",
             "message": {
@@ -2458,6 +2500,7 @@ mod tests {
                         line: 2,
                         column: 22,
                     }),
+                    end: Some(TextPoint::new(2, 25)),
                     details: Arc::new(DiagnosticDetails {
                         code: Some("E0308".into()),
                         link: Some("https://example.invalid/E0308".into()),
@@ -2492,8 +2535,54 @@ mod tests {
                                 None
                             ),
                         ],
+                        fixes: vec![Fix {
+                            title: "try using a conversion method: `.to_string()`".into(),
+                            parts: vec![FixPart {
+                                start: TextPoint::new(3, 32),
+                                end: TextPoint::new(3, 35),
+                                lines: vec!["the line".into()],
+                                text: ".to_string()".into(),
+                            }],
+                        }],
                     }),
                 }),
+            ]
+        );
+    }
+
+    #[test]
+    fn each_way_to_fix_a_problem_is_a_fix_of_its_own() {
+        let span = |file: &str, column: u64, text: &str, applicability: &str| {
+            json!({
+                "file_name": file, "line_start": 1, "line_end": 1,
+                "column_start": column, "column_end": column, "is_primary": true,
+                "suggested_replacement": text, "suggestion_applicability": applicability,
+                "text": [{ "text": "f(x)" }]
+            })
+        };
+        let maybe = |column, text| span("a.rs", column, text, "MaybeIncorrect");
+        let help = |message: &str, spans: Vec<Value>| json!({ "level": "help", "message": message, "spans": spans });
+        let message = json!({
+            "level": "error", "message": "wrong", "spans": [span("a.rs", 1, "", "")],
+            "children": [
+                help("import one", vec![maybe(1, "use a::f;\n\n"), maybe(1, "use b::f;\n\n")]),
+                help("wrap it", vec![maybe(3, "("), maybe(4, ")")]),
+                help("name it", vec![span("a.rs", 1, "/* name */", "HasPlaceholders")]),
+                help("change another file", vec![maybe(1, "a"), span("b.rs", 1, "b", "MachineApplicable")]),
+                help("no change", vec![json!({ "file_name": "a.rs" })]),
+                help("no place", vec![]),
+            ]
+        });
+        let found = compiler_diagnostic(&project(), &message).unwrap();
+        let fixes: Vec<_> = (found.details.fixes.iter())
+            .map(|fix| (fix.title.as_str(), fix.parts.len()))
+            .collect();
+        assert_eq!(
+            fixes,
+            [
+                ("import one: `use a::f;`", 1),
+                ("import one: `use b::f;`", 1),
+                ("wrap it: `(`, `)`", 2),
             ]
         );
     }
@@ -2532,6 +2621,7 @@ mod tests {
                     line: 1,
                     column: 1
                 }),
+                end: Some(TextPoint::default()),
                 details: Arc::default(),
             })]
         );

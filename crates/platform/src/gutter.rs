@@ -24,7 +24,7 @@ const MAX_DIFF_LINES: usize = 32_768;
 const MAX_EDIT_GROUPS: usize = 1000;
 const MAX_GROUP_CHANGES: usize = 1000;
 const MAX_SAVED_POSITIONS: usize = MAX_EDIT_GROUPS * MAX_GUTTER_MARKS;
-const LINE_ENDING: LineType = LineType::LF;
+pub(crate) const LINE_ENDING: LineType = LineType::LF;
 
 /// How a mark is drawn beside the text.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -595,13 +595,18 @@ impl GutterMarks {
 }
 
 /// Position of one change in the old and new text, in bytes.
-struct Splice {
-    before: Range<usize>,
-    after: Range<usize>,
+pub(crate) struct Splice {
+    pub(crate) before: Range<usize>,
+    pub(crate) after: Range<usize>,
 }
 
 impl Splice {
-    fn from_edit(old: &Rope, new: &Rope, before: Range<usize>, end: usize) -> Option<Self> {
+    pub(crate) fn from_edit(
+        old: &Rope,
+        new: &Rope,
+        before: Range<usize>,
+        end: usize,
+    ) -> Option<Self> {
         (before.start <= before.end
             && before.end <= old.len()
             && (before.start..=new.len()).contains(&end)
@@ -844,11 +849,11 @@ impl Anchor {
     }
 }
 
-fn row_at(text: &Rope, byte: usize) -> usize {
+pub(crate) fn row_at(text: &Rope, byte: usize) -> usize {
     text.byte_to_line_idx(byte, LINE_ENDING)
 }
 
-fn line_start(text: &Rope, row: usize) -> usize {
+pub(crate) fn line_start(text: &Rope, row: usize) -> usize {
     text.line_to_byte_idx(row, LINE_ENDING)
 }
 
@@ -889,9 +894,9 @@ fn complete_rows(text: &Rope, bytes: &Range<usize>) -> Range<usize> {
 
 /// A line alignment for a snapshot or a whole-line replacement. Identical
 /// moved rows reserve their destinations before the remaining rows are paired.
-struct Alignment<'a> {
-    old: &'a Rope,
-    new: &'a Rope,
+pub(crate) struct Alignment<'a> {
+    pub(crate) old: &'a Rope,
+    pub(crate) new: &'a Rope,
     old_lines: Range<usize>,
     new_lines: Range<usize>,
     ops: Vec<DiffOp>,
@@ -905,7 +910,12 @@ struct LineChange {
 }
 
 impl<'a> Alignment<'a> {
-    fn new(old: &'a Rope, new: &'a Rope, old_lines: Range<usize>, new_lines: Range<usize>) -> Self {
+    pub(crate) fn new(
+        old: &'a Rope,
+        new: &'a Rope,
+        old_lines: Range<usize>,
+        new_lines: Range<usize>,
+    ) -> Self {
         let ops = line_diff(old, new, old_lines.clone(), new_lines.clone());
         let pairs = if !old_lines.is_empty()
             && !new_lines.is_empty()
@@ -955,7 +965,7 @@ impl<'a> Alignment<'a> {
     }
 
     /// Returns the new row or the deletion gap and relative row of a lost mark.
-    fn row(&self, row: usize) -> Result<usize, (usize, usize)> {
+    pub(crate) fn row(&self, row: usize) -> Result<usize, (usize, usize)> {
         if row < self.old_lines.start {
             return Ok(row);
         }
@@ -1365,7 +1375,7 @@ impl Restorations {
     }
 }
 
-fn line_text(line: RopeSlice<'_>) -> RopeSlice<'_> {
+pub(crate) fn line_text(line: RopeSlice<'_>) -> RopeSlice<'_> {
     let end = line
         .trailing_line_break_idx(LINE_ENDING)
         .unwrap_or(line.len());
@@ -1387,7 +1397,7 @@ fn hash_text(text: RopeSlice<'_>) -> u64 {
     std::hash::Hasher::finish(&hash)
 }
 
-fn changed_lines(old: &Rope, new: &Rope) -> (Range<usize>, Range<usize>) {
+pub(crate) fn changed_lines(old: &Rope, new: &Rope) -> (Range<usize>, Range<usize>) {
     let prefix = old
         .lines(LINE_ENDING)
         .zip(new.lines(LINE_ENDING))

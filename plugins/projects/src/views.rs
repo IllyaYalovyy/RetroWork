@@ -386,7 +386,7 @@ impl ViewProvider for OutputView {
                 tone: Tone::Info,
             }
         } else if let Some(last) = &session.last {
-            last.header(&session.problems)
+            last.clone()
         } else {
             TextLine {
                 text: "No task has run yet.".to_owned(),

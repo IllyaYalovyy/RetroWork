@@ -2,6 +2,7 @@
 
 use crate::{
     CommandError, ModuleId, PlacedGutterMark, Severity, TextPoint,
+    diagnostics::{self, Diagnostics},
     document_file::{Destination, Disk, DocumentFile, Replacement},
     gutter::GutterMarks,
     recovery::RecoveredText,
@@ -185,6 +186,31 @@ pub struct DiagnosticDetails {
     pub rendered: Option<String>,
     /// Labelled places, notes, help and suggestions, in the tool's order.
     pub related: Vec<RelatedInformation>,
+    /// Changes of the file with the problem that the tool suggests.
+    /// [`DocumentSession::fixes`] has them for the text as it is now.
+    pub fixes: Vec<Fix>,
+}
+
+/// A change of a file that a tool suggests for a problem in it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Fix {
+    /// What it does, in the words of the tool.
+    pub title: String,
+    /// What to replace, in the order of the text and without overlap.
+    pub parts: Vec<FixPart>,
+}
+
+/// Text that a [`Fix`] replaces.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct FixPart {
+    /// Where the old text starts.
+    pub start: TextPoint,
+    /// Where the old text ends; not part of it.
+    pub end: TextPoint,
+    /// The lines that the old text is in, as the tool read them.
+    pub lines: Vec<String>,
+    /// The new text.
+    pub text: String,
 }
 
 /// One remark of a [`DiagnosticDetails`], possibly about another place.
@@ -264,20 +290,10 @@ struct State {
     baseline: Arc<AtomicU64>,
     cursor: TextPoint,
     selection: Option<Range<usize>>,
-    diagnostics: Rc<[Diagnostic]>,
+    diagnostics: Diagnostics,
     semantic_highlighting: Option<(u64, SemanticHighlighting)>,
-    /// Diagnostics for one saved revision, merged with live analysis for painting.
-    saved_diagnostics: Option<SavedDiagnostics>,
     gutter: GutterMarks,
     tints: BTreeMap<ModuleId, Tints>,
-}
-
-#[derive(Debug)]
-struct SavedDiagnostics {
-    revision: u64,
-    baseline: u64,
-    items: Vec<Diagnostic>,
-    merged: Rc<[Diagnostic]>,
 }
 
 impl State {
@@ -286,11 +302,13 @@ impl State {
     }
 
     fn install_text(&mut self, text: Rope, edit: Option<(Range<usize>, usize)>) {
+        self.diagnostics.follow(&self.current, &text, edit.clone());
         self.gutter.remap(&self.current, &text, edit);
         self.current = text;
     }
 
     fn reload_text(&mut self, text: Rope) {
+        self.diagnostics.follow(&self.current, &text, None);
         self.gutter.reload(&self.current, &text);
         self.current = text;
     }
@@ -406,9 +424,8 @@ impl DocumentSession {
             baseline: Arc::new(AtomicU64::new(0)),
             cursor: TextPoint::default(),
             selection: None,
-            diagnostics: Rc::from([]),
+            diagnostics: Diagnostics::default(),
             semantic_highlighting: None,
-            saved_diagnostics: None,
             gutter: GutterMarks::default(),
             tints: BTreeMap::new(),
         })))
@@ -552,8 +569,7 @@ impl DocumentSession {
             .checked_add(1)
             .expect("document revision exhausted");
         state.error = None;
-        state.saved_diagnostics = None;
-        state.diagnostics = Rc::from([]);
+        state.diagnostics = Diagnostics::default();
         state.baseline.fetch_add(1, Ordering::Release);
     }
 
@@ -873,6 +889,22 @@ impl DocumentSession {
         Ok(())
     }
 
+    /// The fixes for a problem that a tool found in the saved file, at their
+    /// places in the text as it is now. Those whose text was edited are left
+    /// out, as are all once the text of the problem was.
+    pub fn fixes(&self, problem: &DiagnosticDetails) -> Vec<Fix> {
+        self.0.borrow().diagnostics.fixes(problem)
+    }
+
+    /// Makes the changes of `fix`, one of [`Self::fixes`], as one undoable step.
+    /// The cursor stays at the text it is at.
+    pub fn apply_fix(&self, fix: &Fix) -> Result<(), String> {
+        let text = self.text();
+        let fixed = diagnostics::fixed(&text, fix);
+        let cursor = diagnostics::moved(&text, &fixed, self.cursor());
+        self.replace(self.revision(), fixed, Some(cursor))
+    }
+
     /// The cursor that the latest [`Self::replace`] asked for.
     pub fn replacement_cursor(&self) -> Option<TextPoint> {
         self.0.borrow().replacement_cursor
@@ -999,18 +1031,12 @@ impl DocumentSession {
         self.0.borrow().selection.clone()
     }
 
-    /// The diagnostics last reported for the text. A new list is a new
-    /// allocation, so viewers can tell a change by identity.
+    /// What tools found wrong, by place, for editors to mark. Edits move the
+    /// places with their text. A problem found in the saved file is left out
+    /// once its own text is edited. A new list is a new allocation, so viewers
+    /// can tell a change by identity.
     pub fn diagnostics(&self) -> Rc<[Diagnostic]> {
-        self.status();
-        let state = self.0.borrow();
-        if let Some(saved) = &state.saved_diagnostics
-            && saved.revision == state.revision
-            && saved.baseline == state.baseline.load(Ordering::Acquire)
-        {
-            return Rc::clone(&saved.merged);
-        }
-        Rc::clone(&state.diagnostics)
+        self.0.borrow().diagnostics.shown()
     }
 
     /// The semantic styles of the current text, if they are known.
@@ -1038,32 +1064,29 @@ impl DocumentSession {
         }
     }
 
-    /// Live analysis diagnostics. Saved diagnostics have their own project list.
+    /// What the analysis of the edited text found.
     pub fn analysis_diagnostics(&self) -> Rc<[Diagnostic]> {
-        Rc::clone(&self.0.borrow().diagnostics)
+        self.0.borrow().diagnostics.live()
     }
 
-    /// Replaces the diagnostics. They describe the text as it was when the
-    /// tool looked; the caller is responsible for not reporting stale ones.
+    /// Replaces what the analysis found. It describes the text as it is now;
+    /// the caller is responsible for not reporting an older one.
     pub fn set_diagnostics(&self, diagnostics: Vec<Diagnostic>) {
-        let mut state = self.0.borrow_mut();
-        if let Some(saved) = &mut state.saved_diagnostics {
-            saved.merged = merged_diagnostics(&diagnostics, &saved.items);
-        }
-        state.diagnostics = Rc::from(diagnostics);
+        self.0.borrow_mut().diagnostics.set_live(diagnostics);
     }
 
-    /// Replaces saved diagnostics for the current text. Edits and baseline
-    /// changes hide them independently of subsequent live analysis updates.
+    /// What tools found in the saved file, in the order it was given, at its
+    /// places in the text as it is now.
+    pub fn saved_diagnostics(&self) -> Rc<[Diagnostic]> {
+        self.0.borrow().diagnostics.saved()
+    }
+
+    /// Replaces what tools found in the saved file. The places are those in the
+    /// file, also while the text has unsaved edits.
     pub fn set_saved_diagnostics(&self, diagnostics: Vec<Diagnostic>) {
         self.status();
-        let mut state = self.0.borrow_mut();
-        state.saved_diagnostics = (!diagnostics.is_empty()).then(|| SavedDiagnostics {
-            revision: state.revision,
-            baseline: state.baseline.load(Ordering::Acquire),
-            merged: merged_diagnostics(&state.diagnostics, &diagnostics),
-            items: diagnostics,
-        });
+        let state = &mut *self.0.borrow_mut();
+        (state.diagnostics).set_saved(diagnostics, &state.saved, &state.current);
     }
 
     /// Explains why closing would lose work or interrupt a save.
@@ -1079,12 +1102,6 @@ impl DocumentSession {
             Ok(())
         }
     }
-}
-
-fn merged_diagnostics(live: &[Diagnostic], saved: &[Diagnostic]) -> Rc<[Diagnostic]> {
-    let mut diagnostics: Vec<_> = live.iter().chain(saved).cloned().collect();
-    diagnostics.sort_by_key(|diagnostic| (diagnostic.start, diagnostic.end));
-    Rc::from(diagnostics)
 }
 
 impl SaveTask {

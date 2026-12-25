@@ -1341,7 +1341,7 @@ impl ProjectWorkspace {
                     session.manifest_revision += 1;
                     session.id
                 });
-                session.last = Some(result);
+                session.last = Some(header);
                 drop(state);
                 // Problems shows each error in full. It replaces the view that
                 // the task brought up, not one the user turned to since.

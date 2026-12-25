@@ -7,13 +7,19 @@
 //! identifies it rather than by its row, so a refresh that reorders, adds or
 //! removes rows never moves the choice. Once it is gone, the problem that took
 //! its row is the next one to work on.
+//!
+//! What tools found in the file of an open document is marked in its text and
+//! moves with it, and so do its rows. Saving the document keeps the new places.
+//! A row is muted once its text was edited, which may have solved the problem.
 
-use std::collections::{HashMap, HashSet, hash_map::Entry};
+use std::collections::{HashMap, HashSet};
 
 use retrowork_editor::MENU_GO;
 use retrowork_platform::{
     DesktopRequest, DocumentId, FocusTarget, MarkdownModel, StatusAction, StatusLabel, StatusPart,
-    core::MENU_VIEW, document_session, markdown_text,
+    core::MENU_VIEW,
+    document_session::{self, DocumentSession, Fix},
+    markdown_text,
 };
 
 use super::*;
@@ -27,6 +33,9 @@ const COPY: &str = "projects.copy-problem";
 /// Starts the address of a link to a place that a tool named, before its
 /// number.
 const PLACE_LINK: &str = "place:";
+/// Starts the address of a link that makes a change that a tool suggests,
+/// before its number.
+const FIX_LINK: &str = "fix:";
 
 /// A file and a place in it.
 type Place = (PathBuf, TextPoint);
@@ -41,19 +50,27 @@ struct Problem<'a> {
     source: &'a str,
     /// The project that ran the task or owns the file.
     project: Option<&'a Project>,
+    /// Whether its text was edited since the tool looked.
+    edited: bool,
 }
 
-/// An open file and what a language server says about its text.
+/// An open file, what a language server says about its text, where the
+/// problems that other tools found in it are now, and what its editor marks.
 struct OpenFile {
     path: PathBuf,
     analysis: Rc<[document_session::Diagnostic]>,
+    found: Rc<[document_session::Diagnostic]>,
+    marked: Rc<[document_session::Diagnostic]>,
 }
+
+/// Where the problems in open files are now, and whether their text was edited
+/// since. They are known by their details, which all copies of a problem share.
+type Moved = HashMap<*const DiagnosticDetails, (TextPoint, bool)>;
 
 /// The problem that was chosen last.
 #[derive(Clone, Debug)]
 pub(super) struct Choice {
     project: Option<PathBuf>,
-    source: String,
     severity: Severity,
     message: String,
     code: Option<String>,
@@ -69,6 +86,8 @@ pub(super) struct Chosen {
     /// The place that is being opened from here. The caret goes there without
     /// choosing another problem on the same line.
     opened: Option<Place>,
+    /// The title of the fix to apply there.
+    fix: Option<String>,
     /// The document, its revision and the caret in it when they were last
     /// looked at.
     caret: Option<(DocumentId, u64, TextPoint)>,
@@ -85,9 +104,15 @@ impl Chosen {
 }
 
 impl<'a> Problem<'a> {
-    fn reported(diagnostic: &'a Diagnostic, source: &'a str, project: Option<&'a Project>) -> Self {
+    fn reported(
+        diagnostic: &'a Diagnostic,
+        source: &'a str,
+        project: Option<&'a Project>,
+        moved: &Moved,
+    ) -> Self {
+        let now = moved.get(&Arc::as_ptr(&diagnostic.details));
         let place = diagnostic.location.as_ref().map(|place| {
-            let point = TextPoint::new(place.line, place.column);
+            let point = now.map_or_else(|| place.point(), |(point, _)| *point);
             (place.file.as_path(), point)
         });
         Self {
@@ -97,6 +122,7 @@ impl<'a> Problem<'a> {
             details: &diagnostic.details,
             source,
             project,
+            edited: now.is_some_and(|(_, edited)| *edited),
         }
     }
 
@@ -112,6 +138,7 @@ impl<'a> Problem<'a> {
             details: &diagnostic.details,
             source: &diagnostic.source,
             project,
+            edited: false,
         }
     }
 
@@ -129,7 +156,6 @@ impl Choice {
     fn new(problem: &Problem, row: usize) -> Self {
         Self {
             project: problem.root().map(Path::to_owned),
-            source: problem.source.to_owned(),
             severity: problem.severity,
             message: problem.message.to_owned(),
             code: problem.details.code.clone(),
@@ -138,8 +164,9 @@ impl Choice {
         }
     }
 
-    /// The row this problem has in the list now. Its line changes as the text
-    /// above it is edited: among equal problems in its file it is the nearest.
+    /// The row this problem has in the list now, whichever tool reports it.
+    /// Its place can be another one since: among equal problems in its file it
+    /// is the nearest.
     fn row_in(&self, problems: &[Problem]) -> Option<usize> {
         let (file, before) = self
             .place
@@ -149,7 +176,6 @@ impl Choice {
         let is_it = |problem: &Problem| {
             problem.severity == self.severity
                 && problem.message == self.message
-                && problem.source == self.source
                 && problem.details.code == self.code
                 && problem.place.map(|(file, _)| file) == file
                 && problem.root() == self.project.as_deref()
@@ -213,12 +239,41 @@ fn caret(shell: &Shell) -> Option<Place> {
     Some((session.path(), session.cursor()))
 }
 
+fn sessions(shell: &Shell) -> impl Iterator<Item = DocumentSession> {
+    (shell.documents().iter()).filter_map(|document| document.provider.session())
+}
+
+/// The changes that the tool suggests for `problem` and that still fit.
+fn fixes(problem: &Problem, shell: &Shell) -> Vec<Fix> {
+    let suggested = &problem.details.fixes;
+    let open = (problem.place.filter(|_| !suggested.is_empty()))
+        .and_then(|(file, _)| sessions(shell).find(|session| session.path() == file));
+    open.map_or_else(
+        || suggested.clone(),
+        |session| session.fixes(problem.details),
+    )
+}
+
 fn open_files(shell: &Shell) -> Vec<OpenFile> {
-    (shell.documents().iter())
-        .filter_map(|document| document.provider.session())
+    sessions(shell)
         .map(|session| OpenFile {
             path: session.path(),
             analysis: session.analysis_diagnostics(),
+            found: session.saved_diagnostics(),
+            marked: session.diagnostics(),
+        })
+        .collect()
+}
+
+fn moved(files: &[OpenFile]) -> Moved {
+    let known = |problem: &document_session::Diagnostic| Arc::as_ptr(&problem.details);
+    (files.iter())
+        .flat_map(|file| {
+            let marked: HashSet<_> = file.marked.iter().map(known).collect();
+            (file.found.iter()).map(move |problem| {
+                let edited = !marked.contains(&known(problem));
+                (known(problem), (problem.start, edited))
+            })
         })
         .collect()
 }
@@ -233,8 +288,9 @@ fn shown<'a>(
     if state.active.shows_verification(shell, VIEW_PROBLEMS)
         && let Some((summary, source, found)) = state.active.verification.shown_problems()
     {
-        let project = state.active.project();
-        let found = (found.iter()).map(|problem| Problem::reported(problem, source, project));
+        let (project, moved) = (state.active.project(), moved(files));
+        let found =
+            (found.iter()).map(|problem| Problem::reported(problem, source, project, &moved));
         return (ordered(found), Some(summary));
     }
     (listed(state, files), None)
@@ -243,16 +299,9 @@ fn shown<'a>(
 /// The problems of the active project's last task and background tools, then
 /// those of every open document in tab order.
 fn listed<'a>(state: &'a State, files: &'a [OpenFile]) -> Vec<Problem<'a>> {
-    let session = &state.active;
-    let project = session.project();
-    let tool = (session.current.as_ref())
-        .and_then(|current| current.provider.as_ref())
-        .map_or("", |provider| provider.name());
-    let task = session.problems.iter().map(move |problem| (problem, tool));
-    let background = (session.background_problems.iter())
-        .flat_map(|(source, problems)| problems.iter().map(move |problem| (problem, *source)));
-    let own = (task.chain(background))
-        .map(|(problem, source)| Problem::reported(problem, source, project));
+    let (project, moved) = (state.active.project(), moved(files));
+    let own = (state.active.found())
+        .map(|(problem, source)| Problem::reported(problem, source, project, &moved));
     let documents = files.iter().flat_map(|file| {
         let project = owner(state, &file.path);
         (file.analysis.iter()).map(move |problem| Problem::analyzed(problem, &file.path, project))
@@ -261,27 +310,57 @@ fn listed<'a>(state: &'a State, files: &'a [OpenFile]) -> Vec<Problem<'a>> {
 }
 
 /// Errors first, then warnings, then notes, keeping the order within each.
-/// What several tools say about the same place is listed once, as the first of
-/// them reported it.
+/// What several tools say about the same line is listed once, as the first of
+/// them reported it. Each words an error in its own way, so its line is enough
+/// to know it again. Warnings have their code or their message in common.
 fn ordered<'a>(problems: impl Iterator<Item = Problem<'a>>) -> Vec<Problem<'a>> {
-    let mut found: HashMap<_, Problem> = HashMap::new();
+    let (mut first, mut seen) = (HashMap::new(), HashSet::new());
     let mut problems: Vec<_> = problems
         .filter(|problem| {
             let code = problem.details.code.as_deref();
-            match found.entry((problem.place, code.unwrap_or(problem.message))) {
-                Entry::Vacant(place) => {
-                    place.insert(*problem);
-                    true
-                }
-                Entry::Occupied(first) => {
-                    let first = first.get();
-                    first.source == problem.source && first.message != problem.message
-                }
-            }
+            let line = problem.place.map(|(file, point)| (file, point.line));
+            let what = match problem.severity {
+                Severity::Error => "",
+                _ => code.unwrap_or(problem.message),
+            };
+            let place = (line, what, problem.edited);
+            let source = *first.entry(place).or_insert(problem.source);
+            source == problem.source && seen.insert((problem.place, problem.message, code))
         })
         .collect();
     problems.sort_by_key(|problem| problem.severity);
     problems
+}
+
+impl Session {
+    /// What the last task and the background tools found, with the tool's name.
+    fn found(&self) -> impl Iterator<Item = (&Diagnostic, &str)> {
+        let tool = (self.current.as_ref())
+            .and_then(|current| current.provider.as_ref())
+            .map_or("", |provider| provider.name());
+        let task = self.problems.iter().map(move |problem| (problem, tool));
+        let background = (self.background_problems.iter())
+            .flat_map(|(source, problems)| problems.iter().map(move |problem| (problem, *source)));
+        task.chain(background)
+    }
+
+    fn found_mut(&mut self) -> impl Iterator<Item = &mut Diagnostic> {
+        let background = (self.background_problems.iter_mut()).flat_map(|(_, problems)| problems);
+        self.problems.iter_mut().chain(background)
+    }
+}
+
+/// The mark in the text for a problem that `source` found, if it has a place.
+fn mark(problem: &Diagnostic, source: &str) -> Option<document_session::Diagnostic> {
+    let start = problem.location.as_ref()?.point();
+    Some(document_session::Diagnostic {
+        start,
+        end: problem.end.map_or(start, |end| end.max(start)),
+        severity: problem.severity,
+        message: problem.message.clone(),
+        source: source.to_owned(),
+        details: Arc::clone(&problem.details),
+    })
 }
 
 /// The open project with the deepest root around `file`.
@@ -481,6 +560,53 @@ fn icon(severity: Severity) -> &'static str {
 }
 
 impl ProjectWorkspace {
+    /// Marks what tools found in the files of open documents. A document that
+    /// has the marks already keeps them where its text moved them.
+    pub(super) fn mark_problems(&self, shell: &Shell) {
+        let state = self.state.borrow();
+        let projects = std::iter::once(&state.active).chain(state.others.values());
+        let mut found: HashMap<&Path, Vec<_>> = HashMap::new();
+        for (problem, source) in projects.flat_map(Session::found) {
+            if let Some(place) = &problem.location {
+                let problems = found.entry(&place.file).or_default();
+                problems.push((problem, source));
+            }
+        }
+        for document in sessions(shell) {
+            let problems = found.get(&*document.path()).map_or(&[][..], Vec::as_slice);
+            let marks = document.saved_diagnostics();
+            let marked = marks.iter().map(|mark| Arc::as_ptr(&mark.details));
+            if !marked.eq((problems.iter()).map(|(problem, _)| Arc::as_ptr(&problem.details))) {
+                let marks = problems.iter();
+                document.set_saved_diagnostics(
+                    marks
+                        .filter_map(|(problem, source)| mark(problem, source))
+                        .collect(),
+                );
+            }
+        }
+    }
+
+    /// Keeps the places that the problems of a file have in the text that was
+    /// just saved to it.
+    pub(super) fn keep_places(&self, path: &Path, shell: &Shell) {
+        let marks: HashMap<_, _> = sessions(shell)
+            .filter(|document| document.path() == path)
+            .flat_map(|document| document.saved_diagnostics().to_vec())
+            .map(|mark| (Arc::as_ptr(&mark.details), (mark.start, mark.end)))
+            .collect();
+        let state = &mut *self.state.borrow_mut();
+        let projects = std::iter::once(&mut state.active).chain(state.others.values_mut());
+        for problem in projects.flat_map(Session::found_mut) {
+            if let Some((start, end)) = marks.get(&Arc::as_ptr(&problem.details))
+                && let Some(place) = &mut problem.location
+            {
+                (place.line, place.column) = (start.line, start.column);
+                problem.end = Some(*end);
+            }
+        }
+    }
+
     /// Chooses the problem in the row that `pick` finds for the list and its
     /// current problem, and opens its place in the editor. A problem without a
     /// place has nothing to show but its text.
@@ -506,7 +632,9 @@ impl ProjectWorkspace {
 
     fn open_place(&self, (file, point): Place, shell: &mut Shell) {
         retrowork_editor::open_source(shell, &file, point);
-        self.state.borrow_mut().active.chosen_problem.opened = Some((file, point));
+        let chosen = &mut self.state.borrow_mut().active.chosen_problem;
+        chosen.opened = Some((file, point));
+        chosen.fix = None;
     }
 
     /// Goes to the problem after the current one, or to the one before it,
@@ -527,24 +655,53 @@ impl ProjectWorkspace {
     /// Moving the caret to a line with a problem chooses that one. Typing moves
     /// the caret too, but then the text about the chosen problem is still being
     /// read.
-    pub(super) fn follow_problems(&self, shell: &Shell) {
+    pub(super) fn follow_problems(&self, shell: &mut Shell) {
         let now = shell.active_document().and_then(|document| {
             let session = document.provider.session()?;
             Some((document.id, session.revision(), session.cursor()))
         });
-        let moved = {
+        let (moved, fix) = {
             let chosen = &mut self.state.borrow_mut().active.chosen_problem;
             let before = std::mem::replace(&mut chosen.caret, now);
             let typed = matches!((before, now), (Some(before), Some(now))
                 if before.0 == now.0 && before.1 != now.1);
             if chosen.opened.is_some() && chosen.opened == caret(shell) {
-                chosen.opened = None;
-                false
+                // An editor undoes a change only in a text that it has shown.
+                let shows = now.is_some_and(|(id, _, at)| shell.cursor(id) == Some(at));
+                let fix = chosen.fix.take_if(|_| shows);
+                chosen.opened.take_if(|_| chosen.fix.is_none());
+                (false, fix)
             } else {
-                before.is_some() && before != now && !typed
+                (before.is_some() && before != now && !typed, None)
             }
         };
         self.choose_problem(moved, shell);
+        if let Some(title) = fix {
+            self.apply_fix(&title, shell);
+        }
+    }
+
+    /// Makes the change `title` that the tool suggests for the current problem.
+    /// Its file is in front.
+    fn apply_fix(&self, title: &str, shell: &mut Shell) {
+        let fixes = self.current_fixes(shell);
+        let session = shell.active_document().and_then(|it| it.provider.session());
+        let made = match (fixes.iter().find(|fix| fix.title == title), session) {
+            (Some(fix), Some(session)) => session.apply_fix(fix),
+            _ => Err("The code changed since the tool read it".into()),
+        };
+        shell.set_status(match made {
+            Ok(()) => format!("Applied: {title}"),
+            Err(reason) => format!("Not applied: {title}. {reason}"),
+        });
+    }
+
+    fn current_fixes(&self, shell: &Shell) -> Vec<Fix> {
+        let files = open_files(shell);
+        let state = self.state.borrow();
+        let (problems, _) = shown(&state, &files, shell);
+        current(&state.active.chosen_problem, &problems)
+            .map_or_else(Vec::new, |current| fixes(&problems[current.row], shell))
     }
 
     /// Chooses the problem on the line of the caret, if there is one and it is
@@ -603,9 +760,20 @@ impl ProjectWorkspace {
         }
     }
 
-    /// Opens what a link in the text about the current problem leads to: a
-    /// place that its tool named or a page in the browser.
+    /// Does what a link in the text about the current problem is for: makes a
+    /// change that its tool suggests, or opens a place that it named or a page
+    /// in the browser.
     fn follow_link(&self, link: &str, shell: &mut Shell) {
+        if let Some(number) = link.strip_prefix(FIX_LINK) {
+            let fix = (number.parse().ok())
+                .and_then(|it: usize| self.current_fixes(shell).get(it).cloned());
+            if let Some(fix) = fix {
+                self.open_problem(shell, |_, current| current.row);
+                self.state.borrow_mut().active.chosen_problem.fix = Some(fix.title);
+                shell.request_focus(FocusTarget::DocumentEditor);
+            }
+            return;
+        }
         let Some(number) = link.strip_prefix(PLACE_LINK) else {
             if link.starts_with("https://") || link.starts_with("http://") {
                 shell.ask_desktop(DesktopRequest::Browse(link.to_owned()));
@@ -642,7 +810,7 @@ impl ViewProvider for ProblemsView {
             let problem = &problems[row];
             MarkdownModel {
                 report: report(problem).into(),
-                text: remarks(problem).into(),
+                text: remarks(problem, &fixes(problem, shell)).into(),
                 ..MarkdownModel::default()
             }
         });
@@ -685,7 +853,11 @@ fn rows(problems: &[Problem], project: Option<&Project>) -> Vec<TableRow> {
     (problems.iter())
         .map(|problem| TableRow {
             kind: Some(RowKind::Problem(problem.severity)),
-            tone: Tone::Normal,
+            tone: if problem.edited {
+                Tone::Muted
+            } else {
+                Tone::Normal
+            },
             cells: vec![
                 problem.title().to_owned(),
                 (problem.place).map_or_else(String::new, |place| written(root, place)),
@@ -729,13 +901,21 @@ fn report(problem: &Problem) -> String {
     report
 }
 
-/// What stands below the report as formatted text: links to the other places
-/// it names and what is known about the kind of problem.
-fn remarks(problem: &Problem) -> String {
+/// What stands below the report as formatted text: links that make the changes
+/// `fixes`, links to the other places it names and what is known about the kind
+/// of problem.
+fn remarks(problem: &Problem, fixes: &[Fix]) -> String {
     let details = problem.details;
     let line = |(file, point): (&Path, TextPoint)| (file.to_owned(), point.line);
     let mut named: HashSet<_> = problem.place.map(line).into_iter().collect();
     let mut text = String::new();
+    for (number, fix) in fixes.iter().enumerate() {
+        let title = markdown_text(&fix.title);
+        text.push_str(&format!("- [Apply]({FIX_LINK}{number}) {title}\n"));
+    }
+    if problem.edited {
+        text.push_str("_This code was edited. The next build or check tells if that helped._\n\n");
+    }
     for (number, remark) in details.related.iter().enumerate() {
         if let Some((file, point)) = &remark.place
             && named.insert(line((file, *point)))

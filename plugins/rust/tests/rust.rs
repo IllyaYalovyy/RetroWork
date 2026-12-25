@@ -1638,15 +1638,6 @@ fn rust_analyzer_fills_missing_trait_members_and_match_arms() {
     let doc = open(&mut platform, &main);
     ready_roots(&mut platform, &[(&root, 1)]);
 
-    let ask = |platform: &mut Platform| {
-        platform
-            .execute(&CommandId::literal(COMMAND_CODE_ACTIONS), None)
-            .unwrap();
-        settle(platform, "a code action answer", |platform| {
-            let status = platform.shell().status();
-            !status.contains("reading the workspace") && !status.contains("asking about")
-        });
-    };
     let session = platform
         .shell()
         .document(doc)
@@ -1672,59 +1663,20 @@ fn rust_analyzer_fills_missing_trait_members_and_match_arms() {
             .position(|line| line.starts_with(line_start))
             .unwrap()
             + 1;
-        let point = TextPoint::new(line, line_start.len());
-        session.set_cursor(point);
-        let deadline = Instant::now() + Duration::from_secs(60);
-        let pick = loop {
-            ask(&mut platform);
-            if let Some(list) = platform.shell().source_choices()
-                && let Some(row) = list.rows.iter().position(|row| row.label == title)
-            {
-                break SourceChoiceEvent::Accept {
-                    presentation: list.presentation,
-                    row,
-                };
+        for round in 0..2 {
+            session.set_cursor(TextPoint::new(line, line_start.len()));
+            let pick = code_action(&mut platform, title);
+            assistance_event(&mut platform, pick.into()).unwrap();
+            let after = session.text().to_string();
+            assert!(after.contains(added), "{after}");
+            assert_eq!(after.replacen(added, "", 1), before);
+            if round == 0 {
+                (platform.execute(&CommandId::literal(COMMAND_UNDO_EDIT), None)).unwrap();
+                assert_eq!(session.text(), before);
+            } else {
+                before = after;
             }
-            assert!(
-                Instant::now() < deadline,
-                "missing {title}: {:?} ({})",
-                platform.shell().source_choices(),
-                platform.shell().status()
-            );
-            platform.wait(Duration::from_millis(20));
-            platform.pump();
-        };
-        assistance_event(&mut platform, pick.into()).unwrap();
-        let Some(ViewContent::EditPreview(files)) =
-            platform.view_content(&ViewId::literal(VIEW_ASSIST))
-        else {
-            panic!("missing preview: {}", platform.shell().status());
-        };
-        assert_eq!(files.len(), 1);
-        assert_eq!(files[0].path, main);
-        assert_eq!(files[0].before.as_deref(), Some(before.as_str()));
-        let after = files[0].after.as_deref().unwrap();
-        assert!(after.contains(added), "{after}");
-        assert_eq!(after.replacen(added, "", 1), before);
-        assert_eq!(session.text(), before);
-        assistance_event(&mut platform, PreviewDecision::Apply.into()).unwrap();
-        assert_eq!(session.text(), after);
-        platform
-            .execute(&CommandId::literal(COMMAND_UNDO_EDIT), None)
-            .unwrap();
-        assert_eq!(session.text(), before);
-        session.set_cursor(point);
-        ask(&mut platform);
-        let list = platform.shell().source_choices().unwrap();
-        let row = list.rows.iter().position(|row| row.label == title).unwrap();
-        let pick = SourceChoiceEvent::Accept {
-            presentation: list.presentation,
-            row,
-        };
-        assistance_event(&mut platform, pick.into()).unwrap();
-        assistance_event(&mut platform, PreviewDecision::Apply.into()).unwrap();
-        assert_eq!(session.text(), after);
-        before = after.to_owned();
+        }
     }
     fs::write(main, session.text().to_string()).unwrap();
     let check = std::process::Command::new("cargo")
@@ -5532,6 +5484,7 @@ fn target_badges_follow_module_ownership_through_collapse() {
             line: 1,
             column: 1,
         }),
+        end: None,
         details: Default::default(),
     };
     let files = ViewId::literal(retrowork_projects::VIEW_FILES);
@@ -5733,12 +5686,15 @@ fn projects_follow_the_active_file_into_closed_modules_and_to_a_created_one() {
         "pub mod deeper;\npub mod fresh;\npub struct Plain;\n",
     );
     let created = root.join("src/nested/fresh.rs");
-    let preview = |platform: &mut Platform, (title, line)| {
+    let pick = |platform: &mut Platform, (title, line)| {
         let source = platform.shell().document(parent).unwrap();
         let session = source.provider.session().unwrap();
         session.set_cursor(TextPoint::new(line, 12));
         let choice = code_action(platform, title);
         assistance_event(platform, choice.into()).unwrap();
+    };
+    let preview = |platform: &mut Platform, action| {
+        pick(platform, action);
         // The user looks around in the tree before deciding.
         toggle_library(platform);
         assert!(!shows(platform, &nested));
@@ -5751,8 +5707,9 @@ fn projects_follow_the_active_file_into_closed_modules_and_to_a_created_one() {
     settle(&mut platform, "the tree follows after Cancel", |p| {
         shows(p, &nested)
     });
-    preview(&mut platform, ("Generate impl for", 3));
-    assistance_event(&mut platform, PreviewDecision::Apply.into()).unwrap();
+    toggle_library(&mut platform);
+    pick(&mut platform, ("Generate impl for", 3));
+    assert!(text(&platform, parent).contains("impl Plain"));
     settle(&mut platform, "the tree follows after an edit", |p| {
         shows(p, &nested)
     });

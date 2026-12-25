@@ -3,11 +3,17 @@
 use retrowork_platform::{
     Severity, TextPoint, Tone,
     document_file::{Disk, DocumentFile},
-    document_session::{Diagnostic, DocumentSession, ExternalChange, Observed, RecoveryOutcome},
+    document_session::{
+        Diagnostic, DiagnosticDetails, DocumentSession, ExternalChange, Fix, FixPart, Observed,
+        RecoveryOutcome, SourceEdit,
+    },
     recovery::RecoveredText,
 };
 use ropey::Rope;
-use std::{fs, sync::atomic::Ordering};
+use std::{
+    fs,
+    sync::{Arc, atomic::Ordering},
+};
 
 fn session() -> (tempfile::TempDir, DocumentSession) {
     let directory = tempfile::tempdir().unwrap();
@@ -543,6 +549,203 @@ fn the_cursor_and_diagnostics_are_shared_by_every_view_of_the_session() {
     // The same list again is a new list, so viewers place it again.
     session.set_diagnostics(vec![diagnostic]);
     assert!(!std::rc::Rc::ptr_eq(&shown, &session.diagnostics()));
+}
+
+/// Replaces the bytes `range` of the text by `new`, as an editor reports it.
+fn splice(session: &DocumentSession, range: std::ops::Range<usize>, new: &str) {
+    let mut text = session.text();
+    text.remove(range.clone());
+    text.insert(range.start, new);
+    session.edit_ranges(&[SourceEdit {
+        new_end: range.start + new.len(),
+        old_range: range,
+        text,
+    }]);
+}
+
+/// A problem with the text between two columns of `line`, named after it.
+fn problem(line: usize, columns: std::ops::Range<usize>, message: &str) -> Diagnostic {
+    Diagnostic {
+        start: TextPoint::new(line, columns.start),
+        end: TextPoint::new(line, columns.end),
+        severity: Severity::Error,
+        message: message.into(),
+        source: "checker".into(),
+        details: Default::default(),
+    }
+}
+
+fn places(diagnostics: &[Diagnostic]) -> Vec<String> {
+    (diagnostics.iter())
+        .map(|it| format!("{} {}-{}", it.message, it.start, it.end))
+        .collect()
+}
+
+#[test]
+fn problems_stay_with_their_text_while_it_is_edited() {
+    let (directory, session) = session();
+    let path = directory.path().join("source.rs");
+    let text = "let a = one(two);\n  three();\n";
+    fs::write(&path, text).unwrap();
+    let file = DocumentFile::open(&path, 128).unwrap();
+    session.reload(file, session.revision()).unwrap();
+    let shown = |session: &DocumentSession| places(&session.diagnostics());
+    let found = [problem(1, 9..12, "one"), problem(2, 3..8, "three")];
+    session.set_saved_diagnostics(found.to_vec());
+    session.set_diagnostics(vec![problem(1, 13..16, "two")]);
+    assert_eq!(
+        shown(&session),
+        ["one 1:9-1:12", "two 1:13-1:16", "three 2:3-2:8"]
+    );
+
+    // They move with a line above them and with text before them.
+    splice(&session, 0..0, "//\n");
+    splice(&session, 3..6, "const");
+    assert_eq!(
+        shown(&session),
+        ["one 2:11-2:14", "two 2:15-2:18", "three 3:3-3:8"]
+    );
+
+    // The analysis looks again at an edited name, but a tool does not, so its
+    // problem is no longer marked. Its place is still known.
+    splice(&session, 18..18, "x");
+    splice(&session, 13..13, "x");
+    assert_eq!(shown(&session), ["two 2:16-2:20", "three 3:3-3:8"]);
+    let saved = |session: &DocumentSession| places(&session.saved_diagnostics());
+    assert_eq!(saved(&session), ["one 2:12-2:15", "three 3:3-3:8"]);
+    // Text beside a name does not change it, unless it goes on with it.
+    splice(&session, 32..32, " ");
+    assert_eq!(shown(&session), ["two 2:16-2:20", "three 3:3-3:8"]);
+    splice(&session, 32..33, "_");
+    assert_eq!(shown(&session), ["two 2:16-2:20"]);
+    splice(&session, 17..23, "");
+    assert!(shown(&session).is_empty());
+
+    // Tools report places in the saved file. Its lines are found again in the
+    // text, also where only their indentation changed.
+    session.edit(Rope::from("\n\nlet a = one(two);\n    three();\n"));
+    session.set_saved_diagnostics(found.to_vec());
+    assert_eq!(shown(&session), ["one 3:9-3:12", "three 4:5-4:10"]);
+    // A line that changed keeps the problems of what is the same in it.
+    session.edit(Rope::from("\n\nlet bb = one(two);\nthree();\n"));
+    assert_eq!(shown(&session), ["one 3:10-3:13", "three 4:1-4:6"]);
+    // So do lines that a command exchanges as a block.
+    splice(&session, 2..30, "three();\nlet bb = one(two);\n");
+    assert_eq!(shown(&session), ["three 3:1-3:6", "one 4:10-4:13"]);
+    session.edit(Rope::from("let a = One;\n"));
+    assert!(shown(&session).is_empty());
+
+    // In the text that the tools read, all is as they found it.
+    session.edit(Rope::from(text));
+    assert_eq!(shown(&session), ["one 1:9-1:12", "three 2:3-2:8"]);
+}
+
+#[test]
+fn a_suggested_change_is_made_where_its_text_is_now() {
+    let (directory, session) = session();
+    let path = directory.path().join("source.rs");
+    fs::write(&path, "mod x;\nlet a = one;\nprint(a);\n").unwrap();
+    let file = DocumentFile::open(&path, 128).unwrap();
+    session.reload(file, session.revision()).unwrap();
+    let part = |line, columns: std::ops::Range<usize>, read: &str, new: &str| FixPart {
+        start: TextPoint::new(line, columns.start),
+        end: TextPoint::new(line, columns.end),
+        lines: vec![read.into()],
+        text: new.into(),
+    };
+    let fix = |title: &str, parts| Fix {
+        title: title.into(),
+        parts,
+    };
+    let details = Arc::new(DiagnosticDetails {
+        fixes: vec![
+            fix(
+                "import and borrow",
+                vec![
+                    part(2, 1..1, "let a = one;", "use b;\n"),
+                    part(3, 7..7, "print(a);", "&"),
+                ],
+            ),
+            fix("rename", vec![part(2, 5..6, "let a = one;", "c")]),
+            fix(
+                "for an older text",
+                vec![part(2, 5..6, "let a = two;", "c")],
+            ),
+        ],
+        ..DiagnosticDetails::default()
+    });
+    session.set_saved_diagnostics(vec![Diagnostic {
+        details: Arc::clone(&details),
+        ..problem(3, 7..8, "a")
+    }]);
+    let titles = || -> Vec<_> {
+        let fixes = session.fixes(&details).into_iter();
+        fixes.map(|fix| fix.title).collect()
+    };
+    assert_eq!(titles(), ["import and borrow", "rename"]);
+
+    // They move with the text. A change of their own text drops them.
+    splice(&session, 0..0, "//\n");
+    splice(&session, 14..15, "aa");
+    assert_eq!(titles(), ["import and borrow"]);
+    session.set_cursor(TextPoint::new(4, 3));
+    session.apply_fix(&session.fixes(&details)[0]).unwrap();
+    assert_eq!(
+        session.text(),
+        "//\nmod x;\nuse b;\nlet aa = one;\nprint(&a);\n"
+    );
+    assert_eq!(session.replacement_cursor(), Some(TextPoint::new(5, 3)));
+    assert!(titles().is_empty() && session.diagnostics().is_empty());
+}
+
+#[test]
+fn a_suggested_change_that_was_made_settles_only_its_problem() {
+    let (directory, session) = session();
+    let path = directory.path().join("source.rs");
+    let text = "let (one, two) = a;\n";
+    fs::write(&path, text).unwrap();
+    let file = DocumentFile::open(&path, 128).unwrap();
+    session.reload(file, session.revision()).unwrap();
+    // The change is beside the name, which stays the same.
+    let found = [(6..9, "one"), (11..14, "two")].map(|(columns, name)| {
+        let place = TextPoint::new(1, columns.end);
+        let part = FixPart {
+            start: place,
+            end: place,
+            lines: vec![text.trim_end().into()],
+            text: ".into()".into(),
+        };
+        let fix = Fix {
+            title: format!("convert {name}"),
+            parts: vec![part],
+        };
+        Diagnostic {
+            details: Arc::new(DiagnosticDetails {
+                fixes: vec![fix],
+                ..DiagnosticDetails::default()
+            }),
+            ..problem(1, columns, name)
+        }
+    });
+    session.set_saved_diagnostics(found.to_vec());
+    let left = || {
+        let found = session.saved_diagnostics();
+        let fixes = found.iter().flat_map(|found| session.fixes(&found.details));
+        let fixes: Vec<_> = fixes.map(|fix| fix.title).collect();
+        (places(&session.diagnostics()), fixes)
+    };
+    session
+        .apply_fix(&session.fixes(&found[0].details)[0])
+        .unwrap();
+    assert_eq!(session.text(), "let (one.into(), two) = a;\n");
+    let second = (vec!["two 1:18-1:21".into()], vec!["convert two".into()]);
+    assert_eq!(left(), second);
+
+    // The editor takes back whole lines.
+    session.edit(session.text());
+    splice(&session, 0..27, text);
+    assert_eq!(left().0, ["one 1:6-1:9", "two 1:11-1:14"]);
+    assert_eq!(left().1, ["convert one", "convert two"]);
 }
 
 #[test]

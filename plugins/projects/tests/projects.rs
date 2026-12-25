@@ -21,10 +21,10 @@ use retrowork_projects::{
     ActionId, BuildConfiguration, COMMAND_BUILD, COMMAND_CLOSE, COMMAND_EDIT_CONFIGURATIONS,
     COMMAND_OPEN, COMMAND_OPEN_ITEM, COMMAND_RERUN_FAILED, COMMAND_RERUN_TESTS, COMMAND_RUN,
     COMMAND_SELECT_BUILD, COMMAND_SELECT_RUN, COMMAND_STOP, COMMAND_TEST, CompilerInputs,
-    Diagnostic, Interpretation, Location, MAX_OUTPUT_LINES, Project, ProjectProvider,
-    ProjectRegistry, ProjectWorkspace, ProjectsModule, Request, Scope, SettingField, SettingKind,
-    Severity, Target, TargetKind, TestEvent, TestOutcome, Unit, VIEW_CONFIGURATIONS, VIEW_OUTPUT,
-    VIEW_PROBLEMS, VIEW_TESTS, VIEW_TREE, VerificationOutcome,
+    Diagnostic, DiagnosticDetails, Fix, FixPart, Interpretation, Location, MAX_OUTPUT_LINES,
+    Project, ProjectProvider, ProjectRegistry, ProjectWorkspace, ProjectsModule, Request, Scope,
+    SettingField, SettingKind, Severity, Target, TargetKind, TestEvent, TestOutcome, Unit,
+    VIEW_CONFIGURATIONS, VIEW_OUTPUT, VIEW_PROBLEMS, VIEW_TESTS, VIEW_TREE, VerificationOutcome,
 };
 use semver::Version;
 
@@ -254,15 +254,33 @@ impl ProjectProvider for FakeProvider {
             let rest = &line.text[2..];
             let (place, message) = rest.split_once(' ').unwrap_or((rest, ""));
             let (file, number) = place.split_once(':').unwrap_or((place, "1"));
+            let line = number.parse().unwrap_or(1);
+            // `E main.src:3 put 3rd for third` suggests that change of the line.
+            let words = message.strip_prefix("put ");
+            let fix = words
+                .and_then(|words| words.split_once(" for "))
+                .map(|(new, old)| Fix {
+                    title: format!("put `{new}`"),
+                    parts: vec![FixPart {
+                        start: TextPoint::new(line, 1),
+                        end: TextPoint::new(line, 1 + old.len()),
+                        lines: vec![old.into()],
+                        text: new.into(),
+                    }],
+                });
             items.push(Interpretation::Diagnostic(Diagnostic {
                 severity,
                 message: message.to_owned(),
                 location: Some(Location {
                     file: project.root.join(file),
-                    line: number.parse().unwrap_or(1),
+                    line,
                     column: 1,
                 }),
-                details: Default::default(),
+                end: None,
+                details: Arc::new(DiagnosticDetails {
+                    fixes: fix.into_iter().collect(),
+                    ..DiagnosticDetails::default()
+                }),
             }));
         }
         items
@@ -903,6 +921,7 @@ fn the_chosen_problem_stays_in_full_view_through_refreshes() {
                 message: "declared here".into(),
                 place: Some((second.path().join("main.src"), TextPoint::new(1, 1))),
             }],
+            fixes: Vec::new(),
         }),
     };
     let error = || diagnostic(3, Severity::Error, "cannot compile");
@@ -915,12 +934,12 @@ fn the_chosen_problem_stays_in_full_view_through_refreshes() {
             .collect::<Vec<_>>()
     };
     let elsewhere = second.path().join("main.src").display().to_string();
-    // Errors come first, also before a note reported above them.
+    // Errors come first, also before a note reported above them. What both the
+    // build and the checker say about a line is listed once.
     assert_eq!(
         rows(&platform),
         [
             "cannot compile main.src:3:1".to_owned(),
-            "cannot compile main.src:3:2".to_owned(),
             format!("cannot compile {elsewhere}:3:2"),
             format!("consider this {elsewhere}:1:2"),
         ]
@@ -937,7 +956,7 @@ fn the_chosen_problem_stays_in_full_view_through_refreshes() {
     let choose = |platform: &mut Platform, event| {
         platform.view_event(&view(VIEW_PROBLEMS), event).unwrap();
     };
-    choose(&mut platform, ViewEvent::RowSelect(2));
+    choose(&mut platform, ViewEvent::RowSelect(1));
     assert_eq!(platform.shell().active_document().unwrap().id, opened);
     let expected = (
         "cannot compile\n  | third".to_owned(),
@@ -946,7 +965,7 @@ fn the_chosen_problem_stays_in_full_view_through_refreshes() {
          \n**About E1**\n\nE1 means it does not compile.\n"
             .to_owned(),
     );
-    assert_eq!(problems(&platform).selected, Some(2));
+    assert_eq!(problems(&platform).selected, Some(1));
     assert_eq!(problem_text(&platform), expected);
 
     // Its links lead to the places and pages it names. The note on the line of
@@ -970,13 +989,13 @@ fn the_chosen_problem_stays_in_full_view_through_refreshes() {
     // A new row above it moves the choice with the problem, not the index.
     sessions[0].set_diagnostics(vec![note(), diagnostic(2, Severity::Error, "new"), error()]);
     platform.flush_requests().unwrap();
-    assert_eq!(problems(&platform).selected, Some(3));
+    assert_eq!(problems(&platform).selected, Some(2));
     assert_eq!(problem_text(&platform), expected);
 
     // Once it is gone, the problem that took its row is the next to work on.
     sessions[1].set_diagnostics(vec![note(), diagnostic(3, Severity::Error, "other")]);
     platform.flush_requests().unwrap();
-    assert_eq!(problems(&platform).selected, Some(3));
+    assert_eq!(problems(&platform).selected, Some(2));
     assert_eq!(problem_text(&platform).0, "other\n  | third");
     // When it comes back it is chosen again, without opening anything.
     let before = platform.shell().active_document().unwrap().id;
@@ -986,7 +1005,7 @@ fn the_chosen_problem_stays_in_full_view_through_refreshes() {
         error(),
     ]);
     platform.flush_requests().unwrap();
-    assert_eq!(problems(&platform).selected, Some(4));
+    assert_eq!(problems(&platform).selected, Some(3));
     assert_eq!(problem_text(&platform), expected);
     assert_eq!(platform.shell().active_document().unwrap().id, before);
 
@@ -1003,7 +1022,7 @@ fn the_chosen_problem_stays_in_full_view_through_refreshes() {
         diagnostic
     };
     sessions[1].set_diagnostics(vec![coded("E2"), coded("E3")]);
-    for (row, code) in [(4, "About E3"), (3, "About E2")] {
+    for (row, code) in [(3, "About E3"), (2, "About E2")] {
         choose(&mut platform, ViewEvent::RowSelect(row));
         assert_eq!(problems(&platform).selected, Some(row));
         assert!(problem_text(&platform).1.contains(code));
@@ -1049,13 +1068,13 @@ fn problems_are_gone_through_from_the_editor() {
     }
     assert_eq!(go(&mut platform, "previous"), place("main.src", 4));
 
-    // What another tool says about the same place is not one more problem.
+    // What another tool says about the same line is not one more problem.
     let session = loaded_source(&mut platform);
     session.set_diagnostics(vec![document_session::Diagnostic {
-        start: TextPoint::new(3, 1),
+        start: TextPoint::new(3, 2),
         end: TextPoint::new(3, 6),
         severity: Severity::Error,
-        message: "cannot compile".into(),
+        message: "does not compile".into(),
         source: "checker".into(),
         details: Default::default(),
     }]);
@@ -1095,6 +1114,101 @@ fn problems_are_gone_through_from_the_editor() {
 }
 
 #[test]
+fn problems_of_a_build_are_marked_in_the_text_and_move_with_it() {
+    let directory = project("echo 'E main.src:3 cannot compile'; exit 2\n");
+    let mut platform = platform();
+    open(&mut platform, directory.path());
+    execute(&mut platform, COMMAND_BUILD).unwrap();
+    finish(&mut platform);
+    let next = |platform: &mut Platform| {
+        execute(platform, "projects.next-problem").unwrap();
+        loaded_source(platform)
+    };
+    // The lines of the marks in the text, and the place in the list.
+    let places = |platform: &Platform, session: &document_session::DocumentSession| {
+        let marks = session.diagnostics();
+        let lines: Vec<_> = marks.iter().map(|mark| mark.start.line).collect();
+        (lines, problems(platform).rows[0].cells[1].clone())
+    };
+
+    // The file is opened after the build. A new line moves the problem.
+    let session = next(&mut platform);
+    assert_eq!(
+        places(&platform, &session),
+        (vec![3], "main.src:3:1".into())
+    );
+    session.edit("new\nfirst\nsecond\nthird\nfourth\n".into());
+    platform.flush_requests().unwrap();
+    assert_eq!(
+        places(&platform, &session),
+        (vec![4], "main.src:4:1".into())
+    );
+
+    // The saved file has it there, also after the editor is closed.
+    execute(&mut platform, "projects.save").unwrap();
+    settle(&mut platform, "the file is saved", |_| {
+        let status = session.status();
+        !status.dirty && !status.saving
+    });
+    platform.close_document(platform.shell().active_document().unwrap().id);
+    assert_eq!(problems(&platform).rows[0].cells[1], "main.src:4:1");
+    let session = next(&mut platform);
+    assert_eq!(session.cursor(), TextPoint::new(4, 1));
+    assert_eq!(
+        places(&platform, &session),
+        (vec![4], "main.src:4:1".into())
+    );
+
+    // An edit of its own text may have fixed it, which only the next build or
+    // check can tell. Until then the row is muted.
+    assert_eq!(problems(&platform).rows[0].tone, Tone::Normal);
+    session.edit("new\nfirst\nsecond\n3rd\nfourth\n".into());
+    platform.flush_requests().unwrap();
+    assert_eq!(places(&platform, &session), (vec![], "main.src:4:1".into()));
+    assert_eq!(problems(&platform).rows[0].tone, Tone::Muted);
+    let workspace = workspace(&platform);
+    let token = workspace
+        .begin_save_check(directory.path(), "cargo check", None)
+        .unwrap();
+    let inputs = CompilerInputs::default();
+    assert!(workspace.finish_verification(token, VerificationOutcome::Passed, [], inputs));
+    assert!(problems(&platform).rows.is_empty());
+    let result = header(&platform);
+    assert!(result.contains("1 error"), "{result}");
+}
+
+#[test]
+fn a_suggested_change_is_made_once_its_file_is_shown() {
+    let directory = project("echo 'E main.src:3 put 3rd for third'; exit 2\n");
+    let mut platform = platform();
+    open(&mut platform, directory.path());
+    execute(&mut platform, COMMAND_BUILD).unwrap();
+    finish(&mut platform);
+    assert_eq!(
+        problem_text(&platform).1,
+        "- [Apply](fix:0) put \\`3rd\\`\n"
+    );
+    let apply = ViewEvent::OpenLink("fix:0".into());
+    (platform.view_event(&view(VIEW_PROBLEMS), apply)).unwrap();
+
+    // The editor could not undo a change of a text that it did not show yet.
+    let session = loaded_source(&mut platform);
+    platform.flush_requests().unwrap();
+    assert_eq!(session.text(), "first\nsecond\nthird\nfourth\n");
+    let document = platform.shell().active_document().unwrap().id;
+    (platform.shell_mut()).set_cursor(document, TextPoint::new(3, 1));
+    platform.caret_rested();
+    assert_eq!(session.text(), "first\nsecond\n3rd\nfourth\n");
+    assert_eq!(platform.shell().status(), "Applied: put `3rd`");
+
+    // It was the only one, and the text it is for is gone.
+    let about = problem_text(&platform).1;
+    assert!(about.starts_with("_This code was edited"), "{about}");
+    assert!(!about.contains("fix:"), "{about}");
+    assert!(session.diagnostics().is_empty());
+}
+
+#[test]
 fn problems_show_the_result_of_the_check_that_was_asked_for() {
     let directory = project("echo ok\n");
     let mut platform = platform();
@@ -1108,6 +1222,7 @@ fn problems_show_the_result_of_the_check_that_was_asked_for() {
             line: 3,
             column: 1,
         }),
+        end: None,
         details: Default::default(),
     };
     let token = (workspace(&platform))

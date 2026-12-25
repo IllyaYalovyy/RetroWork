@@ -106,10 +106,10 @@ use retrowork_platform::{
 use semver::Version;
 
 pub use crate::model::{
-    ActionDefinition, ActionId, BuildConfiguration, Diagnostic, DiagnosticDetails, Interpretation,
-    Location, Project, ProjectProvider, RelatedInformation, Request, STANDARD_ACTIONS, Scope,
-    SettingField, SettingKind, Severity, SourceRunnable, SourceTest, Target, TargetKind,
-    TestCounts, TestEvent, TestModulePlan, TestOutcome, Unit,
+    ActionDefinition, ActionId, BuildConfiguration, Diagnostic, DiagnosticDetails, Fix, FixPart,
+    Interpretation, Location, Project, ProjectProvider, RelatedInformation, Request,
+    STANDARD_ACTIONS, Scope, SettingField, SettingKind, Severity, SourceRunnable, SourceTest,
+    Target, TargetKind, TestCounts, TestEvent, TestModulePlan, TestOutcome, Unit,
 };
 
 /// Module id that build-tool plugins depend on.
@@ -245,7 +245,7 @@ struct RunningTask {
     stopped: bool,
 }
 
-/// How the last task ended.
+/// How a task ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct TaskResult {
     action: &'static ActionDefinition,
@@ -309,7 +309,8 @@ struct Session {
     rename_selection: Option<RenameSelection>,
     scope: Scope,
     task: Option<RunningTask>,
-    last: Option<TaskResult>,
+    /// How the last task ended.
+    last: Option<TextLine>,
     verification: verification::Verification,
     documentation_index: Option<PathBuf>,
     coverage: Option<coverage::Completed>,
@@ -1685,6 +1686,7 @@ mod tests {
             severity,
             message: "m".into(),
             location: None,
+            end: None,
             details: Default::default(),
         }
     }

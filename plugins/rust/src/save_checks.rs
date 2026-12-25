@@ -5,14 +5,13 @@ use std::{
     collections::{BTreeMap, HashSet, btree_map::Entry},
     path::{Path, PathBuf},
     rc::Rc,
-    sync::{Arc, atomic::Ordering, mpsc},
+    sync::{Arc, mpsc},
     thread,
 };
 
 use retrowork_cargo::{CheckTool, check_diagnostic, collect_dependency_files};
 use retrowork_platform::{
-    CommandContext, DocumentId, Inbox, ModuleResource, Severity, Shell, TextPoint, Tone,
-    document_session::{Diagnostic as EditorDiagnostic, DocumentSession},
+    CommandContext, Inbox, ModuleResource, Severity, Shell, Tone,
     task::{self, Stream, TaskEvent, TaskHandle, TaskOutcome},
 };
 use retrowork_projects::{
@@ -50,28 +49,9 @@ impl Request {
     }
 }
 
-#[derive(PartialEq, Eq)]
-struct Stamp {
-    path: PathBuf,
-    revision: u64,
-    baseline: u64,
-}
-
-impl Stamp {
-    fn of(session: &DocumentSession) -> Option<Self> {
-        let status = session.status();
-        (!status.dirty && !status.saving && status.external.is_none()).then(|| Self {
-            path: session.path(),
-            revision: session.revision(),
-            baseline: session.baseline().load(Ordering::Acquire),
-        })
-    }
-}
-
-/// The project, configuration and editor baselines captured when Cargo starts.
+/// The project and configuration when Cargo starts.
 struct Check {
     request: Request,
-    stamps: BTreeMap<DocumentId, Stamp>,
     verification: VerificationRun,
 }
 
@@ -103,7 +83,7 @@ struct Running {
 
 struct CheckResult {
     verdict: VerificationOutcome,
-    diagnostics: Vec<(Diagnostic, Option<TextPoint>)>,
+    diagnostics: Vec<Diagnostic>,
     inputs: CompilerInputs,
 }
 
@@ -126,7 +106,8 @@ struct State {
     pending: BTreeMap<PathBuf, Request>,
     /// Cargo has exited, but a later save might invalidate its result.
     awaiting_ownership: BTreeMap<PathBuf, (Check, CheckResult)>,
-    published: BTreeMap<PathBuf, Published>,
+    /// The settings of each project's last result.
+    published: BTreeMap<PathBuf, Settings>,
     /// Private Cargo artifacts retained while each project's checks are enabled.
     artifacts: BTreeMap<PathBuf, Arc<Artifacts>>,
     cleanup: Option<Cleanup>,
@@ -174,12 +155,6 @@ fn start_cleanup(
     Ok(Cleanup { sender, worker })
 }
 
-/// Records which documents received this project's latest saved marks.
-struct Published {
-    settings: Settings,
-    marked: HashSet<DocumentId>,
-}
-
 /// Owns save checks until completion, cancellation, or module shutdown.
 pub(crate) struct SaveChecks {
     workspace: Rc<ProjectWorkspace>,
@@ -213,26 +188,13 @@ impl SaveChecks {
         state
             .artifacts
             .retain(|root, _| Policy::at(&self.workspace, root).check.tool().is_some());
-        state.published.retain(|root, result| {
-            let current = Settings::at(&self.workspace, root);
-            if current.as_ref() == Some(&result.settings) {
-                return true;
+        state.published.retain(|root, settings| {
+            let same = Settings::at(&self.workspace, root).as_ref() == Some(settings);
+            if !same {
+                self.workspace.invalidate_save_check(root);
             }
-            self.workspace.invalidate_save_check(root);
-            for (id, session) in documents(cx.shell) {
-                if result.marked.contains(&id) {
-                    session.set_saved_diagnostics(Vec::new());
-                }
-            }
-            false
+            same
         });
-    }
-
-    fn owns(&self, root: &Path, path: &Path) -> bool {
-        self.workspace
-            .cargo_projects_for_source(path, &[])
-            .iter()
-            .any(|project| project.root == root)
     }
 
     fn artifacts(&self, root: &Path) -> Result<Arc<Artifacts>, String> {
@@ -322,8 +284,7 @@ impl SaveChecks {
                                 truncated |= line.truncated
                                     && !line.text.starts_with("{\"reason\":\"compiler-artifact\"");
                                 if (!omitted || !source_errors)
-                                    && let Some((diagnostic, end)) =
-                                        check_diagnostic(&project, &line)
+                                    && let Some(diagnostic) = check_diagnostic(&project, &line)
                                 {
                                     let first_source_error = !source_errors
                                         && diagnostic.severity == Severity::Error
@@ -339,7 +300,7 @@ impl SaveChecks {
                                     if first_source_error {
                                         reported_error = Some(diagnostic.clone());
                                     }
-                                    diagnostics.push((diagnostic, end));
+                                    diagnostics.push(diagnostic);
                                 }
                             }
                         }
@@ -378,29 +339,22 @@ impl SaveChecks {
                             && outcome != TaskOutcome::Cancelled
                             && !diagnostics
                                 .iter()
-                                .any(|(diagnostic, _)| diagnostic.severity == Severity::Error)
+                                .any(|diagnostic| diagnostic.severity == Severity::Error)
                         {
                             let message = error
                                 .take()
                                 .or_else(|| stderr.take())
                                 .unwrap_or_else(|| format!("{outcome:?}"));
-                            diagnostics.push((failure(tool, &message), None));
+                            diagnostics.push(failure(tool, &message));
                         }
                         if truncated {
-                            diagnostics.push((Diagnostic {
-                            severity: Severity::Warning,
-                            message: "Cargo diagnostics are incomplete because a Cargo output record exceeded the size limit.".into(),
-                            location: None,
-                            details: Arc::default(),
-                        }, None));
+                            diagnostics
+                                .push(incomplete("a Cargo output record exceeded the size limit"));
                         }
                         if omitted {
-                            diagnostics.push((Diagnostic {
-                                severity: Severity::Warning,
-                                message: format!("Cargo diagnostics are incomplete because Cargo reported more than {MAX_DIAGNOSTICS} diagnostics."),
-                                location: None,
-                                details: Arc::default(),
-                            }, None));
+                            diagnostics.push(incomplete(&format!(
+                                "Cargo reported more than {MAX_DIAGNOSTICS} diagnostics"
+                            )));
                         }
                         let _ = inbox.post_blocking(Box::new(move |cx| {
                             if let Some(checks) = cx.services.get::<SaveChecks>() {
@@ -419,20 +373,12 @@ impl SaveChecks {
                 }
             })
         })();
-        let stamps = documents(shell)
-            .filter_map(|(id, session)| {
-                let stamp = Stamp::of(&session)?;
-                self.owns(&request.project.root, &stamp.path)
-                    .then_some((id, stamp))
-            })
-            .collect();
         match launched {
             Ok(handle) => {
                 shell.trace_mut().record("rust.check.started", tool.label());
                 self.state.borrow_mut().running = Some(Running {
                     check: Check {
                         request,
-                        stamps,
                         verification,
                     },
                     handle,
@@ -449,12 +395,7 @@ impl SaveChecks {
                 shell
                     .output()
                     .append(format!("{}: {error}", tool.label()), Tone::Error);
-                self.publish(
-                    &request,
-                    &stamps,
-                    vec![(failure(tool, &error), None)],
-                    shell,
-                );
+                self.publish(&request, &[failure(tool, &error)], shell);
             }
         }
     }
@@ -499,14 +440,11 @@ impl SaveChecks {
             inputs,
         } = result;
         if check.request.still_enabled(&self.workspace)
-            && self.workspace.finish_verification(
-                check.verification,
-                verdict,
-                diagnostics.iter().map(|(diagnostic, _)| diagnostic),
-                inputs,
-            )
+            && self
+                .workspace
+                .finish_verification(check.verification, verdict, &diagnostics, inputs)
         {
-            self.publish(&check.request, &check.stamps, diagnostics, shell);
+            self.publish(&check.request, &diagnostics, shell);
         } else {
             self.workspace.discard_verification(check.verification);
         }
@@ -558,69 +496,19 @@ impl SaveChecks {
         self.start(request, shell);
     }
 
-    fn publish(
-        &self,
-        request: &Request,
-        stamps: &BTreeMap<DocumentId, Stamp>,
-        diagnostics: Vec<(Diagnostic, Option<TextPoint>)>,
-        shell: &mut Shell,
-    ) {
+    /// Hands what the check found to Problems, once for each problem: Cargo
+    /// reports it again for every target that shares the source.
+    fn publish(&self, request: &Request, diagnostics: &[Diagnostic], shell: &mut Shell) {
         let root = &request.project.root;
         let source = request.settings.tool.label();
-        let mut by_file: BTreeMap<&Path, Vec<EditorDiagnostic>> = BTreeMap::new();
-        let mut problems = Vec::new();
         let mut seen = HashSet::new();
-        for (diagnostic, end) in diagnostics
-            .iter()
+        let problems = (diagnostics.iter())
             .filter(|diagnostic| seen.insert(*diagnostic))
-        {
-            problems.push(diagnostic.clone());
-            if let Some(location) = &diagnostic.location {
-                let start = TextPoint::new(location.line, location.column);
-                by_file
-                    .entry(&location.file)
-                    .or_default()
-                    .push(EditorDiagnostic {
-                        start,
-                        end: end.unwrap_or(start).max(start),
-                        severity: diagnostic.severity,
-                        message: diagnostic.message.clone(),
-                        source: source.into(),
-                        details: Arc::clone(&diagnostic.details),
-                    });
-            }
-        }
-        let mut updated = HashSet::new();
-        let mut marked = HashSet::new();
-        for (id, session) in documents(shell) {
-            let path = session.path();
-            if self.owns(root, &path) {
-                let marks = match (stamps.get(&id), Stamp::of(&session)) {
-                    (Some(before), Some(after)) if *before == after => {
-                        by_file.get(path.as_path()).cloned().unwrap_or_default()
-                    }
-                    _ => Vec::new(),
-                };
-                updated.insert(id);
-                if !marks.is_empty() {
-                    marked.insert(id);
-                }
-                session.set_saved_diagnostics(marks);
-            }
-        }
+            .cloned()
+            .collect();
         self.workspace
             .set_background_problems(root, source, problems);
-        let mut state = self.state.borrow_mut();
-        for result in state.published.values_mut() {
-            result.marked.retain(|id| !updated.contains(id));
-        }
-        state.published.insert(
-            root.clone(),
-            Published {
-                settings: request.settings.clone(),
-                marked,
-            },
-        );
+        (self.state.borrow_mut().published).insert(root.clone(), request.settings.clone());
         shell.trace_mut().record("rust.check.published", source);
     }
 }
@@ -636,18 +524,22 @@ impl ModuleResource for SaveChecks {
     }
 }
 
-fn documents(shell: &Shell) -> impl Iterator<Item = (DocumentId, DocumentSession)> + '_ {
-    shell
-        .documents()
-        .iter()
-        .filter_map(|document| Some((document.id, document.provider.session()?)))
+fn failure(tool: CheckTool, reason: &str) -> Diagnostic {
+    remark(Severity::Error, format!("{}: {reason}", tool.label()))
 }
 
-fn failure(tool: CheckTool, reason: &str) -> Diagnostic {
+fn incomplete(reason: &str) -> Diagnostic {
+    let message = format!("Cargo diagnostics are incomplete because {reason}.");
+    remark(Severity::Warning, message)
+}
+
+/// A problem with the check itself, which has no place in a file.
+fn remark(severity: Severity, message: String) -> Diagnostic {
     Diagnostic {
-        severity: Severity::Error,
-        message: format!("{}: {reason}", tool.label()),
+        severity,
+        message,
         location: None,
+        end: None,
         details: Arc::default(),
     }
 }

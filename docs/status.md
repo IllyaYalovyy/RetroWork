@@ -531,9 +531,10 @@ closed may require a new measurement.
   explanation of its code or the server's link. Ctrl+. and Ctrl+Shift+. go
   through the problems from the editor, the status bar names the one on the line
   of the caret, and Ctrl+F1 shows it in the list. A failed build brings the list
-  to the front. No text opens over the source under the pointer. The Go menu
-  offers Definition,
-  Declaration, Type Definition, Implementations, Call Hierarchy, References,
+  to the front. No text opens over the source under the pointer. The errors of
+  builds, runs, tests and checks are underlined as well, in files opened later
+  too, and all of them move with their text while it is edited. The Go menu
+  offers Definition, Declaration, Type Definition, Implementations, Call Hierarchy, References,
   and Document Symbols. Call Hierarchy lists direct incoming and outgoing
   calls. Ctrl+T opens a list over the window that finds functions, types
   and other items of the workspace by a part of their name. Go and Code
@@ -541,9 +542,8 @@ closed may require a new measurement.
   reason in menus and the palette. Stale answers and outdated results are
   refused. A successful save in a Cargo workspace with
   **cargo check** or **cargo clippy** enabled schedules a saved-source check.
-  Its diagnostics replace the preceding check in Problems and mark unchanged
-  open editors. A newer save cancels the running check and replaces the one
-  pending request. Saves in discovered workspace members outside the root
+  Its diagnostics replace the preceding check and the last build in Problems. A
+  newer save cancels the running check and replaces the one pending request. Saves in discovered workspace members outside the root
   also trigger checks. Successive checks reuse the project's private Cargo
   artifacts until checks are disabled or the project closes. Artifact cleanup
   runs in the background. Problems reports incomplete results when a record
@@ -1278,13 +1278,20 @@ button copies all of it. A tool without such a text gets one in the same form.
 Below it are links to the other places it names and the explanation of the code.
 
 Problems lists errors, then warnings, then notes, each in reported order. What
-several tools report about the same place and code is listed once. The arrow keys
+several tools report about the same line is listed once. The arrow keys
 move through the list and open each place while the keyboard stays there; Enter
-or a double click goes on in the editor. The choice is kept by project, source,
+or a double click goes on in the editor. The choice is kept by project,
 severity, message, code and place, so a refresh keeps it on the same problem
 without opening its file again, and a problem that only moved is still found.
 Once it is gone, the problem that took its row is shown. A caret moved to a line
 with a problem chooses it; typing does not change the choice.
+
+The changes that rustc and Clippy suggest can be made from the text with
+**Apply** and from Code Actions in the editor, where they are listed first.
+Suggestions that leave a blank to fill in and those for another file are only
+shown. Each way that one suggestion offers, such as several imports, is a change
+of its own. Code Actions makes a change of the open file at once; edits of
+several files and of closed ones are still shown for confirmation.
 
 Tests: `plugins/cargo/src/lib.rs` checks the details parsed from a rustc
 message; `plugins/language-server/tests/language_server.rs` checks codes,

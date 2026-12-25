@@ -758,7 +758,7 @@ impl TestRun {
                 let mut children = Vec::new();
                 if let Some(location) = self.case_location(suite, case) {
                     let file = location.file.strip_prefix(root).unwrap_or(&location.file);
-                    let place = format!("{}:{}:{}", file.display(), location.line, location.column);
+                    let place = format!("{}:{}", file.display(), location.point());
                     label.push_str(&format!("  {place}"));
                     children.push(leaf(format!("{id}:location"), format!("at {place}")));
                 }
@@ -844,8 +844,7 @@ impl ViewProvider for TestResultsView {
                 run.selected = Some(node);
                 drop(state);
                 let location = location.map_err(CommandError::Failed)?;
-                let point = TextPoint::new(location.line, location.column);
-                retrowork_editor::open_source(cx.shell, &location.file, point);
+                retrowork_editor::open_source(cx.shell, &location.file, location.point());
             }
             _ => {}
         }

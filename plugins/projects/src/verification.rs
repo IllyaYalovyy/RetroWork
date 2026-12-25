@@ -516,9 +516,18 @@ impl ProjectWorkspace {
             | VerificationOutcome::Cancelled => Some(Explanation::Output(run.output())),
             _ => None,
         };
-        session
+        let saw_all = matches!(
+            outcome,
+            VerificationOutcome::Passed | VerificationOutcome::SourceErrors
+        );
+        let finished = session
             .verification
-            .finish(token, outcome, explanation, inputs)
+            .finish(token, outcome, explanation, inputs);
+        if finished && saw_all && session.task.is_none() {
+            // What the last task found may be fixed since.
+            session.problems.clear();
+        }
+        finished
     }
 }
 

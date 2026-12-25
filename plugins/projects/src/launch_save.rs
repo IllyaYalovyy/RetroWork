@@ -1319,6 +1319,7 @@ impl DocumentObserver for ProjectWorkspace {
     fn update_documents(&self, cx: &mut CommandContext<'_>) {
         self.update_coverage(cx);
         self.follow(cx);
+        self.mark_problems(cx.shell);
         self.follow_problems(cx.shell);
 
         {
@@ -1378,6 +1379,7 @@ impl DocumentObserver for ProjectWorkspace {
         cx: &mut CommandContext<'_>,
     ) {
         if succeeded {
+            self.keep_places(path, cx.shell);
             self.update_cargo_sources(
                 std::iter::once(path).chain(aliases.iter().map(PathBuf::as_path)),
                 CargoSourceChange::Saved,

@@ -9,6 +9,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     rc::Rc,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -27,10 +28,13 @@ use retrowork_platform::workspace_edit::PreviewDecision;
 use retrowork_platform::{
     ActivationContext, ActivationError, ChooserModel, CommandContext, CommandError, CommandId,
     Dependency, DesktopRequest, DocumentFactory, DocumentId, DocumentKind, FocusTarget, MenuId,
-    Module, ModuleManifest, NameKind, OpenedDocument, Platform, RowKind, Shell, SourceChoiceEvent,
-    StatusProgress, TableModel, TextPoint, ViewContent, ViewEvent, ViewId, ViewLocation,
-    ViewProvider, ViewTarget,
-    document_session::{DiagnosticDetails, DocumentSession, RelatedInformation, SourceEvent},
+    Module, ModuleManifest, NameKind, OpenedDocument, Platform, RowKind, Severity, Shell,
+    SourceChoiceEvent, StatusProgress, TableModel, TextPoint, ViewContent, ViewEvent, ViewId,
+    ViewLocation, ViewProvider, ViewTarget,
+    document_session::{
+        Diagnostic, DiagnosticDetails, DocumentSession, Fix, FixPart, RelatedInformation,
+        SourceEdit, SourceEvent,
+    },
     review::{FileLine, ReviewEvent, ReviewUse, ReviewUses},
     task::Cancellation,
 };
@@ -3668,14 +3672,13 @@ fn diagnostics_keep_their_code_explanation_and_related_places() {
                 DiagnosticDetails {
                     code: Some("42".into()),
                     link: Some("https://example.invalid/42".into()),
-                    explanation: None,
-                    rendered: None,
                     // The rocket takes two UTF-16 units of the document's text;
                     // the text of another file is not read.
                     related: vec![
                         remark("main.fake", "here", 3),
                         remark("notes.txt", "there", 4)
                     ],
+                    ..DiagnosticDetails::default()
                 }
             ),
         ]
@@ -3719,7 +3722,13 @@ fn a_server_that_offers_pulls_is_asked_for_current_diagnostics_after_older_ones(
             .status_items(platform.shell())
             .any(|status| status.contains("Indexing"))
     });
-    edit(&mut platform, id, "a clean line");
+    // What was found in a word stays while the word is typed over.
+    (session(&platform, id).unwrap()).edit_ranges(&[SourceEdit {
+        old_range: 2..5,
+        new_end: 7,
+        text: "a clean line".into(),
+    }]);
+    platform.flush_requests().unwrap();
     assert_eq!(problems(&platform), ["`bad` found"]);
     publish(
         &mut platform,
@@ -5791,18 +5800,55 @@ fn code_actions_list_edit_only_actions_and_apply_when_picked() {
     .unwrap();
     assert!(platform.shell().source_choices().is_some());
     pick_code_action(&mut platform, 0).unwrap();
-    assert_eq!(
-        edit_preview(&platform)[0].after.as_deref(),
-        Some("one good")
-    );
-    assert_eq!(session(&platform, id).unwrap().text(), "one bad");
-    assist_event(&mut platform, PreviewDecision::Apply.into()).unwrap();
     assert_eq!(session(&platform, id).unwrap().text(), "one good");
     assert_eq!(platform.shell().status(), "Applied `Fix bad` in 1 file");
     // Activating a heading or something that is not listed does nothing.
     assist_event(&mut platform, ViewEvent::TreeActivate("summary".into())).unwrap();
     assist_event(&mut platform, ViewEvent::TreeActivate("choice:9".into())).unwrap();
     assist_event(&mut platform, ViewEvent::RowSelect(0)).unwrap();
+}
+
+#[test]
+fn what_the_compiler_suggests_for_the_line_is_the_first_code_action() {
+    let project = Project::new();
+    fs::write(project.file("main.fake"), "one bad\nlast").unwrap();
+    let action = json!({ "title": "Fix bad", "kind": "quickfix", "edit": { "changes": {
+        project.uri("main.fake"): [replace_at(4, 7, "good")]
+    } } });
+    let answers = json!({ "textDocument/codeAction": [action] });
+    let mut platform = platform_with_flags(&project, &answering(&project, &answers));
+    let id = open_ready(&mut platform, &project);
+    let source = session(&platform, id).unwrap();
+    let fix = Fix {
+        title: "count on: `two`".into(),
+        parts: vec![FixPart {
+            start: TextPoint::new(1, 1),
+            end: TextPoint::new(1, 4),
+            lines: vec!["one bad".into()],
+            text: "two".into(),
+        }],
+    };
+    source.set_saved_diagnostics(vec![Diagnostic {
+        start: TextPoint::new(1, 1),
+        end: TextPoint::new(1, 4),
+        severity: Severity::Error,
+        message: "wrong number".into(),
+        source: "compiler".into(),
+        details: Arc::new(DiagnosticDetails {
+            fixes: vec![fix],
+            ..DiagnosticDetails::default()
+        }),
+    }]);
+
+    source.set_cursor(TextPoint::new(2, 1));
+    run_until(&mut platform, COMMAND_CODE_ACTIONS, "1 code action");
+    source.set_cursor(TextPoint::new(1, 6));
+    run_until(&mut platform, COMMAND_CODE_ACTIONS, "2 code actions");
+    assert_eq!(offered(&platform), ["count on: `two`", "Fix bad"]);
+    pick_code_action(&mut platform, 0).unwrap();
+    assert_eq!(source.text(), "two bad\nlast");
+    run(&mut platform, COMMAND_UNDO_EDIT).unwrap();
+    assert_eq!(source.text(), "one bad\nlast");
 }
 
 #[test]

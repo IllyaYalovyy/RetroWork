@@ -16,7 +16,7 @@ use std::{
 pub use crate::configurations::{BuildConfiguration, SettingField, SettingKind};
 
 use retrowork_platform::{
-    Tone,
+    TextPoint, Tone,
     task::{Captured, OutputLine, ProcessSpec},
 };
 
@@ -282,7 +282,7 @@ pub struct Request<'a> {
 
 pub use retrowork_platform::{
     Severity,
-    document_session::{DiagnosticDetails, RelatedInformation},
+    document_session::{DiagnosticDetails, Fix, FixPart, RelatedInformation},
 };
 
 /// A place in a source file; line and column count from 1.
@@ -296,6 +296,13 @@ pub struct Location {
     pub column: usize,
 }
 
+impl Location {
+    /// The line and the column.
+    pub(crate) fn point(&self) -> TextPoint {
+        TextPoint::new(self.line, self.column)
+    }
+}
+
 /// A problem a tool reported.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Diagnostic {
@@ -305,6 +312,8 @@ pub struct Diagnostic {
     pub message: String,
     /// Where it is; `None` when the tool named no place.
     pub location: Option<Location>,
+    /// Where its text ends, if the tool said so.
+    pub end: Option<TextPoint>,
     /// The rest of the tool's report, shown beside the list of problems.
     pub details: Arc<DiagnosticDetails>,
 }
