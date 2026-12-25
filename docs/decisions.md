@@ -240,6 +240,20 @@ printers of the toolchain, because these are not enough for the panes:
 - GDB reports no variables at all when one of them, not set yet, cannot be read.
 - GDB cannot evaluate an index into a vector or a map.
 
+A second script (`debugger/steps.py`) decides which GDB commands one step takes:
+
+- Rust compiles a `println!` or the head of a loop to several pieces of code, and
+  a breakpoint there stops at each of them, as if a step or Continue had done
+  nothing. The other pieces are off until the program has left the line.
+- `skip` keeps steps out of the standard library, since most lines of Rust call
+  it, for example to dereference an `Rc`.
+- GDB leaves a closure into the library that has called it. The script goes on to
+  the next closure of the same function, or finishes the library's functions.
+
+Both scripts replace functions of GDB's Python code for the protocol, which has no
+settings for this. Where GDB has other functions there, a script fails to load
+and GDB works in its own way.
+
 What GDB itself writes goes to its log, which leaves the console to the program.
 Watches are evaluated as for a tooltip, which GDB does without calling functions:
 a call at each stop would run the program, and GDB would report another stop.

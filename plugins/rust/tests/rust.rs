@@ -4759,6 +4759,72 @@ fn main() {
 }
 
 #[test]
+fn gdb_steps_from_line_to_line_of_the_project() {
+    let fixture = debug_fixture();
+    let root = fixture.path();
+    let file = root.join("src/main.rs");
+    fs::write(
+        &file,
+        r#"fn double(number: i32) -> i32 {
+    number * 2
+}
+
+fn main() {
+    let mut sum = 0;
+    for number in [1, 2] {
+        println!("{number}");
+        sum += double(number);
+    }
+    let more = [sum, 4].into_iter().map(|number| {
+        number + 1
+    });
+    let all = more.sum::<i32>();
+    println!("{all}");
+}
+"#,
+    )
+    .unwrap();
+    let mut platform = platform();
+    open_debug_project(&mut platform, root);
+    let id = open(&mut platform, &file);
+    let source = platform.shell().document(id).unwrap().provider.session();
+    platform.gutter_click(retrowork_platform::GutterClick {
+        document: id,
+        line: 8,
+        revision: source.unwrap().revision(),
+    });
+    debug_command(&mut platform, "rust.debug");
+    debug_status(&mut platform, "debug.location", "main.rs:8", 0);
+    let (over, into, out) = ("rust.debug.over", "rust.debug.into", "rust.debug.out");
+    for (command, line) in [
+        // The second round of the loop, not the second half of the line.
+        ("rust.debug.continue", 8),
+        (over, 9),
+        (into, 2),
+        (out, 9),
+        (over, 7),
+        (over, 10),
+        (over, 11),
+        (over, 14),
+        // The standard library calls the closure twice.
+        (into, 12),
+        (over, 13),
+        (over, 12),
+        (over, 13),
+        (over, 14),
+        (over, 15),
+        (over, 16),
+    ] {
+        let mark = platform.shell().trace().last_seq();
+        debug_command(&mut platform, command);
+        let place = format!("main.rs:{line}");
+        debug_status(&mut platform, "debug.location", &place, mark);
+    }
+    debug_command(&mut platform, over);
+    debug_status(&mut platform, "debug.ended", "exited with status 0", 0);
+}
+
+#[test]
 fn gdb_shows_values_as_the_source_has_them_and_finds_items_of_collections() {
     let fixture = debug_fixture();
     let root = fixture.path();

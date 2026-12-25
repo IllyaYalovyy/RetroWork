@@ -196,6 +196,9 @@ to closed files, but the marks of such a file are right when it is opened.
   reevaluate per frame at each stop and are saved with the session of the IDE.
   The bounded Debug Console shows program output and evaluates expressions in the
   selected frame.
+- With GDB, a step and Continue finish the current line, also when it has several
+  places where a breakpoint stops. Steps stay out of the standard library, enter
+  closures that it calls, and return from it to the project.
 - Run to Cursor (F4) continues to the line of the caret. A panic stops the
   program in the topmost frame of the project, unless Debug > Stop at Panics
   (`rust.debug-stop-at-panics`) is off.

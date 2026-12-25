@@ -93,6 +93,8 @@ impl Adapter {
             "python gdb.execute('set logging enabled on', to_string=True)",
             "-iex",
             &python(include_str!("values.py")),
+            "-iex",
+            &python(include_str!("steps.py")),
             "-i",
             "dap",
         ]);

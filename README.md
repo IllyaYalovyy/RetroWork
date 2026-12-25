@@ -587,6 +587,12 @@ line of the caret. A program that panics stops too, at the line of your own code
 that led there; **Debug > Stop at Panics** turns this off. During the save or
 build phase, use **Run > Stop** (Ctrl+F2).
 
+Steps go from line to line of your own code. **Step Into** enters your functions
+and the ones of dependencies, not the standard library; where that calls your
+closure, it enters the closure. After the end of a closure, **Step Over** goes to
+its next call, and in the end to the line that led to it. After **Pause**, the
+first step brings you back to your own code.
+
 Linux defaults to GDB through the Rust toolchain's pretty-printer wrapper.
 To use CodeLLDB, set `debug-adapter = "codelldb"` in
 `[rust]` in the user settings. Set `debug-executable` there when the
