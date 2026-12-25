@@ -166,15 +166,16 @@ pub struct UiNode {
     pub visible: Option<Rect>,
 }
 
-/// The elements the workbench registered while preparing one frame.
+/// The elements the workbench registered while painting one frame.
 ///
-/// Elements register during GPUI's prepaint, after layout and before the
-/// frame is painted and handed to the GPU. A snapshot therefore shows the
-/// state the window is about to present; it does not prove that the frame
-/// reached the screen.
+/// Elements register when GPUI paints them, before the frame is handed to the
+/// GPU. A snapshot therefore shows the state the window is about to present; it
+/// does not prove that the frame reached the screen. They do not register
+/// earlier, because a list that scrolls to one of its items lays them out twice
+/// and paints only the last layout.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UiSnapshot {
-    /// Increases with every prepared frame.
+    /// Increases with every painted frame.
     pub frame: u64,
     /// Window width in logical pixels.
     pub width: f32,
@@ -229,9 +230,9 @@ impl UiSnapshot {
     }
 }
 
-/// Elements registered while one frame was prepared. The workbench clears
+/// Elements registered while one frame was painted. The workbench clears
 /// `nodes` and increments `frame` at the start of each render; probes append
-/// during prepaint, so the list is complete once a frame has been prepared.
+/// while they are painted, so the list is complete once a frame is.
 #[derive(Default)]
 pub(crate) struct SemanticFrame {
     pub(crate) frame: u64,
@@ -299,8 +300,10 @@ impl Control {
     pub(crate) fn element(self, frame: &SharedFrame) -> impl IntoElement + use<> {
         let frame = Rc::clone(frame);
         canvas(
-            move |bounds, window, _| self.record(&frame, bounds, window.content_mask().bounds),
-            |_, _, _, _| {},
+            |_, _, _| (),
+            move |bounds, (), window, _| {
+                self.record(&frame, bounds, window.content_mask().bounds);
+            },
         )
         .absolute()
         .top_0()

@@ -568,11 +568,12 @@ clipboard and the desktop belong to the front end.
 
 Each drawn control registers a semantic element: a stable id, its role,
 label, value, selection and focus, and the bounds layout actually gave it,
-clipped to what is visible. Elements register during GPUI's prepaint, after
-layout and before painting, and the registry is rebuilt for every frame. A
-snapshot describes layout state; by itself it does not prove which pixels
-were captured. Tests find controls by id and click their laid-out position,
-so a click goes through real hit testing.
+clipped to what is visible. Elements register when GPUI paints them into the
+scene, and the registry is rebuilt for every frame. They do not register
+earlier, in the prepaint: a list that scrolls to one of its items lays them out
+twice there and paints only the last layout. A snapshot describes layout state;
+by itself it does not prove which pixels were captured. Tests find controls by
+id and click their laid-out position, so a click goes through real hit testing.
 
 Automation windows paint a small binary frame marker into the actual GPUI
 scene. Screenshot capture decodes that marker, including its complement row, and

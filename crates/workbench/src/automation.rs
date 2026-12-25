@@ -52,7 +52,7 @@ const MAX_REQUEST_BYTES: u64 = 64 * 1024;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "kebab-case")]
 pub enum Request {
-    /// The elements registered by the most recently prepared frame.
+    /// The elements registered by the most recently painted frame.
     Snapshot,
     /// Trace events with a sequence number above `after`.
     Trace {

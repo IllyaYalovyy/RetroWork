@@ -1487,7 +1487,7 @@ impl<'a> App<'a> {
         }
     }
 
-    /// Saves pixels, semantics and input trace belonging to the same prepared frame.
+    /// Saves pixels, semantics and input trace belonging to the same painted frame.
     pub fn screenshot(&mut self, name: &str) -> Outcome<PathBuf> {
         let (width, height, rgba, snapshot) = self.matched_frame(name)?;
         // A window that is not being drawn comes back as one flat colour.

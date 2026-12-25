@@ -108,17 +108,17 @@ average and the workload parameters.
 
 | Metric | Measures |
 |---|---|
-| `startup_to_ready_window` | process start until the window exists, has focus, and a prepared frame reports elements |
+| `startup_to_ready_window` | process start until the window exists, has focus, and a painted frame reports elements |
 | `rss_idle`, `rss_large_log`, `peak_rss_large_log` | resident memory after startup, with the large log open, and its peak |
-| `large_log_open` | XTEST click in Sources until a prepared frame shows 200,000 records |
-| `large_log_filter` | XTEST filter shortcut until a prepared frame shows the filtered table, both directions |
-| `click_to_semantic_state`, `key_to_semantic_state` | XTEST click on a tab or a shortcut until a prepared frame shows the change, large log open |
+| `large_log_open` | XTEST click in Sources until a painted frame shows 200,000 records |
+| `large_log_filter` | XTEST filter shortcut until a painted frame shows the filtered table, both directions |
+| `click_to_semantic_state`, `key_to_semantic_state` | XTEST click on a tab or a shortcut until a painted frame shows the change, large log open |
 | `observation_round_trip` | one automation snapshot request |
 | `log_parse_200k`, `log_filter_200k` | parsing and filtering without a window |
 | `platform_build` | resolving and activating every module and package |
 | `plugin_cold_start`, `plugin_round_trip` | process plugin request with 5,000 records, cold and warm |
 | `project_discovery_40_units` | `cargo metadata` of a generated 40-package workspace and parsing it, no window |
-| `project_open_to_tree` | XTEST Enter in the project field until a prepared frame shows all 40 packages |
+| `project_open_to_tree` | XTEST Enter in the project field until a painted frame shows all 40 packages |
 | `task_output_100k_lines` | the task runner streaming 100,000 lines through the Cargo provider's interpretation, no window |
 | `rust_typing_indexing`, `rust_typing_warm` | XTEST `w` until the Rust editor reports the exact changed source line and caret column |
 | `rust_completion_indexing`, `rust_completion_warm` | XTEST Ctrl+Space until the caret list shows the exact `retrowork_perf_answer` candidate at the original probe source and caret |
@@ -126,11 +126,10 @@ average and the workload parameters.
 **What the window timings mean.** Each starts when the X input is sent and
 ends when the automation socket, polled every millisecond, reports the
 expected state. That state comes from the elements the workbench registers
-during GPUI's prepaint, after layout and before painting. The timings
-therefore include X server processing, event handling, layout, the polling
-interval and at least one observation round trip, and they exclude painting,
-GPU work and presentation. They are neither the latency a user sees nor a
-bound on it.
+while GPUI paints them into the scene. The timings therefore include X server
+processing, event handling, layout, painting into the scene, the polling
+interval and at least one observation round trip, and they exclude GPU work
+and presentation. They are neither the latency a user sees nor a bound on it.
 
 **What the budgets are.** Each budget in `perf/budgets.toml` records its
 basis. The original regression limits are about 1.5 to 2 times the worst
@@ -192,7 +191,7 @@ analysis and rendering the Assistance view, with extra headroom during
 indexing. Compare the indexing and warm distributions in
 `target/perf/report.json` and inspect the recorded phases and rendering
 conditions when explaining a slow sample. The numbers include observation
-overhead and stop at the prepared frame.
+overhead and stop at the painted frame.
 
 Not measured yet: presented-frame latency, frame times while scrolling,
 Build Output while a tool floods it in the window, rendering cost on a

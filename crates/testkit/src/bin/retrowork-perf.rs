@@ -2,7 +2,7 @@
 //!
 //! Workloads, all deterministic:
 //! - startup of the real application until its window exists and has
-//!   reported a prepared frame with elements, and its memory;
+//!   reported a painted frame with elements, and its memory;
 //! - opening and filtering a generated 200,000-record log in the real window,
 //!   driven by X11 input, and the memory that takes;
 //! - time from X11 input to observing the changed semantic state, for small
@@ -15,11 +15,10 @@
 //! - typing and explicit Rust completion during indexing and after warm-up.
 //!
 //! Window timings end when the automation socket reports the expected state
-//! in the elements registered while a frame was prepared (layout and
-//! prepaint). They include the polling and the observation round trip and
-//! exclude painting, GPU work and presentation, so they are neither the
-//! latency a user sees nor a bound on it. They are coarse regression
-//! baselines, not product latency targets.
+//! in the elements registered while a frame was painted into its scene. They
+//! include the polling and the observation round trip and exclude GPU work
+//! and presentation, so they are neither the latency a user sees nor a bound
+//! on it. They are coarse regression baselines, not product latency targets.
 //!
 //! A negative control measures a plugin that is deliberately slow; the gate
 //! fails unless that measurement is rejected by the plugin budget.
@@ -382,9 +381,9 @@ fn measure_startup(
 }
 
 /// Sends input and returns how long until `condition` holds in the
-/// semantic state of a prepared frame, polled every millisecond. The time
+/// semantic state of a painted frame, polled every millisecond. The time
 /// includes the polling and at least one observation round trip; it does
-/// not include painting or presentation.
+/// not include GPU work or presentation.
 fn timed(
     app: &mut App<'_>,
     input: impl FnOnce(&mut App<'_>) -> Outcome,
