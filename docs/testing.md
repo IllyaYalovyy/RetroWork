@@ -325,9 +325,10 @@ must show its location or message across the dock and open it. It also
 returns from a definition and from a listed result with `Alt+Left` and
 `Alt+Right`. A headless test covers a tree that follows the caret.
 
-The Rust plugin's tests cover a module worker that fails and a target that is
-reopened after the worker returns. `installed-application` browses nested
-modules in the installed release build.
+The Rust plugin's unit tests check where the files of modules are found and
+which conditions a build meets, and an integration test follows the rows of
+Projects through unsaved edits and build configurations. `installed-application`
+browses nested modules in the installed release build.
 
 The native `session-restore-across-restart` scenario starts the demo three
 times over one state directory. The first instance opens a Cargo project and

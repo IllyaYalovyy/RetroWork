@@ -852,28 +852,15 @@ Regular UTF-8 files within the server's workspace are eligible for disk edits. I
 files, generated output, directory operations and actions that require a
 separate server command are outside this workflow.
 
-Expand **Modules** in Projects and choose a library or binary to browse its
-source-declared Rust modules. Double-click a leaf or use **Open** in a module's
-context menu to jump to its Rust declaration or implementation file.
-rust-analyzer follows the active Cargo build configuration and unsaved Rust
-edits. Inactive declarations are marked **(inactive)**. Expand an inactive
-external module to browse the descendants rust-analyzer resolves for it.
-Opening the inactive parent still jumps to its declaration. A file shared by
-several targets uses the selected target's cfg settings and module paths.
-The tree covers source declarations, including `#[path]` and `mod.rs`.
-Macro-only modules are outside this view. Resolving shared files and inactive
-descendants requires a Cargo workspace that can load offline with its lockfile,
-and leaves build scripts and procedural macros disabled. RetroWork starts its
-own executable as a background worker for this, so an installation and
-`cargo run` need nothing else. If the worker cannot run, for example because
-the executable was removed while RetroWork is open, the tree says **Module
-analysis unavailable** with the reason. Restore the executable and click
-**Retry module analysis**, or close and reopen the target. Problems in the
-workspace itself appear as **Cannot read modules**, and an unavailable
-rust-analyzer as **Rust language server unavailable**. Errors in the source
-keep their `[error]` badges.
-**More modules…** opens a continuation when a tree reaches a page limit.
-The file groups remain available when analysis is loading or unavailable.
+Expand a library, binary or other target in Projects to browse its Rust modules.
+Double-click a module to open its file, or its declaration if it has none, and
+use **Open Declaration** in its context menu to jump to the line that declares
+it. The tree follows unsaved edits and the build configuration. Next to a module
+stand its conditions, such as `cfg(feature = "extra")`, with **inactive** if the
+build leaves it out and **file not found** if its file is missing. RetroWork
+reads the modules from the sources, including `#[path]` and `mod.rs`, so the tree
+is there before rust-analyzer is ready. Modules that only a macro declares are
+not listed.
 
 Cargo discovery runs in the background. *Workspace Packages* marks default
 members and shows libraries, binaries, tests, examples, benchmarks and build

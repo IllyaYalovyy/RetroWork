@@ -156,8 +156,7 @@ fn rust_modules() -> PlatformBuilder {
         .module(retrowork_projects::ProjectsModule::default())
         .module(retrowork_cargo::CargoModule)
         .module(retrowork_language_server::LanguageServerModule)
-        // These tests read no crate modules, so they have no program for it.
-        .module(retrowork_rust::RustModule::new("/missing/retrowork"))
+        .module(retrowork_rust::RustModule)
 }
 
 #[gpui::test]

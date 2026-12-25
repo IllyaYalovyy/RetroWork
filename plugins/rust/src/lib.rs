@@ -16,7 +16,6 @@
 
 mod debugger;
 mod macro_expansion;
-mod module_analysis;
 mod modules;
 mod policy;
 mod runnables;
@@ -40,11 +39,6 @@ use retrowork_projects::{BuildConfiguration, ProjectWorkspace};
 use save_checks::SaveChecks;
 use semver::Version;
 use serde_json::{Value, json};
-
-pub use module_analysis::{
-    InactiveModuleSource, MODULE_ANALYSIS_ARGUMENT, ModuleAnalysis, ModuleAnalysisError,
-    ModuleDeclaration, run_module_analysis,
-};
 
 /// Module id of the Rust module.
 pub const MODULE_ID: &str = "retrowork.rust";
@@ -213,20 +207,7 @@ pub fn cargo_root(file: &Path) -> Option<PathBuf> {
 }
 
 /// The Rust module. It needs the Language Servers, Projects and Cargo modules.
-pub struct RustModule {
-    module_worker: PathBuf,
-}
-
-impl RustModule {
-    /// Starts the program at `module_worker` with [`MODULE_ANALYSIS_ARGUMENT`]
-    /// to read crate modules. The program must then call
-    /// [`run_module_analysis`], as the application's own executable does.
-    pub fn new(module_worker: impl Into<PathBuf>) -> Self {
-        Self {
-            module_worker: module_worker.into(),
-        }
-    }
-}
+pub struct RustModule;
 
 impl Module for RustModule {
     fn manifest(&self) -> ModuleManifest {
@@ -308,7 +289,7 @@ impl Module for RustModule {
         }));
         servers.register(cx, analyzer)?;
         macro_expansion::contribute(cx, &servers, &workspace)?;
-        modules::contribute(cx, &workspace, &servers, self.module_worker.clone())?;
+        let modules = modules::contribute(cx, &workspace, &servers)?;
         let projects = Rc::downgrade(&workspace);
         servers.register_project_names(cx, move || {
             projects
@@ -365,9 +346,15 @@ impl Module for RustModule {
         )?;
         let checks = Rc::downgrade(&checks);
         let analysis = Rc::clone(&servers);
+        let modules = Rc::downgrade(&modules);
         workspace.observe_refresh(
             cx,
-            Rc::new(move |root, members, cx| analysis.refresh_workspace(root, members, cx)),
+            Rc::new(move |root, members, cx| {
+                if let Some(modules) = modules.upgrade() {
+                    modules.files_changed();
+                }
+                analysis.refresh_workspace(root, members, cx);
+            }),
         )?;
         workspace.observe_configurations(
             cx,

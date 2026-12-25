@@ -300,6 +300,8 @@ pub(super) fn resolve(
             .graph
             .get(&id.repr)
             .ok_or("Cargo omitted a workspace graph node")?;
+        let enabled = nodes[id].features.iter().map(ToString::to_string);
+        (details.enabled_features).insert(name.clone(), enabled.collect());
         details.members.insert(name, edges.clone());
     }
     project.workspace = Some(details);

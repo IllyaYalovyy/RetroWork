@@ -442,19 +442,13 @@ closed may require a new measurement.
   executable target. Each package's **Dependencies** row shows normal, dev
   and build dependencies and expands the locked graph as requested.
   **More dependencies** continues lists that reach the tree’s rendering limits.
-- **Modules** opens a rust-analyzer tree for each Cargo library and binary.
-  Inline and external declarations appear in their source hierarchy, including
-  `mod.rs` and `#[path]`. The tree follows unsaved edits and build configuration
-  changes. Shared files use the selected target's cfg settings and paths.
-  Inactive rows are marked and still open their declarations. For an inactive
-  external declaration the tree shows the descendants resolved by the worker.
-  That worker requires an offline Cargo graph with an existing lockfile and
-  leaves build scripts and procedural macros disabled.
-  If modules cannot be read, the tree says whether the worker, the workspace or
-  the language server failed, and **Retry module analysis** reads them again.
-  **More modules…** continues a large or deep tree.
-  Macro-only modules are outside this view. The project's
-  file groups remain usable while analysis is unavailable.
+- Each Cargo target expands to its **modules**, as the sources declare them:
+  inline, in files, in `mod.rs` and with `#[path]`. The tree follows unsaved
+  edits and the build configuration. A row shows its `cfg` conditions, whether
+  the build leaves it out and whether its file is missing. It opens the file of
+  its module, and **Open Declaration** leads to the line that declares it.
+  The tree needs no language server. Modules that only a macro declares are
+  not listed.
 - The package's **Dependencies** context menu runs Cargo to add and remove
   normal, dev and build dependencies. Add accepts `name@version` and optional
   features. Remove accepts the manifest key and dependency kind. Update accepts

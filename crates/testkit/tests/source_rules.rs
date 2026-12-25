@@ -20,15 +20,13 @@ fn workspace() -> PathBuf {
 }
 
 /// Every workspace `.rs`, `.toml` and `.sh` file and the Makefile, outside
-/// build output, project fixtures, prose and the third-party dependency.
+/// build output, project fixtures and prose.
 fn files(directory: &Path, out: &mut Vec<PathBuf>) {
     for entry in fs::read_dir(directory).unwrap() {
         let path = entry.unwrap().path();
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
         if path.is_dir() {
-            if !matches!(name.as_str(), "target" | ".git" | "docs" | "fixtures")
-                && !path.ends_with("vendor/ra_ap_hir_def")
-            {
+            if !matches!(name.as_str(), "target" | ".git" | "docs" | "fixtures") {
                 files(&path, out);
             }
         } else if name.ends_with(".rs")
@@ -46,7 +44,6 @@ fn sources() -> Vec<(String, String)> {
     let root = workspace();
     let mut paths = Vec::new();
     files(&root, &mut paths);
-    paths.push(root.join("vendor/ra_ap_hir_def/src/nameres/source_resolution.rs"));
     paths.sort();
     paths
         .into_iter()

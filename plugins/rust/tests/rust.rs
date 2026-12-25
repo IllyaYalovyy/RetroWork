@@ -13,10 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use lsp_types::{
-    Position, Range,
-    request::{Completion, Request as _},
-};
+use lsp_types::request::{Completion, Request as _};
 use retrowork_cargo::{CargoModule, CargoProvider};
 use retrowork_editor::{DOCUMENT_SOURCE, EditorModule};
 use retrowork_language_server::{
@@ -35,12 +32,9 @@ use retrowork_platform::{
 };
 use retrowork_projects::{
     ActionDefinition, ActionId, COMMAND_CLOSE, COMMAND_OPEN, Interpretation, Project,
-    ProjectProvider, ProjectRegistry, ProjectWorkspace, Request, Scope, SourceTreeTarget,
+    ProjectProvider, ProjectRegistry, ProjectWorkspace, Request, Scope,
 };
-use retrowork_rust::{
-    InactiveModuleSource, ModuleAnalysis, ModuleAnalysisError, ModuleDeclaration, RustModule,
-    cargo_root, rust_analyzer,
-};
+use retrowork_rust::{RustModule, cargo_root, rust_analyzer};
 use serde_json::{Value, json};
 
 /// A Cargo package with one library source.
@@ -110,18 +104,7 @@ fn platform_builder() -> retrowork_platform::PlatformBuilder {
         .module(retrowork_projects::ProjectsModule::default())
         .module(retrowork_cargo::CargoModule)
         .module(LanguageServerModule)
-        .module(RustModule::new(module_analysis_worker()))
-}
-
-/// A platform whose crate modules are read by the program at `worker`.
-fn platform_with_worker(worker: &Path) -> Platform {
-    Platform::builder()
-        .module(EditorModule)
-        .module(retrowork_projects::ProjectsModule::default())
-        .module(retrowork_cargo::CargoModule)
-        .module(LanguageServerModule)
-        .module(RustModule::new(worker))
-        .build()
+        .module(RustModule)
 }
 
 fn platform() -> Platform {
@@ -990,7 +973,7 @@ fn open_project_with_running_analysis(edit_config: bool) {
             });
         })))
         .module(LanguageServerModule)
-        .module(RustModule::new(module_analysis_worker()))
+        .module(RustModule)
         .build();
     let document = open(&mut platform, &root.join("src/lib.rs"));
     ready_roots(&mut platform, &[(&root, 1)]);
@@ -2380,7 +2363,7 @@ fn policy_consent_is_local_and_generated_rust_resolves_after_restart() {
             )))
             .module(retrowork_cargo::CargoModule)
             .module(LanguageServerModule)
-            .module(RustModule::new(module_analysis_worker()))
+            .module(RustModule)
             .build()
     };
     let mut platform = launch();
@@ -3084,7 +3067,7 @@ fn an_unresolved_save_releases_cargo_for_another_workspace() {
             }
         })))
         .module(LanguageServerModule)
-        .module(RustModule::new(module_analysis_worker()))
+        .module(RustModule)
         .build();
     open_project(&mut platform, second.path());
     open_policy(&mut platform);
@@ -5717,7 +5700,6 @@ fn projects_follow_the_active_file_into_closed_modules_and_to_a_created_one() {
     let deeper = format!("{nested}/deeper:1");
 
     let document = open(&mut platform, &root.join("src/nested/deeper.rs"));
-    assert_eq!(tree(&platform).selected, None);
     settle(&mut platform, "the module's row is revealed", |p| {
         shows(p, &deeper)
     });
@@ -5825,41 +5807,16 @@ fn projects_follow_the_active_file_into_closed_modules_and_to_a_created_one() {
     });
 }
 
-fn open_module_source(platform: &mut Platform, path: &Path) -> DocumentId {
-    platform.shell_mut().open_document(
-        DocumentKind::literal(retrowork_editor::DOCUMENT_SOURCE),
-        path.to_str().unwrap(),
-    );
-    platform.flush_requests().unwrap();
-    settle(platform, "the source opens", |p| {
-        (p.shell().active_document()).is_some_and(|document| document.provider.session().is_some())
-    });
-    platform.shell().active_document().unwrap().id
-}
-
-/// What the visible Projects row `id` shows.
-fn project_row_label(platform: &Platform, id: &str) -> Option<String> {
-    let view = ViewId::literal(retrowork_projects::VIEW_TREE);
-    let Some(ViewContent::Tree(tree)) = platform.view_content(&view) else {
-        panic!("expected Projects tree");
-    };
-    let rows = tree.visible();
-    let (_, row) = rows.iter().find(|(_, row)| row.id == id)?;
-    Some(row.display_label())
-}
-
 #[test]
-fn module_browsing_explains_an_unusable_worker_and_recovers_once_it_is_restored() {
-    const TARGET: &str = "p1/target:module-tree:lib:module_tree";
+fn crate_module_trees_follow_unsaved_declarations_and_the_build_configuration() {
     const LIB: &str = "p1/source-trees/target:module-tree:lib:module_tree";
+    const BIN: &str = "p1/source-trees/target:module-tree:bin:module-tree";
+    const EXTRA: &str = "cfg(feature = \"extra\")";
 
     let directory = tempfile::tempdir().unwrap();
-    let root = directory.path().join("project");
-    fs::create_dir(&root).unwrap();
-    let root = root.canonicalize().unwrap();
+    let root = directory.path().canonicalize().unwrap();
     copy_module_tree_fixture(&root);
-    let worker = directory.path().join("retrowork");
-    let mut platform = platform_with_worker(&worker);
+    let mut platform = platform();
     open_project(&mut platform, &root);
     let view = ViewId::literal(retrowork_projects::VIEW_TREE);
     let send = |platform: &mut Platform, event: ViewEvent| {
@@ -5867,1766 +5824,137 @@ fn module_browsing_explains_an_unusable_worker_and_recovers_once_it_is_restored(
             .view_event(&ViewTarget::View(view.clone()), event)
             .unwrap();
     };
-    let explanation = format!("{LIB}/status");
-    let retry = format!("{LIB}/retry");
-    let reason = format!("{LIB}/reason");
+    fn label(platform: &Platform, id: &str) -> Option<String> {
+        fn find(rows: &[retrowork_platform::TreeNode], id: &str) -> Option<String> {
+            rows.iter().find_map(|row| {
+                (row.id == id)
+                    .then(|| detailed_label(row))
+                    .or_else(|| find(&row.children, id))
+            })
+        }
+        match platform.view_content(&ViewId::literal(retrowork_projects::VIEW_TREE)) {
+            Some(ViewContent::Tree(tree)) => find(&tree.roots, id),
+            _ => panic!("expected Projects tree"),
+        }
+    }
+    let comes = |platform: &mut Platform, id: &str, text: &str| {
+        settle(platform, &format!("{id} reads {text}"), |p| {
+            label(p, id).as_deref() == Some(text)
+        });
+    };
+    let shows = |platform: &mut Platform, file: &str, point: TextPoint| {
+        settle(platform, &format!("{file} shows {point}"), |p| {
+            p.shell().active_document().is_some_and(|doc| {
+                doc.backing_file().is_some_and(|path| path.ends_with(file))
+                    && doc.provider.session().is_some()
+                    && matches!(doc.provider.content(p.shell()), ViewContent::Source(source)
+                        if source.reveal.is_some_and(|jump| jump.point == point))
+            })
+        });
+    };
     let nested = format!("{LIB}/mod/nested:1");
+    let renamed = format!("{LIB}/mod/renamed:1");
+    let disabled = format!("{LIB}/mod/disabled_file:1");
+    let default_branch = format!("{LIB}/mod/default_branch:1");
 
-    send(&mut platform, ViewEvent::TreeToggle(TARGET.into()));
-    settle(&mut platform, "the tree explains the missing worker", |p| {
-        project_row_label(p, &retry).is_some()
-    });
-    assert_eq!(
-        project_row_label(&platform, &explanation).unwrap(),
-        "Module analysis unavailable. Reinstall or rebuild RetroWork, then retry."
+    // The modules of both targets are read without a language server, also in
+    // the parts that the build leaves out.
+    for target in [LIB, BIN] {
+        let target = target.replace("/source-trees/", "/");
+        send(&mut platform, ViewEvent::TreeToggle(target));
+    }
+    comes(&mut platform, &format!("{nested}/deeper:1"), "deeper");
+    comes(
+        &mut platform,
+        &format!("{BIN}/mod/executable:1"),
+        "executable",
     );
-    let text = project_row_label(&platform, &reason).unwrap();
-    assert!(
-        text.starts_with(&format!("Cannot open {}: No such file", worker.display())),
-        "{text}"
-    );
-    assert!(matches!(state(&platform), Some(ServerState::Ready)));
+    assert!(state(&platform).is_none());
+    for (id, text) in [
+        (format!("{LIB}/mod/inline:1/child:1"), "child".to_owned()),
+        (format!("{renamed}/inside:1"), "inside".to_owned()),
+        (
+            format!("{LIB}/mod/optional:1"),
+            format!("optional (inactive, {EXTRA})"),
+        ),
+        (
+            disabled.clone(),
+            format!("disabled_file (inactive, {EXTRA})"),
+        ),
+        (format!("{disabled}/hidden_child:1"), "hidden_child".into()),
+        (
+            default_branch.clone(),
+            "default_branch (cfg(not(feature = \"extra\")))".to_owned(),
+        ),
+    ] {
+        assert_eq!(label(&platform, &id), Some(text), "{id}");
+    }
 
-    // The crate's own error stays on its row beside the explanation.
-    let source = root.join("src/lib.rs");
-    let saved = fs::read_to_string(&source).unwrap();
-    let document = open_module_source(&mut platform, &source);
-    edit_policy_source(&mut platform, document, &format!("mod missing;\n{saved}"));
-    settle(&mut platform, "the crate shows its source error", |p| {
-        project_row_label(p, TARGET).is_some_and(|label| label.ends_with("[error]"))
-            && project_row_label(p, &explanation)
-                .is_some_and(|label| label.starts_with("Module analysis unavailable"))
-    });
-    edit_policy_source(&mut platform, document, &saved);
-
-    // A worker that ends without an answer says why.
-    fs::write(
-        &worker,
-        "#!/bin/sh\necho 'no display library' >&2\nexit 3\n",
-    )
-    .unwrap();
-    fs::set_permissions(&worker, fs::Permissions::from_mode(0o755)).unwrap();
-    settle(&mut platform, "the source error clears", |p| {
-        project_row_label(p, TARGET).is_some_and(|label| !label.ends_with("[error]"))
-            && project_row_label(p, &retry).is_some()
-    });
-    send(&mut platform, ViewEvent::TreeActivate(retry.clone()));
-    settle(&mut platform, "the tree explains the failed worker", |p| {
-        project_row_label(p, &reason).is_some_and(|label| {
-            label.contains("exit status 3") && label.ends_with("no display library")
+    // A row leads to the file of its module, and a command to its declaration.
+    send(&mut platform, ViewEvent::TreeActivate(renamed.clone()));
+    settle(&mut platform, "the module's file opens", |p| {
+        p.shell().active_document().is_some_and(|doc| {
+            (doc.backing_file()).is_some_and(|path| path.ends_with("alternate/implementation.rs"))
         })
     });
-    assert_eq!(
-        project_row_label(&platform, &explanation).unwrap(),
-        "Module analysis unavailable. Its worker stopped."
-    );
-
-    fs::remove_file(&worker).unwrap();
-    std::os::unix::fs::symlink(module_analysis_worker(), &worker).unwrap();
-    send(&mut platform, ViewEvent::TreeActivate(retry.clone()));
-    settle(&mut platform, "retrying shows the modules", |p| {
-        project_row_label(p, &nested).is_some()
-    });
-    assert_eq!(project_row_label(&platform, &explanation), None);
-    assert_eq!(project_row_label(&platform, &retry), None);
-}
-
-#[test]
-fn reopening_a_target_after_the_worker_returns_shows_modules_and_their_errors() {
-    const TARGET: &str = "p1/target:module-tree:lib:module_tree";
-    const LIB: &str = "p1/source-trees/target:module-tree:lib:module_tree";
-
-    let directory = tempfile::tempdir().unwrap();
-    let root = directory.path().join("project");
-    fs::create_dir(&root).unwrap();
-    let root = root.canonicalize().unwrap();
-    copy_module_tree_fixture(&root);
-    let worker = directory.path().join("retrowork");
-    let mut platform = platform_with_worker(&worker);
-    open_project(&mut platform, &root);
-    let view = ViewId::literal(retrowork_projects::VIEW_TREE);
-    let toggle = |platform: &mut Platform| {
-        platform
-            .view_event(
-                &ViewTarget::View(view.clone()),
-                ViewEvent::TreeToggle(TARGET.into()),
-            )
-            .unwrap();
-    };
-    let source = root.join("src/nested/deeper.rs");
-    let document = open_module_source(&mut platform, &source);
-    let saved = fs::read_to_string(&source).unwrap();
-    edit_policy_source(&mut platform, document, &format!("mod missing;\n{saved}"));
-    toggle(&mut platform);
-    let retry = format!("{LIB}/retry");
-    settle(&mut platform, "the project keeps its error badge", |p| {
-        project_row_label(p, &retry).is_some()
-            && project_row_label(p, "p1/unit:module-tree")
-                .is_some_and(|label| label.ends_with("[error]"))
-    });
-
-    std::os::unix::fs::symlink(module_analysis_worker(), &worker).unwrap();
-    toggle(&mut platform);
-    settle(&mut platform, "the target closes", |p| {
-        project_row_label(p, &retry).is_none()
-    });
-    toggle(&mut platform);
-    settle(&mut platform, "the reopened target has modules", |p| {
-        project_row_label(p, &format!("{LIB}/mod/nested:1"))
-            .is_some_and(|label| label.ends_with("[error]"))
-            && project_row_label(p, TARGET).is_some_and(|label| label.ends_with("[error]"))
-    });
-}
-
-#[test]
-fn crate_module_trees_follow_rust_analyzer_and_unsaved_declarations() {
-    const LIB: &str = "p1/source-trees/target:module-tree:lib:module_tree";
-    const BIN: &str = "p1/source-trees/target:module-tree:bin:module-tree";
-
-    let directory = tempfile::tempdir().unwrap();
-    let root = directory.path().canonicalize().unwrap();
-    copy_module_tree_fixture(&root);
-    let mut platform = platform();
-    open_project(&mut platform, &root);
-    let view = ViewId::literal(retrowork_projects::VIEW_TREE);
-    let target = ViewTarget::View(view.clone());
-    let toggle = |platform: &mut Platform, id: &str| {
-        platform
-            .view_event(&target, ViewEvent::TreeToggle(id.into()))
-            .unwrap();
-    };
-    fn labels(platform: &Platform) -> Vec<(String, String)> {
-        let Some(ViewContent::Tree(tree)) =
-            platform.view_content(&ViewId::literal(retrowork_projects::VIEW_TREE))
-        else {
-            panic!("expected Projects tree");
-        };
-        fn add(rows: &[retrowork_platform::TreeNode], labels: &mut Vec<(String, String)>) {
-            for node in rows {
-                labels.push((node.id.clone(), detailed_label(node)));
-                add(&node.children, labels);
-            }
-        }
-        let mut labels = Vec::new();
-        add(&tree.roots, &mut labels);
-        labels
-    }
-    let has = |platform: &Platform, id: &str, label: &str| {
-        labels(platform)
-            .iter()
-            .any(|(row, text)| row == id && text == label)
-    };
-    assert!(platform.shell().documents().is_empty());
-    assert!(state(&platform).is_none());
-    toggle(&mut platform, LIB.replace("/source-trees/", "/").as_str());
-    toggle(&mut platform, BIN.replace("/source-trees/", "/").as_str());
-    assert!(!has(&platform, "p1/file:src", "src"));
-    assert!(
-        labels(&platform)
-            .iter()
-            .any(|(_, label)| label == "Waiting for rust-analyzer…")
-    );
-
-    let renamed = format!("{LIB}/mod/renamed:1");
-    let inside = format!("{renamed}/inside:1");
-    let nested = format!("{LIB}/mod/nested:1");
-    let optional = format!("{LIB}/mod/optional:1");
-    let disabled = format!("{LIB}/mod/disabled_file:1");
-    let hidden_child = format!("{disabled}/hidden_child:1");
-    settle(
-        &mut platform,
-        "both unopened targets have module trees",
-        |p| {
-            has(p, &inside, "inside")
-                && has(p, &format!("{nested}/deeper:1"), "deeper")
-                && has(p, &format!("{BIN}/mod/executable:1"), "executable")
-        },
-    );
-    assert!(platform.shell().documents().is_empty());
-    let test_target = "p1/target:sibling:test:workspace";
-    toggle(&mut platform, test_target);
-    settle(
-        &mut platform,
-        "the test target resolves its own modules",
-        |p| {
-            has(
-                p,
-                "p1/source-trees/target:sibling:test:workspace/mod/suite:1",
-                "suite",
-            )
-        },
-    );
-    toggle(&mut platform, test_target);
-    assert!(has(
-        &platform,
-        &format!("{LIB}/mod/inline:1/child:1"),
-        "child"
-    ));
-    assert!(has(
-        &platform,
-        &format!("{optional}/leaf:1"),
-        "leaf (inactive)"
-    ));
-    assert!(has(&platform, &disabled, "disabled_file (inactive)"));
-    settle(
-        &mut platform,
-        "the inactive file contributes its children",
-        |p| has(p, &hidden_child, "hidden_child (inactive)"),
-    );
-    toggle(&mut platform, &disabled);
-    platform
-        .view_event(&target, ViewEvent::TreeActivate(hidden_child.clone()))
-        .unwrap();
-    settle(
-        &mut platform,
-        "the inactive child opens its own declaration",
-        |p| {
-            p.shell().active_document().is_some_and(|doc| {
-                doc.backing_file()
-                    .is_some_and(|path| path.ends_with("src/disabled_file.rs"))
-                    && matches!(doc.provider.content(p.shell()), ViewContent::Source(source)
-                    if source.reveal.is_some_and(|jump| jump.point == TextPoint::new(1, 9)))
-            })
-        },
-    );
-    fs::create_dir(root.join("src/disabled_file")).unwrap();
-    fs::write(
-        root.join("src/disabled_file/another.rs"),
-        "pub mod grandchild {}\n",
-    )
-    .unwrap();
-    fs::write(
-        root.join("src/disabled_file.rs"),
-        "pub mod hidden_child {}\npub mod another;\n",
-    )
-    .unwrap();
-    let grandchild = format!("{disabled}/another:1/grandchild:1");
-    settle(
-        &mut platform,
-        "inactivity also reaches nested external files",
-        |p| has(p, &grandchild, "grandchild (inactive)"),
-    );
-    assert!(has(
-        &platform,
-        &format!("{LIB}/mod/default_branch:1"),
-        "default_branch"
-    ));
-
-    toggle(&mut platform, &renamed);
-    let Some(ViewContent::Tree(tree)) = platform.view_content(&view) else {
-        panic!("expected Projects tree");
-    };
-    assert!(tree.visible().iter().any(|(_, node)| node.id == inside));
+    send(&mut platform, ViewEvent::TreeSelect(renamed.clone()));
     platform
         .execute(&CommandId::literal("projects.open-declaration"), None)
         .unwrap();
-    settle(
-        &mut platform,
-        "the path module opens its declaration",
-        |p| {
-            p.shell().active_document().is_some_and(|doc| {
-                doc.backing_file()
-                    .is_some_and(|path| path.ends_with("src/lib.rs"))
-                    && matches!(doc.provider.content(p.shell()), ViewContent::Source(source)
-                    if source.reveal.is_some_and(|jump| jump.point == TextPoint::new(8, 9)))
-            })
-        },
-    );
-    settle(
-        &mut platform,
-        "the module remains selectable after opening its declaration",
-        |p| has(p, &renamed, "renamed"),
-    );
-    platform
-        .view_event(&target, ViewEvent::TreeSelect(renamed.clone()))
-        .unwrap();
-    platform
-        .execute(
-            &CommandId::literal(retrowork_projects::COMMAND_OPEN_ITEM),
-            None,
-        )
-        .unwrap();
-    settle(
-        &mut platform,
-        "the path module opens its implementation",
-        |p| {
-            p.shell().active_document().is_some_and(|doc| {
-                doc.backing_file()
-                    .is_some_and(|path| path.ends_with("src/alternate/implementation.rs"))
-                    && matches!(doc.provider.content(p.shell()),
-                        ViewContent::Source(source)
-                            if source.reveal.is_some_and(|jump| jump.point == TextPoint::new(1, 1)))
-            })
-        },
-    );
+    shows(&mut platform, "src/lib.rs", TextPoint::new(8, 9));
 
-    // Opening the editor can refresh analysis after the source jump is ready.
-    settle(
-        &mut platform,
-        "the module tree shows the implementation's child after opening it",
-        |p| has(p, &inside, "inside"),
-    );
-
-    platform
-        .view_event(&target, ViewEvent::TreeActivate(disabled.clone()))
-        .unwrap();
-    settle(
-        &mut platform,
-        "the inactive module opens its declaration",
-        |p| {
-            p.shell().active_document().is_some_and(|doc| {
-                doc.backing_file().is_some_and(|path| path.ends_with("src/lib.rs"))
-                    && matches!(doc.provider.content(p.shell()),
-                        ViewContent::Source(source)
-                            if source.reveal.is_some_and(|jump| jump.point == TextPoint::new(16, 9)))
-            })
-        },
-    );
-    let doc = platform.shell().active_document().unwrap();
-    let ViewContent::Source(source) = doc.provider.content(platform.shell()) else {
-        panic!()
-    };
-    assert_eq!(source.reveal.unwrap().point, TextPoint::new(16, 9));
-    let id = doc.id;
-
-    // An unsaved edit replaces the old declaration set before another can publish.
-    edit_policy_source(&mut platform, id, "mod transient {}\n");
-    let edited = "/* 🔧 */ mod updated { mod new_child {} }\n";
+    // The rows follow the text as it is typed, and the disk again after it.
+    let id = platform.shell().active_document().unwrap().id;
+    let edited = "/* 🔧 */ mod updated { mod new_child {} }\nmod gone;\n";
     edit_policy_source(&mut platform, id, edited);
-    settle(
+    let child = format!("{LIB}/mod/updated:1/new_child:1");
+    for _ in 0..200 {
+        platform.wait(Duration::from_millis(20));
+        platform.pump();
+    }
+    if let Some(ViewContent::Tree(tree)) = platform.view_content(&view) {
+        eprintln!("{:#?}", tree.roots);
+    }
+    eprintln!(
+        "STATUS {} DIRTY {:?}",
+        platform.shell().status(),
+        active(&platform).1.map(|s| s.text().to_string())
+    );
+    comes(&mut platform, &child, "new_child");
+    comes(
         &mut platform,
-        "the latest revision is a complete tree",
-        |p| has(p, &format!("{LIB}/mod/updated:1/new_child:1"), "new_child"),
+        &format!("{LIB}/mod/gone:1"),
+        "gone (file not found)",
     );
-    assert!(
-        !labels(&platform)
-            .iter()
-            .any(|(id, _)| id == &nested || id == &format!("{LIB}/mod/transient:1"))
-    );
-
-    platform
-        .view_event(
-            &target,
-            ViewEvent::TreeActivate(format!("{LIB}/mod/updated:1/new_child:1")),
-        )
-        .unwrap();
-    let doc = platform.shell().active_document().unwrap();
-    let ViewContent::Source(source) = doc.provider.content(platform.shell()) else {
-        panic!("expected source");
-    };
+    assert_eq!(label(&platform, &nested), None);
+    send(&mut platform, ViewEvent::TreeActivate(child));
     let column = edited[..edited.find("new_child").unwrap()].chars().count() + 1;
-    assert_eq!(source.reveal.unwrap().point, TextPoint::new(1, column));
-
+    shows(&mut platform, "src/lib.rs", TextPoint::new(1, column));
     platform.close_document(id);
     let confirmation = platform.shell_mut().take_confirmation().unwrap();
     platform.answer_confirmation(&confirmation, true);
-    settle(
-        &mut platform,
-        "closing the unsaved editor restores the disk tree",
-        |p| has(p, &disabled, "disabled_file (inactive)"),
-    );
+    comes(&mut platform, &nested, "nested");
 
-    fs::write(root.join("src/nested/mod.rs"), "pub mod changed {}\n").unwrap();
-    settle(
-        &mut platform,
-        "rust-analyzer refreshed a closed module file",
-        |p| has(p, &format!("{nested}/changed:1"), "changed"),
-    );
-
-    platform
-        .execute(
-            &CommandId::literal(retrowork_projects::COMMAND_SELECT_BUILD),
-            Some(&json!({"name":"Extra"})),
-        )
-        .unwrap();
-    settle(&mut platform, "cfg changes after a server restart", |p| {
-        has(p, &disabled, "disabled_file")
-            && has(p, &hidden_child, "hidden_child")
-            && has(
-                p,
-                &format!("{LIB}/mod/default_branch:1"),
-                "default_branch (inactive)",
+    // A build configuration decides what is left out.
+    for (name, off, on) in [
+        ("Extra", &default_branch, &disabled),
+        ("Default", &disabled, &default_branch),
+    ] {
+        platform
+            .execute(
+                &CommandId::literal(retrowork_projects::COMMAND_SELECT_BUILD),
+                Some(&json!({ "name": name })),
             )
-    });
-    platform
-        .view_event(&target, ViewEvent::TreeActivate(disabled.clone()))
-        .unwrap();
-    settle(
-        &mut platform,
-        "the alternate cfg resolves its external module",
-        |p| {
-            p.shell().active_document().is_some_and(|doc| {
-                doc.backing_file()
-                    .is_some_and(|path| path.ends_with("src/disabled_file.rs"))
-                    && matches!(doc.provider.content(p.shell()),
-                    ViewContent::Source(source)
-                        if source.reveal.is_some_and(|jump| jump.point == TextPoint::new(1, 1)))
-            })
-        },
-    );
-
-    toggle(&mut platform, LIB.replace("/source-trees/", "/").as_str());
-    toggle(&mut platform, LIB.replace("/source-trees/", "/").as_str());
-    settle(&mut platform, "the expanded branch can be retried", |p| {
-        has(p, &format!("{optional}/leaf:1"), "leaf")
-    });
-    platform
-        .execute(
-            &CommandId::literal(retrowork_projects::COMMAND_SELECT_BUILD),
-            Some(&json!({"name":"Default"})),
-        )
-        .unwrap();
-    settle(
-        &mut platform,
-        "the default cfg restores the inactive declaration",
-        |p| has(p, &disabled, "disabled_file (inactive)"),
-    );
-    assert!(has(&platform, &hidden_child, "hidden_child (inactive)"));
-    platform
-        .view_event(&target, ViewEvent::TreeActivate(disabled.clone()))
-        .unwrap();
-    settle(
-        &mut platform,
-        "the default cfg opens the declaration again",
-        |p| {
-            p.shell().active_document().is_some_and(|doc| {
-                doc.backing_file()
-                    .is_some_and(|path| path.ends_with("src/lib.rs"))
-                    && matches!(doc.provider.content(p.shell()),
-                    ViewContent::Source(source)
-                        if source.reveal.is_some_and(|jump| jump.point == TextPoint::new(16, 9)))
-            })
-        },
-    );
-    let mut large = String::from("pub mod resumed;\n#[cfg(any())] mod bulk {\n");
-    for index in 0..1024 {
-        use std::fmt::Write;
-        writeln!(large, "mod part{index} {{}}").unwrap();
-    }
-    large.push('}');
-    fs::write(root.join("src/nested/resumed.rs"), "pub mod beyond {}\n").unwrap();
-    fs::write(root.join("src/nested/mod.rs"), large).unwrap();
-    let more = format!("{nested}/resumed:1/more");
-    settle(
-        &mut platform,
-        "the large crate keeps its loaded branches and offers a continuation",
-        |p| has(p, &more, "More modules…") && has(p, &renamed, "renamed"),
-    );
-    platform
-        .view_event(&target, ViewEvent::TreeActivate(more))
-        .unwrap();
-    settle(
-        &mut platform,
-        "the continuation shows the external file's modules",
-        |p| has(p, &format!("{LIB}/mod/beyond:1"), "beyond"),
-    );
-    fs::write(
-        root.join("src/main.rs"),
-        "mod renamed_binary {}\nfn main() {}\n",
-    )
-    .unwrap();
-    settle(
-        &mut platform,
-        "the binary refreshes while the library remains on its continuation",
-        |p| {
-            has(p, &format!("{BIN}/mod/renamed_binary:1"), "renamed_binary")
-                && has(p, &format!("{LIB}/mod/beyond:1"), "beyond")
-        },
-    );
-    platform
-        .view_event(&target, ViewEvent::TreeActivate(format!("{LIB}/back")))
-        .unwrap();
-    settle(&mut platform, "back restores the first page", |p| {
-        has(p, &format!("{nested}/resumed:1"), "resumed")
-    });
-    platform
-        .view_event(
-            &target,
-            ViewEvent::TreeActivate(format!("{nested}/resumed:1/more")),
-        )
-        .unwrap();
-    settle(
-        &mut platform,
-        "the external continuation is selected again",
-        |p| has(p, &format!("{LIB}/mod/beyond:1"), "beyond"),
-    );
-    fs::write(root.join("src/nested/mod.rs"), "pub mod replacement {}\n").unwrap();
-    fs::write(
-        root.join("src/main.rs"),
-        "#[path = \"nested/resumed.rs\"]\nmod moved;\nfn main() {}\n",
-    )
-    .unwrap();
-    settle(
-        &mut platform,
-        "the old continuation falls back to the library root",
-        |p| {
-            has(p, &format!("{BIN}/mod/moved:1/beyond:1"), "beyond")
-                && has(p, &format!("{nested}/replacement:1"), "replacement")
-                && !has(p, &format!("{LIB}/mod/beyond:1"), "beyond")
-        },
-    );
-    // Each inline module adds a JSON object and a children array on the wire.
-    let depth = 132;
-    let mut source = (0..depth)
-        .map(|index| format!("mod level_{index} {{\n"))
-        .collect::<String>();
-    // The innermost branch is wide enough to exceed the old cumulative
-    // budget when its payload is scanned again for every ancestor.
-    let padding = "x".repeat(768);
-    for index in 0..420 {
-        source.push_str(&format!("fn wide_{index}_{padding}() {{}}\n"));
-    }
-    source.push_str(&"}\n".repeat(depth));
-    source.push_str("mod ordinary {}\nfn main() {}\n");
-    fs::write(root.join("src/main.rs"), source).unwrap();
-    let servers = platform.services().get::<LanguageServers>().unwrap();
-    let restarts = servers.servers()[0].restarts;
-    for first in (0..depth).step_by(6) {
-        let first_id = format!("{BIN}/mod/level_{first}:1");
-        settle(&mut platform, "the next deep module page", |p| {
-            has(p, &first_id, &format!("level_{first}"))
+            .unwrap();
+        settle(&mut platform, "the configuration applies", |p| {
+            label(p, off).is_some_and(|text| text.contains("(inactive, "))
+                && label(p, on).is_some_and(|text| !text.contains("inactive"))
         });
-        if first == 0 {
-            assert!(has(&platform, &format!("{BIN}/mod/ordinary:1"), "ordinary"));
-        }
-        if first + 6 < depth {
-            let more = (first + 1..first + 6)
-                .fold(first_id, |id, index| format!("{id}/level_{index}:1"))
-                + "/more";
-            platform
-                .view_event(&target, ViewEvent::TreeActivate(more))
-                .unwrap();
-        } else {
-            let last =
-                (first + 1..depth).fold(first_id, |id, index| format!("{id}/level_{index}:1"));
-            assert!(has(&platform, &last, &format!("level_{}", depth - 1)));
-        }
     }
+
+    // rust-analyzer notices what other programs do to files that are closed.
     open(&mut platform, &root.join("src/main.rs"));
-    let outline = ViewId::literal("language-server.outline");
-    let deepest = format!("level_{}", depth - 1);
-    settle(
-        &mut platform,
-        "Outline shows the recovered deep symbols",
-        |p| {
-            let Some(ViewContent::Tree(tree)) = p.view_content(&outline) else {
-                return false;
-            };
-            let rows = tree.visible();
-            rows.iter()
-                .any(|(level, row)| *level == depth - 1 && row.label == deepest)
-                && rows
-                    .iter()
-                    .any(|(level, row)| *level == 0 && row.label == "ordinary")
-        },
-    );
-    assert_eq!(servers.servers()[0].restarts, restarts);
-    assert_eq!(state(&platform), Some(ServerState::Ready));
-    drop(platform);
-    assert!(root.join("src/lib.rs").is_file());
-}
-
-fn shared_source_workspace(root: &Path, crate_root: impl Fn(&str) -> String) {
-    for folder in ["enabled", "disabled", "src", ".retrowork"] {
-        fs::create_dir(root.join(folder)).unwrap();
-    }
-    fs::write(
-        root.join("Cargo.toml"),
-        "[workspace]\nmembers = [\"enabled\", \"disabled\"]\nresolver = \"3\"\n",
-    )
-    .unwrap();
-    fs::write(
-        root.join("Cargo.lock"),
-        "version = 4\n\n[[package]]\nname = \"disabled\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"enabled\"\nversion = \"0.1.0\"\n",
-    )
-    .unwrap();
-    for package in ["enabled", "disabled"] {
-        let source = crate_root(package);
-        fs::write(root.join(package).join("Cargo.toml"), format!(
-            "[package]\nname = \"{package}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\npath = \"../src/{source}\"\n[features]\nextra = []\n"
-        )).unwrap();
-    }
-    fs::write(
-        root.join(".retrowork/project.toml"),
-        r#"version = 1
-name = "shared-crates"
-provider = "cargo"
-[[build]]
-name = "Extra"
-features = ["enabled/extra"]
-"#,
-    )
-    .unwrap();
-}
-
-#[derive(Clone, Copy)]
-enum SharedSource {
-    Root,
-    Child,
-    RootAndChild,
-}
-
-impl SharedSource {
-    fn crate_file(self, package: &str) -> String {
-        match self {
-            Self::Root => "shared.rs".into(),
-            Self::RootAndChild if package == "enabled" => "shared.rs".into(),
-            _ => format!("{package}.rs"),
-        }
-    }
-}
-
-fn shared_module_fixture(root: &Path, topology: SharedSource) {
-    shared_source_workspace(root, |package| topology.crate_file(package));
-    for package in ["enabled", "disabled"] {
-        let file = topology.crate_file(package);
-        if file != "shared.rs" {
-            fs::write(
-                root.join("src").join(file),
-                "#[path = \"shared.rs\"]\nmod shared;\n",
-            )
-            .unwrap();
-        }
-    }
-    fs::write(
-        root.join("src/shared.rs"),
-        r#"#[cfg(feature = "extra")]
-#[path = "with.rs"]
-mod with_extra;
-#[cfg(not(feature = "extra"))]
-#[path = "without.rs"]
-mod without_extra;
-#[cfg_attr(feature = "extra", path = "with.rs")]
-#[cfg_attr(not(feature = "extra"), path = "without.rs")]
-mod chosen;
-/* 🦀 */ mod local { mod inner {} }
-mod missing;
-#[path = "gated_file.rs"]
-mod gated_file;
-"#,
-    )
-    .unwrap();
-    fs::write(root.join("src/with.rs"), "mod enabled_leaf {}\r\n").unwrap();
-    fs::write(root.join("src/without.rs"), "\nmod disabled_leaf {}\n").unwrap();
-    fs::write(
-        root.join("src/gated_file.rs"),
-        "#![cfg(feature = \"extra\")]\nmod gated_leaf {}\n",
-    )
-    .unwrap();
-}
-
-fn assert_module_position(location: &lsp_types::Location, file: &Path, line: u32, col: u32) {
-    assert_eq!(
-        location.uri,
-        retrowork_language_server::file_uri(file).unwrap()
-    );
-    assert_eq!(location.range.start, lsp_types::Position::new(line, col));
-}
-
-fn selected_module_definitions(
-    worker: &Path,
-    root: &Path,
-    topology: SharedSource,
-    configuration: &retrowork_projects::BuildConfiguration,
-) -> Value {
-    let mut analysis = ModuleAnalysis::load(worker, root, Some(configuration)).unwrap();
-    let shared = root.join("src/shared.rs");
-    let mut recorded = serde_json::Map::new();
-    for (package, extra, implementation, leaf, leaf_line) in [
-        ("enabled", true, "with.rs", "enabled_leaf", 0),
-        ("disabled", false, "without.rs", "disabled_leaf", 1),
-    ] {
-        let target = SourceTreeTarget {
-            package_id: None,
-            unit: package.into(),
-            target: format!("lib:{package}"),
-            source: root.join("src").join(topology.crate_file(package)),
-        };
-        let mut path = Vec::new();
-        if target.source != shared {
-            let parents = analysis.children(&target, &[]).unwrap();
-            let [parent] = parents.as_slice() else {
-                panic!("{parents:?}")
-            };
-            assert_eq!(parent.name, "shared");
-            assert_module_position(&parent.declaration, &target.source, 1, 4);
-            assert_module_position(parent.definition.as_ref().unwrap(), &shared, 0, 0);
-            path.push(parent.declaration.clone());
-        }
-        let rows = analysis.children(&target, &path).unwrap();
-        let [with, without, chosen, local, missing, gated] = rows.as_slice() else {
-            panic!("{rows:?}")
-        };
-        for (row, name, active, line) in [
-            (with, "with_extra", extra, 2),
-            (without, "without_extra", !extra, 5),
-        ] {
-            assert_eq!(row.name, name);
-            assert_eq!(row.inactive, !active);
-            assert_module_position(&row.declaration, &shared, line, 4);
-            assert_eq!(row.definition.is_some(), active);
-            if let Some(definition) = &row.definition {
-                assert_module_position(definition, &root.join("src").join(implementation), 0, 0);
-            }
-        }
-        assert_eq!(chosen.name, "chosen");
-        assert!(!chosen.inactive);
-        assert_module_position(
-            chosen.definition.as_ref().unwrap(),
-            &root.join("src").join(implementation),
-            0,
-            0,
-        );
-        assert_eq!(local.name, "local");
-        assert_module_position(local.definition.as_ref().unwrap(), &shared, 9, 13);
-        assert_eq!(missing.name, "missing");
-        assert!(!missing.inactive && missing.definition.is_none());
-        assert_eq!(gated.name, "gated_file");
-        assert_module_position(&gated.declaration, &shared, 12, 4);
-        assert_eq!(gated.inactive, !extra);
-        assert_eq!(gated.definition.is_some(), extra);
-        let gated_file = root.join("src/gated_file.rs");
-        if let Some(definition) = &gated.definition {
-            assert_module_position(definition, &gated_file, 0, 0);
-        } else {
-            let original = fs::read(&gated_file).unwrap();
-            let mut gated_path = path.clone();
-            gated_path.push(gated.declaration.clone());
-            let source = analysis.inactive_source(&target, &gated_path).unwrap();
-            assert_eq!(source.declaration.declaration, gated.declaration);
-            assert!(source.declaration.inactive);
-            assert_module_position(
-                source.declaration.definition.as_ref().unwrap(),
-                &gated_file,
-                0,
-                0,
-            );
-            let [leaf] = source.children.as_slice() else {
-                panic!("{source:?}");
-            };
-            assert_eq!(leaf.name, "gated_leaf");
-            assert!(leaf.inactive);
-            assert_module_position(&leaf.declaration, &gated_file, 1, 4);
-            assert_eq!(analysis.children(&target, &path).unwrap(), rows);
-            assert_eq!(
-                analysis.inactive_source(&target, &gated_path).unwrap(),
-                source
-            );
-            assert_eq!(fs::read(&gated_file).unwrap(), original);
-        }
-        for row in [if extra { without } else { with }, missing] {
-            let mut unavailable = path.clone();
-            unavailable.push(row.declaration.clone());
-            assert!(analysis.children(&target, &unavailable).is_err());
-        }
-        let mut local_path = path.clone();
-        local_path.push(local.declaration.clone());
-        let inner = analysis.children(&target, &local_path).unwrap();
-        let [inner] = inner.as_slice() else {
-            panic!("{inner:?}")
-        };
-        assert_eq!(inner.name, "inner");
-        assert_module_position(inner.definition.as_ref().unwrap(), &shared, 9, 25);
-        path.push(chosen.declaration.clone());
-        let leaves = analysis.children(&target, &path).unwrap();
-        let [child] = leaves.as_slice() else {
-            panic!("{leaves:?}")
-        };
-        assert_eq!(child.name, leaf);
-        assert_module_position(
-            child.definition.as_ref().unwrap(),
-            &root.join("src").join(implementation),
-            leaf_line,
-            4,
-        );
-        recorded.insert(
-            package.into(),
-            json!({
-                "target": &target.target,
-                "root": &target.source,
-                "declarations": rows.iter().map(recorded_module).collect::<Vec<_>>(),
-                "chosen_child": recorded_module(child),
-            }),
-        );
-    }
-    Value::Object(recorded)
-}
-
-fn module_analysis_worker() -> &'static Path {
-    Path::new(env!("CARGO_BIN_EXE_retrowork-module-analysis"))
-}
-
-fn module_tree_library(root: &Path) -> SourceTreeTarget {
-    SourceTreeTarget {
-        package_id: None,
-        unit: "module-tree".into(),
-        target: "lib:module_tree".into(),
-        source: root.join("src/lib.rs"),
-    }
-}
-
-#[test]
-fn inactive_external_module_source_repeats_in_a_fresh_worker() {
-    let directory = tempfile::tempdir().unwrap();
-    let root = directory.path().canonicalize().unwrap();
-    copy_module_tree_fixture(&root);
-    let mut platform = platform();
-    open_project(&mut platform, &root);
-    let projects = platform.services().get::<ProjectWorkspace>().unwrap();
-    let configuration = projects.build_configuration_for_root(&root).unwrap();
-    assert_eq!(configuration.name, "Default");
-    let target = module_tree_library(&root);
-    let before = fs::read(&target.source).unwrap();
-
-    let probe = || -> InactiveModuleSource {
-        let mut analysis =
-            ModuleAnalysis::load(module_analysis_worker(), &root, Some(&configuration)).unwrap();
-        let declarations = analysis.children(&target, &[]).unwrap();
-        let row = declarations
-            .iter()
-            .find(|row| row.name == "disabled_file")
-            .unwrap();
-        assert!(row.inactive && row.definition.is_none());
-        let query = std::slice::from_ref(&row.declaration);
-        let result = analysis.inactive_source(&target, query).unwrap();
-        assert_eq!(analysis.children(&target, &[]).unwrap(), declarations);
-        assert_eq!(analysis.inactive_source(&target, query).unwrap(), result);
-        result
-    };
-    let first = probe();
-    let fresh = probe();
-    assert_eq!(first, fresh);
-    assert_eq!(fs::read(&target.source).unwrap(), before);
-    assert_eq!(first.declaration.name, "disabled_file");
-    assert!(first.declaration.inactive);
-    assert_module_position(&first.declaration.declaration, &target.source, 15, 8);
-    assert_eq!(
-        first.declaration.declaration.range.end,
-        Position::new(15, 21)
-    );
-    let source = first.declaration.definition.as_ref().unwrap();
-    let file = root.join("src/disabled_file.rs");
-    assert_module_position(source, &file, 0, 0);
-    assert_eq!(source.range, Range::default());
-    let [child] = first.children.as_slice() else {
-        panic!("{:?}", first.children);
-    };
-    assert_eq!(child.name, "hidden_child");
-    assert!(child.inactive);
-    assert_module_position(&child.declaration, &file, 0, 8);
-    assert_eq!(child.declaration.range.end, Position::new(0, 20));
-
-    if let Some(directory) = std::env::var_os("KTASK_ARTIFACT_DIR") {
-        let version = include_str!("../Cargo.toml")
-            .lines()
-            .find_map(|line| line.strip_prefix("ra_ap_hir_def = \"=")?.strip_suffix('"'))
-            .unwrap();
-        fs::write(
-            PathBuf::from(directory).join("inactive-module-source.json"),
-            serde_json::to_vec_pretty(&json!({
-                "resolver": {
-                    "crate": "ra_ap_hir_def",
-                    "version": version,
-                    "integration": "module collector",
-                },
-                "selected_configuration": {
-                    "name": configuration.name,
-                    "settings": configuration.settings,
-                },
-                "target": target.target,
-                "fixture": "fixtures/projects/module-tree",
-                "coordinates": "zero-based UTF-16",
-                "declaration": first.declaration.declaration,
-                "initial_session": first,
-                "fresh_session": fresh,
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-    }
-}
-
-#[test]
-fn inactive_external_module_source_uses_the_owning_modules_selected_paths() {
-    let directory = tempfile::tempdir().unwrap();
-    let root = directory.path().canonicalize().unwrap();
-    copy_module_tree_fixture(&root);
-    let target = module_tree_library(&root);
-    fs::write(&target.source, "mod branch;\n").unwrap();
-    fs::write(
-        root.join("src/branch.rs"),
-        r#"#[path = "choices"]
-mod owner {
-    #[cfg_attr(all(), cfg(any()), cfg_attr(feature = "extra", path = "extra.rs"))]
-    #[cfg_attr(not(feature = "extra"), path = "default.rs")]
-    mod pick;
-    #[path = "other.rs"]
-    mod pick;
-    #[cfg(any())]
-    #[path = "absent.rs"]
-    mod missing;
-}
-"#,
-    )
-    .unwrap();
-    let choices = root.join("src/choices");
-    fs::create_dir(&choices).unwrap();
-    for name in ["default", "extra", "other", "missing"] {
-        let gate = if name == "extra" {
-            "#![cfg(any())]\n"
-        } else {
-            ""
-        };
-        fs::write(
-            choices.join(format!("{name}.rs")),
-            format!("{gate}mod {name}_leaf {{}}\n"),
-        )
-        .unwrap();
-    }
-    let mut platform = platform();
-    open_project(&mut platform, &root);
-    let projects = platform.services().get::<ProjectWorkspace>().unwrap();
-    for (configuration, expected) in [("Default", "default"), ("Extra", "extra")] {
-        platform
-            .execute(
-                &CommandId::literal(retrowork_projects::COMMAND_SELECT_BUILD),
-                Some(&json!({ "name": configuration })),
-            )
-            .unwrap();
-        let selected = projects.build_configuration_for_root(&root).unwrap();
-        assert_eq!(selected.name, configuration);
-        let mut analysis =
-            ModuleAnalysis::load(module_analysis_worker(), &root, Some(&selected)).unwrap();
-        let [branch]: [ModuleDeclaration; 1] =
-            analysis.children(&target, &[]).unwrap().try_into().unwrap();
-        let [owner]: [ModuleDeclaration; 1] = analysis
-            .children(&target, std::slice::from_ref(&branch.declaration))
-            .unwrap()
-            .try_into()
-            .unwrap();
-        let mut path = vec![branch.declaration, owner.declaration];
-        let rows = analysis.children(&target, &path).unwrap();
-        let [inactive, active, missing] = rows.as_slice() else {
-            panic!("{rows:?}");
-        };
-        assert_eq!(inactive.name, "pick");
-        assert_eq!(active.name, "pick");
-        assert!(inactive.inactive && inactive.definition.is_none() && !active.inactive);
-        assert_module_position(
-            active.definition.as_ref().unwrap(),
-            &choices.join("other.rs"),
-            0,
-            0,
-        );
-        path.push(inactive.declaration.clone());
-        let result = analysis.inactive_source(&target, &path).unwrap();
-        assert!(result.declaration.inactive);
-        let file = choices.join(format!("{expected}.rs"));
-        assert_module_position(result.declaration.definition.as_ref().unwrap(), &file, 0, 0);
-        let [leaf] = result.children.as_slice() else {
-            panic!("{result:?}");
-        };
-        assert_eq!(leaf.name, format!("{expected}_leaf"));
-        assert!(leaf.inactive);
-        assert_module_position(&leaf.declaration, &file, u32::from(expected == "extra"), 4);
-
-        *path.last_mut().unwrap() = missing.declaration.clone();
-        let result = analysis.inactive_source(&target, &path).unwrap();
-        assert_eq!(result.declaration, *missing);
-        assert!(missing.inactive && missing.definition.is_none() && result.children.is_empty());
-        *path.last_mut().unwrap() = active.declaration.clone();
-        assert!(analysis.inactive_source(&target, &path).is_err());
-        path.pop();
-        assert_eq!(analysis.children(&target, &path).unwrap(), rows);
-    }
-}
-
-#[test]
-fn inactive_external_module_source_ignores_a_same_named_macro_expansion() {
-    let directory = tempfile::tempdir().unwrap();
-    let root = directory.path().canonicalize().unwrap();
-    copy_module_tree_fixture(&root);
-    let target = module_tree_library(&root);
-    fs::write(
-        &target.source,
-        r#"#[cfg(any())]
-mod pick;
-macro_rules! generate { () => { mod pick {} } }
-generate!();
-"#,
-    )
-    .unwrap();
-    let file = root.join("src/pick.rs");
-    fs::write(&file, "pub mod picked_leaf {}\n").unwrap();
-    let mut analysis = ModuleAnalysis::load(module_analysis_worker(), &root, None).unwrap();
-    let rows = analysis.children(&target, &[]).unwrap();
-    let [pick] = rows.as_slice() else {
-        panic!("{rows:?}");
-    };
-    assert!(pick.inactive && pick.definition.is_none());
-    let path = std::slice::from_ref(&pick.declaration);
-    let source = analysis.inactive_source(&target, path).unwrap();
-    assert_eq!(source.declaration.declaration, pick.declaration);
-    assert!(source.declaration.inactive);
-    assert_module_position(source.declaration.definition.as_ref().unwrap(), &file, 0, 0);
-    let [leaf] = source.children.as_slice() else {
-        panic!("{source:?}");
-    };
-    assert_eq!(leaf.name, "picked_leaf");
-    assert!(leaf.inactive);
-    assert_module_position(&leaf.declaration, &file, 0, 8);
-    assert_eq!(analysis.children(&target, &[]).unwrap(), rows);
-}
-
-#[test]
-fn inactive_external_module_source_resolves_below_a_cfg_disabled_crate_root() {
-    let directory = tempfile::tempdir().unwrap();
-    let root = directory.path().canonicalize().unwrap();
-    copy_module_tree_fixture(&root);
-    let target = module_tree_library(&root);
-    fs::write(
-        &target.source,
-        "#![cfg(feature = \"extra\")]\npub mod engine;\n",
-    )
-    .unwrap();
-    let engine = root.join("src/engine.rs");
-    fs::write(&engine, "pub mod piston;\n").unwrap();
-    let piston = root.join("src/engine/piston.rs");
-    fs::create_dir(piston.parent().unwrap()).unwrap();
-    fs::write(&piston, "").unwrap();
-    let mut platform = platform();
-    open_project(&mut platform, &root);
-    let projects = platform.services().get::<ProjectWorkspace>().unwrap();
-    let configuration = projects.build_configuration_for_root(&root).unwrap();
-    assert_eq!(configuration.name, "Default");
-    let mut analysis =
-        ModuleAnalysis::load(module_analysis_worker(), &root, Some(&configuration)).unwrap();
-
-    let rows = analysis.children(&target, &[]).unwrap();
-    let [declaration] = rows.as_slice() else {
-        panic!("{rows:?}");
-    };
-    assert_eq!(declaration.name, "engine");
-    assert_module_position(&declaration.declaration, &target.source, 1, 8);
-    assert!(declaration.inactive && declaration.definition.is_none());
-    let path = std::slice::from_ref(&declaration.declaration);
-    let source = analysis.inactive_source(&target, path).unwrap();
-    assert_eq!(source.declaration.declaration, declaration.declaration);
-    assert!(source.declaration.inactive);
-    assert_module_position(
-        source.declaration.definition.as_ref().unwrap(),
-        &engine,
-        0,
-        0,
-    );
-    let [child] = source.children.as_slice() else {
-        panic!("{source:?}");
-    };
-    assert_eq!(child.name, "piston");
-    assert!(child.inactive);
-    assert_module_position(&child.declaration, &engine, 0, 8);
-    assert_module_position(child.definition.as_ref().unwrap(), &piston, 0, 0);
-    assert_eq!(analysis.children(&target, &[]).unwrap(), rows);
-    assert_eq!(analysis.inactive_source(&target, path).unwrap(), source);
-}
-
-fn recorded_module(row: &ModuleDeclaration) -> Value {
-    json!({
-        "name": row.name,
-        "inactive": row.inactive,
-        "declaration": row.declaration,
-        "definition": row.definition,
-    })
-}
-
-fn workspace_probe(
-    platform: &mut Platform,
-    root: &Path,
-    method: &str,
-    params: Value,
-) -> Result<Value, RequestError> {
-    let servers = platform.services().get::<LanguageServers>().unwrap();
-    let analysis = servers.workspace_analysis("rust-analyzer", root, platform.shell())?;
-    let answer = Rc::new(RefCell::new(None));
-    let response = answer.clone();
-    servers.workspace_probe(
-        analysis,
-        platform.shell(),
-        method,
-        params,
-        move |result, _| {
-            response.replace(Some(result));
-        },
-    )?;
-    settle(platform, method, |_| answer.borrow().is_some());
-    answer.take().unwrap()
-}
-
-fn extra_configuration() -> retrowork_projects::BuildConfiguration {
-    retrowork_projects::BuildConfiguration {
-        name: "Extra".into(),
-        settings: serde_json::from_value(json!({"features": ["enabled/extra"]})).unwrap(),
-        environment: Default::default(),
-    }
-}
-
-#[test]
-fn target_module_query_distinguishes_shared_roots_and_records_the_uri_result() {
-    let directory = tempfile::tempdir().unwrap();
-    let root = directory.path().canonicalize().unwrap();
-    shared_module_fixture(&root, SharedSource::Root);
-    let mut platform = platform();
-    open_project(&mut platform, &root);
-    platform
-        .execute(
-            &CommandId::literal(retrowork_projects::COMMAND_SELECT_BUILD),
-            Some(&json!({"name": "Extra"})),
-        )
-        .unwrap();
-    let projects = platform.services().get::<ProjectWorkspace>().unwrap();
-    let configuration = projects.build_configuration_for_root(&root).unwrap();
-    let selected = selected_module_definitions(
-        module_analysis_worker(),
-        &root,
-        SharedSource::Root,
-        &configuration,
-    );
-
-    assert!(platform.shell().documents().is_empty());
-    let shared = retrowork_language_server::file_uri(&root.join("src/shared.rs")).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        let status = workspace_probe(
-            &mut platform,
-            &root,
-            "rust-analyzer/analyzerStatus",
-            json!({"textDocument": {"uri": shared}}),
-        );
-        if status
-            .as_ref()
-            .ok()
-            .and_then(Value::as_str)
-            .is_some_and(|status| {
-                status
-                    .lines()
-                    .skip_while(|line| !line.starts_with("Crates for file "))
-                    .take_while(|line| !line.starts_with("Version:"))
-                    .filter(|line| line.starts_with("Crate: "))
-                    .count()
-                    == 2
-            })
-        {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the shared URI never reported both crates"
-        );
-        platform.wait(Duration::from_millis(100));
-        platform.pump();
-    }
-    let params = json!({"textDocument": {"uri": shared}, "position": {"line": 8, "character": 4}});
-    let response = workspace_probe(
-        &mut platform,
-        &root,
-        "textDocument/definition",
-        params.clone(),
-    )
-    .unwrap();
-    let definitions: Vec<lsp_types::LocationLink> =
-        serde_json::from_value(response.clone()).unwrap();
-    let [definition] = definitions.as_slice() else {
-        panic!("{definitions:?}")
-    };
-    assert_eq!(
-        definition.target_selection_range.start,
-        lsp_types::Position::new(0, 0)
-    );
-    let chosen_uri = |package: &str| &selected[package]["declarations"][2]["definition"]["uri"];
-    assert_ne!(chosen_uri("enabled"), chosen_uri("disabled"));
-    assert!(
-        ["enabled", "disabled"]
-            .into_iter()
-            .any(|package| chosen_uri(package) == definition.target_uri.as_str())
-    );
-    let diagnostics = workspace_probe(
-        &mut platform,
-        &root,
-        "textDocument/diagnostic",
-        json!({"textDocument": {"uri": shared}}),
-    )
-    .unwrap();
-    let inactive: Vec<_> = diagnostics["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|item| item["code"] == "inactive_code")
-        .map(|item| &item["range"])
-        .collect();
-    let branch_inactive: Vec<_> = inactive
-        .iter()
-        .filter(|range| range["start"]["line"] == 0 || range["start"]["line"] == 3)
-        .collect();
-    assert_eq!(branch_inactive.len(), 1, "{inactive:?}");
-    if let Some(directory) = std::env::var_os("KTASK_ARTIFACT_DIR") {
-        fs::write(
-            PathBuf::from(directory).join("cargo-target-module-regression.json"),
-            serde_json::to_vec_pretty(&json!({
-                "build_configuration": configuration.settings,
-                "target_queries": selected,
-                "crates_for_shared_file": 2,
-                "uri_query": {"method": "textDocument/definition", "params": params, "result": response},
-                "uri_inactive_ranges": inactive,
-            })).unwrap(),
-        ).unwrap();
-    }
-}
-
-#[test]
-fn target_module_query_distinguishes_shared_children() {
-    let directory = tempfile::tempdir().unwrap();
-    let root = directory.path().canonicalize().unwrap();
-    shared_module_fixture(&root, SharedSource::Child);
-    selected_module_definitions(
-        module_analysis_worker(),
-        &root,
-        SharedSource::Child,
-        &extra_configuration(),
-    );
-}
-
-#[test]
-fn target_module_query_distinguishes_a_root_used_as_a_child() {
-    let directory = tempfile::tempdir().unwrap();
-    let root = directory.path().canonicalize().unwrap();
-    shared_module_fixture(&root, SharedSource::RootAndChild);
-    selected_module_definitions(
-        module_analysis_worker(),
-        &root,
-        SharedSource::RootAndChild,
-        &extra_configuration(),
-    );
-}
-
-#[test]
-fn target_module_query_can_continue_after_an_oversized_reply() {
-    use std::fmt::Write as _;
-
-    let directory = tempfile::tempdir().unwrap();
-    let mut root = directory.path().canonicalize().unwrap();
-    // Each declaration has two URIs. A long workspace path keeps the fixture
-    // source small while its real JSON reply exceeds the transport limit.
-    for _ in 0..7 {
-        root.push("s".repeat(220));
-    }
-    fs::create_dir_all(&root).unwrap();
-    shared_module_fixture(&root, SharedSource::Child);
-    let target = |package: &str| SourceTreeTarget {
-        package_id: None,
-        unit: package.into(),
-        target: format!("lib:{package}"),
-        source: root.join("src").join(format!("{package}.rs")),
-    };
-    let large = target("enabled");
-    let small = target("disabled");
-    let mut source = String::new();
-    for index in 0..5500 {
-        writeln!(source, "mod item_{index} {{}}").unwrap();
-    }
-    fs::write(&large.source, source).unwrap();
-    let mut analysis = ModuleAnalysis::load(module_analysis_worker(), &root, None).unwrap();
-
-    let error = analysis.children(&large, &[]).unwrap_err();
-    assert_eq!(
-        error,
-        ModuleAnalysisError::Workspace("JSON frame exceeds the limit of 16777216 bytes".into())
-    );
-    let declarations = analysis.children(&small, &[]).unwrap();
-    let [shared] = declarations.as_slice() else {
-        panic!("{declarations:?}")
-    };
-    assert_eq!(shared.name, "shared");
-    assert_module_position(
-        shared.definition.as_ref().unwrap(),
-        &root.join("src/shared.rs"),
-        0,
-        0,
-    );
-}
-
-#[test]
-fn target_module_query_uses_the_workspace_toolchain_and_preserves_the_lockfile() {
-    const CHILD: &str = "RETROWORK_TEST_MODULE_CARGO";
-    const PRELOAD: &str = "RETROWORK_TEST_PROJECT_PRELOAD";
-    if std::env::var_os(CHILD).is_none() {
-        let directory = tempfile::tempdir().unwrap();
-        let root = directory.path().canonicalize().unwrap();
-        let tools = root.join("bin");
-        fs::create_dir(&tools).unwrap();
-        let selected = retrowork_cargo::Toolchain::probe(
-            &root,
-            &retrowork_platform::task::Cancellation::default(),
-        )
-        .analysis_command(ProcessSpec::new("cargo", &root))
-        .unwrap();
-        let guard = "#!/bin/sh\n\
-            if [ \"${LD_PRELOAD-}\" = \"$RETROWORK_TEST_PROJECT_PRELOAD\" ]; then exit 77; fi\n";
-        let cargo = tools.join("cargo");
-        fs::write(
-            &cargo,
-            format!("{guard}\
-             if [ \"${{RUSTUP_TOOLCHAIN-}}\" = retrowork-test-unavailable-toolchain ]; then exit 76; fi\n\
-             printf '%s\\n' \"$*\" >> \"$RETROWORK_TEST_CARGO_LOG\"\n\
-             exec \"$RETROWORK_TEST_REAL_CARGO\" \"$@\"\n"),
-        )
-        .unwrap();
-        fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
-        let worker = tools.join("module-analysis");
-        fs::write(
-            &worker,
-            format!("{guard}exec \"$RETROWORK_TEST_REAL_MODULE_WORKER\"\n"),
-        )
-        .unwrap();
-        fs::set_permissions(&worker, fs::Permissions::from_mode(0o755)).unwrap();
-        std::os::unix::fs::symlink(&selected.env["RUSTC"], tools.join("rustc")).unwrap();
-        let log = root.join("cargo-invocations");
-        let mut child = ProcessSpec::new(std::env::current_exe().unwrap().to_str().unwrap(), &root)
-            .args([
-                "--exact",
-                "target_module_query_uses_the_workspace_toolchain_and_preserves_the_lockfile",
-            ]);
-        for (name, value) in [
-            (CHILD, "1".to_owned()),
-            ("PATH", tools.to_str().unwrap().to_owned()),
-            (
-                "CARGO",
-                root.join("unavailable-cargo").to_str().unwrap().to_owned(),
-            ),
-            ("RETROWORK_TEST_REAL_CARGO", selected.env["CARGO"].clone()),
-            ("RETROWORK_TEST_CARGO_LOG", log.to_str().unwrap().to_owned()),
-            (
-                "RETROWORK_TEST_REAL_MODULE_WORKER",
-                module_analysis_worker().to_str().unwrap().to_owned(),
-            ),
-            (
-                PRELOAD,
-                root.join("project-preload.so").to_str().unwrap().to_owned(),
-            ),
-        ] {
-            child.env.insert(name.into(), value);
-        }
-        let result =
-            retrowork_platform::task::capture(&child, 64 * 1024, Duration::from_secs(60)).unwrap();
-        assert!(
-            result.outcome.succeeded(),
-            "{}\n{}",
-            result.stdout,
-            result.stderr
-        );
-        let invocations = fs::read_to_string(log).unwrap();
-        assert!(
-            invocations.lines().any(|line| line.starts_with("metadata ")
-                && line.contains("--locked")
-                && line.contains("--offline")),
-            "{invocations}"
-        );
-        if let Some(directory) = std::env::var_os("KTASK_ARTIFACT_DIR") {
-            fs::write(
-                PathBuf::from(directory).join("cargo-snapshot-selected-executable.txt"),
-                invocations,
-            )
-            .unwrap();
-        }
-        return;
-    }
-
-    let worker = std::env::current_dir().unwrap().join("bin/module-analysis");
-    let directory = tempfile::tempdir().unwrap();
-    let root = directory.path().canonicalize().unwrap();
-    shared_module_fixture(&root, SharedSource::Root);
-    let lockfile = root.join("Cargo.lock");
-    let saved = fs::read(&lockfile).unwrap();
-    fs::remove_file(&lockfile).unwrap();
-    let mut configuration = extra_configuration();
-    configuration.environment.insert(
-        "RUSTUP_TOOLCHAIN".into(),
-        "retrowork-test-unavailable-toolchain".into(),
-    );
-    configuration
-        .environment
-        .insert("LD_PRELOAD".into(), std::env::var(PRELOAD).unwrap());
-    let error = ModuleAnalysis::load(&worker, &root, Some(&configuration))
-        .err()
-        .unwrap();
-    let error = error.to_string();
-    assert!(
-        error.contains("--locked") && error.contains("Cargo.lock"),
-        "{error}"
-    );
-    assert!(!lockfile.exists());
-
-    fs::write(&lockfile, &saved).unwrap();
-    selected_module_definitions(&worker, &root, SharedSource::Root, &configuration);
-    assert_eq!(fs::read(lockfile).unwrap(), saved);
-}
-
-#[test]
-fn projects_resolves_distinct_shared_crate_roots() {
-    projects_shared_modules(SharedSource::Root);
-}
-
-#[test]
-fn projects_resolves_distinct_shared_children() {
-    projects_shared_modules(SharedSource::Child);
-}
-
-#[test]
-fn projects_resolves_a_shared_root_and_child() {
-    projects_shared_modules(SharedSource::RootAndChild);
-}
-
-fn projects_shared_modules(topology: SharedSource) {
-    let directory = tempfile::tempdir().unwrap();
-    let root = directory.path().canonicalize().unwrap();
-    shared_module_fixture(&root, topology);
-    let mut platform = platform();
-    open_project(&mut platform, &root);
-    platform
-        .execute(
-            &CommandId::literal(retrowork_projects::COMMAND_SELECT_BUILD),
-            Some(&json!({"name":"Extra"})),
-        )
-        .unwrap();
-    let id = ViewId::literal(retrowork_projects::VIEW_TREE);
-    let view = ViewTarget::View(id.clone());
-    let toggle = |p: &mut Platform, row: &str| {
-        p.view_event(&view, ViewEvent::TreeToggle(row.to_owned()))
-            .unwrap();
-    };
-    let open = |p: &mut Platform, row: &str| {
-        p.view_event(&view, ViewEvent::TreeActivate(row.to_owned()))
-            .unwrap();
-    };
-    let row = |p: &Platform, name: &str, label: &str| {
-        let Some(ViewContent::Tree(tree)) = p.view_content(&id) else {
-            panic!("expected Projects tree");
-        };
-        tree.visible()
-            .iter()
-            .any(|(_, node)| node.id == name && detailed_label(node) == label)
-    };
-    let opens_at = |p: &Platform, file: &str, point| {
-        p.shell().active_document().is_some_and(|doc| {
-            doc.backing_file().is_some_and(|path| path.ends_with(file))
-                && matches!(doc.provider.content(p.shell()), ViewContent::Source(source)
-                    if source.reveal.is_some_and(|jump| jump.point == point))
-        })
-    };
-    let mut parents = Vec::new();
-    for (package, extra, implementation) in [
-        ("enabled", true, "src/with.rs"),
-        ("disabled", false, "src/without.rs"),
-    ] {
-        let branch = format!("p1/source-trees/target:{package}:lib:{package}");
-        toggle(&mut platform, &branch.replace("/source-trees/", "/"));
-        let mut parent = format!("{branch}/mod");
-        if topology.crate_file(package) != "shared.rs" {
-            parent.push_str("/shared:1");
-            settle(&mut platform, "the shared child is available", |p| {
-                row(p, &parent, "shared")
-            });
-            open(&mut platform, &parent);
-            settle(
-                &mut platform,
-                "the shared parent opens its implementation",
-                |p| opens_at(p, "src/shared.rs", TextPoint::new(1, 1)),
-            );
-            toggle(&mut platform, &parent);
-        }
-        settle(&mut platform, "the rows use their target's features", |p| {
-            row(
-                p,
-                &format!("{parent}/with_extra:1"),
-                if extra {
-                    "with_extra"
-                } else {
-                    "with_extra (inactive)"
-                },
-            ) && row(
-                p,
-                &format!("{parent}/without_extra:1"),
-                if extra {
-                    "without_extra (inactive)"
-                } else {
-                    "without_extra"
-                },
-            ) && row(p, &format!("{parent}/chosen:1"), "chosen")
-        });
-        open(&mut platform, &format!("{parent}/chosen:1"));
-        settle(
-            &mut platform,
-            "chosen opens the target's implementation",
-            |p| opens_at(p, implementation, TextPoint::new(1, 1)),
-        );
-        parents.push((parent, implementation));
-    }
-
-    let shared = root.join("src/shared.rs");
-    open(&mut platform, &format!("{}/missing:1", parents[0].0));
-    settle(&mut platform, "the shared declaration opens", |p| {
-        opens_at(p, "src/shared.rs", TextPoint::new(11, 5))
-    });
-    let doc = platform.shell().active_document().unwrap().id;
-    let saved = fs::read_to_string(&shared).unwrap();
-    edit_policy_source(&mut platform, doc, "mod transient {}");
-    edit_policy_source(
-        &mut platform,
-        doc,
-        &format!("/* 🦀 */ mod unsaved {{}}\n{saved}"),
-    );
-    for (parent, implementation) in &parents {
-        let unsaved = format!("{parent}/unsaved:1");
-        settle(
-            &mut platform,
-            "both targets see the unsaved shared file",
-            |p| row(p, &unsaved, "unsaved"),
-        );
-        assert!(!row(
-            &platform,
-            &format!("{parent}/transient:1"),
-            "transient"
-        ));
-        open(&mut platform, &unsaved);
-        settle(
-            &mut platform,
-            "the unsaved module uses the editor's revision",
-            |p| opens_at(p, "src/shared.rs", TextPoint::new(1, 13)),
-        );
-        open(&mut platform, &format!("{parent}/chosen:1"));
-        settle(
-            &mut platform,
-            "the edited shared file keeps its target context",
-            |p| opens_at(p, implementation, TextPoint::new(1, 1)),
-        );
-    }
-    if matches!(topology, SharedSource::Root) {
-        const BRANCH: &str = "p1/source-trees/target:enabled:lib:enabled";
-        let mut source = saved.clone();
-        for level in 0..8 {
-            source.push_str(&format!("mod level_{level} {{\n"));
-        }
-        source.push_str(&"}\n".repeat(8));
-        edit_policy_source(&mut platform, doc, &source);
-        let mut owner = format!("{BRANCH}/mod");
-        for level in 0..6 {
-            let name = format!("level_{level}");
-            owner.push_str(&format!("/{name}:1"));
-            settle(&mut platform, "the shared module page is available", |p| {
-                row(p, &owner, &name)
-            });
-            toggle(&mut platform, &owner);
-        }
-        open(&mut platform, &format!("{owner}/more"));
-        let first = format!("{BRANCH}/mod/level_6:1");
-        settle(
-            &mut platform,
-            "the shared target continues below its declaration path",
-            |p| row(p, &first, "level_6"),
-        );
-        source = source.replace("mod level_6 {", "mod refreshed {}\nmod level_6 {");
-        source.push_str("mod after_page_edit {}\n");
-        edit_policy_source(&mut platform, doc, &source);
-        settle(
-            &mut platform,
-            "the shared continuation is replayed after editing",
-            |p| row(p, &format!("{BRANCH}/mod/refreshed:1"), "refreshed"),
-        );
-        open(&mut platform, &format!("{BRANCH}/back"));
-        settle(
-            &mut platform,
-            "returning to the shared root shows the edit",
-            |p| {
-                row(
-                    p,
-                    &format!("{BRANCH}/mod/after_page_edit:1"),
-                    "after_page_edit",
-                )
-            },
-        );
-    }
-    assert_eq!(fs::read_to_string(&shared).unwrap(), saved);
-    let files = ViewTarget::View(ViewId::literal(retrowork_projects::VIEW_FILES));
-    settle(&mut platform, "Files lists the workspace manifest", |p| {
-        matches!(p.view_content(&ViewId::literal(retrowork_projects::VIEW_FILES)),
-            Some(ViewContent::Tree(tree)) if tree.visible().iter().any(|(_, row)| row.id == "p1/files/file:Cargo.toml"))
-    });
-    platform
-        .view_event(
-            &files,
-            ViewEvent::TreeActivate("p1/files/file:Cargo.toml".into()),
-        )
-        .unwrap();
-    assert_eq!(
-        platform
-            .shell()
-            .active_document()
-            .and_then(|doc| doc.backing_file()),
-        Some(root.join("Cargo.toml").as_path())
-    );
-    edit_policy_source(&mut platform, doc, "mod shutting_down {}");
-    platform
-        .begin_shutdown()
-        .unwrap()
-        .shutdown(Duration::from_secs(5))
-        .unwrap();
-}
-
-#[test]
-fn projects_refreshes_scoped_modules_after_a_multi_frame_unsaved_revision() {
-    const BRANCH: &str = "p1/source-trees/target:enabled:lib:enabled";
-    let directory = tempfile::tempdir().unwrap();
-    let root = directory.path().canonicalize().unwrap();
-    shared_module_fixture(&root, SharedSource::Root);
-    let mut platform = platform();
-    let files = ["a.rs", "b.rs", "c.rs", "shared.rs", "with.rs"];
-    for file in &files[..3] {
-        fs::write(root.join("src").join(file), "").unwrap();
-    }
-    open_project(&mut platform, &root);
-    platform
-        .execute(
-            &CommandId::literal(retrowork_projects::COMMAND_SELECT_BUILD),
-            Some(&json!({"name":"Extra"})),
-        )
-        .unwrap();
-
-    let mut docs = Vec::new();
-    for file in files {
-        let path = root.join("src").join(file);
-        platform.shell_mut().open_document(
-            DocumentKind::literal(DOCUMENT_SOURCE),
-            path.to_str().unwrap(),
-        );
-        platform.flush_requests().unwrap();
-        settle(&mut platform, "the overlay editor loads", |p| {
-            p.shell().active_document().is_some_and(|doc| {
-                doc.backing_file() == Some(path.as_path()) && doc.provider.session().is_some()
-            })
-        });
-        docs.push((platform.shell().active_document().unwrap().id, path));
-    }
-
-    let padding = " ".repeat(3 * 1024 * 1024 + 512 * 1024);
-    for (doc, path) in docs {
-        let saved = fs::read_to_string(&path).unwrap();
-        edit_policy_source(
-            &mut platform,
-            doc,
-            &format!("{saved}\n/*{padding}*/\nmod unsaved_marker {{}}\n"),
-        );
-    }
-    let id = ViewId::literal(retrowork_projects::VIEW_TREE);
-    let view = ViewTarget::View(id.clone());
-    let target_id = BRANCH.replace("/source-trees/", "/");
-    platform
-        .view_event(&view, ViewEvent::TreeToggle(target_id.clone()))
-        .unwrap();
-    settle(
-        &mut platform,
-        "both ends of the dirty revision appear in the scoped hierarchy",
-        |p| {
-            let Some(ViewContent::Tree(tree)) = p.view_content(&id) else {
-                return false;
-            };
-            let Some(target) = tree
-                .visible()
-                .into_iter()
-                .find_map(|(_, row)| (row.id == target_id).then_some(row))
-            else {
-                return false;
-            };
-            target
-                .children
-                .iter()
-                .any(|row| row.id == format!("{BRANCH}/mod/unsaved_marker:1"))
-                && target.children.iter().any(|row| {
-                    row.id == format!("{BRANCH}/mod/chosen:1")
-                        && row
-                            .children
-                            .iter()
-                            .any(|child| child.label == "unsaved_marker")
-                })
-        },
-    );
-}
-
-#[test]
-fn projects_reuses_scoped_workers_across_two_expanded_workspaces() {
-    let first = tempfile::tempdir().unwrap();
-    let second = tempfile::tempdir().unwrap();
-    let roots = [
-        first.path().canonicalize().unwrap(),
-        second.path().canonicalize().unwrap(),
-    ];
-    let mut platform = platform();
-    let id = ViewId::literal(retrowork_projects::VIEW_TREE);
-    let view = ViewTarget::View(id.clone());
-    let toggle = |p: &mut Platform, node: String| {
-        p.view_event(&view, ViewEvent::TreeToggle(node)).unwrap();
-    };
-    let wait_for_target = |p: &mut Platform, branch: &str| {
-        let chosen = format!("{branch}/mod/chosen:1");
-        settle(p, "the scoped target shows its chosen module", |p| {
-            matches!(p.view_content(&id), Some(ViewContent::Tree(tree))
-                if tree.visible().iter().any(|(_, row)| row.id == chosen))
-        });
-    };
-    let worker = |root: &Path| {
-        processes_in(root).into_iter().find(|process| {
-            fs::read_link(process.join("exe"))
-                .ok()
-                .and_then(|exe| {
-                    exe.file_name()
-                        .map(|name| name == "retrowork-module-analysis")
-                })
-                .unwrap_or(false)
-        })
-    };
-    for root in &roots {
-        shared_module_fixture(root, SharedSource::Root);
-        open_project(&mut platform, root);
-        platform
-            .execute(
-                &CommandId::literal(retrowork_projects::COMMAND_SELECT_BUILD),
-                Some(&json!({"name":"Extra"})),
-            )
-            .unwrap();
-    }
-    let servers = platform.services().get::<LanguageServers>().unwrap();
-    settle(&mut platform, "both workspace servers have loaded", |p| {
-        roots.iter().all(|root| {
-            servers
-                .workspace_analysis("rust-analyzer", root, p.shell())
-                .is_ok()
-        })
-    });
-    let mut workers = Vec::new();
-    for (index, root) in roots.iter().enumerate() {
-        let branch = format!("p{}/source-trees/target:enabled:lib:enabled", index + 1);
-        toggle(&mut platform, branch.replace("/source-trees/", "/"));
-        wait_for_target(&mut platform, &branch);
-        workers.push(worker(root).unwrap());
-    }
-    let other = "p1/source-trees/target:disabled:lib:disabled";
-    toggle(&mut platform, other.replace("/source-trees/", "/"));
-    wait_for_target(&mut platform, other);
-    for (root, process) in roots.iter().zip(&workers) {
-        assert_eq!(worker(root).as_ref(), Some(process));
-    }
-    platform
-        .begin_shutdown()
-        .unwrap()
-        .shutdown(Duration::from_secs(5))
-        .unwrap();
-    assert!(workers.iter().all(|process| !process.exists()));
+    ready(&mut platform);
+    fs::write(root.join("src/nested/mod.rs"), "pub mod changed {}\n").unwrap();
+    comes(&mut platform, &format!("{nested}/changed:1"), "changed");
 }

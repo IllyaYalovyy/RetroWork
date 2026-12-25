@@ -1167,40 +1167,23 @@ itself contain Rust examples.
 The status message includes the effective procedural macro policy when
 applicable.
 
-Projects contributes a collapsed **Modules** group when the Rust plugin
-registers a source-tree provider for Cargo. Each expanded target starts or
-reuses the project's server without opening an editor tab. The Rust plugin
-combines hierarchical document symbols, `inactive_code` diagnostic ranges and
-definition links. It follows cross-file links returned by rust-analyzer and
-keeps inline nesting from document symbols. Language Servers interprets
-positions in the negotiated encoding and validates the destination revision
-or fingerprint before moving the caret. Closing the destination tab or issuing
-a newer reveal supersedes a jump waiting for the file to load.
+Projects shows the modules of a target below its row when the Rust plugin has
+registered a source-tree provider for Cargo. A thread of the plugin reads them:
+it parses the root file of the target, follows each declaration to its file by
+the rules of the compiler, and goes on from there. It uses the text of open
+editors in place of the saved files and keeps what each file declares until the
+file changes. The same thread tells which targets a file belongs to, for the
+badges on their rows and to open the target of the active file.
 
-The plugin cancels pending queries when their target is collapsed, the project
-closes, or the server's text or analysis revision changes. Only a complete
-tree from the current revision is published. The traversal admits up to eight
-concurrent target requests, and shows up to 1,024 module rows or six levels
-per page. A continuation opens the remaining siblings or children, and
-**Back to crate modules** returns to the root. After a refresh, traversal starts
-at the selected crate root and replays continuation links using freshly resolved
-declarations. If a link is gone, the tree returns to the crate root, even if
-another target still includes its destination file. Each tree is keyed by its
-Cargo package and target. The live server supplies symbols, diagnostics and
-links for files with a verified crate context. For a shared file or
-cfg-disabled declaration, a background worker uses rust-analyzer's Cargo and
-HIR APIs with the selected target and declaration path. The dispatcher keeps
-the two most recently used workspace snapshots. It transfers unsaved buffers
-in bounded frames and waits for the worker to acknowledge the complete
-revision before querying it. The worker returns UTF-16 ranges and digests of
-the source it examined, which navigation checks against the editor or disk.
-Revisions supersede pending work. The worker requires an existing lockfile
-and offline Cargo metadata and leaves build scripts and procedural macros
-disabled. It is the application's own executable, started with
-`--module-analysis`. If scoped analysis is unavailable, the branch explains
-whether the worker, the workspace or the language server failed and offers to
-read the same page again. File groups have an independent data source, and the module tree
-covers declarations in source.
+A question names the targets on screen, the files whose targets are wanted, the
+features of each target and the versions of all texts. The plugin asks again
+when one of these differs from the last question: when a document changes, when
+files are added or removed, when rust-analyzer notices that another program
+changed a file, and when the build configuration changes. Only the newest
+question waits. While only the text changes, the thread waits until it has
+stayed the same for 400 ms. An answer replaces the rows of a target only if its
+modules differ, so that the tree keeps its place. A crate is limited to 10,000
+modules and a file to 8 MiB.
 
 After the editor publishes a successful save and delivers its baseline, the
 platform notifies document observers. The Rust plugin matches Rust sources

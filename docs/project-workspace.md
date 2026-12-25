@@ -94,8 +94,7 @@ Projects opens a Cargo workspace as a tree of member packages. Package rows show
 the targets named by Cargo metadata and the package's dependencies. Disclose a
 target to browse its Rust modules in the active build configuration. Open a
 module's implementation from its row, or choose **Open Declaration** to jump to
-the declaration that owns it. While the Rust worker loads its analysis, the
-target shows a status row.
+the declaration that owns it.
 
 Files has a disk root for each open project. Disclose a directory to read its
 children, including hidden entries and ignored build outputs. Open, create,

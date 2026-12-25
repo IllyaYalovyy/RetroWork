@@ -82,16 +82,13 @@ use semver::Version;
 use serde_json::Value;
 
 pub use formatting::{COMMAND_FORMAT_DOCUMENT, COMMAND_FORMAT_SELECTION};
-pub use navigation::{
-    MAX_RESULTS, Navigation, SourceLocation, SourceRead, SourceReader, SourceSnapshots,
-};
+pub use navigation::{MAX_RESULTS, Navigation};
 pub use servers::WorkspaceAnalysis;
 pub use servers::{
     LanguageServers, MAX_DIAGNOSTICS, MAX_PENDING_REQUESTS, REQUEST_TIMEOUT, RequestError,
     RequestHandle, ServerState, ServerStatus, WorkspaceFailure,
 };
 pub use servers::{file_uri, path_of};
-pub use symbols::document_symbol_page;
 pub use text::Encoding;
 
 /// Module id that adapter modules depend on.

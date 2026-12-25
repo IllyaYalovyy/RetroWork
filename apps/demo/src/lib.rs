@@ -52,8 +52,6 @@ Options:
                               and inject input.
   --exit-report <PATH>        On normal exit, write the event trace and the list of
                               contributed controls to this JSON file. For tests.
-  --module-analysis           Read a workspace's modules for another RetroWork
-                              process, which starts this by itself
   -h, --help                  Print this help
   -V, --version               Print the version and build information
 ";
@@ -77,11 +75,6 @@ pub struct Options {
     pub automation_socket: Option<PathBuf>,
     /// File written as the application quits; `None` writes nothing.
     pub exit_report: Option<PathBuf>,
-    /// The program that reads crate modules for the project tree: the
-    /// application's own executable, started with `--module-analysis`.
-    pub module_worker: PathBuf,
-    /// Whether to serve module analysis without opening a window.
-    pub module_analysis: bool,
     /// Whether to print the usage text and exit.
     pub help: bool,
     /// Whether to print build information without opening a window.
@@ -99,8 +92,6 @@ impl Default for Options {
             window_size: (1200., 780.),
             automation_socket: None,
             exit_report: None,
-            module_worker: PathBuf::new(),
-            module_analysis: false,
             help: false,
             version: false,
         }
@@ -170,7 +161,6 @@ impl Options {
             match arg.as_str() {
                 "-h" | "--help" => options.help = true,
                 "-V" | "--version" => options.version = true,
-                retrowork_rust::MODULE_ANALYSIS_ARGUMENT => options.module_analysis = true,
                 "--samples" => options.samples = true,
                 "--packages" => options.packages = Some(value("--packages")?.into()),
                 "--state-dir" => options.state_dir = Some(value("--state-dir")?.into()),
@@ -233,7 +223,7 @@ pub fn build_platform(options: &Options) -> Platform {
         .module(CargoModule)
         .module(retrowork_ninja::NinjaModule)
         .module(LanguageServerModule)
-        .module(RustModule::new(&options.module_worker));
+        .module(RustModule);
     if options.samples {
         builder = builder
             .module(LogsModule)
@@ -472,8 +462,6 @@ mod tests {
                 window_size: (900., 600.),
                 automation_socket: Some("/tmp/a.sock".into()),
                 exit_report: Some("/tmp/exit.json".into()),
-                module_worker: PathBuf::new(),
-                module_analysis: false,
                 help: false,
                 version: false,
             }
@@ -484,11 +472,6 @@ mod tests {
         );
         assert!(parse(&["-h"], &environment).unwrap().help);
         assert!(parse(&["--version"], &environment).unwrap().version);
-        assert!(
-            parse(&["--module-analysis"], &environment)
-                .unwrap()
-                .module_analysis
-        );
         assert!(!parse(&["--no-restore"], &environment).unwrap().restore);
     }
 

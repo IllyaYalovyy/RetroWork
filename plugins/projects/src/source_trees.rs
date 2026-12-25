@@ -82,6 +82,31 @@ impl ProjectWorkspace {
             .collect()
     }
 
+    /// Calls `visit` with every target that has a source, in the open projects
+    /// of this provider.
+    pub fn visit_source_targets(
+        &self,
+        provider: &str,
+        mut visit: impl FnMut(&Project, &Unit, SourceTreeTarget),
+    ) {
+        let state = self.state.borrow();
+        for session in std::iter::once(&state.active).chain(state.others.values()) {
+            let Some(current) = &session.current else {
+                continue;
+            };
+            let project = &current.project;
+            if project.provider == provider {
+                for (unit, target, source) in targets(project) {
+                    visit(
+                        project,
+                        unit,
+                        describe_target(project, unit, target, source),
+                    );
+                }
+            }
+        }
+    }
+
     /// Lists the paths whose targets are needed in each open project of this
     /// provider: diagnosed files, and the active one until Projects shows it.
     pub fn source_diagnostic_paths(

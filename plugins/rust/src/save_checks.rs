@@ -667,7 +667,7 @@ mod tests {
             .module(retrowork_projects::ProjectsModule::default())
             .module(retrowork_cargo::CargoModule)
             .module(retrowork_language_server::LanguageServerModule)
-            .module(crate::RustModule::new("unused"))
+            .module(crate::RustModule)
             .build();
         let checks = platform.services().get::<SaveChecks>().unwrap();
         let (entered, working) = mpsc::channel();

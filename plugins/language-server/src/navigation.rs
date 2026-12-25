@@ -14,7 +14,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     rc::Rc,
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
 
 use lsp_types::{
@@ -243,13 +243,11 @@ impl Navigation {
         let loaded = Loaded::find(shell, &found.file);
         match (&found.seen, found.point(shell), loaded) {
             (Seen::Open(..), Some(point), _) => open(shell, point),
-            (Seen::Closed(_) | Seen::Normalized(_), _, Some(loaded))
-                if found.matches(&loaded.text) =>
-            {
+            (Seen::Closed(_), _, Some(loaded)) if found.matches(&loaded.text) => {
                 let point = found.point_in(&loaded.text);
                 open(shell, point);
             }
-            (Seen::Closed(_) | Seen::Normalized(_), _, Some(_)) => shell.set_status(refusal),
+            (Seen::Closed(_), _, Some(_)) => shell.set_status(refusal),
             _ => {
                 *self.opening.borrow_mut() = Some(PendingJump {
                     sequence: self.jump_sequence.get(),
@@ -263,22 +261,6 @@ impl Navigation {
                 retrowork_editor::go_to_source_file(shell, &found.file);
             }
         }
-    }
-
-    /// Opens an adapter result using its captured source revision or digest.
-    pub fn open_location(&self, location: &SourceLocation, root: &Path, shell: &mut Shell) {
-        self.cancel_jump();
-        let found = &location.0;
-        let refusal = format!(
-            "This result does not reflect the current text of {}; reopen the source tree",
-            file_name(&found.file)
-        );
-        if !found.is_current(shell) {
-            shell.set_status(refusal);
-            return;
-        }
-        shell.use_dependency_workspace(&found.file, root);
-        self.open(found, refusal, None, false, shell);
     }
 
     /// Why this search cannot run now, for command availability.
@@ -1063,141 +1045,6 @@ fn source_reveal(shell: &Shell, file: &Path) -> Option<Reveal> {
     }
 }
 
-/// A server location bound to the text that supplied its coordinates.
-pub struct SourceLocation(Found);
-
-impl SourceLocation {
-    /// Binds UTF-16 coordinates to the source text, with CRLF normalized to LF.
-    /// An open document must match the digest before its revision can be used.
-    pub fn from_digest(
-        shell: &Shell,
-        file: PathBuf,
-        position: Position,
-        digest: String,
-    ) -> Option<Self> {
-        let seen = if let Some((id, session)) = crate::found::open_session(shell, &file) {
-            if found::normalized_digest(&session.text()) != digest {
-                return None;
-            }
-            Seen::Open(id, session.revision())
-        } else {
-            Seen::Normalized(digest)
-        };
-        Some(Self(Found {
-            name: String::new(),
-            kind: String::new(),
-            file,
-            position,
-            encoding: Encoding::Utf16,
-            seen,
-        }))
-    }
-}
-
-/// Reads adapter destinations using the navigation file worker.
-pub struct SourceReader {
-    files: FileWorker,
-    inbox: Inbox,
-}
-
-impl SourceReader {
-    /// Creates a reader that wakes the platform when a batch is ready.
-    pub fn new(inbox: Inbox) -> Self {
-        Self {
-            files: FileWorker::from_disk(),
-            inbox,
-        }
-    }
-
-    /// Captures the open revision or queues a disk fingerprint for the destination.
-    /// Submitting a batch replaces any batch still waiting.
-    pub fn read(
-        &self,
-        shell: &Shell,
-        file: PathBuf,
-        has_text: impl Fn(DocumentId, u64) -> bool,
-    ) -> std::io::Result<SourceRead> {
-        let open = shell
-            .documents()
-            .iter()
-            .filter_map(|document| {
-                let session = document.provider.analysis_session()?;
-                let path = session.backing_path()?;
-                let revision = session.revision();
-                session.status().dirty.then(|| {
-                    let seen = if has_text(document.id, revision) {
-                        Seen::Open(document.id, revision)
-                    } else {
-                        Seen::Unknown
-                    };
-                    (path, seen)
-                })
-            })
-            .collect();
-        let result = Arc::new(Mutex::new(None));
-        let delivery = result.clone();
-        let inbox = self.inbox.clone();
-        self.files.submit(vec![file], move |looks| {
-            *delivery.lock().unwrap() = Some(SourceSnapshots { looks, open });
-            let _ = inbox.post_blocking(Box::new(|_| {}));
-        })?;
-        Ok(SourceRead(result))
-    }
-}
-
-/// A batch whose fingerprints are being read.
-pub struct SourceRead(Arc<Mutex<Option<SourceSnapshots>>>);
-
-impl SourceRead {
-    /// Takes the finished snapshot once, or returns none while the read is pending.
-    pub fn take(&self) -> Option<SourceSnapshots> {
-        self.0.lock().unwrap().take()
-    }
-}
-
-/// Source identities and text fingerprints captured for a batch of results.
-#[derive(Default)]
-pub struct SourceSnapshots {
-    looks: Looks,
-    open: OpenDocuments,
-}
-
-impl SourceSnapshots {
-    /// Whether the destination has already been captured for this result.
-    pub fn contains(&self, file: &Path) -> bool {
-        self.looks.contains_key(file)
-    }
-
-    /// Adds the fingerprints and open revisions from a completed read.
-    pub fn extend(&mut self, other: Self) {
-        self.looks.extend(other.looks);
-        self.open.extend(other.open);
-    }
-
-    /// Binds a server position to its captured source text.
-    pub fn location(
-        &self,
-        file: &Path,
-        position: Position,
-        encoding: Encoding,
-    ) -> Option<SourceLocation> {
-        let looked = self.looks.get(file)?;
-        let seen = self
-            .open
-            .get(&looked.identity)
-            .cloned()
-            .unwrap_or_else(|| Seen::Closed(looked.digest.clone()));
-        Some(SourceLocation(Found {
-            name: String::new(),
-            kind: String::new(),
-            file: looked.identity.clone(),
-            position,
-            encoding,
-            seen,
-        }))
-    }
-}
-
 /// Moves the cursor to `point` in the document that loaded `file`, if that
 /// document still shows the text `point` was counted in; otherwise shows
 /// `refusal`. Never opens `file` again.
@@ -1428,99 +1275,6 @@ mod tests {
         });
         let id = platform.shell().active_document().unwrap().id;
         (directory, platform, id, main, lib)
-    }
-
-    /// The document snapshot that supplied a result before the file was opened.
-    fn closed_location(file: &Path) -> SourceLocation {
-        let text = Rope::from_str(&fs::read_to_string(file).unwrap());
-        SourceLocation(Found {
-            name: String::new(),
-            kind: String::new(),
-            file: file.to_owned(),
-            seen: Seen::Closed(Some(document_file::digest(&text))),
-            position: Position::new(0, 7),
-            encoding: Encoding::Utf16,
-        })
-    }
-
-    #[test]
-    fn adapter_location_rejects_changed_text_after_the_file_loads() {
-        let (_directory, mut platform, _, _, lib) = origin_and_target();
-        let location = closed_location(&lib);
-        let navigation = platform.services().get::<Navigation>().unwrap();
-        navigation.open_location(&location, lib.parent().unwrap(), platform.shell_mut());
-        assert!(navigation.opening.borrow().is_some());
-        fs::write(&lib, "// added above the result\npub fn greet() {}\n").unwrap();
-        platform.flush_requests().unwrap();
-        settle(
-            &mut platform,
-            "the stale destination is refused",
-            |platform| {
-                platform
-                    .shell()
-                    .status()
-                    .contains("does not reflect the current text")
-            },
-        );
-        assert_eq!(revealed(&platform), None);
-    }
-
-    #[test]
-    fn later_search_and_reveal_supersede_pending_adapter_locations() {
-        for jump in [
-            retrowork_editor::open_search_match,
-            retrowork_editor::reveal_source,
-        ] {
-            let (_directory, mut platform, _, _, lib) = origin_and_target();
-            let location = closed_location(&lib);
-            let navigation = platform.services().get::<Navigation>().unwrap();
-            navigation.open_location(&location, lib.parent().unwrap(), platform.shell_mut());
-            assert!(navigation.opening.borrow().is_some());
-            let point = TextPoint::new(1, 2);
-            jump(platform.shell_mut(), &lib, point);
-            platform.flush_requests().unwrap();
-            settle(
-                &mut platform,
-                "the load finished and obsolete jump was dropped",
-                |platform| {
-                    Loaded::find(platform.shell(), &lib).is_some()
-                        && navigation.opening.borrow().is_none()
-                },
-            );
-            platform.pump();
-            assert_eq!(revealed(&platform), Some(point));
-        }
-    }
-
-    #[test]
-    fn closing_the_pending_target_expires_an_adapter_jump() {
-        let (_directory, mut platform, _, _, lib) = origin_and_target();
-        let location = closed_location(&lib);
-        let original = fs::read(&lib).unwrap();
-        fs::remove_file(&lib).unwrap();
-        let navigation = platform.services().get::<Navigation>().unwrap();
-        navigation.open_location(&location, lib.parent().unwrap(), platform.shell_mut());
-        platform.flush_requests().unwrap();
-        let id = source_document(platform.shell(), &lib).unwrap().id;
-        assert_eq!(
-            navigation.opening.borrow().as_ref().unwrap().document,
-            Some(id)
-        );
-
-        platform.close_document(id);
-        assert!(navigation.opening.borrow().is_none());
-        fs::write(&lib, original).unwrap();
-        platform.shell_mut().open_document(
-            DocumentKind::literal(DOCUMENT_SOURCE),
-            lib.display().to_string(),
-        );
-        platform.flush_requests().unwrap();
-        settle(&mut platform, "the new source tab loads", |p| {
-            Loaded::find(p.shell(), &lib).is_some()
-        });
-        platform.pump();
-        assert_ne!(source_document(platform.shell(), &lib).unwrap().id, id);
-        assert_eq!(revealed(&platform), None);
     }
 
     /// Delivers an answer the way the digest worker does once it has read

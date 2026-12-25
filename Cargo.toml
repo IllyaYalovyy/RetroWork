@@ -17,12 +17,8 @@ members = [
     "plugins/projects",
     "plugins/rust",
 ]
-# Test projects and third-party sources are outside the workspace.
-exclude = ["fixtures", "vendor/ra_ap_hir_def"]
-
-[patch.crates-io]
-# Exposes the collector's module-source resolution for cfg-disabled declarations.
-ra_ap_hir_def = { path = "vendor/ra_ap_hir_def" }
+# Test projects are outside the workspace.
+exclude = ["fixtures"]
 
 [workspace.package]
 version = "0.8.7"
@@ -52,6 +48,10 @@ gix-imara-diff = "=0.3.4"
 # `gpui::` paths and the kit re-exports all of GPUI at its root.
 gpui = { package = "gpui-kit", version = "=0.13.0" }
 
+# Reads the conditions in `cfg` attributes.
+cargo-platform = "0.3"
+# rust-analyzer's parser, which finds the module declarations in a source.
+ra_ap_syntax = "=0.0.370"
 # Reads `.editorconfig` files for the indentation of a source file.
 ec4rs = "1.2"
 crossbeam-channel = "0.5"

@@ -995,25 +995,6 @@ impl LanguageServers {
             .collect()
     }
 
-    /// Starts or reuses the named server for an already resolved, open project.
-    /// This permits workspace queries without opening editor tabs.
-    pub fn workspace_analysis(
-        &self,
-        name: &str,
-        root: &Path,
-        shell: &Shell,
-    ) -> Result<WorkspaceAnalysis, RequestError> {
-        let mut state = self.state.borrow_mut();
-        if state.closed || !state.open_projects.contains(root) {
-            return Err(RequestError::NotServed);
-        }
-        let spec = self.specs.get(name).ok_or(RequestError::NotServed)?;
-        let index = self
-            .route(&mut state, spec, root.to_owned(), None, shell.output())
-            .ok_or(RequestError::NotServed)?;
-        state.servers[index].workspace_analysis()
-    }
-
     /// Gets the current analysis revision without starting a server.
     pub fn running_workspace_analysis(
         &self,
@@ -1030,84 +1011,6 @@ impl LanguageServers {
             .find(|server| server.spec.name == name && server.root == root && !server.retiring)
             .ok_or(RequestError::NotServed)?
             .workspace_analysis()
-    }
-
-    /// Queues a request on the exact project server and revision returned by
-    /// [`Self::workspace_analysis`]. Parameters may name closed files.
-    pub fn workspace_probe(
-        &self,
-        analysis: WorkspaceAnalysis,
-        shell: &Shell,
-        method: &str,
-        params: Value,
-        reply: impl FnOnce(Result<Value, RequestError>, &mut CommandContext<'_>) + 'static,
-    ) -> Result<RequestHandle, RequestError> {
-        let mut state = self.state.borrow_mut();
-        let id = next_request(&mut state);
-        let server = state
-            .servers
-            .iter_mut()
-            .find(|server| server.generation == analysis.revision.0 && !server.retiring)
-            .ok_or(RequestError::Outdated)?;
-        if server.workspace_analysis()? != analysis {
-            return Err(RequestError::Outdated);
-        }
-        server.check_method(method)?;
-        let request = lsp_server::Request::new(RequestId::from(id), method.to_owned(), params);
-        if server.pending.len() >= MAX_PENDING_REQUESTS
-            || !server.send(Outgoing::Message(request.into()), shell.output())
-        {
-            return Err(RequestError::Busy(server.spec.name.clone()));
-        }
-        server.pending.insert(
-            RequestId::from(id),
-            Pending::Request {
-                document: None,
-                method: method.to_owned(),
-                // Closed-file analysis can still be catching up after work-done progress.
-                asked: Instant::now(),
-                limit: LOADING_REQUEST_TIMEOUT,
-                loading: false,
-                background: true,
-                reply: Box::new(move |result, cx| reply(result.map(|answer| answer.value), cx)),
-            },
-        );
-        server.record(&format!("Sent {method} ({id})"));
-        server.arm_deadline();
-        Ok(RequestHandle {
-            generation: server.generation,
-            id,
-        })
-    }
-
-    /// Checks whether this workspace process has the supplied editor revision.
-    pub fn workspace_has_text(
-        &self,
-        analysis: WorkspaceAnalysis,
-        document: DocumentId,
-        revision: u64,
-    ) -> bool {
-        self.state
-            .borrow()
-            .documents
-            .get(&document)
-            .is_some_and(|tracked| {
-                tracked.generation == analysis.revision.0 && tracked.revision == revision
-            })
-    }
-
-    /// Wakes workspace observers after a transient query failure.
-    pub fn wake_workspace_at(&self, analysis: WorkspaceAnalysis, deadline: Instant) {
-        let mut state = self.state.borrow_mut();
-        if let Some(server) = state.servers.iter_mut().find(|server| {
-            server.generation == analysis.revision.0
-                && !server.retiring
-                && server.state == ServerState::Ready
-                && server.observer_wake.is_none_or(|when| deadline < when)
-        }) {
-            server.observer_wake = Some(deadline);
-            server.arm_deadline();
-        }
     }
 
     /// Sends `method` to the server of `document` once it has the document's

@@ -40,6 +40,9 @@ pub struct Project {
 pub struct WorkspaceDetails {
     /// Build tool package IDs, keyed by the stable unit IDs used in configurations.
     pub package_ids: BTreeMap<String, String>,
+    /// Features of each unit that are on in the resolved graph, which are its
+    /// default ones and those that other units ask for.
+    pub enabled_features: BTreeMap<String, BTreeSet<String>>,
     /// Units selected by default for workspace actions.
     pub default_members: BTreeSet<String>,
     /// Immediate dependencies of each workspace unit.

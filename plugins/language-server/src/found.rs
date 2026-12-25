@@ -39,8 +39,6 @@ pub(crate) enum Seen {
     /// on disk, read right after the answer arrived, or `None` until it is
     /// read and if it cannot be.
     Closed(Option<String>),
-    /// A saved source digest from an analyzer that normalizes CRLF to LF.
-    Normalized(String),
     /// Open with this revision, which the server knew or which had no
     /// unsaved edits.
     Open(DocumentId, u64),
@@ -57,11 +55,11 @@ impl Found {
     pub(crate) fn is_current(&self, shell: &Shell) -> bool {
         match (open_session(shell, &self.file), &self.seen) {
             (_, Seen::Unknown) | (None, Seen::Open(..)) => false,
-            (None, Seen::Closed(_) | Seen::Normalized(_)) => true,
+            (None, Seen::Closed(_)) => true,
             (Some((id, session)), Seen::Open(seen, revision)) => {
                 (id, session.revision()) == (*seen, *revision)
             }
-            (Some((_, session)), Seen::Closed(_) | Seen::Normalized(_)) => !session.status().dirty,
+            (Some((_, session)), Seen::Closed(_)) => !session.status().dirty,
         }
     }
 
@@ -69,7 +67,6 @@ impl Found {
     pub(crate) fn matches(&self, text: &Rope) -> bool {
         match &self.seen {
             Seen::Closed(Some(seen)) => *seen == document_file::digest(text),
-            Seen::Normalized(seen) => *seen == normalized_digest(text),
             _ => false,
         }
     }
@@ -96,15 +93,6 @@ impl Found {
             Some(point) => format!("{file}:{point}"),
             None => format!("{file}:{}", self.position.line + 1),
         }
-    }
-}
-
-pub(crate) fn normalized_digest(text: &Rope) -> String {
-    if text.chunks().any(|chunk| chunk.contains('\r')) {
-        let normalized = text.to_string().replace("\r\n", "\n");
-        document_file::digest(&Rope::from_str(&normalized))
-    } else {
-        document_file::digest(text)
     }
 }
 

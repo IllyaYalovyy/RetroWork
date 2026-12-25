@@ -61,9 +61,7 @@ retained 111 GiB.
 - **Documentation of public declarations.** The compiler's `missing_docs`
   lint (workspace level `warn`, an error under the gate's Clippy and rustdoc
   steps) requires docs on every reachable public item, field and variant, and
-  every crate root. The module-resolution extension in
-  `vendor/ra_ap_hir_def/src/nameres/source_resolution.rs` is outside the
-  workspace, so it carries its own `#![deny(missing_docs)]`.
+  every crate root.
 - **Self-contained comments.** No comment refers to documents, design
   records, milestones, tickets or task identifiers, and none contains TODO,
   FIXME or XXX. This is a text search over Rust, TOML and shell files.
