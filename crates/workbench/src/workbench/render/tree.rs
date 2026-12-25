@@ -49,7 +49,7 @@ fn pressed(node: &TreeNode, twice: bool) -> ViewEvent {
     let id = node.id.clone();
     let opens = match node.kind {
         Some(RowKind::Target) => true,
-        Some(RowKind::Module) => twice,
+        Some(RowKind::Module | RowKind::TestModule) => twice,
         _ => !node.is_folder,
     };
     if !opens {
@@ -77,6 +77,7 @@ fn icon(node: &TreeNode, cx: &App) -> Option<Icon> {
         RowKind::File => file_icon(&node.label),
         RowKind::Package => (IconName::Package, Tone::Warning),
         RowKind::Target => (IconName::Target, Tone::Muted),
+        RowKind::TestModule => (IconName::FlaskConical, Tone::Muted),
         kind => return Some(crate::views::row_icon(kind)),
     };
     Some(Icon::new(name).size(px(14.)).text_color(tone(color)))

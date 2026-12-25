@@ -91,6 +91,12 @@ struct Declaration {
     braces: Option<Vec<Declaration>>,
 }
 
+impl Module {
+    pub(super) fn is_for_tests(&self) -> bool {
+        (self.conditions.iter()).any(|condition| asks_for_tests(condition))
+    }
+}
+
 impl Reader {
     /// The modules of the crate with the root `source`. An error tells why
     /// that file cannot be read.
@@ -339,13 +345,35 @@ impl Declaration {
     }
 }
 
+/// Whether only builds for tests have `module`, by its own attributes.
+pub(crate) fn is_test_code(module: &ast::Module) -> bool {
+    module.attrs().any(|attribute| match attribute.meta() {
+        Some(ast::Meta::CfgMeta(cfg)) => {
+            condition(cfg.cfg_predicate()).is_some_and(|given| asks_for_tests(&given))
+        }
+        _ => false,
+    })
+}
+
+fn asks_for_tests(condition: &str) -> bool {
+    fn asks(condition: &CfgExpr) -> bool {
+        match condition {
+            CfgExpr::Value(Cfg::Name(name)) => name.as_str() == "test",
+            CfgExpr::All(parts) => parts.iter().any(asks),
+            _ => false,
+        }
+    }
+    CfgExpr::from_str(condition).is_ok_and(|condition| asks(&condition))
+}
+
 /// A condition on one line.
 fn condition(predicate: Option<ast::CfgPredicate>) -> Option<String> {
     let text = predicate?.syntax().text().to_string();
     Some(text.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
-fn point(text: &str, offset: usize) -> TextPoint {
+/// The place of a byte offset.
+pub(crate) fn point(text: &str, offset: usize) -> TextPoint {
     let before = &text[..offset];
     let line = before.rfind('\n').map_or(0, |end| end + 1);
     TextPoint::new(

@@ -448,7 +448,10 @@ closed may require a new measurement.
   the build leaves it out and whether its file is missing. It opens the file of
   its module, and **Open Declaration** leads to the line that declares it.
   The tree needs no language server. Modules that only a macro declares are
-  not listed.
+  not listed. Modules for tests come after the others and have their own icon.
+- **Go > Go to Test or Tested Code** (Ctrl+Shift+T) switches between the code at
+  the caret and a test in the same file that mentions it, and remembers the
+  place in both.
 - The package's **Dependencies** context menu runs Cargo to add and remove
   normal, dev and build dependencies. Add accepts `name@version` and optional
   features. Remove accepts the manifest key and dependency kind. Update accepts

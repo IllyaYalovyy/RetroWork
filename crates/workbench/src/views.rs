@@ -28,6 +28,7 @@ pub fn row_icon(kind: RowKind) -> Icon {
         RowKind::Package => IconName::Package,
         RowKind::Target => IconName::Target,
         RowKind::Module => IconName::Blocks,
+        RowKind::TestModule => IconName::FlaskConical,
         RowKind::Folder => IconName::Folder,
         RowKind::GeneratedSource => IconName::Sparkles,
         RowKind::File => IconName::FileText,

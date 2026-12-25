@@ -180,6 +180,8 @@ pub enum RowKind {
     Target,
     /// A source module.
     Module,
+    /// A source module that only tests use.
+    TestModule,
     /// A directory or a group of related rows.
     Folder,
     /// A configured generated-source group, directory or file.

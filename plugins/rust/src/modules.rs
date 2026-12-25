@@ -5,7 +5,7 @@
 //! files as it is in their editors. It is asked again when what it read may
 //! have changed.
 
-mod reader;
+pub(crate) mod reader;
 
 use std::{
     cell::{Cell, RefCell},
@@ -429,12 +429,18 @@ fn tree(target: &SourceTreeTarget, modules: &Modules) -> TargetSourceTree {
 }
 
 /// The rows of `modules`, whose ids start with `above`, with what they lead to
-/// added to `tree`.
+/// added to `tree`. Modules for tests come last.
 fn rows(modules: &[Module], above: &str, tree: &mut TargetSourceTree) -> Vec<TreeNode> {
     let mut names = BTreeMap::new();
-    modules
-        .iter()
-        .map(|module| {
+    let (tests, others): (Vec<_>, Vec<_>) =
+        (modules.iter()).partition(|module| module.is_for_tests());
+    let others = others.into_iter().map(|module| (module, RowKind::Module));
+    let tests = tests
+        .into_iter()
+        .map(|module| (module, RowKind::TestModule));
+    others
+        .chain(tests)
+        .map(|(module, kind)| {
             // Conditions can choose between modules of the same name.
             let count = names.entry(&module.name).or_insert(0);
             *count += 1;
@@ -460,7 +466,7 @@ fn rows(modules: &[Module], above: &str, tree: &mut TargetSourceTree) -> Vec<Tre
             tree.declarations.insert(id.clone(), declaration);
             let children = rows(&module.modules, &id, tree);
             TreeNode {
-                kind: Some(RowKind::Module),
+                kind: Some(kind),
                 is_folder: !children.is_empty(),
                 children,
                 detail: remark(module),

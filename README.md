@@ -860,7 +860,12 @@ stand its conditions, such as `cfg(feature = "extra")`, with **inactive** if the
 build leaves it out and **file not found** if its file is missing. RetroWork
 reads the modules from the sources, including `#[path]` and `mod.rs`, so the tree
 is there before rust-analyzer is ready. Modules that only a macro declares are
-not listed.
+not listed. Modules that only tests use have a flask for an icon and follow the
+others.
+
+**Go > Go to Test or Tested Code** (`Ctrl+Shift+T`) goes from a function or type
+to the first test in the same file that mentions it, and back to where you were.
+Tests in a file of their own (`mod tests;`) open there.
 
 Cargo discovery runs in the background. *Workspace Packages* marks default
 members and shows libraries, binaries, tests, examples, benchmarks and build

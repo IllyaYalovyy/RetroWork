@@ -5958,3 +5958,39 @@ fn crate_module_trees_follow_unsaved_declarations_and_the_build_configuration() 
     fs::write(root.join("src/nested/mod.rs"), "pub mod changed {}\n").unwrap();
     comes(&mut platform, &format!("{nested}/changed:1"), "changed");
 }
+
+#[test]
+fn one_shortcut_goes_to_the_test_of_the_code_and_back() {
+    let package = package();
+    let file = package.path().canonicalize().unwrap().join("src/lib.rs");
+    fs::write(
+        &file,
+        "pub fn one() -> u8 { 1 }\npub fn two() -> u8 { 2 }\n\
+         #[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn first() { one(); }\n    \
+         #[test]\n    fn second() { two(); }\n}\n",
+    )
+    .unwrap();
+    let mut platform = platform();
+    let id = open(&mut platform, &file);
+    let go = |platform: &mut Platform, from: Option<TextPoint>, to: TextPoint| {
+        if let Some(from) = from {
+            platform.shell_mut().set_cursor(id, from);
+            active(platform).1.unwrap().set_cursor(from);
+        }
+        platform
+            .execute(&CommandId::literal("rust.switch-test-code"), None)
+            .unwrap();
+        settle(platform, &format!("the caret goes to {to}"), |p| {
+            let document = p.shell().active_document().unwrap();
+            matches!(document.provider.content(p.shell()), ViewContent::Source(source)
+                if source.reveal.is_some_and(|jump| jump.point == to))
+        });
+    };
+    let code = TextPoint::new(2, 23);
+    let test = TextPoint::new(9, 8);
+    go(&mut platform, Some(code), test);
+    // Both places are kept, also where the caret went on from them.
+    let further = TextPoint::new(9, 20);
+    go(&mut platform, Some(further), code);
+    go(&mut platform, Some(code), further);
+}
