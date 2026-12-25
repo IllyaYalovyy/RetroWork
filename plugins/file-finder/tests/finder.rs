@@ -767,6 +767,35 @@ fn keyboard_commands_move_the_selection_within_the_results() {
 }
 
 #[test]
+fn enter_right_after_typing_opens_the_match_of_the_whole_text() {
+    let root = project("alpha");
+    write(root.path(), "src/reader.rs");
+    write(root.path(), "src/red.rs");
+    let mut platform = platform();
+    open_project(&mut platform, root.path());
+    let document = finder(&mut platform);
+    for text in ["re", "reader", "nothing like this"] {
+        query(&mut platform, document, text);
+        platform
+            .view_event(
+                &ViewTarget::Document(document),
+                ViewEvent::InputSubmitted(String::new()),
+            )
+            .unwrap();
+        if text == "reader" {
+            settle(&mut platform, "the match opens", |platform| {
+                (platform.shell().active_document())
+                    .is_some_and(|open| open.resource.ends_with("src/reader.rs"))
+            });
+            platform.activate_document(document);
+        }
+    }
+    settle(&mut platform, "the finder says so", |platform| {
+        platform.shell().status() == "No file matches"
+    });
+}
+
+#[test]
 fn enter_opens_the_row_that_is_highlighted_after_the_results_shrink() {
     let root = project("alpha");
     write(root.path(), "a.rs");

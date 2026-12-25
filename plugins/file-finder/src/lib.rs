@@ -184,6 +184,8 @@ struct State {
     /// The limit `rows` was built with.
     shown_limit: usize,
     selected: usize,
+    /// Enter was pressed before the matches of the typed text were known.
+    open_when_found: bool,
     /// A file is being checked before it opens; only one at a time.
     opening: bool,
 }
@@ -366,6 +368,55 @@ impl Search {
         Ok(candidate)
     }
 
+    /// Takes the latest answer of the worker.
+    fn take_results(&self, state: &mut State) {
+        let results = state.finder.as_ref().map(Finder::poll).unwrap_or_default();
+        let limit = self.0.limit.get();
+        let changed = !Arc::ptr_eq(&results, &state.results);
+        if (changed && results.files != state.results.files) || limit != state.shown_limit {
+            state.rows = Rc::new(results.files.iter().take(limit).map(row).collect());
+            state.shown_limit = limit;
+        }
+        if changed {
+            state.results = results;
+        }
+        if !state.results.busy {
+            state.selected = state.selected.min(state.rows.len().saturating_sub(1));
+        }
+    }
+
+    /// Opens the selected match of the typed text. While the worker looks for
+    /// matches, the first one opens as soon as it is known.
+    fn submit(&self, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
+        {
+            let mut state = self.0.state.borrow_mut();
+            self.take_results(&mut state);
+            state.open_when_found = state.results.busy;
+            if state.results.busy {
+                return Ok(());
+            }
+            if state.rows.is_empty() {
+                cx.shell.set_status("No file matches");
+                return Ok(());
+            }
+        }
+        self.open_selected(cx)
+    }
+
+    /// Opens the file that Enter asked for before it was found, unless the
+    /// user went elsewhere.
+    fn results_arrived(&self, cx: &mut CommandContext<'_>) {
+        let waiting = std::mem::take(&mut self.0.state.borrow_mut().open_when_found);
+        let in_front = (cx.shell.active_document())
+            .is_some_and(|document| document.kind.as_str() == DOCUMENT_FINDER);
+        if waiting
+            && in_front
+            && let Err(error) = self.submit(cx)
+        {
+            cx.shell.set_status(error.to_string());
+        }
+    }
+
     /// Checks the selected file on a worker, then checks its project again on delivery.
     fn open_selected(&self, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
         let candidate = {
@@ -436,7 +487,11 @@ impl DocumentFactory for Search {
             let finder = Finder::new(
                 Limits::default(),
                 Arc::new(move || {
-                    let _ = inbox.try_post(Box::new(|_| {}));
+                    let _ = inbox.try_post(Box::new(|cx| {
+                        if let Some(search) = cx.services.get::<Search>() {
+                            search.results_arrived(cx);
+                        }
+                    }));
                 }),
             )
             .map_err(|error| CommandError::failed(format!("Cannot start file search: {error}")))?;
@@ -516,19 +571,7 @@ impl ViewProvider for Search {
     fn content(&self, shell: &Shell) -> ViewContent {
         let mut state = self.0.state.borrow_mut();
         let projects = self.sync(&state, shell);
-        let results = state.finder.as_ref().map(Finder::poll).unwrap_or_default();
-        let limit = self.0.limit.get();
-        let changed = !Arc::ptr_eq(&results, &state.results);
-        if (changed && results.files != state.results.files) || limit != state.shown_limit {
-            state.rows = Rc::new(results.files.iter().take(limit).map(row).collect());
-            state.shown_limit = limit;
-        }
-        if changed {
-            state.results = results;
-        }
-        if !state.results.busy {
-            state.selected = state.selected.min(state.rows.len().saturating_sub(1));
-        }
+        self.take_results(&mut state);
         let state = &*state;
         ViewContent::Table(TableModel {
             columns: vec![
@@ -570,6 +613,7 @@ impl ViewProvider for Search {
                 }
                 state.query = query;
                 state.selected = 0;
+                state.open_when_found = false;
             }
             ViewEvent::RowSelect(index) => {
                 let mut state = self.0.state.borrow_mut();
@@ -577,7 +621,7 @@ impl ViewProvider for Search {
                     state.selected = index;
                 }
             }
-            ViewEvent::InputSubmitted(_) => self.open_selected(cx)?,
+            ViewEvent::InputSubmitted(_) => self.submit(cx)?,
             _ => {}
         }
         Ok(())
