@@ -1,4 +1,4 @@
-//! Cursor navigation, workspace symbol search and their shared Navigation view.
+//! Cursor navigation with its Navigation view, and the search for symbols.
 //!
 //! One search runs at a time; a new one withdraws the one still waiting. An
 //! answer for text that changed meanwhile is refused by
@@ -8,6 +8,8 @@
 //! Editor has loaded its text, and only if that text is the one the server
 //! read and the document has not changed in between. Once such a file is
 //! loaded, its other results are checked against that text at once.
+
+mod symbol_search;
 
 use std::{
     cell::{Cell, RefCell},
@@ -30,20 +32,24 @@ use lsp_types::{
     },
 };
 use retrowork_platform::{
-    CommandContext, CommandError, DocumentId, DocumentObserver, FilterModel, FocusTarget, Inbox,
-    Reveal, Shell, TableColumn, TableModel, TableRow, TextPoint, Tone, ViewContent, ViewEvent,
-    ViewId, ViewProvider, document_session::DocumentSession,
+    CommandContext, CommandError, DocumentId, DocumentObserver, FocusTarget, Inbox, Reveal, Shell,
+    TableColumn, TableModel, TableRow, TextPoint, Tone, ViewContent, ViewEvent, ViewId,
+    ViewProvider, document_session::DocumentSession,
 };
 use serde_json::Value;
 
 use crate::{
     LanguageServers, RequestError, RequestHandle, VIEW_LOCATIONS,
     files::{FileWorker, Looks},
-    found::{self, Found, Loaded, Seen, file_name},
+    found::{self, Found, FoundSymbol, Loaded, Seen, file_name},
+    outline::name_kind,
     servers::path_of,
     symbols,
     text::{self, Encoding},
 };
+
+use symbol_search::SymbolSearch;
+pub(crate) use symbol_search::SymbolsView;
 
 /// Results listed at most; a server that answers with more has the rest
 /// ignored.
@@ -118,7 +124,7 @@ impl Query {
             Self::TypeDefinition => "Go to Type Definition",
             Self::Implementations => "Go to Implementations",
             Self::CallHierarchy => "Show Call Hierarchy",
-            Self::WorkspaceSymbols => "Go to Symbol in Workspace",
+            Self::WorkspaceSymbols => "Go to Symbol",
             Self::References => "Find References",
             Self::Symbols => "Document Symbols",
         }
@@ -154,16 +160,8 @@ struct Results {
     /// The folder listed paths are relative to.
     base: PathBuf,
     selected: Option<usize>,
-    /// Workspace and call results also depend on their originating search.
+    /// Calls also depend on their originating search.
     source: Option<Arc<Answer>>,
-}
-
-/// The source and server selected when the symbol search was opened.
-struct WorkspaceSearch {
-    document: DocumentId,
-    path: PathBuf,
-    generation: Option<u64>,
-    text: String,
 }
 
 /// A jump waiting for its target file to load, with the search to recheck.
@@ -185,7 +183,7 @@ pub struct Navigation {
     /// Numbers searches, so the answer of a superseded one is not shown.
     serial: Cell<u64>,
     results: RefCell<Results>,
-    workspace: RefCell<Option<WorkspaceSearch>>,
+    symbols: RefCell<Option<SymbolSearch>>,
     /// Looks at the files of the latest answer.
     files: FileWorker,
     opening: RefCell<Option<PendingJump>>,
@@ -202,7 +200,7 @@ impl Navigation {
             pending: RefCell::default(),
             serial: Cell::new(0),
             results: RefCell::default(),
-            workspace: RefCell::default(),
+            symbols: RefCell::default(),
             files,
             opening: RefCell::default(),
             jump_sequence: Cell::new(0),
@@ -265,7 +263,10 @@ impl Navigation {
 
     /// Why this search cannot run now, for command availability.
     pub(crate) fn available(&self, shell: &Shell, query: Query) -> Result<(), String> {
-        available(&self.servers, shell, query.method())
+        match query {
+            Query::WorkspaceSymbols => self.can_find_symbols(shell),
+            _ => available(&self.servers, shell, query.method()),
+        }
     }
 
     /// Cancels the pending request and file reads before replacing their results.
@@ -280,35 +281,17 @@ impl Navigation {
         serial
     }
 
-    /// Starts a search from the cursor or a supplied definition position.
-    /// Workspace symbol search focuses its own field.
+    /// Starts a search from the cursor or a supplied definition position. The
+    /// search for symbols opens its list.
     pub(crate) fn search(
         self: &Rc<Self>,
         query: Query,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
-        let (document, session) = active_session(cx.shell)?;
         if query == Query::WorkspaceSymbols {
-            self.begin_search();
-            *self.workspace.borrow_mut() = Some(WorkspaceSearch {
-                document,
-                path: session.path(),
-                generation: self.servers.generation(document),
-                text: String::new(),
-            });
-            *self.results.borrow_mut() = Results {
-                query: Some(query),
-                summary: "Type a symbol name to search the workspace.".into(),
-                ..Results::default()
-            };
-            let view = ViewId::literal(VIEW_LOCATIONS);
-            cx.shell.show_view(view.clone());
-            cx.shell.request_focus(FocusTarget::ViewInput(view));
-            return Ok(());
+            return self.choose_symbol(cx);
         }
-        if self.workspace.take().is_some() {
-            *self.results.borrow_mut() = Results::default();
-        }
+        let (document, session) = active_session(cx.shell)?;
         let point = match cx.args.filter(|_| query == Query::Definition) {
             Some(args) => serde_json::from_value::<TextPoint>(args.clone())
                 .map_err(|error| CommandError::InvalidArguments(error.to_string()))?,
@@ -320,59 +303,6 @@ impl Navigation {
         };
         self.begin_search();
         self.ask(query, document, session, point, subject, cx)
-    }
-
-    /// Discards old matches as soon as the text changes. The search stays on
-    /// the server selected when it was opened, even if a result opened a file.
-    fn search_workspace(
-        self: &Rc<Self>,
-        text: String,
-        cx: &mut CommandContext<'_>,
-    ) -> Result<(), CommandError> {
-        let (document, path, generation, subject) = {
-            let mut workspace = self.workspace.borrow_mut();
-            let Some(search) = workspace.as_mut().filter(|search| search.text != text) else {
-                return Ok(());
-            };
-            search.text = text;
-            (
-                search.document,
-                search.path.clone(),
-                search.generation,
-                search.text.trim().to_owned(),
-            )
-        };
-        self.begin_search();
-        let query = Query::WorkspaceSymbols;
-        *self.results.borrow_mut() = Results {
-            query: Some(query),
-            summary: if subject.is_empty() {
-                "Type a symbol name to search the workspace.".into()
-            } else {
-                format!("Searching for `{subject}`…")
-            },
-            ..Results::default()
-        };
-        if subject.is_empty() {
-            return Ok(());
-        }
-        let session = cx
-            .shell
-            .document(document)
-            .and_then(|doc| doc.provider.analysis_session())
-            .filter(|session| {
-                session.path() == path && self.servers.generation(document) == generation
-            });
-        let result = match session {
-            Some(session) => self.ask(query, document, session, TextPoint::default(), subject, cx),
-            None => Err(CommandError::failed(
-                "The source or language server changed. Run Go to Symbol in Workspace again.",
-            )),
-        };
-        if let Err(error) = &result {
-            self.results.borrow_mut().summary = error.to_string();
-        }
-        result
     }
 
     /// Queues a request against the current text and remembers the text of
@@ -436,7 +366,9 @@ impl Navigation {
             )
             .map_err(|error| CommandError::failed(format!("{}: {error}", query.title())))?;
         *self.pending.borrow_mut() = Some(handle);
-        cx.shell.set_status(status);
+        if query != Query::WorkspaceSymbols {
+            cx.shell.set_status(status);
+        }
         Ok(())
     }
 
@@ -508,12 +440,15 @@ impl Navigation {
         }
     }
 
-    /// Reports an error without leaving the symbol search marked as pending.
+    /// Reports an error. The list of symbols shows its own.
     fn report(&self, query: Query, error: &str, cx: &mut CommandContext<'_>) {
-        let message = format!("{}: {error}", query.title());
         if query == Query::WorkspaceSymbols {
-            self.results.borrow_mut().summary = message.clone();
+            if let Some(symbols) = self.symbols.borrow_mut().as_mut() {
+                symbols.fail(error.to_owned());
+            }
+            return;
         }
+        let message = format!("{}: {error}", query.title());
         cx.shell.output().append(&message, Tone::Warning);
         cx.shell.set_status(message);
     }
@@ -574,6 +509,10 @@ impl Navigation {
             return;
         }
         let mut found = answer.found(places, looks, open);
+        if query == Query::WorkspaceSymbols {
+            self.show_symbols(answer, found, cx);
+            return;
+        }
         if query == Query::Definition {
             let mut destinations = HashSet::new();
             found.retain(|item| destinations.insert((item.file.clone(), item.position)));
@@ -609,11 +548,10 @@ impl Navigation {
             summary,
             base,
             found,
-            selected: (query == Query::WorkspaceSymbols && listed).then_some(0),
-            source: matches!(query, Query::WorkspaceSymbols | Query::CallHierarchy)
-                .then(|| Arc::new(answer)),
+            selected: None,
+            source: (query == Query::CallHierarchy).then(|| Arc::new(answer)),
         };
-        if listed && query != Query::WorkspaceSymbols {
+        if listed {
             cx.shell.show_view(ViewId::literal(VIEW_LOCATIONS));
         }
     }
@@ -688,6 +626,7 @@ impl Direction {
             Some(Place {
                 name: item.name,
                 kind: kind.into(),
+                symbol: None,
                 path: path_of(&item.uri)?,
                 start: item.selection_range.start,
             })
@@ -779,6 +718,7 @@ type OpenDocuments = HashMap<PathBuf, Seen>;
 struct Place {
     name: String,
     kind: String,
+    symbol: Option<FoundSymbol>,
     path: PathBuf,
     start: Position,
 }
@@ -801,6 +741,7 @@ impl Answer {
             Some(Place {
                 name: name.to_owned(),
                 kind: kind.to_owned(),
+                symbol: None,
                 path: path_of(uri)?,
                 start,
             })
@@ -856,40 +797,41 @@ impl Answer {
                 .map(|symbol| Place {
                     name: format!("{}{}", "  ".repeat(symbol.depth), symbol.name),
                     kind: format!("{:?}", symbol.kind),
+                    symbol: None,
                     path: symbol.path,
                     start: symbol.selection,
                 })
                 .collect(),
             Query::WorkspaceSymbols => {
+                let symbol = |name: &str, kind, container: Option<&String>, location: &Location| {
+                    Some(Place {
+                        symbol: Some(FoundSymbol {
+                            kind: name_kind(kind),
+                            container: container.cloned().unwrap_or_default(),
+                        }),
+                        ..at(name, "", &location.uri, location.range.start)?
+                    })
+                };
                 match serde_json::from_value::<Option<WorkspaceSymbolResponse>>(value)
                     .map_err(invalid)?
                 {
                     None => Vec::new(),
                     Some(WorkspaceSymbolResponse::Flat(symbols)) => symbols
                         .iter()
-                        .filter_map(|symbol| {
-                            let location = &symbol.location;
-                            at(
-                                &symbol.name,
-                                &format!("{:?}", symbol.kind),
-                                &location.uri,
-                                location.range.start,
-                            )
+                        .filter_map(|found| {
+                            let container = found.container_name.as_ref();
+                            symbol(&found.name, found.kind, container, &found.location)
                         })
                         .take(MAX_RESULTS)
                         .collect(),
                     Some(WorkspaceSymbolResponse::Nested(symbols)) => symbols
                         .iter()
-                        .filter_map(|symbol| {
-                            let OneOf::Left(location) = &symbol.location else {
+                        .filter_map(|found| {
+                            let OneOf::Left(location) = &found.location else {
                                 return None;
                             };
-                            at(
-                                &symbol.name,
-                                &format!("{:?}", symbol.kind),
-                                &location.uri,
-                                location.range.start,
-                            )
+                            let container = found.container_name.as_ref();
+                            symbol(&found.name, found.kind, container, location)
                         })
                         .take(MAX_RESULTS)
                         .collect(),
@@ -933,6 +875,7 @@ impl Answer {
                 Some(Found {
                     name: place.name,
                     kind: place.kind,
+                    symbol: place.symbol,
                     position: place.start,
                     encoding: self.encoding,
                     seen,
@@ -1119,15 +1062,7 @@ impl ViewProvider for LocationsView {
             ],
             rows: Rc::new(rows),
             selected: results.selected,
-            filter: self
-                .0
-                .workspace
-                .borrow()
-                .as_ref()
-                .map(|search| FilterModel {
-                    text: search.text.clone(),
-                    placeholder: "Symbol name · Enter opens selected result".into(),
-                }),
+            filter: None,
             summary: if results.query.is_none() {
                 "Use Go to Definition, Find References or Document Symbols on a source file.".into()
             } else {
@@ -1137,25 +1072,8 @@ impl ViewProvider for LocationsView {
     }
 
     fn handle(&self, event: ViewEvent, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
-        let row = match event {
-            ViewEvent::FilterChanged(text) => return self.0.search_workspace(text, cx),
-            ViewEvent::InputSubmitted(text) => {
-                if self
-                    .0
-                    .workspace
-                    .borrow()
-                    .as_ref()
-                    .is_none_or(|search| search.text != text)
-                {
-                    return Ok(());
-                }
-                let Some(row) = self.0.results.borrow().selected else {
-                    return Ok(());
-                };
-                row
-            }
-            ViewEvent::RowSelect(row) => row,
-            _ => return Ok(()),
+        let ViewEvent::RowSelect(row) = event else {
+            return Ok(());
         };
         let mut results = self.0.results.borrow_mut();
         let Some(found) = results.found.get(row).cloned() else {
@@ -1305,6 +1223,7 @@ mod tests {
         let places = vec![Place {
             name: "greet".into(),
             kind: "definition".into(),
+            symbol: None,
             path: lib.to_path_buf(),
             start: Position::new(0, 7),
         }];

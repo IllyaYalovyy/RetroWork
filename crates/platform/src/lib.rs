@@ -101,11 +101,11 @@ pub use id::{CommandId, DocumentKind, IdError, MenuId, ModuleId, ViewId};
 pub use layout::{DockLayout, DockState};
 pub use line_edit::{LineCommand, LineEdit, TextChange};
 pub use model::{
-    CloseError, FilterModel, Followed, Indentation, IndentationOrigin, InputAction, InputModel,
-    MarkdownModel, NameKind, PropertyModel, Reveal, RowAction, RowKind, RowMark, Severity,
-    SourceChoice, SourceChoiceEvent, SourceChoices, SourceModel, SourceStyle, TableColumn,
-    TableModel, TableRow, TextLine, TextModel, TextPoint, Tone, TreeModel, TreeNode, ViewContent,
-    ViewEvent, ViewProvider,
+    ChooserCommand, ChooserModel, ChooserRow, CloseError, FilterModel, Followed, Indentation,
+    IndentationOrigin, InputAction, InputModel, MarkdownModel, NameKind, PropertyModel, Reveal,
+    RowAction, RowKind, RowMark, Severity, SourceChoice, SourceChoiceEvent, SourceChoices,
+    SourceModel, SourceStyle, TableColumn, TableModel, TableRow, TextLine, TextModel, TextPoint,
+    Tone, TreeModel, TreeNode, ViewContent, ViewEvent, ViewProvider,
 };
 pub use module::{
     ActivationError, Dependency, Extension, Module, ModuleDirectory, ModuleKind, ModuleManifest,

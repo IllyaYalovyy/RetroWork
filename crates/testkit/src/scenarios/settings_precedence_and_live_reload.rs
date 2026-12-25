@@ -144,14 +144,10 @@ fn settings_precedence_and_live_reload(ui: &mut Ui<'_>) -> Outcome {
 
     // Find File applies the value without a restart.
     ui.press("ctrl-p")?;
-    ui.wait_for("a finished file search", |snapshot| {
-        snapshot
-            .text("doc.summary")
-            .is_some_and(|summary| summary.contains("files |"))
-    })?;
-    ui.expect_text_contains("doc.summary", "| first 1 shown")?;
-    ui.expect_count("doc.row.", 1)?;
+    ui.expect_text_contains("view.finder.files.summary", "first 1 shown")?;
+    ui.expect_count("view.finder.files.row.", 1)?;
     ui.checkpoint("find-file-limited")?;
+    ui.press("escape")?;
 
     // Another program writes invalid values: the whole file is rejected with
     // file, key and reason, and the last valid value stays in effect.

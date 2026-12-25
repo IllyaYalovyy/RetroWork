@@ -86,8 +86,10 @@ sudo dnf install gcc ninja-build acl pkgconf-pkg-config libxcb-devel libxkbcommo
    PATH, or use `cargo run` from a checkout. Choose **File > Open Folder**
    (`Ctrl+O`) and select the directory with the workspace's root `Cargo.toml`.
    Cargo resolves the members and targets.
-2. Use **Ctrl+P** to find a source file by name or path. Press **F12** on a
-   symbol to open its definition, including in another workspace crate.
+2. Press **Ctrl+P** to find a file by name or path. The list starts with the
+   files you used last, and `reader:42` opens line 42 of the match. Press
+   **F12** on a symbol to open its definition, including in another workspace
+   crate.
    Use **Ctrl+Space** for completion and press **Enter** on a suggestion.
    To extract a function, select its source before requesting a code action.
    Use **F2** to preview and apply a symbol rename across files. **Code >
@@ -773,10 +775,11 @@ view shows up to 1,000 symbols and uses the hierarchy the language server suppli
 server response appears as a flat list. Files without a server that supports
 document symbols show an explanation.
 
-From an open Rust source, Go to Symbol in Workspace (`Ctrl+T`) focuses a
-search field in *Navigation*. Type a name to search the workspace served by
-that file's language server. Click a match or press Enter to open the
-selected result. Searches list up to 1000 locations. Go and Code commands
+Go to Symbol (`Ctrl+T`) opens a list over the window. Type a part of the name
+of a function, type or other item; the best matches of the workspace come
+first, each with what contains it and its place. `module::name` narrows the
+list to a module. Enter or a click opens a symbol, Escape closes the list. It
+needs an open Rust source, whose language server is asked. Go and Code commands
 that require a server are disabled with a reason when the server does not
 advertise their method. If a result has gone outdated, run the search again.
 

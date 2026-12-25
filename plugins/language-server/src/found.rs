@@ -12,11 +12,20 @@ use std::path::{Path, PathBuf};
 use lsp_types::Position;
 use retrowork_editor::DOCUMENT_SOURCE;
 use retrowork_platform::{
-    DocumentId, Shell, TextPoint, ViewContent, document_file, document_session::DocumentSession,
+    DocumentId, NameKind, Shell, TextPoint, ViewContent, document_file,
+    document_session::DocumentSession,
 };
 use ropey::Rope;
 
 use crate::text::{self, Encoding};
+
+/// What the server tells about a symbol of the workspace.
+#[derive(Clone, Debug)]
+pub(crate) struct FoundSymbol {
+    pub(crate) kind: NameKind,
+    /// The module or type that has it, or nothing if the server does not say.
+    pub(crate) container: String,
+}
 
 /// A place a result points to.
 #[derive(Clone, Debug)]
@@ -25,6 +34,8 @@ pub(crate) struct Found {
     /// or the searched word for other results. Nested symbols are indented.
     pub(crate) name: String,
     pub(crate) kind: String,
+    /// Known for a result of the symbol search.
+    pub(crate) symbol: Option<FoundSymbol>,
     pub(crate) file: PathBuf,
     /// The server's position, counted in the text the server had.
     pub(crate) position: Position,
@@ -186,6 +197,7 @@ mod tests {
         let found = |file: &str| Found {
             name: String::new(),
             kind: String::new(),
+            symbol: None,
             file: PathBuf::from(file),
             position: Position::new(0, 0),
             encoding: Encoding::Utf16,

@@ -458,6 +458,15 @@ impl Tree {
             .take_while(move |file| file.starts_with(relative))
     }
 
+    fn candidate(&self, relative: &Path) -> Candidate {
+        Candidate {
+            project: self.name.clone(),
+            root: self.root.clone(),
+            relative: relative.to_owned(),
+            generated: self.project.is_generated(relative),
+        }
+    }
+
     fn remove(&mut self, file: &Path) {
         if self.files.remove(file) {
             self.bytes -= file.as_os_str().len();
@@ -498,20 +507,12 @@ fn admit(
 
 /// Offers one file to the matcher unless it is generated and generated files are hidden.
 fn inject(injector: &Injector<Candidate>, include_generated: bool, tree: &Tree, relative: &Path) {
-    let generated = tree.project.is_generated(relative);
-    if generated && !include_generated {
+    let file = tree.candidate(relative);
+    if file.generated && !include_generated {
         return;
     }
     let label = format!("{} {}", relative.display(), tree.name);
-    injector.push(
-        Candidate {
-            project: tree.name.clone(),
-            root: tree.root.clone(),
-            relative: relative.to_owned(),
-            generated,
-        },
-        |_, columns| columns[0] = label.as_str().into(),
-    );
+    injector.push(file, |_, columns| columns[0] = label.as_str().into());
 }
 
 /// Watches directories and records why it cannot.
@@ -628,6 +629,14 @@ impl Catalog {
     /// The matcher, for the worker to set patterns and read matches.
     pub fn matcher(&mut self) -> &mut Nucleo<Candidate> {
         &mut self.matcher
+    }
+
+    /// The file at `path`, if it is one of those of an open project.
+    pub fn file(&self, path: &Path) -> Option<Candidate> {
+        self.trees.iter().find_map(|tree| {
+            let relative = path.strip_prefix(&tree.root).ok()?;
+            (tree.files.contains(relative)).then(|| tree.candidate(relative))
+        })
     }
 
     /// Whether any project stopped at a bound.

@@ -34,7 +34,7 @@ use std::{
 use policy::Policy;
 use retrowork_cargo::{CargoSettings, Toolchain, locate_workspace, workspace_root};
 use retrowork_editor::{ClosingPair, SourceLanguage, SourceLanguages};
-use retrowork_language_server::{LanguageServers, ResolvedWorkspace, ServerSpec};
+use retrowork_language_server::{LanguageServers, MAX_RESULTS, ResolvedWorkspace, ServerSpec};
 use retrowork_platform::{
     ActivationContext, ActivationError, Dependency, Module, ModuleManifest, SettingDefinition,
     task::ProcessSpec,
@@ -105,6 +105,8 @@ fn options(
         "diagnostics": { "disabled": unwanted_notes },
         "rustfmt": { "rangeFormatting": { "enable": true } },
         "files": { "watcher": "server" },
+        // Go to Symbol finds functions, too.
+        "workspace": { "symbol": { "search": { "kind": "all_symbols", "limit": MAX_RESULTS } } },
         "checkOnSave": false,
         // A call gets its parentheses. Names in place of its arguments would
         // have to be typed over one by one, and a semicolon would be doubled

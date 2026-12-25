@@ -201,6 +201,8 @@ the headless driver advances its clock by the tooltip delay. Ids:
 | `palette.item.<entry>` | palette row: label is the menu path, value the shortcut; selected while highlighted |
 | `palette.pin`, `palette.hide`, `palette.shortcut` | buttons of the highlighted palette row |
 | `palette.hidden` | palette button that lists the hidden commands, and leads back |
+| `view.<view>.query`, `view.<view>.row.<n>` | search field of a list over the window such as Find File (`finder.files`), and its rows: label is the name, value what follows it; selected while highlighted |
+| `view.<view>.summary`, `view.<view>.empty`, `view.<view>.command.<command>` | line below such a list (`busy` until the rows answer the typed text), its hint without rows, and its buttons |
 | `shortcut.command`, `shortcut.keys`, `shortcut.message` | shortcut dialog: its command, the field that waits for keys (value is the shortcut), and what those keys do now |
 | `shortcut.save`, `shortcut.cancel`, `shortcut.remove`, `shortcut.default` | buttons of the shortcut dialog |
 | `doc.shortcut-search`, `doc.shortcut.<entry>` | search field and a row of Keyboard Shortcuts; a row's value is the shortcut in each scope |

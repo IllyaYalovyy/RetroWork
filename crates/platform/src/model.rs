@@ -600,6 +600,58 @@ pub struct MarkdownModel {
     pub empty_hint: String,
 }
 
+/// A row of a [`ChooserModel`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChooserRow {
+    /// What the row offers, such as the name of a file.
+    pub label: String,
+    /// Positions of the label's characters that match the typed text, in order.
+    pub letters: Vec<usize>,
+    /// More about it, such as the folder of a file. Follows the label.
+    pub note: String,
+    /// Positions of the note's characters that match the typed text, in order.
+    pub note_letters: Vec<usize>,
+    /// Where it belongs, such as its project. Stands at the end of the row.
+    pub detail: String,
+    /// Kind to show before the label, if this row uses an icon.
+    pub kind: Option<RowKind>,
+    /// Emphasis of the row.
+    pub tone: Tone,
+}
+
+/// A command that a [`ChooserModel`] offers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChooserCommand {
+    /// Text on its button.
+    pub label: String,
+    /// Runs without arguments. If it can be on and off, the button shows which.
+    pub command: CommandId,
+}
+
+/// A list over the window that is narrowed by typing. Only for views at
+/// [`crate::ViewLocation::Dialog`].
+///
+/// The list opens without any text. What is typed is reported as
+/// [`ViewEvent::FilterChanged`]. A row that is clicked, or highlighted when
+/// Enter is pressed, is reported as [`ViewEvent::RowActivate`]. If Enter is
+/// pressed while there is no row or the rows are not up to date, the typed text
+/// is reported as [`ViewEvent::InputSubmitted`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ChooserModel {
+    /// Shown while nothing is typed.
+    pub placeholder: String,
+    /// The rows in display order, shared so that they can be compared cheaply.
+    pub rows: Rc<Vec<ChooserRow>>,
+    /// Whether the rows do not answer the typed text yet.
+    pub busy: bool,
+    /// Shown instead of the rows if there are none.
+    pub empty_hint: String,
+    /// One line below the list, such as how much was found.
+    pub summary: String,
+    /// Offered below the list. Their shortcuts work while it is open.
+    pub commands: Vec<ChooserCommand>,
+}
+
 /// What a view or document shows.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ViewContent {
@@ -629,6 +681,8 @@ pub enum ViewContent {
     Properties(PropertyModel),
     /// Changed files, each open for editing beside its old text.
     Review(Rc<crate::review::ReviewModel>),
+    /// A list over the window that is narrowed by typing.
+    Chooser(ChooserModel),
 }
 
 /// One name or change offered at the caret.

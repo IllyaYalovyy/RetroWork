@@ -292,7 +292,7 @@ impl Active {
 
 /// What a symbol is, in the words of the IDE. Servers for Rust report traits as
 /// interfaces and implementations as objects.
-fn name_kind(kind: SymbolKind) -> NameKind {
+pub(crate) fn name_kind(kind: SymbolKind) -> NameKind {
     match kind {
         SymbolKind::MODULE | SymbolKind::NAMESPACE | SymbolKind::PACKAGE => NameKind::Module,
         SymbolKind::STRUCT | SymbolKind::CLASS => NameKind::Struct,

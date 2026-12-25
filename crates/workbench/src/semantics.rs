@@ -61,6 +61,8 @@
 //! | `palette.count`, `palette.empty` | count of matching commands; hint shown when none match |
 //! | `palette.pin`, `palette.hide`, `palette.shortcut` | buttons of the highlighted palette row |
 //! | `palette.hidden` | button that lists the hidden commands, and leads back |
+//! | `view.<view>.query`, `view.<view>.row.<n>` | search field and rows of a list over the window, such as Find File |
+//! | `view.<view>.summary`, `.empty`, `.command.<command>` | line below such a list, its hint without rows, and its buttons |
 //! | `shortcut.command`, `shortcut.keys`, `shortcut.message` | shortcut dialog: its command, the field that waits for keys, what they do now |
 //! | `shortcut.save`, `shortcut.cancel`, `shortcut.remove`, `shortcut.default` | buttons of the shortcut dialog |
 //! | `doc.shortcut-search`, `doc.shortcut.<entry>` | search field and row of Keyboard Shortcuts; a row's value is the shortcut in each scope |

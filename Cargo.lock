@@ -7433,6 +7433,7 @@ dependencies = [
  "retrowork-projects",
  "ropey",
  "semver",
+ "serde_json",
  "tempfile",
 ]
 

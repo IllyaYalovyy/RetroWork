@@ -77,6 +77,7 @@ impl Workbench {
             ViewContent::Source(_) | ViewContent::Review(_) => {
                 self.hint("source", "This content requires a document")
             }
+            ViewContent::Chooser(_) => self.hint(&prefix, "This list opens over the window"),
             ViewContent::Text(model) => self.render_text(prefix, model, window, cx),
             ViewContent::Markdown(model) => self.render_markdown(prefix, target, model, cx),
             ViewContent::Properties(model) => self.render_properties(prefix, model),

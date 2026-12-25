@@ -322,11 +322,11 @@ closed may require a new measurement.
   closed file reopens, a removed one is skipped with a message and places are
   clamped to the current text. The history holds 50 places each way for the
   session only. See [Back and forward navigation](#back-and-forward-navigation).
-- File finding is the File Finder module (`plugins/file-finder`). Ctrl+P opens
-  Find File, a fuzzy search across every open project; see
-  [File Finder plugin](#file-finder-plugin). What is typed replaces the last
-  search. Enter opens the selected match of the typed text, also when it is
-  pressed before the matches are listed.
+- File finding is the File Finder module (`plugins/file-finder`). Ctrl+P, or
+  Go > Find File, opens a list over the window: first the files used last, then
+  the fuzzy matches of what is typed, from every open project. Enter or a click
+  opens a file and closes the list. Enter also works before the matches are
+  listed. See [File Finder plugin](#file-finder-plugin).
 - A jump to a place that is not on screen leaves up to eight lines above it.
 - Rust sources (`.rs`) are highlighted by GPUI Kit's Tree-sitter editor
   integration with the `tree-sitter-rust` grammar. The editor module names the
@@ -484,8 +484,8 @@ closed may require a new measurement.
   Git checkout ownership includes shared modules outside the package
   directory. When reload makes a local dependency a workspace member, its
   existing tab keeps its draft and becomes editable if the file is writable.
-  Find File excludes dependency sources until you choose **Tools > Include
-  Dependency Sources**. Opening a result still uses a read-only tab.
+  Find File excludes dependency sources until you turn on **Dependencies**
+  below its list. Opening a result still uses a read-only tab.
   Cache protection also covers workspace-relative Cargo homes before dependency
   resolution. Clean dependency tabs follow disk changes.
 
@@ -507,8 +507,8 @@ closed may require a new measurement.
   span labels, notes, help, suggestions and Cargo's complete compiler text. The Go menu offers Definition,
   Declaration, Type Definition, Implementations, Call Hierarchy, References,
   and Document Symbols. Call Hierarchy lists direct incoming and outgoing
-  calls. Ctrl+T opens a live symbol search in Navigation for the workspace
-  of the active source. Click a match or press Enter to jump. Go and Code
+  calls. Ctrl+T opens a list over the window that finds functions, types
+  and other items of the workspace by a part of their name. Go and Code
   actions use the server's advertised capabilities and give a disabled
   reason in menus and the palette. Stale answers and outdated results are
   refused. A successful save in a Cargo workspace with
@@ -1020,14 +1020,26 @@ validated: Nucleo for matching, `ignore` for traversal and ignore rules, and
 `notify` for changes. The decision record is in
 [decisions](decisions.md#file-finder).
 
+- **The list.** Without any text it shows the files that were in front last,
+  without the one that is in front now, so Ctrl+P and Enter go back and forth
+  between two files. They are remembered across restarts. Typed text
+  is matched against project and path; among equally good matches the file used
+  last comes first. The matching letters are marked, the folder follows the
+  name, and the project stands at the end while several are open.
+- **Places.** `reader.rs:42` or `reader:42:7` opens the match at that line and
+  column. A location pasted from a compiler message or a log, such as
+  `--> src/reader.rs:42:7`, works too, also with an absolute path.
 - **Project context.** The Projects module gained `ProjectWorkspace::open_projects`,
   which lists every open project with its root and declared generated paths.
   The finder reads that list on each render, so a closed project's files leave
   the results and cannot be opened.
-- **Generated sources.** A project declares them with `generated` logical roots
-  in `.retrowork/project.toml` (new `Generated Sources` group). They are hidden
-  until Include Generated Sources is on, then shown dimmed as Generated. A
-  directory name alone never makes a file generated.
+- **Generated sources and dependencies.** A project declares generated files
+  with `generated` logical roots in `.retrowork/project.toml` (new `Generated
+  Sources` group). They are hidden until **Generated** below the list is on,
+  then shown dimmed. A directory name alone never makes a file generated.
+  **Dependencies** adds the sources of the packages in use. **Refresh** reads
+  the projects again. The shortcuts of these buttons work while the list is
+  open.
 - **Incremental index.** A project is read once; opening another reads only
   that one. Changes (not file accesses) are coalesced and reduce to the changed paths, which are
   read again through the same ignore-aware traversal, without listing

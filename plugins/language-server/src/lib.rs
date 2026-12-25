@@ -25,10 +25,10 @@
 //!
 //! The Editor module's **Go** menu asks about the cursor's definition,
 //! declaration, type, implementations, calls and references, and lists the
-//! document's symbols. **Go to Symbol in Workspace** (Ctrl+T) searches the
-//! workspace of the active source as the user types in **Navigation**.
-//! Results open through the Editor module. The server advertises which
-//! commands are available.
+//! document's symbols in **Navigation**. **Go to Symbol** (Ctrl+T) opens a list
+//! that finds the items of the workspace while a name is typed. Results open
+//! through the Editor module. The server advertises which commands are
+//! available.
 //!
 //! **Documentation**, a pane on the right, explains the code at the caret: what
 //! it is, what its documentation says and which parameter a call expects next.
@@ -112,6 +112,8 @@ pub const VIEW_SERVERS: &str = "language-server.servers";
 
 /// Id of the Navigation view in the bottom dock, which lists search results.
 pub const VIEW_LOCATIONS: &str = "language-server.locations";
+/// View id of the list that finds a symbol by its name.
+pub const VIEW_SYMBOLS: &str = "language-server.symbols";
 
 pub use retrowork_editor::MENU_GO;
 
@@ -130,7 +132,7 @@ pub const COMMAND_IMPLEMENTATIONS: &str = "language-server.implementations";
 /// Lists callers and callees of the callable at the cursor.
 pub const COMMAND_CALL_HIERARCHY: &str = "language-server.call-hierarchy";
 
-/// Focuses the workspace symbol search in Navigation.
+/// Opens the list that finds a symbol of the workspace by its name.
 pub const COMMAND_WORKSPACE_SYMBOLS: &str = "language-server.workspace-symbols";
 
 /// Lists the references to the symbol at the cursor (Go > Find References).
@@ -436,6 +438,13 @@ fn activate_navigation(
         Rc::new(LocationsView(Rc::clone(&navigation))),
     )?;
     cx.view_on_demand(&ViewId::literal(VIEW_LOCATIONS))?;
+    cx.view(
+        ViewId::literal(VIEW_SYMBOLS),
+        "Go to Symbol",
+        ViewLocation::Dialog,
+        0,
+        Rc::new(navigation::SymbolsView(Rc::clone(&navigation))),
+    )?;
     let commands = [
         (
             Query::Definition,

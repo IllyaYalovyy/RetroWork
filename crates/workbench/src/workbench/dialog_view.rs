@@ -14,6 +14,9 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(ViewContent::Chooser(_)) = self.platform.view_content(&view) {
+            return self.show_chooser(view, window, cx);
+        }
         let title = (self.platform.contributions().view(&view))
             .map_or_else(|| view.to_string(), |spec| spec.title.clone());
         self.dialog_open = true;

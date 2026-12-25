@@ -5,6 +5,7 @@
 //! GPUI's hit testing and key dispatch, is turned into a platform command or a
 //! [`ViewEvent`], and the next frame draws whatever the platform then reports.
 
+mod chooser;
 mod completion;
 mod confirm;
 mod context_menu;
@@ -184,6 +185,7 @@ pub struct Workbench {
     keymap: Rc<Keymap>,
     palette_choices: Rc<PaletteChoices>,
     palette: Option<palette::OpenPalette>,
+    chooser: Option<chooser::OpenChooser>,
     shortcut_dialog: Option<shortcut_dialog::ShortcutDialog>,
     focus: FocusHandle,
     active_document: Option<retrowork_platform::DocumentId>,
@@ -359,6 +361,7 @@ impl Workbench {
                         .record("ui.key_down", chord_text(&event.keystroke));
                     this.source_choice_key(&event.keystroke, window, cx);
                     this.palette_key(&event.keystroke, window, cx);
+                    this.chooser_key(&event.keystroke, window, cx);
                     this.shortcut_key(&event.keystroke, window, cx);
                 });
             }
@@ -417,6 +420,7 @@ impl Workbench {
             keymap,
             palette_choices,
             palette: None,
+            chooser: None,
             shortcut_dialog: None,
             focus,
             focus_requested_frame: None,
@@ -543,6 +547,7 @@ impl Workbench {
         let accepted = self.platform.view_event(target, event).is_ok();
         if dialog
             && self.dialog_open
+            && self.chooser.is_none()
             && self
                 .platform
                 .shell()
@@ -792,6 +797,10 @@ impl Workbench {
         self.apply_theme(Some(window), cx);
         self.keymap.reload(&self.platform, cx);
         if self.dialog_open {
+            let shown = self.platform.shell().active_view(ViewLocation::Dialog);
+            if self.chooser.is_some() && shown.is_none() {
+                self.close_chooser(window, cx);
+            }
             cx.notify();
             return;
         }

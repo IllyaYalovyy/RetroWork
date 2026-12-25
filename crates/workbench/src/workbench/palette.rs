@@ -70,8 +70,27 @@ impl Workbench {
     /// Opens the palette over the window with an empty query and the keyboard
     /// in its search field.
     pub(super) fn show_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // An open menu took the keyboard from what had it before; the
-        // palette returns it there.
+        self.leave_menus(window, cx);
+        let scope = Scope::focused(window);
+        let state = self.open_list(
+            DIALOG,
+            Self::render_palette,
+            |this, window, cx| this.close_palette(Next::Nothing, window, cx),
+            window,
+            cx,
+        );
+        self.palette = Some(OpenPalette {
+            state,
+            scope,
+            hidden: false,
+            groups: Rc::default(),
+        });
+    }
+
+    /// Closes open menus and gives the keyboard back to what had it before
+    /// them, so that a list over the window can return it there.
+    pub(super) fn leave_menus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_menu = None;
         if let Some(shown) = self.context_menu.take() {
             (self.platform.shell_mut().trace_mut()).record("context_menu.closed", shown.id);
             self.return_focus = Some(shown.previous);
@@ -79,21 +98,28 @@ impl Workbench {
         if let Some(previous) = self.return_focus.take() {
             previous.focus(window, cx);
         }
+    }
+
+    /// Opens a list below a search field over the window and gives the field
+    /// the keyboard. `render` draws both, and `dismiss` closes them after a
+    /// click outside.
+    pub(super) fn open_list(
+        &mut self,
+        name: &str,
+        render: fn(&mut Self, &mut Window, &mut Context<Self>) -> Option<AnyElement>,
+        dismiss: fn(&mut Self, &mut Window, &mut Context<Self>),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<CommandState> {
         self.dialog_open = true;
-        (self.platform.shell_mut().trace_mut()).record("dialog.opened", DIALOG);
+        (self.platform.shell_mut().trace_mut()).record("dialog.opened", name);
         let state = cx.new(|cx| CommandState::new(window, cx));
-        self.palette = Some(OpenPalette {
-            state: state.clone(),
-            scope: Scope::focused(window),
-            hidden: false,
-            groups: Rc::default(),
-        });
         let owner = cx.weak_entity();
         let frame = Rc::clone(&self.frame);
         let automation = self.automation_enabled;
         let choices = Rc::clone(&self.palette_choices);
         window.open_dialog(cx, move |dialog, window, cx| {
-            let palette = owner.update(cx, |this, cx| this.render_palette(window, cx));
+            let list = owner.update(cx, |this, cx| render(this, window, cx));
             let dismissed = owner.clone();
             let (width, _, top) = choices.bounds(window.viewport_size().height);
             dialog
@@ -104,20 +130,19 @@ impl Workbench {
                 .margin_top(top)
                 .entrance(DialogEntrance::None)
                 .close_button(false)
-                .children(palette.ok().flatten())
+                .children(list.ok().flatten())
                 .when(automation, |dialog| {
                     dialog.child(crate::semantics::frame_marker(&frame))
                 })
                 .on_ok(|_, _, _| false)
-                // A click outside the palette.
+                // A click outside.
                 .on_cancel(move |_, window, cx| {
-                    let _ = dismissed.update(cx, |this, cx| {
-                        this.close_palette(Next::Nothing, window, cx);
-                    });
+                    let _ = dismissed.update(cx, |this, cx| dismiss(this, window, cx));
                     false
                 })
         });
         state.update(cx, |state, cx| state.focus(window, cx));
+        state
     }
 
     /// The entries the palette lists for `query`, how many there are without
@@ -598,7 +623,7 @@ pub(super) fn marked(name: &str, letters: &[usize]) -> gpui::StyledText {
 }
 
 /// How a shortcut of the palette is shown.
-fn key_text(key: &str) -> String {
+pub(super) fn key_text(key: &str) -> String {
     KeyChord::outside_text(key).map_or_else(|_| key.to_owned(), |key| key.display())
 }
 

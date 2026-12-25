@@ -9,11 +9,12 @@
 use crate::catalog::{Candidate, Catalog, Limits, Roots, concerns_a_project};
 use notify::{Event, EventKind, RecommendedWatcher};
 use nucleo::{
-    Nucleo,
+    Matcher, Nucleo,
     pattern::{CaseMatching, Normalization},
 };
 use retrowork_projects::OpenProject;
 use std::{
+    cmp::Reverse,
     collections::BTreeSet,
     path::PathBuf,
     sync::{
@@ -37,14 +38,24 @@ const MATCH_POLL: Duration = Duration::from_millis(16);
 /// Most changed paths remembered; more mean a full rescan.
 const MAX_CHANGED_PATHS: usize = 10_000;
 
-/// The latest completed query. While `busy`, nothing else is meaningful and
-/// no candidate may be opened.
+/// A file that matches a query.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Found {
+    pub file: Candidate,
+    /// Which characters of its path match, in order. Higher positions belong to
+    /// the name of its project, which follows the path after a space.
+    pub letters: Vec<usize>,
+}
+
+/// The latest completed query. While `busy`, nothing else is meaningful.
 #[derive(Debug, Default)]
 pub(crate) struct Results {
-    pub files: Vec<Candidate>,
+    pub files: Vec<Found>,
     pub total: u32,
     pub matched: u32,
     pub busy: bool,
+    /// Whether these are the files used last, because nothing is searched for.
+    pub recent: bool,
     pub truncated: bool,
     pub errors: Vec<String>,
 }
@@ -54,6 +65,8 @@ struct Request {
     projects: Vec<OpenProject>,
     include_generated: bool,
     query: String,
+    /// The files used before, the last one first.
+    recent: Arc<[PathBuf]>,
     /// Counts requests to read every project again.
     rescans: u64,
 }
@@ -247,13 +260,25 @@ impl Finder {
 
     /// Sets the fuzzy pattern; smart case applies. Superseded queries are skipped.
     pub fn query(&self, text: &str) {
-        let text: String = text.chars().take(MAX_QUERY).collect();
+        self.search(text.chars().take(MAX_QUERY).collect(), None);
+    }
+
+    /// Clears the pattern. The answer then holds the files of `recent` that
+    /// still exist, or all files if there are none. In later answers they come
+    /// before the files that match as well as they do.
+    pub fn start_over(&self, recent: Vec<PathBuf>) {
+        self.search(String::new(), Some(recent.into()));
+    }
+
+    fn search(&self, query: String, recent: Option<Arc<[PathBuf]>>) {
         {
             let mut request = lock(&self.shared.request);
-            if request.query == text {
+            let recent = recent.unwrap_or_else(|| request.recent.clone());
+            if request.query == query && request.recent == recent {
                 return;
             }
-            request.query = text;
+            request.query = query;
+            request.recent = recent;
             self.shared.revision.fetch_add(1, Ordering::AcqRel);
         }
         let _ = self.wake.try_send(());
@@ -271,11 +296,6 @@ impl Finder {
                 ..Results::default()
             })
         }
-    }
-
-    /// Whether `candidate` is among the latest completed results.
-    pub fn contains(&self, candidate: &Candidate) -> bool {
-        self.poll().files.contains(candidate)
     }
 }
 
@@ -327,6 +347,7 @@ impl Worker {
             None
         };
         let mut catalog = Catalog::new(self.limits, matcher, watcher, shared.roots.clone());
+        let mut marker = Matcher::new(nucleo::Config::DEFAULT.match_paths());
         if let Some(notice) = notice {
             catalog.note(notice);
         }
@@ -359,6 +380,7 @@ impl Worker {
                     projects: request.projects.clone(),
                     include_generated: request.include_generated,
                     query: request.query.clone(),
+                    recent: request.recent.clone(),
                     rescans: request.rescans,
                 };
                 (
@@ -420,30 +442,60 @@ impl Worker {
             // must not make the UI draw again.
             let published = lock(&shared.result).0 == revision;
             if !pending && !published && revision == shared.revision.load(Ordering::Acquire) {
-                let results = self.results(&mut catalog);
+                let results = results(&mut catalog, &request.recent, &mut marker);
                 *lock(&shared.result) = (revision, Arc::new(results));
                 (self.changed)();
             }
         }
     }
+}
 
-    fn results(&self, catalog: &mut Catalog) -> Results {
-        let truncated = catalog.truncated();
-        let errors = catalog.errors();
-        let snapshot = catalog.matcher().snapshot();
-        let matched = snapshot.matched_item_count();
-        Results {
-            files: snapshot
-                .matched_items(..matched.min(RESULT_LIMIT as u32))
-                .map(|item| item.data.clone())
-                .collect(),
-            total: snapshot.item_count(),
-            matched,
-            busy: false,
-            truncated,
-            errors,
-        }
+/// What the matcher found. `marker` finds the letters that match. Of equally
+/// good matches the files used last come first, then those with short paths.
+fn results(catalog: &mut Catalog, recent: &[PathBuf], marker: &mut Matcher) -> Results {
+    let recent: Vec<_> = (recent.iter())
+        .filter_map(|path| catalog.file(path))
+        .collect();
+    let mut results = Results {
+        truncated: catalog.truncated(),
+        errors: catalog.errors(),
+        ..Results::default()
+    };
+    let snapshot = catalog.matcher().snapshot();
+    results.total = snapshot.item_count();
+    let pattern = snapshot.pattern().column_pattern(0);
+    if pattern.atoms.is_empty() && !recent.is_empty() {
+        results.recent = true;
+        results.matched = recent.len() as u32;
+        let found = recent.into_iter().map(|file| Found {
+            file,
+            letters: Vec::new(),
+        });
+        results.files = found.collect();
+        return results;
     }
+    results.matched = snapshot.matched_item_count();
+    let mut found: Vec<_> = snapshot
+        .matched_items(..results.matched.min(RESULT_LIMIT as u32))
+        .map(|item| {
+            let mut letters = Vec::new();
+            let score = pattern.indices(item.matcher_columns[0].slice(..), marker, &mut letters);
+            letters.sort_unstable();
+            letters.dedup();
+            let used = recent.iter().position(|file| file == item.data);
+            let found = Found {
+                file: item.data.clone(),
+                letters: letters.into_iter().map(|letter| letter as usize).collect(),
+            };
+            ((Reverse(score), used.unwrap_or(usize::MAX)), found)
+        })
+        .collect();
+    found.sort_by_cached_key(|(rank, Found { file, .. })| {
+        let length = file.relative.as_os_str().len();
+        (*rank, length, file.relative.clone(), file.project.clone())
+    });
+    results.files = found.into_iter().map(|(_, found)| found).collect();
+    results
 }
 
 #[cfg(test)]
@@ -760,13 +812,37 @@ mod tests {
             finder.query(query);
         }
         let results = wait(&finder, |r| r.matched == 1);
-        assert_eq!(results.files[0].relative, Path::new("file499.rs"));
+        assert_eq!(results.files[0].file.relative, Path::new("file499.rs"));
         finder.query(&"x".repeat(5000));
         assert_eq!(
             lock(&finder.shared.request).query.chars().count(),
             MAX_QUERY
         );
         wait(&finder, |r| r.matched == 0);
+    }
+
+    #[test]
+    fn files_used_before_come_first() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path().canonicalize().unwrap();
+        for name in ["a/lib.rs", "b/lib.rs", "c/lib.rs", "library/x.rs"] {
+            write(&root, name);
+        }
+        let finder = finder(Limits::default(), false);
+        finder.set_projects(vec![project(&root, "alpha")], false);
+        let paths = |condition: fn(&Results) -> bool| -> Vec<String> {
+            let results = wait(&finder, condition);
+            let path = |found: &Found| found.file.relative.display().to_string();
+            results.files.iter().map(path).collect()
+        };
+        finder.start_over(vec![root.join("c/lib.rs"), root.join("gone.rs")]);
+        assert_eq!(paths(|results| results.recent), ["c/lib.rs"]);
+        finder.query("lib.rs");
+        let found = paths(|results| !results.recent);
+        assert_eq!(found[..3], ["c/lib.rs", "a/lib.rs", "b/lib.rs"]);
+        assert_eq!(finder.poll().files[0].letters, [2, 3, 4, 5, 6, 7]);
+        finder.start_over(Vec::new());
+        assert_eq!(paths(|results| !results.recent).len(), 4);
     }
 
     #[test]
@@ -777,10 +853,9 @@ mod tests {
         finder.query("file");
         for _ in 0..30 {
             finder.set_projects(vec![project(root.path(), "alpha")], false);
-            let found = wait(&finder, |r| r.matched == 1).files[0].clone();
-            assert!(finder.contains(&found));
+            wait(&finder, |r| r.matched == 1);
             finder.set_projects(vec![], false);
-            assert!(!finder.contains(&found));
+            assert!(finder.poll().files.is_empty());
             wait(&finder, |r| r.total == 0);
         }
     }
@@ -842,7 +917,7 @@ mod tests {
             results
                 .files
                 .iter()
-                .any(|file| file.relative == Path::new("crates/platform/src/lib.rs"))
+                .any(|found| found.file.relative == Path::new("crates/platform/src/lib.rs"))
         );
         assert!(!results.truncated);
         assert!(results.errors.is_empty(), "{:?}", results.errors);

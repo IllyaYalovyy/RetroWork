@@ -408,6 +408,15 @@ requests behave as from a menu. The trace shows `dialog.opened palette`,
 `ui.activate palette.item.<entry>`, `dialog.closed palette` and, for a refused
 entry, `palette.refused`.
 
+A module offers a list of the same kind with a view at `ViewLocation::Dialog`
+whose content is a `ChooserModel`; Find File is one. The module matches and
+ranks the rows. The workbench (`workbench/chooser.rs`) draws them, reports
+typed text as `ViewEvent::FilterChanged` and the chosen row as
+`ViewEvent::RowActivate`, and closes the list when the module calls
+`Shell::close_dialog`. While the rows do not answer the typed text yet, Enter
+sends the text itself as `ViewEvent::InputSubmitted`, so that nothing is opened
+that the user has not asked for.
+
 What the user decides about the palette is in `palette_choices.rs`: settings for
 its size and place, and the pinned, hidden and recent commands, which the
 workbench module saves with the session next to the look of the toolbar. An
@@ -1595,11 +1604,13 @@ symbols and keeps all branches expanded. Legacy flat replies stay flat.
 An unserved document or a server without document symbol support shows an
 empty state with the reason.
 
-Workspace symbol search shows a table filter in Navigation. Each nonblank
-query uses `workspace/symbol` on the server of the source that opened the
-filter. Typing clears the previous rows and cancels their outstanding
-request or file work. Workspace symbols with file locations are capped at
-1000 rows. The client does not advertise lazy location resolution.
+Go to Symbol is a `Chooser` over the window (`navigation/symbol_search.rs`).
+Each nonblank text uses `workspace/symbol` on the server of the source in front,
+or of another open source if that one has none. Typing cancels the outstanding
+request or file work; the previous rows stay until the new ones come. The server
+returns matches in no useful order, so the plugin ranks them by how well their
+name matches and lists a place once. At most 1000 symbols with file locations
+are used. The client does not advertise lazy location resolution.
 Call hierarchy uses `textDocument/prepareCallHierarchy` and requests both
 incoming and outgoing calls for up to eight prepared items, one request at
 a time. It publishes both directions together, up to 500 peers each, and

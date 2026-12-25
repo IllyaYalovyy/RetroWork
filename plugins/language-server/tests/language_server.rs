@@ -20,14 +20,14 @@ use retrowork_language_server::{
     COMMAND_SYMBOLS, COMMAND_TYPE_DEFINITION, COMMAND_UNDO_EDIT, COMMAND_WORKSPACE_SYMBOLS,
     LanguageServerModule, LanguageServers, MAX_DIAGNOSTICS, MAX_PENDING_REQUESTS, MAX_RESULTS,
     RequestError, RequestHandle, ServerSpec, ServerState, VIEW_ASSIST, VIEW_DOCUMENTATION,
-    VIEW_LOCATIONS, VIEW_SERVERS, WorkspaceRoot,
+    VIEW_LOCATIONS, VIEW_SERVERS, VIEW_SYMBOLS, WorkspaceRoot,
 };
 use retrowork_platform::workspace_edit::PreviewDecision;
 use retrowork_platform::{
-    ActivationContext, ActivationError, CommandId, Dependency, DesktopRequest, DocumentId,
-    DocumentKind, FocusTarget, MenuId, Module, ModuleManifest, NameKind, Platform, RowKind,
-    SourceChoiceEvent, StatusProgress, TableModel, TextPoint, ViewContent, ViewEvent, ViewId,
-    ViewLocation, ViewTarget,
+    ActivationContext, ActivationError, ChooserModel, CommandId, Dependency, DesktopRequest,
+    DocumentId, DocumentKind, FocusTarget, MenuId, Module, ModuleManifest, NameKind, Platform,
+    RowKind, SourceChoiceEvent, StatusProgress, TableModel, TextPoint, ViewContent, ViewEvent,
+    ViewId, ViewLocation, ViewTarget,
     document_session::{DiagnosticDetails, DocumentSession, RelatedInformation, SourceEvent},
     task::Cancellation,
 };
@@ -2317,14 +2317,18 @@ fn platform_with_flags(project: &Project, flags: &[String]) -> Platform {
     project.platform(&flags)
 }
 
-/// Sends text typed into the Navigation filter.
-fn symbol_filter(platform: &mut Platform, text: &str) {
+/// What happens in the list of symbols.
+fn symbol_event(platform: &mut Platform, event: ViewEvent) {
     platform
-        .view_event(
-            &ViewTarget::View(ViewId::literal(VIEW_LOCATIONS)),
-            ViewEvent::FilterChanged(text.into()),
-        )
+        .view_event(&ViewTarget::View(ViewId::literal(VIEW_SYMBOLS)), event)
         .unwrap();
+}
+
+fn symbol_list(platform: &Platform) -> ChooserModel {
+    match platform.view_content(&ViewId::literal(VIEW_SYMBOLS)) {
+        Some(ViewContent::Chooser(list)) => list,
+        other => panic!("not a list: {other:?}"),
+    }
 }
 
 #[test]
@@ -2604,37 +2608,33 @@ fn call_hierarchy_does_not_treat_a_full_direction_as_an_empty_reply() {
 }
 
 #[test]
-fn workspace_symbols_cancel_the_previous_query_and_cap_locations_before_opening() {
+fn a_symbol_is_found_by_the_newest_text_and_opens_from_the_list() {
     let project = Project::new();
     let relay = project.file("relay.fake");
     fs::write(&relay, "relay").unwrap();
-    let symbol = json!({
-        "name": "symbol", "kind": 12,
-        "location": {"uri": project.uri("main.fake"), "range": range(0, 2)}
-    });
-    let mut symbols = vec![symbol; MAX_RESULTS + 1];
-    symbols.insert(
-        0,
-        json!({
-            "name": "unresolved", "kind": 12, "location": {"uri": project.uri("main.fake")}
-        }),
-    );
-    let answers = json!({"workspace/symbol": symbols});
+    let main = project.uri("main.fake");
+    let answers = json!({"workspace/symbol": [
+        { "name": "unresolved", "kind": 12, "location": { "uri": main } },
+        { "name": "my_symbol", "kind": 23, "location": { "uri": main, "range": range(0, 1) } },
+        {
+            "name": "symbol", "kind": 12, "containerName": "shapes",
+            "location": { "uri": main, "range": range(0, 2) }
+        },
+        { "name": "symbol", "kind": 12, "location": { "uri": main, "range": range(0, 2) } },
+    ]});
     let mut flags = answering(&project, &answers);
     flags.push("--defer-answers".into());
     let mut platform = platform_with_flags(&project, &flags);
     let id = open_ready(&mut platform, &project);
-    let view = ViewId::literal(VIEW_LOCATIONS);
-    platform
-        .execute(&CommandId::literal(COMMAND_WORKSPACE_SYMBOLS), None)
-        .unwrap();
-    assert_eq!(
-        platform.shell_mut().take_focus_request(),
-        Some(FocusTarget::ViewInput(view.clone()))
-    );
-    symbol_filter(&mut platform, "sym");
-    symbol_filter(&mut platform, "symbol");
-    assert!(locations(&platform).rows.is_empty());
+    execute(&mut platform, COMMAND_WORKSPACE_SYMBOLS);
+    let dialog = |platform: &Platform| {
+        (platform.shell().active_view(ViewLocation::Dialog)).map(|view| view.to_string())
+    };
+    assert_eq!(dialog(&platform).as_deref(), Some(VIEW_SYMBOLS));
+    for text in ["sym", "symbol"] {
+        symbol_event(&mut platform, ViewEvent::FilterChanged(text.into()));
+    }
+    assert!(symbol_list(&platform).busy);
     settle_log(&mut platform, &project, "both workspace requests", |log| {
         log.iter()
             .filter(|item| item["method"] == "workspace/symbol")
@@ -2650,34 +2650,30 @@ fn workspace_symbols_cancel_the_previous_query_and_cap_locations_before_opening(
     );
     // Opening a second source flushes both fake replies, including the cancelled one.
     open(&mut platform, &relay);
-    settle(
-        &mut platform,
-        "only the current query is shown",
-        |platform| {
-            locations(platform).summary == format!("{MAX_RESULTS} symbols matching `symbol`")
-        },
-    );
-    assert_eq!(locations(&platform).rows.len(), MAX_RESULTS);
+    settle(&mut platform, "the newest text is answered", |platform| {
+        !symbol_list(platform).busy
+    });
+    let list = symbol_list(&platform);
+    assert_eq!(list.summary, "2 symbols matching `symbol`");
+    let rows: Vec<_> = (list.rows.iter())
+        .map(|row| (&*row.label, &*row.note, &*row.detail, row.letters.len()))
+        .collect();
     assert_eq!(
-        rows(&locations(&platform))[0],
-        "symbol | Function | main.fake:1:3"
+        rows,
+        [
+            ("symbol", "shapes", "main.fake:1", 6),
+            ("my_symbol", "", "main.fake:1", 6)
+        ]
     );
-    platform
-        .view_event(
-            &ViewTarget::View(view),
-            ViewEvent::InputSubmitted("symbol".into()),
-        )
-        .unwrap();
+    symbol_event(&mut platform, ViewEvent::RowActivate(0));
+    assert_eq!(dialog(&platform), None);
     assert_eq!(platform.shell().active_document().unwrap().id, id);
     assert_eq!(revealed(&platform, id), Some(TextPoint::new(1, 3)));
-    edit(&mut platform, id, "changed");
-    assert!(
-        select_location(&mut platform, 0)
-            .unwrap_err()
-            .contains("outdated")
-    );
-    symbol_filter(&mut platform, " ");
-    assert!(locations(&platform).rows.is_empty());
+
+    // Without a name nothing is asked.
+    execute(&mut platform, COMMAND_WORKSPACE_SYMBOLS);
+    symbol_event(&mut platform, ViewEvent::FilterChanged(" ".into()));
+    assert!(symbol_list(&platform).rows.is_empty());
     assert_eq!(project.received_of("workspace/symbol").len(), 2);
 }
 
@@ -2727,18 +2723,11 @@ fn a_retained_caller_can_open_after_a_single_definition_jump() {
 }
 
 #[test]
-fn queued_workspace_and_call_jumps_recheck_the_search_after_the_target_loads() {
-    for command in [COMMAND_WORKSPACE_SYMBOLS, COMMAND_CALL_HIERARCHY] {
+fn a_queued_jump_rechecks_the_search_after_the_target_loads() {
+    {
         let project = Project::new();
         let caller = closed_caller(&project);
         let answers = json!({
-            "workspace/symbol": [{
-                "name": "symbol", "kind": 12,
-                "location": {"uri": project.uri("lib.fake"), "range": range(1, 2)}
-            }, {
-                "name": "open", "kind": 12,
-                "location": {"uri": project.uri("main.fake"), "range": range(0, 1)}
-            }],
             "textDocument/prepareCallHierarchy": [call_item(&project, "one", 0)],
             "callHierarchy/incomingCalls": [
                 { "from": caller, "fromRanges": [range(1, 2)] },
@@ -2750,10 +2739,7 @@ fn queued_workspace_and_call_jumps_recheck_the_search_after_the_target_loads() {
         let origin = open_ready(&mut platform, &project);
         let search = |platform: &mut Platform| {
             platform.activate_document(origin);
-            execute(platform, command);
-            if command == COMMAND_WORKSPACE_SYMBOLS {
-                symbol_filter(platform, "symbol");
-            }
+            execute(platform, COMMAND_CALL_HIERARCHY);
             settle(platform, "the closed-file result is listed", |platform| {
                 let table = locations(platform);
                 platform.shell().status() == table.summary
@@ -2779,15 +2765,10 @@ fn queued_workspace_and_call_jumps_recheck_the_search_after_the_target_loads() {
         let target = load_target(&mut platform);
         edit(&mut platform, origin, "changed");
         assert!(platform.pump() > 0);
-        assert_eq!(revealed(&platform, target), None, "{command}");
-        let title = if command == COMMAND_WORKSPACE_SYMBOLS {
-            "Go to Symbol in Workspace"
-        } else {
-            "Show Call Hierarchy"
-        };
+        assert_eq!(revealed(&platform, target), None);
         assert_eq!(
             platform.shell().status(),
-            format!("The search is outdated. Run {title} again.")
+            "The search is outdated. Run Show Call Hierarchy again."
         );
         platform.close_document(target);
 
@@ -2796,7 +2777,7 @@ fn queued_workspace_and_call_jumps_recheck_the_search_after_the_target_loads() {
         platform.activate_document(origin);
         execute(&mut platform, COMMAND_WORKSPACE_SYMBOLS);
         assert!(platform.pump() > 0);
-        assert_eq!(revealed(&platform, target), None, "superseded {command}");
+        assert_eq!(revealed(&platform, target), None, "superseded");
         platform.close_document(target);
 
         search(&mut platform);
@@ -2807,11 +2788,7 @@ fn queued_workspace_and_call_jumps_recheck_the_search_after_the_target_loads() {
         assert!(platform.pump() > 0);
         assert_eq!(platform.shell().active_document().unwrap().id, origin);
         assert_eq!(revealed(&platform, origin), second_point);
-        assert_eq!(
-            revealed(&platform, target),
-            None,
-            "superseded row for {command}"
-        );
+        assert_eq!(revealed(&platform, target), None, "superseded row");
         platform.close_document(target);
 
         search(&mut platform);

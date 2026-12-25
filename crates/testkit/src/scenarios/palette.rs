@@ -196,10 +196,9 @@ fn refuse_unavailable_command(ui: &mut Ui<'_>) -> Outcome {
     refuse_commands_without_their_tab(ui)
 }
 
-/// Checks matching disabled reasons in the menu and palette while a source is active.
+/// Checks matching disabled reasons in the menu and palette without an open log.
 fn refuse_commands_without_their_tab(ui: &mut Ui<'_>) -> Outcome {
     const NO_LOG: &str = "no log is open; select one in Sources first";
-    const NO_FINDER: &str = "Switch to Find File first";
     for (menu, item, command, query, path, chord, reason) in [
         (
             "filters",
@@ -219,31 +218,10 @@ fn refuse_commands_without_their_tab(ui: &mut Ui<'_>) -> Outcome {
             "F5",
             NO_LOG,
         ),
-        (
-            "tools",
-            "open-selected-file",
-            "finder.open",
-            "open selected file",
-            "Tools › Open Selected File",
-            "Ctrl+Enter",
-            NO_FINDER,
-        ),
-        (
-            "tools",
-            "next-result",
-            "finder.next",
-            "next result",
-            "Tools › Next Result",
-            "Alt+Down",
-            NO_FINDER,
-        ),
     ] {
         let row = format!("menu.{menu}.{item}");
         ui.click(&format!("menu.{menu}"))?;
         expect_disabled_reason(ui, &row, reason)?;
-        if command == "finder.next" {
-            ui.checkpoint("unavailable-finder-menu")?;
-        }
         ui.press("escape")?;
         ui.expect_absent(&row)?;
         ui.click("doc.source")?;
