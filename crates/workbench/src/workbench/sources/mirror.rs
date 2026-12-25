@@ -59,28 +59,13 @@ impl SourceEditor {
     /// laid out.
     pub(super) fn shows_caret(&self, cx: &App) -> bool {
         let state = self.input.read(cx);
-        let (Some(text), Some(height)) = (state.text_bounds(), state.line_height()) else {
-            return false;
-        };
-        let height = f64::from(f32::from(height));
-        let top = caret_row(state) as f64 * height + state.scroll_y_f64();
-        (0. ..=f64::from(f32::from(text.size.height)) - height).contains(&top)
+        caret_in_view(state, state.scroll_y_f64())
     }
 
-    /// Scrolls to the caret when the editor is next laid out. Some lines stay
-    /// above it, so that what follows it and what leads to it can be read.
-    /// Text of `font_size` pixels is assumed until the editor was laid out.
+    /// Scrolls to the caret when the editor is next laid out. Text of
+    /// `font_size` pixels is assumed until the editor was laid out.
     pub(super) fn reveal_caret(&mut self, font_size: u32, cx: &mut App) {
-        self.input.update(cx, |state, cx| {
-            let height = f64::from(
-                (state.line_height()).map_or((font_size as f32 * 1.5).round(), f32::from),
-            );
-            let third = (state.text_bounds())
-                .map(|text| f64::from(f32::from(text.size.height)) / height / 3.);
-            let above = third.map_or(LINES_ABOVE, |third| third.min(LINES_ABOVE));
-            let first = (caret_row(state) as f64 - above.floor()).max(0.);
-            state.set_scroll_y_f64(-first * height, cx);
-        });
+        (self.input).update(cx, |state, cx| scroll_to_caret(state, font_size, cx));
     }
 
     /// Shows `view` in this editor without giving it the keyboard. The scroll
@@ -99,6 +84,34 @@ impl SourceEditor {
 fn caret_row(state: &EditorState) -> usize {
     let line = state.cursor_position().line as usize;
     state.display_map().buffer_line_to_display_row(line)
+}
+
+/// Whether the line with the caret is on the screen once `state` is scrolled to
+/// `y`. No line is until the editor was laid out.
+pub(super) fn caret_in_view(state: &EditorState, y: f64) -> bool {
+    let (Some(text), Some(height)) = (state.text_bounds(), state.line_height()) else {
+        return false;
+    };
+    let height = f64::from(f32::from(height));
+    let top = caret_row(state) as f64 * height + y;
+    (0. ..=f64::from(f32::from(text.size.height)) - height).contains(&top)
+}
+
+/// Scrolls `state` to its caret. Some lines stay above it, so that what follows
+/// it and what leads to it can be read. Text of `font_size` pixels is assumed
+/// until the editor was laid out.
+pub(super) fn scroll_to_caret(
+    state: &mut EditorState,
+    font_size: u32,
+    cx: &mut Context<EditorState>,
+) {
+    let height =
+        f64::from((state.line_height()).map_or((font_size as f32 * 1.5).round(), f32::from));
+    let third =
+        (state.text_bounds()).map(|text| f64::from(f32::from(text.size.height)) / height / 3.);
+    let above = third.map_or(LINES_ABOVE, |third| third.min(LINES_ABOVE));
+    let first = (caret_row(state) as f64 - above.floor()).max(0.);
+    state.set_scroll_y_f64(-first * height, cx);
 }
 
 /// The bytes that a batch of edits replaced in the text before the batch, and
@@ -168,11 +181,12 @@ pub(super) fn mirror_edits(
     mirror.input.update(cx, |state, cx| {
         if matches {
             state.set_selected_range(old, cx);
-            state.replace(after.slice(new).to_string(), window, cx);
+            state.replace(after.slice(new.clone()).to_string(), window, cx);
         } else {
             state.set_value(after.to_string(), window, cx);
         }
     });
+    mirror.semantic.text_replaced(&new, after, cx);
     mirror.show_view(view, cx);
 }
 

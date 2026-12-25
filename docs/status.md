@@ -1135,7 +1135,8 @@ confirmed. Preview is limited to 128 files and uses the same 1,000-match and
 
 - **Code > Format Document** (`Alt+Shift+F`) and **Format Selection** format the
   current editor text with rust-analyzer. Each successful change is one undo
-  step. The cursor follows the returned edits. Rust selection formatting
+  step. The cursor follows the returned edits, and its line stays where it is on
+  the screen. Rust selection formatting
   uses nightly rustfmt. The formatter takes its options from the package's
   `rustfmt.toml` and its Rust edition from Cargo analysis.
 - `editor.format-on-save` defaults to false. When enabled, **Save** and
@@ -1390,12 +1391,13 @@ every loaded source, Replace only for one with an editing session.
 - **Search.** A search without whole-word and regular-expression options is
   the editor component's own: `set_search_query` finds and highlights the
   matches, `next_search_match` and `previous_search_match` step, the session
-  gives the count, and `replace_current_search_match` and
-  `replace_all_search_matches` replace. Whole-word and regular-expression
-  searches are compiled by `retrowork_platform::text_search::Pattern` (the
-  `regex` crate); the bar selects the current match in the editor and changes
-  the text with the editor's `replace` and `replace_all`. In regular-expression
-  mode the replacement expands `$1` and `${name}`.
+  gives the count, and `replace_current_search_match` replaces one match.
+  Whole-word and regular-expression searches are compiled by
+  `retrowork_platform::text_search::Pattern` (the `regex` crate); the bar selects
+  the current match in the editor and changes the text with the editor's
+  `replace`. In regular-expression mode the replacement expands `$1` and
+  `${name}`. Replace All builds the new text in both cases and exchanges the
+  lines that differ.
 - **Editing path.** Both routes edit through the editor, which reports the edit
   to the document like typing: the document becomes modified, and one Replace
   All is one undo step. An invalid regular expression is reported in the bar
@@ -1584,7 +1586,8 @@ typing, and the document becomes modified.
   range of text: `Duplicate` selects the copy below, `MoveUp` and `MoveDown`
   swap the lines with their neighbour and keep the selection on them, and
   `Delete` puts the caret on the same column of the line that takes the place
-  (the line above after the last one). Moving past the first or last line, or
+  (the line above after the last one). An undo also brings back the caret or the
+  selection from before the command. Moving past the first or last line, or
   commenting only blank lines, changes nothing and says why in the status bar.
 - **Toggle Comment.** The token is `//` for Rust, taken from the document's
   language. Lines are commented at their shallowest common indentation, as

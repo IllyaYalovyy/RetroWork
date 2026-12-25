@@ -1119,11 +1119,14 @@ replacement (refusing a Replace or Replace All result over 4 MiB, a check the ba
 makes for the component's own search before it changes the text; a capture is
 not copied past the limit), and read and check `line` or `line:column`. A query with neither
 option is not compiled here: the bar drives the editor component's own search
-session instead (matches, highlights, count, stepping and replacement), and
+session instead (matches, highlights, count, stepping and Replace), and
 leaves its built-in panel off (`searchable(false)`) so the shortcuts reach the
 commands. Replacement always goes through the editor's edit methods, whose edit
 event reaches the document session like typing, so there is no second route
-to the text and undo is the editor's.
+to the text and undo is the editor's. Replace All puts the new text in with
+`workbench/sources/exchange.rs`, as the text of a tool is: one edit covers the
+lines from the first to the last that differ, the caret stays at its text and
+what is on the screen stays in its place.
 
 ### Project content search
 
@@ -1600,9 +1603,11 @@ only semantic colors. A reply must match the synchronized document and
 process before it can publish ranges. The session exposes those ranges only
 for its current revision. Until newer ones come, the editor keeps the colors it
 shows and moves them with the text, so that they do not flicker while the user
-types. They go when the session drops them, which it does when highlighting is
-switched off or the document shows another file. Undo and redo need fresh tokens
-like any other edit.
+types. Text that takes the place of other text has only the syntax colors until
+then; when a tool changes the text, the lines it leaves alone keep theirs. All of
+them go when the session drops them, which it does when highlighting is switched
+off or the document shows another file. Undo and redo need fresh tokens like any
+other edit.
 
 The workbench uses GPUI's text decoration collection to add foreground
 colors to the existing Tree-sitter styles. The live
@@ -1619,8 +1624,8 @@ The Language Servers module sends `textDocument/formatting` or
 `textDocument/rangeFormatting` for the synchronized buffer. It converts the
 selection and received edits with the server's position encoding and reuses
 the language edit range checks. A reply must still match the document's path
-and revision. The editor installs the result through its existing single
-undoable replacement and maps the caret through the edits. rust-analyzer picks
+and revision. The editor installs the result as one undoable edit of the lines
+that differ and maps the caret through the edits. rust-analyzer picks
 the Cargo crate edition and runs rustfmt from the source directory, so the
 project rustfmt configuration applies. Its range formatter requires nightly.
 An explicit organize-imports action kind adds the Code menu item. For a

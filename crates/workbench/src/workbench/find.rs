@@ -9,7 +9,10 @@
 //! editor reports it to the document, which becomes modified, and one
 //! Replace All is one undo step.
 
-use super::{sources::editor_position, *};
+use super::{
+    sources::{editor_position, exchange_all},
+    *,
+};
 use gpui::component::{
     Disableable as _, Selectable as _,
     button::{Button, ButtonVariants as _},
@@ -295,34 +298,31 @@ impl SearchBar {
         cx: &mut App,
     ) {
         let template = self.replacement.read(cx).value().to_string();
+        let state = editor.read(cx);
+        let mut text = state.text().clone();
         let count = if let (true, Some(pattern)) = (self.uses_pattern(), &self.pattern) {
-            let text = editor.read(cx).text().to_string();
-            let Some((changed, count)) = pattern.replace_all(&text, &template, limit) else {
+            let replaced = pattern.replace_all(&text.to_string(), &template, limit);
+            let Some((changed, count)) = replaced else {
                 self.message = too_large("Replace All", limit);
                 return;
             };
-            if count > 0 {
-                editor.update(cx, |editor, cx| editor.replace_all(changed, window, cx));
-            }
+            text = changed.into();
             count
         } else {
-            let state = editor.read(cx);
             let found = state.search_session().matcher.matched_ranges();
             let matched = found.iter().map(|range| range.len()).sum();
-            if !fits_after_replacing(
-                state.text().len(),
-                matched,
-                found.len(),
-                template.len(),
-                limit,
-            ) {
+            if !fits_after_replacing(text.len(), matched, found.len(), template.len(), limit) {
                 self.message = too_large("Replace All", limit);
                 return;
             }
-            editor.update(cx, |editor, cx| {
-                editor.replace_all_search_matches(&template, window, cx)
-            })
+            for range in found.iter().rev() {
+                text.replace(range.clone(), &template);
+            }
+            found.len()
         };
+        if count > 0 {
+            editor.update(cx, |editor, cx| exchange_all(editor, &text, window, cx));
+        }
         if self.uses_pattern() {
             self.refresh(editor, cx);
         }

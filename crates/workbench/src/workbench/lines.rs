@@ -119,8 +119,7 @@ fn edit_lines(
     };
     let change = edit.apply(&text, selection)?;
     editor.update(cx, |editor, cx| {
-        editor.set_selected_range(change.range, cx);
-        editor.replace(change.replacement, window, cx);
+        sources::exchange(editor, change.range, change.replacement, window, cx);
         editor.set_selected_range_with_direction(change.selection, reversed, cx);
     });
     Ok(())

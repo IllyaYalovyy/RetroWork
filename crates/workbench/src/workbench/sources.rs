@@ -12,9 +12,13 @@
 //! with it the parser, its tree and any pending parse.
 
 mod definition;
+mod exchange;
 mod gutter;
 mod mirror;
+mod semantic;
 mod tints;
+
+pub(super) use exchange::{exchange, exchange_all};
 
 use super::{find::SearchBar, render::DocumentView, review::Dressing, *};
 use gpui::component::{
@@ -79,8 +83,7 @@ pub(super) struct SourceEditor {
     underlines: Option<TextDecorationCollection>,
     /// The errors and warnings along the scroll bar.
     problems: Option<OverviewRulerDecorationCollection>,
-    semantic: Option<TextDecorationCollection>,
-    semantic_colors: Option<(Rc<[SemanticColor]>, ThemeMode)>,
+    semantic: semantic::SemanticColors,
     brackets: BracketMatch,
     gutter: Option<gutter::SourceGutter>,
     /// The lines that plugins set apart, once there were any.
@@ -187,21 +190,6 @@ struct BracketMatch {
     pair: Option<(usize, usize)>,
 }
 
-/// Semantic foregrounds chosen for contrast on the light and dark editor surfaces.
-fn semantic_color(kind: SemanticKind, mode: ThemeMode) -> gpui::Hsla {
-    let (light, dark) = match kind {
-        SemanticKind::Type => (0x006b6b, 0x62dacf),
-        SemanticKind::Trait => (0x3053a5, 0x93afff),
-        SemanticKind::Function => (0x70438e, 0xd0a8f0),
-        SemanticKind::Macro => (0x854807, 0xf5bc73),
-        SemanticKind::Mutable => (0x9f2863, 0xff9bd1),
-        SemanticKind::Lifetime => (0x496312, 0xb6d87b),
-        SemanticKind::Unsafe => (0xa3291c, 0xff9d8b),
-        SemanticKind::Format => (0x1d5fa8, 0x8cc8ff),
-    };
-    gpui::rgb(if mode == ThemeMode::Dark { dark } else { light }).into()
-}
-
 impl Workbench {
     /// A new editor for document `id` at `place`. The editor with the
     /// history reports its edits and its caret to the document; a mirror only
@@ -246,8 +234,7 @@ impl Workbench {
             diagnostics: None,
             underlines: None,
             problems: None,
-            semantic: None,
-            semantic_colors: None,
+            semantic: Default::default(),
             brackets: BracketMatch::default(),
             gutter: None,
             tints: None,
@@ -276,6 +263,12 @@ impl Workbench {
                 }
                 if let Some(editor) = this.source_editors.get_mut(&id) {
                     editor.brackets.cursor = None;
+                    if let [(edit, text)] = event.edits()
+                        && edit.old_end_byte > edit.start_byte
+                    {
+                        let new = edit.start_byte..edit.new_end_byte;
+                        editor.semantic.text_replaced(&new, text, cx);
+                    }
                 }
                 if let Some(mirror) = this.mirrors.get_mut(&id) {
                     mirror.brackets.cursor = None;
@@ -545,7 +538,7 @@ impl Workbench {
             .shell()
             .document(id)
             .and_then(|document| document.provider.analysis_session());
-        editor.show_semantic(semantic.as_ref(), cx);
+        (editor.semantic).show(&editor.input, semantic.as_ref(), cx);
         let tints = editor.show_tints(semantic.as_ref(), cx);
         // A review shows the changes itself, and its texts have to stay level.
         let marked = model
@@ -930,34 +923,6 @@ impl SourceEditor {
         tinted.describe()
     }
 
-    /// Shows text that a tool put in the session as one undoable edit, with
-    /// the cursor where the tool asked for it, or else kept where it was. The
-    /// editor reports the edit back; the session recognises its own text and
-    /// does not count it again. The editor takes the keyboard only when
-    /// `take_keyboard`.
-    fn show_replacement(
-        &mut self,
-        session: &DocumentSession,
-        take_keyboard: bool,
-        window: &mut Window,
-        cx: &mut Context<Workbench>,
-    ) {
-        let count = session.replacements();
-        if count == self.replacements {
-            return;
-        }
-        self.replacements = count;
-        self.brackets.cursor = None;
-        let text = session.text().to_string();
-        let cursor = session.replacement_cursor();
-        self.input.update(cx, |input, cx| {
-            let kept = input.cursor_position();
-            input.replace_all(text, window, cx);
-            let cursor = cursor.map_or(kept, editor_position);
-            place_caret(input, cursor, take_keyboard, window, cx);
-        });
-    }
-
     /// Marks the bracket at the cursor and its partner when enabled, and
     /// returns their `line:column` places, or an empty string when the cursor
     /// is not at a matched bracket. The pair is looked for again only after the
@@ -1011,59 +976,6 @@ impl SourceEditor {
             })
             .collect();
         marks.set(decorations, cx);
-    }
-
-    fn clear_semantic(&mut self, cx: &mut Context<Workbench>) {
-        if self.semantic_colors.take().is_some()
-            && let Some(collection) = &self.semantic
-        {
-            collection.clear(cx);
-        }
-    }
-
-    /// Shows the colours by meaning of `session` over those of the syntax. While
-    /// they are not known for the text on screen, the former ones stay, and the
-    /// editor moves them with the text.
-    fn show_semantic(&mut self, session: Option<&DocumentSession>, cx: &mut Context<Workbench>) {
-        let mode = cx.theme().mode;
-        let current = session
-            .filter(|session| self.input.read(cx).text() == &session.text())
-            .and_then(DocumentSession::semantic_highlighting);
-        let Some(SemanticHighlighting::Colors(colors)) = &current else {
-            let kept = session.is_some_and(DocumentSession::keeps_semantic_colors)
-                && matches!(self.semantic_colors, Some((_, theme)) if theme == mode);
-            if !kept {
-                self.clear_semantic(cx);
-            }
-            return;
-        };
-        if self
-            .semantic_colors
-            .as_ref()
-            .is_some_and(|(shown, theme)| Rc::ptr_eq(shown, colors) && *theme == mode)
-        {
-            return;
-        }
-        let decorations = colors
-            .iter()
-            .map(|color| {
-                TextDecoration::new(
-                    color.range.clone(),
-                    gpui::HighlightStyle {
-                        color: Some(semantic_color(color.kind, mode)),
-                        ..Default::default()
-                    },
-                )
-            })
-            .collect();
-        if let Some(collection) = &self.semantic {
-            collection.set(decorations, cx);
-        } else {
-            self.semantic = Some(self.input.update(cx, |input, cx| {
-                input.create_decorations_collection(decorations, cx)
-            }));
-        }
-        self.semantic_colors = Some((Rc::clone(colors), mode));
     }
 
     /// Underlines the session's diagnostics and marks errors and warnings
@@ -1694,7 +1606,10 @@ mod tests {
             draw(cx, window);
             workbench.read_with(cx, |workbench, cx| {
                 let editor = workbench.source_editors.values().next().unwrap();
-                (editor.semantic.as_ref()).map_or_else(Vec::new, |layer| layer.get_ranges(cx))
+                let layers = editor.semantic.layers.iter();
+                layers
+                    .flat_map(|(_, layer)| layer.get_ranges(cx))
+                    .collect::<Vec<_>>()
             })
         };
         let analyzed = session.revision();
@@ -1752,6 +1667,62 @@ mod tests {
             cursor(cx),
             ("hello there world".into(), Position::new(0, 5))
         );
+    }
+
+    /// The text of a tool changes only the lines that differ: the caret stays
+    /// where it is on the screen, the other lines keep their colours, and an
+    /// undo leaves nothing selected that the next letter would replace.
+    #[gpui::test]
+    fn a_tool_changes_lines_without_moving_the_screen(cx: &mut TestAppContext) {
+        use gpui::component::input::Undo;
+
+        let lines = |count| "a Thing\n".repeat(count);
+        let (window, workbench, session) = open_editable_source(cx, "screen", &lines(400));
+        let color = |line: usize| SemanticColor {
+            range: line * 8 + 2..line * 8 + 7,
+            kind: SemanticKind::Type,
+        };
+        let colors = SemanticHighlighting::Colors((0..400).map(color).collect());
+        session.set_semantic_highlighting(session.revision(), Some(colors));
+        let state = |cx: &mut TestAppContext| {
+            draw(cx, window);
+            draw(cx, window);
+            workbench.read_with(cx, |workbench, cx| {
+                let editor = workbench.source_editors.values().next().unwrap();
+                let state = editor.input.read(cx);
+                let caret = state.cursor()..state.cursor();
+                let place = state.range_to_bounds(&caret).unwrap().origin;
+                let (_, colors) = &editor.semantic.layers[0];
+                (state.selected_range(), place, colors.get_ranges(cx))
+            })
+        };
+        let caret = 300 * 8 + 1;
+        draw(cx, window);
+        cx.update_window(window, |_, window, cx| {
+            let input = editor_in(workbench.read(cx), "edit.txt", 0).unwrap();
+            input.update(cx, |input, cx| {
+                input.set_cursor_position(Position::new(300, 1), window, cx);
+            });
+        })
+        .unwrap();
+        let (_, place, _) = state(cx);
+
+        let text = format!("one\ntwo\n{}other\n{}", lines(350), lines(49));
+        let revision = session.revision();
+        session.replace(revision, text.into(), None).unwrap();
+        let (selection, after, colors) = state(cx);
+        assert_eq!((selection, after), (caret + 8..caret + 8, place));
+        let expected = (0..350).map(|line| color(line + 1).range);
+        let below = (351..400).map(|line| {
+            let Range { start, end } = color(line + 1).range;
+            start - 2..end - 2
+        });
+        assert_eq!(colors, expected.chain(below).collect::<Vec<_>>());
+
+        cx.dispatch_action(window, Undo);
+        assert_eq!(session.text().to_string(), lines(400));
+        let (selection, ..) = state(cx);
+        assert_eq!(selection, caret..caret);
     }
 
     #[gpui::test]

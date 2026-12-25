@@ -941,6 +941,27 @@ fn indent_and_outdent_skip_the_line_a_selection_ends_before(cx: &mut TestAppCont
     }
 }
 
+/// After the undo of a line command, typing goes on where the caret was.
+#[gpui::test]
+fn undoing_a_line_command_puts_the_caret_back(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("main.rs");
+    fs::write(&path, "alpha\nbeta\n").unwrap();
+    let mut driver = Headless::launch(cx, platform_with_source(&path));
+    let mut ui = Ui::new(&mut driver);
+    ui.expect_text_contains("doc.source", "alpha").unwrap();
+    ui.click("doc.source").unwrap();
+    ui.press("ctrl-home").unwrap();
+    ui.press("right").unwrap();
+    ui.press("alt-shift-down").unwrap();
+    ui.expect_text_contains("doc.position", "Ln 2").unwrap();
+    ui.press("ctrl-z").unwrap();
+    ui.expect_text("doc.selection", "").unwrap();
+    ui.type_text("x").unwrap();
+    ui.expect_text("doc.source", "axlpha").unwrap();
+}
+
 /// Offers names at the caret of the active document.
 struct Offers;
 
