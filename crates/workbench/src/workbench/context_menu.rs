@@ -1,13 +1,13 @@
-//! Context menus of the editor, gutter, document tabs, tree nodes and list
-//! rows.
+//! Context menus of the editor, gutter, document tabs, tree nodes, list rows
+//! and the lines of text in a view.
 //!
 //! Modules contribute items to a [`MenuContext`]; the workbench shows them in
 //! the component library's popup menu. A right-click first selects the tree
 //! node or list row under the pointer, and the editor moves its cursor to the
 //! clicked place itself, so the commands and their availability rules see
 //! the item under the pointer rather than an older selection. The menu key
-//! and Shift+F10 open the menu of what has the keyboard: the editor while it
-//! is focused, otherwise the item selected in the tree or list clicked last. A
+//! and Shift+F10 open the menu of what has the keyboard: the editor or a
+//! view's text, otherwise the item selected in the tree or list clicked last. A
 //! node that a tree only highlights for the editor is selected first, as by a
 //! right-click.
 //!
@@ -197,9 +197,9 @@ impl Workbench {
         self.open_context_menu(MenuContext::Editor, position, clicked, window, cx);
     }
 
-    /// Opens the context menu of the focused editor below its caret, or else
-    /// of the item selected in the tree or list pointed at last, below that
-    /// item. Nothing opens when that item is not drawn.
+    /// Opens the context menu of the focused editor or text below its caret, or
+    /// else of the item selected in the tree or list pointed at last, below
+    /// that item. Nothing opens when that item is not drawn.
     pub(super) fn on_show_context_menu(
         &mut self,
         action: &ShowContextMenu,
@@ -214,6 +214,10 @@ impl Workbench {
             let position = (self.drawn_position(&format!("{prefix}.caret")))
                 .or_else(|| self.drawn_position(&format!("{prefix}.source")));
             position.map(|position| (MenuContext::Editor, position))
+        } else if let Some(prefix) = &self.focused_text {
+            let position = (self.drawn_position(&format!("{prefix}.caret")))
+                .or_else(|| self.drawn_position(&format!("{prefix}.lines")));
+            position.map(|position| (MenuContext::Text, position))
         } else {
             (self.menu_target.clone()).and_then(|context| {
                 let position = self.selected_item_position(&context)?;
@@ -360,10 +364,9 @@ impl Workbench {
     fn context_rows(&self, context: &MenuContext, origin: Option<MenuOrigin>) -> Vec<ContextRow> {
         let contributions = self.platform.contributions();
         let name = context.name();
-        let scope = if *context == MenuContext::Editor {
-            Scope::Editor
-        } else {
-            Scope::Workbench
+        let scope = match context {
+            MenuContext::Editor | MenuContext::Text => Scope::Editor,
+            _ => Scope::Workbench,
         };
         let (clicked, gutter_args) = match origin {
             Some(MenuOrigin::Editor(document, point)) => (Some((document, point)), None),

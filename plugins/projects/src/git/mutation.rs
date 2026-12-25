@@ -10,7 +10,7 @@ use std::{
 };
 
 use retrowork_platform::{
-    Inbox, TextLine, Tone,
+    Inbox, Tone,
     task::{self, Cancellation, CapturedBytes, ProcessSpec, TaskEvent, TaskOutcome},
 };
 
@@ -151,12 +151,8 @@ impl WriteTask {
             TaskEvent::Output(batch) => {
                 if let Some(inbox) = &inbox {
                     let _ = inbox.post_blocking(Box::new(move |cx| {
-                        cx.shell
-                            .output()
-                            .extend(batch.lines.into_iter().map(|line| TextLine {
-                                text: line.text,
-                                tone: Tone::Normal,
-                            }));
+                        let lines = batch.lines.iter().map(|line| line.shown(Tone::Normal));
+                        cx.shell.output().extend(lines);
                     }));
                 }
             }

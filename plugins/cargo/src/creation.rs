@@ -150,16 +150,11 @@ impl ViewProvider for Creation {
                 )
             },
         );
-        let lines = [TextLine {
-            text: hint,
-            tone: Tone::Normal,
-        }]
-        .into_iter()
-        .chain(form.error.iter().map(|error| TextLine {
-            text: error.clone(),
-            tone: Tone::Error,
-        }))
-        .collect();
+        let error = (form.error.iter()).map(|error| TextLine::new(error, Tone::Error));
+        let lines = [TextLine::new(hint, Tone::Normal)]
+            .into_iter()
+            .chain(error)
+            .collect();
         ViewContent::InputForm(
             lines,
             InputModel {

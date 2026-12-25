@@ -98,8 +98,8 @@ use retrowork_platform::{
     ActivationContext, ActivationError, Choice, CommandContext, CommandDefinition, CommandError,
     CommandId, Dependency, MenuContext, MenuId, Module, ModuleId, ModuleManifest, RowKind,
     SessionState, Setting, SettingDefinition, Settings, Shell, TableColumn, TableModel, TableRow,
-    TextLine, TextModel, TextPoint, Tone, TreeModel, TreeNode, ViewContent, ViewEvent, ViewId,
-    ViewLocation, ViewProvider,
+    TextLine, TextLog, TextModel, TextPoint, Tone, TreeModel, TreeNode, ViewContent, ViewEvent,
+    ViewId, ViewLocation, ViewProvider,
     core::MENU_FILE,
     task::{self, Batch, TaskEvent, TaskHandle, TaskOutcome},
 };
@@ -171,36 +171,10 @@ pub const COMMAND_RERUN_TESTS: &str = "projects.rerun-tests";
 /// Reruns the failed tests of the last test run.
 pub const COMMAND_RERUN_FAILED: &str = "projects.rerun-failed-tests";
 
-/// Output lines kept; older lines are dropped and counted.
-pub const MAX_OUTPUT_LINES: usize = 10_000;
 /// Largest discovery output accepted, in bytes.
 pub const MAX_DISCOVERY_BYTES: usize = 32 * 1024 * 1024;
 /// Longest a discovery may take.
 pub const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(60);
-
-/// Output lines of the current or last task, keeping the newest
-/// [`MAX_OUTPUT_LINES`].
-#[derive(Clone, Default)]
-struct BoundedLog {
-    lines: Rc<Vec<TextLine>>,
-    dropped: usize,
-}
-
-impl BoundedLog {
-    fn push(&mut self, text: String, tone: Tone) {
-        let lines = Rc::make_mut(&mut self.lines);
-        lines.push(TextLine { text, tone });
-        if lines.len() > MAX_OUTPUT_LINES {
-            let excess = lines.len() - MAX_OUTPUT_LINES;
-            lines.drain(..excess);
-            self.dropped += excess;
-        }
-    }
-
-    fn clear(&mut self) {
-        *self = Self::default();
-    }
-}
 
 fn tool_command_line(tool: &str, toolchain: &str, process: &task::ProcessSpec) -> TextLine {
     let prefix = if process.path_tools.is_empty() {
@@ -208,13 +182,11 @@ fn tool_command_line(tool: &str, toolchain: &str, process: &task::ProcessSpec) -
     } else {
         format!("{} · ", actions::PRIVATE_TOOL_PATH_NOTE)
     };
-    TextLine {
-        text: format!(
-            "{tool} · {toolchain} · {prefix}> {}",
-            process.command_line()
-        ),
-        tone: Tone::Muted,
-    }
+    let command = process.command_line();
+    TextLine::new(
+        format!("{tool} · {toolchain} · {prefix}> {command}"),
+        Tone::Muted,
+    )
 }
 
 /// A Cargo-built program and its approved runtime settings.
@@ -327,7 +299,8 @@ struct Session {
     /// Increases with every task so that late events of an earlier task are
     /// ignored.
     generation: u64,
-    output: BoundedLog,
+    /// What the current or last task printed.
+    output: TextLog,
     problems: Vec<Diagnostic>,
     tool_commands: BTreeMap<&'static str, TextLine>,
     background_problems: Option<(&'static str, Vec<Diagnostic>)>,
@@ -441,7 +414,7 @@ impl Default for Session {
             manifest_revision: 0,
             discovered_revision: 0,
             generation: 0,
-            output: BoundedLog::default(),
+            output: TextLog::default(),
             problems: Vec::new(),
             tool_commands: BTreeMap::new(),
             background_problems: None,
@@ -636,7 +609,7 @@ impl ProjectWorkspace {
             {
                 return;
             }
-            session.output.push(command.text.clone(), command.tone);
+            session.output.push(command.clone());
             session.tool_commands.insert(tool, command);
         }
     }
@@ -1741,20 +1714,6 @@ mod tests {
             summary(&result(TaskOutcome::Cancelled), &[]),
             "Build app: cancelled after 1.2 s"
         );
-    }
-
-    #[test]
-    fn output_keeps_the_newest_lines_and_counts_the_rest() {
-        let mut log = BoundedLog::default();
-        for n in 0..MAX_OUTPUT_LINES + 25 {
-            log.push(n.to_string(), Tone::Normal);
-        }
-        assert_eq!(log.lines.len(), MAX_OUTPUT_LINES);
-        assert_eq!(log.lines[0].text, "25");
-        assert_eq!(log.dropped, 25);
-        log.clear();
-        assert!(log.lines.is_empty());
-        assert_eq!(log.dropped, 0);
     }
 
     #[test]

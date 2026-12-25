@@ -179,22 +179,13 @@ impl ViewProvider for Dialog {
             || form.operation.definition().title.into(),
             |dependency| format!("Add {dependency}"),
         );
-        let lines = [
-            TextLine {
-                text: format!("{heading} · {}", form.package.name()),
-                tone: Tone::Normal,
-            },
-            TextLine {
-                text: hint.into(),
-                tone: Tone::Normal,
-            },
-        ]
-        .into_iter()
-        .chain(form.error.iter().map(|error| TextLine {
-            text: error.clone(),
-            tone: Tone::Error,
-        }))
-        .collect();
+        let heading = format!("{heading} · {}", form.package.name());
+        let error = (form.error.iter()).map(|error| TextLine::new(error, Tone::Error));
+        let lines = [heading.as_str(), hint]
+            .map(|text| TextLine::new(text, Tone::Normal))
+            .into_iter()
+            .chain(error)
+            .collect();
         ViewContent::InputForm(
             lines,
             InputModel {

@@ -5245,7 +5245,7 @@ while True:
     };
     let has_console = |platform: &Platform, expected: &str| {
         matches!(platform.view_content(&console), Some(ViewContent::InputText(model, _))
-            if model.lines.iter().any(|line| line.text == expected))
+            if model.lines.iter().chain(&model.unfinished).any(|line| line.text == expected))
     };
     let has_watch = |platform: &Platform, expected: &str| {
         matches!(platform.view_content(&watches), Some(ViewContent::Tree(model))

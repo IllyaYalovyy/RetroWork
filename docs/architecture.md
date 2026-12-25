@@ -1831,7 +1831,9 @@ revealed again after the cursor moved. The call also adds to the
 ## Running tools
 
 `retrowork_platform::task` runs a tool in its own process group and streams
-its stdout and stderr as lines. Lines are cut at 8 KiB; at most four batches
+its stdout and stderr as lines. The escape codes of a terminal are taken out
+of the text, and a line keeps which of its parts got a colour or another look.
+Lines are cut at 8 KiB; at most four batches
 of up to 512 lines wait to be consumed, and a batch is held until the UI has
 applied it, so a tool that floods its output is slowed by its own pipe
 instead of growing memory. Partial batches are delivered after 30 ms.
@@ -1857,7 +1859,8 @@ group on every error. Processes that leave the group (`setsid`, `setpgid`)
 are not stopped or waited for; if one keeps a pipe open, the thread reading
 that pipe stays alive until it exits, but the task or capture still ends on
 time. Build Output keeps the newest 10,000 lines and says how many were
-dropped.
+dropped. A `TextLog` holds them. The workbench reads from it what was added
+since the last frame, so a new line does not copy the ones before it.
 
 Cargo discovery reads manifests with `cargo metadata --no-deps`. If the
 workspace already has a lockfile, a second `cargo metadata --offline --locked`

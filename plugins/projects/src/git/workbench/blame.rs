@@ -265,10 +265,10 @@ impl ViewProvider for Pane {
         ViewContent::Markdown(match (&*shown, active_line(shell, 0)) {
             (_, None) => hint("Open a file to see who changed its lines"),
             (Some(shown), Some(line)) if shown.line.document == line.document => MarkdownModel {
-                header: Some(TextLine {
-                    text: format!("Line {}", shown.line.number),
-                    tone: Tone::Muted,
-                }),
+                header: Some(TextLine::new(
+                    format!("Line {}", shown.line.number),
+                    Tone::Muted,
+                )),
                 text: shown.text.clone(),
                 empty_hint: shown.hint.clone(),
                 ..MarkdownModel::default()

@@ -1,6 +1,7 @@
 //! Line commands on the active source's editor: Indent, Outdent, Toggle
 //! Comment, Duplicate Line, Move Line Up and Down, and Delete Line, and the
-//! clipboard commands Cut, Copy and Paste.
+//! clipboard commands Cut, Copy and Paste. Copy also copies from the text of a
+//! view.
 //!
 //! The editor component cuts, copies, pastes, indents and outdents itself, so
 //! those commands ask it through its own actions. It changes the line of a
@@ -20,17 +21,20 @@ use gpui::{
 use retrowork_platform::{LineCommand, LineEdit};
 
 impl Workbench {
-    /// Carries out `command` in the active source's editor, if it has one.
+    /// Carries out `command` in the text of the view that has the keyboard, or
+    /// else in the active source's editor, if there is one.
     pub(super) fn run_line_command(
         &mut self,
         command: LineCommand,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let editor = (self.platform.shell().active_document())
-            .and_then(|document| self.source_editors.get(&document.id))
-            .map(|editor| editor.input.clone());
-        let Some(editor) = editor else {
+        let text = (self.focused_text.as_ref()).and_then(|prefix| self.texts.get(prefix));
+        let source = || {
+            let document = self.platform.shell().active_document()?;
+            Some(self.source_editors.get(&document.id)?.input.clone())
+        };
+        let Some(editor) = text.map(|text| text.input.clone()).or_else(source) else {
             return;
         };
         editor.update(cx, |editor, cx| editor.focus(window, cx));

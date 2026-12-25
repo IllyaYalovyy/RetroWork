@@ -1265,6 +1265,20 @@ logs and log-stats was 95.07% of lines (11,845 of 12,459), measured with
 `scripts/coverage.sh`; this does not measure the whole application.
 Performance tests remain suspended. No commits or pushes were made.
 
+### Text of tools
+
+Output, Build Output, Git Output, the debug console, the log of a language
+server and About show their lines in an editor that takes no typing. Text can be
+selected and copied with the mouse, the keyboard and the context menu, scrolled
+sideways and searched with Ctrl+F. Cargo, rustc and the program that runs give
+the text its colours. A place in a file of the project, such as
+`src/main.rs:12:5`, is underlined. A click opens it, and Enter opens the one at
+the caret or the first in its line.
+
+New lines scroll into view while the end of the text is visible, unless the user
+is at work above it. Ctrl+4 gives the keyboard to Output, and Escape gives it
+back to the editor.
+
 ### Problems in full
 
 Problems is a list with the text of the chosen problem beside it, or below it
@@ -1273,9 +1287,9 @@ keeps rustc's code and its explanation, span labels, child notes and help with
 their suggestions, and the rendered text on each diagnostic; the Language
 Servers module keeps the code, its explanation link and related locations.
 Nothing is read back from Build Output. The rendered text is shown line for line
-in the fixed-width font, so the marks under a quoted line stay aligned, with
-errors, warnings, notes and help in their colours. It can be selected, and a
-button copies all of it. A tool without such a text gets one in the same form.
+in the fixed-width font, so the marks under a quoted line stay aligned, and in
+the colours that rustc gives it. It can be selected, and a button copies all of
+it. A tool without such a text gets one in the same form.
 Below it are links to the other places it names and the explanation of the code.
 
 Problems lists errors, then warnings, then notes, each in reported order. What
@@ -1384,9 +1398,10 @@ in the editor's context menu.
 
 The Editor module contributes an Edit menu with Find (Ctrl+F), Replace
 (Ctrl+H) and Go to Line (Ctrl+G). Each command only asks the workbench for a
-bar above the active source's editor (`FocusTarget::DocumentFind`,
+bar above the active source's editor (`FocusTarget::Find`,
 `DocumentReplace`, `DocumentGoToLine`); Find and Go to Line are available for
-every loaded source, Replace only for one with an editing session.
+every loaded source, Replace only for one with an editing session. While the
+lines of a view such as Build Output have the keyboard, Find searches these.
 
 - **Search.** A search without whole-word and regular-expression options is
   the editor component's own: `set_search_query` finds and highlights the

@@ -216,7 +216,10 @@ the headless driver advances its clock by the tooltip delay. Ids:
 | `view.<view>.node.<node>` | tree node; value `expanded`, `collapsed` or `leaf` |
 | `view.<view>.row.<n>` | table row; value is its cells joined by tabs |
 | `view.<view>.stacked.<n>` | top cell of a row that stacks its cells in a narrow dock |
-| `view.<view>.line.<n>`, `view.<view>.prop.<name>` | text line, property row |
+| `view.<view>.prop.<name>` | property row |
+| `view.<view>.lines`, `….line.<n>`, `….caret` | text of a view, valued with its selected part up to 1024 characters; a line of it on the screen; the caret in it |
+| `view.<view>.place.<n>.<k>` | button on the `k`th place in a file that line `n` of a text names |
+| `view.<view>.find.<part>` | search bar of a text, with the parts of `doc.find` but for replacing |
 | `source.choices`, `.row.<n>`, `.text`, `.empty` | list at the caret, a row in it valued with the type of the name, the documentation of the selected row, and what is said instead of rows |
 | `view.<view>.header`, `view.<view>.text` | line above a text that does not scroll; formatted text, valued with its first 4000 characters as Markdown |
 | `view.<view>.report` | text of a tool about the chosen row, valued with the text |

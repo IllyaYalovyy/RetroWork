@@ -3,7 +3,7 @@
 
 use super::*;
 use retrowork_platform::{
-    Severity, TextPoint,
+    Severity, TextLine, TextPoint,
     document_session::{Diagnostic, DiagnosticDetails},
 };
 
@@ -31,7 +31,7 @@ impl Module for Checker {
                 message: message.into(),
                 source: "checker".into(),
                 details: std::sync::Arc::new(DiagnosticDetails {
-                    rendered: Some(format!("{message}\n  | ^^^ in line {line}\n")),
+                    rendered: TextLine::styled(&format!("{message}\n  | ^^^ in line {line}")),
                     ..DiagnosticDetails::default()
                 }),
             };

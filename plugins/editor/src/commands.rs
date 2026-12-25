@@ -255,11 +255,20 @@ fn active_source(shell: &Shell) -> Result<SourceModel, String> {
 
 /// Find and Go to Line work on every loaded source, also a read-only one.
 pub(crate) fn can_search(shell: &Shell) -> Result<(), String> {
+    match shell.focused_text() {
+        Some(_) => Ok(()),
+        None => can_go_to_line(shell),
+    }
+}
+
+/// Go to Line needs a loaded source, also a read-only one.
+pub(crate) fn can_go_to_line(shell: &Shell) -> Result<(), String> {
     active_source(shell).map(|_| ())
 }
 
 /// Replace needs a source that accepts edits.
 pub(crate) fn can_replace(shell: &Shell) -> Result<(), String> {
+    is_source_focused(shell)?;
     match active_source(shell)?.editing {
         Some(_) => Ok(()),
         None => Err("This source is read-only; it can be searched but not changed".into()),
@@ -269,7 +278,7 @@ pub(crate) fn can_replace(shell: &Shell) -> Result<(), String> {
 /// Shows the find bar, with its focus in the search field.
 pub(crate) fn find(cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
     can_search(cx.shell).map_err(CommandError::failed)?;
-    cx.shell.request_focus(FocusTarget::DocumentFind);
+    cx.shell.request_focus(FocusTarget::Find);
     Ok(())
 }
 
@@ -282,13 +291,23 @@ pub(crate) fn replace(cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
 
 /// Shows the line field of the go-to-line bar.
 pub(crate) fn go_to_line(cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
-    can_search(cx.shell).map_err(CommandError::failed)?;
+    can_go_to_line(cx.shell).map_err(CommandError::failed)?;
     cx.shell.request_focus(FocusTarget::DocumentGoToLine);
     Ok(())
 }
 
+/// Refuses to change the active source while the user works in other text. The
+/// change would be somewhere they do not look.
+fn is_source_focused(shell: &Shell) -> Result<(), String> {
+    match shell.focused_text() {
+        Some(_) => Err("The text of this pane cannot be changed".into()),
+        None => Ok(()),
+    }
+}
+
 /// A source that accepts edits, which the line and clipboard commands change.
 fn editable_source(shell: &Shell) -> Result<SourceModel, String> {
+    is_source_focused(shell)?;
     let model = active_source(shell)?;
     match model.editing {
         Some(_) => Ok(model),
@@ -315,17 +334,27 @@ pub(crate) fn can_cut(shell: &Shell) -> Result<LineCommand, String> {
     text_selected(shell).map(|()| LineCommand::Cut)
 }
 
-/// Copy needs selected text in a loaded source, also a read-only one.
+/// Copy needs selected text, in a view or in a loaded source, also a
+/// read-only one.
 pub(crate) fn can_copy(shell: &Shell) -> Result<LineCommand, String> {
-    active_source(shell)?;
+    if shell.focused_text().is_none() {
+        active_source(shell)?;
+    }
     text_selected(shell).map(|()| LineCommand::Copy)
 }
 
-/// Whether the editor of the active document has text selected.
+/// Whether some of the text that has the keyboard, or else of the active
+/// document, is selected.
 fn text_selected(shell: &Shell) -> Result<(), String> {
-    match shell.active_document() {
-        Some(document) if shell.text_selected(document.id) => Ok(()),
-        _ => Err("Select the text to cut or copy first".into()),
+    let is_selected = match (shell.focused_text(), shell.active_document()) {
+        (Some(text), _) => text.selected,
+        (None, Some(document)) => shell.text_selected(document.id),
+        (None, None) => false,
+    };
+    if is_selected {
+        Ok(())
+    } else {
+        Err("Select the text to cut or copy first".into())
     }
 }
 

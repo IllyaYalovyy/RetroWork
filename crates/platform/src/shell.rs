@@ -20,8 +20,9 @@ use crate::{
     id::{CommandId, DocumentKind, ModuleId, ViewId},
     layout::DockLayout,
     line_edit::LineCommand,
-    model::{SourceChoices, TextLine, TextPoint, Tone, ViewEvent, ViewProvider},
+    model::{SourceChoices, TextPoint, Tone, ViewEvent, ViewProvider},
     review::ReviewCommand,
+    text_log::{TextLine, TextLog},
 };
 
 pub(crate) const DETACHED_RESOURCE_PREFIX: &str = "retrowork:detached:";
@@ -303,10 +304,13 @@ pub enum FocusTarget {
     ViewInput(ViewId),
     /// The tree of a docked view.
     ViewTree(ViewId),
+    /// The lines of text of a docked view.
+    ViewText(ViewId),
     /// The editor of the active source document, with its cursor unchanged.
     DocumentEditor,
-    /// The search field of the active source document's find bar.
-    DocumentFind,
+    /// The search field of the find bar: the one of the text that has the
+    /// keyboard ([`Shell::focused_text`]), or else of the active source document.
+    Find,
     /// The search field of the active source document's find and replace bar.
     DocumentReplace,
     /// The line field of the active source document's go-to-line bar.
@@ -378,42 +382,36 @@ impl Trace {
 /// The Output panel's content. Shared between the shell (writers) and the
 /// Output view (reader).
 #[derive(Default)]
-pub struct OutputLog {
-    lines: RefCell<Rc<Vec<TextLine>>>,
-}
+pub struct OutputLog(RefCell<TextLog>);
 
 impl OutputLog {
-    /// Most lines kept; older lines are dropped first.
-    pub const MAX_LINES: usize = 10_000;
-
-    /// Adds a line, dropping the oldest beyond [`Self::MAX_LINES`].
+    /// Adds a line, or several when the text has line breaks.
     pub fn append(&self, text: impl Into<String>, tone: Tone) {
-        self.extend([TextLine {
-            text: text.into(),
-            tone,
-        }]);
+        self.extend([TextLine::new(text, tone)]);
     }
 
-    /// Adds a batch of complete lines and trims the retained history once.
-    pub fn extend(&self, batch: impl IntoIterator<Item = TextLine>) {
-        let mut lines = self.lines.borrow_mut();
-        let lines = Rc::make_mut(&mut lines);
-        lines.extend(batch);
-        if lines.len() > Self::MAX_LINES {
-            let excess = lines.len() - Self::MAX_LINES;
-            lines.drain(..excess);
-        }
+    /// Adds lines at the end.
+    pub fn extend(&self, lines: impl IntoIterator<Item = TextLine>) {
+        self.0.borrow_mut().extend(lines);
     }
 
-    /// Removes every line. Lists returned earlier by [`Self::lines`] keep theirs.
+    /// Removes every line.
     pub fn clear(&self) {
-        *self.lines.borrow_mut() = Rc::default();
+        self.0.borrow_mut().clear();
     }
 
-    /// The current lines. Later changes do not affect the returned list.
-    pub fn lines(&self) -> Rc<Vec<TextLine>> {
-        Rc::clone(&self.lines.borrow())
+    /// The current lines. Later changes do not affect them.
+    pub fn lines(&self) -> TextLog {
+        self.0.borrow().clone()
     }
+}
+
+/// The lines of text in a view, such as the output of a program, while they
+/// have the keyboard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FocusedText {
+    /// Whether some of the text is selected.
+    pub selected: bool,
 }
 
 /// The documents that one document shows as parts of itself.
@@ -485,6 +483,7 @@ pub struct Shell {
     selections: BTreeSet<DocumentId>,
     /// Where the editor of each document has its cursor, as the front end reports.
     cursors: BTreeMap<DocumentId, TextPoint>,
+    focused_text: Option<FocusedText>,
     pub(crate) requests: VecDeque<ShellRequest>,
 }
 
@@ -534,6 +533,7 @@ impl Default for Shell {
             review_command: None,
             selections: BTreeSet::new(),
             cursors: BTreeMap::new(),
+            focused_text: None,
             requests: VecDeque::new(),
         }
     }
@@ -2087,6 +2087,18 @@ impl Shell {
     pub fn text_selected(&self, document: DocumentId) -> bool {
         self.selections.contains(&document)
     }
+
+    /// Records whether the lines of text in a view have the keyboard.
+    pub fn set_focused_text(&mut self, text: Option<FocusedText>) {
+        self.focused_text = text;
+    }
+
+    /// The lines of text in a view that have the keyboard, as the front end
+    /// last reported. Commands on text, such as Find and Copy, are meant for
+    /// them then, and not for the active document.
+    pub fn focused_text(&self) -> Option<FocusedText> {
+        self.focused_text
+    }
 }
 
 #[cfg(test)]
@@ -2618,21 +2630,5 @@ mod tests {
         );
         assert_eq!(trace.last_seq(), 5);
         assert_eq!(trace.since(4).len(), 1);
-    }
-
-    #[test]
-    fn output_drops_oldest_lines_beyond_its_limit_and_snapshots_are_stable() {
-        let output = OutputLog::default();
-        output.append("first", Tone::Normal);
-        let snapshot = output.lines();
-        for n in 0..OutputLog::MAX_LINES {
-            output.append(n.to_string(), Tone::Normal);
-        }
-        assert_eq!(snapshot.len(), 1, "earlier snapshot is unaffected");
-        let lines = output.lines();
-        assert_eq!(lines.len(), OutputLog::MAX_LINES);
-        assert_eq!(lines[0].text, "0");
-        output.clear();
-        assert!(output.lines().is_empty());
     }
 }

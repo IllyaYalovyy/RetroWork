@@ -9,9 +9,11 @@
 
 use std::{cell::Cell, rc::Rc, sync::Arc};
 
+use anstyle::{AnsiColor, Color, Effects};
 use gpui::{
-    App, Rgba,
+    App, FontStyle, FontWeight, HighlightStyle, Hsla, Rgba, StrikethroughStyle, UnderlineStyle,
     component::{ActiveTheme as _, Theme, ThemeMode},
+    px,
 };
 use retrowork_platform::{
     ActivationContext, ActivationError, Choice, CommandDefinition, CommandError, CommandId, MenuId,
@@ -140,15 +142,21 @@ struct Palette {
     success: Rgba,
     warning: Rgba,
     error: Rgba,
+    /// Red, green, yellow, blue, magenta and cyan, as programs print them.
+    named: [Rgba; 6],
+}
+
+/// The colour `signal` pulled toward the one of the text, so that it stays
+/// readable on the surface in both light and dark themes. They are mixed as
+/// light, since a mix of hues would be another colour.
+fn toned(text: Rgba, signal: Rgba) -> Rgba {
+    text.blend(Rgba { a: 0.6, ..signal })
 }
 
 impl Palette {
     fn of(theme: &Theme) -> Self {
-        // A tone is the theme's signal colour pulled toward the text colour, so
-        // it stays readable on the surface in both light and dark themes.
-        // Mixed as light, since a mix of hues would be another colour.
         let text = Rgba::from(theme.foreground);
-        let tone = |signal: gpui::Hsla| text.blend(signal.opacity(0.6).into());
+        let tone = |signal: Hsla| toned(text, signal.into());
         // Colours of labels and icons have to stay readable on it.
         let tint = if theme.mode.is_dark() { 0.5 } else { 0.28 };
         Self {
@@ -170,7 +178,51 @@ impl Palette {
             success: tone(theme.success),
             warning: tone(theme.warning),
             error: tone(theme.danger),
+            named: [
+                theme.red,
+                theme.green,
+                theme.yellow,
+                theme.blue,
+                theme.magenta,
+                theme.cyan,
+            ]
+            .map(tone),
         }
+    }
+
+    /// The colour in which a program printed, for text on the surface.
+    fn printed(&self, color: Color) -> Rgba {
+        let [red, green, yellow, blue, magenta, cyan] = self.named;
+        let named = |color: AnsiColor| match color.bright(false) {
+            AnsiColor::Red => red,
+            AnsiColor::Green => green,
+            AnsiColor::Yellow => yellow,
+            AnsiColor::Blue => blue,
+            AnsiColor::Magenta => magenta,
+            AnsiColor::Cyan => cyan,
+            AnsiColor::White => self.text,
+            _ => self.text_muted,
+        };
+        let shares = match color {
+            Color::Ansi(color) => return named(color),
+            Color::Rgb(color) => [color.r(), color.g(), color.b()],
+            Color::Ansi256(color) => match color.into_ansi() {
+                Some(color) => return named(color),
+                None => numbered(color.index()),
+            },
+        };
+        let [r, g, b] = shares.map(|share| f32::from(share) / 255.);
+        toned(self.text, Rgba { r, g, b, a: 1. })
+    }
+}
+
+/// The shares of red, green and blue in a colour of a terminal by its number,
+/// which is above those of the sixteen colours with a name.
+fn numbered(number: u8) -> [u8; 3] {
+    const SHARES: [u8; 6] = [0, 95, 135, 175, 215, 255];
+    match number.checked_sub(232) {
+        Some(grey) => [8 + grey * 10; 3],
+        None => [36, 6, 1].map(|step| SHARES[usize::from(number - 16) / step % SHARES.len()]),
     }
 }
 
@@ -236,6 +288,32 @@ pub(crate) fn matched() -> Rgba {
     palette().matched
 }
 
+/// How text looks here that a program printed in `style`.
+pub(crate) fn printed(style: anstyle::Style) -> HighlightStyle {
+    let palette = palette();
+    let has = |effect| style.get_effects().contains(effect);
+    let color = |color: Option<Color>| color.map(|color| Hsla::from(palette.printed(color)));
+    let (mut text, mut background) = (color(style.get_fg_color()), color(style.get_bg_color()));
+    if has(Effects::INVERT) {
+        (text, background) = (background, text.or(Some(palette.text.into())));
+    }
+    HighlightStyle {
+        color: text,
+        background_color: background.map(|color| color.opacity(0.3)),
+        font_weight: has(Effects::BOLD).then_some(FontWeight::BOLD),
+        font_style: has(Effects::ITALIC).then_some(FontStyle::Italic),
+        underline: has(Effects::UNDERLINE).then(|| UnderlineStyle {
+            thickness: px(1.),
+            ..Default::default()
+        }),
+        strikethrough: has(Effects::STRIKETHROUGH).then(|| StrikethroughStyle {
+            thickness: px(1.),
+            ..Default::default()
+        }),
+        fade_out: has(Effects::DIMMED).then_some(0.4),
+    }
+}
+
 pub(crate) fn tone(tone: Tone) -> Rgba {
     let palette = palette();
     match tone {
@@ -245,5 +323,24 @@ pub(crate) fn tone(tone: Tone) -> Rgba {
         Tone::Success => palette.success,
         Tone::Warning => palette.warning,
         Tone::Error => palette.error,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::numbered;
+
+    #[test]
+    fn numbered_colours_are_a_cube_and_then_greys() {
+        for (number, shares) in [
+            (16, [0, 0, 0]),
+            (67, [95, 135, 175]),
+            (196, [255, 0, 0]),
+            (231, [255, 255, 255]),
+            (232, [8, 8, 8]),
+            (255, [238, 238, 238]),
+        ] {
+            assert_eq!(numbered(number), shares, "{number}");
+        }
     }
 }

@@ -16,7 +16,7 @@ use std::{
 pub use crate::configurations::{BuildConfiguration, SettingField, SettingKind};
 
 use retrowork_platform::{
-    TextPoint, Tone,
+    TextLine, TextPoint,
     task::{Captured, OutputLine, ProcessSpec},
 };
 
@@ -421,12 +421,7 @@ pub struct Diagnostic {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Interpretation {
     /// Text to show in the build output.
-    Line {
-        /// The line as shown.
-        text: String,
-        /// How the line is colored.
-        tone: Tone,
-    },
+    Line(TextLine),
     /// A problem to list in the Problems view.
     Diagnostic(Diagnostic),
     /// A step of a test run, listed in the Test Results view.

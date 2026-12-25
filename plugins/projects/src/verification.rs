@@ -141,7 +141,7 @@ struct ResultContext(u64);
 
 /// Evidence from one completed Cargo invocation or a launch that stopped before Cargo.
 pub(super) enum Explanation {
-    Output(BoundedLog),
+    Output(TextLog),
     Problems {
         source: &'static str,
         diagnostics: Vec<Diagnostic>,
@@ -270,31 +270,25 @@ impl Run {
         }
     }
 
-    fn output(&self) -> BoundedLog {
-        let mut log = BoundedLog::default();
-        if let Some(command) = &self.invocation {
-            log.push(command.text.clone(), command.tone);
-        }
-        if let Some(progress) = &self.progress {
-            log.push(progress.clone(), Tone::Info);
-        }
-        log
+    fn output(&self) -> TextLog {
+        let progress = self.progress.clone();
+        (self.invocation.clone().into_iter())
+            .chain(progress.map(|progress| TextLine::new(progress, Tone::Info)))
+            .collect()
     }
 
     fn header(&self, outcome: &VerificationOutcome) -> TextLine {
-        TextLine {
-            text: format!(
-                "{} {} · {}",
-                self.operation(),
-                outcome.label(),
-                self.scope_and_configuration()
-            ),
-            tone: if matches!(outcome, VerificationOutcome::Passed) {
-                Tone::Info
-            } else {
-                Tone::Warning
-            },
-        }
+        let text = format!(
+            "{} {} · {}",
+            self.operation(),
+            outcome.label(),
+            self.scope_and_configuration()
+        );
+        let tone = match outcome {
+            VerificationOutcome::Passed => Tone::Info,
+            _ => Tone::Warning,
+        };
+        TextLine::new(text, tone)
     }
 
     fn operation(&self) -> &'static str {
@@ -408,14 +402,11 @@ impl ProjectWorkspace {
     }
 
     pub(super) fn cancel_preparation(&self, pending: &launch_save::PendingLaunch) {
-        let mut log = BoundedLog::default();
-        log.push(
-            format!(
-                "Launch stopped while {}. Cargo never started.",
-                pending.preparation_stage()
-            ),
-            Tone::Warning,
+        let text = format!(
+            "Launch stopped while {}. Cargo never started.",
+            pending.preparation_stage()
         );
+        let log = TextLog::from_iter([TextLine::new(text, Tone::Warning)]);
         self.record_verification(
             pending.verification(),
             VerificationOutcome::Cancelled,
@@ -726,28 +717,25 @@ impl Verification {
         Some((run.header().text, source, diagnostics))
     }
 
-    pub(super) fn shown_output(&self) -> Option<(TextLine, BoundedLog)> {
+    pub(super) fn shown_output(&self) -> Option<(TextLine, TextLog)> {
         if let Some(run) = self.shown_running() {
-            let header = TextLine {
-                text: format!("{} · {}", run.activity(), run.scope_and_configuration()),
-                tone: Tone::Info,
-            };
-            return Some((header, run.output()));
+            let text = format!("{} · {}", run.activity(), run.scope_and_configuration());
+            return Some((TextLine::new(text, Tone::Info), run.output()));
         }
         let run = self.shown_result()?;
         let log = match &run.explanation {
             Some(Explanation::Output(log)) => log.clone(),
             Some(Explanation::Problems { diagnostics, .. }) => {
                 let mut log = run.run.output();
-                for diagnostic in diagnostics {
-                    log.push(diagnostic.message.clone(), diagnostic.severity.tone());
-                }
+                log.extend(diagnostics.iter().map(|diagnostic| {
+                    TextLine::new(diagnostic.message.as_str(), diagnostic.severity.tone())
+                }));
                 log
             }
             None => {
                 let mut log = run.run.output();
                 if let Some(reason) = run.outcome.reason() {
-                    log.push(reason.to_owned(), Tone::Error);
+                    log.push(TextLine::new(reason, Tone::Error));
                 }
                 log
             }
@@ -1080,6 +1068,7 @@ mod tests {
         output.observe(&OutputLine {
             stream: task::Stream::Stdout,
             text: r#"{"reason":"build-finished","success":true}"#.into(),
+            styles: Vec::new(),
             truncated: false,
         });
         assert!(matches!(
@@ -1097,6 +1086,7 @@ mod tests {
         output.observe(&OutputLine {
             stream: task::Stream::Stdout,
             text: r#"{"reason":"compiler-artifact""#.into(),
+            styles: Vec::new(),
             truncated: true,
         });
         assert!(matches!(

@@ -1571,3 +1571,26 @@ three projects, over half a year and a year.
 built-in view contents have no text fields among their rows. The view is a
 native one with the text field, the Markdown text and the virtual list of
 the component library.
+
+## Text that programs print
+
+**Decision.** The lines of a program are shown in the component library's
+editor, which takes no typing there. `anstream` reads the escape codes for
+colours.
+
+**Why an editor.** It can select, copy, search and scroll in both directions,
+with the mouse and the keyboard, and draws only the lines on the screen. The
+list of rows used before had none of that. The library's selectable text lays
+out all of its lines at once, which suits a message but not 10,000 lines. The
+workbench gives the editor only the lines that were added or dropped, and
+colours for the lines near the screen.
+
+**Why `anstream`.** Its `WinconBytes` gives the text in parts, each with an
+`anstyle` style, keeps a colour over line breaks and leaves out all other codes.
+`anstyle-parse`, on which it is built, and `vte` only find the codes, so that
+the meaning of each colour code would be code of our own.
+
+**Colours.** Cargo runs with `--color=always` and passes on rustc's messages as
+rustc prints them in a terminal, so nothing has to guess which part of a message
+is what. The colours are mixed with the one of the text, as all signal colours
+are, and stay readable in light and dark themes.

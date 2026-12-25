@@ -18,9 +18,9 @@ mod content;
 mod docks;
 mod groups;
 mod markdown;
-mod report;
 mod status;
 mod tables;
+mod text;
 mod toolbar;
 mod tree;
 pub(super) use components::{ComponentTable, ComponentTree, bind_keys as bind_table_keys};
@@ -28,6 +28,7 @@ pub(super) use docks::ShownDocks;
 pub(super) use groups::DocumentView;
 pub(super) use markdown::ShownMarkdown;
 pub(super) use status::ShownMessage;
+pub(super) use text::ShownText;
 pub(super) use toolbar::icon_named;
 
 /// How strongly a button is drawn whose command cannot run now.
@@ -765,6 +766,7 @@ impl Focusable for Workbench {
 impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         use_theme(cx);
+        self.report_focused_text(window, cx);
         self.follow_message(cx);
         // The popup is placed at its title or status label, whose position the
         // previous frame recorded.

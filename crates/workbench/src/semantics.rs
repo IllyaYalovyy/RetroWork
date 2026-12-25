@@ -33,7 +33,10 @@
 //! | `view.<view>.node.<node>.check`, `.disclosure`, `.severity`, `.<command>` | check box of a tree node, valued `on`, `partly` or `off`; the button that opens a build target; the mark of its worst problem; a button that runs a command for it |
 //! | `view.<view>.row.<n>` | table row; value is its cells joined by tabs |
 //! | `view.<view>.stacked.<n>` | the top cell of a table row that stacks its cells; present only while the table is too narrow for its columns |
-//! | `view.<view>.line.<n>` | text line |
+//! | `view.<view>.lines` | lines of text; value is the selected part, up to 1024 characters |
+//! | `view.<view>.line.<n>`, `view.<view>.caret` | a line of the text on the screen, and the caret in it |
+//! | `view.<view>.place.<n>.<k>` | button on a place in a file that line `n` names, counted from the start of the line |
+//! | `view.<view>.find.query`, … | search bar of the text, with the parts of `doc.find` but for replacing |
 //! | `view.<view>.text` | formatted text; value is its first 4000 characters as Markdown |
 //! | `view.<view>.header` | the line above a text that does not scroll |
 //! | `view.<view>.report` | what a tool printed about the chosen row of a list |

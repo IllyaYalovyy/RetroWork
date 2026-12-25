@@ -433,7 +433,7 @@ fn register_search(cx: &mut ActivationContext<'_>) -> Result<(), ActivationError
             "Go to Line",
             commands::go_to_line,
         )
-        .available_when(|shell, _, _| commands::can_search(shell)),
+        .available_when(|shell, _, _| commands::can_go_to_line(shell)),
     ];
     for definition in commands {
         cx.register_command(definition)?;
@@ -455,12 +455,13 @@ fn register_search(cx: &mut ActivationContext<'_>) -> Result<(), ActivationError
         )?;
         cx.key_binding(key, command, None)?;
     }
-    Ok(())
+    let find = CommandId::literal(COMMAND_FIND);
+    cx.context_menu_item(MenuContext::Text, "find", "Find", find, None, 30)
 }
 
 /// Adds Cut, Copy and Paste to the editor's context menu. Cut and Copy need
-/// selected text; Copy also serves read-only sources, Cut and Paste need one
-/// that accepts edits.
+/// selected text; Copy also serves read-only sources and the text of a view,
+/// Cut and Paste need a source that accepts edits.
 fn register_clipboard(cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
     let commands: [(&str, &str, &str, i32, Resolve); 3] = [
         (COMMAND_CUT, "cut", "Cut", 10, commands::can_cut),
@@ -479,7 +480,8 @@ fn register_clipboard(cx: &mut ActivationContext<'_>) -> Result<(), ActivationEr
         )?;
         cx.context_menu_item(MenuContext::Editor, item, title, command, None, order)?;
     }
-    Ok(())
+    let copy = CommandId::literal(COMMAND_COPY);
+    cx.context_menu_item(MenuContext::Text, "copy", "Copy", copy, None, 20)
 }
 
 /// How a line command finds out whether it may run, and what to ask the front

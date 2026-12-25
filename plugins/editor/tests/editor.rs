@@ -18,8 +18,8 @@ use retrowork_editor::{
 };
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandError, CommandId, Dependency, DocumentId,
-    DocumentKind, FocusTarget, Indentation, IndentationOrigin, LineCommand, LineEdit, MenuContext,
-    MenuId, Module, ModuleManifest, Platform, ViewContent, ViewTarget,
+    DocumentKind, FocusTarget, FocusedText, Indentation, IndentationOrigin, LineCommand, LineEdit,
+    MenuContext, MenuId, Module, ModuleManifest, Platform, ViewContent, ViewTarget,
     document_session::DocumentSession,
 };
 
@@ -2385,7 +2385,7 @@ fn search_commands_wait_for_a_source_and_ask_the_front_end_for_its_bar() {
     assert_eq!(platform.shell_mut().take_focus_request(), None);
     open_source(&mut platform, &directory.path().join("main.src"));
     for (id, target) in [
-        (COMMAND_FIND, FocusTarget::DocumentFind),
+        (COMMAND_FIND, FocusTarget::Find),
         (COMMAND_REPLACE, FocusTarget::DocumentReplace),
         (COMMAND_GO_TO_LINE, FocusTarget::DocumentGoToLine),
     ] {
@@ -2422,7 +2422,30 @@ fn a_read_only_source_can_be_searched_but_not_replaced() {
     execute(&mut platform, COMMAND_FIND).unwrap();
     assert_eq!(
         platform.shell_mut().take_focus_request(),
-        Some(FocusTarget::DocumentFind)
+        Some(FocusTarget::Find)
+    );
+}
+
+#[test]
+fn the_text_of_a_view_can_be_searched_and_copied_but_not_changed() {
+    let mut platform = platform();
+    let refused = |platform: &Platform, id| {
+        (platform.command_disabled_reason(&command(id), None)).unwrap_or_default()
+    };
+    for (selected, copy) in [(false, "Select the text to cut or copy first"), (true, "")] {
+        let text = Some(FocusedText { selected });
+        platform.shell_mut().set_focused_text(text);
+        assert_eq!(refused(&platform, COMMAND_FIND), "");
+        assert_eq!(refused(&platform, COMMAND_COPY), copy);
+        for id in [COMMAND_REPLACE, COMMAND_PASTE] {
+            let reason = "The text of this pane cannot be changed";
+            assert_eq!(refused(&platform, id), reason, "{id}");
+        }
+    }
+    execute(&mut platform, COMMAND_FIND).unwrap();
+    assert_eq!(
+        platform.shell_mut().take_focus_request(),
+        Some(FocusTarget::Find)
     );
 }
 

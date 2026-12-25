@@ -1,5 +1,7 @@
 //! Project tree and task output views.
 
+use retrowork_platform::FocusTarget;
+
 use super::*;
 
 pub(super) struct TreeView {
@@ -364,6 +366,7 @@ impl TreeView {
             | ViewEvent::InputEdited(_)
             | ViewEvent::InputAction { .. }
             | ViewEvent::OpenLink(_)
+            | ViewEvent::OpenPlace(..)
             | ViewEvent::TreeCheck(_) => Ok(()),
         }
     }
@@ -378,39 +381,42 @@ impl ViewProvider for OutputView {
         if session.shows_verification(shell, VIEW_OUTPUT)
             && let Some((header, log)) = session.verification.shown_output()
         {
-            return output(&log, header, "Cargo recorded no output for this result.");
+            let hint = "Cargo recorded no output for this result.";
+            return output(session, log, header, hint);
         }
         let header = if let Some(running) = &session.task {
-            TextLine {
-                text: format!("{} {}: running", running.action.title, running.target),
-                tone: Tone::Info,
-            }
+            let text = format!("{} {}: running", running.action.title, running.target);
+            TextLine::new(text, Tone::Info)
         } else if let Some(last) = &session.last {
             last.clone()
         } else {
-            TextLine {
-                text: "No task has run yet.".to_owned(),
-                tone: Tone::Muted,
-            }
+            TextLine::new("No task has run yet.", Tone::Muted)
         };
-        output(
-            &session.output,
-            header,
-            "Build, run or test a project to see its output here.",
-        )
+        let hint = "Build, run or test a project to see its output here.";
+        output(session, session.output.clone(), header, hint)
+    }
+
+    fn handle(&self, event: ViewEvent, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
+        if let ViewEvent::OpenPlace(path, point) = event {
+            retrowork_editor::open_source(cx.shell, &path, point);
+            cx.shell.request_focus(FocusTarget::DocumentEditor);
+        }
+        Ok(())
     }
 }
 
-fn output(log: &BoundedLog, mut header: TextLine, empty_hint: &str) -> ViewContent {
-    if log.dropped > 0 {
-        header
-            .text
-            .push_str(&format!(" ({} earlier lines not kept)", log.dropped));
+/// What a tool printed for the project of `session`. Tools name files from the
+/// project's folder.
+fn output(session: &Session, log: TextLog, mut header: TextLine, empty_hint: &str) -> ViewContent {
+    if log.dropped() > 0 {
+        let note = format!(" ({} earlier lines not kept)", log.dropped());
+        header.text.push_str(&note);
     }
     ViewContent::Text(TextModel {
-        lines: Rc::clone(&log.lines),
+        lines: log,
         empty_hint: empty_hint.to_owned(),
         header: Some(header),
-        selected: None,
+        folder: (session.current.as_ref()).map(|current| current.project.root.clone()),
+        ..TextModel::default()
     })
 }

@@ -1,7 +1,7 @@
 //! Editable snapshots with one outstanding save and an independently tracked baseline.
 
 use crate::{
-    CommandError, ModuleId, PlacedGutterMark, Severity, TextPoint,
+    CommandError, ModuleId, PlacedGutterMark, Severity, TextLine, TextPoint,
     diagnostics::{self, Diagnostics},
     document_file::{Destination, Disk, DocumentFile, Replacement},
     gutter::GutterMarks,
@@ -182,8 +182,8 @@ pub struct DiagnosticDetails {
     pub link: Option<String>,
     /// The tool's own explanation of the code, as Markdown.
     pub explanation: Option<String>,
-    /// The whole report as the tool printed it, possibly on several lines.
-    pub rendered: Option<String>,
+    /// The whole report as the tool printed it.
+    pub rendered: Vec<TextLine>,
     /// Labelled places, notes, help and suggestions, in the tool's order.
     pub related: Vec<RelatedInformation>,
     /// Changes of the file with the problem that the tool suggests.

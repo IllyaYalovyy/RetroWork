@@ -72,15 +72,18 @@ pub enum MenuContext {
     /// of its editor group and gives that group the focus before the menu
     /// opens, so the commands act on the tab's document.
     Tab,
+    /// The lines of text in a view, such as the output of a program.
+    Text,
 }
 
 impl MenuContext {
     /// The name used in automation ids: `editor`, `gutter.<kind>`,
-    /// `tree.<view>`, `list.<view>` or `tab`.
+    /// `tree.<view>`, `list.<view>`, `tab` or `text`.
     pub fn name(&self) -> String {
         match self {
             MenuContext::Editor => "editor".into(),
             MenuContext::Tab => "tab".into(),
+            MenuContext::Text => "text".into(),
             MenuContext::Gutter(kind) => format!("gutter.{kind}"),
             MenuContext::TreeNode(view) => format!("tree.{view}"),
             MenuContext::ListRow(view) => format!("list.{view}"),
@@ -90,7 +93,9 @@ impl MenuContext {
     /// The docked view the context belongs to, if any.
     pub fn view(&self) -> Option<&ViewId> {
         match self {
-            MenuContext::Editor | MenuContext::Gutter(_) | MenuContext::Tab => None,
+            MenuContext::Editor | MenuContext::Gutter(_) | MenuContext::Tab | MenuContext::Text => {
+                None
+            }
             MenuContext::TreeNode(view) | MenuContext::ListRow(view) => Some(view),
         }
     }

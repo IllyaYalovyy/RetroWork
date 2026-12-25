@@ -19,8 +19,14 @@ mod semantic;
 mod tints;
 
 pub(super) use exchange::{exchange, exchange_all};
+pub(super) use mirror::{caret_in_view, scroll_to_caret};
 
-use super::{find::SearchBar, render::DocumentView, review::Dressing, *};
+use super::{
+    find::{SearchBar, Searched},
+    render::DocumentView,
+    review::Dressing,
+    *,
+};
 use gpui::component::{
     ActiveTheme as _, Rope, Sizable as _,
     highlighter::LanguageRegistry,
@@ -221,7 +227,7 @@ impl Workbench {
             Vec::new()
         };
         SourceEditor {
-            bar: live.then(|| SearchBar::new(id, window, cx)),
+            bar: live.then(|| SearchBar::new(Searched::Document(id), window, cx)),
             input,
             place,
             read_only: false,
@@ -274,7 +280,7 @@ impl Workbench {
                     mirror.brackets.cursor = None;
                     mirror::mirror_edits(mirror, event.edits(), window, cx);
                 }
-                this.refresh_search(id, false, cx);
+                this.refresh_search(&Searched::Document(id), false, cx);
                 let edits: Vec<_> = event
                     .edits()
                     .iter()
@@ -709,7 +715,7 @@ impl Workbench {
             .flex_col()
             .size_full()
             .when(source.live, |div| {
-                div.on_action(cx.listener(Self::on_escape(id)))
+                div.on_action(cx.listener(Self::on_escape(Searched::Document(id))))
             })
             .children(bar)
             .child(div().relative().flex_1().min_h_0().child(area).child(state))
@@ -726,7 +732,8 @@ impl Workbench {
     ) -> Option<AnyElement> {
         let editor = (self.source_editors.get(&view.document))
             .filter(|editor| editor.place == view.place)?;
-        let bar = (editor.bar.as_ref()?).view(view.document, editor.input.read(cx))?;
+        let searched = Searched::Document(view.document);
+        let bar = (editor.bar.as_ref()?).view(searched, editor.input.read(cx))?;
         Some(Self::render_bar(&self.frame, &view.prefix, bar, window, cx).into_any_element())
     }
 

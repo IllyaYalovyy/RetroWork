@@ -934,26 +934,18 @@ impl LanguageServers {
             .map_or_else(|| server.stderr.clone(), Connection::stderr);
         let lines = stderr
             .into_iter()
-            .map(|text| TextLine {
-                text: format!("stderr: {text}"),
-                tone: Tone::Normal,
-            })
-            .chain(server.trace.iter().map(|text| TextLine {
-                text: format!("trace: {text}"),
-                tone: Tone::Muted,
-            }))
+            .map(|text| TextLine::new(format!("stderr: {text}"), Tone::Normal))
+            .chain(
+                (server.trace.iter())
+                    .map(|text| TextLine::new(format!("trace: {text}"), Tone::Muted)),
+            )
             .collect();
+        let project = project_name(&projects, &server.root)
+            .map_or_else(|| folder_name(&server.root), str::to_owned);
+        let header = format!("{project} · {}", server.label());
         TextModel {
-            lines: Rc::new(lines),
-            header: Some(TextLine {
-                text: format!(
-                    "{} · {}",
-                    project_name(&projects, &server.root)
-                        .map_or_else(|| folder_name(&server.root), str::to_owned),
-                    server.label(),
-                ),
-                tone: Tone::Normal,
-            }),
+            lines,
+            header: Some(TextLine::new(header, Tone::Normal)),
             ..TextModel::default()
         }
     }

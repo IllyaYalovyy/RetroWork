@@ -34,6 +34,7 @@ use retrowork_platform::{
 };
 
 use super::{
+    find::Searched,
     render::DocumentView,
     sources::{Place, place_caret},
     *,
@@ -369,7 +370,7 @@ impl Workbench {
                 }
             })
             .when_some(escape, |div, id| {
-                div.on_action(cx.listener(Self::on_escape(id)))
+                div.on_action(cx.listener(Self::on_escape(Searched::Document(id))))
             })
             .on_key_down(cx.listener({
                 let (scroll, focus) = (review.scroll.clone(), review.focus.clone());

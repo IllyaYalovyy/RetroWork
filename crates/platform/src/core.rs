@@ -259,7 +259,9 @@ impl Module for CoreModule {
         cx.key_binding("ctrl-w", CommandId::literal(COMMAND_CLOSE_DOCUMENT), None)?;
 
         cx.command(CommandId::literal(COMMAND_SHOW_OUTPUT), "Output", |cx| {
-            cx.shell.show_view(ViewId::literal(VIEW_OUTPUT));
+            let view = ViewId::literal(VIEW_OUTPUT);
+            cx.shell.show_view(view.clone());
+            cx.shell.request_focus(FocusTarget::ViewText(view));
             Ok(())
         })?;
         cx.menu_item(

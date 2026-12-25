@@ -88,7 +88,7 @@ fn caret_row(state: &EditorState) -> usize {
 
 /// Whether the line with the caret is on the screen once `state` is scrolled to
 /// `y`. No line is until the editor was laid out.
-pub(super) fn caret_in_view(state: &EditorState, y: f64) -> bool {
+pub(in crate::workbench) fn caret_in_view(state: &EditorState, y: f64) -> bool {
     let (Some(text), Some(height)) = (state.text_bounds(), state.line_height()) else {
         return false;
     };
@@ -100,7 +100,7 @@ pub(super) fn caret_in_view(state: &EditorState, y: f64) -> bool {
 /// Scrolls `state` to its caret. Some lines stay above it, so that what follows
 /// it and what leads to it can be read. Text of `font_size` pixels is assumed
 /// until the editor was laid out.
-pub(super) fn scroll_to_caret(
+pub(in crate::workbench) fn scroll_to_caret(
     state: &mut EditorState,
     font_size: u32,
     cx: &mut Context<EditorState>,

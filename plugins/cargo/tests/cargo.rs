@@ -911,7 +911,7 @@ fn build_run_and_test_report_their_outcome() {
         lines[..2],
         [
             "Configuration: Debug",
-            "> CARGO_NET_OFFLINE=true cargo build --profile=dev --message-format=json --color never"
+            "> CARGO_NET_OFFLINE=true cargo build --profile=dev --message-format=json-diagnostic-rendered-ansi --color=always"
         ]
     );
     assert!(
@@ -1007,6 +1007,7 @@ fn debug_build_reports_only_the_requested_test_harness_with_symbols() {
             let line = OutputLine {
                 stream: retrowork_platform::task::Stream::Stdout,
                 text: text.into(),
+                styles: Vec::new(),
                 truncated: false,
             };
             let artifact =
@@ -1794,7 +1795,7 @@ fn build_configurations_shape_every_cargo_action() {
         lines[..2],
         [
             "Configuration: Release",
-            "> CARGO_NET_OFFLINE=true cargo test -p checks --release --features=checks/fixed --offline --message-format=json --color never"
+            "> CARGO_NET_OFFLINE=true cargo test -p checks --release --features=checks/fixed --offline --message-format=json-diagnostic-rendered-ansi --color=always"
         ]
     );
     let config = fs::read_to_string(root.join(".retrowork/project.toml")).unwrap();
@@ -1817,7 +1818,7 @@ fn build_configurations_shape_every_cargo_action() {
     assert_eq!(
         lines[1],
         format!(
-            "> CARGO_NET_OFFLINE=true cargo build -p checks --profile=profiling --target={} --message-format=json --color never",
+            "> CARGO_NET_OFFLINE=true cargo build -p checks --profile=profiling --target={} --message-format=json-diagnostic-rendered-ansi --color=always",
             host.trim()
         )
     );
@@ -1889,7 +1890,7 @@ fn build_configurations_shape_every_cargo_action() {
         [
             "Configuration: Release (run configuration slow with arguments)".to_owned(),
             format!(
-                "> cd {} && CARGO_NET_OFFLINE=true SLOW_GREETING=<value on this machine> cargo run -p slow --bin slow --release --offline --message-format=json --color never --manifest-path={} -- --greeting 'two words'",
+                "> cd {} && CARGO_NET_OFFLINE=true SLOW_GREETING=<value on this machine> cargo run -p slow --bin slow --release --offline --message-format=json-diagnostic-rendered-ansi --color=always --manifest-path={} -- --greeting 'two words'",
                 root.join("slow").display(),
                 root.join("Cargo.toml").display()
             )
@@ -1955,7 +1956,7 @@ fn test_results_list_each_test_with_output_place_and_rerun() {
         results[..3],
         [
             "Test checks: failed (exit code 101); 1 passed, 1 failed, 0 ignored",
-            "cargo test -p checks --profile=dev --message-format=json --color never",
+            "cargo test -p checks --profile=dev --message-format=json-diagnostic-rendered-ansi --color=always",
             "unittests src/lib.rs (checks): 1 passed, 1 failed, 0 ignored",
         ],
         "{results:#?}"
@@ -1989,7 +1990,7 @@ fn test_results_list_each_test_with_output_place_and_rerun() {
     let results = rerun(&mut platform, COMMAND_RERUN_FAILED);
     assert_eq!(
         results[1],
-        "cargo test -p checks --lib --profile=dev --message-format=json --color never -- tests::answer_is_forty_two --exact"
+        "cargo test -p checks --lib --profile=dev --message-format=json-diagnostic-rendered-ansi --color=always -- tests::answer_is_forty_two --exact"
     );
     assert!(
         results[0].starts_with("Test lib checks: failed (exit code 101); 0 passed, 1 failed"),
@@ -2000,7 +2001,7 @@ fn test_results_list_each_test_with_output_place_and_rerun() {
     let results = rerun(&mut platform, COMMAND_RERUN_TESTS);
     assert_eq!(
         results[1],
-        "cargo test -p checks --lib --profile=dev --message-format=json --color never -- tests::answer_is_forty_two --exact"
+        "cargo test -p checks --lib --profile=dev --message-format=json-diagnostic-rendered-ansi --color=always -- tests::answer_is_forty_two --exact"
     );
 
     // With the feature that fixes it, the whole package passes.
@@ -2067,7 +2068,7 @@ fn rerunning_failures_replaces_the_run_filters() {
     let results = rerun(&mut platform, COMMAND_RERUN_FAILED);
     assert_eq!(
         results[1],
-        "cargo test -p checks --lib --profile=dev --message-format=json --color never -- --exact tests::answer_is_forty_two"
+        "cargo test -p checks --lib --profile=dev --message-format=json-diagnostic-rendered-ansi --color=always -- --exact tests::answer_is_forty_two"
     );
     assert!(
         results[0].starts_with("Test lib checks: failed (exit code 101); 0 passed, 1 failed"),
@@ -2133,7 +2134,7 @@ fn reruns_run_only_the_chosen_target_or_explain_why_they_cannot() {
     let results = rerun(&mut platform, COMMAND_RERUN_TESTS);
     assert_eq!(
         results[1],
-        "cargo test -p alpha --test second --profile=dev --message-format=json --color never -- smoke --exact"
+        "cargo test -p alpha --test second --profile=dev --message-format=json-diagnostic-rendered-ansi --color=always -- smoke --exact"
     );
     let suites: Vec<&String> = results
         .iter()
@@ -2396,9 +2397,8 @@ fn a_test_run_configuration_starts_the_tests_in_its_working_directory() {
             "--test",
             "files",
             "--profile=dev",
-            "--message-format=json",
-            "--color",
-            "never",
+            "--message-format=json-diagnostic-rendered-ansi",
+            "--color=always",
             &format!("--target={host}"),
             &runner,
             "--",
@@ -2429,7 +2429,7 @@ fn cargo_arguments_cannot_override_the_settings_before_anything_runs() {
     );
     assert_eq!(
         lines[2],
-        "> CARGO_NET_OFFLINE=true cargo build --profile=dev --message-format=json --color never"
+        "> CARGO_NET_OFFLINE=true cargo build --profile=dev --message-format=json-diagnostic-rendered-ansi --color=always"
     );
     assert!(header.contains("succeeded"), "{header}");
     let kinds: Vec<String> = (platform.shell().trace().since(mark).into_iter())

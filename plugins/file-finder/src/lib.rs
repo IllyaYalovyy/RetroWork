@@ -45,6 +45,7 @@ use retrowork_platform::{
     CommandDefinition, CommandError, CommandId, Dependency, DocumentObserver, MenuId, Module,
     ModuleManifest, ModuleResource, RowKind, SessionState, Setting, SettingDefinition, Shell,
     TextPoint, Tone, ViewContent, ViewEvent, ViewId, ViewLocation, ViewProvider,
+    places::name_and_place,
 };
 use retrowork_projects::ProjectWorkspace;
 use semver::Version;
@@ -414,22 +415,6 @@ fn start(cx: &CommandContext<'_>) -> Result<Finder, CommandError> {
         .map_err(|error| CommandError::failed(format!("Cannot start file search: {error}")))
 }
 
-/// Takes `main.rs:12` or `main.rs:12:5` apart into the name and the place in
-/// the file, also as the compiler prints it after an arrow.
-fn name_and_place(text: &str) -> (&str, Option<TextPoint>) {
-    let text = text.trim_start().trim_start_matches("-->").trim();
-    let Some((name, place)) = text.split_once(':') else {
-        return (text, None);
-    };
-    if !(place.chars()).all(|letter| letter.is_ascii_digit() || letter == ':') {
-        return (text, None);
-    }
-    let mut numbers = (place.split(':')).map(|number| number.parse().ok().filter(|n| *n > 0));
-    let line = numbers.next().flatten();
-    let column = numbers.next().flatten().unwrap_or(1);
-    (name, line.map(|line| TextPoint::new(line, column)))
-}
-
 impl ModuleResource for Search {
     fn shutdown(&self) {
         self.0.state.borrow_mut().finder.take();
@@ -591,22 +576,6 @@ impl ViewProvider for Search {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_name_can_say_where_to_go() {
-        let at = |line, column| Some(TextPoint::new(line, column));
-        for (text, name, place) in [
-            ("main.rs", "main.rs", None),
-            ("main.rs:", "main.rs", None),
-            ("main.rs:12", "main.rs", at(12, 1)),
-            ("main.rs:12:", "main.rs", at(12, 1)),
-            ("  --> src/main.rs:12:5", "src/main.rs", at(12, 5)),
-            ("main.rs:0", "main.rs", None),
-            ("a:b", "a:b", None),
-        ] {
-            assert_eq!(name_and_place(text), (name, place), "{text}");
-        }
-    }
 
     #[test]
     fn matched_letters_are_marked_in_the_name_and_in_the_folder() {

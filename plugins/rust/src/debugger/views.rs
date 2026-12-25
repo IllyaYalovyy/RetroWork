@@ -4,8 +4,8 @@ use std::{cell::RefCell, path::PathBuf, rc::Rc};
 
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, CommandDefinition, CommandError, CommandId,
-    DocumentId, InputModel, MenuId, Shell, TextModel, TreeModel, TreeNode, ViewContent, ViewEvent,
-    ViewId, ViewLocation, ViewProvider,
+    DocumentId, FocusTarget, InputModel, MenuId, Shell, TextLog, TextModel, TreeModel, TreeNode,
+    ViewContent, ViewEvent, ViewId, ViewLocation, ViewProvider,
 };
 
 use super::{
@@ -133,9 +133,10 @@ impl ViewProvider for View {
             }
             Panel::Console => ViewContent::InputText(
                 TextModel {
-                    lines: session
-                        .map(|session| session.console.lines())
-                        .unwrap_or_default(),
+                    lines: session.map_or_else(TextLog::default, |session| session.console.lines()),
+                    unfinished: session
+                        .map_or_else(Vec::new, |session| session.console.unfinished()),
+                    folder: session.map(|session| session.root.clone()),
                     empty_hint: if session.is_some() {
                         "No debugger output yet".into()
                     } else {
@@ -252,6 +253,10 @@ impl ViewProvider for View {
                     .evaluate_console(expression(&text)?.to_owned())
                     .map_err(CommandError::failed)?;
                 cx.shell.trace_mut().record("debug.console", "evaluated");
+            }
+            (Panel::Console, ViewEvent::OpenPlace(path, point)) => {
+                retrowork_editor::open_source(cx.shell, &path, point);
+                cx.shell.request_focus(FocusTarget::DocumentEditor);
             }
             (Panel::Breakpoint, ViewEvent::TreeSelect(id)) => {
                 let rule = match id.as_str() {

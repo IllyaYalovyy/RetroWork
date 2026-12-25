@@ -183,7 +183,7 @@ pub fn configure_cargo_and_inspect_tests(ui: &mut Ui<'_>) -> Outcome {
             ("command.executed", "projects.rerun-failed-tests"),
             (
                 "task.started",
-                "cargo test -p checks --lib --profile=dev --message-format=json --color never -- tests::answer_is_forty_two --exact",
+                "cargo test -p checks --lib --profile=dev --message-format=json-diagnostic-rendered-ansi --color=always -- tests::answer_is_forty_two --exact",
             ),
             ("task.finished", "Test lib checks: failed (exit code 101)"),
         ],
@@ -263,7 +263,7 @@ pub fn configure_cargo_and_inspect_tests(ui: &mut Ui<'_>) -> Outcome {
             ("ui.activate", "toolbar.projects.test"),
             (
                 "task.started",
-                "cargo test -p checks --release --features=checks/fixed --message-format=json --color never",
+                "cargo test -p checks --release --features=checks/fixed --message-format=json-diagnostic-rendered-ansi --color=always",
             ),
         ],
     )?;
@@ -282,7 +282,7 @@ pub fn configure_cargo_and_inspect_tests(ui: &mut Ui<'_>) -> Outcome {
             ("command.executed", "projects.rerun-tests"),
             (
                 "task.started",
-                "--lib --release --features=checks/fixed --message-format=json --color never -- tests::answer_is_positive --exact",
+                "--lib --release --features=checks/fixed --message-format=json-diagnostic-rendered-ansi --color=always -- tests::answer_is_positive --exact",
             ),
             ("task.finished", "Test lib checks: succeeded"),
         ],
@@ -306,7 +306,7 @@ pub fn configure_cargo_and_inspect_tests(ui: &mut Ui<'_>) -> Outcome {
             ("command.executed", "projects.rerun-tests"),
             (
                 "task.started",
-                "--lib --release --features=checks/fixed --message-format=json --color never -- tests::answer_is_positive --exact",
+                "--lib --release --features=checks/fixed --message-format=json-diagnostic-rendered-ansi --color=always -- tests::answer_is_positive --exact",
             ),
             ("task.finished", "Test lib checks: succeeded"),
         ],
@@ -378,7 +378,7 @@ pub fn configure_cargo_and_inspect_tests(ui: &mut Ui<'_>) -> Outcome {
         &[
             "Configuration: Debug (run configuration slow)",
             "SLOW_GREETING=<value on this machine>",
-            "cargo run -p slow --bin slow --profile=dev --message-format=json --color never -- --greeting 'two words'",
+            "cargo run -p slow --bin slow --profile=dev --message-format=json-diagnostic-rendered-ansi --color=always -- --greeting 'two words'",
             "arguments: --greeting | two words",
             "greeting: hello",
         ],

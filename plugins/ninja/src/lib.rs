@@ -144,10 +144,7 @@ impl ProjectProvider for NinjaProvider {
         Ok(ProcessSpec::new("ninja", &project.root).args(args))
     }
     fn interpret(&self, _: &Project, line: &OutputLine) -> Vec<Interpretation> {
-        vec![Interpretation::Line {
-            text: line.text.clone(),
-            tone: Tone::Normal,
-        }]
+        vec![Interpretation::Line(line.shown(Tone::Normal))]
     }
 }
 

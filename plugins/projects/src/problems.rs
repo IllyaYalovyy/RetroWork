@@ -745,7 +745,8 @@ impl ProjectWorkspace {
                 .map(|current| report(&problems[current.row]))
         };
         if let Some(report) = report {
-            shell.ask_desktop(DesktopRequest::Copy(report));
+            let lines: Vec<_> = report.iter().map(|line| line.text.as_str()).collect();
+            shell.ask_desktop(DesktopRequest::Copy(lines.join("\n")));
         }
     }
 
@@ -877,17 +878,23 @@ fn written(root: Option<&Path>, (file, point): (&Path, TextPoint)) -> String {
 
 /// What the tool printed about `problem`. What a language server reports in
 /// parts is written the way a compiler prints it.
-fn report(problem: &Problem) -> String {
+fn report(problem: &Problem) -> Vec<TextLine> {
     let details = problem.details;
-    if let Some(rendered) = &details.rendered {
-        return rendered.trim_end().to_owned();
+    if !details.rendered.is_empty() {
+        return details.rendered.clone();
     }
-    let place = |place| format!("\n  --> {}", written(problem.root(), place));
-    let mut report = problem.severity.label().to_owned();
+    // The numbers are the codes of a terminal for bold text and for colours.
+    let place = |place| format!("\n  \x1b[34m-->\x1b[0m {}", written(problem.root(), place));
+    let color = match problem.severity {
+        Severity::Error => 31,
+        Severity::Warning => 33,
+        _ => 32,
+    };
+    let mut report = format!("\x1b[1;{color}m{}", problem.severity.label());
     if let Some(code) = &details.code {
         report.push_str(&format!("[{code}]"));
     }
-    report.push_str(&format!(": {}", problem.message));
+    report.push_str(&format!("\x1b[0;1m: {}\x1b[0m", problem.message));
     report.extend(problem.place.map(place));
     for remark in &details.related {
         let kind = if remark.kind.is_empty() {
@@ -895,10 +902,10 @@ fn report(problem: &Problem) -> String {
         } else {
             &remark.kind
         };
-        report.push_str(&format!("\n{kind}: {}", remark.message));
+        report.push_str(&format!("\n\x1b[1;32m{kind}\x1b[0m: {}", remark.message));
         report.extend((remark.place.as_ref()).map(|(file, point)| place((file, *point))));
     }
-    report
+    TextLine::styled(&report)
 }
 
 /// What stands below the report as formatted text: links that make the changes

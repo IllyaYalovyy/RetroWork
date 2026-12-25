@@ -1060,13 +1060,15 @@ impl ProjectWorkspace {
             session.output.clear();
             session.documentation_index = None;
             for line in session.tool_commands.values() {
-                session.output.push(line.text.clone(), line.tone);
+                session.output.push(line.clone());
             }
             if let Some(warning) = warning {
-                session.output.push(warning, Tone::Warning);
+                session.output.push(TextLine::new(warning, Tone::Warning));
             }
             if let Some(configuration) = configuration_label(build.as_ref(), launch.run.as_ref()) {
-                session.output.push(configuration, Tone::Muted);
+                session
+                    .output
+                    .push(TextLine::new(configuration, Tone::Muted));
             }
             if let Some(detail) = requested
                 .provider
@@ -1074,13 +1076,13 @@ impl ProjectWorkspace {
                 .into_iter()
                 .next()
             {
-                session.output.push(detail, Tone::Muted);
+                session.output.push(TextLine::new(detail, Tone::Muted));
             }
-            session.output.push(format!("> {shown}"), Tone::Muted);
+            let command = TextLine::new(format!("> {shown}"), Tone::Muted);
+            session.output.push(command);
             if !process.path_tools.is_empty() {
-                session
-                    .output
-                    .push(PRIVATE_TOOL_PATH_NOTE.into(), Tone::Muted);
+                let note = TextLine::new(PRIVATE_TOOL_PATH_NOTE, Tone::Muted);
+                session.output.push(note);
             }
             session.problems.clear();
             session.chosen_problem.start_again();
@@ -1207,7 +1209,7 @@ impl ProjectWorkspace {
                     }
                     for item in line {
                         match item {
-                            Interpretation::Line { text, tone } => session.output.push(text, tone),
+                            Interpretation::Line(line) => session.output.push(line),
                             Interpretation::Diagnostic(diagnostic) => {
                                 if let Some((token, _)) = session
                                     .task
@@ -1244,7 +1246,8 @@ impl ProjectWorkspace {
                             if first_batch && let Some(run) = tests.as_mut() {
                                 run.set_command(command.clone());
                             }
-                            session.output.push(format!("> {command}"), Tone::Muted);
+                            let line = TextLine::new(format!("> {command}"), Tone::Muted);
+                            session.output.push(line);
                             cx.shell.trace_mut().record(
                                 if first_batch {
                                     "task.started"
@@ -1266,7 +1269,8 @@ impl ProjectWorkspace {
                         }
                         Ok(None) => (outcome, duration) = batches.result(),
                         Err(reason) => {
-                            session.output.push(reason.clone(), Tone::Error);
+                            let line = TextLine::new(reason.as_str(), Tone::Error);
+                            session.output.push(line);
                             if let Some(run) = tests.as_mut() {
                                 run.set_error(reason);
                             }
@@ -1280,10 +1284,10 @@ impl ProjectWorkspace {
                     run.finish(outcome.clone());
                     incomplete_test = outcome.succeeded() && run.missing_source_result();
                     if incomplete_test {
-                        session.output.push(
-                            "Cargo exited successfully without reporting a result for the selected test.".into(),
+                        session.output.push(TextLine::new(
+                            "Cargo exited successfully without reporting a result for the selected test.",
                             Tone::Warning,
-                        );
+                        ));
                     }
                 }
                 if running.stopped && running.action.id == ActionId::COVERAGE.as_str() {
@@ -1311,7 +1315,7 @@ impl ProjectWorkspace {
                             }
                         }
                         Err(reason) => {
-                            session.output.push(reason, Tone::Error);
+                            session.output.push(TextLine::new(reason, Tone::Error));
                             outcome = TaskOutcome::Exited(1);
                         }
                     }
@@ -1341,10 +1345,10 @@ impl ProjectWorkspace {
                 let summary = header.text.clone();
                 if let Some((token, verdict)) = verification {
                     if verdict == VerificationOutcome::Incomplete {
-                        session.output.push(
-                            "Cargo did not report a complete result for this invocation.".into(),
+                        session.output.push(TextLine::new(
+                            "Cargo did not report a complete result for this invocation.",
                             Tone::Warning,
-                        );
+                        ));
                     }
                     let explanation = match verdict {
                         VerificationOutcome::SourceErrors => Some(
@@ -1365,10 +1369,10 @@ impl ProjectWorkspace {
                     && !running.stopped
                     && let Some(index) = index
                 {
-                    session.output.push(
-                        "Open the index from Run > Open Generated Documentation.".into(),
+                    session.output.push(TextLine::new(
+                        "Open the index from Run > Open Generated Documentation.",
                         Tone::Info,
-                    );
+                    ));
                     session.documentation_index = Some(index);
                 }
                 if let Some(launch) = running.build
@@ -1711,10 +1715,7 @@ impl TaskResult {
                 _ => Tone::Error,
             },
         };
-        TextLine {
-            text: summary(self, problems),
-            tone,
-        }
+        TextLine::new(summary(self, problems), tone)
     }
 }
 

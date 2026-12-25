@@ -364,7 +364,7 @@ impl BranchForm {
 #[derive(Default)]
 pub(super) struct Sync {
     form: RefCell<BranchForm>,
-    output: RefCell<BoundedLog>,
+    output: RefCell<TextLog>,
     summary: RefCell<Option<TextLine>>,
     running: Cell<bool>,
     cancelled: Cell<bool>,
@@ -648,7 +648,8 @@ impl Git {
         };
         let mut output = self.sync.output.borrow_mut();
         output.clear();
-        output.push(format!("{action} · {}", root.display()), Tone::Info);
+        let task = format!("{action} · {}", root.display());
+        output.push(TextLine::new(task, Tone::Info));
         drop(output);
         cx.shell.show_view(ViewId::literal(OUTPUT));
         self.report_sync(format!("{action} running…"), Tone::Info, cx.shell);
@@ -679,10 +680,8 @@ impl Git {
             let completion: retrowork_platform::Completion = match event {
                 TaskEvent::Output(batch) => Box::new(move |cx| {
                     if let Some(git) = cx.services.get::<Git>() {
-                        let mut output = git.sync.output.borrow_mut();
-                        for line in batch.lines {
-                            output.push(line.text, Tone::Normal);
-                        }
+                        let lines = batch.lines.iter().map(|line| line.shown(Tone::Normal));
+                        git.sync.output.borrow_mut().extend(lines);
                     }
                 }),
                 TaskEvent::Finished { outcome, .. } => {
@@ -794,10 +793,8 @@ impl Git {
     }
 
     fn report_sync(&self, message: String, tone: Tone, shell: &mut Shell) {
-        self.sync.summary.replace(Some(TextLine {
-            text: message.clone(),
-            tone,
-        }));
+        let summary = TextLine::new(message.as_str(), tone);
+        self.sync.summary.replace(Some(summary));
         shell.set_status(message);
     }
 
@@ -848,30 +845,23 @@ impl ViewProvider for SyncView {
         if self.1 == Operation::Output {
             let output = self.0.sync.output.borrow();
             return ViewContent::Text(TextModel {
-                lines: output.lines.clone(),
+                lines: output.clone(),
                 empty_hint: "Git task output appears here".into(),
                 header: self.0.sync.summary.borrow().clone().map(|mut line| {
-                    if output.dropped != 0 {
-                        line.text
-                            .push_str(&format!(" · {} older lines omitted", output.dropped));
+                    if output.dropped() != 0 {
+                        let note = format!(" · {} older lines omitted", output.dropped());
+                        line.text.push_str(&note);
                     }
                     line
                 }),
-                selected: None,
+                ..TextModel::default()
             });
         }
         let form = self.0.sync.form.borrow();
         if self.1 == Operation::New {
-            let mut lines = vec![TextLine {
-                text: format!("Create and switch to a branch in {}", form.root.display()),
-                tone: Tone::Normal,
-            }];
-            if let Some(error) = &form.error {
-                lines.push(TextLine {
-                    text: error.clone(),
-                    tone: Tone::Error,
-                });
-            }
+            let task = format!("Create and switch to a branch in {}", form.root.display());
+            let mut lines = vec![TextLine::new(task, Tone::Normal)];
+            lines.extend((form.error.iter()).map(|error| TextLine::new(error, Tone::Error)));
             return ViewContent::InputForm(lines, form.input(self.1, true));
         }
         let mut matches = form.matches(&form.filter);

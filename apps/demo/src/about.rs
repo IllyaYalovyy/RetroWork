@@ -37,15 +37,9 @@ impl Module for AboutModule {
             ViewLocation::Dialog,
             0,
             Rc::new(AboutView(TextModel {
-                lines: Rc::new(
-                    BUILD_INFO
-                        .lines()
-                        .map(|text| TextLine {
-                            text: text.to_owned(),
-                            tone: Tone::Normal,
-                        })
-                        .collect(),
-                ),
+                lines: [TextLine::new(BUILD_INFO, Tone::Normal)]
+                    .into_iter()
+                    .collect(),
                 ..TextModel::default()
             })),
         )?;

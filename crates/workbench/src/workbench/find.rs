@@ -1,4 +1,5 @@
-//! The bar above a source editor for Find, Replace and Go to Line.
+//! The bar above an editor for Find, Replace and Go to Line. The text of a
+//! view, such as the output of a program, only has Find.
 //!
 //! A search that is neither whole-word nor a regular expression is the editor
 //! component's own: its search session finds and highlights the matches,
@@ -10,7 +11,7 @@
 //! Replace All is one undo step.
 
 use super::{
-    sources::{editor_position, exchange_all},
+    sources::{caret_in_view, editor_position, exchange_all, scroll_to_caret},
     *,
 };
 use gpui::component::{
@@ -44,8 +45,17 @@ pub(super) enum BarMode {
     GoToLine,
 }
 
-/// The state of one editor's bar. It is created with the editor and kept
-/// while the document stays open, so a closed bar remembers its query.
+/// The editor that a bar belongs to.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum Searched {
+    /// The one of this document that holds its history.
+    Document(DocumentId),
+    /// The one with the text of a view that is drawn with this prefix.
+    Text(Rc<str>),
+}
+
+/// The state of one editor's bar. It is created with the editor and kept as
+/// long as that, so a closed bar remembers its query.
 pub(super) struct SearchBar {
     /// What is showing; `None` while the bar is closed.
     mode: Option<BarMode>,
@@ -70,7 +80,11 @@ pub(super) struct SearchBar {
 }
 
 impl SearchBar {
-    pub(super) fn new(id: DocumentId, window: &mut Window, cx: &mut Context<Workbench>) -> Self {
+    pub(super) fn new(
+        searched: Searched,
+        window: &mut Window,
+        cx: &mut Context<Workbench>,
+    ) -> Self {
         let field = |window: &mut Window, cx: &mut Context<Workbench>, placeholder: &str| {
             let placeholder = placeholder.to_owned();
             cx.new(|cx| InputState::new(window, cx).placeholder(placeholder))
@@ -78,15 +92,14 @@ impl SearchBar {
         let query = field(window, cx, "Find");
         let replacement = field(window, cx, "Replace with");
         let line = field(window, cx, "Line or line:column");
+        let [of_query, of_replacement, of_line] = [(); 3].map(|()| searched.clone());
         let subscriptions = vec![
             cx.subscribe_in(
                 &query,
                 window,
-                move |this, _, event: &InputEvent, window, cx| match event {
-                    InputEvent::Change => this.refresh_search(id, true, cx),
-                    InputEvent::PressEnter { shift, .. } => {
-                        this.step_search(id, !shift, window, cx)
-                    }
+                move |this, _, event: &InputEvent, _, cx| match event {
+                    InputEvent::Change => this.refresh_search(&of_query, true, cx),
+                    InputEvent::PressEnter { shift, .. } => this.step_search(&of_query, !shift, cx),
                     _ => {}
                 },
             ),
@@ -95,7 +108,7 @@ impl SearchBar {
                 window,
                 move |this, _, event: &InputEvent, window, cx| {
                     if matches!(event, InputEvent::PressEnter { .. }) {
-                        this.replace_match(id, window, cx);
+                        this.replace_match(&of_replacement, window, cx);
                     }
                 },
             ),
@@ -106,13 +119,13 @@ impl SearchBar {
                     InputEvent::Change => {
                         // The text that was refused keeps its explanation.
                         let typed = line.read(cx).value().to_string();
-                        this.edit_bar(id, cx, |bar| {
+                        this.edit_bar(&of_line, cx, |bar| {
                             if bar.rejected != typed {
                                 bar.message.clear();
                             }
                         })
                     }
-                    InputEvent::PressEnter { .. } => this.go_to_line(id, window, cx),
+                    InputEvent::PressEnter { .. } => this.go_to_line(&of_line, window, cx),
                     _ => {}
                 },
             ),
@@ -138,6 +151,19 @@ impl SearchBar {
         self.editable = editable;
         if !editable && self.mode == Some(BarMode::Replace) {
             self.mode = Some(BarMode::Find);
+        }
+    }
+
+    /// Whether one of its fields has the keyboard.
+    pub(super) fn has_keyboard(&self, window: &Window, cx: &App) -> bool {
+        ([&self.query, &self.replacement, &self.line].iter())
+            .any(|field| field.read(cx).focus_handle(cx).is_focused(window))
+    }
+
+    /// Finds the matches again in a text that changed, if the bar is open.
+    pub(super) fn text_changed(&mut self, editor: &Entity<EditorState>, cx: &mut App) {
+        if matches!(self.mode, Some(BarMode::Find | BarMode::Replace)) {
+            self.refresh(editor, cx);
         }
     }
 
@@ -346,18 +372,31 @@ impl SearchBar {
 }
 
 impl Workbench {
-    /// The editor of document `id` that holds its history, and its bar.
-    fn search_bar(&mut self, id: DocumentId) -> Option<(Entity<EditorState>, &mut SearchBar)> {
-        let editor = self.source_editors.get_mut(&id)?;
-        Some((editor.input.clone(), editor.bar.as_mut()?))
+    /// The editor that is `searched` and its bar.
+    fn search_bar(&mut self, searched: &Searched) -> Option<(Entity<EditorState>, &mut SearchBar)> {
+        match searched {
+            Searched::Document(id) => {
+                let editor = self.source_editors.get_mut(id)?;
+                Some((editor.input.clone(), editor.bar.as_mut()?))
+            }
+            Searched::Text(prefix) => {
+                let text = self.texts.get_mut(&**prefix)?;
+                Some((text.input.clone(), &mut text.bar))
+            }
+        }
     }
 
-    /// Shows the bar of the active source in `mode` and focuses its field.
+    /// Shows a bar in `mode` and gives it the keyboard. A search is in the
+    /// text of a view if that has the keyboard, and else in the active source.
     pub(super) fn open_bar(&mut self, mode: BarMode, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(id) = (self.platform.shell().active_document()).map(|document| document.id) else {
+        let text = (self.focused_text.as_deref())
+            .filter(|_| mode == BarMode::Find)
+            .map(|prefix| Searched::Text(prefix.into()));
+        let active = self.platform.shell().active_document();
+        let Some(searched) = text.or(active.map(|active| Searched::Document(active.id))) else {
             return;
         };
-        let Some((input, bar)) = self.search_bar(id) else {
+        let Some((input, bar)) = self.search_bar(&searched) else {
             return;
         };
         if mode == BarMode::Replace && !bar.editable {
@@ -380,11 +419,11 @@ impl Workbench {
     /// Hides the bar and gives the editor the keyboard.
     pub(super) fn close_bar(
         &mut self,
-        id: DocumentId,
+        searched: &Searched,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((input, bar)) = self.search_bar(id) else {
+        let Some((input, bar)) = self.search_bar(searched) else {
             return;
         };
         bar.mode = None;
@@ -395,22 +434,27 @@ impl Workbench {
         cx.notify();
     }
 
-    /// Runs `change` on the bar of document `id` and redraws.
+    /// Runs `change` on a bar and redraws.
     fn edit_bar(
         &mut self,
-        id: DocumentId,
+        searched: &Searched,
         cx: &mut Context<Self>,
         change: impl FnOnce(&mut SearchBar),
     ) {
-        if let Some((_, bar)) = self.search_bar(id) {
+        if let Some((_, bar)) = self.search_bar(searched) {
             change(bar);
             cx.notify();
         }
     }
 
     /// Finds the matches again after the query, an option or the text changed.
-    pub(super) fn refresh_search(&mut self, id: DocumentId, reveal: bool, cx: &mut Context<Self>) {
-        let Some((input, bar)) = self.search_bar(id) else {
+    pub(super) fn refresh_search(
+        &mut self,
+        searched: &Searched,
+        reveal: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((input, bar)) = self.search_bar(searched) else {
             return;
         };
         if !matches!(bar.mode, Some(BarMode::Find | BarMode::Replace)) {
@@ -420,47 +464,66 @@ impl Workbench {
         if reveal {
             bar.message.clear();
             bar.show_current(&input, cx);
+            self.reveal_match(searched, cx);
         }
         cx.notify();
+    }
+
+    /// Scrolls a match that was not on the screen into view with some lines
+    /// around it. A review scrolls to the caret by itself.
+    fn reveal_match(&self, searched: &Searched, cx: &mut Context<Self>) {
+        let input = match searched {
+            Searched::Document(id) => (self.source_editors.get(id))
+                .filter(|editor| editor.place.review.is_none())
+                .map(|editor| &editor.input),
+            Searched::Text(prefix) => self.texts.get(&**prefix).map(|text| &text.input),
+        };
+        if let Some(input) = input {
+            input.update(cx, |state, cx| {
+                if !caret_in_view(state, state.scroll_y_f64()) {
+                    scroll_to_caret(state, 0, cx);
+                }
+            });
+        }
     }
 
     fn toggle_option(
         &mut self,
-        id: DocumentId,
+        searched: &Searched,
         change: impl FnOnce(&mut SearchOptions),
         cx: &mut Context<Self>,
     ) {
-        self.edit_bar(id, cx, |bar| change(&mut bar.options));
-        self.refresh_search(id, true, cx);
+        self.edit_bar(searched, cx, |bar| change(&mut bar.options));
+        self.refresh_search(searched, true, cx);
     }
 
-    pub(super) fn step_search(
-        &mut self,
-        id: DocumentId,
-        forward: bool,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some((input, bar)) = self.search_bar(id) else {
-            return;
-        };
-        bar.message.clear();
-        bar.step(forward, &input, cx);
-        cx.notify();
-    }
-
-    fn replace_match(&mut self, id: DocumentId, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((input, bar)) = self.search_bar(id) else {
-            return;
-        };
-        if bar.editable {
-            bar.replace_one(MAX_REPLACED_BYTES, &input, window, cx);
+    fn step_search(&mut self, searched: &Searched, forward: bool, cx: &mut Context<Self>) {
+        if let Some((input, bar)) = self.search_bar(searched) {
+            bar.message.clear();
+            bar.step(forward, &input, cx);
+            self.reveal_match(searched, cx);
             cx.notify();
         }
     }
 
-    fn replace_all_matches(&mut self, id: DocumentId, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((input, bar)) = self.search_bar(id) else {
+    fn replace_match(&mut self, searched: &Searched, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((input, bar)) = self.search_bar(searched) else {
+            return;
+        };
+        if bar.editable {
+            bar.replace_one(MAX_REPLACED_BYTES, &input, window, cx);
+            self.reveal_match(searched, cx);
+            cx.notify();
+        }
+    }
+
+    fn replace_all_matches(
+        &mut self,
+        searched: &Searched,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((input, bar)) = self.search_bar(searched) else {
             return;
         };
         if bar.editable {
@@ -470,8 +533,11 @@ impl Workbench {
     }
 
     /// Moves the cursor to the place typed in the bar, or says why it cannot.
-    fn go_to_line(&mut self, id: DocumentId, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((input, bar)) = self.search_bar(id) else {
+    fn go_to_line(&mut self, searched: &Searched, window: &mut Window, cx: &mut Context<Self>) {
+        let &Searched::Document(id) = searched else {
+            return;
+        };
+        let Some((input, bar)) = self.search_bar(searched) else {
             return;
         };
         let typed = bar.line.read(cx).value().to_string();
@@ -521,7 +587,7 @@ impl Workbench {
 
 /// What the bar shows now, already read from the editor and its fields.
 pub(super) struct BarView {
-    pub(super) id: DocumentId,
+    searched: Searched,
     mode: BarMode,
     options: SearchOptions,
     editable: bool,
@@ -533,9 +599,9 @@ pub(super) struct BarView {
 }
 
 impl SearchBar {
-    pub(super) fn view(&self, id: DocumentId, editor: &EditorState) -> Option<BarView> {
+    pub(super) fn view(&self, searched: Searched, editor: &EditorState) -> Option<BarView> {
         Some(BarView {
-            id,
+            searched,
             mode: self.mode?,
             options: self.options,
             editable: self.editable,
@@ -562,7 +628,7 @@ impl Workbench {
         cx: &Context<Self>,
     ) -> AnyElement {
         let BarView {
-            id,
+            searched,
             mode,
             options,
             editable,
@@ -605,12 +671,28 @@ impl Workbench {
                         .element(frame),
                 )
         };
+        // A button that does `run` to what is searched.
+        let click = |run: fn(&mut Self, &Searched, &mut Window, &mut Context<Self>)| -> Click {
+            let searched = searched.clone();
+            Box::new(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                run(this, &searched, window, cx);
+            }))
+        };
         let text = |name: &str, label: &str, value: &str| {
             div().relative().child(value.to_owned()).child(
                 Probe::new(name, Role::Text, label)
                     .value(value)
                     .element(frame),
             )
+        };
+        let close = |name: &str| {
+            div()
+                .relative()
+                .child(
+                    (Button::new(eid(name)).label("✕").xsmall().ghost())
+                        .on_click(click(Self::close_bar)),
+                )
+                .child(Probe::new(name, Role::Button, "Close").element(frame))
         };
         let found = count != "0/0";
         let row = div().flex().flex_row().items_center().gap_2();
@@ -622,12 +704,10 @@ impl Workbench {
                     "Go",
                     false,
                     false,
-                    Box::new(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.go_to_line(id, window, cx);
-                    })),
+                    click(Self::go_to_line),
                 ))
                 .child(text(&name("goto.message"), "Go to Line message", &message))
-                .child(Self::close_button(frame, &name("goto.close"), id, cx)),
+                .child(close(&name("goto.close"))),
             BarMode::Find | BarMode::Replace => row
                 .child(field(&query, &name("find.query"), "Find"))
                 .child(button(
@@ -635,49 +715,45 @@ impl Workbench {
                     "Aa",
                     options.case_sensitive,
                     false,
-                    Box::new(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.toggle_option(id, |o| o.case_sensitive = !o.case_sensitive, cx)
-                    })),
+                    click(|this, searched, _, cx| {
+                        this.toggle_option(searched, |o| o.case_sensitive = !o.case_sensitive, cx)
+                    }),
                 ))
                 .child(button(
                     &name("find.word"),
                     "W",
                     options.whole_word,
                     false,
-                    Box::new(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.toggle_option(id, |o| o.whole_word = !o.whole_word, cx)
-                    })),
+                    click(|this, searched, _, cx| {
+                        this.toggle_option(searched, |o| o.whole_word = !o.whole_word, cx)
+                    }),
                 ))
                 .child(button(
                     &name("find.regex"),
                     ".*",
                     options.regex,
                     false,
-                    Box::new(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.toggle_option(id, |o| o.regex = !o.regex, cx)
-                    })),
+                    click(|this, searched, _, cx| {
+                        this.toggle_option(searched, |o| o.regex = !o.regex, cx)
+                    }),
                 ))
                 .child(button(
                     &name("find.previous"),
                     "↑",
                     false,
                     !found,
-                    Box::new(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.step_search(id, false, window, cx)
-                    })),
+                    click(|this, searched, _, cx| this.step_search(searched, false, cx)),
                 ))
                 .child(button(
                     &name("find.next"),
                     "↓",
                     false,
                     !found,
-                    Box::new(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.step_search(id, true, window, cx)
-                    })),
+                    click(|this, searched, _, cx| this.step_search(searched, true, cx)),
                 ))
                 .child(text(&name("find.count"), "Matches", &count))
                 .child(text(&name("find.message"), "Find message", &message))
-                .child(Self::close_button(frame, &name("find.close"), id, cx)),
+                .child(close(&name("find.close"))),
         };
         let replace_row = (mode == BarMode::Replace && editable).then(|| {
             div()
@@ -695,18 +771,14 @@ impl Workbench {
                     "Replace",
                     false,
                     !found,
-                    Box::new(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.replace_match(id, window, cx)
-                    })),
+                    click(Self::replace_match),
                 ))
                 .child(button(
                     &name("find.replace-all"),
                     "Replace All",
                     false,
                     !found,
-                    Box::new(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.replace_all_matches(id, window, cx)
-                    })),
+                    click(Self::replace_all_matches),
                 ))
         });
         div()
@@ -724,30 +796,18 @@ impl Workbench {
             .into_any_element()
     }
 
-    fn close_button(
-        frame: &SharedFrame,
-        name: &str,
-        id: DocumentId,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        div()
-            .relative()
-            .child(Button::new(eid(name)).label("✕").xsmall().ghost().on_click(
-                cx.listener(move |this, _: &ClickEvent, window, cx| this.close_bar(id, window, cx)),
-            ))
-            .child(Probe::new(name, Role::Button, "Close").element(frame))
-    }
-
-    /// Closes the bar on Escape, or lets another handler take the key.
+    /// Closes the bar on Escape. Without one, a docked view gives the keyboard
+    /// back to the editor, and else another handler takes the key.
     pub(super) fn on_escape(
-        id: DocumentId,
+        searched: Searched,
     ) -> impl Fn(&mut Workbench, &Escape, &mut Window, &mut Context<Workbench>) + 'static {
         move |this, _, window, cx| {
-            if (this.source_editors.get(&id))
-                .and_then(|editor| editor.bar.as_ref())
-                .is_some_and(|bar| bar.mode.is_some())
-            {
-                this.close_bar(id, window, cx);
+            let is_open = (this.search_bar(&searched)).is_some_and(|(_, bar)| bar.mode.is_some());
+            if is_open {
+                this.close_bar(&searched, window, cx);
+            } else if matches!(searched, Searched::Text(_)) && !this.dialog_open {
+                (this.platform.shell_mut()).request_focus(FocusTarget::DocumentEditor);
+                this.after_change(window, cx);
             } else {
                 cx.propagate();
             }

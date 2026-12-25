@@ -12,17 +12,17 @@ use std::{
 
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandError, CommandId, Dependency, DesktopRequest,
-    MenuContext, Module, ModuleManifest, Platform, RowKind, SourceModel, TableModel, TextModel,
-    TextPoint, Tone, TreeModel, ViewContent, ViewEvent, ViewId, ViewLocation, ViewTarget,
-    document_session,
+    MenuContext, Module, ModuleManifest, Platform, RowKind, SourceModel, TableModel, TextLine,
+    TextLog, TextModel, TextPoint, Tone, TreeModel, ViewContent, ViewEvent, ViewId, ViewLocation,
+    ViewTarget, document_session,
     task::{Captured, OutputLine, ProcessSpec},
 };
 use retrowork_projects::{
     ActionId, BuildConfiguration, COMMAND_BUILD, COMMAND_CLOSE, COMMAND_EDIT_CONFIGURATIONS,
     COMMAND_OPEN, COMMAND_OPEN_ITEM, COMMAND_RERUN_FAILED, COMMAND_RERUN_TESTS, COMMAND_RUN,
     COMMAND_SELECT_BUILD, COMMAND_SELECT_RUN, COMMAND_STOP, COMMAND_TEST, CompilerInputs,
-    Diagnostic, DiagnosticDetails, Fix, FixPart, Interpretation, Location, MAX_OUTPUT_LINES,
-    Project, ProjectProvider, ProjectRegistry, ProjectWorkspace, ProjectsModule, Request, Scope,
+    Diagnostic, DiagnosticDetails, Fix, FixPart, Interpretation, Location, Project,
+    ProjectProvider, ProjectRegistry, ProjectWorkspace, ProjectsModule, Request, Scope,
     SettingField, SettingKind, Severity, Target, TargetKind, TestEvent, TestOutcome, Unit,
     VIEW_CONFIGURATIONS, VIEW_OUTPUT, VIEW_PROBLEMS, VIEW_TESTS, VIEW_TREE, VerificationOutcome,
 };
@@ -218,10 +218,7 @@ impl ProjectProvider for FakeProvider {
             ))
     }
     fn interpret(&self, project: &Project, line: &OutputLine) -> Vec<Interpretation> {
-        let mut items = vec![Interpretation::Line {
-            text: line.text.clone(),
-            tone: Tone::Normal,
-        }];
+        let mut items = vec![Interpretation::Line(line.shown(Tone::Normal))];
         let test = match line.text.split_once(' ') {
             Some(("PASS", name)) => Some(TestEvent::Finished {
                 name: name.into(),
@@ -413,11 +410,11 @@ fn header(platform: &Platform) -> String {
 }
 
 fn lines(platform: &Platform) -> Vec<String> {
-    output(platform)
-        .lines
-        .iter()
-        .map(|line| line.text.clone())
-        .collect()
+    texts(output(platform).lines.iter())
+}
+
+fn texts<'a>(lines: impl Iterator<Item = &'a TextLine>) -> Vec<String> {
+    lines.map(|line| line.text.clone()).collect()
 }
 
 /// Where the source document was last asked to move its cursor.
@@ -880,7 +877,9 @@ fn diagnostics_of_open_documents_follow_the_task_problems_and_open_their_place()
 /// Everything about the chosen problem: its report and the text below it.
 fn problem_text(platform: &Platform) -> (String, String) {
     match platform.view_content(&ViewId::literal(VIEW_PROBLEMS)) {
-        Some(ViewContent::TableText(_, text)) => (text.report.to_string(), text.text.to_string()),
+        Some(ViewContent::TableText(_, text)) => {
+            (texts(text.report.iter()).join("\n"), text.text.to_string())
+        }
         other => panic!("not a table with text: {other:?}"),
     }
 }
@@ -915,7 +914,7 @@ fn the_chosen_problem_stays_in_full_view_through_refreshes() {
             code: Some("E1".into()),
             link: Some("https://example.invalid/E1".into()),
             explanation: Some("E1 means it does not compile.".into()),
-            rendered: Some(format!("{message}\n  | third\n")),
+            rendered: TextLine::styled(&format!("{message}\n  | third")),
             related: vec![document_session::RelatedInformation {
                 kind: "note".into(),
                 message: "declared here".into(),
@@ -1387,7 +1386,7 @@ fn output_keeps_only_the_newest_lines() {
     execute(&mut platform, COMMAND_BUILD).unwrap();
     finish(&mut platform);
     let lines = lines(&platform);
-    assert_eq!(lines.len(), MAX_OUTPUT_LINES);
+    assert_eq!(lines.len(), TextLog::MAX_LINES);
     assert_eq!(lines.last().unwrap(), "line-24999");
     assert_eq!(lines[0], "line-15000");
     let header = header(&platform);

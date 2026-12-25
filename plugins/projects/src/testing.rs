@@ -296,7 +296,7 @@ impl TestRun {
         });
         let texts: Vec<&str> = (line.iter())
             .filter_map(|item| match item {
-                Interpretation::Line { text, .. } => Some(text.as_str()),
+                Interpretation::Line(line) => Some(line.text.as_str()),
                 _ => None,
             })
             .collect();
@@ -902,10 +902,7 @@ mod tests {
     }
 
     fn output(text: &str) -> Interpretation {
-        Interpretation::Line {
-            text: text.into(),
-            tone: Tone::Normal,
-        }
+        Interpretation::Line(TextLine::new(text, Tone::Normal))
     }
 
     /// Reads a line that stands only for `event`.

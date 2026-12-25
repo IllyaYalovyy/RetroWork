@@ -2,10 +2,10 @@
 //! directories with a `Cargo.toml`.
 //!
 //! - Discovery reads workspace metadata and tries to resolve locked dependencies offline.
-//! - Build, run and test run `cargo build|run|test --message-format=json`,
+//! - Build, run and test run `cargo build|run|test` with messages as JSON,
 //!   narrowed to the selected package or target.
 //! - Compiler messages in that JSON become diagnostics; their rendered text
-//!   and every other line are shown as output.
+//!   and every other line are shown as output, in the colours of a terminal.
 //! - Test runs also report each test's result, captured output and failure
 //!   place, read from the test harness's output, and can be narrowed to
 //!   chosen tests for a rerun.
@@ -36,7 +36,7 @@ use std::{
 
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandId, Dependency, MenuId, Module, ModuleManifest,
-    TextPoint, Tone,
+    TextLine, TextPoint, Tone,
     task::{
         Cancellation, Captured, MAX_LINE_BYTES, OutputLine, ProcessSpec, Stream, TaskOutcome,
         capture_with_cancel,
@@ -55,6 +55,10 @@ pub const MODULE_ID: &str = "retrowork.cargo";
 
 /// The program run for every Cargo action.
 const CARGO: &str = "cargo";
+
+/// Reports compiler messages as JSON, with their text as rustc prints it in a
+/// terminal.
+const MESSAGE_FORMAT: &str = "--message-format=json-diagnostic-rendered-ansi";
 
 /// Resolve from the local Cargo cache without creating or changing a lockfile.
 pub const LOCKED_METADATA_ARGS: [&str; 2] = ["--offline", "--locked"];
@@ -150,33 +154,18 @@ fn severity(level: &str) -> Option<Severity> {
     }
 }
 
-fn tone(severity: Option<Severity>) -> Tone {
-    match severity {
-        Some(Severity::Error) => Tone::Error,
-        Some(Severity::Warning) => Tone::Warning,
-        _ => Tone::Normal,
-    }
-}
-
 /// Reads one `compiler-message` from Cargo's JSON output.
 fn compiler_message(project: &Project, message: &Value) -> Vec<Interpretation> {
-    let level = message
-        .get("level")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let severity = severity(level);
-    let mut items: Vec<Interpretation> = message
-        .get("rendered")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .lines()
-        .map(|line| Interpretation::Line {
-            text: displayed_line(line, false),
-            tone: tone(severity),
-        })
-        .collect();
+    let mut items: Vec<_> = rendered(message).map(Interpretation::Line).collect();
     items.extend(compiler_diagnostic(project, message).map(Interpretation::Diagnostic));
     items
+}
+
+/// The lines of a compiler message as rustc printed it, in its colours. Each
+/// is cut as in the build output.
+fn rendered(message: &Value) -> impl Iterator<Item = TextLine> {
+    let text = message["rendered"].as_str().unwrap_or_default();
+    (TextLine::styled(text).into_iter()).map(|line| displayed_line(line, false))
 }
 
 fn compiler_diagnostic(project: &Project, message: &Value) -> Option<Diagnostic> {
@@ -258,11 +247,17 @@ fn compiler_details(
                 .and_then(|span| span_place(project, span)),
         });
     }
+    let mut report: Vec<_> = rendered(message).collect();
+    while report.last().is_some_and(|line| line.text.is_empty()) {
+        report.pop();
+    }
     DiagnosticDetails {
         code: message["code"]["code"].as_str().map(str::to_owned),
         link,
-        explanation: text_block(&message["code"]["explanation"]).map(|text| explanation(&text)),
-        rendered: text_block(&message["rendered"]),
+        explanation: (message["code"]["explanation"].as_str())
+            .filter(|text| !text.trim().is_empty())
+            .map(explanation),
+        rendered: report,
         related,
         fixes,
     }
@@ -316,19 +311,6 @@ fn suggested_fixes(project: &Project, child: &Value, message: &str, file: &Path)
             }
         })
         .collect()
-}
-
-/// Text of several lines from a compiler message, with each line cut as in
-/// the build output, or `None` when it is missing or blank.
-fn text_block(value: &Value) -> Option<String> {
-    let text = value.as_str()?.trim_end();
-    if text.is_empty() {
-        return None;
-    }
-    let lines: Vec<_> = (text.lines())
-        .map(|line| displayed_line(line, false))
-        .collect();
-    Some(lines.join("\n"))
 }
 
 /// What rustc says about a code, without the parts of its examples that only
@@ -469,8 +451,8 @@ impl CheckTool {
             },
             "--workspace",
             "--all-targets",
-            "--message-format=json",
-            "--color=never",
+            MESSAGE_FORMAT,
+            "--color=always",
         ]);
         if let Some(configuration) = configuration {
             let mut settings = CargoSettings::of(configuration)?;
@@ -495,25 +477,24 @@ impl CheckTool {
     }
 }
 
-/// Keeps displayed text within the task line budget, including the cut marker.
-fn displayed_line(text: &str, truncated: bool) -> String {
+/// Keeps a displayed line within the task line budget, including the cut marker.
+fn displayed_line(mut line: TextLine, truncated: bool) -> TextLine {
     const CUT: &str = " …";
-    if truncated || text.len() > MAX_LINE_BYTES {
-        let end = text.floor_char_boundary(MAX_LINE_BYTES - CUT.len());
-        let mut shown = String::with_capacity(end + CUT.len());
-        shown.push_str(&text[..end]);
-        shown.push_str(CUT);
-        shown
-    } else {
-        text.to_owned()
+    if truncated || line.text.len() > MAX_LINE_BYTES {
+        let end = line.text.floor_char_boundary(MAX_LINE_BYTES - CUT.len());
+        line.crop(0..end);
+        line.text.push_str(CUT);
     }
+    line
 }
 
 /// The tone of a plain output line, from the conventions of Cargo and the
-/// test harness.
+/// test harness. A line with colours of its own keeps them.
 fn line_tone(line: &OutputLine) -> Tone {
     let text = line.text.trim_start();
-    if text.starts_with("error")
+    if !line.styles.is_empty() {
+        Tone::Normal
+    } else if text.starts_with("error")
         || text.ends_with("... FAILED")
         || text.starts_with("test result: FAILED")
     {
@@ -1017,10 +998,10 @@ impl ProjectProvider for CargoProvider {
             }
             args.extend(settings.options());
             if !coverage {
-                args.push("--message-format=json".into());
+                args.push(MESSAGE_FORMAT.into());
             }
         }
-        args.extend(["--color".to_owned(), "never".to_owned()]);
+        args.push("--color=always".into());
         if debug_test {
             let profile = settings.profile.as_deref().unwrap_or("test");
             args.extend([
@@ -1133,10 +1114,7 @@ impl ProjectProvider for CargoProvider {
 
     fn interpret(&self, project: &Project, line: &OutputLine) -> Vec<Interpretation> {
         if let Some(message) = coverage::install_hint(&line.text) {
-            return vec![Interpretation::Line {
-                text: message,
-                tone: Tone::Error,
-            }];
+            return vec![Interpretation::Line(TextLine::new(message, Tone::Error))];
         }
         if line.stream == Stream::Stdout
             && line.text.starts_with('{')
@@ -1155,17 +1133,15 @@ impl ProjectProvider for CargoProvider {
                 Some("compiler-artifact" | "build-script-executed" | "build-finished") => {
                     Vec::new()
                 }
-                _ => vec![Interpretation::Line {
-                    text: displayed_line(&line.text, line.truncated),
-                    tone: Tone::Normal,
-                }],
+                _ => {
+                    let record = displayed_line(line.shown(Tone::Normal), line.truncated);
+                    vec![Interpretation::Line(record)]
+                }
             };
         }
         let truncated = line.truncated || line.text.len() > MAX_LINE_BYTES;
-        let mut items = vec![Interpretation::Line {
-            tone: line_tone(line),
-            text: displayed_line(&line.text, truncated),
-        }];
+        let shown = displayed_line(line.shown(line_tone(line)), truncated);
+        let mut items = vec![Interpretation::Line(shown)];
         if !truncated {
             items.extend(test_output::event(project, line).map(Interpretation::Test));
         }
@@ -1670,7 +1646,7 @@ mod tests {
         }
     }
 
-    const TAIL: [&str; 3] = ["--message-format=json", "--color", "never"];
+    const TAIL: [&str; 2] = [MESSAGE_FORMAT, "--color=always"];
 
     fn expect(parts: &[&str]) -> Vec<String> {
         parts
@@ -1717,9 +1693,8 @@ mod tests {
                 "--no-default-features",
                 "--target=x86_64-unknown-linux-gnu",
                 "--locked",
-                "--message-format=json",
-                "--color",
-                "never",
+                "--message-format=json-diagnostic-rendered-ansi",
+                "--color=always",
                 "--",
                 "--flag",
                 "two words"
@@ -2308,9 +2283,9 @@ mod tests {
         for (id, command) in [(CHECK, "check"), (CLIPPY, "clippy")] {
             let action = ActionId::new(id).unwrap();
             let prefix = if id == CHECK {
-                vec![command, "--workspace", "--message-format=json"]
+                vec![command, "--workspace", MESSAGE_FORMAT]
             } else {
-                vec![command, "--message-format=json"]
+                vec![command, MESSAGE_FORMAT]
             };
             assert_eq!(
                 &args(action.clone(), Scope::Project).unwrap()[..prefix.len()],
@@ -2335,9 +2310,8 @@ mod tests {
                 "--example",
                 "demo",
                 "--no-deps",
-                "--message-format=json",
-                "--color",
-                "never"
+                "--message-format=json-diagnostic-rendered-ansi",
+                "--color=always"
             ]
         );
         for (kind, name) in [(TargetKind::Test, "it"), (TargetKind::Benchmark, "speed")] {
@@ -2370,8 +2344,7 @@ mod tests {
                 "--target-dir",
                 "artifact space",
                 "--config=build.build-dir='build space'",
-                "--color",
-                "never"
+                "--color=always"
             ]
         );
         let incomplete = configuration(json!({"cargo-arguments": ["--target-dir"]}));
@@ -2440,6 +2413,7 @@ mod tests {
         OutputLine {
             stream: Stream::Stdout,
             text: text.into(),
+            styles: Vec::new(),
             truncated: false,
         }
     }
@@ -2456,14 +2430,13 @@ mod tests {
     }
 
     fn line(text: &str, tone: Tone) -> Interpretation {
-        Interpretation::Line {
-            text: text.into(),
-            tone,
-        }
+        Interpretation::Line(TextLine::new(text, tone))
     }
 
     #[test]
     fn compiler_messages_become_rendered_lines_and_a_located_diagnostic() {
+        const REPORT: &str =
+            "\x1b[1m\x1b[91merror[E0308]\x1b[0m: mismatched types\n --> app/src/main.rs:2:22";
         let span = |line: u64, column: u64, primary: bool, label: Option<&str>| {
             json!({
                 "file_name": "app/src/main.rs", "line_start": line, "line_end": line,
@@ -2484,7 +2457,7 @@ mod tests {
                     "code": "E0308",
                     "explanation": "Expected type did not match.\n\n```compile_fail,E0308\n# use std::fmt;\nlet x: u8 = \"a\";\n```\n\n```text\n# shown\n```\n"
                 },
-                "rendered": "error[E0308]: mismatched types\n --> app/src/main.rs:2:22\n\n",
+                "rendered": format!("{REPORT}\n\n"),
                 "spans": [
                     span(2, 17, false, Some("arguments to this function are incorrect")),
                     span(2, 22, true, Some("expected `u32`, found floating-point number")),
@@ -2508,12 +2481,15 @@ mod tests {
                 message: message.into(),
                 place: place.map(|(line, column)| (file.clone(), TextPoint::new(line, column))),
             };
+        let report = TextLine::styled(REPORT);
+        assert_eq!(report[0].text, "error[E0308]: mismatched types");
+        assert_eq!(report[0].styles.len(), 1);
         assert_eq!(
             interpret(stdout(&message.to_string())),
             [
-                line("error[E0308]: mismatched types", Tone::Error),
-                line(" --> app/src/main.rs:2:22", Tone::Error),
-                line("", Tone::Error),
+                Interpretation::Line(report[0].clone()),
+                line(" --> app/src/main.rs:2:22", Tone::Normal),
+                line("", Tone::Normal),
                 Interpretation::Diagnostic(Diagnostic {
                     severity: Severity::Error,
                     message: "mismatched types".into(),
@@ -2530,9 +2506,7 @@ mod tests {
                             "Expected type did not match.\n\n```rust\nlet x: u8 = \"a\";\n```\n\n```text\n# shown\n```"
                                 .into()
                         ),
-                        rendered: Some(
-                            "error[E0308]: mismatched types\n --> app/src/main.rs:2:22".into()
-                        ),
+                        rendered: report,
                         related: vec![
                             remark(
                                 "",
@@ -2617,7 +2591,10 @@ mod tests {
         });
         assert_eq!(
             interpret(stdout(&summary.to_string())),
-            [line("error: aborting due to 1 previous error", Tone::Error)]
+            [line(
+                "error: aborting due to 1 previous error",
+                Tone::Normal
+            )]
         );
         let unknown_level = json!({
             "reason": "compiler-message",
@@ -2659,19 +2636,15 @@ mod tests {
             "message": { "level": "warning", "rendered": payload }
         })
         .to_string();
-        for (input, tone) in [
-            (test_result, Tone::Normal),
-            (application_json, Tone::Normal),
-            (compiler_json, Tone::Warning),
-        ] {
+        for input in [test_result, application_json, compiler_json] {
             let items = interpret(stdout(&input));
-            let [Interpretation::Line { text, tone: actual }] = items.as_slice() else {
+            let [Interpretation::Line(line)] = items.as_slice() else {
                 panic!("expected just one rendered line");
             };
-            assert_eq!(*actual, tone);
-            assert!(text.len() <= MAX_LINE_BYTES);
-            assert!(text.ends_with(" …"));
-            assert!(!text.contains('�'));
+            assert_eq!(line.tone, Tone::Normal);
+            assert!(line.text.len() <= MAX_LINE_BYTES);
+            assert!(line.text.ends_with(" …"));
+            assert!(!line.text.contains('�'));
         }
     }
 
@@ -2704,6 +2677,13 @@ mod tests {
             interpret(stderr("   Compiling app v0.1.0")),
             [line("   Compiling app v0.1.0", Tone::Muted)]
         );
+        // Cargo's own colours count more than what a line starts with.
+        let colored = TextLine::styled("\x1b[1merror\x1b[0m: could not compile").remove(0);
+        let output = OutputLine {
+            styles: colored.styles.clone(),
+            ..stderr(&colored.text)
+        };
+        assert_eq!(interpret(output), [Interpretation::Line(colored)]);
         assert_eq!(
             interpret(stderr("error: could not compile")),
             [line("error: could not compile", Tone::Error)]

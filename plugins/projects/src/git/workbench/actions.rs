@@ -260,44 +260,37 @@ impl Git {
         let task = task::spawn(&spec, move |event| {
             // The file must survive until Git and its hooks have finished reading it.
             let _message = &input;
-            let completion: Completion =
-                match event {
-                    TaskEvent::Output(batch) => Box::new(move |cx| {
-                        cx.shell
-                            .output()
-                            .extend(batch.lines.into_iter().map(|line| {
-                                retrowork_platform::TextLine {
-                                    text: line.text,
-                                    tone: Tone::Normal,
-                                }
-                            }));
-                    }),
-                    TaskEvent::Finished { outcome, .. } => {
-                        let root = root.clone();
-                        let message = message.clone();
-                        let identities = identities.clone();
-                        let label = if amend {
-                            "Amended commit"
-                        } else {
-                            "Created commit"
-                        };
-                        Box::new(move |cx| {
-                            if let Some(git) = cx.services.get::<Git>() {
-                                git.actions.process.borrow_mut().take();
-                                let result = if outcome.succeeded() {
-                                    git.clear_commit_draft(&root, &message);
-                                    Ok(label)
-                                } else {
-                                    cx.shell.show_view(ViewId::literal(
-                                        retrowork_platform::core::VIEW_OUTPUT,
-                                    ));
-                                    Err(format!("Git commit failed ({outcome:?}). See Output."))
-                                };
-                                git.finish(&root, identities.as_deref(), result, cx);
-                            }
-                        })
-                    }
-                };
+            let completion: Completion = match event {
+                TaskEvent::Output(batch) => Box::new(move |cx| {
+                    let lines = batch.lines.iter().map(|line| line.shown(Tone::Normal));
+                    cx.shell.output().extend(lines);
+                }),
+                TaskEvent::Finished { outcome, .. } => {
+                    let root = root.clone();
+                    let message = message.clone();
+                    let identities = identities.clone();
+                    let label = if amend {
+                        "Amended commit"
+                    } else {
+                        "Created commit"
+                    };
+                    Box::new(move |cx| {
+                        if let Some(git) = cx.services.get::<Git>() {
+                            git.actions.process.borrow_mut().take();
+                            let result = if outcome.succeeded() {
+                                git.clear_commit_draft(&root, &message);
+                                Ok(label)
+                            } else {
+                                cx.shell.show_view(ViewId::literal(
+                                    retrowork_platform::core::VIEW_OUTPUT,
+                                ));
+                                Err(format!("Git commit failed ({outcome:?}). See Output."))
+                            };
+                            git.finish(&root, identities.as_deref(), result, cx);
+                        }
+                    })
+                }
+            };
             let _ = inbox.post_blocking(completion);
         })
         .map_err(CommandError::failed)?;

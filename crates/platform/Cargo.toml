@@ -10,6 +10,8 @@ publish.workspace = true
 test-support = []
 
 [dependencies]
+anstream = { workspace = true }
+anstyle = { workspace = true }
 crossbeam-channel = { workspace = true }
 dap = { workspace = true }
 gix-imara-diff = { workspace = true }

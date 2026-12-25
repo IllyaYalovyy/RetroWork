@@ -8,7 +8,7 @@
 //! Row and line collections are reference counted: a provider builds them when
 //! its data changes and hands out cheap clones on every frame.
 
-use std::{ops::Range, rc::Rc, sync::Arc};
+use std::{ops::Range, path::PathBuf, rc::Rc, sync::Arc};
 
 use serde_json::Value;
 
@@ -18,10 +18,11 @@ use crate::{
     document_session::DocumentSession,
     id::CommandId,
     shell::Shell,
+    text_log::{TextLine, TextLog},
 };
 
 /// Semantic emphasis. The workbench maps tones to theme colours.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Tone {
     #[default]
     /// Ordinary text.
@@ -481,28 +482,23 @@ pub struct TableModel {
     pub summary: String,
 }
 
-/// A line of a [`TextModel`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TextLine {
-    /// The line's text without a line break.
-    pub text: String,
-    /// Emphasis of the line.
-    pub tone: Tone,
-}
-
-/// Content of a read-only text view, such as the Output.
+/// Content of a read-only text view, such as the Output. The view follows new
+/// lines while the end of the text is in sight.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct TextModel<Lines = Rc<Vec<TextLine>>> {
+pub struct TextModel {
     /// The lines in display order.
-    pub lines: Lines,
+    pub lines: TextLog,
+    /// Lines after these that can still change, such as a prompt.
+    pub unfinished: Vec<TextLine>,
     /// Shown instead of an empty text.
     pub empty_hint: String,
     /// A line shown above the text that does not scroll, such as the state
     /// of a running task.
     pub header: Option<TextLine>,
-    /// Index into `lines` to highlight and scroll to. Without one, the view
-    /// follows new lines as they are appended.
-    pub selected: Option<usize>,
+    /// Where the files are that the text names. The user can go to a place in
+    /// one of them, such as `src/main.rs:12:5`, which is reported as
+    /// [`ViewEvent::OpenPlace`]. Without a folder, places are ordinary text.
+    pub folder: Option<PathBuf>,
 }
 
 /// Initial text, optional editing session and navigation for a source document.
@@ -617,9 +613,8 @@ pub struct PropertyModel {
 pub struct MarkdownModel {
     /// A line above the text that stays in place while the text scrolls.
     pub header: Option<TextLine>,
-    /// What a compiler printed, shown above the text as in a terminal: in a
-    /// fixed-width font, with its marks in colour.
-    pub report: Rc<str>,
+    /// What a compiler printed, shown above the text as in a terminal.
+    pub report: Rc<[TextLine]>,
     /// The text as Markdown. A link in it that the user follows is reported as
     /// [`ViewEvent::OpenLink`]. Images are not loaded.
     pub text: Rc<str>,
@@ -832,6 +827,8 @@ pub enum ViewEvent {
     TreeCheck(String),
     /// A link in formatted text was followed; this is its address.
     OpenLink(String),
+    /// The user chose a place in a file that the lines of text name.
+    OpenPlace(PathBuf, TextPoint),
     /// A table row was selected.
     RowSelect(usize),
     /// A table row was opened (double click or Enter).

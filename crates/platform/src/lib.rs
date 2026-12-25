@@ -70,6 +70,7 @@ mod palette;
 mod persistence;
 pub mod recovery;
 pub use native::{NativeModel, NativeProvider, NativeValue};
+pub mod places;
 mod platform;
 mod registry;
 pub mod resolve;
@@ -82,6 +83,7 @@ mod source_language;
 pub use source_language::{ClosingPair, SourceLanguage, SourceLanguages};
 pub mod state;
 pub mod task;
+mod text_log;
 pub mod text_search;
 pub mod workspace_edit;
 mod workspace_recovery;
@@ -107,8 +109,8 @@ pub use model::{
     ChooserCommand, ChooserModel, ChooserRow, CloseError, FilterModel, Followed, Indentation,
     IndentationOrigin, InputAction, InputModel, MarkdownModel, NameKind, PropertyModel, Reveal,
     RowAction, RowKind, RowMark, Severity, SourceChoice, SourceChoiceEvent, SourceChoices,
-    SourceModel, SourceStyle, TableColumn, TableModel, TableRow, TextLine, TextModel, TextPoint,
-    Tone, TreeModel, TreeNode, ViewContent, ViewEvent, ViewProvider,
+    SourceModel, SourceStyle, TableColumn, TableModel, TableRow, TextModel, TextPoint, Tone,
+    TreeModel, TreeNode, ViewContent, ViewEvent, ViewProvider,
 };
 pub use module::{
     ActivationError, Dependency, Extension, Module, ModuleDirectory, ModuleKind, ModuleManifest,
@@ -125,10 +127,11 @@ pub use settings::{
     Setting, SettingDefinition, SettingEntry, SettingProblem, SettingSource, Settings,
 };
 pub use shell::{
-    Answer, Confirmation, DesktopRequest, Document, DocumentId, FocusTarget, FolderRequest,
-    NameRequest, NewPathRequest, OutputLog, PathRequest, Question, ResourceChange, SavePathRequest,
-    Shell, Trace, TraceEvent,
+    Answer, Confirmation, DesktopRequest, Document, DocumentId, FocusTarget, FocusedText,
+    FolderRequest, NameRequest, NewPathRequest, OutputLog, PathRequest, Question, ResourceChange,
+    SavePathRequest, Shell, Trace, TraceEvent,
 };
 pub use state::{LoadOutcome, PersistedState, StateStore};
+pub use text_log::{EscapeCodes, TextLine, TextLog};
 
 pub use persistence::{Persistence, Shutdown, ShutdownWorker};

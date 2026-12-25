@@ -1,9 +1,13 @@
 //! Formatted text, such as documentation.
 
-use super::*;
+use super::{
+    text::{joined, looks},
+    *,
+};
 use crate::views::formatted;
 use gpui::{
     ListOffset,
+    base::SelectableText,
     component::{
         scroll::ScrollableElement as _,
         text::{TextView, TextViewState},
@@ -19,7 +23,7 @@ pub(in crate::workbench) struct ShownMarkdown {
     text: Rc<str>,
     state: Entity<TextViewState>,
     /// The report above the text, and how far both are scrolled.
-    report: Rc<str>,
+    report: Rc<[TextLine]>,
     scroll: ScrollHandle,
 }
 
@@ -73,7 +77,7 @@ impl Workbench {
         &mut self,
         prefix: String,
         target: ViewTarget,
-        report: &Rc<str>,
+        report: &Rc<[TextLine]>,
         text: &Rc<str>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -95,6 +99,28 @@ impl Workbench {
             .child(self.text_block(&prefix, text, view).pt_2())
             .vertical_scrollbar(&scroll)
             .into_any_element()
+    }
+
+    /// The lines of a report, which can be selected and copied.
+    fn report(&self, prefix: &str, lines: &[TextLine], cx: &App) -> Div {
+        let id = format!("{prefix}.report");
+        let text = joined(lines.iter());
+        let mut colors = Vec::new();
+        let mut start = 0;
+        for line in lines {
+            colors.extend(looks(line, start));
+            start += line.text.len() + 1;
+        }
+        div()
+            .relative()
+            .font_family(cx.theme().mono_font_family.clone())
+            .text_size(px(FONT_SIZE - 0.5))
+            .child(SelectableText::new(eid(id.clone()), text.clone()).highlights(colors))
+            .child(
+                Probe::new(id, Role::Text, "Report")
+                    .value(text)
+                    .element(&self.frame),
+            )
     }
 
     /// Formatted text that fills the space it is given and scrolls in it.
@@ -140,7 +166,7 @@ impl Workbench {
         let shown = (self.markdown.entry(prefix.to_owned())).or_insert_with(|| ShownMarkdown {
             text: Rc::clone(text),
             state: cx.new(|cx| TextViewState::markdown(text, cx)),
-            report: "".into(),
+            report: Rc::default(),
             scroll: ScrollHandle::new(),
         });
         if shown.text != *text {

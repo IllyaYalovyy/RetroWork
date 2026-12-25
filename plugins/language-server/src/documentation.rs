@@ -518,10 +518,7 @@ impl Answer {
             .filter(|part| !part.is_empty())
             .collect();
         ViewContent::Markdown(MarkdownModel {
-            header: (!parts.is_empty()).then(|| TextLine {
-                text: parts.join(" · "),
-                tone: Tone::Muted,
-            }),
+            header: (!parts.is_empty()).then(|| TextLine::new(parts.join(" · "), Tone::Muted)),
             text: shown.text.clone(),
             ..MarkdownModel::default()
         })

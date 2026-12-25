@@ -48,6 +48,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     io::PipeWriter,
     io::{BufRead, BufReader, Read, Write},
+    ops::Range,
     os::unix::{
         ffi::OsStrExt as _,
         fs::OpenOptionsExt as _,
@@ -67,6 +68,11 @@ use std::{
 use rustix::{
     fs::{Access, AtFlags, CWD, accessat},
     process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid},
+};
+
+use crate::{
+    model::Tone,
+    text_log::{EscapeCodes, TextLine},
 };
 
 /// Default number of bytes kept from an output line.
@@ -275,10 +281,23 @@ pub enum Stream {
 pub struct OutputLine {
     /// The pipe the line was read from.
     pub stream: Stream,
-    /// The line's text.
+    /// The line's text, without the escape codes of a terminal.
     pub text: String,
+    /// The parts of the text for which the tool chose a look.
+    pub styles: Vec<(Range<usize>, anstyle::Style)>,
     /// Whether the line exceeded the limit selected for its stream and was cut.
     pub truncated: bool,
+}
+
+impl OutputLine {
+    /// The line as a view shows it, with `tone` where the tool chose no look.
+    pub fn shown(&self, tone: Tone) -> TextLine {
+        TextLine {
+            text: self.text.clone(),
+            tone,
+            styles: self.styles.clone(),
+        }
+    }
 }
 
 /// How a task ended.
@@ -722,7 +741,10 @@ impl ErrorTail {
     /// Reads `output` to its end, keeping the last [`STDERR_TAIL_LINES`].
     fn fill(&self, output: impl Read) {
         let mut reader = BufReader::new(output);
-        while let Ok(Some(line)) = read_line(&mut reader, Stream::Stderr, MAX_LINE_BYTES) {
+        let mut codes = EscapeCodes::default();
+        while let Ok(Some(line)) =
+            read_line(&mut reader, &mut codes, Stream::Stderr, MAX_LINE_BYTES)
+        {
             let lines = &mut self.read().0;
             if lines.len() == STDERR_TAIL_LINES {
                 lines.pop_front();
@@ -1026,7 +1048,8 @@ fn start_reader(
         .name("task-reader".into())
         .spawn(move || {
             let mut reader = BufReader::new(pipe);
-            while let Ok(Some(line)) = read_line(&mut reader, stream, limit) {
+            let mut codes = EscapeCodes::default();
+            while let Ok(Some(line)) = read_line(&mut reader, &mut codes, stream, limit) {
                 // Blocks while the runner is behind: backpressure.
                 if lines.send(line).is_err() {
                     break;
@@ -1038,6 +1061,7 @@ fn start_reader(
 
 fn read_line(
     reader: &mut impl BufRead,
+    codes: &mut EscapeCodes,
     stream: Stream,
     limit: usize,
 ) -> std::io::Result<Option<OutputLine>> {
@@ -1071,12 +1095,11 @@ fn read_line(
     if !any {
         return Ok(None);
     }
-    if kept.last() == Some(&b'\r') {
-        kept.pop();
-    }
+    let line = codes.read(&String::from_utf8_lossy(&kept));
     Ok(Some(OutputLine {
         stream,
-        text: String::from_utf8_lossy(&kept).into_owned(),
+        text: line.text,
+        styles: line.styles,
         truncated,
     }))
 }
@@ -1489,6 +1512,7 @@ mod tests {
         Some(OutputLine {
             stream: Stream::Stdout,
             text: text.into(),
+            styles: Vec::new(),
             truncated: false,
         })
     }
@@ -1498,28 +1522,19 @@ mod tests {
         let mut long = vec![b'x'; MAX_LINE_BYTES + 100];
         long.extend_from_slice(b"\nnext\r\nlast");
         let mut reader = BufReader::with_capacity(64, &long[..]);
-        let first = read_line(&mut reader, Stream::Stdout, MAX_LINE_BYTES)
-            .unwrap()
-            .unwrap();
+        let mut codes = EscapeCodes::default();
+        let mut read = |reader: &mut dyn BufRead| {
+            let mut reader = reader;
+            read_line(&mut reader, &mut codes, Stream::Stdout, MAX_LINE_BYTES).unwrap()
+        };
+        let first = read(&mut reader).unwrap();
         assert_eq!(first.text.len(), MAX_LINE_BYTES);
         assert!(first.truncated);
-        assert_eq!(
-            read_line(&mut reader, Stream::Stdout, MAX_LINE_BYTES).unwrap(),
-            line("next")
-        );
-        assert_eq!(
-            read_line(&mut reader, Stream::Stdout, MAX_LINE_BYTES).unwrap(),
-            line("last")
-        );
-        assert_eq!(
-            read_line(&mut reader, Stream::Stdout, MAX_LINE_BYTES).unwrap(),
-            None
-        );
+        assert_eq!(read(&mut reader), line("next"));
+        assert_eq!(read(&mut reader), line("last"));
+        assert_eq!(read(&mut reader), None);
         let mut invalid = BufReader::new(&[0xff, b'a', b'\n'][..]);
-        assert_eq!(
-            read_line(&mut invalid, Stream::Stdout, MAX_LINE_BYTES).unwrap(),
-            line("\u{fffd}a")
-        );
+        assert_eq!(read(&mut invalid), line("\u{fffd}a"));
     }
 
     #[test]

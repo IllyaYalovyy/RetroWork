@@ -66,7 +66,7 @@ impl Workbench {
                         div()
                             .flex_1()
                             .min_h_0()
-                            .child(self.render_text(prefix, model, window, cx)),
+                            .child(self.render_text(prefix, target, model, window, cx)),
                     )
                     .children(field)
                     .into_any_element()
@@ -91,7 +91,7 @@ impl Workbench {
                 self.hint("source", "This content requires a document")
             }
             ViewContent::Chooser(_) => self.hint(&prefix, "This list opens over the window"),
-            ViewContent::Text(model) => self.render_text(prefix, model, window, cx),
+            ViewContent::Text(model) => self.render_text(prefix, target, model, window, cx),
             ViewContent::Markdown(model) => self.render_markdown(prefix, target, model, cx),
             ViewContent::Properties(model) => self.render_properties(prefix, model),
         }
@@ -245,7 +245,7 @@ impl Workbench {
             self.hint(&prefix, "No records match.")
         } else {
             let row_prefix = prefix.clone();
-            let scroll = self.list(&prefix).scroll.clone();
+            let scroll = self.lists.entry(prefix.clone()).or_default().clone();
             let context = match &target {
                 ViewTarget::View(view) => Some(MenuContext::ListRow(view.clone())),
                 ViewTarget::Document(_) => None,
@@ -358,115 +358,6 @@ impl Workbench {
 
     pub(super) fn scroll(&mut self, prefix: &str) -> &mut ScrollState {
         self.scrolls.entry(prefix.to_owned()).or_default()
-    }
-
-    fn list(&mut self, prefix: &str) -> &mut ListState {
-        self.lists.entry(prefix.to_owned()).or_default()
-    }
-
-    pub(in crate::workbench) fn render_text<
-        Lines: std::ops::Deref<Target = Vec<TextLine>> + Clone + 'static,
-    >(
-        &mut self,
-        prefix: String,
-        model: TextModel<Lines>,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let TextModel {
-            lines,
-            empty_hint,
-            header,
-            selected,
-        } = model;
-        let header = header.map(|line| self.text_header(&prefix, line));
-        let list = self.list(&prefix);
-        let body = if lines.is_empty() {
-            list.seen_len = 0;
-            list.seen_selected = None;
-            self.hint(&prefix, &empty_hint)
-        } else {
-            match selected.filter(|&line| line < lines.len()) {
-                // Bring a newly selected line into view.
-                Some(line) if list.seen_selected != Some(line) => {
-                    list.scroll.scroll_to_item(line, ScrollStrategy::Center);
-                }
-                Some(_) => {}
-                // Follow new output.
-                None if lines.len() != list.seen_len => {
-                    list.scroll
-                        .scroll_to_item(lines.len() - 1, ScrollStrategy::Bottom);
-                }
-                None => {}
-            }
-            list.seen_len = lines.len();
-            list.seen_selected = selected;
-            let scroll = list.scroll.clone();
-            self.text_lines(&prefix, lines, selected, &scroll, cx)
-        };
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .children(header)
-            .child(div().flex_1().min_h_0().child(body))
-            .into_any_element()
-    }
-
-    fn text_lines<Lines: std::ops::Deref<Target = Vec<TextLine>> + Clone + 'static>(
-        &self,
-        prefix: &str,
-        lines: Lines,
-        selected: Option<usize>,
-        scroll: &UniformListScrollHandle,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let prefix = prefix.to_owned();
-        uniform_list(
-            eid(format!("{prefix}.lines")),
-            lines.len(),
-            cx.processor(move |this: &mut Self, range: Range<usize>, _, _| {
-                range
-                    .map(|index| {
-                        let line = &lines[index];
-                        let is_selected = selected == Some(index);
-                        div()
-                            .id(eid(format!("{prefix}.line.{index}")))
-                            .relative()
-                            .h(px(ROW_HEIGHT))
-                            .w_full()
-                            .px_2()
-                            .flex()
-                            .items_center()
-                            .map(|this| {
-                                if is_selected {
-                                    this.bg(selection()).text_color(selection_text())
-                                } else {
-                                    this.text_color(theme::tone(line.tone))
-                                }
-                            })
-                            .tooltip(super::probed_tooltip(
-                                line.text.clone(),
-                                format!("{prefix}.line.{index}.tooltip"),
-                                &this.frame,
-                            ))
-                            .child(div().truncate().child(line.text.clone()))
-                            .child(
-                                Probe::new(
-                                    format!("{prefix}.line.{index}"),
-                                    Role::Text,
-                                    line.text.clone(),
-                                )
-                                .selected(is_selected)
-                                .element(&this.frame),
-                            )
-                    })
-                    .collect::<Vec<_>>()
-            }),
-        )
-        .track_scroll(scroll)
-        .size_full()
-        .into_any_element()
     }
 
     fn render_properties(&mut self, prefix: String, model: PropertyModel) -> AnyElement {

@@ -34,8 +34,8 @@ use gpui::{
     Action, AnyElement, AnyWindowHandle, App, AppContext as _, ClickEvent, Context, DispatchPhase,
     Div, ElementId, Entity, FocusHandle, Focusable, InteractiveElement as _, IntoElement,
     KeyDownEvent, Keystroke, MouseButton, MouseDownEvent, ParentElement as _, Pixels, Render,
-    ScrollHandle, ScrollStrategy, SharedString, Stateful, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Task, UniformListScrollHandle, Window, WindowOptions, canvas,
+    ScrollHandle, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Task, UniformListScrollHandle, Window, WindowOptions, canvas,
     component::{
         Icon, Sizable as _, ThemeMode, WindowExt as _,
         button::{Button, ButtonVariants as _},
@@ -48,8 +48,8 @@ use gpui::{
 };
 use retrowork_platform::{
     CommandId, DesktopRequest, FocusTarget, Followed, InputModel, KeyChord, MenuId, Platform,
-    PropertyModel, Setting, TableModel, TextLine, TextModel, Tone, TreeModel, ViewAction,
-    ViewContent, ViewEvent, ViewId, ViewLocation, ViewTarget, core::COMMAND_EXIT,
+    PropertyModel, Setting, TableModel, TextModel, Tone, TreeModel, ViewAction, ViewContent,
+    ViewEvent, ViewId, ViewLocation, ViewTarget, core::COMMAND_EXIT,
 };
 use serde_json::Value;
 
@@ -114,14 +114,6 @@ fn open_test_workbench(
     });
     cx.run_until_parked();
     (futures::FutureExt::now_or_never(opening).expect("the window opened")).unwrap()
-}
-
-/// Scroll position and what the last frame showed of one virtualized list.
-#[derive(Default)]
-struct ListState {
-    scroll: UniformListScrollHandle,
-    seen_len: usize,
-    seen_selected: Option<usize>,
 }
 
 /// Scroll position of one tree or property list.
@@ -216,12 +208,16 @@ pub struct Workbench {
     pub(crate) frame: SharedFrame,
     /// Scroll state of each virtualized list, by element id prefix, so that
     /// lists in different views and documents scroll independently.
-    lists: HashMap<String, ListState>,
+    lists: HashMap<String, UniformListScrollHandle>,
     /// Scroll position of each tree and property list, by element id prefix, so
     /// that it lasts while the docks change or another tab is in front.
     scrolls: HashMap<String, ScrollState>,
     /// The formatted text of each view, by element id prefix.
     markdown: HashMap<String, render::ShownMarkdown>,
+    /// The lines of text of each view, by element id prefix, and the prefix of
+    /// those that have the keyboard.
+    texts: HashMap<String, render::ShownText>,
+    focused_text: Option<String>,
     /// The tab rows of the docks and the documents, by name.
     tab_strips: HashMap<String, TabStrip>,
     /// Inputs of docked views, including filters created on first focus.
@@ -443,6 +439,8 @@ impl Workbench {
             lists: HashMap::new(),
             scrolls: HashMap::new(),
             markdown: HashMap::new(),
+            texts: HashMap::new(),
+            focused_text: None,
             tab_strips: HashMap::new(),
             view_inputs: BTreeMap::new(),
             submitted_inputs: BTreeMap::new(),
@@ -551,6 +549,7 @@ impl Workbench {
         if self.path_prompt.is_some() || self.dialog_open {
             return;
         }
+        self.report_focused_text(window, cx);
         if let Some(menu) = self.focused_tree_menu(window)
             && self.tree_menu_key(&menu, action.chord.as_str(), window, cx)
         {
@@ -891,7 +890,7 @@ impl Workbench {
                     }
                 }
             }
-            Some(FocusTarget::DocumentFind) => self.open_bar(find::BarMode::Find, window, cx),
+            Some(FocusTarget::Find) => self.open_bar(find::BarMode::Find, window, cx),
             Some(FocusTarget::DocumentReplace) => self.open_bar(find::BarMode::Replace, window, cx),
             Some(FocusTarget::DocumentGoToLine) => {
                 self.open_bar(find::BarMode::GoToLine, window, cx)
@@ -921,6 +920,7 @@ impl Workbench {
             Some(FocusTarget::ViewTree(view)) => {
                 (self.tree_focus(&format!("view.{view}"), cx)).focus(window, cx);
             }
+            Some(FocusTarget::ViewText(view)) => self.enter_text(view, window, cx),
             // A context menu or a dialog that is not drawn yet looks like lost
             // focus.
             None if self.path_prompt.is_none()

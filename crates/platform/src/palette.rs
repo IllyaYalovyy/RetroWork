@@ -207,6 +207,7 @@ impl Platform {
             let place = match context {
                 MenuContext::Editor => "Editor",
                 MenuContext::Tab => "Tab",
+                MenuContext::Text => "Text",
                 MenuContext::Gutter(_) => continue,
                 MenuContext::TreeNode(view) | MenuContext::ListRow(view) => contributions
                     .view(view)

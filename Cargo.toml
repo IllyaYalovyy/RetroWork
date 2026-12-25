@@ -44,6 +44,9 @@ retrowork-projects = { path = "plugins/projects" }
 retrowork-rust = { path = "plugins/rust" }
 retrowork-workbench = { path = "crates/workbench" }
 
+# Reads the escape codes for colours in what a program prints.
+anstream = { version = "1.0.1", default-features = false }
+anstyle = "1.0.14"
 # Finds changed lines as Git does. The version that gix uses.
 gix-imara-diff = "=0.3.4"
 # GPUI stack. `gpui-kit` pins the matching `gpui-pre` snapshot (=0.3.16) and the

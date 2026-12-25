@@ -206,6 +206,7 @@ mod tests {
             &OutputLine {
                 stream,
                 text: text.into(),
+                styles: Vec::new(),
                 truncated: false,
             },
         )
@@ -292,6 +293,7 @@ mod tests {
                 let line = OutputLine {
                     stream,
                     text: line.into(),
+                    styles: Vec::new(),
                     truncated: false,
                 };
                 assert_eq!(
@@ -398,6 +400,7 @@ mod tests {
         let cut = OutputLine {
             stream: Stream::Stdout,
             text: "test tests::adds ... ok".into(),
+            styles: Vec::new(),
             truncated: true,
         };
         assert_eq!(event(&project(), &cut), None);

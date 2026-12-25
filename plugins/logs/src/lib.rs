@@ -437,7 +437,8 @@ impl ViewProvider for SourcesView {
             | ViewEvent::InputAction { .. }
             | ViewEvent::TreeCheck(_)
             | ViewEvent::TreePreview(_)
-            | ViewEvent::OpenLink(_) => {}
+            | ViewEvent::OpenLink(_)
+            | ViewEvent::OpenPlace(..) => {}
         }
         Ok(())
     }
@@ -496,7 +497,8 @@ impl ViewProvider for LogDocumentView {
             | ViewEvent::InputAction { .. }
             | ViewEvent::TreeCheck(_)
             | ViewEvent::TreePreview(_)
-            | ViewEvent::OpenLink(_) => {}
+            | ViewEvent::OpenLink(_)
+            | ViewEvent::OpenPlace(..) => {}
         }
         Ok(())
     }
