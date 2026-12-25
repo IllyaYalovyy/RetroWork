@@ -1749,9 +1749,12 @@ fn code_action(platform: &mut Platform, title: &str) -> SourceChoiceEvent {
             "no `{title}` action: {:?}",
             platform.shell().source_choices().map(|list| &list.rows)
         );
-        platform
-            .execute(&CommandId::literal(COMMAND_CODE_ACTIONS), None)
-            .unwrap();
+        // The server refuses while it reads the workspace again.
+        if (platform.execute(&CommandId::literal(COMMAND_CODE_ACTIONS), None)).is_err() {
+            platform.wait(Duration::from_millis(20));
+            platform.pump();
+            continue;
+        }
         settle(platform, "a code action answer", |platform| {
             let status = platform.shell().status();
             !status.contains("reading the workspace") && !status.contains("asking about")
