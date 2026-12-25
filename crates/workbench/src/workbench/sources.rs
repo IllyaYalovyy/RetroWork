@@ -18,7 +18,7 @@ mod mirror;
 use super::{find::SearchBar, render::DocumentView, review::Dressing, *};
 use gpui::component::{
     ActiveTheme as _, Rope, Sizable as _,
-    highlighter::{Diagnostic as EditorDiagnostic, DiagnosticSeverity},
+    highlighter::{Diagnostic as EditorDiagnostic, DiagnosticSeverity, LanguageRegistry},
     input::{
         AutoClosingPair, Editor, EditorState, InputEditsEvent, Position, RangeDecoration,
         RangeDecorationCollection, RangeDecorationStyle, RopeExt, SyntaxContext, TabSize,
@@ -27,8 +27,8 @@ use gpui::component::{
     },
 };
 use retrowork_platform::{
-    DocumentId, EditorGroup, GroupId, Indentation, Reveal, Severity, SourceLanguage,
-    SourceLanguages, SourceModel, TextPoint,
+    DocumentId, EditorGroup, GroupId, Indentation, Reveal, Severity, SourceLanguages, SourceModel,
+    TextPoint,
     brackets::{MAX_SCANNED_BYTES, matching_bracket},
     document_session::{
         Diagnostic, DocumentSession, SemanticColor, SemanticHighlighting, SemanticKind, SourceEdit,
@@ -121,7 +121,10 @@ pub(super) struct CaretStatus {
 fn language_title(name: &str) -> String {
     match name {
         "" | "text" => "Plain Text".to_owned(),
-        "json" | "toml" | "yaml" | "html" | "css" | "sql" => name.to_uppercase(),
+        "bash" => "Shell Script".to_owned(),
+        "gitignore" => "Ignore List".to_owned(),
+        "make" => "Makefile".to_owned(),
+        "json" | "toml" | "yaml" | "html" | "xml" | "ini" | "css" | "sql" => name.to_uppercase(),
         _ => {
             let mut letters = name.chars();
             let first = letters.next().into_iter().flat_map(char::to_uppercase);
@@ -463,9 +466,6 @@ impl Workbench {
             let rules = model
                 .language
                 .and_then(|name| self.platform.services().get::<SourceLanguages>()?.get(name));
-            if let Some(rules) = &rules {
-                configure_language(rules, cx);
-            }
             editor.input.update(cx, |input, cx| {
                 input.set_highlighter(model.language.unwrap_or_default(), cx)
             });
@@ -1118,21 +1118,28 @@ impl SourceEditor {
     }
 }
 
-/// Applies contributed pairs through the editor component's language settings.
-fn configure_language(language: &SourceLanguage, cx: &mut App) {
-    let pairs = language.closing_pairs.iter().map(|pair| {
-        let closing = AutoClosingPair::new(pair.open, pair.close);
-        if pair.code_only {
-            closing.not_in([SyntaxContext::String, SyntaxContext::Comment])
-        } else {
-            closing
+/// Tells the editor component the pairs and the grammars of all languages.
+pub(super) fn configure_languages(platform: &Platform, cx: &mut App) {
+    let languages = platform.services().get::<SourceLanguages>();
+    for language in languages.iter().flat_map(|languages| languages.all()) {
+        let pairs = language.closing_pairs.iter().map(|pair| {
+            let closing = AutoClosingPair::new(pair.open, pair.close);
+            if pair.code_only {
+                closing.not_in([SyntaxContext::String, SyntaxContext::Comment])
+            } else {
+                closing
+            }
+        });
+        set_language_config(
+            language.name,
+            LanguageConfig::default().auto_closing_pairs(pairs),
+            cx,
+        );
+        let grammars = LanguageRegistry::singleton();
+        if let Some(grammar) = language.grammar.and_then(|name| grammars.language(name)) {
+            grammars.register(language.name, &grammar);
         }
-    });
-    set_language_config(
-        language.name,
-        LanguageConfig::default().auto_closing_pairs(pairs),
-        cx,
-    );
+    }
 }
 
 /// Finds a one-based character position without scanning the line prefix.
@@ -1174,7 +1181,7 @@ mod tests {
     use gpui::TestAppContext;
     use retrowork_platform::{
         ActivationContext, ActivationError, CommandContext, CommandError, DocumentFactory,
-        DocumentKind, Module, ModuleManifest, OpenedDocument, Shell, ViewProvider,
+        DocumentKind, Module, ModuleManifest, OpenedDocument, Shell, SourceLanguage, ViewProvider,
     };
 
     /// A read-only Rust document whose text keeps its identity between frames.
@@ -1816,9 +1823,8 @@ mod tests {
                 SourceLanguage {
                     name: "rust",
                     extensions: &["rs"],
-                    line_comment: None,
-                    closing_pairs: &[],
                     match_brackets: true,
+                    ..SourceLanguage::default()
                 },
             )?;
             cx.provide(languages)?;

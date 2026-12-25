@@ -252,10 +252,13 @@ cursor is.
    `retrowork_editor::MODULE_ID` in its manifest.
 2. In `activate`, get `retrowork_editor::SourceLanguages` with
    `cx.require_service()` and call `languages.register(cx, rules)?` with
-   a `SourceLanguage`. Give it a unique lowercase name and one or more
-   exact file extensions without dots. Set `line_comment` to the token
+   a `SourceLanguage`. Give it a unique lowercase name and what recognizes its
+   files: exact extensions without dots, exact file names, or the programs
+   named in a first line that starts with `#!`. Without a grammar of that name, `grammar`
+   names the language whose colors it borrows. Set `line_comment` to the token
    Toggle Comment inserts and removes, or `None` to leave that command
-   unavailable. Each `ClosingPair` specifies an opener and closer. Use
+   unavailable, and `line_comment_end` if the comment must be closed.
+   `indentation` is the convention of the language, if it has one. Each `ClosingPair` specifies an opener and closer. Use
    `code_only` to suppress pairing in strings and comments when a grammar
    supplies syntax context. An empty list disables automatic pairing for
    the language. Leave `match_brackets` off unless Rust-style bracket
@@ -266,10 +269,11 @@ cursor is.
    Toggle Comment or Ctrl+Shift+C to add or remove `#` on selected lines.
 
 The Editor resolves the rules from the current file path, including after
-Save As or reopening a saved tab. An unclaimed extension uses plain text.
-Duplicate names or extensions fail registration. Registrations commit with their
+Save As or reopening a saved tab. An unclaimed file uses plain text.
+Duplicate names, extensions, file names or programs fail registration. Registrations commit with their
 module and are removed at platform shutdown. `SourceLanguages::get`,
-`for_path` and `contributor` expose the committed rules and their owner.
+`for_path`, `for_file` and `contributor` expose the committed rules and their
+owner.
 
 Use a canonical grammar name such as `rust` to select highlighting already
 compiled into the application. The `text` name is reserved for plain text.

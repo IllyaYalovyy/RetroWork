@@ -9,8 +9,17 @@ publish.workspace = true
 [dependencies]
 semver = { workspace = true }
 futures = { workspace = true }
-# Incremental Tree-sitter highlighting of Rust sources in the editor.
-gpui = { workspace = true, features = ["tree-sitter-rust"] }
+# Incremental Tree-sitter highlighting of the files a Rust project holds.
+gpui = { workspace = true, features = [
+    "tree-sitter-bash",
+    "tree-sitter-diff",
+    "tree-sitter-html",
+    "tree-sitter-make",
+    "tree-sitter-markdown",
+    "tree-sitter-rust",
+    "tree-sitter-toml",
+    "tree-sitter-yaml",
+] }
 similar = "=2.7.0"
 retrowork-platform = { workspace = true }
 serde = { workspace = true }

@@ -1031,6 +1031,16 @@ No library or tool was added. The choices, with what was reused:
   canonical name and its editing-name resolver is private. Rust shares its
   name and extensions with its existing language-server adapter. The sample
   uses the editor registration alone. No dependency was added.
+- **Common files use the component's grammars.** The Editor registers the file
+  types that a Rust project holds, so that no plugin is needed to read a
+  manifest. The Tree-sitter grammars for Bash, diff, HTML, Make, Markdown, TOML
+  and YAML are features of GPUI Kit (`tree-sitter-bash`, `tree-sitter-diff`,
+  `tree-sitter-html`, `tree-sitter-make`, `tree-sitter-md`,
+  `tree-sitter-toml-ng` and `tree-sitter-yaml`, all MIT); JSON comes with all of
+  them. GPUI Kit has none for XML and Dockerfiles, which borrow the
+  ones of HTML and Bash: elements, attributes, strings, comments and commands
+  are colored correctly. INI files and ignore lists stay plain, as no grammar in
+  the component fits them.
 - **Bracket matching is written here.** The component neither matches brackets
   nor exposes its syntax tree (the highlighter is private to the editor state),
   so a scan skips comments, strings, raw strings, character literals and

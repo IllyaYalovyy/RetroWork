@@ -27,7 +27,7 @@ impl Module for LanguageSample {
                     close: ">",
                     code_only: false,
                 }],
-                match_brackets: false,
+                ..SourceLanguage::default()
             },
         )
     }

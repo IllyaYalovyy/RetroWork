@@ -1,6 +1,6 @@
 //! Module-owned file recognition and source editor rules.
 
-use std::{path::Path, rc::Rc};
+use std::{ffi::OsStr, path::Path, rc::Rc};
 
 use crate::{ActivationContext, ActivationError, ModuleId, Registry};
 
@@ -48,18 +48,46 @@ pub struct ClosingPair {
 }
 
 /// Editing rules selected for a file independently of language server availability.
-#[derive(Debug)]
+/// It is recognized by at least one of a name, an extension or an interpreter.
+#[derive(Debug, Default)]
 pub struct SourceLanguage {
     /// Name shown in the editor. Use the canonical grammar name for highlighting.
     pub name: &'static str,
+    /// A language whose grammar colors this one, if it has none of its own.
+    pub grammar: Option<&'static str>,
     /// Exact, case-sensitive file extensions without a leading dot.
     pub extensions: &'static [&'static str],
+    /// Exact, case-sensitive names of files, such as `Makefile`. They come
+    /// before extensions, and also hold for the name with something appended,
+    /// as in `Makefile.release`, unless that extension is known.
+    pub file_names: &'static [&'static str],
+    /// Programs that run a file which starts with `#!` and has no other rule.
+    pub interpreters: &'static [&'static str],
     /// Prefix inserted or removed by Toggle Comment.
     pub line_comment: Option<&'static str>,
+    /// What closes a commented line, for languages that need it.
+    pub line_comment_end: &'static str,
     /// Automatic pairs replace the editor component's default pairs.
     pub closing_pairs: &'static [ClosingPair],
     /// Highlight matching structural brackets using Rust lexical rules.
     pub match_brackets: bool,
+    /// Columns of one indentation level and whether it is a tab character,
+    /// where these files have a convention. Comes before the user's settings,
+    /// and after the configuration files of a project.
+    pub indentation: Option<(usize, bool)>,
+}
+
+impl SourceLanguage {
+    /// The keys it is found by: its name, and what recognizes its files.
+    fn keys(&self) -> impl Iterator<Item = String> {
+        let of = |kind: &'static str, names: &'static [&'static str]| {
+            names.iter().map(move |name| format!("{kind}:{name}"))
+        };
+        std::iter::once(format!("source-language:{}", self.name))
+            .chain(of("source-extension", self.extensions))
+            .chain(of("source-file", self.file_names))
+            .chain(of("source-interpreter", self.interpreters))
+    }
 }
 
 /// The Editor's language registry. Contributions become visible together at
@@ -72,9 +100,9 @@ impl SourceLanguages {
         Self(Registry::new(owner))
     }
 
-    /// Registers a language during activation. The contributor must depend on
-    /// the registry owner. Editor component aliases, duplicate names and
-    /// duplicate extensions are rejected before any keys are staged.
+    /// Registers a language during activation. The contributor must be the
+    /// registry owner or depend on it. Editor component aliases, duplicate
+    /// names and duplicate files are rejected before any keys are staged.
     pub fn register(
         &self,
         cx: &mut ActivationContext<'_>,
@@ -92,13 +120,16 @@ impl SourceLanguages {
                     byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"-_".contains(&byte)
                 })
         };
+        let names = [language.file_names, language.interpreters];
         if !valid_name(language.name)
             || language.name == "text"
-            || language.extensions.is_empty()
+            || (language.extensions.is_empty() && names.iter().all(|names| names.is_empty()))
             || language
                 .extensions
                 .iter()
                 .any(|extension| extension.is_empty() || extension.contains(['.', '/', '\\', '\0']))
+            || (names.into_iter().flatten())
+                .any(|name| name.is_empty() || name.contains(['/', '\\', '\0']))
             || language
                 .line_comment
                 .is_some_and(|token| token.is_empty() || token.chars().any(char::is_whitespace))
@@ -112,15 +143,16 @@ impl SourceLanguages {
                 language.name
             )));
         }
-        let keys = std::iter::once(format!("source-language:{}", language.name))
-            .chain(
-                language
-                    .extensions
-                    .iter()
-                    .map(|ext| format!("source-extension:{ext}")),
-            )
-            .collect();
+        let keys = language.keys().collect();
         self.0.register_keys(cx, keys, Rc::new(language))
+    }
+
+    /// All languages, by name.
+    pub fn all(&self) -> Vec<Rc<SourceLanguage>> {
+        let mut languages = self.0.values();
+        languages.sort_by_key(|language| language.name);
+        languages.dedup_by_key(|language| language.name);
+        languages
     }
 
     /// Returns the registered rules for a language name.
@@ -128,10 +160,33 @@ impl SourceLanguages {
         self.0.get(&format!("source-language:{name}"))
     }
 
-    /// Returns the rules for the last extension of a file.
+    /// Returns the rules for a file by its name, its last extension, or its
+    /// name without that extension.
     pub fn for_path(&self, path: &Path) -> Option<Rc<SourceLanguage>> {
-        self.0
-            .get(&format!("source-extension:{}", path.extension()?.to_str()?))
+        let named = |name: Option<&OsStr>| self.0.get(&format!("source-file:{}", name?.to_str()?));
+        let extended = |extension: Option<&OsStr>| {
+            (self.0).get(&format!("source-extension:{}", extension?.to_str()?))
+        };
+        named(path.file_name())
+            .or_else(|| extended(path.extension()))
+            .or_else(|| named(path.file_stem()))
+    }
+
+    /// Returns the rules for a file by its path, or else by the program its
+    /// first line asks for, as in `#!/usr/bin/env bash`.
+    pub fn for_file(&self, path: &Path, text: &str) -> Option<Rc<SourceLanguage>> {
+        self.for_path(path).or_else(|| {
+            let command = text.strip_prefix("#!")?.lines().next()?;
+            let mut words = command.split_whitespace();
+            let program = |word: &str| word.rsplit('/').next().map(str::to_owned);
+            let first = program(words.next()?)?;
+            let program = if first == "env" {
+                program(words.find(|word| !word.starts_with('-') && !word.contains('='))?)?
+            } else {
+                first
+            };
+            self.0.get(&format!("source-interpreter:{program}"))
+        })
     }
 
     /// Identifies the module that registered the named language.
@@ -185,8 +240,69 @@ mod tests {
             name,
             extensions,
             line_comment: Some("#"),
-            closing_pairs: &[],
-            match_brackets: false,
+            ..SourceLanguage::default()
+        }
+    }
+
+    #[test]
+    fn files_are_recognized_by_name_extension_or_first_line() {
+        let platform = Platform::builder()
+            .module(Editor)
+            .module(Adapter {
+                id: "test.adapter",
+                depends_on_editor: true,
+                activate: |languages, cx| {
+                    languages.register(
+                        cx,
+                        SourceLanguage {
+                            name: "build",
+                            file_names: &["Build", ".build"],
+                            ..SourceLanguage::default()
+                        },
+                    )?;
+                    languages.register(
+                        cx,
+                        SourceLanguage {
+                            interpreters: &["script"],
+                            ..language("script", &["scr"])
+                        },
+                    )?;
+                    let nothing = languages.register(cx, language("nothing", &[]));
+                    assert!(nothing.is_err(), "no file could have this language");
+                    Ok(())
+                },
+            })
+            .build();
+        let languages = platform.services().get::<SourceLanguages>().unwrap();
+        let names: Vec<_> = languages.all().iter().map(|rules| rules.name).collect();
+        assert_eq!(names, ["build", "script"]);
+        let of = |path: &str, text: &str| {
+            (languages.for_file(Path::new(path), text)).map(|rules| rules.name)
+        };
+        for path in [
+            "Build",
+            "a/Build",
+            "Build.release",
+            ".build",
+            ".build.local",
+        ] {
+            assert_eq!(of(path, ""), Some("build"), "{path}");
+        }
+        assert_eq!(of("Build.scr", ""), Some("script"));
+        assert_eq!(of("build", ""), None);
+        for line in [
+            "#!/bin/script",
+            "#!/usr/bin/env script -x",
+            "#! /usr/bin/env -S A=b script",
+        ] {
+            assert_eq!(
+                of("run", &format!("{line}\nrest")),
+                Some("script"),
+                "{line}"
+            );
+        }
+        for text in ["", "#!", "#!/usr/bin/env", "#!/bin/other", "script"] {
+            assert_eq!(of("run", text), None, "{text}");
         }
     }
 

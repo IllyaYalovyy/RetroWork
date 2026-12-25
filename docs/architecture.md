@@ -905,7 +905,8 @@ without a restart. The indentation of a file is decided part by part
 file's folder or above it (Rust files only; `tab_spaces`, `hard_tabs`, read
 with `toml`), the `.editorconfig` files that apply (read with `ec4rs`;
 `indent_style`, `indent_size`, `tab_width`, including `indent_size = tab`),
-and the settings. Widths outside 1 to 16 are ignored or shortened. These
+the convention of the file's language, such as tabs in a makefile, and the
+settings. Widths outside 1 to 16 are ignored or shortened. These
 files are read on the UI thread. Each is opened without blocking and must be a
 regular file of at most 64 KiB, otherwise it is ignored with a warning in the
 Output and skipped (the lookup goes on to the alternate name and the

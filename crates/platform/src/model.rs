@@ -504,6 +504,8 @@ pub enum IndentationOrigin {
     /// The editor settings.
     #[default]
     Settings,
+    /// The convention for files of the document's language.
+    Language,
     /// An `.editorconfig` file that applies to the document.
     EditorConfig,
     /// The `rustfmt.toml` or `.rustfmt.toml` file of the document's package.
@@ -515,6 +517,7 @@ impl IndentationOrigin {
     pub fn label(self) -> &'static str {
         match self {
             IndentationOrigin::Settings => "settings",
+            IndentationOrigin::Language => "language",
             IndentationOrigin::EditorConfig => ".editorconfig",
             IndentationOrigin::Rustfmt => "rustfmt.toml",
         }

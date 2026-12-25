@@ -161,6 +161,11 @@ In **File > Settings**, open the user or project settings file and set
 `editor.semantic-highlighting = false` to use syntax colors alone. The editor
 status line reports when semantic highlighting reaches its file or token limit.
 
+The other files of a project have syntax colors too: TOML (also `Cargo.lock`),
+YAML, JSON, Markdown, HTML, XML, shell scripts, makefiles, Dockerfiles and
+patches. They are recognized by name, by extension or, for scripts, by a first
+line such as `#!/bin/sh`. The status bar names the type.
+
 Place the cursor on a Rust macro call and choose **Code > Expand Macro**
 (Ctrl+Alt+M) to see rust-analyzer's recursive expansion in a read-only Rust tab.
 The title names the macro and the source location. Editing or closing the
@@ -985,9 +990,9 @@ a line leaves that line out). Each is one edit, so one **Ctrl+Z** reverts it:
 | Delete Line | Ctrl+E |
 
 Toggle Comment puts `// ` at the shallowest indentation of the lines, or takes
-the marker out when every non-blank line has it; indentation is kept. It is
-offered for Rust, whose line comment is `//`, and a document of any other kind
-disables it and says why. Every line command needs a source that accepts
+the marker out when every non-blank line has it; indentation is kept. The marker
+is the one of the file's type, such as `# ` in TOML or `<!-- -->` around each
+line of Markdown; a type without comments disables the command. Every line command needs a source that accepts
 edits. Indent and Outdent use the editor component's own commands, so Outdent
 removes one level only from a line that starts with a whole level (the Tab
 width), and Indent adds a level to blank lines too. The shortcuts replace the

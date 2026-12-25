@@ -62,6 +62,7 @@ mod document;
 mod formatting;
 mod history;
 mod indentation;
+mod languages;
 mod settings;
 mod watch;
 
@@ -253,6 +254,9 @@ impl Module for EditorModule {
     fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
         cx.provide(Rc::new(SaveFormatters::new(cx.module().clone())))?;
         let languages = Rc::new(SourceLanguages::new(cx.module().clone()));
+        for language in languages::common() {
+            languages.register(cx, language)?;
+        }
         cx.provide(Rc::clone(&languages))?;
         let style_of = settings::EditorSettings::register(cx)?.style_of();
         cx.provide(Rc::new(DefaultStyle(style_of.clone())))?;

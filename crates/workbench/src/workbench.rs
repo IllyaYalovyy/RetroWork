@@ -279,6 +279,7 @@ impl Workbench {
     pub fn new(platform: Platform, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let keymap = platform.services().get::<Keymap>().unwrap_or_default();
         keymap.reload(&platform, cx);
+        sources::configure_languages(&platform, cx);
         let palette_choices = (platform.services().get::<PaletteChoices>()).unwrap_or_default();
 
         let filter_input = cx.new(|cx| InputState::new(window, cx));

@@ -333,6 +333,12 @@ closed may require a new measurement.
   files and slower parses finish in a debounced, cancellable background parse,
   and a background tree whose text has changed is discarded. Closing a
   document drops its editor, parser, tree and pending parse.
+- TOML, YAML, JSON, Markdown, HTML, XML, shell scripts, makefiles, Dockerfiles
+  and patches are highlighted in the same way and have their comment markers,
+  automatic pairs and usual indentation. INI files, such as `.editorconfig`,
+  and ignore lists have comment markers but no colors. A file is recognized by
+  its name, its extension or the program in a first line that starts with
+  `#!`. Files of these types have no Outline.
 - In the active Rust source, rust-analyzer refines the foreground for types,
   traits, functions, macros, mutable bindings, lifetimes and unsafe operations
   in both themes. During indexing, after an edit, or without a ready server,
@@ -1532,8 +1538,9 @@ typing, and the document becomes modified.
   language. Lines are commented at their shallowest common indentation, as
   `// text`, blank lines are skipped, and indentation is kept. When every
   non-blank line already starts with the token, the token and one space are
-  removed. A caret or selection edge in a removed token moves to where the text
-  closes up. A document of another language, such as a settings file, disables
+  removed. In a language that only has comments with an end, such as HTML, each
+  line gets both ends. A caret or selection edge in a removed token moves to where the text
+  closes up. A document of a language without comments, such as a patch, disables
   the command with the reason "This document's language has no known
   line-comment syntax"; a read-only source disables all seven.
 - **Shortcuts.** They are the NetBeans ones. Alt+Shift+arrows were the

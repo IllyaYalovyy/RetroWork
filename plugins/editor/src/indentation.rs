@@ -74,6 +74,18 @@ impl FileIndentation {
         found
     }
 
+    /// Completes what the files leave open with the convention of a language.
+    pub(crate) fn or_convention(mut self, convention: Option<(usize, bool)>) -> Self {
+        if let Some((width, tabs)) = convention
+            && (self.width.is_none() || self.tabs.is_none())
+        {
+            self.width = self.width.or(Some(width));
+            self.tabs = self.tabs.or(Some(tabs));
+            self.origin = self.origin.or(Some(IndentationOrigin::Language));
+        }
+        self
+    }
+
     /// Takes over the parts a file sets, replacing those of lower precedence.
     fn set(&mut self, width: Option<usize>, tabs: Option<bool>, origin: IndentationOrigin) {
         let width = width

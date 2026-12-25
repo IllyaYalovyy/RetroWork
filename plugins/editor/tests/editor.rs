@@ -58,8 +58,7 @@ impl Module for RustEditorRules {
                 name: "rust",
                 extensions: &["rs"],
                 line_comment: Some("//"),
-                closing_pairs: &[],
-                match_brackets: false,
+                ..SourceLanguage::default()
             },
         )
     }
@@ -2594,7 +2593,7 @@ fn toggle_comment_uses_the_comment_token_of_the_language() {
     execute(&mut platform, COMMAND_TOGGLE_COMMENT).unwrap();
     assert_eq!(
         platform.shell_mut().take_line_command(),
-        Some(LineCommand::Edit(LineEdit::ToggleComment("//")))
+        Some(LineCommand::Edit(LineEdit::ToggleComment("//", "")))
     );
 }
 

@@ -234,6 +234,7 @@ impl Module for RustModule {
                 line_comment: Some("//"),
                 closing_pairs: CLOSING_PAIRS,
                 match_brackets: true,
+                ..SourceLanguage::default()
             },
         )?;
         let servers: Rc<LanguageServers> = cx.require_service()?;

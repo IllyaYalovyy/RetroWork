@@ -32,9 +32,9 @@ pub enum LineCommand {
 /// A command on the selected lines that [`LineEdit::apply`] computes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LineEdit {
-    /// Comments the lines with the given line-comment token, or removes the
-    /// token when every non-blank line already starts with it.
-    ToggleComment(&'static str),
+    /// Comments the lines with the given line-comment token and what closes
+    /// it, if anything, or removes both when every non-blank line has them.
+    ToggleComment(&'static str, &'static str),
     /// Copies the lines below themselves and selects the copy.
     Duplicate,
     /// Swaps the lines with the line above.
@@ -72,7 +72,9 @@ impl LineEdit {
         }
         let lines = Lines::of(text, &selection);
         match self {
-            LineEdit::ToggleComment(token) => toggle_comment(text, &lines, &selection, token),
+            LineEdit::ToggleComment(open, close) => {
+                toggle_comment(text, &lines, &selection, open, close)
+            }
             LineEdit::Duplicate => Ok(duplicate(text, &lines, &selection)),
             LineEdit::MoveUp => move_up(text, &lines, &selection),
             LineEdit::MoveDown => move_down(text, &lines, &selection),
@@ -183,37 +185,57 @@ fn toggle_comment(
     text: &str,
     lines: &Lines,
     selection: &Range<usize>,
-    token: &'static str,
+    open: &'static str,
+    close: &'static str,
 ) -> Result<TextChange, &'static str> {
     let block = &text[lines.start..lines.end];
     let code = code_lines(block);
     if code.is_empty() {
         return Err("The selected lines are blank");
     }
-    let commented = |line: &str| line[indentation(line).len()..].starts_with(token);
-    let marker = format!("{token} ");
-    let splices: Vec<Splice> = if code.iter().all(|(_, line)| commented(line)) {
-        (code.iter())
-            .map(|(offset, line)| {
-                let indent = indentation(line).len();
-                let after = &line[indent + token.len()..];
-                Splice {
-                    at: lines.start + offset + indent,
-                    removed: token.len() + usize::from(after.starts_with(' ')),
+    let body = |line: &str| {
+        let line = line.trim().strip_prefix(open)?;
+        line.strip_suffix(close).map(str::len)
+    };
+    let (before, after) = (format!("{open} "), format!(" {close}"));
+    let mut splices = Vec::new();
+    if code.iter().all(|(_, line)| body(line).is_some()) {
+        for (offset, line) in &code {
+            let start = indentation(line).len() + open.len();
+            let end = line.trim_end().len() - close.len();
+            let inside = &line[start..end];
+            let first = usize::from(inside.starts_with(' '));
+            splices.push(Splice {
+                at: lines.start + offset + start - open.len(),
+                removed: open.len() + first,
+                inserted: "",
+            });
+            if !close.is_empty() {
+                let last = usize::from(inside[first..].ends_with(' '));
+                splices.push(Splice {
+                    at: lines.start + offset + end - last,
+                    removed: close.len() + last,
                     inserted: "",
-                }
-            })
-            .collect()
+                });
+            }
+        }
     } else {
         let common = common_indentation(code.iter().map(|(_, line)| indentation(line)));
-        (code.iter())
-            .map(|(offset, _)| Splice {
+        for (offset, line) in &code {
+            splices.push(Splice {
                 at: lines.start + offset + common,
                 removed: 0,
-                inserted: &marker,
-            })
-            .collect()
-    };
+                inserted: &before,
+            });
+            if !close.is_empty() {
+                splices.push(Splice {
+                    at: lines.start + offset + line.trim_end().len(),
+                    removed: 0,
+                    inserted: &after,
+                });
+            }
+        }
+    }
     let replacement = splice(text, lines.start..lines.end, &splices);
     Ok(TextChange {
         range: lines.start..lines.end,
@@ -423,7 +445,21 @@ mod tests {
         marked
     }
 
-    const COMMENT: LineEdit = LineEdit::ToggleComment("//");
+    const COMMENT: LineEdit = LineEdit::ToggleComment("//", "");
+
+    #[test]
+    fn a_comment_with_an_end_surrounds_each_line() {
+        let markup = LineEdit::ToggleComment("<!--", "-->");
+        let commented = run(markup, "[<a>\n  <b/> \n\n</a>]").unwrap();
+        assert_eq!(
+            commented,
+            "[<!-- <a> -->\n<!--   <b/> --> \n\n<!-- </a> -->]"
+        );
+        assert_eq!(run(markup, &commented).unwrap(), "[<a>\n  <b/> \n\n</a>]");
+        assert_eq!(run(markup, "<!--|tight-->").unwrap(), "|tight");
+        assert_eq!(run(markup, "<!-- -->|").unwrap(), "|");
+        assert_eq!(run(markup, "|<!-- open").unwrap(), "<!-- |<!-- open -->");
+    }
 
     #[test]
     fn commenting_keeps_indentation_and_the_caret_in_place() {

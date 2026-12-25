@@ -2,7 +2,7 @@
 //! reads, watches and saves their files off the UI thread.
 
 use crate::{
-    DOCUMENT_SOURCE, MAX_SOURCE_BYTES, SaveFormatters, SourceLanguages,
+    DOCUMENT_SOURCE, MAX_SOURCE_BYTES, SaveFormatters, SourceLanguage, SourceLanguages,
     history::History,
     indentation::{FileIndentation, is_config_file},
     settings::StyleOf,
@@ -1142,13 +1142,11 @@ impl ViewProvider for SourceDocument {
             .as_ref()
             .map(DocumentSession::path)
             .or_else(|| self.path.borrow().clone());
+        let language = (path.as_deref()).and_then(|path| self.languages.for_file(path, &lines));
         ViewContent::Source(SourceModel {
+            language: language.as_ref().map(|language| language.name),
+            style: self.style(path.as_deref(), language.as_deref(), shell),
             text: lines,
-            language: path
-                .as_deref()
-                .and_then(|path| self.languages.for_path(path))
-                .map(|language| language.name),
-            style: self.style(path.as_deref(), shell),
             editing: self.session(),
             reveal: self.reveal.get(),
             message: if analysis.is_some_and(|session| session.is_read_only()) {
@@ -1407,13 +1405,19 @@ impl SourceDocument {
 
     /// The font and indentation of the file at `path`. Its configuration
     /// files are read once and their problems written to Output.
-    fn style(&self, path: Option<&Path>, shell: &Shell) -> SourceStyle {
+    fn style(
+        &self,
+        path: Option<&Path>,
+        language: Option<&SourceLanguage>,
+        shell: &Shell,
+    ) -> SourceStyle {
         let Some(path) = path else {
             return (self.style_of)(&FileIndentation::default());
         };
         let mut cached = self.indentation.borrow_mut();
         if cached.as_ref().is_none_or(|(known, _)| known != path) {
-            let found = FileIndentation::read(path);
+            let convention = language.and_then(|language| language.indentation);
+            let found = FileIndentation::read(path).or_convention(convention);
             for problem in &found.problems {
                 shell.output().append(problem, Tone::Warning);
             }

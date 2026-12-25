@@ -302,12 +302,11 @@ pub(crate) fn toggle_comment(
     languages: &crate::SourceLanguages,
 ) -> Result<LineCommand, String> {
     let model = editable_source(shell)?;
-    let token = model
-        .language
-        .and_then(|name| languages.get(name))
-        .and_then(|language| language.line_comment)
+    let language = model.language.and_then(|name| languages.get(name));
+    let (open, close) = language
+        .and_then(|language| Some((language.line_comment?, language.line_comment_end)))
         .ok_or("This document's language has no known line-comment syntax")?;
-    Ok(LineCommand::Edit(LineEdit::ToggleComment(token)))
+    Ok(LineCommand::Edit(LineEdit::ToggleComment(open, close)))
 }
 
 /// Cut needs selected text in a source that accepts edits.

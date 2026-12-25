@@ -878,7 +878,8 @@ impl Workbench {
         if let (Some(left), Some(base), Some(_)) = (area.old, &file.base, slice) {
             let languages = self.platform.services().get::<SourceLanguages>();
             let path = file.old_path.as_deref().unwrap_or(&file.path);
-            let language = languages.and_then(|languages| languages.for_path(Path::new(path)));
+            let language =
+                languages.and_then(|languages| languages.for_file(Path::new(path), base));
             let old = (state.old).get_or_insert_with(|| OldText::new(window, cx));
             old.show(
                 base,
@@ -991,7 +992,8 @@ impl Workbench {
         if (state.painted.as_ref()).is_none_or(|painted| !Arc::ptr_eq(&painted.text, base)) {
             let languages = self.platform.services().get::<SourceLanguages>();
             let path = file.old_path.as_deref().unwrap_or(&file.path);
-            let language = languages.and_then(|languages| languages.for_path(Path::new(path)));
+            let language =
+                languages.and_then(|languages| languages.for_file(Path::new(path), base));
             let source = OldSource::new(base, language.map(|language| language.name));
             state.painted = Some(Rc::new(source));
         }
