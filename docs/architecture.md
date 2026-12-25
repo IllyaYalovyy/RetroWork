@@ -1285,6 +1285,15 @@ as Markdown that loads nothing, and a link does something only when the user
 follows it: it opens a file of the worktree in the editor, or a web address in
 the browser.
 
+**Questions.** `ask.rs` turns the last remark of a thread into a question to the
+assistant. It has the commented lines with 200 lines on each side as they are in
+the editor, everything that was said in the thread, and up to 20 other open
+comments on the file. The assistant may read the worktree, and the card tells
+which file it reads. Its answer is added like a remark of another program, with
+the model as the author, and the caret and the keyboard stay where they are. A
+question ends with its thread, with Stop, or with the session, and what went
+wrong is said in the card.
+
 A comment can have up to 500 lines, and its file up to 4 MiB.
 
 ## Suggestions while writing

@@ -10,11 +10,11 @@ use std::{
 };
 
 use chrono::{DateTime, Utc};
+use retrowork_assistant::{Answer, Assistant, Heard, Listener};
 use retrowork_editor::{open_source, open_source_file};
 use retrowork_platform::{
-    Answer, CommandContext, CommandError, DesktopRequest, DocumentId, DocumentObserver,
-    FocusTarget, GutterClick, Inbox, ModuleResource, Question, SessionState, Shell, ShutdownWorker,
-    TextPoint, ViewId,
+    CommandContext, CommandError, DesktopRequest, DocumentId, DocumentObserver, FocusTarget,
+    GutterClick, Inbox, ModuleResource, SessionState, Shell, ShutdownWorker, TextPoint, ViewId,
 };
 use retrowork_projects::ProjectWorkspace;
 use serde::{Deserialize, Serialize};
@@ -24,9 +24,10 @@ use url::Url;
 use crate::{
     VIEW_COMMENTS,
     anchor::Source,
+    ask,
     documents::{File, Open},
     follow::Place,
-    pane::{Card, Draft, FileCards, Lines, PaneModel, Scope, lines, name},
+    pane::{Asked, Card, Draft, FileCards, Lines, PaneModel, Scope, lines, name},
     store::Home,
     thread::{Author, Change, Entry, Thread, ThreadId},
     worker::{Deliver, Job, Reply, Wanted, Worker},
@@ -42,6 +43,7 @@ type Directories = HashMap<PathBuf, Option<(Rc<Home>, PathBuf)>>;
 /// Service: the comments of the open repositories.
 pub struct Comments {
     workspace: Rc<ProjectWorkspace>,
+    assistant: Rc<Assistant>,
     /// Where the threads are kept; `None` keeps them only in memory.
     folder: Option<PathBuf>,
     inbox: Inbox,
@@ -62,6 +64,10 @@ struct State {
     documents: BTreeMap<DocumentId, Open>,
     /// What the user is writing, by thread.
     drafts: BTreeMap<ThreadId, Draft>,
+    /// The questions to the assistant that have no answer, by thread.
+    questions: BTreeMap<ThreadId, Question>,
+    /// How many questions there were.
+    asked: u64,
     /// Drafts of the last session whose threads were not read yet.
     saved_drafts: Vec<SavedDraft>,
     /// Whose comments are listed.
@@ -79,6 +85,17 @@ struct State {
     revision: u64,
     /// The cards that were built last, and what for.
     cards: RefCell<Option<(Listed, Rc<[FileCards]>)>>,
+}
+
+/// A question to the assistant.
+struct Question {
+    /// Tells it from others in the same thread.
+    number: u64,
+    /// Who is asked.
+    by: String,
+    state: Asked,
+    /// Withdraws the question when it is dropped.
+    _listener: Option<Listener>,
 }
 
 /// The threads of one home.
@@ -191,11 +208,13 @@ impl State {
 impl Comments {
     pub(crate) fn new(
         workspace: Rc<ProjectWorkspace>,
+        assistant: Rc<Assistant>,
         folder: Option<PathBuf>,
         inbox: Inbox,
     ) -> Self {
         Self {
             workspace,
+            assistant,
             folder,
             inbox,
             worker: RefCell::default(),
@@ -239,6 +258,7 @@ impl Comments {
         let after = Box::new(thread.clone());
         if written && after.entries.is_empty() {
             kept.threads.remove(id);
+            state.questions.remove(id);
         }
         kept.revision += 1;
         state.revision += 1;
@@ -616,6 +636,159 @@ impl Comments {
         }
     }
 
+    /// The thread at the caret if the assistant can answer it, or why not.
+    pub(crate) fn can_ask(&self, shell: &Shell) -> Result<ThreadId, String> {
+        if self.assistant.name().is_none() {
+            return Err("Choose an assistant in the settings first".into());
+        }
+        let id = self.current(shell)?;
+        let state = self.state.borrow();
+        let last = state.thread(&id).and_then(|thread| thread.entries.last());
+        if last.is_none_or(|entry| entry.author != Author::User) {
+            return Err("Write what you want to know first".into());
+        }
+        match state.questions.get(&id).map(|question| &question.state) {
+            Some(Asked::Working(_)) => Err("This was asked already".into()),
+            _ => Ok(id),
+        }
+    }
+
+    /// Has the assistant answer the thread at the caret.
+    pub(crate) fn ask_current(&self, shell: &mut Shell) -> Result<(), CommandError> {
+        let id = self.can_ask(shell).map_err(CommandError::failed)?;
+        self.ask(&id, shell);
+        shell.show_view(ViewId::literal(VIEW_COMMENTS));
+        Ok(())
+    }
+
+    /// Has the assistant answer the last remark of a thread. What goes wrong
+    /// is said there.
+    pub(crate) fn ask(&self, id: &ThreadId, shell: &Shell) {
+        let mut state = self.state.borrow_mut();
+        let state = &mut *state;
+        let by = (self.assistant.signature(ask::MODEL)).unwrap_or_default();
+        state.asked += 1;
+        state.revision += 1;
+        let number = state.asked;
+        let (asked, listener) = match self.put_question(state, id, number, shell) {
+            Ok(listener) => (
+                Asked::Working(format!("{by} reads the code…")),
+                Some(listener),
+            ),
+            Err(problem) => (Asked::Failed(problem), None),
+        };
+        let question = Question {
+            number,
+            by,
+            state: asked,
+            _listener: listener,
+        };
+        state.questions.insert(id.clone(), question);
+    }
+
+    /// Sends the last remark of a thread to the assistant, with what belongs
+    /// to it.
+    fn put_question(
+        &self,
+        state: &State,
+        id: &ThreadId,
+        number: u64,
+        shell: &Shell,
+    ) -> Result<Listener, String> {
+        let thread = state.thread(id).ok_or("The comment is gone")?;
+        let open = state.document_of(id);
+        let home = match open.and_then(|(_, open)| open.file.as_ref()) {
+            Some(file) => &file.home,
+            None => state.home.as_ref().ok_or(LOADING)?,
+        };
+        let shown = open.and_then(|(document, open)| {
+            Some(ask::Shown {
+                text: &open.text,
+                rows: open.rows(id)?.clone(),
+                unsaved: is_unsaved(document, shell),
+            })
+        });
+        let others: Vec<_> = (open.into_iter())
+            .flat_map(|(_, open)| &open.places)
+            .filter(|(other, _)| *other != id)
+            .filter_map(|(other, place)| Some((place.rows()?.clone(), state.thread(other)?)))
+            .filter(|(_, thread)| !thread.resolved && !thread.entries.is_empty())
+            .collect();
+        let question = ask::question(thread, shown.as_ref(), &others);
+        let topic = ask::topic(home.root.clone());
+        let mut listener = self.assistant.listen(&topic, self.inbox.clone())?;
+        let (id, root) = (id.clone(), home.root.clone());
+        listener.ask(&question, move |heard, cx| {
+            if let Some(comments) = cx.services.get::<Comments>() {
+                comments.hear(&id, number, heard, &root, cx.shell);
+            }
+        })?;
+        Ok(listener)
+    }
+
+    /// Takes what the assistant does about a question, and its answer.
+    fn hear(&self, id: &ThreadId, number: u64, heard: Heard, root: &Path, shell: &mut Shell) {
+        let mut state = self.state.borrow_mut();
+        let state = &mut *state;
+        let Some(question) = (state.questions.get_mut(id)).filter(|asked| asked.number == number)
+        else {
+            return;
+        };
+        state.revision += 1;
+        let step = match heard {
+            Heard::Answer(answer) => return self.answer(state, id, answer, shell),
+            Heard::Reads(file) => {
+                let file = Path::new(&file);
+                let file = file.strip_prefix(root).unwrap_or(file);
+                format!("reads {}", file.display())
+            }
+            Heard::Searches(text) => format!("looks for “{text}”"),
+        };
+        question.state = Asked::Working(format!("{} {step}…", question.by));
+    }
+
+    /// Adds an answer to its thread, or says there why there is none.
+    fn answer(
+        &self,
+        state: &mut State,
+        id: &ThreadId,
+        answer: Result<Answer, String>,
+        shell: &mut Shell,
+    ) {
+        let Some(question) = state.questions.get_mut(id) else {
+            return;
+        };
+        match answer.and_then(|answer| Ok((ask::text(&answer)?, answer.price))) {
+            Err(problem) => question.state = Asked::Failed(problem),
+            Ok((text, price)) => {
+                let by = std::mem::take(&mut question.by);
+                state.questions.remove(id);
+                let Some(thread) = state.thread(id) else {
+                    return;
+                };
+                let row = (state.document_of(id)).and_then(|(_, open)| Some(open.rows(id)?.start));
+                let line = row.map_or(thread.lines.line, |row| row + 1);
+                let place = format!("{}:{line}", thread.path);
+                let price = price.map_or(String::new(), |price| format!(", worth ${price:.3}"));
+                shell.set_status(format!("{by} answered at {place}{price}"));
+                let entry = Entry {
+                    author: Author::Assistant(by),
+                    written: now(),
+                    edited: None,
+                    text,
+                };
+                self.change(state, id, Change::Say(entry));
+            }
+        }
+    }
+
+    /// Withdraws the question in a thread, or puts away why it has no answer.
+    pub(crate) fn stop_asking(&self, id: &ThreadId) {
+        let mut state = self.state.borrow_mut();
+        state.questions.remove(id);
+        state.revision += 1;
+    }
+
     /// Settles a thread, or takes it up again.
     pub(crate) fn resolve(&self, id: &ThreadId, resolved: bool) {
         self.change(&mut self.state.borrow_mut(), id, Change::Resolve(resolved));
@@ -655,12 +828,12 @@ impl Comments {
             return Ok(());
         };
         let first = entry.text.lines().next().unwrap_or_default();
-        let question = Question {
+        let question = retrowork_platform::Question {
             kind: "delete-comment",
             title: "Delete the comment?".into(),
             detail: format!("“{first}” by {} cannot be restored.", name(&entry.author)),
             agree: "Delete",
-            enter: Answer::Cancel,
+            enter: retrowork_platform::Answer::Cancel,
         };
         let (comments, id) = (Rc::clone(self), id.clone());
         cx.confirm_action(question, move |_| {
@@ -838,6 +1011,7 @@ impl Comments {
             hidden,
             target: target.map(|target| lines(&target.rows)),
             add,
+            assistant: self.assistant.name(),
             files,
             active,
             focus: state.focus.clone(),
@@ -978,7 +1152,8 @@ impl State {
                 Lines::Open(rows, _) | Lines::Closed(rows) => (false, rows.start, rows.end),
                 Lines::Missing => (true, thread.lines.line, 0),
             };
-            let card = Card::new(id, thread, &lines, draft, now);
+            let asked = self.questions.get(id).map(|question| &question.state);
+            let card = Card::new(id, thread, &lines, (draft, asked), now);
             files.entry(&thread.path).or_default().push((order, card));
         }
         let files: Rc<[FileCards]> = (files.into_iter())
@@ -1142,6 +1317,13 @@ impl ModuleResource for Comments {
     }
 }
 
+/// Whether the editor of a document has changes that are not on disk.
+fn is_unsaved(document: DocumentId, shell: &Shell) -> bool {
+    (shell.document(document))
+        .and_then(|document| document.provider.session())
+        .is_some_and(|session| session.status().dirty)
+}
+
 /// The time now, to the millisecond, which is precise enough to tell remarks
 /// apart and short to read in a file.
 fn now() -> DateTime<Utc> {
@@ -1247,6 +1429,7 @@ mod tests {
                 when: String::new(),
                 text: "Why?\n".into(),
             }],
+            asked: None,
             draft: None,
         };
         let files = [FileCards {

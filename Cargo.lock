@@ -7435,6 +7435,7 @@ dependencies = [
  "chrono",
  "gix-discover",
  "notify 8.2.2",
+ "retrowork-assistant",
  "retrowork-editor",
  "retrowork-platform",
  "retrowork-projects",

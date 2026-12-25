@@ -35,6 +35,8 @@ pub struct PaneModel {
     /// The lines of the comment that gets a reply instead of a new one beside
     /// it.
     pub add: Option<String>,
+    /// Who can be asked in a comment, if anybody.
+    pub assistant: Option<&'static str>,
     /// The comments by file, in the order of the files and their lines.
     pub files: Rc<[FileCards]>,
     /// The comment at the caret.
@@ -87,8 +89,19 @@ pub struct Card {
     pub resolved: bool,
     /// What was said, the oldest first.
     pub entries: Vec<Said>,
+    /// A question to the assistant that has no answer.
+    pub asked: Option<Asked>,
     /// The text field in which the user writes.
     pub draft: Option<Draft>,
+}
+
+/// How a question to the assistant stands that has no answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Asked {
+    /// The assistant works on it. The text says at what.
+    Working(String),
+    /// There will be no answer, for this reason.
+    Failed(String),
 }
 
 /// One remark in a comment.
@@ -134,6 +147,12 @@ pub enum PaneEvent {
     Typed(ThreadId, String),
     /// Add the text in the field to the comment.
     Submit(ThreadId, String),
+    /// Add the text in the field to the comment as a question to the assistant.
+    SubmitAndAsk(ThreadId, String),
+    /// Have the assistant answer the last remark.
+    Ask(ThreadId),
+    /// Withdraw the question to the assistant.
+    StopAsking(ThreadId),
     /// Go back to the editor. Text in the field stays.
     Leave(ThreadId),
     /// Take away the field with its text.
@@ -162,11 +181,17 @@ pub(crate) enum Lines<'a> {
 }
 
 impl Card {
+    /// Whether the user had the last word, so that there is something to
+    /// answer.
+    pub fn is_open_question(&self) -> bool {
+        self.entries.last().is_some_and(|said| said.own)
+    }
+
     pub(crate) fn new(
         id: &ThreadId,
         thread: &Thread,
         lines: &Lines<'_>,
-        draft: Option<&Draft>,
+        (draft, asked): (Option<&Draft>, Option<&Asked>),
         now: DateTime<Utc>,
     ) -> Self {
         let code = thread.first_code();
@@ -196,6 +221,7 @@ impl Card {
                     text: entry.text.clone(),
                 })
                 .collect(),
+            asked: asked.cloned(),
             draft: draft.cloned(),
         }
     }

@@ -10,6 +10,7 @@ publish.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["serde", "std"] }
 gix-discover = "0.57"
 notify = { workspace = true }
+retrowork-assistant = { workspace = true }
 retrowork-editor = { workspace = true }
 retrowork-platform = { workspace = true }
 retrowork-projects = { workspace = true }
@@ -23,6 +24,7 @@ url = { workspace = true }
 uuid = { version = "1", features = ["v7"] }
 
 [dev-dependencies]
+retrowork-platform = { workspace = true, features = ["test-support"] }
 tempfile = { workspace = true }
 
 [lints]

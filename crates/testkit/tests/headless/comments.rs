@@ -1,6 +1,7 @@
 //! Comments on lines of code: writing, reading, settling and finding them.
 
 use super::*;
+use retrowork_platform::test_support::write_script;
 use retrowork_testkit::scenarios::git_fixture;
 
 fn id(rest: &str) -> String {
@@ -28,6 +29,7 @@ fn comments_window(cx: &mut TestAppContext, folder: &Path) -> Headless {
     .unwrap();
     let platform = build_platform(&Options {
         state_dir: Some(folder.join("state")),
+        settings: Some(folder.join("settings.toml")),
         ..Options::default()
     });
     let platform = open_test_source(platform, &root.join("src/steps.rs"));
@@ -199,6 +201,62 @@ fn comments_are_managed_with_the_pointer(cx: &mut TestAppContext) {
     ui.click("dialog.delete-comment.confirm").unwrap();
     ui.expect_text(&id("row.0.said.0"), "Far away").unwrap();
     ui.expect_absent(&id("row.1")).unwrap();
+}
+
+/// Has `script` answer in the place of Claude, as the settings in `folder` say.
+fn answer_with(folder: &Path, script: &str) {
+    let program = folder.join("claude");
+    write_script(&program, script);
+    let settings = format!("[assistant]\nprovider = \"claude\"\nprogram = {program:?}\n");
+    fs::write(folder.join("settings.toml"), settings).unwrap();
+}
+
+/// The assistant answers beside the code while the user goes on in the editor.
+#[gpui::test]
+fn a_question_in_a_comment_is_answered_there(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let go = folder.path().join("go");
+    let answer =
+        r#"{"type":"result","structured_output":{"answer":"No, see [it](src/steps.rs:3)."}}"#;
+    answer_with(
+        folder.path(),
+        &format!("read -r question\nuntil [ -e {go:?} ]; do sleep 0.05; done\necho '{answer}'\n"),
+    );
+    let mut driver = comments_window(cx, folder.path());
+    let mut ui = Ui::new(&mut driver);
+    ui.expect_text_contains("doc.source", "fn main()").unwrap();
+    ui.click("doc.source").unwrap();
+    go_to_line(&mut ui, 4);
+    ui.press("ctrl-alt-c").unwrap();
+    ui.type_text("Can `part` be empty?").unwrap();
+    ui.press("ctrl-shift-enter").unwrap();
+    ui.expect_text(&id("row.0.said.0"), "Can `part` be empty?")
+        .unwrap();
+    ui.expect_text(&id("row.0.asked"), "Claude (sonnet) reads the code…")
+        .unwrap();
+    // Meanwhile the editor has the keyboard, and keeps it when the answer comes.
+    ui.expect_focused("doc.source").unwrap();
+    ui.type_text("// ").unwrap();
+    fs::write(&go, "").unwrap();
+    let answer = "No, see [it](src/steps.rs:3).";
+    ui.expect_text(&id("row.0.said.1"), answer).unwrap();
+    ui.expect_absent(&id("row.0.asked")).unwrap();
+    ui.expect_focused("doc.source").unwrap();
+    ui.expect_absent(&id("row.0.ask")).unwrap();
+
+    // The buttons ask too: for a new reply, and for one that was only saved.
+    ui.click(&id("row.0.reply")).unwrap();
+    ui.type_text("Are you sure?").unwrap();
+    ui.click(&id("row.0.submit-ask")).unwrap();
+    ui.expect_text(&id("row.0.said.3"), answer).unwrap();
+    ui.press("ctrl-alt-c").unwrap();
+    ui.type_text("Really?").unwrap();
+    ui.press("ctrl-enter").unwrap();
+    fs::remove_file(&go).unwrap();
+    ui.click(&id("row.0.ask")).unwrap();
+    ui.click(&id("row.0.asked.stop")).unwrap();
+    ui.expect_absent(&id("row.0.asked")).unwrap();
+    ui.visible(&id("row.0.ask")).unwrap();
 }
 
 #[gpui::test]

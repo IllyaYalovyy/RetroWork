@@ -8,16 +8,18 @@ use std::{
     time::{Duration, Instant},
 };
 
+use retrowork_assistant::AssistantModule;
 use retrowork_comments::{
-    COMMAND_ADD, COMMAND_COPY, COMMAND_NEXT, COMMAND_PREVIOUS, COMMAND_RESOLVE, CommentsModule,
-    ThreadId, VIEW_COMMENTS,
-    pane::{Card, Code, PaneEvent, PaneModel, Scope},
+    COMMAND_ADD, COMMAND_ASK, COMMAND_COPY, COMMAND_NEXT, COMMAND_PREVIOUS, COMMAND_RESOLVE,
+    CommentsModule, ThreadId, VIEW_COMMENTS,
+    pane::{Asked, Card, Code, PaneEvent, PaneModel, Scope},
 };
 use retrowork_editor::{COMMAND_SAVE, DOCUMENT_SOURCE, EditorModule};
 use retrowork_platform::{
     CommandError, CommandId, DesktopRequest, DocumentId, DocumentKind, FocusTarget, GutterShape,
     NativeValue, Platform, StateStore, TextPoint, ViewContent, ViewEvent, ViewId, ViewTarget,
     document_session::{DocumentSession, LineTint, SourceEvent},
+    test_support::write_script,
 };
 use retrowork_projects::ProjectsModule;
 
@@ -50,6 +52,7 @@ impl Fixture {
             _folder: folder,
         };
         fs::create_dir_all(fixture.root.join("src")).unwrap();
+        fs::create_dir(&fixture.state).unwrap();
         let output = Command::new("git")
             .arg("init")
             .current_dir(&fixture.root)
@@ -59,6 +62,20 @@ impl Fixture {
         fs::write(fixture.main(), TEXT).unwrap();
         fs::write(fixture.other(), "// Other\nfn third_function() {}\n").unwrap();
         fixture
+    }
+
+    fn settings(&self) -> PathBuf {
+        self.state.join("settings.toml")
+    }
+
+    /// Has `script` answer in the place of Claude. It runs in the folder of
+    /// the state.
+    fn answer_with(&self, script: &str) {
+        let program = self.state.join("claude");
+        let start = format!("pwd > {0:?}/place\ncd {0:?}\n{script}", self.state);
+        write_script(&program, &start);
+        let settings = format!("[assistant]\nprovider = \"claude\"\nprogram = {program:?}\n");
+        fs::write(self.settings(), settings).unwrap();
     }
 
     fn main(&self) -> PathBuf {
@@ -71,6 +88,8 @@ impl Fixture {
 
     fn platform(&self) -> Platform {
         let platform = Platform::builder()
+            .user_settings(self.settings())
+            .module(AssistantModule)
             .module(EditorModule)
             .module(ProjectsModule::default())
             .module(CommentsModule::with_folder(Some(
@@ -597,4 +616,117 @@ fn a_comment_moves_to_other_lines_and_other_files() {
     );
     end(platform);
     assert_eq!(fixture.threads()[0].1["path"], "src/other.rs");
+}
+
+#[test]
+fn the_assistant_answers_in_the_comment() {
+    let fixture = Fixture::new();
+    fixture.answer_with(
+        r#"
+read -r question
+echo "$question" > question
+echo '{"type":"assistant","message":{"content":[{"type":"tool_use","input":{"pattern":"report"}}]}}'
+until [ -e go ]; do sleep 0.05; done
+echo '{"type":"result","structured_output":{"answer":"It `prints`."},"total_cost_usd":0.0123}'
+"#,
+    );
+    let mut platform = fixture.platform();
+    let id = open(&mut platform, &fixture.main());
+    assert_eq!(pane(&platform).assistant, Some("Claude"));
+    comment(&mut platform, id, 7, "A note on the question");
+    edit(&mut platform, id, |text| format!("// Not saved\n{text}"));
+    session(&platform, id).set_cursor(TextPoint::new(4, 1));
+    execute(&mut platform, COMMAND_ADD).unwrap();
+    let thread = draft(&platform);
+    let text = "What does `report` do?".to_owned();
+    send(&mut platform, PaneEvent::SubmitAndAsk(thread.clone(), text));
+    // The card says what the assistant does.
+    let asked = |platform: &Platform| cards(platform)[0].asked.clone();
+    settle(&mut platform, "the assistant searches", |platform| {
+        asked(platform) == Some(Asked::Working("Claude (sonnet) looks for “report”…".into()))
+    });
+    assert!(execute(&mut platform, COMMAND_ASK).is_err());
+    fs::write(fixture.state.join("go"), "").unwrap();
+    settle(&mut platform, "the answer is there", |platform| {
+        cards(platform)[0].entries.len() == 2
+    });
+    let [question, answer] = &cards(&platform)[0].entries[..] else {
+        panic!("a question and an answer")
+    };
+    assert!(question.own && !answer.own);
+    assert_eq!(
+        (answer.author.as_str(), answer.text.as_str()),
+        ("Claude (sonnet)", "It `prints`.")
+    );
+    assert_eq!(asked(&platform), None);
+    let status = platform.shell().status();
+    assert_eq!(
+        status,
+        "Claude (sonnet) answered at src/main.rs:4, worth $0.012"
+    );
+
+    // It gets the code as it is in the editor, and what else was said there.
+    let question = fs::read_to_string(fixture.state.join("question")).unwrap();
+    let question: serde_json::Value = serde_json::from_str(&question).unwrap();
+    let question = question["message"]["content"].as_str().unwrap();
+    for part in [
+        "`src/main.rs`",
+        "not saved yet",
+        "\n     1 // Not saved\n",
+        "\n>    4     report(answer);\n",
+        "\nThe programmer wrote:\nWhat does `report` do?\n",
+        "\nLine 8:\nA note on the question\n",
+    ] {
+        assert!(question.contains(part), "{part:?} in {question}");
+    }
+    let place = fs::read_to_string(fixture.state.join("place")).unwrap();
+    assert_eq!(Path::new(place.trim()), fixture.root);
+    // The user has to say something before it can answer again.
+    assert!(execute(&mut platform, COMMAND_ASK).is_err());
+    end(platform);
+    let threads = fixture.threads();
+    let kept = threads
+        .iter()
+        .find(|(_, kept)| kept["entries"].as_array().unwrap().len() == 2);
+    let author = &kept.unwrap().1["entries"][1]["author"];
+    assert_eq!(
+        *author,
+        serde_json::json!({ "assistant": "Claude (sonnet)" })
+    );
+}
+
+#[test]
+fn a_question_without_an_answer_can_be_asked_again() {
+    let fixture = Fixture::new();
+    let mut platform = fixture.platform();
+    let id = open(&mut platform, &fixture.main());
+    let thread = comment(&mut platform, id, 3, "What does it report?");
+    // Nobody answers before the user chose who does.
+    assert_eq!(pane(&platform).assistant, None);
+    assert!(execute(&mut platform, COMMAND_ASK).is_err());
+    fixture.answer_with("echo 'Log in first' >&2\nexit 1\n");
+    settle(&mut platform, "the settings are read", |platform| {
+        pane(platform).assistant.is_some()
+    });
+    let asked = |platform: &Platform| cards(platform)[0].asked.clone();
+    execute(&mut platform, COMMAND_ASK).unwrap();
+    settle(&mut platform, "the reason is told", |platform| {
+        asked(platform) == Some(Asked::Failed("Log in first".into()))
+    });
+    fixture.answer_with("echo $$ > process\nread -r question\nsleep 60\n");
+    send(&mut platform, PaneEvent::Ask(thread.clone()));
+    let process = fixture.state.join("process");
+    settle(&mut platform, "the question is put", |_| {
+        fs::read_to_string(&process).is_ok_and(|text| text.ends_with('\n'))
+    });
+    let working = Asked::Working("Claude (sonnet) reads the code…".into());
+    assert_eq!(asked(&platform), Some(working));
+    send(&mut platform, PaneEvent::StopAsking(thread));
+    assert_eq!(asked(&platform), None);
+    let process = fs::read_to_string(&process).unwrap();
+    let process = Path::new("/proc").join(process.trim());
+    settle(&mut platform, "the program has ended", |_| {
+        !process.exists()
+    });
+    assert_eq!(cards(&platform)[0].entries.len(), 1);
 }

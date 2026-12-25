@@ -323,6 +323,7 @@ click on the icon or View > Comments (Ctrl+Alt+Shift+C) opens too.
 | Go to the lines of a comment | Its first line |
 | Settle a comment, or open it again | Ctrl+Alt+Enter on its lines, or the button of its card |
 | See the comments on all files, or the settled ones | The controls above the list |
+| Ask Claude, and get the answer as a reply | Ctrl+Shift+Enter instead of Ctrl+Enter, or the buttons of the card |
 | Take the listed comments along as Markdown | Copy Listed Comments in the command palette |
 
 The text of a comment is Markdown. A link such as `[the loop](src/main.rs:12)`
@@ -340,6 +341,13 @@ All branches and worktrees of a repository share their comments. They are in
 the folder `comments` of the state directory, one file for each comment, and
 other programs can read them, add some and reply.
 [Format of the comment files](docs/plugins.md#comment-files)
+
+Claude is off until you choose it, in the Suggestions pane or with
+`assistant.provider = "claude"` in the settings. It then answers only when you
+ask. It gets the code around the comment and the other comments on the file, and
+may read the other files of the repository. It cannot change or run anything.
+While it works, the pane tells which file it reads, and Stop ends it. The status
+bar tells what an answer is worth. `assistant.model` chooses the model.
 
 ## Switch branches and sync with remotes
 

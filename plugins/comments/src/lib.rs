@@ -23,10 +23,16 @@
 //! switch to another branch. A comment whose lines are not in the file stays
 //! listed, with its code, and can be attached to other lines.
 //!
+//! # Questions
+//!
+//! If the user chose an assistant, it can be asked in a comment. Its answer
+//! becomes a reply there. It reads the project and changes nothing.
+//!
 //! The view model of the pane is native. The module of the comments view draws
 //! it.
 
 mod anchor;
+mod ask;
 mod comments;
 mod documents;
 mod follow;
@@ -37,6 +43,7 @@ mod worker;
 
 use std::{path::PathBuf, rc::Rc};
 
+use retrowork_assistant::Assistant;
 use retrowork_editor::{MENU_EDIT, MENU_GO};
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, CommandDefinition, CommandError, CommandId,
@@ -64,10 +71,12 @@ pub const COMMAND_NEXT: &str = "comments.next";
 pub const COMMAND_PREVIOUS: &str = "comments.previous";
 /// Resolves the comment at the caret, or opens it again.
 pub const COMMAND_RESOLVE: &str = "comments.resolve";
+/// Has the assistant answer the comment at the caret.
+pub const COMMAND_ASK: &str = "comments.ask";
 /// Puts the listed comments on the clipboard.
 pub const COMMAND_COPY: &str = "comments.copy";
 
-/// The Comments module. It depends on Editor and Projects.
+/// The Comments module. It depends on Assistant, Editor and Projects.
 #[derive(Default)]
 pub struct CommentsModule {
     folder: Option<PathBuf>,
@@ -83,13 +92,16 @@ impl CommentsModule {
 impl Module for CommentsModule {
     fn manifest(&self) -> ModuleManifest {
         ModuleManifest::bundled(MODULE_ID, "Comments", Version::new(0, 1, 0))
+            .depends_on(Dependency::literal(retrowork_assistant::MODULE_ID, "^0.1"))
             .depends_on(Dependency::literal(retrowork_editor::MODULE_ID, "^0.1"))
             .depends_on(Dependency::literal(retrowork_projects::MODULE_ID, "^0.1"))
     }
 
     fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
         let workspace = cx.require_service::<ProjectWorkspace>()?;
-        let comments = Rc::new(Comments::new(workspace, self.folder.clone(), cx.inbox()));
+        let assistant = cx.require_service::<Assistant>()?;
+        let folder = self.folder.clone();
+        let comments = Rc::new(Comments::new(workspace, assistant, folder, cx.inbox()));
         cx.provide(Rc::clone(&comments))?;
         cx.manage(comments.clone());
         cx.observe_documents(comments.clone());
@@ -194,6 +206,26 @@ fn contribute_commands(
         None,
         61,
     )?;
+    let ask = CommandId::literal(COMMAND_ASK);
+    let can_ask = Rc::clone(comments);
+    cx.register_command(
+        CommandDefinition::new(
+            ask.clone(),
+            "Ask Assistant about Comment",
+            handler(|comments, cx| comments.ask_current(cx.shell)),
+        )
+        .available_when(move |shell, _, _| can_ask.can_ask(shell).map(|_| ())),
+    )?;
+    cx.command_keywords(&ask, &["claude", "ai", "answer", "question"])?;
+    let edit = MenuId::literal(MENU_EDIT);
+    cx.menu_item(
+        edit,
+        "ask-about-comment",
+        "Ask Assistant about Comment",
+        ask,
+        None,
+        62,
+    )?;
     let copy = CommandId::literal(COMMAND_COPY);
     cx.command(
         copy.clone(),
@@ -228,6 +260,12 @@ impl NativeProvider for Pane {
             PaneEvent::Rewrite(id, written) => comments.write_in(id, Some(*written)),
             PaneEvent::Typed(id, text) => comments.typed(id, text),
             PaneEvent::Submit(id, text) => return comments.submit(id, text, cx.shell),
+            PaneEvent::SubmitAndAsk(id, text) => {
+                comments.submit(id, text, cx.shell)?;
+                comments.ask(id, cx.shell);
+            }
+            PaneEvent::Ask(id) => comments.ask(id, cx.shell),
+            PaneEvent::StopAsking(id) => comments.stop_asking(id),
             PaneEvent::Leave(id) => comments.leave(id, cx.shell),
             PaneEvent::Discard(id) => comments.discard(id),
             PaneEvent::Resolve(id, resolved) => comments.resolve(id, *resolved),

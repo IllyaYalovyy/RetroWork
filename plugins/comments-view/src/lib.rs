@@ -8,22 +8,24 @@ use std::{cell::RefCell, collections::HashMap, rc::Rc, sync::Arc};
 
 use gpui::{
     AnyElement, App, AppContext as _, Bounds, ClickEvent, Div, Entity, Focusable as _, Hsla,
-    InteractiveElement as _, IntoElement, ListAlignment, ListOffset, ListState, ParentElement as _,
-    Pixels, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
+    InteractiveElement as _, IntoElement, KeyBinding, ListAlignment, ListOffset, ListState,
+    ParentElement as _, Pixels, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Window,
     assets::IconName,
     component::{
-        ActiveTheme as _, Disableable as _, ElementExt as _, Selectable as _, Sizable as _,
+        ActiveTheme as _, Disableable as _, ElementExt as _, Selectable as _, Sizable as _, Size,
         button::{Button, ButtonVariants as _},
         checkbox::Checkbox,
-        input::{Escape, InputEvent, Textarea, TextareaState},
+        input::{Enter, Escape, InputEvent, Textarea, TextareaState},
         scroll::ScrollableElement as _,
+        spinner::Spinner,
         text::TextView,
     },
     div, list, px,
 };
 use retrowork_comments::{
     ThreadId,
-    pane::{Card, Code, Draft, FileCards, PaneEvent, PaneModel, Said, Scope, lines},
+    pane::{Asked, Card, Code, Draft, FileCards, PaneEvent, PaneModel, Said, Scope, lines},
 };
 use retrowork_platform::{ActivationContext, ActivationError, Dependency, Module, ModuleManifest};
 use retrowork_workbench::{
@@ -51,6 +53,9 @@ const WIDEST_CARD: f32 = 920.;
 const OVERDRAW: f32 = 300.;
 
 const FIELD_HINT: &str = "Ctrl+Enter saves the comment";
+
+/// Where the keys of the pane work.
+const KEY_CONTEXT: &str = "Comments";
 
 /// Draws the pane of the Comments module.
 pub struct CommentsViewModule;
@@ -136,7 +141,13 @@ fn purpose(draft: &Draft) -> Option<String> {
 }
 
 impl Drawn {
-    fn new() -> Self {
+    fn new(cx: &mut App) -> Self {
+        let ask = Enter {
+            secondary: true,
+            shift: true,
+        };
+        let field = format!("{KEY_CONTEXT} > Input");
+        cx.bind_keys([KeyBinding::new("ctrl-shift-enter", ask, Some(&field))]);
         Self {
             files: Rc::default(),
             scope: Scope::default(),
@@ -250,6 +261,10 @@ impl Field {
                     PaneEvent::Typed(id.clone(), text())
                 }
                 InputEvent::PressEnter {
+                    secondary: true,
+                    shift: true,
+                } => PaneEvent::SubmitAndAsk(id.clone(), text()),
+                InputEvent::PressEnter {
                     secondary: true, ..
                 } => PaneEvent::Submit(id.clone(), text()),
                 _ => return,
@@ -275,7 +290,7 @@ impl ViewRenderer for CommentsRenderer {
         let send = context.component_listener("cards", |event: &PaneEvent| Some(event.clone()));
         let ask: Ask = Arc::new(move |event, window, cx| send(&event, window, cx));
         let mut drawn = self.0.borrow_mut();
-        let drawn = drawn.get_or_insert_with(Drawn::new);
+        let drawn = drawn.get_or_insert_with(|| Drawn::new(context.app));
         drawn.update(model, &ask, context.window, context.app);
         let observer = context.observer();
         let cards = Cards {
@@ -286,6 +301,7 @@ impl ViewRenderer for CommentsRenderer {
             wanted: Rc::clone(&drawn.wanted),
             active: model.active.clone(),
             target: model.target.clone(),
+            assistant: model.assistant,
             observer: observer.clone(),
             ask,
         };
@@ -333,6 +349,7 @@ impl ViewRenderer for CommentsRenderer {
                 .vertical_scrollbar(&state)
         };
         div()
+            .key_context(KEY_CONTEXT)
             .size_full()
             .flex()
             .flex_col()
@@ -388,6 +405,7 @@ struct Cards {
     wanted: Wanted,
     active: Option<ThreadId>,
     target: Result<String, String>,
+    assistant: Option<&'static str>,
     observer: Observer,
     ask: Ask,
 }
@@ -542,6 +560,11 @@ impl Cards {
             .child(self.header(index, card, cx))
             .children((card.state != Code::Same).then(|| code(card, cx)))
             .children(entries)
+            .children((card.asked.as_ref()).map(|asked| {
+                let again = PaneEvent::Ask(card.id.clone());
+                let stop = PaneEvent::StopAsking(card.id.clone());
+                self.asked(&format!("row.{index}.asked"), asked, (again, stop), cx)
+            }))
             .children(reply)
             .on_prepaint(move |bounds, window, _| {
                 // The text field had its turn. If it is still wanted, there is
@@ -619,6 +642,15 @@ impl Cards {
                 PaneEvent::Reply(card.id.clone()),
             )
         });
+        let question = card.is_open_question() && card.asked.is_none() && card.draft.is_none();
+        let ask = (self.assistant.filter(|_| question)).map(|assistant| {
+            self.icon(
+                id("ask"),
+                IconName::MessageCircleQuestionMark,
+                format!("Ask {assistant}"),
+                PaneEvent::Ask(card.id.clone()),
+            )
+        });
         let (icon, name) = if card.resolved {
             (IconName::RotateCcw, "Open Again")
         } else {
@@ -639,8 +671,60 @@ impl Cards {
             .child(place)
             .children(tags)
             .children(attach)
+            .children(ask)
             .children(reply)
             .children(resolve)
+    }
+
+    /// What the assistant does about a question, or why it has no answer, with
+    /// buttons that ask `again` or `stop` it.
+    fn asked(
+        &self,
+        id: &str,
+        asked: &Asked,
+        (again, stop): (PaneEvent, PaneEvent),
+        cx: &App,
+    ) -> Div {
+        let theme = cx.theme();
+        let button = |part: &str, label: &'static str, event| {
+            let id = format!("{id}.{part}");
+            let button = Button::new(SharedString::from(id.clone()))
+                .ghost()
+                .label(label);
+            self.observed(button, Control::new(id, Role::Button, label), event)
+        };
+        let (text, color, spinner, buttons) = match asked {
+            Asked::Working(what) => {
+                let color = theme.muted_foreground;
+                let spinner = Spinner::new().with_size(Size::XSmall).color(color);
+                (
+                    what,
+                    color,
+                    Some(spinner),
+                    vec![button("stop", "Stop", stop)],
+                )
+            }
+            Asked::Failed(problem) => {
+                let buttons = vec![
+                    button("again", "Ask Again", again),
+                    button("dismiss", "Dismiss", stop),
+                ];
+                (problem, theme.danger, None, buttons)
+            }
+        };
+        let control = Control::new(id.to_owned(), Role::Text, text.clone());
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .text_size(px(SMALL))
+            .children(spinner)
+            .child(
+                (div().relative().flex_1().min_w_0().text_color(color))
+                    .child(text.clone())
+                    .child(self.observer.observe(control)),
+            )
+            .children(buttons)
     }
 
     fn tag(&self, index: usize, text: &'static str, color: Hsla) -> Div {
@@ -740,6 +824,19 @@ impl Cards {
                 let text = submitted.read(cx).value().to_string();
                 submit(PaneEvent::Submit(submit_thread.clone(), text), window, cx);
             });
+        // The answer goes to the last remark, not to one that is changed.
+        let is_new = (card.draft.as_ref()).is_some_and(|draft| draft.rewrites.is_none());
+        let question = (self.assistant.filter(|_| is_new)).map(|assistant| {
+            let label = format!("Ask {assistant}");
+            let button = Button::new(SharedString::from(id("submit-ask")))
+                .label(label.clone())
+                .tooltip("Ctrl+Shift+Enter")
+                .disabled(empty);
+            let control =
+                Control::new(id("submit-ask"), Role::Button, label).disabled_reason(reason.clone());
+            let event = PaneEvent::SubmitAndAsk(card.id.clone(), text.to_string());
+            self.observed(button, control, event)
+        });
         let (wanted, this) = (Rc::clone(&self.wanted), Part::Field(card.id.clone()));
         let discard = Button::new(SharedString::from(id("discard")))
             .ghost()
@@ -780,6 +877,7 @@ impl Cards {
                     .child((div().relative().child(save)).child(self.observer.observe(
                         Control::new(id("submit"), Role::Button, action).disabled_reason(reason),
                     )))
+                    .children(question)
                     .child(self.observed(
                         discard,
                         Control::new(id("discard"), Role::Button, "Discard"),
