@@ -27,6 +27,7 @@ impl Module for MissingServer {
             retrowork_language_server::ServerSpec {
                 process: None,
                 workspace_command: None,
+                reload_request: None,
                 name: "missing-server".into(),
                 language_id: "fake".into(),
                 extensions: vec!["fake".into()],

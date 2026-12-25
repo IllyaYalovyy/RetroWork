@@ -461,8 +461,10 @@ to closed files, but the marks of such a file are right when it is opened.
   Project Health. File additions, removals and renames reconcile the open
   logical folders, using the last valid mappings if RetroWork settings become
   invalid. Unchanged selections, editor tabs, tasks and launch choices survive.
-  Workspace input or metadata changes refresh rust-analyzer with the current
-  editor text, including edits made before the first watch attaches.
+  Workspace input or metadata changes make rust-analyzer read the workspace
+  again, including edits made before the first watch attaches. It keeps
+  answering meanwhile; only another toolchain or other build settings start it
+  anew, with the current editor text.
   Refresh covers workspace inputs on disk,
   including member manifests, and skips watches under build output, VCS and
   RetroWork state directories. A bounded, nonrecursive watch set covers known

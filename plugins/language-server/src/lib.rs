@@ -241,6 +241,9 @@ pub struct ServerSpec {
     pub workspace_root: Option<WorkspaceRoot>,
     /// Selects the worker's lookup command from a known open project.
     pub workspace_command: Option<ServerProcess>,
+    /// The request that makes a running server read its workspace again. A
+    /// server without one is replaced instead.
+    pub reload_request: Option<&'static str>,
     /// How long the server may take to answer `initialize`.
     pub start_timeout: Duration,
     /// How long the first answer to each kind of request may take. A server

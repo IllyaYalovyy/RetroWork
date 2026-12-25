@@ -4,7 +4,8 @@
 //! restarts, stuck servers and shutdown.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
+    collections::BTreeSet,
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -59,6 +60,7 @@ struct FakeAdapter {
     args: Vec<String>,
     start_timeout: Duration,
     workspace_root: Option<WorkspaceRoot>,
+    reload_request: Option<&'static str>,
 }
 
 impl Module for FakeAdapter {
@@ -75,6 +77,7 @@ impl Module for FakeAdapter {
             ServerSpec {
                 process: None,
                 workspace_command: None,
+                reload_request: self.reload_request,
                 name: self.name.into(),
                 language_id: self.language.into(),
                 extensions: vec![
@@ -111,6 +114,12 @@ impl Module for FakeAdapter {
                 Ok(())
             })?;
         }
+        let refreshed = Rc::clone(&servers);
+        cx.command(CommandId::literal(REFRESH), "Refresh", move |cx| {
+            let root = PathBuf::from(cx.string_arg("root")?);
+            refreshed.refresh_workspace(&root, &BTreeSet::new(), cx);
+            Ok(())
+        })?;
         cx.command(CommandId::literal(RECONFIGURE), "Reconfigure", move |cx| {
             servers.reconfigure(cx);
             Ok(())
@@ -120,6 +129,8 @@ impl Module for FakeAdapter {
 
 /// Restarts the fake servers whose options changed.
 const RECONFIGURE: &str = "test.reconfigure";
+/// Says that the workspace in a folder changed.
+const REFRESH: &str = "test.refresh";
 const SET_PROJECT: &str = "test.set-project";
 
 fn fake_workspace_root(
@@ -183,6 +194,7 @@ impl Project {
             args,
             start_timeout,
             workspace_root: None,
+            reload_request: None,
         }
     }
 
@@ -1844,6 +1856,7 @@ impl Module for DuplicateAdapter {
             ServerSpec {
                 process: None,
                 workspace_command: None,
+                reload_request: None,
                 name: "fake".into(),
                 language_id: "fake".into(),
                 extensions: vec!["fake".into()],
@@ -1872,6 +1885,7 @@ fn server_names_are_unique() {
             args: Vec::new(),
             start_timeout: Duration::from_secs(1),
             workspace_root: None,
+            reload_request: None,
         })
         .module(DuplicateAdapter)
         .build();
@@ -6818,6 +6832,53 @@ fn analyzer_health_and_quiescence_are_persistent_and_recover() {
     settle(&mut platform, "healthy and idle analysis", |p| {
         status_is(p, "Analysis ready", None, false)
     });
+}
+
+#[test]
+fn a_changed_workspace_is_read_again_once_the_server_is_at_rest() {
+    let project = Project::new();
+    let mut platform = Platform::builder()
+        .module(EditorModule)
+        .module(LanguageServerModule)
+        .module(FakeAdapter {
+            reload_request: Some("fake/reload"),
+            ..project.adapter(FAKE, &[], Duration::from_secs(20))
+        })
+        .build();
+    let id = open_ready(&mut platform, &project);
+    let report = |platform: &mut Platform, quiescent: bool| {
+        let told = Rc::new(Cell::new(false));
+        let reply = Rc::clone(&told);
+        servers(platform)
+            .request(
+                platform.shell(),
+                id,
+                "fake/server-status",
+                |_| json!({ "health": "ok", "quiescent": quiescent, "message": null }),
+                move |_, _| reply.set(true),
+            )
+            .unwrap();
+        settle(platform, "the server has told its status", |_| told.get());
+    };
+    let refresh = |platform: &mut Platform| {
+        let root = json!({ "root": project.root() });
+        platform
+            .execute(&CommandId::literal(REFRESH), Some(&root))
+            .unwrap();
+    };
+    let reloads = || project.received_of("fake/reload").len();
+    refresh(&mut platform);
+    report(&mut platform, false);
+    refresh(&mut platform);
+    report(&mut platform, false);
+    assert_eq!(reloads(), 0, "it is still reading");
+    report(&mut platform, true);
+    settle(&mut platform, "one reload for both changes", |_| {
+        reloads() == 1
+    });
+    refresh(&mut platform);
+    settle(&mut platform, "a reload at once", |_| reloads() == 2);
+    assert_eq!(processes(&project.received()).len(), 1);
 }
 
 #[test]

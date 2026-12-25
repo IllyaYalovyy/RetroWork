@@ -163,6 +163,7 @@ fn server(options_at: impl Fn(&Path) -> Value + 'static) -> ServerSpec {
         root: cargo_root,
         workspace_root: Some(resolve_analyzer),
         workspace_command: None,
+        reload_request: Some("rust-analyzer/reloadWorkspace"),
         start_timeout: Duration::from_secs(30),
         first_answer_timeout: Duration::from_secs(60),
         install_hint: "Install it with `rustup component add rust-analyzer`, \

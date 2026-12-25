@@ -960,7 +960,7 @@ fn open_project_with_running_analysis(edit_config: bool) {
     );
     ready_roots(&mut platform, &[(&root, 1)]);
     let servers = platform.services().get::<LanguageServers>().unwrap();
-    assert_eq!(servers.servers()[0].restarts, u32::from(edit_config));
+    assert_eq!(servers.servers()[0].restarts, 0, "asked to reload instead");
     assert_eq!(symbols(&mut platform, document), ["existing"]);
 }
 
@@ -1132,7 +1132,10 @@ fn linked_cargo_config_follows_its_new_backing_after_failed_discovery() {
     let mark = platform.shell().trace().last_seq();
     fs::write(&second, "[build]\nincremental = true\n").unwrap();
     wait_for_workspace_refresh(&mut platform, mark);
-    ready_roots(&mut platform, &[(&root, 1)]);
+    // The server may still report the error that it is about to forget.
+    settle(&mut platform, "the server has recovered", |platform| {
+        state(platform) == Some(ServerState::Ready)
+    });
 
     let mark = platform.shell().trace().last_seq();
     fs::write(&first, "[build]\nincremental = true\n").unwrap();

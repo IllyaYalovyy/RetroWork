@@ -300,6 +300,8 @@ struct Server {
     timeout: Option<(Instant, String)>,
     progress: Progress,
     analyzer_status: Option<AnalyzerStatus>,
+    /// Whether the workspace changed since the process was asked to read it.
+    reload_wanted: bool,
     /// Counts transitions from idle to active work within this process.
     analysis_cycle: u64,
     /// Invalidates semantic colors without invalidating other analysis results.
@@ -360,6 +362,22 @@ impl Server {
                 Ok(ProcessSpec::new(&self.spec.program, &self.root)
                     .args(self.spec.args.iter().cloned()))
             })
+    }
+
+    /// Whether a process started now would be like the one that runs.
+    fn is_current(&self) -> bool {
+        let process = self.process();
+        (self.spec.initialization_options)(&self.root, process.as_ref().ok()) == self.options
+            && (self.spec.process.is_none() || self.launch.as_ref() == Some(&process))
+    }
+
+    /// Whether the running process can read its workspace again, so that it
+    /// need not be replaced after a change.
+    fn can_reload(&self) -> bool {
+        self.spec.reload_request.is_some()
+            && matches!(self.state, ServerState::Starting | ServerState::Ready)
+            && !self.stopping
+            && self.is_current()
     }
 
     /// Checks the static capabilities for commands the workbench provides.
@@ -661,6 +679,26 @@ impl State {
             } else if tracked.server == Some(self.servers.len()) {
                 tracked.server = Some(index);
             }
+        }
+    }
+
+    /// Asks a server to read its workspace again, if that is wanted and it is at
+    /// rest. While it is still reading, rust-analyzer would drop what it has yet
+    /// to do for the request and miss crates from then on. It says by its
+    /// progress when it reads, so nothing waits for the answer.
+    fn reload_at_rest(&mut self, index: usize, output: &OutputLog) {
+        let server = &self.servers[index];
+        let status = server.analyzer_status.as_ref();
+        let due = server.reload_wanted && status.is_some_and(|status| status.quiescent);
+        let Some(method) = server.spec.reload_request.filter(|_| due) else {
+            return;
+        };
+        let id = next_request(self);
+        let request = lsp_server::Request::new(id.into(), method.to_owned(), Value::Null);
+        let server = &mut self.servers[index];
+        if server.send(Outgoing::Message(request.into()), output) {
+            server.reload_wanted = false;
+            server.record(&format!("Sent {method} ({id})"));
         }
     }
 
@@ -1573,8 +1611,10 @@ impl LanguageServers {
         finish(replies, cx);
     }
 
-    /// Reloads analysis for this workspace. Replacement reopens the current
-    /// editor revisions, including unsaved text.
+    /// Reloads analysis for this workspace. A server that can be asked to
+    /// keeps what it knows meanwhile, and is asked once it is at rest. Another
+    /// one is replaced, and the new one gets the current text of the open
+    /// documents, including unsaved edits.
     pub fn refresh_workspace(
         &self,
         root: &Path,
@@ -1633,13 +1673,18 @@ impl LanguageServers {
                     continue;
                 }
                 let label = server.label();
-                replies.extend(stop(
-                    &mut state.servers[index],
-                    &format!("{label} workspace changed"),
-                ));
-                restart(&mut state, index, &self.inbox, cx.shell.output());
-                state.servers[index].refreshing =
-                    !matches!(state.servers[index].state, ServerState::Failed(_));
+                if server.can_reload() {
+                    state.servers[index].reload_wanted = true;
+                    state.reload_at_rest(index, cx.shell.output());
+                } else {
+                    replies.extend(stop(
+                        &mut state.servers[index],
+                        &format!("{label} workspace changed"),
+                    ));
+                    restart(&mut state, index, &self.inbox, cx.shell.output());
+                    state.servers[index].refreshing =
+                        !matches!(state.servers[index].state, ServerState::Failed(_));
+                }
                 cx.shell
                     .trace_mut()
                     .record("language-server.workspace-refreshed", label);
@@ -1770,11 +1815,7 @@ impl LanguageServers {
                 if server.retiring || server.stopping && server.state == ServerState::Starting {
                     continue;
                 }
-                let process = server.process();
-                if (server.spec.initialization_options)(&server.root, process.as_ref().ok())
-                    == server.options
-                    && (server.spec.process.is_none() || server.launch.as_ref() == Some(&process))
-                {
+                if server.is_current() {
                     continue;
                 }
                 let reason = format!("{} was reconfigured", server.label());
@@ -1961,6 +2002,7 @@ impl LanguageServers {
                     }
                 }
             }
+            state.reload_at_rest(index, cx.shell.output());
         }
         finish(replies, cx);
     }
@@ -2345,6 +2387,7 @@ impl LanguageServers {
             timeout: None,
             progress: Progress::default(),
             analyzer_status: None,
+            reload_wanted: false,
             analysis_cycle: 0,
             semantic_refreshes: 0,
             source_changes: 0,
@@ -2588,6 +2631,7 @@ fn stop(server: &mut Server, reason: &str) -> Vec<Finished> {
     }
     server.progress = Progress::default();
     server.analyzer_status = None;
+    server.reload_wanted = false;
     server.observer_wake = None;
     server.timeout = None;
     server.answered.clear();
