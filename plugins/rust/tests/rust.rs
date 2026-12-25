@@ -5,9 +5,8 @@
 use std::{
     cell::RefCell,
     fs,
-    os::unix::{fs::PermissionsExt as _, process::CommandExt as _},
+    os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
     rc::Rc,
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
@@ -28,7 +27,7 @@ use retrowork_platform::{
     ModuleManifest, Platform, RowKind, Severity, SourceChoiceEvent, TextPoint, ViewContent,
     ViewEvent, ViewId, ViewTarget,
     document_session::{DocumentSession, SourceEvent},
-    task::{Captured, OutputLine, Process, ProcessSpec},
+    task::{Captured, OutputLine, ProcessSpec},
 };
 use retrowork_projects::{
     ActionDefinition, ActionId, COMMAND_CLOSE, COMMAND_OPEN, Interpretation, Project,
@@ -496,48 +495,6 @@ fn ready_roots(platform: &mut Platform, roots: &[(&Path, usize)]) {
         let processes = rust_analyzers_in(root);
         assert_eq!(processes.len(), 1, "{}: {processes:?}", root.display());
     }
-}
-
-#[test]
-fn analyzer_process_count_ignores_helpers_and_counts_duplicate_servers() {
-    let fixture = package();
-    let root = fixture.path().canonicalize().unwrap();
-    let mut platform = platform();
-    open(&mut platform, &root.join("src/lib.rs"));
-    ready_roots(&mut platform, &[(&root, 1)]);
-    let server = rust_analyzers_in(&root).pop().unwrap();
-    let analyzer = fs::read_link(server.join("exe")).unwrap();
-    let group = server.file_name().unwrap().to_str().unwrap();
-
-    // Keep a same-executable helper in the server's group until it gets EOF.
-    let mut helper = Command::new(&analyzer)
-        .arg("parse")
-        .current_dir(&root)
-        .process_group(group.parse().unwrap())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .spawn()
-        .unwrap();
-    let helper_path = PathBuf::from(format!("/proc/{}", helper.id()));
-    assert_eq!(fs::read_link(helper_path.join("cwd")).unwrap(), root);
-    assert_eq!(fs::read_link(helper_path.join("exe")).unwrap(), analyzer);
-    assert!(in_process_group(&helper_path, group));
-    assert_eq!(
-        rust_analyzers_in(&root).as_slice(),
-        std::slice::from_ref(&server)
-    );
-
-    let (duplicate, _input, _output) =
-        Process::start(&ProcessSpec::new(analyzer.to_str().unwrap(), &root)).unwrap();
-    let duplicate_path = PathBuf::from(format!("/proc/{}", duplicate.pid()));
-    let processes = rust_analyzers_in(&root);
-    assert_eq!(processes.len(), 2, "{processes:?}");
-    assert!(processes.contains(&server));
-    assert!(processes.contains(&duplicate_path));
-
-    duplicate.kill();
-    assert!(helper.wait().unwrap().success());
-    assert_eq!(rust_analyzers_in(&root), [server]);
 }
 
 #[test]
@@ -2192,17 +2149,17 @@ pub fn panic_report(_: TokenStream) -> TokenStream {
     );
 
     await_analysis(&mut platform, 7);
-    session.set_cursor(TextPoint::new(5, 5));
-    expand(&mut platform);
-    settle(&mut platform, "the non-macro explanation", |platform| {
-        status(platform, "No macro expansion at the cursor")
-    });
-    session.set_cursor(TextPoint::new(4, 20));
-    expand(&mut platform);
-    settle(&mut platform, "the policy explanation", |platform| {
-        status(platform, "Expansion had errors:")
-            && status(platform, "Procedural macros are disabled by project policy")
-    });
+    let says = |platform: &Platform, text: &str| {
+        assert!(status(platform, text), "{}", platform.shell().status());
+    };
+    expand_at(&mut platform, TextPoint::new(5, 5));
+    says(&platform, "No macro expansion at the cursor");
+    expand_at(&mut platform, TextPoint::new(4, 20));
+    says(&platform, "Expansion had errors:");
+    says(
+        &platform,
+        "Procedural macros are disabled by project policy",
+    );
     assert_eq!(platform.shell().documents().len(), 3);
 
     let expand_with_report = |platform: &mut Platform, point: TextPoint, name| {

@@ -15,8 +15,8 @@ use retrowork_comments::{
 };
 use retrowork_editor::{COMMAND_SAVE, DOCUMENT_SOURCE, EditorModule};
 use retrowork_platform::{
-    CommandError, CommandId, DesktopRequest, DocumentId, DocumentKind, FocusTarget, NativeValue,
-    Platform, StateStore, TextPoint, ViewContent, ViewEvent, ViewId, ViewTarget,
+    CommandError, CommandId, DesktopRequest, DocumentId, DocumentKind, FocusTarget, GutterShape,
+    NativeValue, Platform, StateStore, TextPoint, ViewContent, ViewEvent, ViewId, ViewTarget,
     document_session::{DocumentSession, LineTint, SourceEvent},
 };
 use retrowork_projects::ProjectsModule;
@@ -287,8 +287,10 @@ fn a_comment_follows_edits_and_is_kept_with_the_saved_file() {
             .collect::<Vec<_>>()
     };
     assert_eq!(tints(&platform), [(2..3, true)]);
+    // Git marks the changed lines as soon as it has read them.
     let marks = |platform: &Platform| {
         (session(platform, id).gutter_marks().iter())
+            .filter(|placed| matches!(placed.mark.shape, GutterShape::Icon(_)))
             .map(|placed| (placed.mark.line, placed.mark.description.clone()))
             .collect::<Vec<_>>()
     };

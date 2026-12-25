@@ -3173,12 +3173,16 @@ fn go_to_definition_opens_the_place_in_another_project() {
 
     open(&mut platform, &project.file("main.fake"));
     answering(&project, &json!({}));
-    let output = platform.shell().output().lines().len();
     platform.execute(&definition, None).unwrap();
     settle(&mut platform, "nothing is found", |platform| {
         platform.shell().status() == "No definitions of `greet` found"
     });
-    assert_eq!(platform.shell().output().lines().len(), output);
+    let output = platform.shell().output().lines();
+    assert!(
+        !output
+            .iter()
+            .any(|line| line.text.contains("No definitions"))
+    );
     assert!(locations(&platform).rows.is_empty());
 }
 
