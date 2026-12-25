@@ -426,10 +426,10 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.clicked_tab != Some(drawn.key.1) {
+        if self.entered != Some(drawn.key.1) {
             return;
         }
-        self.clicked_tab = None;
+        self.entered = None;
         // The click left the keyboard with the window.
         if !self.focus.is_focused(window) {
             return;

@@ -510,8 +510,8 @@ impl Workbench {
         }
         // The click left the keyboard with the window. While the source was
         // loading, the user may have given it to another control.
-        if live && self.clicked_tab == Some(id) && model.editing.is_some() {
-            self.clicked_tab = None;
+        if live && self.entered == Some(id) && model.editing.is_some() {
+            self.entered = None;
             if self.focus.is_focused(window) {
                 (editor.input).update(cx, |input, cx| input.focus(window, cx));
             }
@@ -1632,6 +1632,23 @@ mod tests {
             [alpha.text().to_string(), beta.text().to_string()],
             ["ALPHA", "xbeta"]
         );
+    }
+
+    /// A command that opens a document and goes to its editor asks for the
+    /// keyboard before there is an editor.
+    #[gpui::test]
+    fn an_editor_takes_the_keyboard_that_was_asked_for_before_it_was_there(
+        cx: &mut TestAppContext,
+    ) {
+        let sources = [("a.txt", "alpha"), ("b.txt", "beta")];
+        let (window, workbench, sessions) = open_editable_sources(cx, "enter", &sources);
+        workbench.update(cx, |workbench, _| {
+            (workbench.platform.shell_mut()).request_focus(FocusTarget::DocumentEditor);
+        });
+        open_resource(cx, window, &workbench, "b.txt");
+        cx.simulate_input(window, "x");
+        draw(cx, window);
+        assert_eq!(sessions[1].text().to_string(), "xbeta");
     }
 
     /// While a tab covers one view of a document, the other view shows text a

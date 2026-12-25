@@ -247,9 +247,9 @@ pub struct Workbench {
     group_resized: bool,
     /// Last laid-out size of the document area.
     center_size: Option<gpui::Size<Pixels>>,
-    /// The document whose tab was clicked. The editor of a source file takes
-    /// the keyboard when it is next drawn.
-    clicked_tab: Option<retrowork_platform::DocumentId>,
+    /// The document that the user entered by its tab or by a command. The editor
+    /// of a source file takes the keyboard from the window when it is next drawn.
+    entered: Option<retrowork_platform::DocumentId>,
     /// How the list at the caret is scrolled, for its rows and the selected one.
     source_choices_scroll: Option<((u64, Option<usize>), UniformListScrollHandle)>,
     /// The open reviews, one for each editor group that has it as a tab.
@@ -458,7 +458,7 @@ impl Workbench {
             document_pressed: false,
             group_resized: false,
             center_size: None,
-            clicked_tab: None,
+            entered: None,
             source_choices_scroll: None,
             reviews: HashMap::new(),
             native_focus: HashMap::new(),
@@ -881,10 +881,14 @@ impl Workbench {
                 });
             }
             Some(FocusTarget::DocumentEditor) => {
-                let editor = (self.platform.shell().active_document())
-                    .and_then(|document| self.source_editors.get(&document.id));
-                if let Some(editor) = editor {
-                    editor.input.update(cx, |input, cx| input.focus(window, cx));
+                let active = (self.platform.shell().active_document()).map(|it| it.id);
+                match active.and_then(|id| self.source_editors.get(&id)) {
+                    Some(editor) => editor.input.update(cx, |input, cx| input.focus(window, cx)),
+                    // It was just opened, and is not drawn yet.
+                    None => {
+                        self.entered = active;
+                        self.focus.focus(window, cx);
+                    }
                 }
             }
             Some(FocusTarget::DocumentFind) => self.open_bar(find::BarMode::Find, window, cx),

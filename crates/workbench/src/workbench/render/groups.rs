@@ -204,7 +204,7 @@ impl Workbench {
                     this.platform.shell_mut().keep_document(document);
                 }
                 this.platform.activate_tab(group, document);
-                this.clicked_tab = Some(document);
+                this.entered = Some(document);
                 this.after_change(window, cx);
             }))
             .on_mouse_down(
