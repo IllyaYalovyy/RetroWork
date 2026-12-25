@@ -25,8 +25,11 @@ use super::{
 
 /// Height of the toolbar.
 const TOOLBAR: f32 = 30.;
-/// The width below which the toolbar leaves out what the files show as well.
-const NARROW: f32 = 620.;
+/// The room below which the toolbar has the short forms of its texts, and
+/// leaves out what the files show as well.
+const NARROW: f32 = 760.;
+/// The room below which it does not count the files.
+const TINY: f32 = 450.;
 /// Width of the marks beside the scrollbar.
 const MARK: f32 = 4.;
 /// Width of the bar beside a line that uses something or that was measured.
@@ -220,6 +223,7 @@ impl Workbench {
         drawn: &Drawn,
         review: &ReviewView,
         commands: &ReviewTests,
+        narrow: bool,
         cx: &mut Context<Self>,
     ) -> Div {
         let button = |name, icon, command: &CommandId, cx: &mut Context<Self>| {
@@ -228,7 +232,7 @@ impl Workbench {
         let run = button("test", IconName::FlaskConical, &commands.run, cx);
         let measure = (commands.measure.as_ref())
             .map(|measure| button("measure", IconName::ShieldCheck, measure, cx));
-        let covered = self.covered(drawn, review, &commands.next, cx);
+        let covered = self.covered(drawn, review, &commands.next, narrow, cx);
         let try_changes = match commands.trying {
             Some(_) => button("stop", IconName::CircleStop, &commands.stop, cx),
             None => button("try", IconName::FlaskConicalOff, &commands.try_changes, cx),
@@ -252,12 +256,13 @@ impl Workbench {
         drawn: &Drawn,
         review: &ReviewView,
         next: &CommandId,
+        narrow: bool,
         cx: &mut Context<Self>,
     ) -> Option<Stateful<Div>> {
         let (measured, ran) = (drawn.model.files.iter())
             .map(|file| review.files[&file.id].coverage())
             .fold((0, 0), |sum, file| (sum.0 + file.0, sum.1 + file.1));
-        let label = if drawn.width < NARROW {
+        let label = if narrow {
             format!("{ran}/{measured} covered")
         } else {
             format!("{ran} of {} covered", counted(measured, "line"))
@@ -317,6 +322,24 @@ impl Workbench {
             .child(probe.element(&self.frame))
     }
 
+    /// The width of the toolbar without the texts that are not always there.
+    fn room(drawn: &Drawn, review: &ReviewView) -> f32 {
+        let model = drawn.model;
+        let files = || (model.files.iter()).map(|file| &review.files[&file.id]);
+        let is_trying = (model.tests.as_ref()).is_some_and(|tests| tests.trying.is_some());
+        let texts = [
+            (80., files().any(|file| !file.moved_now.came.is_empty())),
+            (150., files().any(|file| file.coverage().0 > 0)),
+            (
+                90.,
+                is_trying || files().any(|file| file.tried.iter().any(Option::is_some)),
+            ),
+            (200., model.uses.is_some()),
+        ];
+        let shown = texts.iter().filter(|(_, is_shown)| *is_shown);
+        drawn.width - shown.map(|(width, _)| width).sum::<f32>()
+    }
+
     /// The row above the files: what they are compared with, how much changed,
     /// and the ways to move and to look.
     pub(super) fn review_toolbar(
@@ -341,7 +364,12 @@ impl Workbench {
             Some((done, _)) => format!("{done} of {} reviewed", counted(count, "file")),
             None => counted(count, "file"),
         };
-        let narrow = drawn.width < NARROW;
+        let room = Self::room(drawn, review);
+        let narrow = room < NARROW;
+        let shown = match model.progress {
+            Some((done, _)) if narrow && !model.is_reading => format!("{done}/{count} reviewed"),
+            _ => files.clone(),
+        };
         let parts = review.files.values().flat_map(|file| &file.moved_now.came);
         let moved = match parts.map(|part| part.lines.len()).sum::<usize>() {
             0 => None,
@@ -369,16 +397,17 @@ impl Workbench {
             .bg(chrome())
             .border_b_1()
             .border_color(border())
-            .children(self.review_bases(drawn, cx))
+            // The buttons stay under the pointer, however long a name is.
             .children(self.review_steps(drawn, cx))
+            .children(self.review_bases(drawn, narrow, cx))
             .children((count > 0).then(|| {
                 div()
                     .relative()
                     .flex()
                     .flex_none()
                     .gap_2()
-                    .child(files)
-                    .child(counts(total))
+                    .children((room >= TINY || model.is_reading).then_some(shown))
+                    .children((!narrow).then(|| counts(total)))
                     .children(moved.filter(|_| !narrow))
                     .child(
                         Probe::new(format!("{}.summary", drawn.prefix), Role::Text, summary)
@@ -388,7 +417,7 @@ impl Workbench {
             .children(
                 (model.tests.as_ref())
                     .filter(|_| count > 0)
-                    .map(|commands| self.tests(drawn, review, commands, cx)),
+                    .map(|commands| self.tests(drawn, review, commands, narrow, cx)),
             )
             .children(model.note.clone().map(|note| {
                 div()
@@ -543,7 +572,12 @@ impl Workbench {
     }
 
     /// The choice of what the files are compared with.
-    fn review_bases(&self, drawn: &Drawn, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn review_bases(
+        &self,
+        drawn: &Drawn,
+        narrow: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let bases = &drawn.model.bases;
         let ReviewBase { label, detail, .. } = bases.get(drawn.model.base)?.clone();
         let chosen = label;
@@ -558,7 +592,7 @@ impl Workbench {
         let target = ViewTarget::Document(drawn.key.1);
         let (owner, frame) = (cx.weak_entity(), Rc::clone(&self.frame));
         let (bases, base, control) = (bases.clone(), drawn.model.base, id.clone());
-        let label = if is_commit || drawn.width < NARROW {
+        let label = if is_commit || narrow {
             chosen.clone()
         } else {
             format!("Compared with: {chosen}")
