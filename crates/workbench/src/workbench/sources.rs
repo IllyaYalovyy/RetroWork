@@ -570,12 +570,16 @@ impl Workbench {
         };
         let brackets = editor.show_brackets(cx);
         let input = editor.input.clone();
-        // A reveal or text replacement can move the editor before the
-        // observation reports its new position.
+        // Observers of the editor are not told what changes while a frame is
+        // drawn, such as the caret that goes to a place that was asked for.
         if live {
             let state = input.read(cx);
             let position = text_point_at(state.text(), state.cursor());
+            let moved = self.platform.shell().cursor(id) != Some(position);
             report_selection(&mut self.platform, id, state, position);
+            if moved {
+                self.follow_caret(window, cx);
+            }
         }
         SyncedSource {
             input,
@@ -1234,15 +1238,20 @@ mod tests {
         assert!(expected("keyword").is_some() && expected("keyword") != expected("string"));
     }
 
-    /// A source document whose editing session the test holds.
+    /// A source document whose editing session the test holds, with the place
+    /// that it was last asked to show.
     #[derive(Clone)]
-    struct EditableSource(DocumentSession, Arc<str>);
+    struct EditableSource(
+        DocumentSession,
+        Arc<str>,
+        Rc<std::cell::Cell<Option<Reveal>>>,
+    );
     impl ViewProvider for EditableSource {
         fn content(&self, _: &Shell) -> ViewContent {
             ViewContent::Source(SourceModel {
                 text: self.1.clone(),
                 editing: Some(self.0.clone()),
-                reveal: None,
+                reveal: self.2.get(),
                 message: String::new(),
                 language: None,
                 style: Default::default(),
@@ -1256,11 +1265,18 @@ mod tests {
             event: retrowork_platform::ViewEvent,
             _: &mut CommandContext<'_>,
         ) -> Result<(), CommandError> {
-            if let retrowork_platform::ViewEvent::Native(event) = event
-                && let Some(retrowork_platform::document_session::SourceEvent::Edited(text)) =
-                    event.get()
-            {
-                self.0.edit(text.clone());
+            use retrowork_platform::{ViewEvent, document_session::SourceEvent};
+            match &event {
+                ViewEvent::Native(event) => {
+                    if let Some(SourceEvent::Edited(text)) = event.get() {
+                        self.0.edit(text.clone());
+                    }
+                }
+                ViewEvent::Reveal(point) => self.2.set(Some(Reveal {
+                    point: *point,
+                    serial: 1,
+                })),
+                _ => {}
             }
             Ok(())
         }
@@ -1327,7 +1343,7 @@ mod tests {
                     .unwrap(),
                 );
                 std::fs::remove_file(&path).unwrap();
-                let editable = EditableSource(session, Arc::from(source));
+                let editable = EditableSource(session, Arc::from(source), Rc::default());
                 (resource.to_owned(), editable)
             })
             .collect();
@@ -1561,6 +1577,29 @@ mod tests {
         cx.simulate_input(window, "x");
         draw(cx, window);
         assert_eq!(sessions[1].text().to_string(), "xbeta");
+    }
+
+    /// A jump moves the caret while a frame is drawn. The toolkit can keep such
+    /// a change to itself, so the frame starts the wait for the caret to rest.
+    #[gpui::test]
+    fn a_frame_that_moves_the_caret_waits_for_it_to_rest(cx: &mut TestAppContext) {
+        let (window, workbench, session) = open_editable_source(cx, "rest", "one\ntwo\n");
+        draw(cx, window);
+        let there = TextPoint::new(2, 2);
+        workbench.update(cx, |workbench, _| {
+            workbench.caret_rest = None;
+            let id = workbench.platform.shell().active_document().unwrap().id;
+            let document = ViewTarget::Document(id);
+            let jump = retrowork_platform::ViewEvent::Reveal(there);
+            workbench.platform.view_event(&document, jump).unwrap();
+        });
+        let waits = cx.update_window(window, |_, window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+            workbench.read(cx).caret_rest.is_some()
+        });
+        assert!(waits.unwrap());
+        assert_eq!(session.cursor(), there);
     }
 
     /// While a tab covers one view of a document, the other view shows text a
