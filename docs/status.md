@@ -266,6 +266,14 @@ to closed files, but the marks of such a file are right when it is opened.
 - Document tabs can be dragged along their row, into the other editor group, or
   to the right or lower edge of the text, which opens a second group with that
   document. A group whose last tab leaves closes.
+- Ctrl+Tab and Ctrl+Shift+Tab go through the document tabs of the group in the
+  order of their use, with a list of them while Ctrl is held. Ctrl+Page Down and
+  Ctrl+Page Up go to the neighbours, and with Shift they move the tab. Closing
+  the tab in front brings the one used before to the front; a neighbour, if none
+  was used since the start. Close Others and Close All leave documents open that
+  have unsaved edits or work under way. Reopen Closed Tab (Ctrl+Alt+Shift+T)
+  opens the last closed one with its caret. The last 100 are remembered until
+  the program ends, except previews that gave way to another file.
 - Split Right and Split Down, in the View menu, a document tab's context menu
   and their shortcuts, divide the document area into two editor groups. Every
   way of opening a file, including Files, Find File and Problems, opens it in

@@ -527,6 +527,7 @@ impl Module for CoreModule {
 
         register_panel_commands(cx)?;
         register_group_commands(cx)?;
+        crate::tabs::contribute(cx)?;
         register_review_commands(cx)?;
         for (command, words) in [
             (COMMAND_PALETTE, &["actions"] as &[_]),
@@ -721,7 +722,8 @@ fn register_group_commands(cx: &mut ActivationContext<'_>) -> Result<(), Activat
                 Ok(())
             },
         )
-        .available_when(|shell, _, _| two_groups(shell)),
+        .available_when(|shell, _, _| two_groups(shell))
+        .hide_when_unavailable(),
     )?;
     cx.menu_item(
         view(),
@@ -756,7 +758,8 @@ fn register_group_commands(cx: &mut ActivationContext<'_>) -> Result<(), Activat
                 }
                 Ok(())
             })
-            .available_when(|shell, _, _| two_groups(shell)),
+            .available_when(|shell, _, _| two_groups(shell))
+            .hide_when_unavailable(),
         )?;
         cx.menu_item(
             view(),
@@ -783,7 +786,8 @@ fn register_group_commands(cx: &mut ActivationContext<'_>) -> Result<(), Activat
                 Ok(())
             },
         )
-        .available_when(|shell, _, _| two_groups(shell)),
+        .available_when(|shell, _, _| two_groups(shell))
+        .hide_when_unavailable(),
     )?;
     cx.menu_item(
         view(),

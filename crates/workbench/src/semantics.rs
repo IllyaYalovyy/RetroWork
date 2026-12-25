@@ -48,6 +48,7 @@
 //! | `view.<view>.prop.<name>` | property row; value is the property value |
 //! | `view.<view>.empty` | hint shown for empty content |
 //! | `doc.tab.<kind>:<resource>` (`.close`) | document tab, valued with the folders that tell apart tabs of the same name, and its close button |
+//! | `tabs.used.<n>` | row of the list that appears while the user goes through the document tabs, the one used last first |
 //! | `doc.filter` | filter field of the active document; value is its text |
 //! | `doc.summary` | summary line of the active document |
 //! | `doc.caret` | the caret of the active source, as the editor last laid it out |

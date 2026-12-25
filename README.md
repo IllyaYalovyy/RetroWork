@@ -46,6 +46,13 @@ Layout leaves one. Document tabs can be dragged too: along their row, into the
 other group, or to the right or lower edge of the text, which opens a second
 group with that document alone.
 
+Ctrl+Tab goes back to the tab used before. Hold Ctrl and press Tab again to go
+further back; a list shows the tabs in the order of their use. Ctrl+Page Down and
+Ctrl+Page Up go to the tabs beside the current one, and with Shift they move it.
+Closing a tab (Ctrl+W) returns to the one used before it, and Ctrl+Alt+Shift+T
+opens it again where you were. Close Others and Close All, in the File menu and
+the menu of a tab, leave documents with unsaved edits open.
+
 Current behavior and acceptance evidence: [status](docs/status.md).
 Refactoring decisions: [foundation review](docs/refactoring-review.md).
 

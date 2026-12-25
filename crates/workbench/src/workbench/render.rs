@@ -11,7 +11,7 @@ use gpui::component::{
     scroll::Scrollbar,
     spinner::Spinner,
 };
-use gpui::{assets::IconName, component::Icon};
+use gpui::{ModifiersChangedEvent, assets::IconName, component::Icon};
 use retrowork_platform::{Choice, Severity};
 mod carry;
 mod components;
@@ -834,6 +834,9 @@ impl Render for Workbench {
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::on_run_command))
             .on_action(cx.listener(Self::on_show_context_menu))
+            .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _, cx| {
+                this.follow_passing(event.modifiers, cx);
+            }))
             // Record every pointer press the window receives, before any
             // element handles it and regardless of what is under the pointer,
             // so the trace shows which input led to which command. (Key input
@@ -885,6 +888,7 @@ impl Render for Workbench {
             .children(self.render_open_menu(menu_left, self.menu_scope, window, cx))
             .children(self.render_context_menu())
             .children(self.render_source_choices(window, cx))
+            .children(self.render_passing())
             .when(self.automation_enabled, |element| {
                 element.child(crate::semantics::frame_marker(&self.frame))
             })

@@ -399,6 +399,17 @@ pub struct Platform {
     restoring: RestoredDocuments,
 }
 
+/// Why a document opens, which decides where its caret is at first.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Opening {
+    /// With the last session, which restores the state of the document itself.
+    WithSession,
+    /// The user opens it, and finds it as it was when it was closed.
+    AsLeft,
+    /// A jump goes to a place in it, or another document shows it.
+    ForAPlace,
+}
+
 /// The documents reopened from the last session and how many came back.
 #[derive(Default)]
 struct RestoredDocuments {
@@ -703,8 +714,12 @@ impl Platform {
                     expected_path,
                     showing,
                 } => {
+                    let opening = match showing {
+                        Showing::InPlace => Opening::ForAPlace,
+                        Showing::Tab | Showing::Preview => Opening::AsLeft,
+                    };
                     let index =
-                        self.load_document(&kind, &resource, false, expected_path.as_deref())?;
+                        self.load_document(&kind, &resource, opening, expected_path.as_deref())?;
                     let id = self.shell.documents()[index].id;
                     if showing == Showing::Preview {
                         self.shell.show_preview(index);
@@ -732,7 +747,8 @@ impl Platform {
                         .to_str()
                         .ok_or_else(|| CommandError::failed("This file path is not UTF-8"))?;
                     if self.shell.document(host).is_some() {
-                        let index = self.load_document(&kind, resource, false, Some(&path))?;
+                        let index =
+                            self.load_document(&kind, resource, Opening::ForAPlace, Some(&path))?;
                         self.shell.hold(host, self.shell.documents()[index].id);
                     }
                 }
@@ -753,14 +769,14 @@ impl Platform {
     }
 
     /// Opens `resource` as a document of `kind` when it is not open, and brings
-    /// it to the front. `restoring` documents reopen the last session.
+    /// it to the front.
     fn open_document(
         &mut self,
         kind: &DocumentKind,
         resource: &str,
-        restoring: bool,
+        opening: Opening,
     ) -> Result<usize, CommandError> {
-        let index = self.load_document(kind, resource, restoring, None)?;
+        let index = self.load_document(kind, resource, opening, None)?;
         self.shell.activate_document(index);
         Ok(index)
     }
@@ -770,7 +786,7 @@ impl Platform {
         &mut self,
         kind: &DocumentKind,
         resource: &str,
-        restoring: bool,
+        opening: Opening,
         expected_path: Option<&Path>,
     ) -> Result<usize, CommandError> {
         let (owner, factory) = self
@@ -823,7 +839,7 @@ impl Platform {
             resource,
             backing_file.as_deref(),
             file_identity,
-            restoring,
+            opening == Opening::WithSession,
             &mut cx,
         )?;
         let index = self.shell.push_document(Document {
@@ -838,6 +854,11 @@ impl Platform {
             opened_paths: Default::default(),
         });
         self.shell.remember_open_path(index, opened_path, resource);
+        if opening == Opening::AsLeft
+            && let Some(state) = self.shell.closed.state(kind, resource)
+        {
+            (self.shell.documents()[index].provider).restore_state(state);
+        }
         Ok(index)
     }
 
@@ -1647,9 +1668,9 @@ impl Platform {
             .and_then(|kind| {
                 let opened = if stored.keyed {
                     check_saved_resource(&stored.resource)
-                        .and_then(|()| self.open_document(&kind, &stored.resource, false))
+                        .and_then(|()| self.open_document(&kind, &stored.resource, Opening::AsLeft))
                 } else {
-                    self.open_document(&kind, &stored.resource, false)
+                    self.open_document(&kind, &stored.resource, Opening::AsLeft)
                 };
                 opened.inspect_err(|error| {
                     refused = stored.keyed.then(|| error.to_string());
@@ -1846,7 +1867,7 @@ impl Platform {
                 .map_err(|error| CommandError::Failed(error.to_string()))
                 .and_then(|kind| {
                     self.check_restore(&kind, &document.resource)?;
-                    self.open_document(&kind, &document.resource, true)
+                    self.open_document(&kind, &document.resource, Opening::WithSession)
                 });
             match opened {
                 Ok(index) => {
@@ -1888,6 +1909,7 @@ impl Platform {
                 split.second_focused,
             );
         }
+        self.shell.forget_tab_use();
         self.shell.trace_mut().record(
             "state.restored",
             format!("{} documents", self.restoring.restored),

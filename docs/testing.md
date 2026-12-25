@@ -229,6 +229,7 @@ the headless driver advances its clock by the tooltip delay. Ids:
 | `view.<view>.header`, `view.<view>.text` | line above a text that does not scroll; formatted text, valued with its first 4000 characters as Markdown |
 | `view.<view>.report` | text of a tool about the chosen row, valued with the text |
 | `doc.tab.<kind>:<resource>`, `….close` | document tab, valued with the folders that tell apart tabs of the same name, and its close button |
+| `tabs.used.<n>` | row of the list that appears while the user goes through the document tabs, the one used last first |
 | `doc.group`, `doc2.group`, `doc.divider` | first and second editor group, selected while it has the focus; the divider between them, recorded when a drag resizes them |
 | `doc2.…` | every `doc.…` id of a document's controls, in the second editor group |
 | `doc.filter`, `doc.summary`, `doc.row.<n>` | active document's filter field, summary, rows |

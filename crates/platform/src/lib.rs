@@ -137,6 +137,7 @@ pub use shell::{
     SavePathRequest, Shell, Trace, TraceEvent,
 };
 pub use state::{LoadOutcome, PersistedState, StateStore, WindowSize};
+pub mod tabs;
 pub use text_log::{EscapeCodes, TextLine, TextLog};
 
 pub use persistence::{Persistence, Shutdown, ShutdownWorker};

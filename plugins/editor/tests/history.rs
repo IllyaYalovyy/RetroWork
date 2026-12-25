@@ -316,7 +316,9 @@ fn a_closed_file_is_reopened() {
     assert!(app.is_open("b.src"));
     assert_eq!(app.back(), "a.src:10");
     app.close_active();
-    assert_eq!(app.forward(), "b.src:20");
+    // The file used before is in front again, and Forward goes on from there.
+    assert_eq!(app.place(), "b.src:20");
+    assert_eq!(app.forward(), "c.src:30");
 }
 
 #[test]

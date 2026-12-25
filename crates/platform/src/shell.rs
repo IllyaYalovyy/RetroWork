@@ -24,6 +24,7 @@ use crate::{
     profiles::{Arrangement, Profiles},
     review::ReviewCommand,
     state::WindowSize,
+    tabs::ClosedDocuments,
     text_log::{TextLine, TextLog},
 };
 
@@ -470,6 +471,7 @@ pub struct Shell {
     held: BTreeMap<DocumentId, HeldDocuments>,
     /// The document in the tab that the next preview takes over.
     preview: Option<DocumentId>,
+    pub(crate) closed: ClosedDocuments,
     source_choices: Option<SourceChoices>,
     /// The views modules registered for a dock, in display order.
     dockable_views: Vec<ViewSpec>,
@@ -523,6 +525,7 @@ impl Default for Shell {
             document_activations: 0,
             held: BTreeMap::new(),
             preview: None,
+            closed: ClosedDocuments::default(),
             source_choices: None,
             dockable_views: Vec::new(),
             active_views: BTreeMap::new(),
@@ -1134,6 +1137,53 @@ impl Shell {
         self.record_activation(before);
     }
 
+    /// Brings another tab of the focused group to the front: the one used before
+    /// the current one, or the other way round. Until [`Self::settle_tabs`] the
+    /// next step goes on from there.
+    pub(crate) fn pass_tabs(&mut self, back: bool) {
+        let before = self.active_document_index();
+        self.groups.pass_tabs(back);
+        self.document_activations += 1;
+        self.record_activation(before);
+    }
+
+    /// Takes the tab in front for the one used last from now on. The front end
+    /// calls this once the user has stopped going through the tabs.
+    pub fn settle_tabs(&mut self) {
+        self.groups.settle();
+    }
+
+    /// Forgets which tabs were used, except those in front.
+    pub(crate) fn forget_tab_use(&mut self) {
+        self.groups.forget_use();
+    }
+
+    /// Brings the tab on the right of the one in front to the front, or the one
+    /// on the left. The first follows the last.
+    pub(crate) fn show_tab_beside(&mut self, right: bool) {
+        if let Some(tab) = self.groups.tab_beside(right) {
+            self.activate_tab(self.groups.focused().id(), tab);
+        }
+    }
+
+    /// Moves the tab in front one place to the right or to the left. The first
+    /// place follows the last.
+    pub(crate) fn shift_tab(&mut self, right: bool) {
+        let group = self.groups.focused();
+        if let (id, Some(front), Some(beside)) =
+            (group.id(), group.active(), self.groups.tab_beside(right))
+        {
+            self.move_tab(id, front, id, Some(beside));
+        }
+    }
+
+    /// Whether [`Self::close_tab`] closes the tab without a question.
+    pub(crate) fn can_close_tab(&self, group: GroupId, id: DocumentId) -> bool {
+        self.groups.shown_elsewhere(group, id)
+            || self.is_held(id)
+            || (self.document_index(id)).is_some_and(|index| self.document_can_close(index).is_ok())
+    }
+
     /// Moves the tab of `id` from the only group into a new one in the direction
     /// of `axis`, which gets the focus. The only tab stays where it is, and so
     /// does everything while there are two groups.
@@ -1318,6 +1368,7 @@ impl Shell {
             && self.document_can_close(index).is_ok()
         {
             self.close_tab(group, old);
+            self.closed.gave_way();
         }
     }
 
@@ -1362,6 +1413,7 @@ impl Shell {
     /// get a tab.
     pub(crate) fn remove_document(&mut self, index: usize) {
         let document = self.documents.remove(index);
+        (self.closed).add(&document, !self.has_no_tab(document.id));
         self.keep_document(document.id);
         let parts = self.held.remove(&document.id).unwrap_or_default().documents;
         for held in self.held.values_mut() {

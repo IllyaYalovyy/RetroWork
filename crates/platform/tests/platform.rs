@@ -1119,7 +1119,7 @@ fn group_commands_split_the_documents_and_follow_the_focused_group() {
     assert_eq!(groups(&platform), [">a* b c"]);
     let first = platform.shell().editor_groups().groups()[0].id();
     platform.close_tab(first, platform.shell().documents()[0].id);
-    assert_eq!(groups(&platform), [">b* c"]);
+    assert_eq!(groups(&platform), [">b c*"], "the one used before");
     assert_eq!(platform.shell().documents().len(), 2);
 }
 

@@ -14,6 +14,7 @@ pub(crate) mod edit_preview;
 mod find;
 mod lines;
 mod palette;
+mod passing;
 mod paths;
 mod recovery;
 mod render;
@@ -225,6 +226,8 @@ pub struct Workbench {
     focused_text: Option<String>,
     /// The tab rows of the docks and the documents, by name.
     tab_strips: HashMap<String, TabStrip>,
+    /// How the user goes through the document tabs, while they do.
+    passing: Option<passing::Passing>,
     /// Inputs of docked views, including filters created on first focus.
     view_inputs: BTreeMap<ViewId, Entity<InputState>>,
     submitted_inputs: BTreeMap<ViewId, view_input::ViewInput>,
@@ -409,6 +412,7 @@ impl Workbench {
         });
         let focus_lost = cx.on_focus_lost(window, Self::return_keyboard);
         let resizes = cx.observe_window_bounds(window, Self::follow_window);
+        let activation = cx.observe_window_activation(window, Self::end_passing_when_inactive);
         let subscriptions = vec![
             filter_edits,
             keystrokes,
@@ -416,6 +420,7 @@ impl Workbench {
             appearance,
             focus_lost,
             resizes,
+            activation,
         ];
 
         let focus = cx.focus_handle();
@@ -458,6 +463,7 @@ impl Workbench {
             texts: HashMap::new(),
             focused_text: None,
             tab_strips: HashMap::new(),
+            passing: None,
             view_inputs: BTreeMap::new(),
             submitted_inputs: BTreeMap::new(),
             component_tables: HashMap::new(),
@@ -812,6 +818,7 @@ impl Workbench {
             return;
         }
         self.refresh_source_choices();
+        self.follow_passing(window.modifiers(), cx);
         self.dismiss_stale_context_menu(window, cx);
         if self.platform.shell().quit_requested() {
             // Only the user's own repeated request ends a wait under way.

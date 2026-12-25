@@ -51,6 +51,9 @@ pub struct EditorGroup {
     id: GroupId,
     tabs: Vec<DocumentId>,
     active: Option<DocumentId>,
+    /// The tabs that were in front, the one used last first. While the user goes
+    /// through them, the one in front is not the first yet.
+    used: Vec<DocumentId>,
 }
 
 impl EditorGroup {
@@ -59,6 +62,7 @@ impl EditorGroup {
             id,
             tabs: Vec::new(),
             active: None,
+            used: Vec::new(),
         }
     }
 
@@ -78,6 +82,19 @@ impl EditorGroup {
         self.active
     }
 
+    /// The documents this group shows, the one used last first. Those that were
+    /// never in front follow in tab order.
+    pub fn tabs_by_use(&self) -> Vec<DocumentId> {
+        let rest = self.tabs.iter().filter(|tab| !self.used.contains(tab));
+        self.used.iter().chain(rest).copied().collect()
+    }
+
+    /// Whether the user goes through the tabs, and has not stopped at the one in
+    /// front.
+    pub fn is_passing(&self) -> bool {
+        self.active.as_ref() != self.used.first()
+    }
+
     fn shows(&self, document: DocumentId) -> bool {
         self.tabs.contains(&document)
     }
@@ -88,16 +105,35 @@ impl EditorGroup {
         }
     }
 
-    /// Removes the tab of `document`. When it was in front, the tab that took
-    /// its place comes to the front, or the new last tab. Returns whether the
+    /// Brings `document` to the front, with a tab if it has none.
+    fn show(&mut self, document: DocumentId) {
+        self.settle();
+        self.add(document);
+        self.active = Some(document);
+        self.settle();
+    }
+
+    /// Makes the tab in front the one used last.
+    fn settle(&mut self) {
+        if let Some(active) = self.active {
+            self.used.retain(|tab| *tab != active);
+            self.used.insert(0, active);
+        }
+    }
+
+    /// Removes the tab of `document`. When it was in front, the one used before
+    /// it comes to the front, or a neighbour if none was. Returns whether the
     /// group showed the document.
     fn remove(&mut self, document: DocumentId) -> bool {
         let Some(position) = self.tabs.iter().position(|&tab| tab == document) else {
             return false;
         };
         self.tabs.remove(position);
+        self.used.retain(|tab| *tab != document);
         if self.active == Some(document) {
-            self.active = self.tabs.get(position).or(self.tabs.last()).copied();
+            let neighbour = self.tabs.get(position).or(self.tabs.last());
+            self.active = self.used.first().or(neighbour).copied();
+            self.settle();
         }
         true
     }
@@ -167,9 +203,36 @@ impl EditorGroups {
     /// Brings `document` to the front of the focused group, adding its tab
     /// there when the group does not show it yet.
     pub(crate) fn activate(&mut self, document: DocumentId) {
+        self.groups[self.focused].show(document);
+    }
+
+    /// Brings another tab of the focused group to the front: the one used before
+    /// the current one, or the other way round. The order stays as it is until
+    /// [`Self::settle`], so that the next step goes on from there.
+    pub(crate) fn pass_tabs(&mut self, back: bool) {
         let group = &mut self.groups[self.focused];
-        group.add(document);
-        group.active = Some(document);
+        group.used = group.tabs_by_use();
+        let count = group.used.len();
+        let step = if back { 1 } else { count.saturating_sub(1) };
+        if let Some(at) = (group.used.iter()).position(|tab| Some(*tab) == group.active) {
+            group.active = Some(group.used[(at + step) % count]);
+        }
+    }
+
+    /// Ends what [`Self::pass_tabs`] began: the tab in front is the one used
+    /// last from now on.
+    pub(crate) fn settle(&mut self) {
+        self.groups[self.focused].settle();
+    }
+
+    /// The tab on the right of the one in front of the focused group, or on the
+    /// left. The first follows the last.
+    pub(crate) fn tab_beside(&self, right: bool) -> Option<DocumentId> {
+        let group = self.focused();
+        let at = (group.tabs.iter()).position(|tab| Some(*tab) == group.active)?;
+        let count = group.tabs.len();
+        let step = if right { 1 } else { count - 1 };
+        (count > 1).then(|| group.tabs[(at + step) % count])
     }
 
     /// Gives the focus to `group`. Returns whether the focus moved.
@@ -229,7 +292,7 @@ impl EditorGroups {
         group.tabs.retain(|tab| *tab != document);
         let end = group.tabs.len();
         (group.tabs).insert(place.unwrap_or(end).min(end), document);
-        group.active = Some(document);
+        group.show(document);
         self.focused = target;
         self.close_empty();
         true
@@ -272,8 +335,10 @@ impl EditorGroups {
         for &document in &closed.tabs {
             remaining.add(document);
         }
-        if self.focused == position && closed.active.is_some() {
-            remaining.active = closed.active;
+        if self.focused == position
+            && let Some(active) = closed.active
+        {
+            remaining.show(active);
         }
         self.focused = 0;
         true
@@ -307,6 +372,14 @@ impl EditorGroups {
         self.set_share(self.share + step)
     }
 
+    /// Lets only the tabs in front count as used, once the tabs of the last
+    /// session were opened one after another.
+    pub(crate) fn forget_use(&mut self) {
+        for group in &mut self.groups {
+            group.used = group.active.into_iter().collect();
+        }
+    }
+
     /// Divides the area again as a saved session left it. `tabs` and `active`
     /// describe the first and the second group. Documents that neither group
     /// lists stay in the first. Nothing changes unless both groups have tabs.
@@ -330,6 +403,7 @@ impl EditorGroups {
             group.tabs = tabs;
             group.active = active.filter(|active| group.tabs.contains(active));
             group.active = group.active.or(group.tabs.first().copied());
+            group.used = group.active.into_iter().collect();
         }
         for document in unlisted {
             self.groups[0].add(document);
@@ -407,6 +481,31 @@ mod tests {
         assert_eq!(groups.focused().active(), Some(doc(1)));
         groups.remove_document(doc(1));
         assert_eq!(groups.focused().active(), None);
+    }
+
+    #[test]
+    fn going_through_the_tabs_follows_their_use_until_the_user_stops() {
+        let mut groups = groups_with(&[1, 2, 3, 4]);
+        let front = |groups: &EditorGroups| groups.focused().active().map(|tab| tab.0);
+        groups.pass_tabs(true);
+        groups.pass_tabs(true);
+        assert_eq!(front(&groups), Some(2));
+        groups.pass_tabs(false);
+        assert_eq!(front(&groups), Some(3), "one step back");
+        assert!(groups.focused().is_passing());
+        groups.settle();
+        assert_eq!(groups.focused().tabs_by_use(), [3, 4, 2, 1].map(doc));
+
+        // One step goes to and fro between the two that were used last, and
+        // closing a tab goes back to the one before.
+        groups.pass_tabs(true);
+        groups.settle();
+        assert_eq!(front(&groups), Some(4));
+        groups.remove_document(doc(4));
+        assert_eq!(front(&groups), Some(3));
+        groups.remove_document(doc(3));
+        assert_eq!(front(&groups), Some(2));
+        assert_eq!(groups.tab_beside(true), Some(doc(1)), "after the last tab");
     }
 
     #[test]

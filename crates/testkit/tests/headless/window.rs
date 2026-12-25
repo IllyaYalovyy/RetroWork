@@ -68,6 +68,13 @@ impl Headless {
             .expect("the test window is open");
     }
 
+    /// Holds exactly `modifiers` down from now on.
+    pub(crate) fn hold(&mut self, modifiers: Modifiers) {
+        self.modifiers = modifiers;
+        self.events().simulate_modifiers_change(modifiers);
+        self.frame();
+    }
+
     fn events(&mut self) -> VisualTestContext {
         VisualTestContext::from_window(self.window, &self.cx)
     }
