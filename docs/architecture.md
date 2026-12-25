@@ -225,15 +225,30 @@ nearer merge base counts. The trees are compared once per pair of commits. The
 status of the worktree adds the rest, and a rename keeps the path that the
 file had in the older commit.
 
-`Reviewed` in `retrowork_platform::changes` tells what the user has seen. It
-is a pair of texts: the file without the reviewed changes and with them.
-Applied to a comparison, it takes each change that has the same lines on both
-sides at the same place among the equal lines. The result is the older text
-with the reviewed changes, and what differs from the working text is left to
-review. Nothing depends on commits or line numbers. So the marks survive a
-commit, an amend, a rebase and another base, and an edit of a reviewed line
-opens that change again. A file that cannot be shown is marked as a whole, by
-the ids of its contents.
+A single commit is shown inside the present files, too. `without_older` takes
+its changes out of the text that the last commit has, and the result is what the
+file is compared with. A line that came with the commit and was changed again
+later is in both texts, so it is no change of this one. A line that the commit
+took out is one, whatever stands there now. So every line that differs in the
+whole branch is shown with one of the commits. The text comes from the last
+commit and not from the disk. Otherwise an edit would disappear from the review
+as soon as it is saved. The walk through a branch leaves out merges and what
+came with them.
+
+`Reviewed` in `retrowork_platform::changes` tells what the user has seen. It is
+a pair of texts: the file without the reviewed changes and with them. Applied to
+a comparison, it follows each reviewed line into both of its texts. The result
+is the older text with the reviewed changes, and what differs from the working
+text is left to review. Nothing depends on commits or line numbers. So the marks
+survive a commit, an amend, a rebase and another base, and an edit of a reviewed
+line opens that change again. All comparisons of a file share its marks. What is
+ticked in one commit is also reviewed in the whole branch, and to untick it in
+one place leaves what only other comparisons show.
+
+Not every change has lines. The marks also keep facts that the user has seen:
+the name that the file had, whether it can be executed now, and the ids of
+contents that cannot be shown. A comparison says which of them it has, and the
+file is reviewed once all are seen, too.
 
 Marks belong to a branch of a repository, or to a worktree without one, and
 all worktrees share them. They are in the folder `reviewed` of the state

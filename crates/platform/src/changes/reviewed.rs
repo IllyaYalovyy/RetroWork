@@ -1,9 +1,9 @@
 //! Which changes of a file the user has reviewed, although both the file and
 //! the text it is compared with went on changing.
 
-use std::ops::Range;
+use std::{collections::BTreeMap, ops::Range};
 
-use super::{LineChange, bytes_of, line_changes, line_starts, touches};
+use super::{LineChange, bytes_of, line_changes, line_starts, touches, unchanged_line};
 
 /// What the user reviewed in a file: a text without the changes that they
 /// marked, and the same text with them.
@@ -19,16 +19,16 @@ impl Reviewed<'_> {
     /// `base` with those of its changes to `working` that were reviewed. What
     /// is left between this text and `working` is still to be reviewed.
     ///
-    /// A change counts as reviewed if all lines that it adds were added by a
-    /// marked change at the same place, and all lines that it removes were
-    /// removed there. Of a change that was marked and has other lines now, the
+    /// A line counts as reviewed if a marked change added or removed it at the
+    /// same place. Of a change that was marked and has other lines now, the
     /// result has the text as it was marked, so that the difference shows what
-    /// is new. If the text around it was another one then, nothing of it
-    /// counts.
+    /// is new.
     pub fn apply(&self, base: &str, working: &str) -> String {
         let changes = line_changes(base, working);
-        let since = line_changes(self.new, working);
         let marked = line_changes(self.old, self.new);
+        let since = line_changes(self.new, working);
+        let gone = marked_lines(&marked, |change| &change.old, &line_changes(self.old, base));
+        let came = marked_lines(&marked, |change| &change.new, &since);
         let [base, working, old, new] = [base, working, self.old, self.new].map(Lines::of);
 
         let mut text = String::with_capacity(working.text.len());
@@ -36,6 +36,7 @@ impl Reviewed<'_> {
         let mut next = changes.iter().peekable();
         while let Some(first) = next.next() {
             // Changes that were made to the same lines since belong together.
+            let mut group = vec![first];
             let mut place = first.new.clone();
             loop {
                 let wider = with_touching(&since, &place);
@@ -44,55 +45,53 @@ impl Reviewed<'_> {
                     break;
                 }
                 place = more.map_or(wider.clone(), |more| join(&wider, &more.new));
+                group.extend(more);
             }
-            let compared = base.of_range(&old_lines(&changes, &place));
-            let was = old_lines(&since, &place);
-            let before = old_lines(&marked, &was);
-            let mark = |line| marked.iter().any(|mark| mark.new.contains(&line));
-            let kept = if !marked.iter().any(|mark| touches(&mark.new, &was)) {
-                compared
-            } else if since.iter().any(|change| touches(&change.new, &place)) {
-                if old.of_range(&before) == compared {
-                    new.of_range(&was)
-                } else {
-                    compared
-                }
-            } else if was.clone().all(mark) && old.has(&before, compared) {
-                working.of_range(&place)
-            } else {
-                compared
-            };
             push(&mut text, working.of_range(&(at..place.start)));
-            push(&mut text, kept);
-            at = place.end;
+            at = place.start;
+            let was = old_lines(&since, &place);
+            let before = old.of_range(&old_lines(&marked, &was));
+            if before == base.of_range(&old_lines(&changes, &place)) {
+                push(&mut text, new.of_range(&was));
+                at = place.end;
+                continue;
+            }
+            for change in group {
+                push(&mut text, working.of_range(&(at..change.new.start)));
+                let mut came = came.range(change.new.clone()).peekable();
+                for line in change.old.clone() {
+                    let Some(by) = gone.get(&line) else {
+                        push(&mut text, base.of_range(&(line..line + 1)));
+                        continue;
+                    };
+                    // What came with the same mark stands in its place.
+                    while let Some((line, _)) = came.next_if(|(_, mark)| *mark <= by) {
+                        push(&mut text, working.of_range(&(*line..line + 1)));
+                    }
+                }
+                for (line, _) in came {
+                    push(&mut text, working.of_range(&(*line..line + 1)));
+                }
+                at = change.new.end;
+            }
         }
         push(&mut text, working.of_range(&(at..usize::MAX)));
         text
     }
+}
 
-    /// `base` without those of its changes that were reviewed before it had
-    /// them. As the old text of a new record, it keeps their marks for a
-    /// comparison with an older text.
-    pub fn take_from(&self, base: &str) -> String {
-        let changes = line_changes(self.old, base);
-        let since = line_changes(self.new, base);
-        let marked = line_changes(self.old, self.new);
-        let [base, old, new] = [base, self.old, self.new].map(Lines::of);
-
-        let mut text = String::with_capacity(base.text.len());
-        let mut at = 0;
-        for change in &changes {
-            let was = old_lines(&since, &with_touching(&since, &change.new));
-            let before = old_lines(&marked, &was);
-            let (removed, added) = (old.of_range(&change.old), base.of_range(&change.new));
-            let reviewed = new.has(&was, added) && old.has(&before, removed);
-            push(&mut text, base.of_range(&(at..change.new.start)));
-            push(&mut text, if reviewed { removed } else { added });
-            at = change.new.end;
-        }
-        push(&mut text, base.of_range(&(at..usize::MAX)));
-        text
-    }
+/// The lines on one side of the `marked` changes that are still there after the
+/// changes `since` then, each with the number of its mark.
+fn marked_lines(
+    marked: &[LineChange],
+    side: impl Fn(&LineChange) -> &Range<usize>,
+    since: &[LineChange],
+) -> BTreeMap<usize, usize> {
+    let lines = marked.iter().enumerate().flat_map(|(mark, change)| {
+        let lines = side(change).clone();
+        lines.filter_map(move |line| Some((unchanged_line(since, line)?, mark)))
+    });
+    lines.collect()
 }
 
 /// A text and where its lines start.
@@ -111,12 +110,6 @@ impl<'a> Lines<'a> {
 
     fn of_range(&self, lines: &Range<usize>) -> &'a str {
         &self.text[bytes_of(&self.starts, lines)]
-    }
-
-    /// Whether all of `lines` are among those of `range`, in the same order.
-    fn has(&self, range: &Range<usize>, lines: &str) -> bool {
-        let mut own = self.of_range(range).lines();
-        lines.lines().all(|line| own.any(|own| own == line))
     }
 }
 
@@ -173,8 +166,10 @@ fn old_lines(changes: &[LineChange], lines: &Range<usize>) -> Range<usize> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
-    use crate::changes::take_changes;
+    use crate::changes::{take_changes, without_older};
 
     /// A text with a word on each line.
     fn text(words: &str) -> String {
@@ -221,13 +216,11 @@ mod tests {
         // Only what is new in a marked change is left.
         assert_eq!(left(&base, &text("a b C2 d e f G h")), ["C→C2", "g→G"]);
         assert_eq!(left(&base, &text("a b C more d e f G h")), ["→more", "g→G"]);
-        // The branch now replaces a line that nobody saw.
-        assert_eq!(left(&text("a b c2 d e f g h"), &working), ["c2→C", "g→G"]);
-        // An older base shows more than what was marked.
-        assert_eq!(
-            left(&text("a b c d2 e f g h"), &working),
-            ["c d2→C d", "g→G"]
-        );
+        // The branch now takes out a line that nobody saw.
+        assert_eq!(left(&text("a b c2 d e f g h"), &working), ["c2→", "g→G"]);
+        // An older base shows more than what was marked, also right beside it.
+        let older = text("a b c d2 e f g h");
+        assert_eq!(left(&older, &working), ["d2→d", "g→G"]);
     }
 
     #[test]
@@ -236,7 +229,7 @@ mod tests {
         let left = |base: &str, now: &str| left(&text("a b c d e f"), &working, base, now);
         assert!(left(&base, &working).is_empty());
         assert!(left(&text("a a2 b c d e f"), &text("a a2 b e f")).is_empty());
-        assert_eq!(left(&text("a b c d2 e f"), &working), ["c d2→"]);
+        assert_eq!(left(&text("a b c d2 e f"), &working), ["d2→"]);
         assert_eq!(left(&base, &text("a b f")), ["e→"]);
         assert_eq!(left(&base, &text("a b d e f")), ["→d"]);
         // A part of it is in the base by now.
@@ -261,7 +254,7 @@ mod tests {
             new: &pushed,
         };
         assert_eq!(first.apply(&pushed, &working), pushed);
-        let old = first.take_from(&pushed);
+        let old = without_older(first.old, first.new, &pushed);
         assert!(left(&old, &working, &pushed, &working).is_empty());
         assert!(left(&old, &working, &main, &working).is_empty());
 
@@ -272,9 +265,81 @@ mod tests {
         };
         let kept = second.apply(&main, &working);
         let open = take(&kept, &main, 6..7).unwrap();
-        let old = second.take_from(&main);
+        let old = without_older(second.old, second.new, &main);
         assert_eq!(left(&old, &open, &main, &working), ["g→G"]);
         assert_eq!(left(&old, &open, &pushed, &working), ["g→G"]);
+    }
+
+    /// What differs between two texts in which no line is there twice.
+    fn differences(old: &str, new: &str) -> BTreeSet<String> {
+        let [old, new] = [old, new].map(|text| text.lines().collect::<BTreeSet<_>>());
+        let gone = old.difference(&new).map(|line| format!("-{line}"));
+        let came = new.difference(&old).map(|line| format!("+{line}"));
+        gone.chain(came).collect()
+    }
+
+    #[test]
+    fn what_was_reviewed_in_one_comparison_is_reviewed_in_all() {
+        let mut numbers = Numbers(0x2545_F491_4F6C_DD1D);
+        let (mut right, mut wrong) = (0, 0);
+        for _ in 0..100 {
+            // Each of three commits can be reviewed alone, and all together.
+            let mut lines: Vec<usize> = (0..12).collect();
+            let mut unused = 12..;
+            let mut texts = Vec::new();
+            for _ in 0..4 {
+                texts.push(lines.iter().map(|line| format!("{line}\n")).collect());
+                for _ in 0..2 {
+                    let at = numbers.below(lines.len());
+                    let end = (at + numbers.below(3)).min(lines.len());
+                    let came = unused.by_ref().take(numbers.below(3));
+                    lines.splice(at..end, came.collect::<Vec<_>>());
+                }
+            }
+            let working: &String = &texts[3];
+            let alone = (texts.windows(2)).map(|made| without_older(&made[0], &made[1], working));
+            let bases: Vec<_> = [texts[0].clone()].into_iter().chain(alone).collect();
+            let (mut old, mut new) = (texts[0].clone(), texts[0].clone());
+            let mut reviewed = BTreeSet::new();
+            for _ in 0..8 {
+                let base = &bases[numbers.below(bases.len())];
+                let marks = Reviewed {
+                    old: &old,
+                    new: &new,
+                };
+                let kept = marks.apply(base, working);
+                // Mark one of the changes that are left, or take a mark away.
+                let to = if numbers.below(4) > 0 { working } else { base };
+                let changes = line_changes(&kept, to);
+                if changes.is_empty() {
+                    continue;
+                }
+                let chosen = changes[numbers.below(changes.len())].new.clone();
+                let next = take(&kept, to, chosen).unwrap();
+                (old, new) = (without_older(&old, &new, base), next);
+                let [before, after] = [&kept, &new].map(|text| differences(text, working));
+                reviewed.extend(before.difference(&after).cloned());
+                reviewed.retain(|line| before.contains(line) || !after.contains(line));
+
+                let marks = Reviewed {
+                    old: &old,
+                    new: &new,
+                };
+                for base in &bases {
+                    let left = differences(&marks.apply(base, working), working);
+                    let mut unseen = differences(base, working);
+                    unseen.retain(|line| !reviewed.contains(line));
+                    *(if left == unseen {
+                        &mut right
+                    } else {
+                        &mut wrong
+                    }) += 1;
+                }
+            }
+        }
+        // The texts do not tell in which order lines stood that several commits
+        // took out of one place. Then a line can be left once more.
+        assert!(right > 2000 && wrong * 50 < right, "{wrong} of {right}");
     }
 
     /// Numbers that look random and are the same every time.

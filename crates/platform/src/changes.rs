@@ -6,11 +6,13 @@
 //! unchanged lines. [`take_changes`] moves chosen changes from one text into
 //! another, which is what staging and unstaging a part of a file come down to,
 //! and [`undo_changes`] tells the edit that undoes some. [`Reviewed`] tells
-//! which changes the user has seen, although the texts went on changing.
+//! which changes the user has seen, although the texts went on changing, and
+//! [`without_older`] tells what is left of a change that was made long ago.
 //!
 //! Lines are counted from zero, as an editor shows them: a text that ends with
 //! a line break has an empty last line.
 
+mod older;
 mod repeated;
 mod reviewed;
 
@@ -18,6 +20,7 @@ use std::ops::Range;
 
 use gix_imara_diff::{Algorithm, Diff, InternedInput, sources};
 
+pub use older::without_older;
 pub use repeated::{Edit, edits};
 pub use reviewed::Reviewed;
 
@@ -797,27 +800,26 @@ pub fn undo_changes(
     let start = bytes_of(&new_starts, &changes.first()?.new).start;
     let mut at = start;
     let mut text = String::new();
-    for change in changes {
-        let replaced = bytes_of(&new_starts, &change.new);
-        let restored = &old[bytes_of(&old_starts, &change.old)];
-        text.push_str(&new[at..replaced.start]);
-        at = replaced.end;
-        if restored.is_empty() {
-            continue;
-        }
-        // Only the end of a text can lack a line break.
+    // Only the end of a text can lack a line break.
+    let mut add = |lines: &str| {
         let before = if text.is_empty() {
             &new[..start]
         } else {
             &text
         };
-        if !before.is_empty() && !before.ends_with('\n') {
+        if !lines.is_empty() && !before.is_empty() && !before.ends_with('\n') {
             text.push('\n');
         }
-        text.push_str(restored);
-        if !restored.ends_with('\n') && replaced.end < new.len() {
-            text.push('\n');
-        }
+        text.push_str(lines);
+    };
+    for change in changes {
+        let replaced = bytes_of(&new_starts, &change.new);
+        add(&new[at..replaced.start]);
+        add(&old[bytes_of(&old_starts, &change.old)]);
+        at = replaced.end;
+    }
+    if at < new.len() && !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
     }
     Some((start..at, text))
 }

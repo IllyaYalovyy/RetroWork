@@ -10,10 +10,16 @@ use crate::git::comparison::{Since, Title};
 pub(super) const CHOOSE: &str = "choose";
 const VIEW: &str = "git.compare";
 const COMMAND: &str = "git.compare";
+/// Show what one commit of the branch changed.
+pub(super) const NEXT_COMMIT: &str = "git.next-commit";
+pub(super) const PREVIOUS_COMMIT: &str = "git.previous-commit";
+const NO_REVIEW: &str = "Open the review of your changes first";
 /// The commits that are listed, latest first.
 const MAX_COMMITS: usize = 1_000;
 const MAX_TAGS: usize = 10_000;
 const MAX_MATCHES: usize = 100;
+/// The button that shows only what the chosen commit changed.
+pub(super) const ALONE: &str = "alone";
 
 /// Something to compare with.
 struct Row {
@@ -123,6 +129,15 @@ fn read_rows(root: &Path) -> Result<Vec<Row>, String> {
     Ok(rows)
 }
 
+/// The choice that shows only what the commit changed that the choice `id`
+/// starts from, if it names one.
+fn alone(id: &str) -> Option<String> {
+    match Since::from_id(id)? {
+        Since::Commit(id) | Since::Only(id) => Some(Since::Only(id).id()),
+        Since::Branch(_) => None,
+    }
+}
+
 /// The commit that `revision` names, in any way that Git knows.
 fn resolve(root: &Path, revision: &str) -> gix::Result<Since> {
     let repo = gix::open(root)?;
@@ -156,6 +171,31 @@ impl Git {
         cx.command_keywords(&id, &["review", "diff", "branch", "tag", "since", "base"])?;
         let menu = MenuId::literal(retrowork_platform::core::MENU_VIEW);
         cx.menu_item(menu, "compare", title, id, None, 164)?;
+        for (name, title, forward, keys) in [
+            (NEXT_COMMIT, "Next Commit", true, "ctrl-alt-n"),
+            (
+                PREVIOUS_COMMIT,
+                "Previous Commit",
+                false,
+                "ctrl-alt-shift-n",
+            ),
+        ] {
+            let id = CommandId::literal(name);
+            let (git, available) = (self.clone(), self.clone());
+            let command = CommandDefinition::new(id.clone(), title, move |cx| {
+                let review = git.front_review(cx.shell);
+                let review = review.ok_or_else(|| CommandError::failed(NO_REVIEW))?;
+                let since = review.step(forward).map_err(CommandError::failed)?;
+                review.compare_with(Base::Since(since));
+                Ok(())
+            });
+            cx.register_command(command.available_when(move |shell, _, _| {
+                let review = available.front_review(shell).ok_or(NO_REVIEW)?;
+                review.step(forward).map(drop).map_err(str::to_owned)
+            }))?;
+            cx.command_keywords(&id, &["review", "history", "single"])?;
+            cx.key_binding(keys, id, None)?;
+        }
         let view = Rc::new(CompareView(self.clone()));
         let id = ViewId::literal(VIEW);
         cx.view(id, "Compare With", ViewLocation::Dialog, 57, view)
@@ -219,7 +259,9 @@ impl Git {
         (offered.into_iter().flatten())
             .filter_map(|offered| {
                 let base = Base::from_id(&offered.id)?;
-                Some(Row::new(&base, offered.label, offered.detail))
+                // The dialog has another way to show a commit alone.
+                let is_alone = matches!(base, Base::Since(Since::Only(_)));
+                (!is_alone).then(|| Row::new(&base, offered.label, offered.detail))
             })
             .collect()
     }
@@ -291,11 +333,18 @@ impl ViewProvider for CompareView {
             input: Some(InputModel {
                 revision: form.revision,
                 placeholder: "Filter branches, tags and commits, or enter a revision".into(),
-                actions: vec![InputAction {
-                    id: "compare",
-                    label: "Compare".into(),
-                    enabled: true,
-                }],
+                actions: vec![
+                    InputAction {
+                        id: "compare",
+                        label: "Compare".into(),
+                        enabled: true,
+                    },
+                    InputAction {
+                        id: ALONE,
+                        label: "Only This Commit".into(),
+                        enabled: form.chosen().and_then(|id| alone(&id)).is_some(),
+                    },
+                ],
                 caption,
                 ..InputModel::default()
             }),
@@ -319,6 +368,13 @@ impl ViewProvider for CompareView {
             }
             ViewEvent::TreeActivate(id) => {
                 git.compare_with(&id, cx);
+                Ok(())
+            }
+            ViewEvent::InputAction { action, .. } if action == ALONE => {
+                let chosen = git.compare.form.borrow().chosen();
+                if let Some(id) = chosen.and_then(|id| alone(&id)) {
+                    git.compare_with(&id, cx);
+                }
                 Ok(())
             }
             ViewEvent::InputSubmitted(text) | ViewEvent::InputAction { text, .. } => {

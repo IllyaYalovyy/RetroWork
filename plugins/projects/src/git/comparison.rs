@@ -1,8 +1,13 @@
 //! Everything that changed in a worktree since an older commit, whether it is
 //! committed or not, and what the user reviewed of it.
+//!
+//! A single commit is shown in the same way. Its changes are taken out of the
+//! files as the last commit has them, which gives the texts to compare with. So
+//! the files stay the present ones that the user can edit, and lines that later
+//! commits changed again are no longer changes of this one.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     error::Error,
     ops::Range,
     path::{Path, PathBuf},
@@ -20,7 +25,7 @@ use gix::{
     remote::Direction,
 };
 use retrowork_platform::{
-    changes::{Staged, take_changes},
+    changes::{Staged, take_changes, without_older},
     review::{FileChange, ReviewFile},
 };
 
@@ -31,12 +36,19 @@ use super::{
 };
 use crate::navigation;
 
+/// The commits of a branch that are offered one by one.
+const MAX_COMMITS: usize = 12;
+/// The commits that are looked through for those of a branch.
+const MAX_WALKED: usize = 1_000;
+
 /// An older commit to compare the files with.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Since {
     /// The last commit that is also in the branch with this full name.
     Branch(String),
     Commit(ObjectId),
+    /// The files without what this commit changed, so that they show only that.
+    Only(ObjectId),
 }
 
 impl Since {
@@ -45,14 +57,17 @@ impl Since {
         match self {
             Self::Branch(name) => format!("branch:{name}"),
             Self::Commit(id) => format!("commit:{id}"),
+            Self::Only(id) => format!("only:{id}"),
         }
     }
 
     /// The one with this [`id`](Self::id).
     pub(super) fn from_id(id: &str) -> Option<Self> {
+        let commit = |id: &str| ObjectId::from_hex(id.as_bytes()).ok();
         match id.split_once(':')? {
             ("branch", name) => Some(Self::Branch(name.to_owned())),
-            ("commit", id) => Some(Self::Commit(ObjectId::from_hex(id.as_bytes()).ok()?)),
+            ("commit", id) => commit(id).map(Self::Commit),
+            ("only", id) => commit(id).map(Self::Only),
             _ => None,
         }
     }
@@ -61,7 +76,7 @@ impl Since {
     pub(super) fn label(&self) -> String {
         match self {
             Self::Branch(name) => short(name).to_owned(),
-            Self::Commit(id) => id.to_hex_with_len(7).to_string(),
+            Self::Commit(id) | Self::Only(id) => id.to_hex_with_len(7).to_string(),
         }
     }
 
@@ -76,7 +91,7 @@ impl Since {
                 let head = repo.head_id()?.detach();
                 Ok([head, there].into_iter().chain(followed).collect())
             }
-            Self::Commit(id) => Ok(vec![*id]),
+            Self::Commit(id) | Self::Only(id) => Ok(vec![*id]),
         }
     }
 }
@@ -117,21 +132,16 @@ fn main_branch(repo: &gix::Repository) -> Option<String> {
         .find(|name| tip(repo, name).is_some())
 }
 
-/// The commits to offer: where the branch left the main one, what was pushed
-/// of it, and the one that the user chose.
-fn offered(repo: &gix::Repository, chosen: Option<&Since>) -> Vec<Since> {
+/// The commits to offer in any case: where the branch left the main one, and
+/// what was pushed of it.
+fn usual(repo: &gix::Repository) -> Vec<Since> {
     let current = (repo.head_name().ok().flatten()).map(|name| name.as_bstr().to_string());
     let main = main_branch(repo).filter(|main| current.as_ref() != Some(main));
     let pushed = (current.as_ref())
         .and_then(|name| followed(repo, name))
-        .filter(|name| tip(repo, name).is_some());
-    let mut offered = Vec::new();
-    for since in (main.into_iter().chain(pushed).map(Since::Branch)).chain(chosen.cloned()) {
-        if !offered.contains(&since) {
-            offered.push(since);
-        }
-    }
-    offered
+        .filter(|name| tip(repo, name).is_some() && main.as_ref() != Some(name));
+    let pushed = pushed.map(Since::Branch);
+    main.map(Since::Branch).into_iter().chain(pushed).collect()
 }
 
 /// What tells a commit from others.
@@ -166,6 +176,7 @@ pub(super) struct Choice {
     /// Whether the present branch has commits that this branch has not.
     pub(super) ahead: bool,
     commit: Option<ObjectId>,
+    subject: String,
 }
 
 impl Choice {
@@ -188,10 +199,15 @@ impl Choice {
             label: match since {
                 Since::Branch(_) => since.label(),
                 Since::Commit(_) => format!("{} {}", title.id, title.subject),
+                Since::Only(_) => format!("Commit {}: {}", title.id, title.subject),
             },
-            detail: title.since(),
+            detail: match since {
+                Since::Only(_) => format!("{} of {}", title.id, title.day),
+                _ => title.since(),
+            },
             ahead: sources[0] != commit.id,
             commit: Some(commit.id),
+            subject: title.subject,
         })
     }
 }
@@ -210,7 +226,7 @@ impl Comparison {
     /// Takes over the marks that changed since the files were read.
     pub(super) fn follow(&mut self, marks: &Marks) {
         for compared in &mut self.files {
-            let marked = Marked::of(marks, &self.branch, &compared.file);
+            let marked = marks_in(marks, &self.branch, &compared.file);
             if marked != compared.marked {
                 *compared = compared.with(marked);
             }
@@ -222,28 +238,13 @@ impl Comparison {
     }
 }
 
-/// The marks in a file.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Marked {
-    mark: Arc<Mark>,
-    /// Whether they are from before the file was renamed.
-    renamed: bool,
-}
-
-impl Marked {
-    fn of(marks: &Marks, branch: &Branch, file: &ReviewFile) -> Option<Self> {
-        if let Some(mark) = marks.of(branch, &file.id) {
-            return Some(Self {
-                mark,
-                renamed: false,
-            });
-        }
-        let old = navigation::file_id(Path::new(file.old_path.as_ref()?));
-        Some(Self {
-            mark: marks.of(branch, &old)?,
-            renamed: true,
-        })
-    }
+/// The marks in a file, which can be from before it was renamed.
+fn marks_in(marks: &Marks, branch: &Branch, file: &ReviewFile) -> Option<Arc<Mark>> {
+    let before = || {
+        let old = Path::new(file.old_path.as_ref()?);
+        marks.of(branch, &navigation::file_id(old))
+    };
+    marks.of(branch, &file.id).or_else(before)
 }
 
 /// A file of a comparison, with what the user reviewed of it.
@@ -257,23 +258,30 @@ pub(super) struct Compared {
     /// file that cannot be shown they only tell one content from another.
     base: Text,
     working: Text,
-    marked: Option<Marked>,
+    /// What changed that no lines show: the name of the file, whether it can be
+    /// executed, or contents that cannot be shown.
+    facts: BTreeSet<String>,
+    marked: Option<Arc<Mark>>,
 }
 
 impl Compared {
     /// Tells what is left to review of `file`.
-    fn new(mut file: ReviewFile, base: Text, working: Text, marked: Option<Marked>) -> Self {
-        let whole = |mark: &Mark| mark.old == base && mark.new == working;
-        let (kept, state) = match &marked {
-            Some(Marked { mark, renamed }) if file.problem.is_none() => {
-                match mark.apply(&base, &working) {
-                    // The new name was not reviewed yet.
-                    (kept, Staged::Yes) if *renamed => (kept, Staged::Partly),
-                    applied => applied,
-                }
-            }
-            Some(Marked { mark, .. }) if whole(mark) => (None, Staged::Yes),
+    fn new(
+        mut file: ReviewFile,
+        [base, working]: [Text; 2],
+        facts: BTreeSet<String>,
+        marked: Option<Arc<Mark>>,
+    ) -> Self {
+        let (kept, lines) = match &marked {
+            Some(mark) if file.problem.is_none() => mark.apply(&base, &working),
             _ => (file.base.clone(), Staged::No),
+        };
+        let has_seen = |mark: &Arc<Mark>| facts.is_subset(&mark.facts);
+        let has_lines = file.problem.is_none() && base != working;
+        let state = match (lines, marked.as_ref().is_some_and(has_seen)) {
+            (Staged::Yes, false) => Staged::Partly,
+            (Staged::No, true) if !has_lines && !facts.is_empty() => Staged::Yes,
+            (lines, _) => lines,
         };
         file.state = state;
         file.checked = kept;
@@ -288,14 +296,16 @@ impl Compared {
             open: Arc::new(open),
             base,
             working,
+            facts,
             marked,
         }
     }
 
     /// The same file with other marks.
-    fn with(&self, marked: Option<Marked>) -> Self {
+    fn with(&self, marked: Option<Arc<Mark>>) -> Self {
         let file = ReviewFile::clone(&self.file);
-        Self::new(file, self.base.clone(), self.working.clone(), marked)
+        let texts = [self.base.clone(), self.working.clone()];
+        Self::new(file, texts, self.facts.clone(), marked)
     }
 
     /// Takes `text` for the one on disk, which is about to have it.
@@ -306,47 +316,58 @@ impl Compared {
             if file.change == FileChange::Unchanged {
                 file.change = FileChange::Modified;
             }
-            let (base, working) = (self.base.clone(), file.working.clone());
-            file.changes = changes(&base, &working);
-            *self = Self::new(file, base, working, self.marked.clone());
+            let texts = [self.base.clone(), file.working.clone()];
+            file.changes = changes(&texts[0], &texts[1]);
+            *self = Self::new(file, texts, self.facts.clone(), self.marked.clone());
         }
     }
 
     /// The marks once the changes that touch `lines` are reviewed, or all of
     /// them without lines. Returns `None` when the lines have no change.
     pub(super) fn check(&self, lines: Option<&[Range<usize>]>) -> Option<Mark> {
-        if self.file.problem.is_some() {
-            return Some(Mark {
-                old: self.base.clone(),
-                new: self.working.clone(),
-            });
+        let mut mark = self.mark();
+        let mut is_all = true;
+        if self.file.problem.is_none() {
+            let seen = match (lines, &self.working) {
+                (Some(lines), Some(text)) => {
+                    let (kept, _) = mark.apply(&self.base, &self.working);
+                    Some(take_changes(kept.as_deref().unwrap_or_default(), text, lines)?.into())
+                }
+                _ => self.working.clone(),
+            };
+            is_all = seen == self.working;
+            mark = mark.next(&self.base, &self.working, seen);
         }
-        let mark = self.mark();
-        let seen = match (lines, &self.working) {
-            (Some(lines), Some(text)) => {
-                let (kept, _) = mark.apply(&self.base, &self.working);
-                Some(take_changes(kept.as_deref().unwrap_or_default(), text, lines)?.into())
-            }
-            _ => self.working.clone(),
-        };
-        Some(mark.next(&self.base, seen))
+        // The user saw the rest of the file as well, once no lines are left.
+        if is_all {
+            mark.facts.extend(self.facts.iter().cloned());
+        }
+        Some(mark)
     }
 
     /// The marks without those of the changes that touch `lines` of the older
-    /// text, or without all of them. Returns `None` when none is left.
+    /// text, or without all that this comparison shows. Returns `None` when none
+    /// is left.
     pub(super) fn uncheck(&self, lines: Option<&[Range<usize>]>) -> Option<Mark> {
-        let mark = self.mark();
-        let (Some(lines), Some(base), (Some(kept), _)) =
-            (lines, &self.base, mark.apply(&self.base, &self.working))
-        else {
-            return None;
-        };
-        let seen = take_changes(&kept, base, lines).map_or(kept, Arc::from);
-        Some(mark.next(&self.base, Some(seen))).filter(|next| next.old != next.new)
+        let mut mark = self.mark();
+        if self.file.problem.is_none() {
+            let kept = lines.and_then(|_| mark.apply(&self.base, &self.working).0);
+            let seen = match (lines, &self.base, kept) {
+                (Some(lines), Some(base), Some(kept)) => {
+                    Some(take_changes(&kept, base, lines).map_or(kept, Arc::from))
+                }
+                _ => self.base.clone(),
+            };
+            mark = mark.next(&self.base, &self.working, seen);
+        }
+        if lines.is_none() {
+            mark.facts.retain(|fact| !self.facts.contains(fact));
+        }
+        (mark.old != mark.new || !mark.facts.is_empty()).then_some(mark)
     }
 
     fn mark(&self) -> Mark {
-        (self.marked.as_ref()).map_or_else(Mark::default, |marked| Mark::clone(&marked.mark))
+        (self.marked.as_ref()).map_or_else(Mark::default, |mark| Mark::clone(mark))
     }
 }
 
@@ -362,6 +383,9 @@ struct Source {
     conflicted: bool,
     /// Whether the worktree leaves the file out.
     sparse: bool,
+    /// The file in the commit whose changes are shown alone, and in the last
+    /// one. They tell what is left of these changes.
+    alone: Option<[Option<ObjectId>; 2]>,
 }
 
 impl Source {
@@ -372,8 +396,25 @@ impl Source {
         }
         texts.check(root, path, self.old.is_none_or(|(_, mode)| mode.is_blob()))?;
         let old_path = self.old_path.as_deref().unwrap_or(path);
-        let base = (self.old).map(|(id, _)| texts.blob(id, old_path));
-        Ok([base.transpose()?, working_text(&root.join(path))?])
+        let mut base = (self.old)
+            .map(|(id, _)| texts.blob(id, old_path))
+            .transpose()?;
+        if let Some(ids) = self.alone {
+            let [made, last] = ids.map(|id| id.map(|id| texts.blob(id, path)).transpose());
+            base = without(base, made?, last?);
+        }
+        Ok([base, working_text(&root.join(path))?])
+    }
+
+    /// Whether there was no such file before.
+    fn is_new(&self, same_text: bool) -> bool {
+        self.old.is_none()
+            && match self.alone {
+                // Perhaps nothing is left of what the commit brought.
+                Some([Some(_), _]) => !same_text,
+                Some([None, last]) => last.is_none(),
+                None => true,
+            }
     }
 
     /// Describes the file from the `texts` that were read, or the reason why
@@ -400,14 +441,26 @@ impl Source {
             Some(_) => self.old.is_some_and(|(id, _)| self.stored == Some(id)),
             None => base == working,
         };
-        let change = match (&self.old, &self.working) {
+        let change = match &self.working {
             _ if self.conflicted => FileChange::Conflicted,
-            (_, None) if !self.sparse => FileChange::Deleted,
-            (None, _) => FileChange::Added,
+            None if !self.sparse => FileChange::Deleted,
+            _ if self.is_new(same_text) => FileChange::Added,
             _ if self.old_path.is_some() => FileChange::Renamed,
             _ if same_text && !(checks_mode && self.changed_mode()) => FileChange::Unchanged,
             _ => FileChange::Modified,
         };
+        let mut facts = BTreeSet::new();
+        if let Some(old) = &self.old_path {
+            facts.insert(format!("was {}", old.display()));
+        }
+        if checks_mode && self.changed_mode() {
+            let runs = self.working.is_some_and(|now| now.is_executable());
+            facts.insert(format!("executable: {runs}"));
+        }
+        if problem.is_some() {
+            let id = |text: &Text| text.as_deref().unwrap_or("nothing").to_owned();
+            facts.insert(format!("{} to {}", id(&base), id(&working)));
+        }
         let file = ReviewFile {
             id: navigation::file_id(path),
             path: path.display().to_string(),
@@ -426,7 +479,7 @@ impl Source {
             base: shown[0].clone(),
             working: shown[1].clone(),
         };
-        Compared::new(file, base, working, None)
+        Compared::new(file, [base, working], facts, None)
     }
 
     /// Whether the user may execute the file now but not before, or the other
@@ -438,6 +491,55 @@ impl Source {
     }
 }
 
+/// The text `last` of the last commit without what an older one changed in the
+/// file, which it found as `old` and left as `made`.
+fn without(old: Text, made: Text, last: Text) -> Text {
+    match (made, last) {
+        (Some(made), Some(last)) => {
+            let rest = without_older(old.as_deref().unwrap_or_default(), &made, &last);
+            // Without its lines there is no new file.
+            (old.is_some() || !rest.is_empty()).then(|| rest.into())
+        }
+        // It deleted the file.
+        (None, None) => old,
+        // The file came back later, or went.
+        (_, last) => last,
+    }
+}
+
+/// Where the old texts of a comparison are.
+struct Older<'r> {
+    tree: gix::Tree<'r>,
+    /// The trees of the commit whose changes are shown alone, and of the last
+    /// commit.
+    alone: Option<[gix::Tree<'r>; 2]>,
+}
+
+impl<'r> Older<'r> {
+    fn read(repo: &'r gix::Repository, commit: ObjectId, is_alone: bool) -> gix::Result<Self> {
+        let commit = repo.find_commit(commit)?;
+        let tree = commit.tree()?;
+        if !is_alone {
+            return Ok(Self { tree, alone: None });
+        }
+        let before = match commit.parent_ids().next() {
+            Some(parent) => parent.object()?.peel_to_commit()?.tree()?,
+            None => repo.empty_tree(),
+        };
+        let last = repo.find_tree(repo.head_tree_id_or_empty()?.detach())?;
+        Ok(Self {
+            tree: before,
+            alone: Some([tree, last]),
+        })
+    }
+}
+
+/// The id of the file at `path` in a tree.
+fn id_at(tree: &gix::Tree<'_>, path: &Path) -> gix::Result<Option<ObjectId>> {
+    let entry = tree.lookup_entry_by_path(path)?;
+    Ok(entry.map(|entry| entry.object_id()))
+}
+
 /// The paths that differ between two trees, each with the one that it had in
 /// the older tree if that was another.
 type Paths = BTreeMap<PathBuf, Option<PathBuf>>;
@@ -447,24 +549,66 @@ type Paths = BTreeMap<PathBuf, Option<PathBuf>>;
 #[derive(Default)]
 pub(super) struct Comparer {
     choices: BTreeMap<Since, (Vec<ObjectId>, Choice)>,
-    paths: Option<([ObjectId; 2], Paths)>,
+    /// The commits of the branch between two others.
+    own: Option<([ObjectId; 2], Vec<ObjectId>)>,
+    /// What differs between two trees, for those that were compared last.
+    paths: Vec<([ObjectId; 2], Paths)>,
     known: BTreeMap<PathBuf, (Source, Compared)>,
 }
 
 impl Comparer {
     /// The commits to offer in the worktree of `repo`, with the one that is
-    /// `chosen`. Performs repository I/O.
+    /// `chosen`, and all commits that only its branch has, the first one first.
+    /// Performs repository I/O.
     pub(super) fn choices(
         &mut self,
         repo: &gix::Repository,
         chosen: Option<&Since>,
-    ) -> Vec<Choice> {
-        let offered = offered(repo, chosen);
-        self.choices.retain(|since, _| offered.contains(since));
-        offered
-            .iter()
-            .map(|since| self.choice(repo, since))
-            .collect()
+    ) -> (Vec<Choice>, Vec<ObjectId>) {
+        let usual = usual(repo);
+        let mut choices: Vec<_> = usual.iter().map(|since| self.choice(repo, since)).collect();
+        let start = (choices.iter().find(|choice| choice.ahead)).and_then(|choice| choice.commit);
+        let own = start.and_then(|start| self.own_commits(repo, start));
+        let own = own.unwrap_or_default();
+        let first = own.iter().take(MAX_COMMITS).copied().map(Since::Only);
+        for since in first.chain(chosen.cloned()) {
+            if choices.iter().any(|choice| choice.since == since) {
+                continue;
+            }
+            let mut choice = self.choice(repo, &since);
+            let place = own.iter().position(|id| since == Since::Only(*id));
+            if let Some(place) = place {
+                let (number, count) = (place + 1, own.len());
+                choice.label = format!("Commit {number} of {count}: {}", choice.subject);
+            }
+            choices.push(choice);
+        }
+        (self.choices).retain(|since, _| choices.iter().any(|choice| choice.since == *since));
+        (choices, own)
+    }
+
+    /// The commits of the present branch that `start` does not have, the first
+    /// one first. The ones that a merge brought in are not among them.
+    fn own_commits(&mut self, repo: &gix::Repository, start: ObjectId) -> Option<Vec<ObjectId>> {
+        let head = repo.head_commit().ok()?;
+        let ids = [start, head.id];
+        if let Some((known, own)) = &self.own
+            && *known == ids
+        {
+            return Some(own.clone());
+        }
+        let walk = head.ancestors().first_parent_only().with_hidden([start]);
+        let mut own = Vec::new();
+        for commit in walk.all().ok()?.take(MAX_WALKED) {
+            // The walk itself knows no other parent than the first one.
+            let commit = commit.ok()?.object().ok()?;
+            if commit.parent_ids().count() < 2 {
+                own.push(commit.id);
+            }
+        }
+        own.reverse();
+        self.own = Some((ids, own.clone()));
+        Some(own)
     }
 
     fn choice(&mut self, repo: &gix::Repository, since: &Since) -> Choice {
@@ -485,6 +629,7 @@ impl Comparer {
             detail: problem.to_string(),
             ahead: false,
             commit: None,
+            subject: String::new(),
         })
     }
 
@@ -499,7 +644,9 @@ impl Comparer {
     ) -> Result<Comparison, String> {
         let choice = self.choice(worktree.repo, since);
         let commit = choice.commit.ok_or(choice.detail)?;
-        self.read_since(worktree, texts, commit, marks)
+        let is_alone = matches!(since, Since::Only(_));
+        Older::read(worktree.repo, commit, is_alone)
+            .and_then(|older| self.read_since(worktree, texts, &older, marks))
             .map_err(|error| error.to_string())
     }
 
@@ -507,14 +654,17 @@ impl Comparer {
         &mut self,
         worktree: &Worktree<'_>,
         texts: &mut LazyTexts<'_>,
-        commit: ObjectId,
+        older: &Older<'_>,
         marks: &Marks,
     ) -> gix::Result<Comparison> {
         let (root, repo) = (worktree.root, worktree.repo);
         let branch = Branch::of(repo)?;
         marks.load(repo, &branch);
-        let old = repo.find_commit(commit)?.tree()?;
-        let mut paths = self.changed_paths(worktree, &old)?;
+        let Older { tree: old, alone } = older;
+        let (mut paths, moved) = match alone {
+            Some([made, _]) => self.paths_of_commit(worktree, old, made)?,
+            None => (self.changed_paths(worktree, old)?, BTreeMap::new()),
+        };
         let count = paths.len();
         while paths.len() > MAX_FILES {
             paths.pop_last();
@@ -528,9 +678,18 @@ impl Comparer {
         let mut known = BTreeMap::new();
         let mut budget = Budget::default();
         for (path, old_path) in paths {
-            let entry = old.lookup_entry_by_path(old_path.as_ref().unwrap_or(&path))?;
+            let made_path = moved.get(&path).unwrap_or(&path);
+            let entry = old.lookup_entry_by_path(old_path.as_ref().unwrap_or(made_path))?;
             let index = worktree.entry(&path);
             let file = worktree.status.files.get(&path);
+            let alone = match alone {
+                Some([made, last]) => {
+                    let last_path = file.and_then(|file| file.renamed_from.as_ref());
+                    let last = id_at(last, last_path.unwrap_or(&path))?;
+                    Some([id_at(made, made_path)?, last])
+                }
+                None => None,
+            };
             let clean = file.is_none_or(|file| file.unstaged.is_none());
             let working = Stamp::of(&root.join(&path));
             let source = Source {
@@ -544,10 +703,14 @@ impl Comparer {
                         |entry| entry.flags.contains(Flags::SKIP_WORKTREE),
                     ),
                 working,
+                alone,
             };
             // It came and went since then, or was never saved, or Git ignores it.
             let listed = index.is_some() || file.is_some_and(|file| file.change().is_some());
-            if source.old.is_none() && (source.working.is_none() || !listed) {
+            let has_gone = source.old.is_none() && (source.working.is_none() || !listed);
+            // The commit left the file there, and a later one deleted it.
+            let went_later = source.working.is_none() && matches!(alone, Some([Some(_), None]));
+            if has_gone || went_later {
                 continue;
             }
             let mut compared = match self.known.remove(&path) {
@@ -560,7 +723,7 @@ impl Comparer {
                     source.describe(root, &path, read, checks_mode)
                 }
             };
-            let marked = Marked::of(marks, &branch, &compared.file);
+            let marked = marks_in(marks, &branch, &compared.file);
             if marked != compared.marked {
                 compared = compared.with(marked);
             }
@@ -590,26 +753,7 @@ impl Comparer {
     ) -> gix::Result<Paths> {
         let repo = worktree.repo;
         let head = repo.find_tree(repo.head_tree_id_or_empty()?.detach())?;
-        let ids = [old.id, head.id];
-        if self.paths.as_ref().is_none_or(|(known, _)| *known != ids) {
-            let changes = repo.diff_tree_to_tree(old, &head, None)?;
-            let files = changes
-                .iter()
-                .filter(|change| !change.entry_mode().is_tree());
-            let paths = files.map(|change| {
-                let from = match change {
-                    ChangeDetached::Rewrite {
-                        source_location,
-                        copy: false,
-                        ..
-                    } => Some(path_from_git(source_location.as_bstr())),
-                    _ => None,
-                };
-                (path_from_git(change.location()), from)
-            });
-            self.paths = Some((ids, paths.collect()));
-        }
-        let mut paths = (self.paths.as_ref()).map_or_else(Paths::new, |(_, paths)| paths.clone());
+        let mut paths = self.paths_between(repo, old, &head)?;
         for (path, file) in worktree.changed_files() {
             let from = file.renamed_from.as_ref();
             let older = paths.get(from.map_or(path, PathBuf::as_path)).cloned();
@@ -621,6 +765,64 @@ impl Comparer {
             }
             paths.insert(path.to_owned(), older.filter(|older| older != path));
         }
+        Ok(paths)
+    }
+
+    /// The files that a commit changed from the tree `old` to its tree `made`,
+    /// by the paths that they have now, and the paths in that commit of those
+    /// that moved since then.
+    fn paths_of_commit(
+        &mut self,
+        worktree: &Worktree<'_>,
+        old: &gix::Tree<'_>,
+        made: &gix::Tree<'_>,
+    ) -> gix::Result<(Paths, BTreeMap<PathBuf, PathBuf>)> {
+        let since = self.changed_paths(worktree, made)?.into_iter();
+        let now: BTreeMap<_, _> = since.filter_map(|(now, was)| Some((was?, now))).collect();
+        let mut paths = Paths::new();
+        let mut moved = BTreeMap::new();
+        for (path, from) in self.paths_between(worktree.repo, old, made)? {
+            match now.get(&path) {
+                Some(now) => {
+                    paths.insert(now.clone(), from);
+                    moved.insert(now.clone(), path);
+                }
+                None => drop(paths.insert(path, from)),
+            }
+        }
+        Ok((paths, moved))
+    }
+
+    /// The files that differ between two trees.
+    fn paths_between(
+        &mut self,
+        repo: &gix::Repository,
+        old: &gix::Tree<'_>,
+        new: &gix::Tree<'_>,
+    ) -> gix::Result<Paths> {
+        let ids = [old.id, new.id];
+        if let Some((_, paths)) = self.paths.iter().find(|(known, _)| *known == ids) {
+            return Ok(paths.clone());
+        }
+        let changes = repo.diff_tree_to_tree(old, new, None)?;
+        let files = changes
+            .iter()
+            .filter(|change| !change.entry_mode().is_tree());
+        let paths = files.map(|change| {
+            let from = match change {
+                ChangeDetached::Rewrite {
+                    source_location,
+                    copy: false,
+                    ..
+                } => Some(path_from_git(source_location.as_bstr())),
+                _ => None,
+            };
+            (path_from_git(change.location()), from)
+        });
+        let paths: Paths = paths.collect();
+        // A single commit needs two of them.
+        self.paths.truncate(1);
+        self.paths.insert(0, (ids, paths.clone()));
         Ok(paths)
     }
 }
@@ -704,6 +906,14 @@ mod tests {
             let lines = lines.as_ref().map(std::slice::from_ref);
             let mark = comparison.file(&id).unwrap().check(lines);
             assert!(mark.is_some(), "nothing to mark in {path}");
+            self.marks.set(&comparison.branch, &id, mark);
+        }
+
+        /// Takes all marks that the comparison shows in a file.
+        fn unmark(&mut self, path: &str) {
+            let mut comparison = self.compare();
+            let id = navigation::file_id(Path::new(path));
+            let mark = comparison.file(&id).unwrap().uncheck(None);
             self.marks.set(&comparison.branch, &id, mark);
         }
 
@@ -861,6 +1071,192 @@ mod tests {
     }
 
     #[test]
+    fn a_single_commit_shows_what_is_left_of_its_changes() {
+        let text = |words: &str| -> String {
+            let words = words.split(' ');
+            words.map(|word| format!("{word}\n")).collect()
+        };
+        let long = text("1 2 3 4 5 6 7 8 9");
+        let mut fixture = Fixture::new(&[
+            ("a.txt", &text("x one a two b three c four")),
+            ("again.txt", "old\n"),
+            ("gone.txt", "old\n"),
+            ("later.txt", "old\n"),
+        ]);
+        fixture.write("a.txt", text("x 1 a two b three c 4"));
+        fixture.write("again.txt", "new\n");
+        fixture.write("came.txt", &long);
+        fixture.write("came-and-went.txt", "new\n");
+        git(&fixture.root, &["rm", "-q", "gone.txt"]);
+        fixture.commit("First");
+        fixture.write("a.txt", text("0 x 1 a 2 b three c IV"));
+        fixture.write("again.txt", "newer\n");
+        fixture.write("later.txt", "new\n");
+        git(&fixture.root, &["rm", "-q", "came-and-went.txt"]);
+        git(&fixture.root, &["mv", "came.txt", "moved.txt"]);
+        fixture.write("moved.txt", format!("{long}10\n"));
+        fixture.commit("Second");
+        fixture.write("a.txt", text("0 x 1 a 2 b 3 c IV"));
+
+        let commits = fixture.read().commits;
+        assert_eq!(commits.len(), 2);
+        let show = |fixture: &mut Fixture, commit| {
+            fixture.wanted.since = Since::from_id(&Since::Only(commit).id());
+        };
+        show(&mut fixture, commits[0]);
+        let row = |path: &str, change, state| (path.to_owned(), change, state);
+        assert_eq!(
+            fixture.listed(),
+            [
+                row("a.txt", FileChange::Modified, Staged::No),
+                row("again.txt", FileChange::Modified, Staged::No),
+                row("gone.txt", FileChange::Deleted, Staged::No),
+                row("moved.txt", FileChange::Added, Staged::No),
+            ]
+        );
+        // What is not committed is there, too, so an edit does not disappear
+        // when it is saved. What came in the place of the four came later.
+        let texts = ["0 x one a 2 b three c four IV", "0 x 1 a 2 b 3 c IV"].map(text);
+        assert_eq!(fixture.left("a.txt"), Some(texts.into()));
+        let texts = ["old\nnewer\n", "newer\n"].map(str::to_owned);
+        assert_eq!(fixture.left("again.txt"), Some(texts.into()));
+        assert_eq!(fixture.left("moved.txt").unwrap().0, "10\n");
+        let labels = |fixture: &mut Fixture| {
+            let choices = fixture.read().choices.into_iter();
+            choices.map(|choice| choice.label).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            labels(&mut fixture),
+            ["main", "Commit 1 of 2: First", "Commit 2 of 2: Second"]
+        );
+
+        // A change that was reviewed in its commit is so in the branch.
+        fixture.mark("a.txt", Some(2..3));
+        fixture.mark("gone.txt", None);
+        show(&mut fixture, commits[1]);
+        assert_eq!(
+            fixture.listed(),
+            [
+                row("a.txt", FileChange::Modified, Staged::No),
+                row("again.txt", FileChange::Modified, Staged::No),
+                row("came-and-went.txt", FileChange::Deleted, Staged::No),
+                row("later.txt", FileChange::Modified, Staged::No),
+                row("moved.txt", FileChange::Renamed, Staged::No),
+            ]
+        );
+        fixture.wanted.since = Some(Since::Branch("refs/heads/main".into()));
+        let states: Vec<_> = (fixture.listed().into_iter())
+            .filter(|(_, _, state)| *state != Staged::No)
+            .collect();
+        assert_eq!(
+            states,
+            [
+                row("a.txt", FileChange::Modified, Staged::Partly),
+                row("gone.txt", FileChange::Deleted, Staged::Yes),
+            ]
+        );
+        let (kept, _) = fixture.left("a.txt").unwrap();
+        assert_eq!(kept, text("x 1 a two b three c four"));
+    }
+
+    #[test]
+    fn a_branch_is_reviewed_once_all_its_commits_are() {
+        let mut fixture = Fixture::new(&[("a.txt", "one\ntwo\nthree\n")]);
+        // The second commit changes the line below the one of the first, and
+        // the last one changes it again.
+        for text in ["1\ntwo\nthree\n", "1\n2\nthree\n", "1\nII\nthree\n"] {
+            fixture.write("a.txt", text);
+            fixture.commit("Topic");
+        }
+        let mut views: Vec<_> = (fixture.read().commits.into_iter())
+            .map(Since::Only)
+            .collect();
+        for commit in &views {
+            fixture.wanted.since = Some(commit.clone());
+            assert_eq!(fixture.listed()[0].2, Staged::No);
+            fixture.mark("a.txt", None);
+        }
+        views.push(Since::Branch("refs/heads/main".into()));
+        for view in views {
+            fixture.wanted.since = Some(view);
+            assert_eq!(fixture.listed()[0].2, Staged::Yes);
+        }
+    }
+
+    #[test]
+    fn marks_in_one_comparison_leave_those_that_others_show() {
+        let text = |words: &str| -> String {
+            let words = words.split(' ');
+            words.map(|word| format!("{word}\n")).collect()
+        };
+        let mut fixture = Fixture::new(&[("a.txt", &text("1 2 3 4 5 6 7 8"))]);
+        fixture.write("a.txt", text("1 2 a b c d 3 4 5 6 7 8"));
+        fixture.commit("Add");
+        // This corrects a line of the first commit, and changes another place.
+        fixture.write("a.txt", text("1 2 a B c d 3 4 5 6 VII 8"));
+        fixture.commit("Correct");
+        git(&fixture.root, &["mv", "a.txt", "b.txt"]);
+        fixture.commit("Rename");
+        let branch = Since::Branch("refs/heads/main".into());
+        let commits = fixture.read().commits.into_iter().map(Since::Only);
+        let views: Vec<_> = commits.chain([branch]).collect();
+        let show = |fixture: &mut Fixture, view: usize| {
+            fixture.wanted.since = Some(views[view].clone());
+        };
+        let states = |fixture: &mut Fixture| {
+            [0, 1, 2, 3].map(|view| {
+                show(fixture, view);
+                fixture.listed()[0].2
+            })
+        };
+        let [no, partly, yes] = [Staged::No, Staged::Partly, Staged::Yes];
+        let (add, correct, rename, branch) = (0, 1, 2, 3);
+        assert_eq!(states(&mut fixture), [no; 4]);
+        show(&mut fixture, add);
+        fixture.mark("b.txt", None);
+        assert_eq!(states(&mut fixture), [yes, no, no, partly]);
+        let left = fixture.left("b.txt").unwrap().0;
+        assert_eq!(left, text("1 2 a c d 3 4 5 6 7 8"));
+        // One change of the second commit, seen in the whole branch.
+        fixture.mark("b.txt", Some(10..11));
+        assert_eq!(states(&mut fixture), [yes, partly, no, partly]);
+        show(&mut fixture, correct);
+        fixture.mark("b.txt", None);
+        assert_eq!(states(&mut fixture), [yes, yes, no, partly]);
+        // The new name is all that is left.
+        show(&mut fixture, rename);
+        fixture.mark("b.txt", None);
+        assert_eq!(states(&mut fixture), [yes; 4]);
+        show(&mut fixture, correct);
+        fixture.unmark("b.txt");
+        assert_eq!(states(&mut fixture), [yes, no, yes, partly]);
+        show(&mut fixture, rename);
+        fixture.unmark("b.txt");
+        assert_eq!(states(&mut fixture), [yes, no, no, partly]);
+        show(&mut fixture, branch);
+        fixture.unmark("b.txt");
+        assert_eq!(states(&mut fixture), [no; 4]);
+    }
+
+    #[test]
+    fn a_merge_is_no_commit_to_review() {
+        let mut fixture = Fixture::new(&[("a.txt", "old\n"), ("b.txt", "old\n")]);
+        fixture.write("a.txt", "new\n");
+        fixture.commit("Topic");
+        git(&fixture.root, &["switch", "-q", "main"]);
+        fixture.write("b.txt", "new\n");
+        fixture.commit("Main");
+        git(&fixture.root, &["switch", "-q", "topic"]);
+        git(&fixture.root, &["merge", "-q", "--no-edit", "main"]);
+        fixture.write("a.txt", "newer\n");
+        fixture.commit("Last");
+        let choices = fixture.read().choices.into_iter();
+        let labels: Vec<_> = choices.map(|choice| choice.label).collect();
+        let expected = ["main", "Commit 1 of 2: Topic", "Commit 2 of 2: Last"];
+        assert_eq!(labels, expected);
+    }
+
+    #[test]
     fn the_usual_commits_to_compare_with_are_offered() {
         let mut fixture = Fixture::new(&[("a.txt", "old\n")]);
         let offered = |fixture: &mut Fixture| {
@@ -871,7 +1267,8 @@ mod tests {
         assert_eq!(offered(&mut fixture), [("main".to_owned(), false)]);
         fixture.write("a.txt", "new\n");
         fixture.commit("Topic");
-        assert_eq!(offered(&mut fixture), [("main".to_owned(), true)]);
+        let alone = ("Commit 1 of 1: Topic".to_owned(), false);
+        assert_eq!(offered(&mut fixture), [("main".to_owned(), true), alone]);
         let snapshot = fixture.read();
         assert!(snapshot.head.unwrap().ends_with(": Topic"));
         assert!(snapshot.choices[0].detail.ends_with(": Base"));
@@ -890,8 +1287,11 @@ mod tests {
             .into_iter()
             .map(|(label, _)| label)
             .collect();
-        assert_eq!(labels[..2], ["main", "origin/topic"]);
-        assert!(labels[2].ends_with(" Topic"), "{}", labels[2]);
+        assert_eq!(
+            labels[..3],
+            ["main", "origin/topic", "Commit 1 of 1: Topic"]
+        );
+        assert!(labels[3].ends_with(" Topic"), "{}", labels[3]);
         assert!(fixture.compare().files.is_empty());
 
         // On the main branch there is no other one to come back to.

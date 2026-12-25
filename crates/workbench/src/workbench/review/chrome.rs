@@ -361,6 +361,7 @@ impl Workbench {
             .border_b_1()
             .border_color(border())
             .children(self.review_bases(drawn, cx))
+            .children(self.review_steps(drawn, cx))
             .children((count > 0).then(|| {
                 div()
                     .relative()
@@ -521,17 +522,33 @@ impl Workbench {
         )
     }
 
+    /// The buttons that go from one commit to the next, while the files show the
+    /// changes of a single one.
+    fn review_steps(&self, drawn: &Drawn, cx: &mut Context<Self>) -> Option<Div> {
+        let [previous, next] = drawn.model.steps.clone()?;
+        let (left, right) = (IconName::ChevronLeft, IconName::ChevronRight);
+        let previous = self.command_button(drawn, ("previous-commit", left), previous, cx);
+        let next = self.command_button(drawn, ("next-commit", right), next, cx);
+        Some(div().flex().flex_none().child(previous).child(next))
+    }
+
     /// The choice of what the files are compared with.
     fn review_bases(&self, drawn: &Drawn, cx: &mut Context<Self>) -> Option<AnyElement> {
         let bases = &drawn.model.bases;
         let ReviewBase { label, detail, .. } = bases.get(drawn.model.base)?.clone();
         let chosen = label;
         let id = format!("{}.base", drawn.prefix);
-        let tip = format!("{detail}\nShows staged, saved and unsaved changes since then");
+        let is_commit = drawn.model.steps.is_some();
+        let shows = if is_commit {
+            "Shows what is left of its changes, and what is not committed yet"
+        } else {
+            "Shows staged, saved and unsaved changes since then"
+        };
+        let tip = format!("{detail}\n{shows}");
         let target = ViewTarget::Document(drawn.key.1);
         let (owner, frame) = (cx.weak_entity(), Rc::clone(&self.frame));
         let (bases, base, control) = (bases.clone(), drawn.model.base, id.clone());
-        let label = if drawn.width < NARROW {
+        let label = if is_commit || drawn.width < NARROW {
             chosen.clone()
         } else {
             format!("Compared with: {chosen}")

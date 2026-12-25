@@ -206,6 +206,15 @@ have to be made against an index that may have changed, and fails on files
 without a final newline and on lines beside each other. The index entry that
 the text was made from guards the write.
 
+A single commit is usually shown as two old versions of its files. Nothing can
+be corrected there, and a reader finds mistakes that a later commit repaired.
+The review takes the changes of the commit out of the present text instead and
+compares with the result, so the files stay open for edits. The merge of texts
+in gix could take them out, too. But where a later commit touched a part of a
+change it sees a conflict and has to leave out the whole change, for example a
+new function because of one line. `without_older` goes line by line and keeps
+what is left.
+
 ## Rust debugging
 
 Use [dap 0.4.1-alpha1](https://docs.rs/dap/0.4.1-alpha1/dap/)

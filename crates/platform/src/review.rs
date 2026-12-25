@@ -364,6 +364,12 @@ pub struct ReviewModel {
     pub bases: Vec<ReviewBase>,
     /// The position in `bases` of the chosen one.
     pub base: usize,
+    /// Whether the changes since another text are being read, which the files
+    /// will show instead.
+    pub is_reading: bool,
+    /// While the files only show what one commit changed, the commands that go
+    /// to the commit before it and to the one after it.
+    pub steps: Option<[CommandId; 2]>,
     /// What a checked change means.
     pub boxes: Boxes,
     /// How many files the user reviewed, and how many changed.

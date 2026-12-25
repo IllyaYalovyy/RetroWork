@@ -238,6 +238,7 @@ tab, and Go to Definition stays in the review when the review shows the file.
 | Go to the next or previous change that no test runs, or that none notices | Alt+Shift+F8, Alt+Shift+F7 |
 | Stage, open or discard a whole file | The buttons in its header |
 | Compare with the last commit, with what is staged or with another branch | The list in the toolbar |
+| Go through the commits of a branch one by one | Ctrl+Alt+N, Ctrl+Alt+Shift+N |
 | Show the texts in one column, or all unchanged lines | The other toolbar buttons |
 
 The View menu has these commands too while a review is in front. With lines
@@ -302,6 +303,17 @@ commits, what is staged or saved, and what you just typed. It starts that way
 when nothing is left to commit. **Another branch or commit…** in that list, or
 View > Compare With…, finds any branch, tag or commit by its name, id or
 message. It also takes a revision such as `HEAD~3`.
+
+To read a branch in the order in which it was written, press Ctrl+Alt+N. The
+review then shows only what the first commit changed, and each press goes on to
+the next one. Ctrl+Alt+Shift+N goes back. The files stay the present ones, so
+you can edit them right there. A line that a later commit changed again belongs
+to that commit, and what the first one took out stays with the first one. The
+list of the toolbar has the commits too, and **Only This Commit** in the dialog
+shows any other one. A change that you mark there is marked in the review of the
+whole branch as well. Once you have marked all commits, hardly anything is left
+there: what a merge changed by itself, or a file without text that two commits
+changed.
 
 A check mark means there that you reviewed a change, and nothing is staged.
 Ctrl+Alt+A sets it at the caret and goes on to the next change that you have

@@ -67,8 +67,17 @@ pub(super) struct Snapshot {
     pub(super) head: Option<String>,
     /// The older commits that the files can be compared with.
     pub(super) choices: Vec<Choice>,
+    /// The commits that only the present branch has, the first one first.
+    pub(super) commits: Vec<ObjectId>,
     /// The comparison with the older commit that was asked for.
     pub(super) since: Option<(Since, Result<Comparison, String>)>,
+}
+
+impl Snapshot {
+    /// Whether it tells what changed since the commit `since`.
+    pub(super) fn has_read(&self, since: &Since) -> bool {
+        self.since.as_ref().is_some_and(|(read, _)| read == since)
+    }
 }
 
 /// What a file's texts are read from. Texts from equal sources are equal.
@@ -230,7 +239,8 @@ impl Reader {
             snapshot.kept.clone_from(&wanted.keep);
             snapshot.head = (repo.head_commit().and_then(|head| Title::of(&head)).ok())
                 .map(|title| title.since());
-            snapshot.choices = self.comparer.choices(&repo, wanted.chosen.as_ref());
+            (snapshot.choices, snapshot.commits) =
+                self.comparer.choices(&repo, wanted.chosen.as_ref());
             let since = wanted.since.clone();
             snapshot.since = since.map(|since| {
                 let files = self.comparer.read(&worktree, &mut texts, &since, marks);

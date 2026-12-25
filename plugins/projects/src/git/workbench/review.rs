@@ -18,7 +18,7 @@ use retrowork_platform::{
 
 use super::{
     affected,
-    compare::CHOOSE,
+    compare::{self, CHOOSE},
     trials::{self, Trying},
     uses::Uses,
     *,
@@ -123,6 +123,9 @@ struct State {
     /// What the worker read last, or why it could not.
     snapshot: Option<Result<Snapshot, String>>,
     base: Base,
+    /// The commit that takes the place of `base` as soon as the changes since
+    /// then were read.
+    next: Option<Since>,
     /// The commit that the user chose beside the ones that are offered.
     chosen: Option<Since>,
     /// Whether a comparison with an older commit only shows what is left to
@@ -151,6 +154,7 @@ impl State {
     /// Brings the model up to date with the rest.
     fn refresh(&mut self) {
         let mut model = ReviewModel {
+            is_reading: self.next.is_some(),
             reveal: self.reveal.clone(),
             style: self.style.clone(),
             ..ReviewModel::default()
@@ -266,6 +270,9 @@ impl State {
     }
 
     fn show_since(&self, since: &Since, snapshot: &Snapshot, model: &mut ReviewModel) {
+        let is_commit = matches!(since, Since::Only(_));
+        model.steps = is_commit
+            .then(|| [compare::PREVIOUS_COMMIT, compare::NEXT_COMMIT].map(CommandId::literal));
         model.boxes = Boxes::Review;
         model.hides_reviewed = self.hides_reviewed;
         let read = snapshot.since.as_ref().filter(|(read, _)| read == since);
@@ -293,7 +300,9 @@ impl State {
                 .map(|compared| Arc::clone(&compared.file))
                 .collect()
         };
-        model.empty_hint = if count == 0 {
+        model.empty_hint = if count == 0 && is_commit {
+            "Nothing is left of the changes of this commit.".into()
+        } else if count == 0 {
             "There is nothing to review: no file differs from this commit.".into()
         } else {
             "You reviewed every change.".into()
@@ -621,20 +630,52 @@ impl Review {
         });
     }
 
+    /// The commit of the branch to show after the present one, or before it.
+    /// That is the first or the last one if none is shown yet.
+    pub(super) fn step(&self, forward: bool) -> Result<Since, &'static str> {
+        let state = self.state.borrow();
+        let commits = match &state.snapshot {
+            Some(Ok(snapshot)) if !snapshot.commits.is_empty() => &snapshot.commits,
+            _ => return Err("This branch has no commits of its own"),
+        };
+        let shown = match (&state.next, &state.base) {
+            (Some(Since::Only(id)), _) | (None, Base::Since(Since::Only(id))) => Some(id),
+            _ => None,
+        };
+        let next = match commits.iter().position(|id| Some(id) == shown) {
+            None if forward => commits.first(),
+            None => commits.last(),
+            Some(at) if forward => commits.get(at + 1),
+            Some(at) => at.checked_sub(1).and_then(|at| commits.get(at)),
+        };
+        next.map(|id| Since::Only(*id)).ok_or(if forward {
+            "This is the last commit of the branch"
+        } else {
+            "This is the first commit of the branch"
+        })
+    }
+
     /// What the files can be compared with.
     pub(super) fn offered(&self) -> Vec<ReviewBase> {
         self.state.borrow().model.bases.clone()
     }
 
-    /// Compares the files with another text.
+    /// Compares the files with another text. The review stays as it is until the
+    /// changes since then were read.
     pub(super) fn compare_with(&self, base: Base) {
         self.update(|state| {
-            if let Base::Since(since) = &base
-                && !(state.model.bases.iter()).any(|offered| offered.id == since.id())
-            {
-                state.chosen = Some(since.clone());
+            state.next = None;
+            if let Base::Since(since) = &base {
+                if !(state.model.bases.iter()).any(|offered| offered.id == since.id()) {
+                    state.chosen = Some(since.clone());
+                }
+                if let Some(Ok(snapshot)) = &state.snapshot {
+                    state.next = Some(since.clone()).filter(|since| !snapshot.has_read(since));
+                }
             }
-            state.base = base;
+            if state.next.is_none() {
+                state.base = base;
+            }
         });
     }
 
@@ -645,6 +686,11 @@ impl Review {
             state.asked.retain(
                 |_, asked| !matches!(asked.progress, Progress::Written(number) if number <= written),
             );
+            let has_read =
+                |since: &mut Since| (snapshot.as_ref()).is_ok_and(|read| read.has_read(since));
+            if let Some(next) = state.next.take_if(has_read) {
+                state.base = Base::Since(next);
+            }
             if let Ok(snapshot) = &mut snapshot {
                 if let Some((_, Ok(comparison))) = &mut snapshot.since {
                     comparison.follow(marks);
@@ -921,9 +967,9 @@ impl Git {
             let wanted = Wanted {
                 keep,
                 chosen: state.chosen.clone(),
-                since: match &state.base {
-                    Base::Since(since) => Some(since.clone()),
-                    Base::Commit | Base::Index => None,
+                since: match (&state.next, &state.base) {
+                    (Some(since), _) | (None, Base::Since(since)) => Some(since.clone()),
+                    (None, Base::Commit | Base::Index) => None,
                 },
             };
             (review.root.clone(), wanted)
@@ -2076,6 +2122,59 @@ mod tests {
         send(&mut review, ViewEvent::InputSubmitted("HEAD~0".into()));
         review.wait(|model| base(model).ends_with(" Topic"));
         assert_eq!(review.file("note.txt").base.as_deref(), Some("new\n"));
+
+        // The other button shows what a single commit changed.
+        open(&mut review);
+        let tree = rows(&review);
+        let mut commits = tree
+            .roots
+            .iter()
+            .filter(|row| row.label.ends_with(" Topic"));
+        let commit = commits.next().unwrap().id.clone();
+        send(&mut review, ViewEvent::TreeSelect(commit));
+        let alone = ViewEvent::InputAction {
+            action: compare::ALONE.into(),
+            text: String::new(),
+        };
+        send(&mut review, alone);
+        review.wait(|model| base(model) == "Commit 1 of 1: Topic" && !model.files.is_empty());
+        assert_eq!(review.file("note.txt").base.as_deref(), Some("old\n"));
+    }
+
+    #[test]
+    fn the_commits_of_a_branch_are_reviewed_one_after_the_other() {
+        let files = [("list.txt", "old\n"), ("note.txt", "old\n")];
+        let mut review = Fixture::new(&files, |root| {
+            branch(root, &[("note.txt", "new\n")]);
+            fs::write(root.join("list.txt"), "new\n").unwrap();
+            git(root, &["commit", "-a", "-m", "List"]);
+        });
+        let [next, previous] =
+            [compare::NEXT_COMMIT, compare::PREVIOUS_COMMIT].map(CommandId::literal);
+        review.wait(|model| model.files.len() == 2);
+        assert_eq!(review.model().steps, None);
+        for (command, label, file) in [
+            (&next, "Commit 1 of 2: Topic", "note.txt"),
+            (&next, "Commit 2 of 2: List", "list.txt"),
+            (&previous, "Commit 1 of 2: Topic", "note.txt"),
+        ] {
+            let before = review.model();
+            review.platform.execute(command, None).unwrap();
+            // The changes stay in view until the others were read.
+            let model = review.model();
+            assert!(model.is_reading);
+            assert_eq!((base(&model), &model.files), (base(&before), &before.files));
+            review.wait(|model| !model.is_reading);
+            let model = review.model();
+            assert_eq!(base(&model), label);
+            let shown: Vec<_> = model.files.iter().map(|file| file.path.as_str()).collect();
+            assert_eq!(shown, [file]);
+            assert_eq!(model.steps, Some([previous.clone(), next.clone()]));
+        }
+        let reason = review.platform.command_disabled_reason(&previous, None);
+        let first = "This is the first commit of the branch";
+        assert_eq!(reason.as_deref(), Some(first));
+        assert_eq!(review.platform.command_disabled_reason(&next, None), None);
     }
 
     #[test]

@@ -15,7 +15,7 @@ use std::{
 
 use retrowork_platform::{
     StateStore,
-    changes::{Reviewed, Staged},
+    changes::{Reviewed, Staged, without_older},
 };
 use serde::{Deserialize, Serialize};
 
@@ -32,6 +32,9 @@ const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 pub(super) struct Mark {
     pub(super) old: Text,
     pub(super) new: Text,
+    /// What they saw that no lines show, such as another name of the file. A
+    /// comparison says what there is of it.
+    pub(super) facts: BTreeSet<String>,
 }
 
 impl Mark {
@@ -58,18 +61,24 @@ impl Mark {
         }
     }
 
-    /// The mark once `new` is `base` with all marked changes. Marks that only
-    /// show in a comparison with an older text stay.
-    pub(super) fn next(&self, base: &Text, new: Text) -> Self {
+    /// The mark once `new` is `base` with those of its changes to `working` that
+    /// are marked. Marks that only show in another comparison stay, unless equal
+    /// lines leave open which ones they are.
+    pub(super) fn next(&self, base: &Text, working: &Text, new: Text) -> Self {
         let old = match (&self.new, base) {
             (Some(seen), Some(base)) => {
                 let old = self.old.as_deref().unwrap_or_default();
-                let without = Reviewed { old, new: seen }.take_from(base);
+                let without = without_older(old, seen, base);
                 (!without.is_empty() || self.old.is_some()).then(|| without.into())
             }
             _ => base.clone(),
         };
-        Self { old, new }
+        let facts = self.facts.clone();
+        let mut next = Self { old, new, facts };
+        if next.apply(base, working).0 != next.new {
+            next.old.clone_from(base);
+        }
+        next
     }
 }
 
@@ -132,6 +141,8 @@ struct Stored {
     file: String,
     old: Option<String>,
     new: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    facts: BTreeSet<String>,
 }
 
 /// The marks of the branches that were reviewed since the start. The user
@@ -234,6 +245,7 @@ fn read(path: &Path) -> Option<(String, Arc<Mark>)> {
     let mark = Mark {
         old: stored.old.map(Arc::from),
         new: stored.new.map(Arc::from),
+        facts: stored.facts,
     };
     (stored.schema == SCHEMA).then(|| (stored.file, Arc::new(mark)))
 }
@@ -245,6 +257,7 @@ fn write(path: PathBuf, file: String, mark: &Mark) -> io::Result<()> {
         file,
         old: text(&mark.old),
         new: text(&mark.new),
+        facts: mark.facts.clone(),
     };
     StateStore::new(path).save(&stored).map(drop)
 }
@@ -304,6 +317,7 @@ mod tests {
         let mark = Mark {
             old: text("a\n"),
             new: None,
+            facts: ["it has another name".into()].into(),
         };
         let first = marks();
         first.load(&repo, &topic);
@@ -343,16 +357,35 @@ mod tests {
     }
 
     #[test]
+    fn a_tick_counts_where_it_was_made() {
+        let lines = |words: &str| text(&words.replace(' ', "\n"));
+        // The equal lines do not tell which of them went in another comparison.
+        let base = lines("same b c d");
+        let mark = Mark {
+            old: lines("1 2 3 4 same b c same 5 d"),
+            new: base.clone(),
+            ..Mark::default()
+        };
+        let working = lines("same same e same f b c d");
+        let seen = lines("same same b c d");
+        let next = mark.next(&base, &working, seen.clone());
+        assert_eq!(next.apply(&base, &working), (seen, Staged::Partly));
+        // A file is gone in which changes were reviewed before.
+        let next = mark.next(&lines("1 same b c d"), &None, None);
+        assert_eq!(next.apply(&lines("1 same b c d"), &None).1, Staged::Yes);
+    }
+
+    #[test]
     fn a_file_that_comes_or_goes_is_reviewed_as_a_whole() {
         let gone = Mark {
             old: text("a\n"),
-            new: None,
+            ..Mark::default()
         };
         assert_eq!(gone.apply(&text("a\n"), &None), (None, Staged::Yes));
         assert_eq!(gone.apply(&text("b\n"), &None), (text("b\n"), Staged::No));
         assert_eq!(gone.apply(&text("a\n"), &text("")).1, Staged::No);
 
-        let new = Mark::default().next(&None, text("a\nb\n"));
+        let new = Mark::default().next(&None, &text("a\nb\n"), text("a\nb\n"));
         assert_eq!(new.old, None);
         assert_eq!(new.apply(&None, &text("a\nb\n")).1, Staged::Yes);
         assert_eq!(

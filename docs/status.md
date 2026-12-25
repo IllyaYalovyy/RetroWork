@@ -105,6 +105,9 @@ to closed files, but the marks of such a file are right when it is opened.
   are open again. Reviewed files collapse, and all that was reviewed can be
   hidden. Changes lists the files of such a comparison below the uncommitted
   ones, with check boxes for the same marks.
+- The commits of a branch can be reviewed one after the other (Ctrl+Alt+N).
+  Each shows what is left of its changes in the present files, which stay
+  editable. The marks are those of the whole branch.
 - Go > Show Uses in Review (Ctrl+F12) adds the callers of the function at the
   caret to a review, also those that call it through a trait of the project, or
   the mentions of a type, a field or the selected name. For the method of a

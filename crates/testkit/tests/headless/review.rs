@@ -749,3 +749,59 @@ fn a_branch_is_reviewed_until_nothing_is_left(cx: &mut TestAppContext) {
     ui.expect_text("doc.review.summary", "0 of 1 file reviewed, +1 −1")
         .unwrap();
 }
+
+#[gpui::test]
+fn a_branch_is_reviewed_commit_by_commit(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().canonicalize().unwrap();
+    let mut driver = review_window(cx, &root, Some("topic"));
+    let mut ui = Ui::new(&mut driver);
+    ui.expect_text("doc.review.summary", "0 of 3 files reviewed, +62 −3")
+        .unwrap();
+    // The second commit changes a line again that the first one changed.
+    let list = root.join("list.txt");
+    let text = fs::read_to_string(&list).unwrap();
+    fs::write(&list, text.replace("line 10\n", "line ten\n")).unwrap();
+    fs::write(root.join("other.txt"), "one\nII\n").unwrap();
+    git(&root, &[&["commit", "-a", "-m", "Numbers"]]);
+    ui.expect_text("doc.review.summary", "0 of 3 files reviewed, +63 −4")
+        .unwrap();
+    ui.expect_absent("doc.review.next-commit").unwrap();
+
+    ui.press("ctrl-alt-n").unwrap();
+    ui.expect_text("doc.review.base", "Commit 1 of 2: Topic")
+        .unwrap();
+    ui.expect_text("doc.review.summary", "0 of 3 files reviewed, +61 −3")
+        .unwrap();
+    ui.press("ctrl-alt-pagedown").unwrap();
+    ui.expect_focused(&id(".source")).unwrap();
+    // Another line stands in the place of the one that it took out there.
+    ui.expect_text("doc.review.other.txt", "Modified +0 −1")
+        .unwrap();
+    ui.click(&id(".stage")).unwrap();
+    ui.expect_text("doc.review.summary", "1 of 3 files reviewed, +61 −3")
+        .unwrap();
+
+    // The user goes on at the first change. The files are the present ones,
+    // open for edits.
+    ui.click("doc.review.next-commit").unwrap();
+    ui.expect_text("doc.review.base", "Commit 2 of 2: Numbers")
+        .unwrap();
+    ui.expect_text("doc.review.summary", "0 of 2 files reviewed, +2 −2")
+        .unwrap();
+    ui.expect_text(&id(".source"), "line ten").unwrap();
+    ui.click(&id(".source")).unwrap();
+    ui.type_text("new ").unwrap();
+    ui.expect_text_contains(FILE, "unsaved").unwrap();
+    ui.press("ctrl-z").unwrap();
+    ui.expect_text(FILE, "Modified +1 −1").unwrap();
+    ui.click(&id(".stage")).unwrap();
+    ui.expect_text("doc.review.summary", "1 of 2 files reviewed, +2 −2")
+        .unwrap();
+
+    // What was marked in the commits is marked in the whole branch.
+    ui.click("doc.review.base").unwrap();
+    ui.click("doc.review.base.branch:refs/heads/main").unwrap();
+    ui.expect_text("doc.review.summary", "1 of 3 files reviewed, +63 −4")
+        .unwrap();
+}
