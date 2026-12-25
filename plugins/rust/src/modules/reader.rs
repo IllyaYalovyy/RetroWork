@@ -365,8 +365,25 @@ pub(crate) fn test_files(main: &Path) -> BTreeSet<PathBuf> {
     files
 }
 
+/// The file of `module`, which the source `file` with this `text` declares
+/// without braces. Whether `file` is the root of a crate is not known here. So
+/// it is looked for in the folder that other files have for their modules, and
+/// then beside `file`.
+pub fn module_file(file: &Path, text: &str, module: &ast::Module) -> Option<PathBuf> {
+    let declaration = Declaration::of(module, text).filter(|found| found.braces.is_none())?;
+    let walk = Walk {
+        reader: &mut Reader::default(),
+        open: &OpenTexts::default(),
+        build: &Build::default(),
+        left: 0,
+        through: Vec::new(),
+    };
+    let mut folders = [Folder::below(file), Folder::of(file)].into_iter();
+    folders.find_map(|folder| Some(walk.find(&declaration, &folder)?.0))
+}
+
 /// Whether only builds for tests have `module`, by its own attributes.
-pub(crate) fn is_test_code(module: &ast::Module) -> bool {
+pub fn is_test_code(module: &ast::Module) -> bool {
     module.attrs().any(|attribute| match attribute.meta() {
         Some(ast::Meta::CfgMeta(cfg)) => {
             condition(cfg.cfg_predicate()).is_some_and(|given| asks_for_tests(&given))
@@ -631,5 +648,18 @@ mod tests {
         let files = ["checks.rs", "checks/help.rs"].map(|name| root.join(name));
         assert_eq!(test_files(&root.join("lib.rs")), files.into());
         assert_eq!(test_files(&root.join("gone.rs")), BTreeSet::new());
+
+        let found = |file: &str, text: &str| {
+            let tree = SourceFile::parse(text, Edition::CURRENT).tree();
+            let Some(ast::Item::Module(module)) = tree.items().next() else {
+                panic!("no module in {text}");
+            };
+            let found = module_file(&root.join(file), text, &module)?;
+            Some(found.strip_prefix(&root).unwrap().display().to_string())
+        };
+        assert_eq!(found("lib.rs", "mod checks;").unwrap(), "checks.rs");
+        assert_eq!(found("checks.rs", "mod help;").unwrap(), "checks/help.rs");
+        assert_eq!(found("lib.rs", "mod checks {}"), None);
+        assert_eq!(found("lib.rs", "mod gone;"), None);
     }
 }

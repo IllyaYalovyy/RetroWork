@@ -1351,6 +1351,18 @@ are kept for the session. What is no Rust is dropped. A field goes into the text
 as one edit that Undo takes back, and `DocumentSession::replace_selecting` lets
 the editor select its value.
 
+## Tests that a model writes
+
+`plugins/test-writer` asks the assistant for tests of the outermost function
+around the caret. The assistant may read the project. A test is used only if it
+is Rust with nothing but functions, one of them a test. `test_code.rs` puts tests
+into the text of the file: into its last test module or a new one, with those of
+the imports that they need.
+
+`trying.rs` runs them on a thread before the user sees any. This happens in a
+trial, with the text that the editors have. A test or an import with a compiler's
+error in its lines is left out, and the others run again.
+
 ## Trials
 
 Tools can run as if some files had other contents. A `Trial` of the platform gives

@@ -1035,6 +1035,21 @@ struct, when you pause in one for a second while the pane is on screen. The pane
 shows how many questions there were and what they are worth.
 `assistant.quick-model` chooses another model.
 
+**Write Tests** (`Ctrl+Alt+W`, or the context menu) has Claude write tests for
+the function at the caret. The *New Tests* panel lists them after they ran: what
+each one checks, and whether it passes. Beside the list is its code and, for a
+test that fails, what it printed. Such a test expects something wrong, or it has
+found a mistake in the function. Enter or a double click puts a test into the
+test module, also if that is a file of its own such as `tests.rs`, and **Insert
+all that pass** takes several at once. Undo takes them back.
+
+Nobody has read these tests when they run, so they run on their own: they see
+the project with the text of your editors, but nothing that they or the build
+write gets into it, all other files are read-only, and they reach neither the
+network nor your other programs. This needs Linux with user namespaces and
+util-linux 2.39. Elsewhere the tests do not run, and the panel says why. They do
+not run either if the project is built into a folder outside of itself.
+
 Rename Symbol (`F2`) asks for the new name in the *Assistance* view. Edits to
 several files or any closed file show
 a line-by-line preview in *Assistance*. **Apply** makes the changes and
@@ -1280,7 +1295,7 @@ has no single default set.
 | `cargo test --workspace` | Unit, integration, headless GPUI and source-rule tests. |
 | `cargo run -p retrowork-testkit --bin retrowork-e2e` | Real windows driven by XTEST: one scenario for each everyday Rust workflow. Add `-- --only installed-application` for the installed release application, which needs `cargo-about`. |
 | `cargo run --release -p retrowork-testkit --bin retrowork-perf` | Manual exclusive-host run; suspended from the default gate. Budgets remain in `perf/budgets.toml`. |
-| `bash scripts/coverage.sh` | At least 90% aggregate line coverage across the thirteen measured packages, with a separate 90% floor across platform, Projects, Cargo, Logs and Log Stats. See [line coverage](docs/quality.md#line-coverage) for both package lists. |
+| `bash scripts/coverage.sh` | At least 90% aggregate line coverage across the fourteen measured packages, with a separate 90% floor across platform, Projects, Cargo, Logs and Log Stats. See [line coverage](docs/quality.md#line-coverage) for both package lists. |
 
 Before running E2E directly, build its application and sample executable with
 `cargo build -p retrowork-demo -p retrowork-plugin-sample`. For an exclusive-host
@@ -1308,6 +1323,7 @@ UI test; [docs/quality.md](docs/quality.md) explains the gates and budgets.
 | `plugins/comments-view` | The Comments view, drawn with GPUI. |
 | `plugins/assistant` | Bundled module: answers questions about code with a language model that the user chose. |
 | `plugins/suggestions` | Bundled module: the Suggestions pane with the fields that the struct at the caret needs. |
+| `plugins/test-writer` | Bundled module: tests for the function at the caret that a language model writes, and that ran before they are shown. |
 | `plugins/language-server` | Bundled module: language server processes, document synchronization, diagnostics, the code commands of the Go menu and the Navigation view. |
 | `plugins/rust` | Bundled module: the rust-analyzer adapter for Cargo workspaces and standalone packages. |
 | `plugins/cargo` | Bundled module: the Cargo provider (`cargo metadata`, JSON compiler messages). |

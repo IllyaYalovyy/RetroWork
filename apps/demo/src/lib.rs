@@ -28,6 +28,7 @@ use retrowork_platform::{Platform, StateStore, Tone, load_packages};
 use retrowork_projects::ProjectsModule;
 use retrowork_rust::RustModule;
 use retrowork_suggestions::SuggestionsModule;
+use retrowork_test_writer::TestWriterModule;
 
 pub use about::BUILD_INFO;
 
@@ -233,6 +234,7 @@ pub fn build_platform(options: &Options) -> Platform {
         .module(CommentsViewModule)
         .module(AssistantModule)
         .module(SuggestionsModule)
+        .module(TestWriterModule)
         .module(CargoModule)
         .module(retrowork_ninja::NinjaModule)
         .module(LanguageServerModule)

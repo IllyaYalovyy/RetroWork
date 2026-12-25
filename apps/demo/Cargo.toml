@@ -28,6 +28,7 @@ retrowork-platform = { workspace = true }
 retrowork-projects = { workspace = true }
 retrowork-rust = { workspace = true }
 retrowork-suggestions = { workspace = true }
+retrowork-test-writer = { workspace = true }
 retrowork-workbench = { workspace = true }
 
 [dev-dependencies]

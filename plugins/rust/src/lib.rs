@@ -26,6 +26,9 @@ mod save_checks;
 mod test_code;
 mod tested_code;
 
+pub use modules::reader::{is_test_code, module_file};
+pub use test_code::is_test;
+
 use std::{
     path::{Path, PathBuf},
     rc::Rc,

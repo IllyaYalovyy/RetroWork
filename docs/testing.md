@@ -487,8 +487,8 @@ Only when that is still over either limit does it copy nothing and fail; then
 reduce screenshot size, and do not raise the budget.
 
 The full gate runs the unit and integration tests for platform, editor, Projects,
-assistant, suggestions, comments, file finder, Cargo, Ninja, language server, Rust, logs and log-stats
-under coverage once. Aggregate line coverage must reach 90% across those thirteen
+assistant, suggestions, test writer, comments, file finder, Cargo, Ninja, language server, Rust, logs and log-stats
+under coverage once. Aggregate line coverage must reach 90% across those fourteen
 packages and independently reach 90% across platform, Projects, Cargo, logs
 and log-stats.
 Stable rustdoc runs their doctests separately. The remaining workspace packages

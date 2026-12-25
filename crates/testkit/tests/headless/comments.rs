@@ -210,7 +210,7 @@ fn comments_are_managed_with_the_pointer(cx: &mut TestAppContext) {
 }
 
 /// Has `script` answer in the place of Claude, as the settings in `folder` say.
-fn answer_with(folder: &Path, script: &str) {
+pub(super) fn answer_with(folder: &Path, script: &str) {
     let program = folder.join("claude");
     write_script(&program, script);
     let settings = format!("[assistant]\nprovider = \"claude\"\nprogram = {program:?}\n");

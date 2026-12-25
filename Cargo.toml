@@ -20,6 +20,7 @@ members = [
     "plugins/projects",
     "plugins/rust",
     "plugins/suggestions",
+    "plugins/test-writer",
 ]
 # Test projects are outside the workspace.
 exclude = ["fixtures"]
@@ -46,6 +47,7 @@ retrowork-platform = { path = "crates/platform" }
 retrowork-projects = { path = "plugins/projects" }
 retrowork-rust = { path = "plugins/rust" }
 retrowork-suggestions = { path = "plugins/suggestions" }
+retrowork-test-writer = { path = "plugins/test-writer" }
 retrowork-workbench = { path = "crates/workbench" }
 
 # Reads the escape codes for colours in what a program prints.

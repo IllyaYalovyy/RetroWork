@@ -7480,6 +7480,7 @@ dependencies = [
  "retrowork-projects",
  "retrowork-rust",
  "retrowork-suggestions",
+ "retrowork-test-writer",
  "retrowork-workbench",
  "semver",
  "serde_json",
@@ -7671,6 +7672,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "retrowork-test-writer"
+version = "0.8.7"
+dependencies = [
+ "ra_ap_syntax",
+ "retrowork-assistant",
+ "retrowork-editor",
+ "retrowork-language-server",
+ "retrowork-platform",
+ "retrowork-projects",
+ "retrowork-rust",
+ "ropey",
+ "semver",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "retrowork-testkit"
 version = "0.8.7"
 dependencies = [
@@ -7689,6 +7708,7 @@ dependencies = [
  "retrowork-projects",
  "retrowork-rust",
  "retrowork-suggestions",
+ "retrowork-test-writer",
  "retrowork-workbench",
  "semver",
  "serde",

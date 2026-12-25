@@ -1,0 +1,28 @@
+[package]
+name = "retrowork-test-writer"
+description = "Bundled RetroWork module: tests that a language model writes and that ran before they are shown."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version = "1.98"
+
+[dependencies]
+ra_ap_syntax = { workspace = true }
+retrowork-assistant = { workspace = true }
+retrowork-editor = { workspace = true }
+retrowork-language-server = { workspace = true }
+retrowork-platform = { workspace = true }
+retrowork-projects = { workspace = true }
+retrowork-rust = { workspace = true }
+ropey = { workspace = true }
+semver = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+retrowork-platform = { workspace = true, features = ["test-support"] }
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

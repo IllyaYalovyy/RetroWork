@@ -210,6 +210,83 @@ fn complete_from_the_editor_context_menu_uses_the_caret_list(cx: &mut TestAppCon
     scenarios::complete_by_context_menu(&mut ui).unwrap();
 }
 
+/// Claude writes tests for the function at the caret. Cargo runs them before
+/// they are listed, and a double click puts one into the file.
+#[gpui::test]
+fn written_tests_have_run_before_they_are_listed(cx: &mut TestAppContext) {
+    const LIST: &str = "view.test-writer.tests";
+    cx.background_executor.allow_parking();
+    let folder = tempfile::tempdir().unwrap();
+    let path = |name: &str| folder.path().join(name);
+    let workspace = copy_rust_workspace(&folder.path().canonicalize().unwrap());
+    let code = "/// Twice as much.\nfn double(count: u32) -> u32 {\n    count + 2\n}\n\n\
+                fn main() {\n    println!(\"{}\", double(2));\n}\n";
+    fs::write(workspace.join("app/src/main.rs"), code).unwrap();
+    let test = |name: &str, checks: &str, line: &str| {
+        let code = format!("#[test]\nfn {name}() {{\n    {line}\n}}");
+        serde_json::json!({ "checks": checks, "code": code })
+    };
+    let answer = serde_json::json!({
+        "type": "result",
+        "structured_output": { "imports": [], "tests": [
+            test("two_becomes_four", "Two becomes four", "assert_eq!(double(2), 4);"),
+            test("three_becomes_six", "Three becomes six", "assert_eq!(double(3), 6);"),
+            test("a_text", "A text is refused", "double(\"2\");"),
+        ] },
+    });
+    comments::answer_with(
+        folder.path(),
+        &format!("read -r question\necho '{answer}'\n"),
+    );
+    let modules = rust_modules()
+        .user_settings(path("settings.toml"))
+        .module(retrowork_assistant::AssistantModule)
+        .module(retrowork_test_writer::TestWriterModule);
+    let (mut platform, _) = open_rust_main(&workspace, modules);
+    let open = CommandId::literal(retrowork_projects::COMMAND_OPEN);
+    (platform.execute(&open, Some(&serde_json::json!({ "directory": workspace })))).unwrap();
+    let mut driver = Headless::launch(cx, platform);
+    let mut ui = Ui::new(&mut driver);
+    ui.allowing(Duration::from_secs(60), |ui| {
+        ui.wait_for("the project", |window| {
+            (window.find("toolbar.projects.test"))
+                .is_some_and(|test| test.disabled_reason.is_none())
+        })
+    })
+    .unwrap();
+    ui.click("doc.source").unwrap();
+    ui.press("ctrl-home").unwrap();
+    ui.press_repeatedly("down", 2).unwrap();
+    ui.press("ctrl-alt-w").unwrap();
+    ui.allowing(Duration::from_secs(120), |ui| {
+        ui.expect_text_contains(&format!("{LIST}.row.0"), "passes")
+    })
+    .unwrap();
+    ui.expect_text_contains(&format!("{LIST}.row.1"), "fails")
+        .unwrap();
+    ui.expect_text_contains(&format!("{LIST}.row.2"), "did not run")
+        .unwrap();
+    ui.click(&format!("{LIST}.row.1")).unwrap();
+    ui.expect_text_contains(&format!("{LIST}.text"), "it has found a mistake in")
+        .unwrap();
+    ui.expect_text_contains(&format!("{LIST}.text"), "right: 6")
+        .unwrap();
+    ui.expect_text("doc.save-state", "Saved").unwrap();
+
+    // The user decides whether the file is saved with the test.
+    ui.double_click(&format!("{LIST}.row.1")).unwrap();
+    ui.expect_text_contains(&format!("{LIST}.row.1"), "inserted")
+        .unwrap();
+    ui.expect_text("doc.save-state", "Modified").unwrap();
+    let saved = || fs::read_to_string(workspace.join("app/src/main.rs")).unwrap();
+    assert_eq!(saved(), code);
+    ui.press("ctrl-s").unwrap();
+    ui.expect_text("doc.save-state", "Saved").unwrap();
+    let test =
+        "    #[test]\n    fn three_becomes_six() {\n        assert_eq!(double(3), 6);\n    }\n";
+    assert!(saved().starts_with(code) && saved().contains(test));
+}
+
 /// The pane lists what a value of a struct still lacks. A key adds one field
 /// after the other, and the value of the new one is ready to be typed over.
 #[gpui::test]

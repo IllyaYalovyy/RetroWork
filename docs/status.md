@@ -133,6 +133,13 @@ to closed files, but the marks of such a file are right when it is opened.
   knows Rust only, and has nothing to say inside macro calls. If the user chose
   Claude, it also proposes fields and values. See
   [Suggestions while writing](architecture.md#suggestions-while-writing).
+- Write Tests (Ctrl+Alt+W) has Claude write tests for the function at the caret.
+  They run before they are listed, on Linux only, where they cannot change the
+  project or other files and have no network. The user puts single ones or all
+  that pass into the test module of the file. It does not know what other tests
+  cover, and a module that both a library and a program can have makes all tests
+  of the package build. See
+  [Tests that a model writes](architecture.md#tests-that-a-model-writes).
 - The editable source gutter marks added, modified and deleted lines relative to
   the Git index, including unsaved edits, with a thin bar beside the text and
   along the scroll bar; deleted lines are a short mark between two lines. The
