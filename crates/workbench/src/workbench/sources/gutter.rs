@@ -16,7 +16,7 @@ use retrowork_platform::{
     Contributions, GutterClick, GutterShape, MenuContext, PlacedGutterMark, Tone,
 };
 
-use crate::workbench::context_menu::MenuOrigin;
+use crate::workbench::menus::MenuOrigin;
 use std::cell::RefCell;
 
 const BAR_WIDTH: Pixels = px(3.);

@@ -912,10 +912,20 @@ process-group cleanup. This change adds no dependencies or tools.
 - **The panel that commands act on** is the one in front of the dock that was
   used last. Naming every panel with every place would add about eighty lines to
   the command palette.
-- **Submenus: `PopupMenu` of gpui-component 0.10.** The View menu has no room
-  for every bottom view, so a command can ask for its choices in a submenu. It
-  is the dropdown menu that toolbar selectors already use, anchored beside the
-  row, with its scrolling and keyboard control.
+- **One popup for every menu: `PopupMenu` of gpui-component.** The menu bar, the
+  status labels, the context menus and the dropdowns of the toolbar all use it.
+  The bar had a drawing of its own, without a keyboard and without lines between
+  groups. The popup has the arrow keys, Enter, Escape, submenus, scrolling and the
+  return of the keyboard. The library's `AppMenuBar` is not used, because its rows
+  come from GPUI's application menus, which know only actions: no reason why a
+  command cannot run, no choices, no ids for the tests.
+- **The place of a submenu's row is computed.** The library draws the rows that
+  open a submenu itself and takes only their text, so they cannot record where
+  they are. The workbench works it out from the row next to them. A test clicks
+  such a row, so a change of the library's measures is noticed.
+- **Groups of menu items are the hundreds of their order.** Context menus had this
+  rule already. Modules add items to menus of others without knowing them, and
+  a shared number needs no new contract.
 - **Tables in a narrow dock.** A table that leaves its main column, the one
   without a width of its own, less than 200 px stacks the cells of each row
   with that cell on top, over two lines if needed, and names every cell in a
@@ -1168,8 +1178,8 @@ with what was reused:
 
 - **The library's `PopupMenu` draws every context menu.** It gives keyboard
   navigation (Up, Down, Enter), Escape, closing on a click outside, disabled
-  items, separators and returning focus on close. The toolbar selectors
-  already use the same popup through `DropdownMenu`.
+  items, separators and returning focus on close. The menu bar and the toolbar
+  selectors use the same popup.
 - **`ContextMenuExt` is not used.** The library's context menu trigger opens
   only on a right button press or a long press; its open state and its
   `open_menu` function are private, so nothing else can open it. The task needs
@@ -1553,7 +1563,7 @@ modules and a local dependency to exercise a cross-crate completion.
   gpui-component's `Tooltip`, which the workbench already uses, with the
   command's description, its shortcut and why it cannot run.
 - **The style is a session value of the workbench module.** View > Toolbar
-  is a choosing command like Show on the Right, drawn by the existing submenu. The
+  is a choosing command like Show on the Right, drawn as a submenu. The
   choice is kept through `SessionState`, not the settings file, because it
   is a view of the window rather than a setting people edit.
 

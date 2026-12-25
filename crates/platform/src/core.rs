@@ -185,7 +185,6 @@ fn register_panel_commands(cx: &mut ActivationContext<'_>) -> Result<(), Activat
         )
         .requires_arguments()
         .choices(|shell, _| place_choices(shell))
-        .choices_in_submenu()
         .available_when(|shell, _, args| {
             let panel = current_panel(shell)?;
             let current = shell.layout().place_of(panel);
@@ -203,7 +202,7 @@ fn register_panel_commands(cx: &mut ActivationContext<'_>) -> Result<(), Activat
         "Move Panel",
         CommandId::literal(COMMAND_MOVE_PANEL),
         None,
-        116,
+        112,
     )?;
     for (order, (place, words)) in (10..).zip(PANEL_PLACES) {
         cx.context_menu_item(
@@ -368,7 +367,7 @@ impl Module for CoreModule {
             "Close",
             CommandId::literal(COMMAND_CLOSE_DOCUMENT),
             None,
-            100,
+            200,
         )?;
         cx.key_binding("ctrl-w", CommandId::literal(COMMAND_CLOSE_DOCUMENT), None)?;
 
@@ -384,7 +383,7 @@ impl Module for CoreModule {
             "Output",
             CommandId::literal(COMMAND_SHOW_OUTPUT),
             None,
-            900,
+            404,
         )?;
         cx.key_binding("ctrl-4", CommandId::literal(COMMAND_SHOW_OUTPUT), None)?;
 
@@ -411,7 +410,7 @@ impl Module for CoreModule {
             "Clear Output",
             CommandId::literal(COMMAND_CLEAR_OUTPUT),
             None,
-            910,
+            405,
         )?;
         cx.key_binding("ctrl-l", CommandId::literal(COMMAND_CLEAR_OUTPUT), None)?;
 
@@ -430,7 +429,7 @@ impl Module for CoreModule {
                 "toggle-bottom-dock",
                 ViewLocation::Bottom,
                 "ctrl-j",
-                110,
+                101,
             ),
             (
                 COMMAND_TOGGLE_RIGHT_DOCK,
@@ -438,7 +437,7 @@ impl Module for CoreModule {
                 "toggle-right-dock",
                 ViewLocation::Right,
                 "ctrl-shift-b",
-                111,
+                102,
             ),
         ] {
             cx.register_command(
@@ -473,8 +472,7 @@ impl Module for CoreModule {
         cx.register_command(
             CommandDefinition::new(CommandId::literal(COMMAND_SHOW_PANEL), "Panel", show_panel)
                 .requires_arguments()
-                .choices(|shell, _| panel_choices(shell))
-                .choices_in_submenu(),
+                .choices(|shell, _| panel_choices(shell)),
         )?;
         cx.menu_item(
             MenuId::literal(MENU_VIEW),
@@ -482,7 +480,7 @@ impl Module for CoreModule {
             "Panel",
             CommandId::literal(COMMAND_SHOW_PANEL),
             None,
-            112,
+            110,
         )?;
 
         cx.register_command(
@@ -492,8 +490,7 @@ impl Module for CoreModule {
                 show_on_right,
             )
             .requires_arguments()
-            .choices(|shell, _| right_choices(shell))
-            .choices_in_submenu(),
+            .choices(|shell, _| right_choices(shell)),
         )?;
         cx.menu_item(
             MenuId::literal(MENU_VIEW),
@@ -501,7 +498,7 @@ impl Module for CoreModule {
             "Show on the Right",
             CommandId::literal(COMMAND_SHOW_ON_RIGHT),
             None,
-            115,
+            111,
         )?;
 
         let first = crate::profiles::contribute(cx)?;
@@ -594,7 +591,7 @@ impl Module for CoreModule {
 
 /// The commands of a review of changed files. The front end carries them out.
 fn register_review_commands(cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
-    for (order, command) in (166..).zip(ReviewCommand::ALL) {
+    for command in ReviewCommand::ALL {
         let id = CommandId::literal(command.id());
         cx.register_command(
             CommandDefinition::new(id.clone(), command.title(), move |cx| {
@@ -608,14 +605,6 @@ fn register_review_commands(cx: &mut ActivationContext<'_>) -> Result<(), Activa
                     .ok_or_else(|| "Open a review of changed files first".to_owned())
             })
             .hide_when_unavailable(),
-        )?;
-        cx.menu_item(
-            MenuId::literal(MENU_VIEW),
-            command.id().trim_start_matches("review."),
-            command.title(),
-            id.clone(),
-            None,
-            order,
         )?;
         let chord = match command {
             ReviewCommand::NextChange => "ctrl-alt-j",
@@ -657,7 +646,7 @@ fn register_group_commands(cx: &mut ActivationContext<'_>) -> Result<(), Activat
             "split-right",
             SplitAxis::Right,
             "ctrl-alt-shift-v",
-            130,
+            310,
         ),
         (
             COMMAND_SPLIT_DOWN,
@@ -665,7 +654,7 @@ fn register_group_commands(cx: &mut ActivationContext<'_>) -> Result<(), Activat
             "split-down",
             SplitAxis::Down,
             "ctrl-alt-shift-d",
-            131,
+            311,
         ),
     ] {
         cx.register_command(
@@ -733,7 +722,7 @@ fn register_group_commands(cx: &mut ActivationContext<'_>) -> Result<(), Activat
         "Focus Other Group",
         CommandId::literal(COMMAND_FOCUS_OTHER_GROUP),
         None,
-        132,
+        312,
     )?;
     cx.key_binding(
         "ctrl-alt-shift-o",
@@ -742,13 +731,13 @@ fn register_group_commands(cx: &mut ActivationContext<'_>) -> Result<(), Activat
     )?;
 
     for (command, title, item, grow, order) in [
-        (COMMAND_GROW_GROUP, "Grow Group", "grow-group", true, 133),
+        (COMMAND_GROW_GROUP, "Grow Group", "grow-group", true, 313),
         (
             COMMAND_SHRINK_GROUP,
             "Shrink Group",
             "shrink-group",
             false,
-            134,
+            314,
         ),
     ] {
         cx.register_command(
@@ -797,7 +786,7 @@ fn register_group_commands(cx: &mut ActivationContext<'_>) -> Result<(), Activat
         "Close Group",
         CommandId::literal(COMMAND_CLOSE_GROUP),
         None,
-        135,
+        315,
     )?;
     cx.context_menu_item(
         MenuContext::Tab,
@@ -805,7 +794,7 @@ fn register_group_commands(cx: &mut ActivationContext<'_>) -> Result<(), Activat
         "Close Group",
         CommandId::literal(COMMAND_CLOSE_GROUP),
         None,
-        135,
+        315,
     )?;
     cx.key_binding(
         "ctrl-alt-shift-w",

@@ -17,7 +17,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         self.dialog_open = true;
-        self.open_menu = None;
+        self.leave_menus(window, cx);
         self.defer_exit_for_plugin_launch(window, cx);
         let owner = cx.weak_entity();
         let frame = self.frame.clone();
@@ -93,7 +93,7 @@ impl Workbench {
         let question = confirmation.question().clone();
         let confirmation = Rc::new(confirmation);
         self.dialog_open = true;
-        self.open_menu = None;
+        self.leave_menus(window, cx);
         let owner = cx.weak_entity();
         let frame = self.frame.clone();
         let automation = self.automation_enabled;

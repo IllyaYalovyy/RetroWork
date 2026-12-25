@@ -140,6 +140,13 @@ pub const COMMAND_MOVE_LINE_DOWN: &str = "editor.move-line-down";
 /// Removes the selected lines.
 pub const COMMAND_DELETE_LINE: &str = "editor.delete-line";
 
+/// Takes back the last change of the active source.
+pub const COMMAND_UNDO: &str = "editor.undo";
+/// Makes the change to the active source again that was taken back last.
+pub const COMMAND_REDO: &str = "editor.redo";
+/// Selects the whole text of the active source, or of the view that has the
+/// keyboard.
+pub const COMMAND_SELECT_ALL: &str = "editor.select-all";
 /// Moves the selected text of the active source to the clipboard.
 pub const COMMAND_CUT: &str = "editor.cut";
 /// Copies the selected text of the active source to the clipboard.
@@ -311,7 +318,7 @@ impl Module for EditorModule {
         // The first shortcut of a command is the one that menus show.
         cx.key_binding("ctrl-/", CommandId::literal(COMMAND_TOGGLE_COMMENT), None)?;
         register_line_commands(cx, &languages)?;
-        register_clipboard(cx)?;
+        register_editing(cx)?;
         for (command, words) in [
             (COMMAND_NEW_FILE, &["create"] as &[_]),
             (COMMAND_RELOAD, &["revert", "refresh"] as &[_]),
@@ -326,36 +333,30 @@ impl Module for EditorModule {
             cx.command_keywords(&CommandId::literal(command), words)?;
         }
         let items = [
-            (
-                COMMAND_NEW_FILE,
-                "new-file",
-                "New File…",
-                Some("ctrl-n"),
-                -20,
-            ),
+            (COMMAND_NEW_FILE, "new-file", "New File…", Some("ctrl-n"), 0),
             (
                 COMMAND_OPEN_FILE,
                 "open-file",
                 "Open File…",
                 Some("ctrl-alt-o"),
-                -19,
+                1,
             ),
-            (COMMAND_SAVE, "save", "Save", Some("ctrl-s"), 90),
+            (COMMAND_SAVE, "save", "Save", Some("ctrl-s"), 100),
             (
                 COMMAND_SAVE_AS,
                 "save-as",
                 "Save As…",
                 Some("ctrl-shift-s"),
-                91,
+                101,
             ),
             (
                 COMMAND_SAVE_ALL,
                 "save-all",
                 "Save All",
                 Some("ctrl-alt-s"),
-                92,
+                102,
             ),
-            (COMMAND_RELOAD, "reload", "Reload from Disk", None, 93),
+            (COMMAND_RELOAD, "reload", "Reload from Disk", None, 103),
         ];
         for (command, item, title, key, order) in items {
             cx.menu_item(
@@ -383,20 +384,13 @@ fn register_history(
     cx.menu(MenuId::literal(MENU_GO), "Go", 150)?;
     cx.toolbar_group(BUTTONS_SEARCH, "Search", 50, false)?;
     let commands = [
-        (
-            COMMAND_BACK,
-            "back",
-            "Back",
-            "alt-left",
-            -20,
-            Direction::Back,
-        ),
+        (COMMAND_BACK, "back", "Back", "alt-left", 0, Direction::Back),
         (
             COMMAND_FORWARD,
             "forward",
             "Forward",
             "alt-right",
-            -10,
+            1,
             Direction::Forward,
         ),
     ];
@@ -420,7 +414,7 @@ fn register_history(
     Ok(())
 }
 
-/// Adds the Edit menu with Find, Replace and Go to Line.
+/// Adds the Edit menu with Find and Replace, and Go to Line in the Go menu.
 fn register_search(cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
     cx.menu(MenuId::literal(MENU_EDIT), "Edit", 50)?;
     let commands = [
@@ -443,14 +437,28 @@ fn register_search(cx: &mut ActivationContext<'_>) -> Result<(), ActivationError
         cx.register_command(definition)?;
     }
     let items = [
-        (COMMAND_FIND, "find", "Find", "ctrl-f", 10),
-        (COMMAND_REPLACE, "replace", "Replace", "ctrl-h", 20),
-        (COMMAND_GO_TO_LINE, "go-to-line", "Go to Line", "ctrl-g", 30),
+        (MENU_EDIT, COMMAND_FIND, "find", "Find", "ctrl-f", 200),
+        (
+            MENU_EDIT,
+            COMMAND_REPLACE,
+            "replace",
+            "Replace",
+            "ctrl-h",
+            201,
+        ),
+        (
+            MENU_GO,
+            COMMAND_GO_TO_LINE,
+            "go-to-line",
+            "Go to Line",
+            "ctrl-g",
+            103,
+        ),
     ];
-    for (command, item, title, key, order) in items {
+    for (menu, command, item, title, key, order) in items {
         let command = CommandId::literal(command);
         cx.menu_item(
-            MenuId::literal(MENU_EDIT),
+            MenuId::literal(menu),
             item,
             title,
             command.clone(),
@@ -463,18 +471,41 @@ fn register_search(cx: &mut ActivationContext<'_>) -> Result<(), ActivationError
     cx.context_menu_item(MenuContext::Text, "find", "Find", find, None, 30)
 }
 
-/// Adds Cut, Copy and Paste to the editor's context menu. Cut and Copy need
-/// selected text; Copy also serves read-only sources and the text of a view,
-/// Cut and Paste need a source that accepts edits.
-fn register_clipboard(cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
-    let commands: [(&str, &str, &str, i32, Resolve); 3] = [
-        (COMMAND_CUT, "cut", "Cut", 10, commands::can_cut),
-        (COMMAND_COPY, "copy", "Copy", 20, commands::can_copy),
-        (COMMAND_PASTE, "paste", "Paste", 30, |shell| {
+/// Adds the commands that the text editor has keys for itself to the Edit menu,
+/// and Cut, Copy and Paste to the editor's context menu as well. Cut and Copy
+/// need selected text. Copy and Select All also serve read-only sources and the
+/// text of a view; the others need a source that accepts edits.
+fn register_editing(cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+    let commands: [(&str, &str, &str, &str, i32, Resolve); 6] = [
+        (COMMAND_UNDO, "undo", "Undo", "ctrl-z", 0, |shell| {
+            commands::line_edit(shell, LineCommand::Undo)
+        }),
+        (COMMAND_REDO, "redo", "Redo", "ctrl-y", 1, |shell| {
+            commands::line_edit(shell, LineCommand::Redo)
+        }),
+        (COMMAND_CUT, "cut", "Cut", "ctrl-x", 100, commands::can_cut),
+        (
+            COMMAND_COPY,
+            "copy",
+            "Copy",
+            "ctrl-c",
+            101,
+            commands::can_copy,
+        ),
+        (COMMAND_PASTE, "paste", "Paste", "ctrl-v", 102, |shell| {
             commands::line_edit(shell, LineCommand::Paste)
         }),
+        (
+            COMMAND_SELECT_ALL,
+            "select-all",
+            "Select All",
+            "ctrl-a",
+            103,
+            commands::can_select_all,
+        ),
     ];
-    for (id, item, title, order, resolve) in commands {
+    let edit = MenuId::literal(MENU_EDIT);
+    for (id, item, title, key, order, resolve) in commands {
         let command = CommandId::literal(id);
         cx.register_command(
             CommandDefinition::new(command.clone(), title, move |cx| {
@@ -482,17 +513,27 @@ fn register_clipboard(cx: &mut ActivationContext<'_>) -> Result<(), ActivationEr
             })
             .available_when(move |shell, _, _| resolve(shell).map(|_| ())),
         )?;
-        cx.context_menu_item(MenuContext::Editor, item, title, command, None, order)?;
+        cx.menu_item(edit.clone(), item, title, command.clone(), None, order)?;
+        cx.menu_key(&edit, item, key)?;
+        let contexts: &[MenuContext] = match id {
+            COMMAND_COPY => &[MenuContext::Editor, MenuContext::Text],
+            COMMAND_CUT | COMMAND_PASTE => &[MenuContext::Editor],
+            _ => &[],
+        };
+        for context in contexts {
+            let place = order - 100;
+            cx.context_menu_item(context.clone(), item, title, command.clone(), None, place)?;
+            cx.context_menu_key(context, item, key)?;
+        }
     }
-    let copy = CommandId::literal(COMMAND_COPY);
-    cx.context_menu_item(MenuContext::Text, "copy", "Copy", copy, None, 20)
+    Ok(())
 }
 
 /// How a line command finds out whether it may run, and what to ask the front
 /// end for.
 type Resolve = fn(&Shell) -> Result<LineCommand, String>;
 
-/// Adds the line commands to the Edit menu after the search commands.
+/// Adds the commands on whole lines to the Edit menu.
 fn register_line_commands(
     cx: &mut ActivationContext<'_>,
     languages: &Rc<SourceLanguages>,
@@ -504,7 +545,7 @@ fn register_line_commands(
             "toggle-comment",
             "Toggle Comment",
             "ctrl-shift-c",
-            40,
+            300,
             commands::toggle_comment,
         ),
         (
@@ -512,7 +553,7 @@ fn register_line_commands(
             "indent",
             "Indent",
             "alt-shift-right",
-            50,
+            301,
             |shell, _| commands::line_edit(shell, LineCommand::Indent),
         ),
         (
@@ -520,7 +561,7 @@ fn register_line_commands(
             "outdent",
             "Outdent",
             "alt-shift-left",
-            60,
+            302,
             |shell, _| commands::line_edit(shell, LineCommand::Outdent),
         ),
         (
@@ -528,7 +569,7 @@ fn register_line_commands(
             "duplicate-line",
             "Duplicate Line",
             "ctrl-shift-down",
-            70,
+            303,
             |shell, _| commands::line_edit(shell, LineCommand::Edit(LineEdit::Duplicate)),
         ),
         (
@@ -536,7 +577,7 @@ fn register_line_commands(
             "move-line-up",
             "Move Line Up",
             "alt-shift-up",
-            80,
+            304,
             |shell, _| commands::line_edit(shell, LineCommand::Edit(LineEdit::MoveUp)),
         ),
         (
@@ -544,7 +585,7 @@ fn register_line_commands(
             "move-line-down",
             "Move Line Down",
             "alt-shift-down",
-            90,
+            305,
             |shell, _| commands::line_edit(shell, LineCommand::Edit(LineEdit::MoveDown)),
         ),
         (
@@ -552,7 +593,7 @@ fn register_line_commands(
             "delete-line",
             "Delete Line",
             "ctrl-e",
-            100,
+            306,
             |shell, _| commands::line_edit(shell, LineCommand::Edit(LineEdit::Delete)),
         ),
     ];

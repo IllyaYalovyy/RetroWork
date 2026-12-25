@@ -77,7 +77,7 @@ impl Workbench {
         let request = Rc::new(request);
         let cancel_button = cx.focus_handle();
         self.dialog_open = true;
-        self.open_menu = None;
+        self.leave_menus(window, cx);
         (self.platform.shell_mut().trace_mut()).record("dialog.opened", kind);
         window.open_dialog(cx, {
             let input = input.clone();

@@ -277,9 +277,9 @@ impl<'a> ActivationContext<'a> {
                 description: definition.description,
                 checked: definition.checked,
                 requires_arguments: definition.requires_arguments,
-                choices_in_submenu: definition.choices_in_submenu,
                 choice_changers: definition.choice_changers,
                 hide_when_unavailable: definition.hide_when_unavailable,
+                relevance: definition.relevance,
                 keywords: &[],
             },
         );
@@ -353,8 +353,20 @@ impl<'a> ActivationContext<'a> {
             command,
             args,
             order,
+            key: None,
             owner: self.manifest.id.clone(),
         });
+        Ok(())
+    }
+
+    /// Shows `key` beside the item `id` of `menu`, which this module added: a
+    /// key that the text editor handles itself, such as `ctrl-z`.
+    pub fn menu_key(&mut self, menu: &MenuId, id: &str, key: &str) -> Result<(), ActivationError> {
+        let key = KeyChord::parse(key).map_err(|e| ActivationError::new(e.to_string()))?;
+        let item = (self.staged.menu_items.iter_mut())
+            .find(|item| &item.menu == menu && item.id == id)
+            .ok_or_else(|| ActivationError::new(format!("menu `{menu}` has no item `{id}`")))?;
+        item.key = Some(key);
         Ok(())
     }
 
@@ -399,7 +411,8 @@ impl<'a> ActivationContext<'a> {
 
     /// Lets `key` run the item `id`, which this module added to the menu of
     /// the rows of a tree, while that tree has the keyboard. Plain keys such
-    /// as `delete` are allowed, since nothing is typed in a tree.
+    /// as `delete` are allowed, since nothing is typed in a tree. In the menu of
+    /// a text it only names the key that the text editor handles itself.
     pub fn context_menu_key(
         &mut self,
         context: &MenuContext,

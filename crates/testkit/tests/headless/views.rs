@@ -231,51 +231,6 @@ fn a_tree_that_follows_the_caret_keeps_its_node_in_view(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
-fn a_submenu_works_from_the_keyboard_and_closes_like_its_menu(cx: &mut TestAppContext) {
-    const ITEM: &str = "menu.view.show-on-right";
-    const CHOICES: &str = "menu.view.show-on-right.";
-    let packages = sample_packages();
-    let mut driver = Headless::launch(cx, demo_platform(packages.path(), None));
-    let mut ui = Ui::new(&mut driver);
-    ui.click(SOURCE_AUTH).unwrap();
-    ui.press("ctrl-f").unwrap();
-    ui.expect_focused("doc.filter").unwrap();
-    let open = |ui: &mut Ui<'_>| {
-        ui.click("menu.view").unwrap();
-        ui.click(ITEM).unwrap();
-        ui.expect_present(&format!("{CHOICES}output")).unwrap();
-    };
-
-    // Escape closes the submenu and then its menu.
-    open(&mut ui);
-    ui.press("escape").unwrap();
-    ui.expect_count(CHOICES, 0).unwrap();
-    ui.expect_present(ITEM).unwrap();
-    ui.press("escape").unwrap();
-    ui.expect_absent(ITEM).unwrap();
-    ui.expect_focused("doc.filter").unwrap();
-
-    // A click elsewhere closes both.
-    open(&mut ui);
-    let rows = ui.window_size().unwrap();
-    ui.drag((rows.0 - 40., 300.), (rows.0 - 40., 300.)).unwrap();
-    ui.expect_count(ITEM, 0).unwrap();
-    ui.expect_absent("dock.right").unwrap();
-
-    // The arrow keys go to the first view.
-    ui.click("doc.filter").unwrap();
-    open(&mut ui);
-    let choices = ui.wait_for("the choices", |_| true).unwrap();
-    let first = choices.with_prefix(CHOICES)[0].id.replace(CHOICES, "");
-    ui.press("down").unwrap();
-    ui.press("enter").unwrap();
-    ui.expect_count(ITEM, 0).unwrap();
-    ui.expect_selected(&format!("dock.right.tab.{first}"), true)
-        .unwrap();
-    ui.expect_focused("doc.filter").unwrap();
-}
-
-#[gpui::test]
 fn queued_work_yields_to_pointer_and_keyboard_input(cx: &mut TestAppContext) {
     use retrowork_platform::INBOX_CAPACITY;
     use std::sync::{

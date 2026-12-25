@@ -243,7 +243,10 @@ pub fn configure_cargo_and_inspect_tests(ui: &mut Ui<'_>) -> Outcome {
     let mark = ui.trace_mark()?;
     ui.click("menu.run")?;
     ui.expect_text("menu.run.build-configuration", "Debug")?;
+    ui.click("menu.run.run-configuration")?;
     ui.expect_present("menu.run.run-configuration.selected-target")?;
+    ui.click("menu.run.build-configuration")?;
+    ui.expect_present("menu.run.build-configuration.Release")?;
     ui.checkpoint("run-menu-choices")?;
     ui.click("menu.run.build-configuration.Release")?;
     ui.expect_text(BUILD_SELECTOR, "Release")?;
@@ -413,6 +416,7 @@ pub fn configure_cargo_and_inspect_tests(ui: &mut Ui<'_>) -> Outcome {
     let mark = ui.trace_mark()?;
     ui.click("menu.run")?;
     ui.expect_text("menu.run.run-configuration", "Slow greeting")?;
+    ui.click("menu.run.run-configuration")?;
     ui.click("menu.run.run-configuration.selected-target")?;
     ui.expect_text(RUN_SELECTOR, "Selection: app (workspace)")?;
     ui.expect_trace(

@@ -270,6 +270,12 @@ impl<'a> Ui<'a> {
         self.click_times(id, 2)
     }
 
+    /// Moves the pointer over element `id` and leaves it there.
+    pub fn point_at(&mut self, id: &str) -> Outcome {
+        let place = self.aim(id)?;
+        self.driver.hover(place)
+    }
+
     /// Clicks a window position directly.
     pub fn click_at(&mut self, x: f32, y: f32) -> Outcome {
         self.driver.pointer_click(x, y, 1)

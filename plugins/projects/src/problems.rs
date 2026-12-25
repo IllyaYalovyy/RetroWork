@@ -397,7 +397,7 @@ pub(super) fn contribute(
         "Problems",
         show,
         None,
-        890,
+        403,
     )?;
 
     type Run = fn(&ProjectWorkspace, &mut CommandContext<'_>);
@@ -441,20 +441,20 @@ pub(super) fn contribute(
     }
     let go = MenuId::literal(MENU_GO);
     for (id, title, command, key, order) in [
-        ("next-problem", "Next Problem", NEXT, "ctrl-.", 10),
+        ("next-problem", "Next Problem", NEXT, "ctrl-.", 300),
         (
             "previous-problem",
             "Previous Problem",
             PREVIOUS,
             "ctrl->",
-            11,
+            301,
         ),
         (
             "problem",
             "Show Problem at Caret",
             SHOW_AT_CARET,
             "ctrl-f1",
-            12,
+            302,
         ),
     ] {
         let command = CommandId::literal(command);

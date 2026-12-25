@@ -79,11 +79,11 @@ to closed files, but the marks of such a file are right when it is opened.
   buttons beside the tabs of the left dock do what is needed most, such as
   finding the file of the editor (Alt+F1) or closing all folders. Folders are
   created and deleted but not renamed yet.
-- View > Git Changes (Ctrl+Alt+G) lists the changed files of each open worktree
+- Git > Git Changes (Ctrl+Alt+G) lists the changed files of each open worktree
   with a check box that says what the next commit holds. It is one list; a
   partly staged file has a dash. The active project's branch or detached commit
   appears in the status bar.
-- View > Review Changes (Ctrl+Alt+E), the toolbar and a click in Changes
+- Git > Review Changes (Ctrl+Alt+E), the toolbar and a click in Changes
   open one review per worktree. It stacks all changed files in one scroll. The
   right side is the working file in the document's own editor, so typing,
   undo, save, highlighting, completion and navigation are those of the file.
@@ -157,7 +157,7 @@ to closed files, but the marks of such a file are right when it is opened.
   requires an external clean filter. Files beneath collapsed sparse index
   directories omit gutter marks and show the reason.
   See the limits in [Architecture](architecture.md#git-status).
-- View > Git Blame (Ctrl+Alt+H) opens a pane on the right with the author, the
+- Git > Git Blame (Ctrl+Alt+H) opens a pane on the right with the author, the
   date, the commit and the message for the line of the caret. It follows the
   caret and unsaved edits, and says when a line is not committed yet, a file is
   not tracked or a file is not in a worktree. A `.mailmap` gives the names.
@@ -181,17 +181,17 @@ to closed files, but the marks of such a file are right when it is opened.
   Native credentials need a helper, agent or askpass program.
   [Branch and remote limits](architecture.md#branches-and-remotes)
 
-- Run > Debug builds the selected Cargo binary or example with debug
-  information after the same workspace save checks as Build, Run and Test.
-  The executable comes from Cargo's artifact message and runs with the
-  selected arguments, environment and working directory.
-- Run > Debug Test and the Test Results context menu use the selected result.
-  Run > Debug Test at Cursor uses rust-analyzer. Cargo reports the test
-  executable, and an exact harness filter limits execution to that case.
-  The actions cover standard unit and integration tests, including ignored
-  tests. Documentation tests, custom harnesses and module-wide debugging
-  are outside this workflow.
-- Run > Attach to Process filters the current user's processes by name or
+- Debug > Start Debugging (Ctrl+F5) builds the selected Cargo binary or
+  example with debug information after the same workspace save checks as
+  Build, Run and Test. The executable comes from Cargo's artifact message and
+  runs with the selected arguments, environment and working directory.
+- Debug > Debug Test and the Test Results context menu use the selected
+  result. Debug > Debug Test at Cursor (Ctrl+Shift+F5) uses rust-analyzer.
+  Cargo reports the test executable, and an exact harness filter limits
+  execution to that case. The actions cover standard unit and integration
+  tests, including ignored tests. Documentation tests, custom harnesses and
+  module-wide debugging are outside this workflow.
+- Debug > Attach to Process filters the current user's processes by name or
   PID. Linux and GDB are required for attach. Debug > Detach and Shift+F2
   resume the process. The IDE reports ptrace denials and calls out missing
   source locations with guidance on rebuilding with debug information.
@@ -274,8 +274,9 @@ to closed files, but the marks of such a file are right when it is opened.
   toolbar and View > Profile switch between them. Each keeps what is changed
   while it is in use, and Reset Layout restores how it was at first. Debug
   comes and goes with a debug session, unless another profile is chosen
-  meanwhile. View > New Profile makes one from what is on screen; those can be
-  renamed and deleted, and are kept as `workbench.profiles` in the user settings.
+  meanwhile. View > Profile > New Profile makes one from what is on screen;
+  those can be renamed and deleted, and are kept as `workbench.profiles` in
+  the user settings.
 - The toolbar shows groups of buttons: Build and Run, Debugger, Review, Git and
   Search. View > Toolbar Buttons and the menu of the toolbar show and hide a
   group in the profile in use.
@@ -353,7 +354,7 @@ to closed files, but the marks of such a file are right when it is opened.
   on deleted lines. A sample bookmark toggles with a click when `--samples`
   is enabled. Marks follow edits, undo and reload during the open session.
   Closing the tab or exiting clears them.
-- Edit > Find (Ctrl+F), Replace (Ctrl+H) and Go to Line (Ctrl+G) work on the
+- Edit > Find (Ctrl+F), Replace (Ctrl+H) and Go > Go to Line (Ctrl+G) work on the
   active source document, through a bar above its editor. Search covers case,
   whole word and regular expression, steps with Enter, Shift+Enter or the
   buttons, and counts matches; Replace and Replace All change the text as the
@@ -1464,9 +1465,9 @@ in the editor's context menu.
 
 ### Find, Replace and Go to Line
 
-The Editor module contributes an Edit menu with Find (Ctrl+F), Replace
-(Ctrl+H) and Go to Line (Ctrl+G). Each command only asks the workbench for a
-bar above the active source's editor (`FocusTarget::Find`,
+The Editor module contributes an Edit menu with Find (Ctrl+F) and Replace
+(Ctrl+H), and Go to Line (Ctrl+G) in the Go menu. Each command only asks the
+workbench for a bar above the active source's editor (`FocusTarget::Find`,
 `DocumentReplace`, `DocumentGoToLine`); Find and Go to Line are available for
 every loaded source, Replace only for one with an editing session. While the
 lines of a view such as Build Output have the keyboard, Find searches these.
@@ -1559,16 +1560,16 @@ outside closes without running anything. A palette opened from the View menu
 returns the keyboard to what had it before the menu opened, and one opened by
 shortcut over a context menu closes that menu first.
 
-**Limits.** Only registered commands are listed: the editor component's own
-keys (undo, redo, select all), the Menu key and Shift+F10, and the buttons
-inside views and dialogs are not commands. Arguments cannot be typed, so a
-command that needs them is offered only with the arguments a control or
-shortcut gives; without any it is listed as unavailable. A command without an availability
-rule is listed as ready and reports a failure when run, as from its menu.
-Only commands run from the palette count as recent. The palette cannot be opened
-while another dialog is open, and like other dialogs it ignores the window's
-close button until it is closed. The list is built again on each frame while the
-palette is open, bounded by the number of registered commands and choices.
+**Limits.** Only registered commands are listed: the Menu key and Shift+F10
+and the buttons inside views and dialogs are not commands. Arguments cannot be
+typed, so a command that needs them is offered only with the arguments a
+control or shortcut gives; without any it is listed as unavailable. A command
+without an availability rule is listed as ready and reports a failure when
+run, as from its menu. Only commands run from the palette count as recent. The
+palette cannot be opened while another dialog is open, and like other dialogs
+it ignores the window's close button until it is closed. The list is built
+again on each frame while the palette is open, bounded by the number of
+registered commands and choices.
 
 The headless test `command_palette_runs_commands_by_keyboard_and_pointer`
 opens a `main.rs`, opens the palette by shortcut and by menu, runs Toggle
@@ -1585,6 +1586,21 @@ lists every registered command.
 `hidden_commands_leave_the_palette_until_they_are_shown_again` change the
 palette by keyboard and pointer. Platform tests cover what is listed and how
 queries match.
+
+### Menus
+
+The menu bar works with the keyboard: Alt and the underlined letter of a title
+open its menu, the arrows go through items, submenus and the neighbouring menus,
+Enter runs an item, and Escape gives the keyboard back. Lines separate groups of
+items that belong together: the review commands are in the Git menu, starting and
+attaching the debugger in the Debug menu, and going to a line in the Go menu.
+Undo, Redo, Cut, Copy, Paste and Select All are in the Edit menu, with the keys
+that the editor component handles itself. Commands with choices, such as Recent
+Projects, Profile and Build Configuration, open a submenu. The steps of the
+debugger, the commands of a review and what continues or aborts a merge are
+shown only while they apply. The headless tests of `headless/menus.rs` open
+menus by key, go from menu to menu and into a submenu, and take a change back
+from the Edit menu.
 
 ### Context menus
 
@@ -1637,13 +1653,11 @@ The workbench shows the menus in the `PopupMenu` of the component library's
   control inventory lists every item and both keys.
 
 **Limits.** Only docked tree and table views have context menus; log tables
-and other document tables do not. The Menu key does nothing while the
-selected item is scrolled out of view. Disabled items show no tooltip; their
-reason is in the semantic snapshot and on the same command in the main menu.
-Run keeps running the active run configuration's target when one is chosen,
-whichever node was clicked. The items have no shortcuts of their own; the
-component's Ctrl+X,
-Ctrl+C and Ctrl+V are unchanged.
+and other document tables do not. The Menu key does nothing while the selected
+item is scrolled out of view. A disabled item shows its reason beside its
+title. Run keeps running the active run configuration's target when one is
+chosen, whichever node was clicked. The items have no shortcuts of their own;
+the component's Ctrl+X, Ctrl+C and Ctrl+V are unchanged.
 
 A headless test runs a module's tree and list menus by pointer, Menu key,
 Shift+F10, Up, Enter and Escape, checks a disabled item's reason and the

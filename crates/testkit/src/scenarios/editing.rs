@@ -143,9 +143,9 @@ pub fn find_and_replace_in_active_source(ui: &mut Ui<'_>) -> Outcome {
     go_to(ui, "1", "Ln 1, Col 1", "red green red")?;
     ui.expect_text("doc.save-state", "Saved")?;
 
-    // Edit > Go to Line explains what it cannot read.
-    ui.click("menu.edit")?;
-    ui.click("menu.edit.go-to-line")?;
+    // Go > Go to Line explains what it cannot read.
+    ui.click("menu.go")?;
+    ui.click("menu.go.go-to-line")?;
     ui.expect_focused("doc.goto.line")?;
     ui.type_text("two")?;
     ui.press("enter")?;

@@ -200,6 +200,7 @@ fn restart_three_times(run: &mut Restarts<'_>) -> Outcome {
             "no longer exists; it was removed from Recent Projects",
         )?;
         ui.click("menu.file")?;
+        ui.click(RECENT_PROJECTS)?;
         let entries = ui.expect_count(&format!("{}.", RECENT_PROJECTS), 2)?;
         if (entries.with_prefix(RECENT_PROJECTS).iter())
             .any(|entry| entry.label.ends_with("/finder-beta"))

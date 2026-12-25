@@ -87,19 +87,6 @@ impl Workbench {
         });
     }
 
-    /// Closes open menus and gives the keyboard back to what had it before
-    /// them, so that a list over the window can return it there.
-    pub(super) fn leave_menus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_menu = None;
-        if let Some(shown) = self.context_menu.take() {
-            (self.platform.shell_mut().trace_mut()).record("context_menu.closed", shown.id);
-            self.return_focus = Some(shown.previous);
-        }
-        if let Some(previous) = self.return_focus.take() {
-            previous.focus(window, cx);
-        }
-    }
-
     /// Opens a list below a search field over the window and gives the field
     /// the keyboard. `render` draws both, and `dismiss` closes them after a
     /// click outside.

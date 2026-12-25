@@ -1,9 +1,7 @@
 //! A pane that tells who last changed the line of the caret, and why.
 
 use chrono::{DateTime, FixedOffset};
-use retrowork_platform::{
-    CommandDefinition, DesktopRequest, MarkdownModel, ago, core::MENU_VIEW, markdown_text,
-};
+use retrowork_platform::{CommandDefinition, DesktopRequest, MarkdownModel, ago, markdown_text};
 
 use super::*;
 use crate::git::blame::{Authored, Origin, origin};
@@ -68,12 +66,12 @@ impl Git {
         })?;
         cx.command_keywords(&show, &["annotate", "author", "history", "who"])?;
         cx.menu_item(
-            MenuId::literal(MENU_VIEW),
+            MenuId::literal(MENU_GIT),
             "git-blame",
             "Git Blame",
             show.clone(),
             None,
-            166,
+            4,
         )?;
         cx.key_binding("ctrl-alt-h", show, None)?;
         let copy = CommandId::literal(COPY);

@@ -186,7 +186,8 @@ pub(super) fn expect_task(ui: &mut Ui<'_>, part: &str) -> Outcome {
     })
 }
 
-/// Element id of the File > Recent Projects item; its entries add `.<n>`.
+/// Element id of the File > Recent Projects item; the entries of its submenu
+/// add `.<n>`.
 pub const RECENT_PROJECTS: &str = "menu.file.recent-projects";
 
 /// Opens `fixtures/<directory>` with Ctrl+O and the system picker and waits
@@ -205,6 +206,7 @@ pub fn open_project(ui: &mut Ui<'_>, directory: &str, name: &str) -> Outcome {
 /// status contains `status`.
 pub fn reopen_recent(ui: &mut Ui<'_>, directory: &str, status: &str) -> Outcome {
     ui.click("menu.file")?;
+    ui.click(RECENT_PROJECTS)?;
     let suffix = format!("/fixtures/{directory}");
     let entries = format!("{RECENT_PROJECTS}.");
     let snapshot = ui.wait_for(

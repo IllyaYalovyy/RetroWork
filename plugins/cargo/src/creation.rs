@@ -61,7 +61,7 @@ pub(super) fn contribute(cx: &mut ActivationContext<'_>) -> Result<(), Activatio
             "New Project",
             "cargo.new-project",
             false,
-            -1,
+            5,
         ),
         (
             "project",

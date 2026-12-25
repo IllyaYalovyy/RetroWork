@@ -21,7 +21,7 @@ impl Workbench {
             .map_or_else(|| view.to_string(), |spec| spec.title.clone());
         self.dialog_open = true;
         self.dialog_view = true;
-        self.open_menu = None;
+        self.leave_menus(window, cx);
         self.platform
             .shell_mut()
             .trace_mut()

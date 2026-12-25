@@ -298,12 +298,12 @@ impl Git {
             },
         ))?;
         cx.menu_item(
-            MenuId::literal(retrowork_platform::core::MENU_VIEW),
+            MenuId::literal(MENU_GIT),
             "git-changes",
             "Git Changes",
             command.clone(),
             None,
-            165,
+            3,
         )?;
         cx.key_binding("ctrl-alt-g", command, None)?;
         for (order, (command, icon)) in [

@@ -606,52 +606,38 @@ pub(crate) fn contribute(
         CommandDefinition::new(command.clone(), "Profile", move |cx| chosen.switch(cx))
             .requires_arguments()
             .choices(move |shell, _| listed.choices(shell))
-            .choices_in_submenu()
             .choices_changed_by(CommandId::literal(COMMAND_NEW_PROFILE))
             .choices_changed_by(CommandId::literal(COMMAND_RENAME_PROFILE))
             .choices_changed_by(CommandId::literal(COMMAND_DELETE_PROFILE)),
     )?;
     cx.command_keywords(&command, &["perspective", "layout", "context", "mode"])?;
-    cx.menu_item(menu.clone(), "profile", "Profile", command, None, 90)?;
+    cx.menu_item(menu, "profile", "Profile", command, None, 200)?;
 
     let command = CommandId::literal(COMMAND_NEW_PROFILE);
     let created = Rc::clone(&own);
-    cx.command(command.clone(), "New Profile…", move |cx| {
-        created.create(cx)
-    })?;
-    cx.menu_item(
-        menu.clone(),
-        "new-profile",
-        "New Profile…",
-        command,
-        None,
-        91,
-    )?;
+    cx.command(command, "New Profile…", move |cx| created.create(cx))?;
 
     type Act = fn(&OwnProfiles, &mut CommandContext<'_>) -> Result<(), CommandError>;
-    let acts: [(&str, &str, &str, Act); 2] = [
+    let acts: [(&str, &str, Act); 2] = [
         (
             COMMAND_RENAME_PROFILE,
-            "rename-profile",
             "Rename Profile…",
             OwnProfiles::rename,
         ),
         (
             COMMAND_DELETE_PROFILE,
-            "delete-profile",
             "Delete Profile",
             OwnProfiles::delete,
         ),
     ];
-    for (order, (command, item, title, act)) in (92..).zip(acts) {
+    for (command, title, act) in acts {
         let command = CommandId::new(command).expect("a literal id");
         let (acting, asked) = (Rc::clone(&own), Rc::clone(&own));
         cx.register_command(
-            CommandDefinition::new(command.clone(), title, move |cx| act(&acting, cx))
+            CommandDefinition::new(command, title, move |cx| act(&acting, cx))
                 .available_when(move |shell, _, _| asked.current(shell).map(drop))
                 .hide_when_unavailable(),
         )?;
-        cx.menu_item(menu.clone(), item, title, command, None, order)?;
     }
     Ok(move |shell: &Shell| own.definition(shell))
 }
@@ -681,8 +667,7 @@ fn contribute_buttons(cx: &mut ActivationContext<'_>) -> Result<(), ActivationEr
                     unavailable: None,
                 })
                 .collect()
-        })
-        .choices_in_submenu(),
+        }),
     )?;
     cx.command_keywords(&command, &["palette", "icons", "show", "hide"])?;
     let menu = MenuId::literal(MENU_VIEW);
@@ -692,7 +677,7 @@ fn contribute_buttons(cx: &mut ActivationContext<'_>) -> Result<(), ActivationEr
         "Toolbar Buttons",
         command.clone(),
         None,
-        117,
+        202,
     )?;
     cx.context_menu_item(MenuContext::Toolbar, "buttons", "Buttons", command, None, 0)
 }

@@ -238,10 +238,10 @@ fn edit_ordinary_source(ui: &mut Ui<'_>) -> Outcome {
     ui.expect_focused("doc.source")?;
 
     ui.expect_selected(TAB, false)?;
-    ui.click("menu.view")?;
+    ui.click("menu.git")?;
     let mark = ui.trace_mark()?;
-    ui.click("menu.view.git-changes")?;
-    ui.expect_trace(mark, &[("ui.activate", "menu.view.git-changes")])?;
+    ui.click("menu.git.git-changes")?;
+    ui.expect_trace(mark, &[("ui.activate", "menu.git.git-changes")])?;
     ui.expect_selected(TAB, true)?;
     super::reach_dock_tab(ui, "left", super::PROJECTS_TAB)?;
     super::reach_dock_tab(ui, "left", TAB)?;

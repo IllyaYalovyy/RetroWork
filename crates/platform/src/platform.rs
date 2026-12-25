@@ -543,20 +543,19 @@ impl Platform {
             })
     }
 
-    /// Whether a menu should omit this command when it is unavailable.
-    pub fn command_hidden_when_unavailable(&self, command: &CommandId) -> bool {
-        self.contributions
-            .commands
-            .get(command)
-            .is_some_and(|command| command.hide_when_unavailable)
-    }
-
-    /// Whether a menu should open the choices of this command in a submenu.
-    pub fn command_choices_in_submenu(&self, command: &CommandId) -> bool {
-        self.contributions
-            .commands
-            .get(command)
-            .is_some_and(|command| command.choices_in_submenu)
+    /// Whether a menu should omit `command` now. `is_refused` says whether its
+    /// availability check refuses it.
+    pub fn command_hidden(&self, command: &CommandId, is_refused: bool) -> bool {
+        let Some(command) = self.contributions.commands.get(command) else {
+            return false;
+        };
+        let is_relevant = command.relevance.as_ref().is_none_or(|is_relevant| {
+            is_relevant(
+                &self.shell,
+                &self.services.access(Some(&command.spec.owner)),
+            )
+        });
+        !is_relevant || is_refused && command.hide_when_unavailable
     }
 
     /// The commands that change what `command` chooses from, without those that
@@ -569,8 +568,8 @@ impl Platform {
         (changers.into_iter().flatten())
             .filter_map(|changer| Some(&commands.get(changer)?.spec))
             .filter(|spec| {
-                !self.command_hidden_when_unavailable(&spec.id)
-                    || self.command_disabled_reason(&spec.id, None).is_none()
+                let is_refused = self.command_disabled_reason(&spec.id, None).is_some();
+                !self.command_hidden(&spec.id, is_refused)
             })
             .collect()
     }

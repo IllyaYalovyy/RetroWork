@@ -169,19 +169,20 @@ impl Git {
             (place.map(drop)).ok_or_else(|| available.no_worktree().to_owned())
         }))?;
         cx.command_keywords(&id, &["review", "diff", "branch", "tag", "since", "base"])?;
-        let menu = MenuId::literal(retrowork_platform::core::MENU_VIEW);
-        cx.menu_item(menu, "compare", title, id, None, 164)?;
-        for (name, title, forward, keys) in [
-            (NEXT_COMMIT, "Next Commit", true, "ctrl-alt-n"),
+        let menu = MenuId::literal(MENU_GIT);
+        cx.menu_item(menu.clone(), "compare", title, id, None, 2)?;
+        for (name, title, forward, keys, order) in [
+            (NEXT_COMMIT, "Next Commit", true, "ctrl-alt-n", 120),
             (
                 PREVIOUS_COMMIT,
                 "Previous Commit",
                 false,
                 "ctrl-alt-shift-n",
+                121,
             ),
         ] {
             let id = CommandId::literal(name);
-            let (git, available) = (self.clone(), self.clone());
+            let (git, available, reviews) = (self.clone(), self.clone(), self.clone());
             let command = CommandDefinition::new(id.clone(), title, move |cx| {
                 let review = git.front_review(cx.shell);
                 let review = review.ok_or_else(|| CommandError::failed(NO_REVIEW))?;
@@ -191,11 +192,16 @@ impl Git {
                 cx.shell.set_status("");
                 Ok(())
             });
-            cx.register_command(command.available_when(move |shell, _, _| {
+            let command = command.available_when(move |shell, _, _| {
                 let review = available.front_review(shell).ok_or(NO_REVIEW)?;
                 review.step(forward).map(drop).map_err(str::to_owned)
-            }))?;
+            });
+            cx.register_command(
+                command.relevant_when(move |shell, _| reviews.front_review(shell).is_some()),
+            )?;
             cx.command_keywords(&id, &["review", "history", "single"])?;
+            let item = name.trim_start_matches("git.");
+            cx.menu_item(menu.clone(), item, title, id.clone(), None, order)?;
             cx.key_binding(keys, id, None)?;
         }
         let view = Rc::new(CompareView(self.clone()));

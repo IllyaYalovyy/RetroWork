@@ -55,6 +55,9 @@ fn native_build_run_test_and_custom_clean_share_the_project_lifecycle() {
         .module(NinjaModule)
         .build();
     assert!(platform.modules().iter().all(|module| module.is_active()));
+    // Menus have the action only while a Ninja project is open.
+    let clean = CommandId::literal("projects.action.ninja.clean");
+    assert!(platform.command_hidden(&clean, true));
     platform
         .view_event(
             &ViewTarget::View(ViewId::literal(VIEW_TREE)),
@@ -64,6 +67,7 @@ fn native_build_run_test_and_custom_clean_share_the_project_lifecycle() {
     settle(&mut platform, |platform| {
         workspace(platform).project().is_some()
     });
+    assert!(!platform.command_hidden(&clean, true));
     // Ninja projects have no build or run configurations; the selectors
     // and the dialog say why they cannot be used, and actions still run.
     let name = workspace(&platform).project().unwrap().name.clone();
@@ -104,10 +108,7 @@ fn native_build_run_test_and_custom_clean_share_the_project_lifecycle() {
     assert!(!root.join("hello").exists());
     assert!(
         platform
-            .execute(
-                &CommandId::literal("projects.action.ninja.clean"),
-                Some(&serde_json::json!({"bad": true}))
-            )
+            .execute(&clean, Some(&serde_json::json!({"bad": true})))
             .is_err()
     );
 }

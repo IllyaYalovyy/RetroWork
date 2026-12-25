@@ -190,7 +190,7 @@ impl Search {
             "Find File",
             find.clone(),
             None,
-            -5,
+            100,
         )?;
         cx.command_keywords(&find, &["go to file", "quick open", "recent files"])?;
 

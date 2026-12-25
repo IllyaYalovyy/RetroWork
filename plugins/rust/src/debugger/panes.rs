@@ -297,7 +297,7 @@ pub(super) fn contribute(
         "Add to Watches",
         watch.clone(),
         None,
-        30,
+        304,
     )?;
     cx.context_menu_item(
         MenuContext::Editor,

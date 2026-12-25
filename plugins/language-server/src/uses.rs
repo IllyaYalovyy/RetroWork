@@ -58,14 +58,13 @@ pub(crate) fn contribute(
             })
             .hide_when_unavailable(),
     )?;
-    let order = 20;
     cx.menu_item(
         MenuId::literal(MENU_GO),
         "review-uses",
         TITLE,
         command(),
         None,
-        order,
+        211,
     )?;
     cx.context_menu_item(
         MenuContext::Editor,
@@ -73,7 +72,7 @@ pub(crate) fn contribute(
         TITLE,
         command(),
         None,
-        CONTEXT_GO_ORDER + order,
+        CONTEXT_GO_ORDER + 20,
     )?;
     cx.command_keywords(&command(), &["callers", "references"])?;
     cx.key_binding("ctrl-f12", command(), None)

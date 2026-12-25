@@ -100,7 +100,7 @@ pub(crate) fn activate(
             title,
             CommandId::literal(id),
             None,
-            10 + order as i32,
+            200 + order as i32,
         )?;
     }
     cx.key_binding(

@@ -52,7 +52,7 @@ use retrowork_platform::{
     Dependency, MenuContext, MenuId, Module, ModuleManifest, NativeProvider, Shell, ViewId,
     ViewLocation, core::MENU_VIEW,
 };
-use retrowork_projects::ProjectWorkspace;
+use retrowork_projects::{MENU_GIT, ProjectWorkspace};
 use semver::Version;
 
 pub use comments::Comments;
@@ -141,7 +141,7 @@ fn contribute_commands(
     cx.command_keywords(&show, &["notes", "remarks"])?;
     cx.key_binding("ctrl-alt-shift-c", show.clone(), None)?;
     let view = MenuId::literal(MENU_VIEW);
-    cx.menu_item(view, "comments", "Comments", show, None, 166)?;
+    cx.menu_item(view, "comments", "Comments", show, None, 401)?;
     let add = CommandId::literal(COMMAND_ADD);
     let can_add = Rc::clone(comments);
     cx.register_command(
@@ -157,7 +157,7 @@ fn contribute_commands(
         "Add Comment to Lines",
         add.clone(),
         None,
-        60,
+        400,
     )?;
     cx.context_menu_item(
         MenuContext::Editor,
@@ -187,7 +187,7 @@ fn contribute_commands(
         let id = CommandId::literal(id);
         cx.command(id.clone(), title, handler(run))?;
         cx.key_binding(key, id.clone(), None)?;
-        cx.menu_item(MenuId::literal(MENU_GO), item, title, id, None, 60)?;
+        cx.menu_item(MenuId::literal(MENU_GO), item, title, id, None, 400)?;
     }
     let resolve = CommandId::literal(COMMAND_RESOLVE);
     let current = Rc::clone(comments);
@@ -208,7 +208,7 @@ fn contribute_commands(
         "Resolve Comment",
         resolve,
         None,
-        61,
+        401,
     )?;
     let ask = CommandId::literal(COMMAND_ASK);
     let can_ask = Rc::clone(comments);
@@ -228,7 +228,7 @@ fn contribute_commands(
         "Ask Assistant about Comment",
         ask,
         None,
-        62,
+        402,
     )?;
     let review = CommandId::literal(COMMAND_REVIEW);
     let can_review = Rc::clone(comments);
@@ -242,14 +242,13 @@ fn contribute_commands(
         .hide_when_unavailable(),
     )?;
     cx.command_keywords(&review, &["claude", "ai", "diff", "check"])?;
-    let view = MenuId::literal(MENU_VIEW);
     cx.menu_item(
-        view,
+        MenuId::literal(MENU_GIT),
         "review-with-assistant",
         "Have Assistant Review Changes",
         review,
         None,
-        165,
+        130,
     )?;
     let copy = CommandId::literal(COMMAND_COPY);
     cx.command(

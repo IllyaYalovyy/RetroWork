@@ -1,13 +1,13 @@
-//! Line commands on the active source's editor: Indent, Outdent, Toggle
-//! Comment, Duplicate Line, Move Line Up and Down, and Delete Line, and the
-//! clipboard commands Cut, Copy and Paste. Copy also copies from the text of a
-//! view.
+//! Editing commands on the active source's editor: Undo, Redo, Select All, the
+//! clipboard commands Cut, Copy and Paste, and on lines Indent, Outdent, Toggle
+//! Comment, Duplicate Line, Move Line Up and Down, and Delete Line. Copy and
+//! Select All also work on the text of a view.
 //!
-//! The editor component cuts, copies, pastes, indents and outdents itself, so
-//! those commands ask it through its own actions. It changes the line of a
-//! selection's end even when the selection ends at the start of that line, so
-//! for Indent and Outdent the selection is shortened by its last line break
-//! and lengthened again afterwards. The others are computed by
+//! The editor component does all but the last five itself, so those commands
+//! ask it through its own actions. It changes the line of a selection's end
+//! even when the selection ends at the start of that line, so for Indent and
+//! Outdent the selection is shortened by its last line break and lengthened
+//! again afterwards. The others are computed by
 //! [`LineEdit`](retrowork_platform::LineEdit) from the text and the selection
 //! and applied as one replacement, so one undo reverts each of them. They keep
 //! the selection's direction. Either way the editor takes the keyboard first,
@@ -16,7 +16,7 @@
 use super::*;
 use gpui::{
     Action,
-    component::input::{Copy, Cut, EditorState, Indent, Outdent, Paste},
+    component::input::{Copy, Cut, EditorState, Indent, Outdent, Paste, Redo, SelectAll, Undo},
 };
 use retrowork_platform::{LineCommand, LineEdit};
 
@@ -44,11 +44,14 @@ impl Workbench {
             // With nothing selected the component would put an empty text on
             // the clipboard and lose what it held.
             LineCommand::Cut | LineCommand::Copy if editor.read(cx).selected_range().is_empty() => {
-                (self.platform.shell_mut()).set_status("Select the text to cut or copy first");
+                (self.platform.shell_mut()).set_status("Nothing is selected");
             }
             LineCommand::Cut => dispatch(&Cut, &editor, window, cx),
             LineCommand::Copy => dispatch(&Copy, &editor, window, cx),
             LineCommand::Paste => dispatch(&Paste, &editor, window, cx),
+            LineCommand::Undo => dispatch(&Undo, &editor, window, cx),
+            LineCommand::Redo => dispatch(&Redo, &editor, window, cx),
+            LineCommand::SelectAll => dispatch(&SelectAll, &editor, window, cx),
             LineCommand::Edit(edit) => {
                 if let Err(reason) = edit_lines(edit, &editor, window, cx) {
                     self.platform.shell_mut().set_status(reason);

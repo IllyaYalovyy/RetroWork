@@ -83,9 +83,9 @@ pub(super) fn debug_rust(ui: &mut Ui<'_>) -> Outcome {
             choose_context(ui, PROJECT_MENU, "debug", "rust.debug")?;
             "context.tree.projects.tree.debug"
         } else {
-            ui.click("menu.run")?;
-            ui.click("menu.run.debug")?;
-            "menu.run.debug"
+            ui.click("menu.debug")?;
+            ui.click("menu.debug.debug")?;
+            "menu.debug.debug"
         };
         ui.allowing(DEBUG_PATIENCE, |ui| {
             ui.expect_trace(
@@ -432,8 +432,7 @@ pub fn prepare_debug(ui: &mut Ui<'_>) -> Outcome {
     })?;
     ui.expect_text("doc.source", "#[inline(never)]")?;
     ui.click("menu.run")?;
-    ui.expect_present("menu.run.debug")?;
-    ui.expect_absent("menu.run.cargo.debug")?;
+    ui.click("menu.run.run-configuration")?;
     ui.click("menu.run.run-configuration.Debug fixture")?;
     ui.expect_text(RUN_SELECTOR, "Debug fixture")
 }

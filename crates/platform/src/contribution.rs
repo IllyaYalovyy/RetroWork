@@ -47,8 +47,12 @@ pub struct MenuItem {
     pub command: CommandId,
     /// Arguments passed to the command; `None` runs it without any.
     pub args: Option<Value>,
-    /// Position within the menu, lowest first.
+    /// Position within the menu, lowest first. A line separates the items of
+    /// one hundred from those of the next.
     pub order: i32,
+    /// The key of the text editor that does the same, shown beside an item
+    /// whose command has no shortcut of its own.
+    pub key: Option<KeyChord>,
     /// The module that registered it.
     pub owner: ModuleId,
 }
@@ -132,7 +136,7 @@ pub struct ContextMenuItem {
     /// items of one hundred from those of the next.
     pub order: i32,
     /// The key that runs the item while the tree with this menu has the
-    /// keyboard.
+    /// keyboard, or that the text editor handles itself.
     pub key: Option<KeyChord>,
     /// The module that registered it.
     pub owner: ModuleId,

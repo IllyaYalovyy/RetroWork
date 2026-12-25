@@ -334,7 +334,8 @@ pub(crate) fn contribute(
                 Some(project) if project.provider == "cargo" => Ok(()),
                 _ => Err("open a Cargo project first".into()),
             }
-        }),
+        })
+        .hide_when_unavailable(),
     )?;
     cx.menu_item(
         MenuId::literal(MENU_RUN),
@@ -342,6 +343,6 @@ pub(crate) fn contribute(
         "Rust Project Settings…",
         command,
         None,
-        39,
+        439,
     )
 }

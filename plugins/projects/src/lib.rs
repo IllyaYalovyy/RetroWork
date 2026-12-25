@@ -138,6 +138,9 @@ pub const BUTTONS_BUILD: &str = "build";
 pub const MENU_RUN: &str = "run";
 /// The menu that opens from the Cargo label in the status bar.
 pub const MENU_CARGO: &str = "cargo";
+/// The menu for everything about Git, which the branch in the status bar opens
+/// too.
+pub const MENU_GIT: &str = "git";
 
 /// Opens the folder in the `directory` argument, or asks for one with the
 /// system picker. A folder that its provider cannot open without
@@ -1146,7 +1149,7 @@ impl Module for ProjectsModule {
             "Open Folder…",
             open.clone(),
             None,
-            0,
+            10,
         )?;
         cx.key_binding("ctrl-o", open, None)?;
         ProjectWorkspace::contribute_recent(cx, &workspace)?;
@@ -1227,7 +1230,7 @@ impl Module for ProjectsModule {
             "Close Project",
             CommandId::literal(COMMAND_CLOSE),
             None,
-            2,
+            210,
         )?;
         let project_items = MenuContext::TreeNode(ViewId::literal(VIEW_TREE));
         terminal::contribute(cx, &workspace, menu, project_items.clone())?;
@@ -1333,7 +1336,7 @@ impl Module for ProjectsModule {
             title,
             open_docs,
             None,
-            110,
+            510,
         )?;
         cx.toolbar_group(BUTTONS_BUILD, "Build and Run", 10, true)?;
         // Build and Run follow their configuration selectors on the toolbar.
@@ -1446,7 +1449,7 @@ impl Module for ProjectsModule {
             "Rerun Last",
             rerun_last.clone(),
             None,
-            23,
+            200,
         )?;
         cx.key_binding("ctrl-f6", rerun_last, None)?;
         let reruns = [
@@ -1456,7 +1459,7 @@ impl Module for ProjectsModule {
                 "rerun-tests",
                 "shift-f6",
                 false,
-                24,
+                201,
             ),
             (
                 COMMAND_RERUN_FAILED,
@@ -1464,7 +1467,7 @@ impl Module for ProjectsModule {
                 "rerun-failed-tests",
                 "ctrl-shift-f6",
                 true,
-                26,
+                203,
             ),
         ];
         for (command, title, item, key, failed, order) in reruns {
@@ -1606,7 +1609,7 @@ impl ProjectsModule {
                 title,
                 CommandId::literal(command),
                 None,
-                order,
+                400 + order,
             )?;
             cx.toolbar_item(
                 &format!("projects.{item}"),
@@ -1642,7 +1645,7 @@ impl ProjectsModule {
             "Edit Configurations…",
             CommandId::literal(COMMAND_EDIT_CONFIGURATIONS),
             None,
-            38,
+            438,
         )?;
         cx.key_binding(
             "alt-shift-f10",

@@ -43,7 +43,7 @@ pub(super) fn contribute(cx: &mut ActivationContext<'_>) -> Result<(), Activatio
         .available_when(|shell, _, _| source(shell).map(drop)),
     )?;
     let menu = MenuId::literal(MENU_GO);
-    cx.menu_item(menu, "test", TITLE, command.clone(), None, 9)?;
+    cx.menu_item(menu, "test", TITLE, command.clone(), None, 210)?;
     cx.key_binding("ctrl-shift-t", command, None)
 }
 

@@ -109,15 +109,14 @@ pub(crate) fn contribute(cx: &mut ActivationContext<'_>) -> Result<(), Activatio
                     unavailable: None,
                 })
                 .collect()
-        })
-        .choices_in_submenu(),
+        }),
     )?;
     cx.command_keywords(
         &CommandId::literal(COMMAND_THEME),
         &["colour", "color", "appearance", "mode"],
     )?;
     let view = MenuId::literal(MENU_VIEW);
-    cx.menu_item(view, "theme", "Theme", command, None, 117)?;
+    cx.menu_item(view, "theme", "Theme", command, None, 203)?;
     cx.provide(setting)
 }
 

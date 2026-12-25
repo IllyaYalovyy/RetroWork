@@ -193,7 +193,7 @@ fn contribute_steps(cx: &mut ActivationContext<'_>) -> Result<(), ActivationErro
         // The others are found by their shortcuts and in the command palette.
         if place < 3 {
             let item = id.trim_start_matches("view.");
-            let (menu, order) = (MenuId::literal(MENU_VIEW), 125 + place as i32);
+            let (menu, order) = (MenuId::literal(MENU_VIEW), 300 + place as i32);
             cx.menu_item(menu, item, title, command.clone(), None, order)?;
         }
         cx.key_binding(chord, command, None)?;
@@ -255,7 +255,7 @@ fn contribute_closing(cx: &mut ActivationContext<'_>) -> Result<(), ActivationEr
         let command = CommandId::literal(id);
         cx.register_command(definition)?;
         let file = MenuId::literal(MENU_FILE);
-        cx.menu_item(file, item, title, command.clone(), None, 100 + order)?;
+        cx.menu_item(file, item, title, command.clone(), None, 200 + order)?;
         cx.context_menu_item(MenuContext::Tab, item, title, command, None, 200 + order)?;
     }
     let reopen = CommandId::literal(COMMAND_REOPEN);

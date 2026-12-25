@@ -8,11 +8,11 @@
 mod chooser;
 mod completion;
 mod confirm;
-mod context_menu;
 mod dialog_view;
 pub(crate) mod edit_preview;
 mod find;
 mod lines;
+mod menus;
 mod palette;
 mod passing;
 mod paths;
@@ -88,7 +88,7 @@ pub struct RunCommand {
 pub fn init(cx: &mut App) {
     gpui::init(cx);
     ThemeChoice::Light.apply(None, cx);
-    context_menu::bind_keys(cx);
+    menus::bind_keys(cx);
     render::bind_table_keys(cx);
 }
 
@@ -194,19 +194,15 @@ pub struct Workbench {
     dialog_open: bool,
     /// Whether the open dialog shows a view of a module, other than a list.
     dialog_view: bool,
-    open_menu: Option<MenuId>,
-    /// The status label the open menu belongs to; `None` for the menu bar.
-    menu_from_status: Option<String>,
     /// The selector on the toolbar whose choices are on the screen.
     open_selector: Option<String>,
     message: render::ShownMessage,
-    menu_scope: Scope,
-    /// What had the keyboard when the open menu was opened.
-    focus_before_menu: Option<FocusHandle>,
-    /// Where the command now running from a menu should find the keyboard
-    /// again, if it opens the command palette.
+    menu: Option<menus::ShownMenu>,
+    /// What had the keyboard before the menu whose command runs now. It gets
+    /// the keyboard back, or a dialog that the command opens returns it there.
     return_focus: Option<FocusHandle>,
-    context_menu: Option<context_menu::ShownContextMenu>,
+    /// Whether Alt is held, which shows the letters that open the menus.
+    alt_held: bool,
     /// The tree or list whose selected item the menu key acts on while the
     /// editor does not have the keyboard: the one the user pointed at last.
     menu_target: Option<retrowork_platform::MenuContext>,
@@ -412,7 +408,7 @@ impl Workbench {
         });
         let focus_lost = cx.on_focus_lost(window, Self::return_keyboard);
         let resizes = cx.observe_window_bounds(window, Self::follow_window);
-        let activation = cx.observe_window_activation(window, Self::end_passing_when_inactive);
+        let activation = cx.observe_window_activation(window, Self::release_modifiers);
         let subscriptions = vec![
             filter_edits,
             keystrokes,
@@ -446,14 +442,11 @@ impl Workbench {
             window_rest: None,
             dialog_open: false,
             dialog_view: false,
-            open_menu: None,
             open_selector: None,
-            menu_from_status: None,
             message: render::ShownMessage::default(),
-            menu_scope: Scope::Workbench,
-            focus_before_menu: None,
+            menu: None,
             return_focus: None,
-            context_menu: None,
+            alt_held: false,
             menu_target: None,
             filter_input,
             frame: SharedFrame::default(),
@@ -537,12 +530,17 @@ impl Workbench {
             }
             return;
         }
-        self.return_focus = (self.open_menu.take()).and_then(|_| self.focus_before_menu.take());
+        let focused = window.focused(cx);
+        self.return_focus = self.take_menu();
         self.tree_keeps_keyboard = false;
         // A failure is already reported in Output, status and trace.
         let _ = self.platform.execute(command, args);
         self.after_change(window, cx);
-        self.return_focus = None;
+        if let Some(previous) = self.return_focus.take()
+            && window.focused(cx) == focused
+        {
+            previous.focus(window, cx);
+        }
     }
 
     /// A repeated Exit request can still end the wait for shutdown.
@@ -667,7 +665,7 @@ impl Workbench {
                 .map(|chord| format!("key.{chord}")),
         );
         if !contributions.menu_contexts().is_empty() {
-            controls.extend(context_menu::CONTEXT_MENU_KEYS.map(|key| format!("key.{key}")));
+            controls.extend(menus::CONTEXT_MENU_KEYS.map(|key| format!("key.{key}")));
         }
         controls
     }
@@ -818,8 +816,7 @@ impl Workbench {
             return;
         }
         self.refresh_source_choices();
-        self.follow_passing(window.modifiers(), cx);
-        self.dismiss_stale_context_menu(window, cx);
+        self.follow_modifiers(window.modifiers(), cx);
         if self.platform.shell().quit_requested() {
             // Only the user's own repeated request ends a wait under way.
             if self.shutdown.is_none() {
@@ -940,10 +937,9 @@ impl Workbench {
                 (self.tree_focus(&format!("view.{view}"), cx)).focus(window, cx);
             }
             Some(FocusTarget::ViewText(view)) => self.enter_text(view, window, cx),
-            // A context menu or a dialog that is not drawn yet looks like lost
-            // focus.
+            // A menu or a dialog that is not drawn yet looks like lost focus.
             None if self.path_prompt.is_none()
-                && self.context_menu.is_none()
+                && self.menu.is_none()
                 && !self.dialog_open
                 && self.focus_requested_frame != Some(self.frame.borrow().frame) =>
             {

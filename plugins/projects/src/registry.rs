@@ -56,6 +56,7 @@ impl ProjectRegistry {
                 let shortcut = provider.action_shortcut(&action);
                 let command = CommandId::new(&format!("projects.action.{}", definition.id))
                     .map_err(|error| ActivationError::new(error.to_string()))?;
+                let owner = provider.id();
                 cx.register_command(
                     CommandDefinition::new(command.clone(), definition.title, move |cx| {
                         if action == ActionId::COVERAGE {
@@ -73,6 +74,11 @@ impl ProjectRegistry {
                         } else {
                             workspace.action_available(&available)
                         }
+                    })
+                    .relevant_when(move |_, services| {
+                        (services.get::<ProjectWorkspace>())
+                            .and_then(|workspace| workspace.project())
+                            .is_some_and(|project| project.provider == owner)
                     }),
                 )?;
                 cx.menu_item(
@@ -81,7 +87,7 @@ impl ProjectRegistry {
                     definition.title,
                     command.clone(),
                     None,
-                    100,
+                    500,
                 )?;
                 if in_project_context {
                     cx.context_menu_item(

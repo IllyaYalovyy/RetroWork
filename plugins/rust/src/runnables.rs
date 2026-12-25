@@ -23,6 +23,7 @@ use serde_json::{Value, json};
 
 const TEST_MARK: &str = "rust-test";
 const METHOD: &str = "experimental/runnables";
+const RUN_AT_CURSOR: &str = "rust.run-at-cursor";
 
 /// The open document and server analysis that produced the cached ranges.
 #[derive(Clone, PartialEq, Eq)]
@@ -498,12 +499,12 @@ pub(super) fn contribute(
     });
     cx.observe_documents(runnables.clone());
     for (item, title, id, order) in [
-        ("run-at-cursor", "Run at Cursor", "rust.run-at-cursor", 21),
+        ("run-at-cursor", "Run at Cursor", RUN_AT_CURSOR, 100),
         (
             "test-at-cursor",
             "Test at Cursor",
             "rust.test-at-cursor",
-            22,
+            101,
         ),
     ] {
         let command = CommandId::literal(id);
@@ -515,6 +516,7 @@ pub(super) fn contribute(
         )?;
         cx.menu_item(MenuId::literal(MENU_RUN), item, title, command, None, order)?;
     }
+    cx.key_binding("ctrl-shift-f10", CommandId::literal(RUN_AT_CURSOR), None)?;
     for (item, title, id, action, order) in [
         (
             "run",
@@ -616,12 +618,12 @@ pub(super) fn contribute(
         }),
     )?;
     cx.menu_item(
-        MenuId::literal(MENU_RUN),
+        MenuId::literal(super::debugger::MENU),
         "debug-test-at-cursor",
         "Debug Test at Cursor",
-        command,
+        command.clone(),
         None,
-        27,
+        2,
     )?;
-    Ok(())
+    cx.key_binding("ctrl-shift-f5", command, None)
 }

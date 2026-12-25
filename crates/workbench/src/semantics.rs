@@ -15,7 +15,8 @@
 //! |---|---|
 //! | `menu.<menu>` | menu title in the menu bar |
 //! | `menu.<menu>.<item>` | item of the open menu |
-//! | `menu.<menu>.<item>.<choice>` | choice of a choosing command in the open menu |
+//! | `menu.<menu>.<item>.<choice>` | choice of a choosing command in its submenu |
+//! | `menu.<menu>.<item>.<command>` | command that changes the choices, at the end of the submenu |
 //! | `toolbar.<item>` | toolbar button, whose value says what it would do; for a selector, its value is the selected choice |
 //! | `toolbar.<item>.<choice>` | item of a toolbar selector's open dropdown; its value is why the choice cannot run |
 //! | `toolbar.<item>.<command>` | a command that changes the choices of a selector, after them in its dropdown |

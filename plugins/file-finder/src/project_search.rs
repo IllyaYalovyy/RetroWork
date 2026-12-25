@@ -169,14 +169,14 @@ pub(super) fn contribute(
             "ctrl-shift-f",
             "Find in Projects",
             false,
-            20,
+            210,
         ),
         (
             COMMAND_REPLACE,
             "ctrl-shift-h",
             "Replace in Projects",
             true,
-            21,
+            211,
         ),
     ] {
         let command = CommandId::literal(id);
@@ -218,7 +218,7 @@ pub(super) fn contribute(
         "Undo Project Replacement",
         undo,
         None,
-        22,
+        212,
     )?;
     cx.command_keywords(
         &CommandId::literal(COMMAND_SEARCH),

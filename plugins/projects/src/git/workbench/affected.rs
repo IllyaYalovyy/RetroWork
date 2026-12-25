@@ -19,7 +19,7 @@ impl Git {
             (TEST, "Test Changes", ActionId::TEST),
             (MEASURE, "Test Changes with Coverage", ActionId::COVERAGE),
         ];
-        for (order, (name, title, action)) in (21..).zip(commands) {
+        for (order, (name, title, action)) in (300..).zip(commands) {
             let id = CommandId::literal(name);
             let (git, available, wanted) = (self.clone(), self.clone(), action.clone());
             let command = CommandDefinition::new(id.clone(), title, move |cx| {

@@ -76,7 +76,7 @@ impl Git {
             });
         cx.register_command(command.hide_when_unavailable())?;
         cx.command_keywords(&id, &["refactor", "rule", "pattern", "replace"])?;
-        cx.context_menu_item(MenuContext::Editor, "repeat-change", TITLE, id, None, 215)
+        cx.context_menu_item(MenuContext::Editor, "repeat-change", TITLE, id, None, 310)
     }
 
     /// Makes a rule from the change at the caret and lets the user see it.

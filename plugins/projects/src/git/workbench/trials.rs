@@ -68,7 +68,7 @@ impl Git {
             TITLE,
             id,
             None,
-            23,
+            302,
         )?;
         let (git, available) = (self.clone(), self.clone());
         let title = "Stop Looking for Changes That No Test Notices";

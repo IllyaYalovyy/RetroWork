@@ -191,11 +191,12 @@ impl App {
 }
 
 #[test]
-fn the_go_menu_offers_back_and_forward_with_their_shortcuts() {
+fn the_go_menu_starts_with_back_and_forward() {
     let app = App::new();
     let contributions = app.platform.contributions();
     let items: Vec<_> = (contributions.menu_items(&MenuId::literal(MENU_GO)))
         .iter()
+        .take(2)
         .map(|item| (item.title.clone(), item.command.to_string()))
         .collect();
     assert_eq!(

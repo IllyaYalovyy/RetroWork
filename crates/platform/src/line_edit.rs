@@ -1,10 +1,11 @@
-//! Commands on whole lines of a source: toggling comments, duplicating,
-//! moving and deleting lines, and the clipboard commands on the selection.
+//! Commands on the text of a source: toggling comments, duplicating, moving
+//! and deleting lines, and what the editor component does itself.
 //!
-//! Indenting, outdenting, cutting, copying and pasting are the editor
-//! component's own commands, so they are only named here. Each edit below is computed from the text and the
-//! selection and comes back as one replacement of a contiguous range, which
-//! the front end applies as a single undo step.
+//! Undoing, selecting everything, indenting, outdenting and the clipboard are
+//! the component's own commands, so they are only named here. Each edit below
+//! is computed from the text and the selection and comes back as one
+//! replacement of a contiguous range, which the front end applies as a single
+//! undo step.
 //!
 //! A command acts on the lines the selection touches. A selection that ends
 //! at the start of a line does not include that line. A line break is `\n` or
@@ -15,6 +16,12 @@ use std::ops::Range;
 /// A command the front end carries out in the active source's editor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LineCommand {
+    /// Takes back the last change.
+    Undo,
+    /// Makes the change again that was taken back last.
+    Redo,
+    /// Selects the whole text.
+    SelectAll,
     /// Adds one level of indentation to the selected lines.
     Indent,
     /// Removes one level of indentation from the selected lines.

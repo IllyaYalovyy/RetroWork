@@ -107,8 +107,7 @@ pub(crate) fn contribute(
                     unavailable: None,
                 })
                 .collect()
-        })
-        .choices_in_submenu(),
+        }),
     )?;
     cx.menu_item(
         MenuId::literal(MENU_VIEW),
@@ -116,7 +115,7 @@ pub(crate) fn contribute(
         "Toolbar",
         command,
         None,
-        116,
+        201,
     )?;
     cx.provide(Rc::clone(&choice))?;
     Ok(choice)

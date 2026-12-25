@@ -96,8 +96,7 @@ impl Workbench {
     ) {
         if event.button != MouseButton::Left
             || !definition_modifier(event.modifiers, cx)
-            || self.open_menu.is_some()
-            || self.context_menu.is_some()
+            || self.menu.is_some()
             || self.dialog_open
             || self.path_prompt.is_some()
             || self.shutdown.is_some()

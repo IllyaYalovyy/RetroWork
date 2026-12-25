@@ -291,7 +291,7 @@ pub(super) fn contribute(
         "Expand Macro",
         command.clone(),
         None,
-        13,
+        104,
     )?;
     cx.key_binding("ctrl-alt-m", command, None)
 }

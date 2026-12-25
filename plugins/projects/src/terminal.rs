@@ -49,7 +49,7 @@ pub(super) fn contribute(
             terminal_directory(&workspace.state.borrow().active, from_tree(args)).map(drop)
         }),
     )?;
-    cx.menu_item(menu, "open-in-terminal", TITLE, command.clone(), None, 2)?;
+    cx.menu_item(menu, "open-in-terminal", TITLE, command.clone(), None, 200)?;
     for context in [context, MenuContext::TreeNode(ViewId::literal(VIEW_FILES))] {
         cx.context_menu_item(
             context,

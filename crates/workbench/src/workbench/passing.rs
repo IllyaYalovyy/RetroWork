@@ -19,9 +19,18 @@ pub(super) struct Passing {
 }
 
 impl Workbench {
+    /// Follows which `modifiers` are held. Alt shows the letters of the menus.
+    pub(super) fn follow_modifiers(&mut self, modifiers: Modifiers, cx: &mut Context<Self>) {
+        let alt = modifiers == Modifiers::alt();
+        if std::mem::replace(&mut self.alt_held, alt) != alt {
+            cx.notify();
+        }
+        self.follow_passing(modifiers, cx);
+    }
+
     /// Follows how the user goes through the tabs, which is over as soon as none
     /// of the `modifiers` is held.
-    pub(super) fn follow_passing(&mut self, modifiers: Modifiers, cx: &mut Context<Self>) {
+    fn follow_passing(&mut self, modifiers: Modifiers, cx: &mut Context<Self>) {
         let passes = self.platform.shell().editor_groups().focused().is_passing();
         if !modifiers.modified() {
             if passes {
@@ -47,15 +56,11 @@ impl Workbench {
         }
     }
 
-    /// Ends it when another window gets the keyboard, and with it the release of
-    /// Ctrl.
-    pub(super) fn end_passing_when_inactive(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    /// Takes the modifiers for released when another window gets the keyboard,
+    /// because their release goes there.
+    pub(super) fn release_modifiers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !window.is_window_active() {
-            self.follow_passing(Modifiers::none(), cx);
+            self.follow_modifiers(Modifiers::none(), cx);
         }
     }
 

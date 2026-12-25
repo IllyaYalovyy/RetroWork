@@ -203,12 +203,12 @@ pub(super) fn contribute(
         }),
     )?;
     cx.menu_item(
-        MenuId::literal(retrowork_projects::MENU_RUN),
+        MenuId::literal(super::MENU),
         "attach-to-process",
         "Attach to Process…",
         command,
         None,
-        17,
+        3,
     )
 }
 

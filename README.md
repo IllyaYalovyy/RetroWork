@@ -27,11 +27,12 @@ panes, and Reset Layout (Ctrl+0) restores what the profile in use had at first. 
 back after a restart. Tab rows that do not fit scroll with the mouse wheel.
 
 The selector at the right end of the toolbar chooses a **profile**, the panels
-and buttons for one kind of work: *Editing*, *Debug*, *Git* or *Search*. *Debug*
-comes by itself with a debug session, with the values beside the text and the
-step buttons on the toolbar, and goes away with it. Each profile keeps what you
-change while it is in use. **View > New Profile** makes your own from what is on
-screen. A right-click on the toolbar shows and hides its groups of buttons.
+and buttons for one kind of work: *Editing*, *Debug*, *Git* or *Search*.
+*Debug* comes by itself with a debug session, with the values beside the text
+and the step buttons on the toolbar, and goes away with it. Each profile keeps
+what you change while it is in use. **View > Profile > New Profile** makes
+your own from what is on screen. A right-click on the toolbar shows and hides
+its groups of buttons.
 
 Split Right (Ctrl+Alt+Shift+V) and Split Down (Ctrl+Alt+Shift+D), in the View
 menu and in a document tab's context menu, show the document in a second
@@ -119,8 +120,9 @@ sudo dnf install gcc ninja-build acl pkgconf-pkg-config libxcb-devel libxkbcommo
    test output. Open compiler diagnostics through Problems and use **Run >
    Rerun Tests** after repairing a failure.
 4. Select a Cargo binary or example, click beside a source line's number and
-   choose **Run > Debug**. Check for the verified breakpoint and execution
-   line when the program stops. Use **Shift+F2** to end the debug session.
+   choose **Debug > Start Debugging** (`Ctrl+F5`). Check for the verified
+   breakpoint and execution line when the program stops. Use **Shift+F2** to
+   end the debug session.
 5. Use **Ctrl+Shift+F** to search project text. Open the file from a matching
    line. In a Git worktree, use **Ctrl+Alt+G** and click a changed file to
    review it. Check the files for the commit in Changes, enter a message and
@@ -212,14 +214,14 @@ Output shows failures and any missing-tool instructions.
 
 ## Git status and change review
 
-View > Git Changes (Ctrl+Alt+G) lists the changed files of each worktree. A
+Git > Git Changes (Ctrl+Alt+G) lists the changed files of each worktree. A
 checked file goes into the next commit, and a dash means that only a part of
 it does. A click or Space changes that, for one file or for the whole
 worktree. A click on a file shows it in the review, and the arrow keys take
 the review along from file to file. The branch or detached commit of the
 active project is in the status bar.
 
-View > Review Changes (Ctrl+Alt+E), its toolbar button or a click on a file in
+Git > Review Changes (Ctrl+Alt+E), its toolbar button or a click on a file in
 Changes opens the review. It shows all changed files of a worktree in
 one tab, with the old text beside the working file. The working side is the
 file itself in its ordinary editor. Type in it, and the changes follow at
@@ -243,7 +245,7 @@ tab, and Go to Definition stays in the review when the review shows the file.
 | Go through the commits of a branch one by one | Ctrl+Alt+N, Ctrl+Alt+Shift+N |
 | Show the texts in one column, or all unchanged lines | The other toolbar buttons |
 
-The View menu has these commands too while a review is in front. With lines
+The Git menu has these commands too while a review is in front. With lines
 selected, Ctrl+Alt+A and Ctrl+Alt+R act on those lines only.
 An undone change is an edit, so Ctrl+Z brings it back. Staging saves the file
 first, exactly as it is. Discarding a new file deletes it and asks before.
@@ -312,7 +314,7 @@ To review a whole branch, choose the main branch in the list of the toolbar.
 The review then has everything that changed since your branch left it: its
 commits, what is staged or saved, and what you just typed. It starts that way
 when nothing is left to commit. **Another branch or commit…** in that list, or
-View > Compare With…, finds any branch, tag or commit by its name, id or
+Git > Compare With…, finds any branch, tag or commit by its name, id or
 message. It also takes a revision such as `HEAD~3`. The review remembers your
 choice for each branch.
 
@@ -342,7 +344,7 @@ from the checked files with your configured identity, hooks and signing.
 Failures appear in Output and keep the message for another try. Amend adds the
 checked files to the last commit and replaces its message.
 
-View > Git Blame (Ctrl+Alt+H) opens a pane on the right that tells who last
+Git > Git Blame (Ctrl+Alt+H) opens a pane on the right that tells who last
 changed the line of the caret, when, and in which commit, with its message.
 While it is open it follows the caret, also in unsaved text. The button beside
 its tab copies the id of the commit.
@@ -623,19 +625,20 @@ Only one project task runs at a time and **Stop** cancels it.
 ### Debug Rust
 
 Open a Cargo project and choose a binary or example, or choose a named run
-configuration. **Run > Debug** uses the same workspace save confirmation as
-Build, Run and Test. Cargo builds the target with debug information and the
-adapter launches the resulting executable with the selected arguments,
-environment and working directory.
+configuration. **Debug > Start Debugging** (`Ctrl+F5`) uses the same workspace
+save confirmation as Build, Run and Test. Cargo builds the target with debug
+information and the adapter launches the resulting executable with the
+selected arguments, environment and working directory.
 
-Select a case in **Test Results** and choose **Run > Debug Test** or the
+Select a case in **Test Results** and choose **Debug > Debug Test** or the
 case's **Debug Test** context action. With the caret inside a test function,
-choose **Run > Debug Test at Cursor**. The cursor action needs rust-analyzer
-to identify the test and target. Cargo builds that target with debug
-information and supplies the harness path. The debugger runs only the
-selected case, including an ignored case. This uses Rust's standard unit
-and integration test harness with an executable that can run locally. Documentation tests, custom harnesses and
-whole test modules are outside this workflow.
+choose **Debug > Debug Test at Cursor** (`Ctrl+Shift+F5`). The cursor action
+needs rust-analyzer to identify the test and target. Cargo builds that target
+with debug information and supplies the harness path. The debugger runs only
+the selected case, including an ignored case. This uses Rust's standard unit
+and integration test harness with an executable that can run locally.
+Documentation tests, custom harnesses and whole test modules are outside this
+workflow.
 
 Click a line number or left of it, or press **F9**, to toggle a breakpoint.
 It is a red disc, and hollow when the debugger cannot use it. An arrow and a
@@ -662,7 +665,7 @@ configuration. The real-session tests use GDB 18.1. This workflow supports
 one local session at a time. Remote launch and an interactive program
 terminal are outside this workflow.
 
-On Linux with GDB selected, choose **Run > Attach to Process**. Type part of
+On Linux with GDB selected, choose **Debug > Attach to Process**. Type part of
 a process name or PID to filter the list for your account. Select a row
 and press Enter in the filter to attach. The process pauses when GDB attaches.
 **Debug > Detach** or **Shift+F2** disconnects and lets it continue.
@@ -759,9 +762,8 @@ if you try it. A command
 with choices, such as a build configuration or a recent project, has one entry
 for each choice, and so does each other set of arguments a control or shortcut
 runs a command with. `Escape` or a click outside closes the palette and gives the
-keyboard back. Only registered commands are listed: the editor's own keys,
-such as undo and select all, are not. A command without an availability rule is
-listed as ready and says why it did nothing, as from its menu.
+keyboard back. A command without an availability rule is listed as ready and says
+why it did nothing, as from its menu.
 
 Before you type, the palette lists the commands you pinned, then the ones you
 ran from it last. Three keys, also buttons on the highlighted row, change the
@@ -773,22 +775,28 @@ survive a restart. Settings change the rest: `palette.width` and
 `palette.recent-commands` (how many recent ones, `0` for none) and
 `palette.unavailable-commands` (`false` leaves out what cannot run now).
 
+`Alt` with a letter opens a menu; hold `Alt` to see the letters underlined in the
+titles. `Up` and `Down` go through its items, `Left` and `Right` to the menus
+beside it or into a submenu, and `Enter` runs the item. Commands that have no
+meaning now, such as the steps of the debugger without a session, are left out.
+The others stay in their place, and a tooltip tells why one cannot run.
+
 Right-click for the actions that apply where you click. A node in Projects
 offers Open (for files and targets with a source), Build, Run, Test and Close
 Project; a test in *Test Results* offers Rerun Tests and Rerun Failed Tests; a
 row of *Language Servers* offers Restart Language Server, which restarts only
 that server; the editor offers Cut, Copy and Paste, the Code menu's commands
-and the Go menu's except Back and Forward. The right-click first selects the node or row under the
-pointer, and in the editor moves the cursor to the clicked place. A right-click
-inside a selection keeps the selection for Cut and Copy, while the Go and Code
-commands still act on the word you clicked. Cut and Copy are disabled while
-nothing is selected. Items that cannot run are shown disabled; hovering
-does not explain why, but the same command in the main menu does. The `Menu`
-key or `Shift+F10` opens the menu of the editor while it has the keyboard, and
-otherwise of the node or row selected in the tree or list you clicked last.
-`Escape` or a click outside closes a menu without running anything. Run keeps
-running the target of the active run configuration when one is chosen. Log
-tables have no context menu.
+and the Go menu's except Back and Forward. The right-click first selects the
+node or row under the pointer, and in the editor moves the cursor to the
+clicked place. A right-click inside a selection keeps the selection for Cut
+and Copy, while the Go and Code commands still act on the word you clicked.
+Cut and Copy are disabled while nothing is selected. Items that cannot run are
+shown disabled, with the reason beside them. The `Menu` key or `Shift+F10`
+opens the menu of the editor while it has the keyboard, and otherwise of the
+node or row selected in the tree or list you clicked last. `Escape` or a click
+outside closes a menu without running anything. Run keeps running the target
+of the active run configuration when one is chosen. Log tables have no context
+menu.
 
 File > Settings… (`Ctrl+Alt+P`) lists every setting with its value in effect,
 where it came from (default, user file or project file) and what it does; type
@@ -856,19 +864,20 @@ selected test, suite or the whole run, and Rerun Failed Tests
 (`Ctrl+Shift+F6`) the failures, in the same package and with the same
 arguments and run configuration.
 
-**Run > Run at Cursor** and **Test at Cursor** use rust-analyzer to run
-the innermost test function, test module or `main` containing the caret.
-Open the file's Cargo project first. The cursor commands use that project's
-active build configuration and the target identified by rust-analyzer. Tests
-and the program's exit status appear in *Test Results*. The test harness
-captures test prints and panic diagnostics to keep parallel result lines
-intact. Program output stays in *Build Output*. Disabled menu items explain
-when analysis is unavailable or the caret has no supported runnable. Module launches use the module path
-reported by rust-analyzer. RetroWork lists tests in the resolved Cargo package
-and target, then runs the module's fully qualified test names in bounded
-batches of exact matches. A module listing is bounded to 20,000 test names
-and 2 MiB of name text. A program exit leaves the previous test run
-available to Rerun Tests and Rerun Failed Tests.
+**Run > Run at Cursor** (`Ctrl+Shift+F10`) and **Test at Cursor** use
+rust-analyzer to run the innermost test function, test module or `main`
+containing the caret. Open the file's Cargo project first. The cursor commands
+use that project's active build configuration and the target identified by
+rust-analyzer. Tests and the program's exit status appear in *Test Results*.
+The test harness captures test prints and panic diagnostics to keep parallel
+result lines intact. Program output stays in *Build Output*. Disabled menu
+items explain when analysis is unavailable or the caret has no supported
+runnable. Module launches use the module path reported by rust-analyzer.
+RetroWork lists tests in the resolved Cargo package and target, then runs the
+module's fully qualified test names in bounded batches of exact matches. A
+module listing is bounded to 20,000 test names and 2 MiB of name text. A
+program exit leaves the previous test run available to Rerun Tests and Rerun
+Failed Tests.
 
 **Run > Rerun Last** (`Ctrl+F6`) shows the original project, scope and
 configuration before you confirm, including test names selected in Test
@@ -1230,7 +1239,7 @@ such as `2/7`. Replace adds a replacement field with Replace, which replaces
 the current match and moves on, and Replace All, which is one undo step; a
 regular expression's replacement may use `$1`. Escape or the close button hides
 the bar and returns the keyboard to the editor. Replace is offered only for
-editable sources; a read-only file can be searched. **Edit → Go to Line**
+editable sources; a read-only file can be searched. **Go → Go to Line**
 (**Ctrl+G**) takes `line` or `line:column`, counted from 1, and refuses values
 outside the document with a message in the bar. Limits: a search covers the
 active document only, the bar remembers one query per document, matches of
@@ -1238,9 +1247,10 @@ whole-word and regular-expression searches are selected one at a time rather
 than highlighted, and Replace and Replace All refuse a result larger than 4 MiB; see [docs/status.md](docs/status.md). In a log, **Ctrl+F**
 still moves to the filter field.
 
-The Edit menu also has line commands, with the shortcuts of NetBeans, that act on
-the cursor line or on every selected line (a selection that ends at the start of
-a line leaves that line out). Each is one edit, so one **Ctrl+Z** reverts it:
+The Edit menu has Undo, Redo, Cut, Copy, Paste and Select All, and line
+commands, with the shortcuts of NetBeans, that act on the cursor line or on
+every selected line (a selection that ends at the start of a line leaves that
+line out). Each is one edit, so one **Ctrl+Z** reverts it:
 
 | Command | Shortcut |
 | --- | --- |

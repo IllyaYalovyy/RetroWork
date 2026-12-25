@@ -1,17 +1,21 @@
 //! Workbench layout and chrome.
 
-use std::{collections::HashSet, ffi::OsStr, path::Path};
+use std::{ffi::OsStr, path::Path};
 
 use super::*;
 use gpui::component::{
     ActiveTheme as _, Disableable as _, ElementExt as _, Size,
     button::{Button, ButtonVariants as _},
-    menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
+    menu::DropdownMenu as _,
     progress::Progress,
-    scroll::Scrollbar,
     spinner::Spinner,
 };
-use gpui::{ModifiersChangedEvent, assets::IconName, component::Icon};
+use gpui::{
+    ModifiersChangedEvent,
+    assets::IconName,
+    base::actions::{SelectLeft, SelectRight},
+    component::Icon,
+};
 use retrowork_platform::{Choice, Severity};
 mod carry;
 mod components;
@@ -35,28 +39,6 @@ pub(super) use toolbar::icon_named;
 
 /// How strongly a button is drawn whose command cannot run now.
 pub(super) const DISABLED: f32 = 0.4;
-
-/// Keeps the first occurrence of each choice id and gives duplicates numbered
-/// suffixes that cannot take a later choice's original id.
-fn choice_ids(choices: &[Choice]) -> Vec<String> {
-    let reserved: HashSet<_> = choices.iter().map(|choice| choice.id.as_str()).collect();
-    let mut seen = HashSet::new();
-    let mut suffixes = 1_usize..;
-    choices
-        .iter()
-        .map(|choice| {
-            let id = choice.id.as_str();
-            if seen.insert(id) {
-                return id.to_owned();
-            }
-            suffixes
-                .by_ref()
-                .map(|suffix| format!("{id}#{suffix}"))
-                .find(|candidate| !reserved.contains(candidate.as_str()))
-                .expect("there are fewer choice ids than suffixes")
-        })
-        .collect()
-}
 
 /// For each tab, given its title and file, the fewest last folders of its file
 /// that no other tab of the same title shares, such as `app/src`. `None` for
@@ -93,426 +75,7 @@ fn distinguishing_folders(tabs: &[(&str, Option<&Path>)]) -> Vec<Option<String>>
         .collect()
 }
 
-/// Width of the column before the titles of a menu, for its check marks.
-const MENU_CHECK_WIDTH: f32 = 22.;
-
-/// What one clickable row of an open menu shows and runs.
-struct MenuRow {
-    element_id: String,
-    /// The contributed control recorded as operated when the row is clicked.
-    control: String,
-    title: String,
-    /// Whether what it switches is on, or the choice is the one in effect.
-    checked: bool,
-    /// The shortcut shown at the right; empty for none.
-    chord: String,
-    command: CommandId,
-    args: Option<Value>,
-    /// Why the command cannot run now, if it cannot.
-    disabled: Option<String>,
-}
-
 impl Workbench {
-    fn render_menu_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let contributions = self.platform.contributions();
-        let menus: Vec<(MenuId, String)> = contributions
-            .menus()
-            .into_iter()
-            .filter(|menu| menu.in_bar && !contributions.menu_items(&menu.id).is_empty())
-            .map(|menu| (menu.id.clone(), menu.title.clone()))
-            .collect();
-        div()
-            .h(px(MENU_BAR_HEIGHT))
-            .flex_none()
-            .flex()
-            .items_center()
-            .px_1()
-            .border_b_1()
-            .border_color(border_light())
-            .capture_any_mouse_down(cx.listener(Self::remember_menu_focus))
-            .children(menus.into_iter().map(|(id, title)| {
-                let open = self.open_menu.as_ref() == Some(&id);
-                let element_id = format!("menu.{id}");
-                div()
-                    .id(eid(element_id.clone()))
-                    .relative()
-                    .h_full()
-                    .px_2()
-                    .flex()
-                    .items_center()
-                    .map(|this| {
-                        if open {
-                            this.bg(selection()).text_color(selection_text())
-                        } else {
-                            this.hover(|style| style.bg(hover()))
-                        }
-                    })
-                    .on_click(cx.listener({
-                        let id = id.clone();
-                        move |this, _: &ClickEvent, _, cx| {
-                            this.open_menu =
-                                (this.open_menu.as_ref() != Some(&id)).then(|| id.clone());
-                            this.menu_from_status = None;
-                            cx.notify();
-                        }
-                    }))
-                    .on_hover(cx.listener({
-                        let id = id.clone();
-                        move |this, hovered: &bool, _, cx| {
-                            // With a menu open, moving along the bar switches menus.
-                            if *hovered
-                                && this.menu_from_status.is_none()
-                                && this.open_menu.as_ref().is_some_and(|open| open != &id)
-                            {
-                                this.open_menu = Some(id.clone());
-                                cx.notify();
-                            }
-                        }
-                    }))
-                    .child(title.clone())
-                    .child(
-                        Probe::new(element_id, Role::Menu, title)
-                            .selected(open)
-                            .element(&self.frame),
-                    )
-            }))
-    }
-
-    /// Reports whether a menu action can run, including Exit during the shutdown wait.
-    fn menu_disabled_reason(&self, command: &CommandId, args: Option<&Value>) -> Option<String> {
-        if self.can_repeat_quit(command) {
-            return None;
-        }
-        self.platform.command_disabled_reason(command, args)
-    }
-
-    /// The open menu's popup over a backdrop that swallows outside clicks. A
-    /// menu that is taller than the window scrolls.
-    fn render_open_menu(
-        &self,
-        left: f32,
-        scope: Scope,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<impl IntoElement> {
-        let menu = self.open_menu.clone()?;
-        let height = window.viewport_size().height - px(MENU_BAR_HEIGHT + STATUS_BAR_HEIGHT);
-        let scroll = window.use_keyed_state(eid(format!("menu.{menu}.scroll")), cx, |_, _| {
-            ScrollHandle::new()
-        });
-        let scroll = scroll.read(cx).clone();
-        let contributions = self.platform.contributions();
-        let mut rows = Vec::new();
-        for item in contributions.menu_items(&menu) {
-            let element_id = format!("menu.{menu}.{}", item.id);
-            let chord = self
-                .keymap
-                .chord(scope, &item.command, item.args.as_ref())
-                .map(|chord| chord.display())
-                .unwrap_or_default();
-            let (command, args) = (item.command.clone(), item.args.clone());
-            let disabled = self.menu_disabled_reason(&command, args.as_ref());
-            if disabled.is_some() && self.platform.command_hidden_when_unavailable(&command) {
-                continue;
-            }
-            let Some(choices) = self.platform.command_choices(&command) else {
-                rows.push(self.menu_row(
-                    MenuRow {
-                        element_id: element_id.clone(),
-                        control: element_id,
-                        title: item.title.clone(),
-                        checked: self.platform.command_checked(&command) == Some(true),
-                        chord,
-                        command,
-                        args,
-                        disabled,
-                    },
-                    cx,
-                ));
-                continue;
-            };
-            if self.platform.command_choices_in_submenu(&command) {
-                rows.push(self.render_submenu(
-                    element_id,
-                    &item.title,
-                    command,
-                    choices,
-                    disabled.is_some(),
-                    cx,
-                ));
-                continue;
-            }
-            // A choosing command lists its choices under its title; the
-            // selected one is marked.
-            let current = (choices.iter().find(|choice| choice.selected))
-                .map(|choice| choice.label.clone())
-                .unwrap_or_default();
-            rows.push(
-                div()
-                    .relative()
-                    .h(px(22.))
-                    .pl(px(MENU_CHECK_WIDTH))
-                    .pr_3()
-                    .flex()
-                    .items_center()
-                    .text_color(text_muted())
-                    .child(item.title.clone())
-                    .child(
-                        Probe::new(element_id.clone(), Role::MenuItem, item.title.clone())
-                            .value(current)
-                            .disabled_reason(disabled.clone())
-                            .element(&self.frame),
-                    )
-                    .into_any_element(),
-            );
-            for (id, choice) in choice_ids(&choices).into_iter().zip(choices) {
-                rows.push(
-                    self.menu_row(
-                        MenuRow {
-                            element_id: format!("{element_id}.{id}"),
-                            control: element_id.clone(),
-                            title: choice.label,
-                            checked: choice.selected,
-                            chord: self
-                                .keymap
-                                .chord(scope, &command, Some(&choice.args))
-                                .map(|chord| chord.display())
-                                .unwrap_or_default(),
-                            command: command.clone(),
-                            args: Some(choice.args),
-                            disabled: disabled.clone(),
-                        },
-                        cx,
-                    ),
-                );
-            }
-        }
-        Some(
-            div()
-                .id("menu-backdrop")
-                .absolute()
-                .top(px(if self.menu_from_status.is_some() {
-                    0.
-                } else {
-                    MENU_BAR_HEIGHT
-                }))
-                .left_0()
-                .right_0()
-                .bottom_0()
-                .occlude()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _: &MouseDownEvent, window, cx| {
-                        this.open_menu = None;
-                        if let Some(previous) = this.focus_before_menu.take() {
-                            previous.focus(window, cx);
-                        }
-                        cx.notify();
-                    }),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .left(px(left))
-                        .map(|popup| {
-                            if self.menu_from_status.is_some() {
-                                popup.bottom(px(STATUS_BAR_HEIGHT))
-                            } else {
-                                popup.top_0()
-                            }
-                        })
-                        .min_w(px(230.))
-                        .bg(surface())
-                        .border_1()
-                        .border_color(border())
-                        .shadow_md()
-                        .child(
-                            div()
-                                .id("menu-items")
-                                .max_h(height)
-                                .py_1()
-                                .overflow_y_scroll()
-                                .track_scroll(&scroll)
-                                .children(rows),
-                        )
-                        .child(Scrollbar::vertical(&scroll)),
-                ),
-        )
-    }
-
-    /// One clickable row of an open menu. Clicking it records its control as
-    /// operated and runs its command with its arguments.
-    fn menu_row(&self, row: MenuRow, cx: &mut Context<Self>) -> AnyElement {
-        let MenuRow {
-            element_id,
-            control,
-            title,
-            checked,
-            chord,
-            command,
-            args,
-            disabled,
-        } = row;
-        let mut probe = Probe::new(&element_id, Role::MenuItem, &title)
-            .selected(checked)
-            .disabled_reason(disabled.clone());
-        if !chord.is_empty() {
-            probe = probe.value(&chord);
-        }
-        div()
-            .id(eid(element_id))
-            .relative()
-            .h(px(24.))
-            .pr_3()
-            .flex()
-            .items_center()
-            .hover(|style| style.bg(selection()).text_color(selection_text()))
-            // The backdrop closes the menu on mouse down; an item must
-            // survive until its click completes.
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                if this.menu_disabled_reason(&command, args.as_ref()).is_some() {
-                    this.open_menu = None;
-                    if let Some(previous) = this.focus_before_menu.take() {
-                        previous.focus(window, cx);
-                    }
-                    cx.notify();
-                    return;
-                }
-                this.activated(&control);
-                this.execute(&command, args.as_ref(), window, cx);
-            }))
-            .when_some(disabled.clone(), |style, reason| {
-                style
-                    .text_color(text_muted())
-                    .tooltip(move |window, cx| Tooltip::new(reason.clone()).build(window, cx))
-            })
-            .child(
-                div()
-                    .flex_none()
-                    .w(px(MENU_CHECK_WIDTH))
-                    .flex()
-                    .justify_center()
-                    .children(checked.then(|| Icon::new(IconName::Check).size(px(12.)))),
-            )
-            .child(div().flex_1().child(title))
-            .child(div().pl_6().text_color(text_muted()).child(chord))
-            .child(probe.element(&self.frame))
-            .into_any_element()
-    }
-
-    /// Adds the choices of `command` to a menu of the component library. Picking
-    /// one records `control` as operated and runs the command with it.
-    fn choice_items(
-        &self,
-        control: String,
-        command: CommandId,
-        choices: Vec<Choice>,
-        cx: &mut Context<Self>,
-    ) -> impl Fn(PopupMenu) -> PopupMenu + use<> {
-        let owner = cx.weak_entity();
-        let frame = Rc::clone(&self.frame);
-        move |menu| {
-            (choices.iter().zip(choice_ids(&choices))).fold(menu, |menu, (choice, id)| {
-                let id = format!("{control}.{id}");
-                let label = choice.label.clone();
-                let unavailable = choice.unavailable.clone();
-                let frame = Rc::clone(&frame);
-                let (owner, command, args) = (owner.clone(), command.clone(), choice.args.clone());
-                let control = control.clone();
-                let selected = choice.selected;
-                menu.item(
-                    PopupMenuItem::element(move |_, _| {
-                        let row = div().flex().items_center().gap_1();
-                        let mut probe = Probe::new(id.clone(), Role::MenuItem, label.clone())
-                            .selected(selected);
-                        let Some(reason) = unavailable.clone() else {
-                            return div()
-                                .relative()
-                                .child(row.child(label.clone()))
-                                .child(probe.element(&frame));
-                        };
-                        probe = probe.value(reason.clone());
-                        div()
-                            .relative()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                row.child(Icon::new(IconName::TriangleAlert).size(px(14.)))
-                                    .child(label.clone()),
-                            )
-                            .child(div().text_xs().text_color(text_muted()).child(reason))
-                            .child(probe.element(&frame))
-                    })
-                    .checked(selected)
-                    .on_click(move |_, window, cx| {
-                        let _ = owner.update(cx, |this, cx| {
-                            this.activated(&control);
-                            // A submenu goes away with its menu, too early to
-                            // give the keyboard back itself.
-                            if let Some(previous) = (this.focus_before_menu.as_ref())
-                                .filter(|_| this.open_menu.is_some())
-                            {
-                                previous.focus(window, cx);
-                            }
-                            this.execute(&command, Some(&args), window, cx);
-                        });
-                    }),
-                )
-            })
-        }
-    }
-
-    /// The row of an open menu for a choosing command whose choices open beside
-    /// it. The submenu scrolls when the window is too low for it.
-    fn render_submenu(
-        &self,
-        element_id: String,
-        title: &str,
-        command: CommandId,
-        choices: Vec<Choice>,
-        disabled: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let current = (choices.iter().find(|choice| choice.selected))
-            .map(|choice| choice.label.clone())
-            .unwrap_or_default();
-        let items = self.choice_items(element_id.clone(), command, choices, cx);
-        let row = Button::new(eid(element_id.clone()))
-            .ghost()
-            .w_full()
-            .h(px(24.))
-            .pl(px(MENU_CHECK_WIDTH))
-            .pr_3()
-            .rounded(px(0.))
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .justify_between()
-                    .text_size(px(FONT_SIZE))
-                    .child(title.to_owned())
-                    .child("▸"),
-            )
-            .disabled(disabled)
-            .dropdown_menu_with_anchor(gpui::Anchor::LeftCenter, move |menu, window, _| {
-                let height = window.viewport_size().height - px(CHROME_HEIGHT);
-                items(menu.scrollable(true).max_h(height))
-            });
-        div()
-            .relative()
-            .h(px(24.))
-            // The backdrop closes the menu on mouse down.
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(row)
-            .child(
-                Probe::new(element_id, Role::MenuItem, title)
-                    .value(current)
-                    .element(&self.frame),
-            )
-            .into_any_element()
-    }
-
     /// A tab titled `title`. `detail`, such as the folder that tells two files
     /// of the same name apart, is shown after the title and is the value of its
     /// semantic node. A `selected` tab that is not `emphasized` is in front of
@@ -669,19 +232,6 @@ impl Workbench {
             .child(Probe::new(format!("{prefix}.empty"), Role::Text, text).element(&self.frame))
             .into_any_element()
     }
-
-    /// Captures the menu's source context before mouse-down can move focus.
-    fn remember_menu_focus(
-        &mut self,
-        _: &MouseDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.open_menu.is_none() {
-            self.focus_before_menu = window.focused(cx);
-            self.menu_scope = Scope::focused(window);
-        }
-    }
 }
 
 /// How wide a tooltip can be before its text continues on another line.
@@ -772,25 +322,15 @@ impl Render for Workbench {
         use_theme(cx);
         self.report_focused_text(window, cx);
         self.follow_message(cx);
-        // The popup is placed at its title or status label, whose position the
-        // previous frame recorded.
-        let menu_left = {
+        self.refresh_menu(window, cx);
+        {
             let mut frame = self.frame.borrow_mut();
-            let left = self.open_menu.as_ref().and_then(|menu| {
-                let id = (self.menu_from_status.clone()).unwrap_or_else(|| format!("menu.{menu}"));
-                frame
-                    .nodes
-                    .iter()
-                    .find(|node| node.id == id)
-                    .map(|node| node.bounds.x)
-            });
             frame.frame += 1;
             frame.nodes.clear();
             frame.trace_seq = self.platform.shell().trace().last_seq();
             frame.marker = None;
             frame.expected.clear();
-            left.unwrap_or(0.)
-        };
+        }
 
         let shown = self.shown_docks();
         if shown != self.seen_docks {
@@ -834,8 +374,15 @@ impl Render for Workbench {
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::on_run_command))
             .on_action(cx.listener(Self::on_show_context_menu))
+            .on_action(cx.listener(Self::on_open_menu))
+            .on_action(cx.listener(|this, _: &SelectLeft, window, cx| {
+                this.step_menu(false, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SelectRight, window, cx| {
+                this.step_menu(true, window, cx);
+            }))
             .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _, cx| {
-                this.follow_passing(event.modifiers, cx);
+                this.follow_modifiers(event.modifiers, cx);
             }))
             // Record every pointer press the window receives, before any
             // element handles it and regardless of what is under the pointer,
@@ -865,15 +412,6 @@ impl Render for Workbench {
                 .absolute()
                 .size_0(),
             )
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape" && this.open_menu.take().is_some() {
-                    if let Some(previous) = this.focus_before_menu.take() {
-                        previous.focus(window, cx);
-                    }
-                    cx.stop_propagation();
-                    cx.notify();
-                }
-            }))
             .relative()
             .size_full()
             .flex()
@@ -885,8 +423,7 @@ impl Render for Workbench {
             .child(self.render_toolbar(cx))
             .child(dock_area)
             .child(self.render_status_bar(cx))
-            .children(self.render_open_menu(menu_left, self.menu_scope, window, cx))
-            .children(self.render_context_menu())
+            .children(self.render_menu())
             .children(self.render_source_choices(window, cx))
             .children(self.render_passing())
             .when(self.automation_enabled, |element| {

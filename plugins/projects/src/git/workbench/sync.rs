@@ -7,7 +7,6 @@ use retrowork_platform::{FocusTarget, InputAction, InputModel};
 use super::*;
 use crate::git::mutation;
 
-const MENU: &str = "git";
 const OUTPUT: &str = "git.output";
 const SWITCH: &str = "git.switch-branch";
 const NEW: &str = "git.new-branch";
@@ -203,18 +202,19 @@ enum Operation {
 }
 
 impl Operation {
-    const ALL: [(Self, &'static str, &'static str); 11] = [
-        (Self::Switch, "switch-branch", "Switch Branch…"),
-        (Self::New, "new-branch", "New Branch…"),
-        (Self::Fetch, "fetch", "Fetch"),
-        (Self::Pull, "pull", "Pull"),
-        (Self::Push, "push", "Push"),
-        (Self::Abort, "abort", "Abort"),
-        (Self::Continue, "continue", "Continue"),
-        (Self::Stash, "stash", "Stash"),
-        (Self::Pop, "pop", "Pop"),
-        (Self::Cancel, "cancel", "Cancel Git Task"),
-        (Self::Output, "output", "Git Output"),
+    /// Every operation with its name, its title and its place in the Git menu.
+    const ALL: [(Self, &'static str, &'static str, i32); 11] = [
+        (Self::Fetch, "fetch", "Fetch", 200),
+        (Self::Pull, "pull", "Pull", 201),
+        (Self::Push, "push", "Push", 202),
+        (Self::Switch, "switch-branch", "Switch Branch…", 300),
+        (Self::New, "new-branch", "New Branch…", 301),
+        (Self::Stash, "stash", "Stash", 400),
+        (Self::Pop, "pop", "Pop", 401),
+        (Self::Continue, "continue", "Continue", 500),
+        (Self::Abort, "abort", "Abort", 501),
+        (Self::Cancel, "cancel", "Cancel Git Task", 502),
+        (Self::Output, "output", "Git Output", 600),
     ];
 
     fn writes_files(self) -> bool {
@@ -384,12 +384,12 @@ impl Git {
         self: &Rc<Self>,
         cx: &mut ActivationContext<'_>,
     ) -> Result<(), ActivationError> {
-        cx.menu(MenuId::literal(MENU), "Git", 170)?;
+        cx.menu(MenuId::literal(MENU_GIT), "Git", 170)?;
         let git = self.clone();
-        cx.status_menu("status.git", 10, MenuId::literal(MENU), move |_| {
+        cx.status_menu("status.git", 10, MenuId::literal(MENU_GIT), move |_| {
             git.status_label()
         })?;
-        for (order, (operation, name, label)) in Operation::ALL.into_iter().enumerate() {
+        for (operation, name, label, order) in Operation::ALL {
             let id = CommandId::new(&format!("git.{name}")).expect("valid Git command");
             let git = self.clone();
             let available = self.clone();
@@ -401,8 +401,17 @@ impl Git {
                     .sync_available(operation)
                     .map_err(|error| error.to_string())
             });
-            cx.register_command(command)?;
-            cx.menu_item(MenuId::literal(MENU), name, label, id, None, order as i32)?;
+            // These have a meaning only while Git waits for them.
+            let waits = matches!(
+                operation,
+                Operation::Continue | Operation::Abort | Operation::Cancel
+            );
+            cx.register_command(if waits {
+                command.hide_when_unavailable()
+            } else {
+                command
+            })?;
+            cx.menu_item(MenuId::literal(MENU_GIT), name, label, id, None, order)?;
         }
         cx.key_binding("ctrl-alt-b", CommandId::literal("git.switch-branch"), None)?;
         self.contribute_commit(cx)?;
@@ -459,12 +468,12 @@ impl Git {
         });
         cx.register_command(command)?;
         cx.menu_item(
-            MenuId::literal(MENU),
+            MenuId::literal(MENU_GIT),
             "commit",
             "Commit…",
             CommandId::literal(COMMIT),
             None,
-            -1,
+            0,
         )?;
         cx.key_binding("ctrl-k", CommandId::literal(COMMIT), None)
     }

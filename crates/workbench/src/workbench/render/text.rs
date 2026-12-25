@@ -637,7 +637,7 @@ impl Workbench {
     /// Tells the platform whether a view's text has the keyboard. An open menu
     /// or dialog acts for what had it before.
     pub(in crate::workbench) fn report_focused_text(&mut self, window: &Window, cx: &App) {
-        if self.context_menu.is_some() || self.open_menu.is_some() || self.dialog_open {
+        if self.menu.is_some() || self.dialog_open {
             return;
         }
         let focused = (self.texts.iter()).find(|(_, text)| text.has_keyboard(window, cx));

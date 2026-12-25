@@ -337,7 +337,7 @@ impl ProjectWorkspace {
             "Recent Projects",
             CommandId::literal(COMMAND_OPEN_RECENT),
             None,
-            0,
+            11,
         )
     }
 }

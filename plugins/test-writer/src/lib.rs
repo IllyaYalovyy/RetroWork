@@ -77,8 +77,8 @@ impl Module for TestWriterModule {
         cx.command_keywords(&write, &["assistant", "ai", "claude", "unit", "generate"])?;
         cx.key_binding("ctrl-alt-w", write.clone(), None)?;
         let menu = MenuId::literal(MENU_CODE);
-        cx.menu_item(menu, "write-tests", TITLE, write.clone(), None, 20)?;
+        cx.menu_item(menu, "write-tests", TITLE, write.clone(), None, 110)?;
         let context = MenuContext::Editor;
-        cx.context_menu_item(context, "write-tests", TITLE, write, None, 220)
+        cx.context_menu_item(context, "write-tests", TITLE, write, None, 320)
     }
 }

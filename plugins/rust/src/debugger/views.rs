@@ -308,13 +308,15 @@ pub(super) fn contribute(
     debugger: &Rc<Debugger>,
 ) -> Result<(), ActivationError> {
     let breakpoint = Rc::new(RefCell::new(None));
-    for (order, (panel, id, item, title, location)) in [
+    // Keep the existing bottom dock tabs ahead of the debugger views.
+    for (view_order, (panel, id, item, title, location, menu_order)) in (70..).zip([
         (
             Panel::Stack,
             STACK,
             "stack",
             "Call Stack",
             ViewLocation::Bottom,
+            300,
         ),
         (
             Panel::Variables,
@@ -322,6 +324,7 @@ pub(super) fn contribute(
             "variables",
             "Variables",
             ViewLocation::Bottom,
+            301,
         ),
         (
             Panel::Watches,
@@ -329,6 +332,7 @@ pub(super) fn contribute(
             "watches",
             "Watches",
             ViewLocation::Bottom,
+            302,
         ),
         (
             Panel::Console,
@@ -336,6 +340,7 @@ pub(super) fn contribute(
             "console",
             "Debug Console",
             ViewLocation::Bottom,
+            303,
         ),
         (
             Panel::Breakpoint,
@@ -343,16 +348,11 @@ pub(super) fn contribute(
             "breakpoint-options",
             "Breakpoint Options…",
             ViewLocation::Dialog,
+            201,
         ),
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    ]) {
         let view = ViewId::literal(id);
         let command = CommandId::literal(id);
-        let menu_order = 40 + order as i32;
-        // Keep the existing bottom dock tabs ahead of the debugger views.
-        let view_order = 70 + order as i32;
         cx.view(
             view.clone(),
             title,

@@ -214,6 +214,10 @@ pub type CommandDescription = Rc<dyn Fn(&Shell, &ServiceAccess<'_>) -> String>;
 /// controls, so it must be cheap.
 pub type CommandChecked = Rc<dyn Fn(&Shell) -> bool>;
 
+/// Whether a command is about something that is open. Called while rendering
+/// menus, so it must be cheap.
+pub type CommandRelevance = Rc<dyn Fn(&Shell, &ServiceAccess<'_>) -> bool>;
+
 /// One command registration, including its execution and availability policy.
 pub struct CommandDefinition {
     pub(crate) id: CommandId,
@@ -223,10 +227,10 @@ pub struct CommandDefinition {
     pub(crate) choices: Option<CommandChoices>,
     pub(crate) description: Option<CommandDescription>,
     pub(crate) checked: Option<CommandChecked>,
-    pub(crate) choices_in_submenu: bool,
     pub(crate) choice_changers: Vec<CommandId>,
     pub(crate) requires_arguments: bool,
     pub(crate) hide_when_unavailable: bool,
+    pub(crate) relevance: Option<CommandRelevance>,
 }
 impl CommandDefinition {
     /// Defines a command that is available unless a predicate is added.
@@ -243,10 +247,10 @@ impl CommandDefinition {
             choices: None,
             description: None,
             checked: None,
-            choices_in_submenu: false,
             choice_changers: Vec::new(),
             requires_arguments: false,
             hide_when_unavailable: false,
+            relevance: None,
         }
     }
     /// Says that the command fails without arguments, so a control that
@@ -268,6 +272,15 @@ impl CommandDefinition {
         self.hide_when_unavailable = true;
         self
     }
+    /// Omits this command's menu items while `is_relevant` says that it is about
+    /// something that is not open, such as another kind of project.
+    pub fn relevant_when(
+        mut self,
+        is_relevant: impl Fn(&Shell, &ServiceAccess<'_>) -> bool + 'static,
+    ) -> Self {
+        self.relevance = Some(Rc::new(is_relevant));
+        self
+    }
     /// Makes the command a choice among values: toolbar buttons and menu
     /// items that run it show the values `list` returns, mark the selected
     /// one, and run the command with the arguments of the one picked.
@@ -276,12 +289,6 @@ impl CommandDefinition {
         list: impl Fn(&Shell, &ServiceAccess<'_>) -> Vec<Choice> + 'static,
     ) -> Self {
         self.choices = Some(Rc::new(list));
-        self
-    }
-    /// Makes menus open the choices in a submenu, for a list too long to show
-    /// among the other items of the menu.
-    pub fn choices_in_submenu(mut self) -> Self {
-        self.choices_in_submenu = true;
         self
     }
     /// Names a command that changes what can be chosen, such as one that edits
@@ -316,8 +323,8 @@ pub(crate) struct RegisteredCommand {
     pub(crate) availability: Option<CommandAvailability>,
     pub(crate) choices: Option<CommandChoices>,
     pub(crate) description: Option<CommandDescription>,
-    pub(crate) choices_in_submenu: bool,
     pub(crate) choice_changers: Vec<CommandId>,
     pub(crate) requires_arguments: bool,
     pub(crate) hide_when_unavailable: bool,
+    pub(crate) relevance: Option<CommandRelevance>,
 }

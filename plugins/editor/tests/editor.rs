@@ -2329,37 +2329,29 @@ fn font_and_indentation_follow_settings_and_indentation_files_as_they_change() {
 }
 
 #[test]
-fn the_edit_menu_offers_find_replace_and_go_to_line_by_keyboard() {
+fn the_edit_menu_starts_with_undo_and_the_clipboard() {
     let platform = platform();
     let contributions = platform.contributions();
-    let items: Vec<_> = contributions
-        .menu_items(&MenuId::literal(MENU_EDIT))
-        .iter()
-        .map(|item| (item.id.to_string(), item.command.to_string()))
+    let items: Vec<_> = (contributions.menu_items(&MenuId::literal(MENU_EDIT)).iter())
+        .map(|item| {
+            let key = item.key.as_ref().map_or("", |key| key.as_str());
+            (item.id.to_string(), key.to_owned())
+        })
         .collect();
+    let expected = [
+        ("undo", "ctrl-z"),
+        ("redo", "ctrl-y"),
+        ("cut", "ctrl-x"),
+        ("copy", "ctrl-c"),
+        ("paste", "ctrl-v"),
+        ("select-all", "ctrl-a"),
+        ("find", ""),
+        ("replace", ""),
+        ("toggle-comment", ""),
+    ];
     assert_eq!(
-        items,
-        [
-            ("find".to_owned(), COMMAND_FIND.to_owned()),
-            ("replace".to_owned(), COMMAND_REPLACE.to_owned()),
-            ("go-to-line".to_owned(), COMMAND_GO_TO_LINE.to_owned()),
-            (
-                "toggle-comment".to_owned(),
-                COMMAND_TOGGLE_COMMENT.to_owned()
-            ),
-            ("indent".to_owned(), COMMAND_INDENT.to_owned()),
-            ("outdent".to_owned(), COMMAND_OUTDENT.to_owned()),
-            (
-                "duplicate-line".to_owned(),
-                COMMAND_DUPLICATE_LINE.to_owned()
-            ),
-            ("move-line-up".to_owned(), COMMAND_MOVE_LINE_UP.to_owned()),
-            (
-                "move-line-down".to_owned(),
-                COMMAND_MOVE_LINE_DOWN.to_owned()
-            ),
-            ("delete-line".to_owned(), COMMAND_DELETE_LINE.to_owned()),
-        ]
+        items[..expected.len()],
+        expected.map(|(item, key)| (item.to_owned(), key.to_owned()))
     );
     let chords: Vec<_> = [COMMAND_FIND, COMMAND_REPLACE, COMMAND_GO_TO_LINE]
         .into_iter()
@@ -2432,7 +2424,7 @@ fn the_text_of_a_view_can_be_searched_and_copied_but_not_changed() {
     let refused = |platform: &Platform, id| {
         (platform.command_disabled_reason(&command(id), None)).unwrap_or_default()
     };
-    for (selected, copy) in [(false, "Select the text to cut or copy first"), (true, "")] {
+    for (selected, copy) in [(false, "Nothing is selected"), (true, "")] {
         let text = Some(FocusedText { selected });
         platform.shell_mut().set_focused_text(text);
         assert_eq!(refused(&platform, COMMAND_FIND), "");
@@ -2674,7 +2666,7 @@ fn the_editor_context_menu_offers_cut_copy_and_paste() {
 #[test]
 fn clipboard_commands_ask_the_front_end_and_copy_also_serves_read_only_sources() {
     use std::os::unix::fs::PermissionsExt as _;
-    const SELECT_FIRST: &str = "Select the text to cut or copy first";
+    const NOTHING_SELECTED: &str = "Nothing is selected";
     let directory = sources();
     let mut platform = platform();
     for (id, _, _) in CLIPBOARD_COMMANDS {
@@ -2689,7 +2681,7 @@ fn clipboard_commands_ask_the_front_end_and_copy_also_serves_read_only_sources()
         if line_command == LineCommand::Paste {
             assert_eq!(reason, None);
         } else {
-            assert_eq!(reason.as_deref(), Some(SELECT_FIRST), "{id}");
+            assert_eq!(reason.as_deref(), Some(NOTHING_SELECTED), "{id}");
             assert!(execute(&mut platform, id).is_err());
             assert_eq!(platform.shell_mut().take_line_command(), None);
         }
@@ -2710,7 +2702,7 @@ fn clipboard_commands_ask_the_front_end_and_copy_also_serves_read_only_sources()
         platform
             .command_disabled_reason(&command(COMMAND_COPY), None)
             .as_deref(),
-        Some(SELECT_FIRST)
+        Some(NOTHING_SELECTED)
     );
     platform.shell_mut().set_text_selected(read_only, true);
     for (id, line_command, read_only) in CLIPBOARD_COMMANDS {

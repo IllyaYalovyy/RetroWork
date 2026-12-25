@@ -23,7 +23,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         self.dialog_open = true;
-        self.open_menu = None;
+        self.leave_menus(window, cx);
         let owner = cx.weak_entity();
         let frame = self.frame.clone();
         self.platform
@@ -139,7 +139,7 @@ impl Workbench {
             return;
         }
         self.dialog_open = true;
-        self.open_menu = None;
+        self.leave_menus(window, cx);
         let owner = cx.weak_entity();
         let frame = self.frame.clone();
         self.platform

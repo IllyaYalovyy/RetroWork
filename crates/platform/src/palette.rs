@@ -190,7 +190,7 @@ impl Platform {
     /// Lists the palette entries for the supplied shortcuts. Of several for a
     /// command and arguments, the first is the one shown.
     pub fn palette_commands_with_bindings<'a>(
-        &self,
+        &'a self,
         bindings: impl IntoIterator<Item = (&'a CommandId, Option<&'a Value>, &'a KeyChord)>,
     ) -> Vec<PaletteCommand> {
         let contributions = self.contributions();
@@ -223,7 +223,11 @@ impl Platform {
         for item in contributions.toolbar() {
             listing.offer(&item.command, item.args.as_ref(), "Toolbar", &item.title);
         }
-        for (command, args, chord) in bindings {
+        // The text editor handles the keys that menu items name.
+        let menu_keys = (contributions.menus().into_iter())
+            .flat_map(|menu| contributions.menu_items(&menu.id))
+            .filter_map(|item| Some((&item.command, item.args.as_ref(), item.key.as_ref()?)));
+        for (command, args, chord) in bindings.into_iter().chain(menu_keys) {
             if let Some(spec) = contributions.command(command) {
                 listing.offer(command, args, "", &spec.title);
                 if let Some(entry) = listing

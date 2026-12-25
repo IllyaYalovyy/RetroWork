@@ -456,52 +456,66 @@ fn activate_navigation(
         0,
         Rc::new(navigation::SymbolsView(Rc::clone(&navigation))),
     )?;
+    // The place in the Go menu, what is asked for, and the ids and key of it.
     let commands = [
         (
+            200,
             Query::Definition,
             COMMAND_DEFINITION,
             "definition",
             Some("f12"),
         ),
-        (Query::Declaration, COMMAND_DECLARATION, "declaration", None),
         (
+            201,
+            Query::Declaration,
+            COMMAND_DECLARATION,
+            "declaration",
+            None,
+        ),
+        (
+            202,
             Query::TypeDefinition,
             COMMAND_TYPE_DEFINITION,
             "type-definition",
             None,
         ),
         (
+            203,
             Query::Implementations,
             COMMAND_IMPLEMENTATIONS,
             "implementations",
             None,
         ),
         (
-            Query::CallHierarchy,
-            COMMAND_CALL_HIERARCHY,
-            "call-hierarchy",
-            None,
-        ),
-        (
+            204,
             Query::References,
             COMMAND_REFERENCES,
             "references",
             Some("shift-f12"),
         ),
         (
-            Query::Symbols,
-            COMMAND_SYMBOLS,
-            "symbols",
-            Some("ctrl-shift-o"),
+            205,
+            Query::CallHierarchy,
+            COMMAND_CALL_HIERARCHY,
+            "call-hierarchy",
+            None,
         ),
         (
+            101,
             Query::WorkspaceSymbols,
             COMMAND_WORKSPACE_SYMBOLS,
             "workspace-symbols",
             Some("ctrl-t"),
         ),
+        (
+            102,
+            Query::Symbols,
+            COMMAND_SYMBOLS,
+            "symbols",
+            Some("ctrl-shift-o"),
+        ),
     ];
-    for (order, (query, id, item, key)) in commands.into_iter().enumerate() {
+    for (index, (order, query, id, item, key)) in commands.into_iter().enumerate() {
         let (searcher, checker) = (Rc::clone(&navigation), Rc::clone(&navigation));
         let title = query.title();
         cx.register_command(
@@ -516,7 +530,7 @@ fn activate_navigation(
             title,
             CommandId::literal(id),
             None,
-            order as i32,
+            order,
         )?;
         if matches!(
             query,
@@ -528,7 +542,7 @@ fn activate_navigation(
                 title,
                 CommandId::literal(id),
                 None,
-                CONTEXT_GO_ORDER + order as i32,
+                CONTEXT_GO_ORDER + index as i32,
             )?;
         }
         if let Some(key) = key {
@@ -558,7 +572,7 @@ fn activate_assist(
     )?;
     cx.view_on_demand(&ViewId::literal(VIEW_ASSIST))?;
     cx.menu(MenuId::literal(MENU_CODE), "Code", 160)?;
-    // The Documentation pane has the places in between.
+    // The Documentation pane has the places after Complete.
     let commands = [
         (
             0,
@@ -567,9 +581,9 @@ fn activate_assist(
             "complete",
             "ctrl-space",
         ),
-        (3, Action::Rename, COMMAND_RENAME, "rename", "f2"),
+        (100, Action::Rename, COMMAND_RENAME, "rename", "f2"),
         (
-            4,
+            101,
             Action::CodeActions,
             COMMAND_CODE_ACTIONS,
             "code-actions",
@@ -618,7 +632,7 @@ fn activate_assist(
         title,
         replace,
         None,
-        5,
+        103,
     )?;
     let organize = Action::OrganizeImports;
     let (runner, checker) = (Rc::clone(&assist), Rc::clone(&assist));
@@ -637,7 +651,7 @@ fn activate_assist(
         organize.title(),
         CommandId::literal(COMMAND_ORGANIZE_IMPORTS),
         None,
-        12,
+        102,
     )?;
     let (undoer, checker) = (Rc::clone(&assist), assist);
     cx.register_command(
@@ -654,7 +668,7 @@ fn activate_assist(
         "Undo Language Edit",
         CommandId::literal(COMMAND_UNDO_EDIT),
         None,
-        50,
+        300,
     )?;
     cx.context_menu_item(
         MenuContext::Editor,
@@ -662,7 +676,7 @@ fn activate_assist(
         "Undo Language Edit",
         CommandId::literal(COMMAND_UNDO_EDIT),
         None,
-        CONTEXT_CODE_ORDER + 50,
+        CONTEXT_CODE_ORDER + 150,
     )?;
     for (command, words) in [
         (COMMAND_COMPLETE, &["suggest"] as &[_]),

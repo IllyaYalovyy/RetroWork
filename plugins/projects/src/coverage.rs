@@ -3,6 +3,7 @@
 
 use std::{ops::Range, time::SystemTime};
 
+use retrowork_editor::MENU_GO;
 use retrowork_platform::{DocumentId, GutterMark, GutterShape, review::MeasuredLines};
 
 use super::{git::Git, *};
@@ -432,14 +433,14 @@ pub(super) fn contribute(
     cx.view_on_demand(&ViewId::literal(VIEW))?;
     for (order, id, title, key, forward) in [
         (
-            25,
+            310,
             NEXT_UNCOVERED,
             "Next Uncovered Line",
             "alt-shift-f8",
             true,
         ),
         (
-            26,
+            311,
             "projects.previous-uncovered-line",
             "Previous Uncovered Line",
             "alt-shift-f7",
@@ -474,7 +475,7 @@ pub(super) fn contribute(
             }),
         )?;
         cx.menu_item(
-            MenuId::literal(MENU_RUN),
+            MenuId::literal(MENU_GO),
             id.trim_start_matches("projects."),
             title,
             command.clone(),
@@ -514,6 +515,6 @@ pub(super) fn contribute(
         "Clear Coverage",
         clear,
         None,
-        27,
+        303,
     )
 }

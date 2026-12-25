@@ -343,6 +343,11 @@ pub(crate) fn can_copy(shell: &Shell) -> Result<LineCommand, String> {
     text_selected(shell).map(|()| LineCommand::Copy)
 }
 
+/// Select All works on the text of a view and on every loaded source.
+pub(crate) fn can_select_all(shell: &Shell) -> Result<LineCommand, String> {
+    can_search(shell).map(|()| LineCommand::SelectAll)
+}
+
 /// Whether some of the text that has the keyboard, or else of the active
 /// document, is selected.
 fn text_selected(shell: &Shell) -> Result<(), String> {
@@ -354,7 +359,7 @@ fn text_selected(shell: &Shell) -> Result<(), String> {
     if is_selected {
         Ok(())
     } else {
-        Err("Select the text to cut or copy first".into())
+        Err("Nothing is selected".into())
     }
 }
 

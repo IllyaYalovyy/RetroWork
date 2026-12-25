@@ -11,8 +11,8 @@ use retrowork_platform::{
     changes::{Staged, line_changes, take_changes},
     document_session::SourceEvent,
     review::{
-        Boxes, FileChange, ReviewBase, ReviewEvent, ReviewFile, ReviewModel, ReviewPlace,
-        ReviewTests, ReviewUses, TriedChange, TriedChanges,
+        Boxes, FileChange, ReviewBase, ReviewCommand, ReviewEvent, ReviewFile, ReviewModel,
+        ReviewPlace, ReviewTests, ReviewUses, TriedChange, TriedChanges,
     },
 };
 
@@ -853,6 +853,7 @@ fn target(review: &Review, file: &ReviewFile, staged: bool) -> Result<Target, Co
 }
 
 impl Git {
+    /// Registers the review, and puts what can be done in it into the Git menu.
     pub(super) fn contribute_review(
         self: &Rc<Self>,
         cx: &mut ActivationContext<'_>,
@@ -877,8 +878,22 @@ impl Git {
             let context = MenuContext::Gutter(mark_kind(kind));
             cx.context_menu_item(context, "review", "Review This Change", id.clone(), None, 0)?;
         }
-        let menu = MenuId::literal(retrowork_platform::core::MENU_VIEW);
-        cx.menu_item(menu, "review", "Review Changes", id.clone(), None, 164)?;
+        let menu = MenuId::literal(MENU_GIT);
+        cx.menu_item(
+            menu.clone(),
+            "review",
+            "Review Changes",
+            id.clone(),
+            None,
+            1,
+        )?;
+        for (order, command) in (100..).zip(ReviewCommand::ALL) {
+            let (item, id) = (
+                command.id().trim_start_matches("review."),
+                CommandId::literal(command.id()),
+            );
+            cx.menu_item(menu.clone(), item, command.title(), id, None, order)?;
+        }
         cx.key_binding("ctrl-alt-e", id.clone(), None)?;
         cx.command_keywords(&id, &["diff", "compare"])?;
         cx.toolbar_item(

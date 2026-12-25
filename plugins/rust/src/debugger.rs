@@ -39,7 +39,7 @@ use console::Console;
 use panes::{Panes, Texts};
 use session::{Effect, Phase, Session};
 
-const MENU: &str = "debug";
+pub(super) const MENU: &str = "debug";
 const START: &str = "rust.debug";
 const TOGGLE: &str = "rust.breakpoint";
 const STOP: &str = "rust.debug.stop";
@@ -656,7 +656,7 @@ fn contribute_panics(
         })
         .checked_when(move |_| checked.get()),
     )?;
-    cx.menu_item(MenuId::literal(MENU), "panics", title, command, None, 1)
+    cx.menu_item(MenuId::literal(MENU), "panics", title, command, None, 202)
 }
 
 pub(super) fn contribute(
@@ -735,13 +735,14 @@ pub(super) fn contribute(
         }),
     )?;
     cx.menu_item(
-        MenuId::literal(retrowork_projects::MENU_RUN),
+        MenuId::literal(MENU),
         "debug",
-        "Debug",
+        "Start Debugging",
         start.clone(),
         None,
-        15,
+        0,
     )?;
+    cx.key_binding("ctrl-f5", start.clone(), None)?;
     // After the button that runs the same target.
     cx.toolbar_item("rust.debug", "Debug", Some("bug"), start.clone(), None, 38)?;
     cx.toolbar_item_in("rust.debug", retrowork_projects::BUTTONS_BUILD)?;
@@ -776,12 +777,12 @@ pub(super) fn contribute(
         }),
     )?;
     cx.menu_item(
-        MenuId::literal(retrowork_projects::MENU_RUN),
+        MenuId::literal(MENU),
         "debug-test",
         "Debug Test",
         test.clone(),
         None,
-        16,
+        1,
     )?;
     cx.context_menu_item(
         MenuContext::TreeNode(retrowork_platform::ViewId::literal(
@@ -791,7 +792,7 @@ pub(super) fn contribute(
         "Debug Test",
         test,
         None,
-        25,
+        202,
     )?;
     processes::contribute(cx, &debugger)?;
 
@@ -818,7 +819,7 @@ pub(super) fn contribute(
         "Toggle Breakpoint",
         toggle.clone(),
         None,
-        0,
+        200,
     )?;
     cx.key_binding("f9", toggle, None)?;
     contribute_panics(cx, &debugger)?;
@@ -844,7 +845,7 @@ pub(super) fn contribute(
         title,
         to_cursor.clone(),
         None,
-        15,
+        114,
     )?;
     cx.context_menu_item(
         MenuContext::Editor,
@@ -876,10 +877,18 @@ pub(super) fn contribute(
                         Err("the debugger is not in the required state".into())
                     }
                 }
-            }),
+            })
+            .hide_when_unavailable(),
         )?;
         let order = 10 + index as i32;
-        cx.menu_item(menu.clone(), item, title, command.clone(), None, order)?;
+        cx.menu_item(
+            menu.clone(),
+            item,
+            title,
+            command.clone(),
+            None,
+            100 + order,
+        )?;
         cx.toolbar_item(id, title, Some(icon), command.clone(), None, 200 + order)?;
         cx.toolbar_item_in(id, BUTTONS)?;
         cx.key_binding(shortcut, command, None)?;
@@ -907,7 +916,7 @@ pub(super) fn contribute(
         })
         .hide_when_unavailable(),
     )?;
-    cx.menu_item(menu, "detach", "Detach", detach, None, 17)?;
+    cx.menu_item(menu, "detach", "Detach", detach, None, 117)?;
     panes::contribute(cx, &debugger)?;
     views::contribute(cx, &debugger)
 }

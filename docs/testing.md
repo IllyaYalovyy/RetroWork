@@ -196,6 +196,7 @@ the headless driver advances its clock by the tooltip delay. Ids:
 | Id | Element |
 |---|---|
 | `menu.<menu>`, `menu.<menu>.<item>` | menu title, item of the open menu |
+| `menu.<menu>.<item>.<choice>`, `menu.<menu>.<item>.<command>` | choice in the open submenu, and a command that changes the choices |
 | `context.<context>`, `context.<context>.<item>` | open context menu (`editor`, `tab`, `tree.<view>`, `list.<view>`) and its item |
 | `palette.query`, `palette.count`, `palette.empty` | command palette's search field (value is its text), count of matches and no-match hint |
 | `palette.item.<entry>` | palette row: label is the menu path, value the shortcut; selected while highlighted |
@@ -404,7 +405,7 @@ Others check that every registered command of the demo is listed, and pin, hide
 and give another shortcut to commands by keyboard and pointer.
 
 The headless test `find_and_replace_search_the_source_by_keyboard_and_pointer`
-opens a plain text file and operates Edit > Find, Replace and Go to Line by
+opens a plain text file and operates Edit > Find and Replace and Go to Line by
 menu and by Ctrl+F, Ctrl+H and Ctrl+G. It types text, steps through matches
 with Enter, Shift+Enter and the previous and next buttons, toggles case,
 whole word and regular expression and reads the match count, enters an

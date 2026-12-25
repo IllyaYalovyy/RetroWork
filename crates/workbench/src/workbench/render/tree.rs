@@ -252,7 +252,7 @@ impl Workbench {
             })
             // A tooltip would cover the open menu of the row.
             .when(
-                (node.title.is_some() || node.mark.is_some()) && self.context_menu.is_none(),
+                (node.title.is_some() || node.mark.is_some()) && self.menu.is_none(),
                 |row| {
                     let shown = format!("{id}.tooltip");
                     row.tooltip(probed_tooltip(node.display_label(), shown, &self.frame))

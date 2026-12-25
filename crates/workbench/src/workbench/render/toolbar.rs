@@ -125,7 +125,7 @@ impl Workbench {
     /// Whether the choices of a selector or a context menu are open, which a
     /// tooltip of the toolbar would hide.
     fn covers_toolbar(&self) -> bool {
-        self.open_selector.is_some() || self.context_menu.is_some()
+        self.open_selector.is_some() || self.menu.is_some()
     }
 
     /// The selector of the profile, which stays at the right end of the toolbar.
@@ -268,7 +268,6 @@ impl Workbench {
         let current = selected.map_or_else(|| title.clone(), |choice| choice.label.clone());
         let unavailable = selected.and_then(|choice| choice.unavailable.clone());
         let items = self.choice_items(element_id.clone(), item.command.clone(), choices, cx);
-        let changers = self.changer_items(&element_id, &item.command, cx);
         let button = Button::new(eid(element_id.clone()))
             .xsmall()
             .outline()
@@ -279,7 +278,7 @@ impl Workbench {
             .child(div().min_w_0().truncate().child(current.clone()))
             .dropdown_caret(true)
             .disabled(disabled.is_some())
-            .dropdown_menu(move |menu, _, _| changers(items(menu)))
+            .dropdown_menu(move |menu, _, _| items(menu))
             .on_open_change({
                 let (owner, id) = (cx.weak_entity(), element_id.clone());
                 move |open, _, cx| {
@@ -334,47 +333,5 @@ impl Workbench {
                 ))
             })
             .into_any_element()
-    }
-
-    /// Adds the commands that change what `command` chooses from to the menu of
-    /// the selector `control`, after a line.
-    fn changer_items(
-        &self,
-        control: &str,
-        command: &CommandId,
-        cx: &mut Context<Self>,
-    ) -> impl Fn(PopupMenu) -> PopupMenu + use<> {
-        let owner = cx.weak_entity();
-        let frame = Rc::clone(&self.frame);
-        let changers: Vec<_> = (self.platform.choice_changers(command).into_iter())
-            .map(|spec| {
-                let disabled = self.platform.command_disabled_reason(&spec.id, None);
-                (spec.clone(), format!("{control}.{}", spec.id), disabled)
-            })
-            .collect();
-        move |menu| {
-            if changers.is_empty() {
-                return menu;
-            }
-            (changers.iter().cloned()).fold(menu.separator(), |menu, (spec, id, disabled)| {
-                let (owner, frame) = (owner.clone(), Rc::clone(&frame));
-                let (control, title) = (id.clone(), spec.title);
-                let enabled = disabled.is_none();
-                let row = PopupMenuItem::element(move |_, _| {
-                    let probe = Probe::new(id.clone(), Role::MenuItem, title.clone())
-                        .disabled_reason(disabled.clone());
-                    div()
-                        .relative()
-                        .child(title.clone())
-                        .child(probe.element(&frame))
-                });
-                menu.item(row.disabled(!enabled).on_click(move |_, window, cx| {
-                    let _ = owner.update(cx, |this, cx| {
-                        this.activated(&control);
-                        this.execute(&spec.id, None, window, cx);
-                    });
-                }))
-            })
-        }
     }
 }

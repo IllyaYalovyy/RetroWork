@@ -402,6 +402,25 @@ toolbar item, key binding or extension may only refer to the module itself,
 the core, or a declared dependency, so removing a module rejects its
 dependents instead of leaving dead controls.
 
+### Menus
+
+`ActivationContext::menu_item` adds a command to a menu of the menu bar or of
+a status label (`status_menu`), with an id unique in the menu and an order. A
+line separates the hundreds of the order, so items that belong together share
+one, whichever module adds them. The workbench (`workbench/menus.rs`) shows
+every menu in the component library's `PopupMenu`, the popup of its `menu`
+module, which has the keyboard while it is open. It takes the letter that
+opens a menu with Alt from the title: the first that no menu before it has. A
+command with choices opens them in a submenu, with the commands that change
+them below. A command that hides itself while it is unavailable
+(`CommandDefinition::hide_when_unavailable`) is left out, and so is one that
+is about something that is not open, such as the actions of Ninja in a Cargo
+project (`relevant_when`); any other disabled item carries its reason. An open
+menu follows changes of its commands. While one of its submenus is open it
+waits with that, because the popup closes a submenu when its menu changes.
+`ActivationContext::menu_key` names a key that the text editor handles itself,
+such as Ctrl+Z, beside an item that does the same.
+
 ### Context menus
 
 `ActivationContext::context_menu_item` adds an existing command to the
@@ -414,9 +433,8 @@ and a disabled item carries the rule's reason. Activation rejects an item
 whose command or view belongs to a module that is not the item's owner, the
 core or a declared dependency, and an id used twice in one context.
 
-The workbench (`workbench/context_menu.rs`) shows the items in the component
-library's `PopupMenu`, the popup of its `menu` module, with a line between the
-hundreds of their order. An item of a tree can have a key
+The workbench shows the items in the popup of the other menus, with a line
+between the hundreds of their order. An item of a tree can have a key
 (`ActivationContext::context_menu_key`), which runs it for the selected row
 while the tree has the keyboard, before a shortcut of the window with the same
 key. A right-click on a node or row first sends
@@ -434,8 +452,9 @@ from the caret again. The menu key and Shift+F10 open the menu of the editor whi
 has the keyboard, below the caret, and otherwise the menu of the item selected
 in the tree or list pointed at last, below that item. Choosing an item records
 it as operated (`ui.activate context.<context>.<item>`) and runs its command
-through `Platform::execute`; Escape and a click outside close the menu, and
-the trace shows `context_menu.opened` and `context_menu.closed`.
+through `Platform::execute`; Escape and a click outside close the menu, and so
+does another selection in the tree or list that it was opened for. The trace
+shows `context_menu.opened` and `context_menu.closed`.
 
 The editor's Cut, Copy and Paste are commands of the Editor module that queue
 `LineCommand::Cut`, `Copy` or `Paste`; the workbench answers with the editor
@@ -443,9 +462,9 @@ component's own clipboard actions. Their availability needs selected text,
 which the workbench reports per document with `Shell::set_text_selected`
 whenever the editor's selection changes, so the items are disabled while
 nothing is selected. The workbench still refuses an empty selection, because
-the component would put an empty text on the clipboard. The context menu
-items are not bound to keys;
-Ctrl+X, Ctrl+C and Ctrl+V remain the component's own.
+the component would put an empty text on the clipboard. Undo, Redo and Select All
+work the same way. None of them is bound to a key: Ctrl+X, Ctrl+C, Ctrl+V,
+Ctrl+Z, Ctrl+Y and Ctrl+A remain the component's own, and the items only name them.
 
 Limits: only docked views have tree and list contexts, not document tables
 such as a log; the menu key does nothing while the selected item is scrolled
@@ -523,15 +542,15 @@ process protocol.
 A front end:
 
 - draws `platform.contributions()` (menus, toolbar, dock tabs) and
-  `platform.shell()` (documents, active views, status); a command with
-  choices (`platform.command_choices`) is drawn as a selector on the toolbar,
-  which also lists the commands that change what there is to choose
-  (`CommandDefinition::choices_changed_by`), and as marked items in menus, a choice with an `unavailable` reason is
-  marked with it, a toolbar item's `icon` names an icon of the front end's
-  catalog, a command's `platform.command_description` says what it would do
-  now, and a view at `ViewLocation::Dialog` opens in
-  a modal dialog when shown and reports its closing with
-  `platform.close_dialog()`;
+  `platform.shell()` (documents, active views, status); a command with choices
+  (`platform.command_choices`) is drawn as a selector on the toolbar, which
+  also lists the commands that change what there is to choose
+  (`CommandDefinition::choices_changed_by`), and as a submenu in the menu bar;
+  a choice with an `unavailable` reason is marked with it, a toolbar item's
+  `icon` names an icon of the front end's catalog, a command's
+  `platform.command_description` says what it would do now, and a view at
+  `ViewLocation::Dialog` opens in a modal dialog when shown and reports its
+  closing with `platform.close_dialog()`;
 - asks providers for content with `view_content` and `document_content`;
 - reports input as `platform.execute(command, args)` or
   `platform.view_event(target, event)`;
@@ -1181,7 +1200,8 @@ Language Servers module adds its commands.
 ### Find, Replace and Go to Line
 
 The editor contributes the Edit menu and the commands `editor.find`,
-`editor.replace` and `editor.go-to-line`, bound to Ctrl+F, Ctrl+H and Ctrl+G.
+`editor.replace` and, in the Go menu, `editor.go-to-line`, bound to Ctrl+F,
+Ctrl+H and Ctrl+G.
 A command only checks that the active document is a source (for Replace, one
 with an editing session) and queues a `FocusTarget`; the workbench shows the
 bar of that document's editor (`workbench/find.rs`) and focuses its field. The
@@ -1260,7 +1280,7 @@ line-comment token is known, `//` for Rust) and queues a
 `platform::LineCommand` on the shell (`Shell::request_line_command`), the way
 find queues a `FocusTarget`. After the command, the workbench takes the request
 (`workbench/lines.rs`), focuses the active source's editor and either sends the
-editor component's own `Indent`, `Outdent`, `Cut`, `Copy` or `Paste` action,
+editor component's own action, such as `Indent`, `Cut`, `Undo` or `SelectAll`,
 or reads the text and selection, asks `LineEdit::apply`
 (`platform::line_edit`) for one `TextChange`, and applies it with the
 editor's `replace`, so the document

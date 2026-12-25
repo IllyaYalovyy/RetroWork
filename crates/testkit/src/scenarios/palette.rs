@@ -174,9 +174,9 @@ fn refuse_unavailable_command(ui: &mut Ui<'_>) -> Outcome {
     ui.press("ctrl-home")?;
     search_palette(ui, "copy")?;
     let copy = palette_item("editor.copy");
-    expect_first_match(ui, "editor.copy", "Editor context menu › Copy", "")?;
+    expect_first_match(ui, "editor.copy", "Edit › Copy", "Ctrl+C")?;
     let reason = ui.visible(&copy)?.disabled_reason;
-    if reason.as_deref() != Some("Select the text to cut or copy first") {
+    if reason.as_deref() != Some("Nothing is selected") {
         return Err(format!("`{copy}` is disabled with {reason:?}"));
     }
     ui.checkpoint("unavailable-command")?;
@@ -191,7 +191,7 @@ fn refuse_unavailable_command(ui: &mut Ui<'_>) -> Outcome {
         ui.expect_no_trace(mark, "command.executed")?;
         ui.expect_focused(PALETTE_QUERY)?;
     }
-    ui.expect_text_contains("status.message", "Copy cannot run: Select the text")?;
+    ui.expect_text_contains("status.message", "Copy cannot run: Nothing is selected")?;
     escape_palette(ui, "doc.source")?;
     refuse_commands_without_their_tab(ui)
 }
@@ -262,7 +262,7 @@ fn run_on_the_selection(ui: &mut Ui<'_>) -> Outcome {
     ui.press("shift-end")?;
     ui.expect_text("doc.selection", "// alpha!")?;
     search_palette(ui, "copy")?;
-    expect_first_match(ui, "editor.copy", "Editor context menu › Copy", "")?;
+    expect_first_match(ui, "editor.copy", "Edit › Copy", "Ctrl+C")?;
     enter_in_palette(ui, "editor.copy", "editor.copy")?;
     ui.expect_text("doc.selection", "// alpha!")?;
     ui.press("ctrl-home")?;
@@ -326,7 +326,7 @@ pub fn pick_palette_rows(ui: &mut Ui<'_>) -> Outcome {
 /// Go to Line run from the palette opens its bar, which keeps the keyboard.
 fn focus_requested_by_a_command(ui: &mut Ui<'_>) -> Outcome {
     search_palette(ui, "go to line")?;
-    expect_first_match(ui, "editor.go-to-line", "Edit › Go to Line", "Ctrl+G")?;
+    expect_first_match(ui, "editor.go-to-line", "Go › Go to Line", "Ctrl+G")?;
     ui.press("enter")?;
     expect_palette_closed(ui, "doc.goto.line")?;
     ui.checkpoint("command-took-the-focus")?;

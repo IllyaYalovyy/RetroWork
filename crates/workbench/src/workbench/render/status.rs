@@ -226,7 +226,7 @@ impl Workbench {
             None => Role::Text,
         };
         let probe = Probe::new(id.clone(), role, text);
-        let open = self.open_menu.is_some() && self.menu_from_status.as_ref() == Some(&id);
+        let open = self.label_menu_open(&id);
         // The tooltip would cover the menu, which opens above the label.
         self.status_piece(&id, (!open).then_some(tip))
             .when(open, |piece| piece.bg(hover()))
@@ -273,14 +273,16 @@ fn status_action(
 ) -> Stateful<Div> {
     let piece = (piece.cursor_pointer()).hover(|style| style.bg(hover()));
     match action {
-        StatusAction::Menu(menu) => piece
-            .capture_any_mouse_down(cx.listener(Workbench::remember_menu_focus))
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+        StatusAction::Menu(menu) => piece.on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                // The workbench would take the keyboard from the menu.
+                window.prevent_default();
+                cx.stop_propagation();
                 this.activated(&format!("status.menu.{menu}"));
-                this.menu_from_status = Some(id.clone());
-                this.open_menu = Some(menu.clone());
-                cx.notify();
-            })),
+                this.toggle_label_menu(&menu, &id, window, cx);
+            }),
+        ),
         StatusAction::Command(command) => {
             piece.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                 this.activated(&id);
