@@ -65,7 +65,7 @@ impl ViewProvider for FollowingTree {
     fn handle(
         &self,
         event: retrowork_platform::ViewEvent,
-        cx: &mut retrowork_platform::CommandContext<'_>,
+        cx: &mut CommandContext<'_>,
     ) -> Result<(), retrowork_platform::CommandError> {
         use retrowork_platform::ViewEvent::{TreeActivate, TreeSelect};
         if let TreeSelect(node) | TreeActivate(node) = event {
@@ -235,8 +235,8 @@ fn a_tree_that_follows_the_caret_keeps_its_node_in_view(cx: &mut TestAppContext)
 
 #[gpui::test]
 fn a_submenu_works_from_the_keyboard_and_closes_like_its_menu(cx: &mut TestAppContext) {
-    const ITEM: &str = "menu.view.right-pane";
-    const CHOICES: &str = "menu.view.right-pane.";
+    const ITEM: &str = "menu.view.show-on-right";
+    const CHOICES: &str = "menu.view.show-on-right.";
     let packages = sample_packages();
     let mut driver = Headless::launch(cx, demo_platform(packages.path(), None));
     let mut ui = Ui::new(&mut driver);
@@ -246,7 +246,7 @@ fn a_submenu_works_from_the_keyboard_and_closes_like_its_menu(cx: &mut TestAppCo
     let open = |ui: &mut Ui<'_>| {
         ui.click("menu.view").unwrap();
         ui.click(ITEM).unwrap();
-        ui.expect_present(&format!("{CHOICES}none")).unwrap();
+        ui.expect_present(&format!("{CHOICES}output")).unwrap();
     };
 
     // Escape closes the submenu and then its menu.
@@ -265,10 +265,9 @@ fn a_submenu_works_from_the_keyboard_and_closes_like_its_menu(cx: &mut TestAppCo
     ui.expect_count(ITEM, 0).unwrap();
     ui.expect_absent("dock.right").unwrap();
 
-    // The arrow keys go from None to the first view.
+    // The arrow keys go to the first view.
     ui.click("doc.filter").unwrap();
     open(&mut ui);
-    ui.press("down").unwrap();
     ui.press("down").unwrap();
     ui.press("enter").unwrap();
     ui.expect_count(ITEM, 0).unwrap();
@@ -801,4 +800,89 @@ fn context_menus_act_on_the_item_under_the_pointer(cx: &mut TestAppContext) {
     ] {
         assert!(inventory.iter().any(|item| item == control), "{control}");
     }
+}
+
+/// A pane on the right that links to the line of the caret.
+#[derive(Clone, Default)]
+struct CaretPane(Rc<std::cell::Cell<usize>>);
+
+impl Module for CaretPane {
+    fn manifest(&self) -> ModuleManifest {
+        ModuleManifest::bundled("test.caret", "Caret", semver::Version::new(0, 1, 0))
+    }
+
+    fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+        cx.observe_documents(Rc::new(self.clone()));
+        let view = ViewId::literal("test.caret");
+        let pane = Rc::new(self.clone());
+        cx.view(view, "Caret", ViewLocation::Right, 1, pane)
+    }
+}
+
+impl retrowork_platform::DocumentObserver for CaretPane {
+    fn documents_changed(&self, shell: &Shell) {
+        let caret = (shell.active_document()).and_then(|document| shell.cursor(document.id));
+        self.0.set(caret.map_or(0, |caret| caret.line));
+    }
+}
+
+impl ViewProvider for CaretPane {
+    fn content(&self, _: &Shell) -> ViewContent {
+        let line = self.0.get();
+        ViewContent::Markdown(MarkdownModel {
+            header: None,
+            text: format!("[Line {line}](https://example.com/{line})").into(),
+            empty_hint: String::new(),
+        })
+    }
+
+    fn handle(&self, event: ViewEvent, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
+        if let ViewEvent::OpenLink(address) = event {
+            cx.shell.ask_desktop(DesktopRequest::Browse(address));
+        }
+        Ok(())
+    }
+}
+
+#[gpui::test]
+fn a_pane_on_the_right_follows_the_caret_and_opens_its_links(cx: &mut TestAppContext) {
+    const TEXT: &str = "view.test.caret.text";
+    cx.background_executor.allow_parking();
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("note.txt");
+    fs::write(&path, "one\ntwo\nthree\n").unwrap();
+    let mut platform = Platform::builder()
+        .module(retrowork_workbench::views::WorkbenchModule)
+        .module(retrowork_editor::EditorModule)
+        .module(CaretPane::default())
+        .build();
+    retrowork_editor::open_source_file(platform.shell_mut(), &path);
+    platform.flush_requests().unwrap();
+    let mut driver = Headless::launch(cx, platform);
+    let mut ui = Ui::new(&mut driver);
+    ui.click("doc.source").unwrap();
+    ui.press("ctrl-home").unwrap();
+    ui.press("down").unwrap();
+    driver
+        .cx
+        .executor()
+        .advance_clock(Duration::from_millis(500));
+    let mut ui = Ui::new(&mut driver);
+    ui.expect_text(TEXT, "[Line 2](https://example.com/2)")
+        .unwrap();
+    ui.expect_focused("doc.source").unwrap();
+
+    let text = ui.visible(TEXT).unwrap().bounds;
+    ui.click_at(text.x + 20., text.y + 10.).unwrap();
+    assert_eq!(
+        driver.cx.opened_url().as_deref(),
+        Some("https://example.com/2")
+    );
+    // Its dock hides and comes back with a key.
+    let mut ui = Ui::new(&mut driver);
+    ui.press("ctrl-shift-b").unwrap();
+    ui.expect_absent("dock.right").unwrap();
+    ui.press("ctrl-shift-b").unwrap();
+    ui.expect_selected("dock.right.tab.test.caret", true)
+        .unwrap();
 }

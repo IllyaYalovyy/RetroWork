@@ -88,6 +88,12 @@ fn options(
         json!(settings.features)
     };
     let environment = configuration.map(|configuration| configuration.environment.clone());
+    // Each use of a macro would tell again that macros are off.
+    let unwanted_notes: &[&str] = if policy.proc_macros {
+        &[]
+    } else {
+        &["proc-macro-disabled"]
+    };
     json!({
         "cargo": {
             "buildScripts": { "enable": policy.build_scripts },
@@ -98,6 +104,7 @@ fn options(
             "extraEnv": environment.unwrap_or_default(),
         },
         "procMacro": { "enable": policy.proc_macros },
+        "diagnostics": { "disabled": unwanted_notes },
         "rustfmt": { "rangeFormatting": { "enable": true } },
         "files": { "watcher": "server" },
         "checkOnSave": false,

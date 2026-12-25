@@ -5,7 +5,10 @@ use super::*;
 use gpui::component::{ResizablePanel, ResizableState, h_resizable, resizable_panel, v_resizable};
 use retrowork_platform::{
     DockLayout,
-    core::{COMMAND_SHOW_PANEL, COMMAND_TOGGLE_BOTTOM_DOCK},
+    core::{
+        COMMAND_SHOW_ON_RIGHT, COMMAND_SHOW_PANEL, COMMAND_TOGGLE_BOTTOM_DOCK,
+        COMMAND_TOGGLE_RIGHT_DOCK,
+    },
 };
 
 /// The size of each dock of [`ViewLocation::DOCKS`], or `None` while it is
@@ -170,13 +173,23 @@ impl Workbench {
                 self.dock_tab(location, id, &title, front, cx)
             })
             .collect();
-        let bottom = location == ViewLocation::Bottom;
-        let more = bottom.then(|| self.panel_list(cx));
         let mut buttons =
             (active.as_ref()).map_or_else(Vec::new, |view| self.view_actions(view, cx));
-        if bottom {
-            buttons.push(self.hide_button(cx));
-        }
+        let more = match location {
+            ViewLocation::Bottom => {
+                let toggle = COMMAND_TOGGLE_BOTTOM_DOCK;
+                let hide = self.hide_button(location, IconName::ChevronDown, toggle, cx);
+                buttons.push(hide.into_any_element());
+                Some(self.view_list(location, COMMAND_SHOW_PANEL, cx))
+            }
+            ViewLocation::Right => {
+                let toggle = COMMAND_TOGGLE_RIGHT_DOCK;
+                let hide = self.hide_button(location, IconName::ChevronRight, toggle, cx);
+                buttons.push(hide.into_any_element());
+                Some(self.view_list(location, COMMAND_SHOW_ON_RIGHT, cx))
+            }
+            _ => None,
+        };
         let strip = strip.children(tabs);
         let content = active.and_then(|view| {
             let content = self.platform.view_content(&view)?;
@@ -271,23 +284,19 @@ impl Workbench {
         .children(button)
     }
 
-    /// The button after the tabs of the bottom dock. It lists every view that
-    /// can be shown there; those with a tab are checked.
-    fn panel_list(&self, cx: &mut Context<Self>) -> Div {
-        const ID: &str = "dock.bottom.more";
-        let command = CommandId::literal(COMMAND_SHOW_PANEL);
+    /// The button after the tabs of the dock at `location`. It lists the views
+    /// that `command` can show there; those with a tab are checked.
+    fn view_list(
+        &self,
+        location: ViewLocation,
+        command: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let id = format!("dock.{}.more", location.as_str());
+        let command = CommandId::literal(command);
         let choices = self.platform.command_choices(&command).unwrap_or_default();
-        let items = self.choice_items(ID.to_owned(), command, choices, cx);
-        let button = Button::new(ID)
-            .ghost()
-            .xsmall()
-            .icon(Icon::new(IconName::Ellipsis))
-            .dropdown_menu_with_anchor(gpui::Anchor::BottomLeft, move |menu, window, _| {
-                let height = window.viewport_size().height - px(CHROME_HEIGHT);
-                items(menu.scrollable(true).max_h(height))
-            });
+        let (icon, title) = (IconName::Ellipsis, "All panels".to_owned());
         div()
-            .relative()
             .flex_none()
             .h(px(TAB_STRIP_HEIGHT))
             .flex()
@@ -296,31 +305,68 @@ impl Workbench {
             .bg(chrome())
             .border_b_1()
             .border_color(border())
-            .child(button)
-            .child(Probe::new(ID, Role::Button, "All panels").element(&self.frame))
+            .child(self.choice_button(id, icon, title, command, choices, cx))
     }
 
-    /// The button that hides the bottom dock.
-    fn hide_button(&self, cx: &Context<Self>) -> Stateful<Div> {
-        let command = CommandId::literal(COMMAND_TOGGLE_BOTTOM_DOCK);
+    /// A button in the row of tabs that lists the `choices` of `command`.
+    fn choice_button(
+        &self,
+        id: String,
+        icon: IconName,
+        title: String,
+        command: CommandId,
+        choices: Vec<Choice>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let items = self.choice_items(id.clone(), command, choices, cx);
+        let button = Button::new(eid(id.clone()))
+            .ghost()
+            .xsmall()
+            .icon(Icon::new(icon))
+            .tooltip(title.clone())
+            .dropdown_menu_with_anchor(gpui::Anchor::BottomLeft, move |menu, window, _| {
+                let height = window.viewport_size().height - px(CHROME_HEIGHT);
+                items(menu.scrollable(true).max_h(height))
+            });
+        div()
+            .relative()
+            .flex_none()
+            .child(button)
+            .child(Probe::new(id, Role::Button, title).element(&self.frame))
+    }
+
+    /// The button that hides the dock at `location` with its command `toggle`.
+    fn hide_button(
+        &self,
+        location: ViewLocation,
+        icon: IconName,
+        toggle: &'static str,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let command = CommandId::literal(toggle);
         let mut tip = "Hide the dock".to_owned();
         if let Some(chord) = self.keymap.chord(Scope::Workbench, &command, None) {
             tip.push_str(&format!(" ({})", chord.display()));
         }
-        let id = "dock.bottom.hide".to_owned();
-        let icon = IconName::ChevronDown;
+        let id = format!("dock.{}.hide", location.as_str());
         self.icon_button(id, icon, tip, cx, move |this, window, cx| {
             this.execute(&command, None, window, cx);
         })
     }
 
     /// The buttons of `view`, for the end of the row of tabs.
-    fn view_actions(&self, view: &ViewId, cx: &Context<Self>) -> Vec<Stateful<Div>> {
+    fn view_actions(&self, view: &ViewId, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let contributions = self.platform.contributions();
         (contributions.view_actions(view).into_iter())
             .filter_map(|action| {
                 let (command, args) = (action.command.clone(), action.args.clone());
                 let mut tip = contributions.command(&command)?.title.clone();
+                if let Some(choices) = self.platform.command_choices(&command) {
+                    let icon = toolbar::icon_named(&action.icon)?;
+                    let button =
+                        self.choice_button(action.control(), icon, tip, command, choices, cx);
+                    return Some(button.into_any_element());
+                }
                 if let Some(chord) = self.keymap.chord(Scope::Workbench, &command, args.as_ref()) {
                     tip.push_str(&format!(" ({})", chord.display()));
                 }
@@ -331,12 +377,17 @@ impl Workbench {
                 let control = action.control();
                 let icon = toolbar::icon_named(&action.icon)?;
                 let enabled = disabled.is_none();
+                let on = self.platform.command_checked(&command) == Some(true);
                 let button = self.icon_button(control, icon, tip, cx, move |this, window, cx| {
                     if enabled {
                         this.execute(&command, args.as_ref(), window, cx);
                     }
                 });
-                Some(button.when(!enabled, |button| button.opacity(0.4)))
+                let button = (button.when(!enabled, |button| button.opacity(0.4)))
+                    .when(on, |button| {
+                        button.bg(selection()).text_color(selection_text())
+                    });
+                Some(button.into_any_element())
             })
             .collect()
     }

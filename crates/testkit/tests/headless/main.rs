@@ -19,17 +19,17 @@ use std::{
 };
 
 use gpui::{
-    AnyWindowHandle, AppContext as _, Bounds, Entity, KeyUpEvent, Keystroke, Modifiers,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ScrollDelta, ScrollEvent,
+    AnyWindowHandle, AppContext as _, Bounds, Entity, KeyDownEvent, KeyUpEvent, Keystroke,
+    Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ScrollDelta, ScrollEvent,
     TestAppContext, VisualTestContext, WindowBounds, WindowOptions, point, px, size,
 };
 use retrowork_demo::{Options, build_platform};
 use retrowork_logs::LogsModule;
 use retrowork_platform::{
-    ActivationContext, ActivationError, CommandError, CommandId, Dependency, GutterMark,
-    LoadOutcome, MenuContext, MenuId, Module, ModuleManifest, Platform, PlatformBuilder, Shell,
-    StateStore, Tone, TraceEvent, ViewContent, ViewId, ViewLocation, ViewProvider,
-    core::MENU_TOOLS,
+    ActivationContext, ActivationError, CommandContext, CommandError, CommandId, Dependency,
+    DesktopRequest, GutterMark, LoadOutcome, MarkdownModel, MenuContext, MenuId, Module,
+    ModuleManifest, Platform, PlatformBuilder, Shell, StateStore, Tone, TraceEvent, ViewContent,
+    ViewEvent, ViewId, ViewLocation, ViewProvider, core::MENU_TOOLS,
 };
 use retrowork_testkit::{
     driver::{FileChange, Outcome, Ui, UiDriver},

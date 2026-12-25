@@ -209,11 +209,13 @@ the headless driver advances its clock by the tooltip delay. Ids:
 | `toolbar.<item>.tooltip`, `toolbar.<item>.unavailable` | shown tooltip; why the selected choice cannot run |
 | `dock.<left\|left-lower\|bottom\|right>` | shown dock or left pane |
 | `dock.<location>.tab.<view>`, `dock.<location>.close` | docked view tab, and the close button on the front one |
-| `dock.bottom.more`, `dock.bottom.more.<view>`, `dock.bottom.hide` | button that lists every view of the bottom dock, a view in that list, selected while it has a tab, and the button that hides the dock |
+| `dock.<bottom\|right>.more`, `….more.<view>`, `….hide` | button that lists every view that can be in the dock, a view in that list, selected while it has a tab there, and the button that hides the dock |
+| `view.<view>.action.<command>`, `….<choice>` | button of a view beside the tabs of its dock, and an item of the list that it opens |
 | `view.<view>.node.<node>` | tree node; value `expanded`, `collapsed` or `leaf` |
 | `view.<view>.row.<n>` | table row; value is its cells joined by tabs |
 | `view.<view>.stacked.<n>` | top cell of a row that stacks its cells in a narrow dock |
 | `view.<view>.line.<n>`, `view.<view>.prop.<name>` | text line, property row |
+| `view.<view>.header`, `view.<view>.text` | line above a text that does not scroll; formatted text, valued with its first 4000 characters as Markdown |
 | `doc.tab.<kind>:<resource>`, `….close` | document tab, valued with the folders that tell apart tabs of the same name, and its close button |
 | `doc.group`, `doc2.group`, `doc.divider` | first and second editor group, selected while it has the focus; the divider between them, recorded when a drag resizes them |
 | `doc2.…` | every `doc.…` id of a document's controls, in the second editor group |
@@ -310,9 +312,9 @@ The headless restart test
 `session_is_restored_into_the_window_after_a_restart` resizes every dock,
 puts Problems on the right, brings the Projects view forward and hides
 Outline and then the left dock. It also shows a log below the other and grows
-the lower group. After the restart it checks that the right pane, the sizes,
+the lower group. After the restart it checks that the right dock, the sizes,
 the hidden panes, the front views and the editor groups came back. The
-platform's `layout` tests cover limits, commands, the right pane, saving, a
+platform's `layout` tests cover limits, commands, views on the right, saving, a
 layout saved with two docks and the fallback for an outdated or damaged
 layout.
 

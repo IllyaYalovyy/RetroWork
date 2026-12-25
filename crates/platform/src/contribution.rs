@@ -193,8 +193,8 @@ pub enum ViewLocation {
     LeftLower,
     /// The bottom dock, shared by output-like views as tabs.
     Bottom,
-    /// The right dock, where the user can put one view of the bottom dock.
-    /// Modules cannot register views here.
+    /// The right dock, for views that are read beside the text. The user can
+    /// put views of the bottom dock here too. It is hidden while it has none.
     Right,
     /// Not docked: [`crate::Shell::show_view`] opens the view in a modal
     /// dialog, which stays until the user closes it.
@@ -351,9 +351,10 @@ pub trait SessionState {
 /// as a language client that tells a server about the text being edited.
 pub trait DocumentObserver {
     /// Called on the UI thread after every command, view event, batch of
-    /// background completions and document activation or close, while the
-    /// platform runs. It must return quickly: compare cheap revisions and hand
-    /// any real work to a worker.
+    /// background completions and document activation or close, and once the
+    /// caret of an editor rests after a move, while the platform runs. It must
+    /// return quickly: compare cheap revisions and hand any real work to a
+    /// worker.
     fn documents_changed(&self, _shell: &Shell) {}
 
     /// Receives the same document notification with access to owned annotations.

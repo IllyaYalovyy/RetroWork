@@ -30,6 +30,10 @@
 //! Results open through the Editor module. The server advertises which
 //! commands are available.
 //!
+//! **Documentation**, a pane on the right, explains the code at the caret: what
+//! it is, what its documentation says and which parameter a call expects next.
+//! It opens on request, follows the caret, and can be pinned.
+//!
 //! The editor's context menu offers Definition, References, Document Symbols
 //! and the Code commands after clipboard commands. Right-clicking moves the
 //! cursor to the clicked place first.
@@ -43,6 +47,7 @@ mod answers;
 mod assist;
 mod connection;
 mod deep_symbols;
+mod documentation;
 mod edits;
 mod files;
 mod formatting;
@@ -53,6 +58,7 @@ mod progress;
 mod roots;
 mod semantic;
 mod servers;
+mod source;
 mod symbols;
 mod text;
 
@@ -136,8 +142,11 @@ pub const COMMAND_REFERENCES: &str = "language-server.references";
 /// Lists the symbols of the active document (Go > Document Symbols).
 pub const COMMAND_SYMBOLS: &str = "language-server.symbols";
 
-/// Bottom dock view for documentation, signature help and language edit previews.
+/// Bottom dock view that asks for the name of a rename and previews language edits.
 pub const VIEW_ASSIST: &str = "language-server.assist";
+
+/// Pane in the right dock that explains the code at the caret.
+pub const VIEW_DOCUMENTATION: &str = "language-server.documentation";
 
 /// Id of the Code menu.
 pub const MENU_CODE: &str = "code";
@@ -145,12 +154,16 @@ pub const MENU_CODE: &str = "code";
 /// Lists completions at the cursor; picking one inserts it (Code > Complete).
 pub const COMMAND_COMPLETE: &str = "language-server.complete";
 
-/// Shows the signature of the call at the cursor (Code > Signature Help).
+/// Shows the signature of the call at the cursor in the Documentation pane
+/// (Code > Signature Help).
 pub const COMMAND_SIGNATURE: &str = "language-server.signature";
 
-/// Shows the documentation of the symbol at the cursor (Code > Show
-/// Documentation).
+/// Shows the documentation of the symbol at the cursor in the Documentation
+/// pane (Code > Show Documentation).
 pub const COMMAND_DOCUMENTATION: &str = "language-server.documentation";
+
+/// Keeps what the Documentation pane shows while the caret moves on.
+pub const COMMAND_PIN_DOCUMENTATION: &str = "language-server.pin-documentation";
 
 /// Asks for a new name, then renames the symbol at the cursor everywhere
 /// (Code > Rename Symbol).
@@ -389,6 +402,7 @@ fn activate(cx: &mut ActivationContext<'_>, files: FileWorker) -> Result<(), Act
     cx.manage(assist.clone());
     cx.observe_documents(assist.clone());
     activate_assist(cx, assist)?;
+    documentation::contribute(cx, Rc::clone(&servers))?;
     formatting::activate(cx, servers)
 }
 
@@ -520,29 +534,25 @@ fn activate_assist(
     )?;
     cx.view_on_demand(&ViewId::literal(VIEW_ASSIST))?;
     cx.menu(MenuId::literal(MENU_CODE), "Code", 160)?;
+    // The Documentation pane has the places in between.
     let commands = [
-        (Action::Complete, COMMAND_COMPLETE, "complete", "ctrl-space"),
         (
-            Action::Signature,
-            COMMAND_SIGNATURE,
-            "signature",
-            "ctrl-shift-space",
+            0,
+            Action::Complete,
+            COMMAND_COMPLETE,
+            "complete",
+            "ctrl-space",
         ),
+        (3, Action::Rename, COMMAND_RENAME, "rename", "f2"),
         (
-            Action::Documentation,
-            COMMAND_DOCUMENTATION,
-            "documentation",
-            "ctrl-alt-d",
-        ),
-        (Action::Rename, COMMAND_RENAME, "rename", "f2"),
-        (
+            4,
             Action::CodeActions,
             COMMAND_CODE_ACTIONS,
             "code-actions",
             "alt-enter",
         ),
     ];
-    for (order, (action, id, item, key)) in commands.into_iter().enumerate() {
+    for (order, action, id, item, key) in commands {
         let (runner, checker) = (Rc::clone(&assist), Rc::clone(&assist));
         let title = action.title();
         cx.register_command(
@@ -557,7 +567,7 @@ fn activate_assist(
             title,
             CommandId::literal(id),
             None,
-            order as i32,
+            order,
         )?;
         cx.context_menu_item(
             MenuContext::Editor,
@@ -565,7 +575,7 @@ fn activate_assist(
             title,
             CommandId::literal(id),
             None,
-            CONTEXT_CODE_ORDER + order as i32,
+            CONTEXT_CODE_ORDER + order,
         )?;
         cx.key_binding(key, CommandId::literal(id), None)?;
     }
@@ -615,8 +625,6 @@ fn activate_assist(
     )?;
     for (command, words) in [
         (COMMAND_COMPLETE, &["suggest"] as &[_]),
-        (COMMAND_SIGNATURE, &["parameters"] as &[_]),
-        (COMMAND_DOCUMENTATION, &["type", "hover"] as &[_]),
         (COMMAND_RENAME, &["refactor"] as &[_]),
         (COMMAND_CODE_ACTIONS, &["quick fix", "refactor"] as &[_]),
         (COMMAND_ORGANIZE_IMPORTS, &["sort", "use"] as &[_]),

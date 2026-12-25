@@ -14,15 +14,17 @@ Cargo and Ninja providers, log plugins, a declarative and an out-of-process plug
 demo application, and the test, coverage and performance gates. See [docs/architecture.md](docs/architecture.md).
 
 The left dock has two panes: Projects, Files and Changes are tabs of the upper
-one, and Outline is below them. View > Right Pane, also in the command palette
-(Ctrl+Shift+P), shows one view of the bottom dock on the right, or none. Tabs
-of the bottom dock close with their × or a middle click, and the ⋯ button after
-them lists every view that can be shown there. All
-panes resize by dragging their dividers. A table too wide for its dock stacks
-the cells of each row. View > Outline (Ctrl+Alt+U), Left Dock (Ctrl+B) and
-Bottom Dock (Ctrl+J) hide and show their panes, and Reset Layout (Ctrl+0)
-restores the panes, sizes and front tabs of a fresh launch. Sizes, visibility, front views and the right pane come back
-after a restart. Tab rows that do not fit scroll with the mouse wheel.
+one, and Outline is below them. The right dock is for what is read beside the
+text, such as the documentation of the code at the caret. View > Show on the
+Right, also in the command palette (Ctrl+Shift+P), moves any view of the bottom
+dock there, or back. Tabs of the bottom and the right dock close with their ×
+or a middle click, and the ⋯ button after them lists every view that can be
+shown there. All panes resize by dragging their dividers. A table too wide for
+its dock stacks the cells of each row. View > Outline (Ctrl+Alt+U), Left Dock
+(Ctrl+B), Bottom Dock (Ctrl+J) and Right Dock (Ctrl+Shift+B) hide and show their
+panes, and Reset Layout (Ctrl+0) restores the panes, sizes and front tabs of a
+fresh launch. Sizes, visibility, front views and the views on the right come
+back after a restart. Tab rows that do not fit scroll with the mouse wheel.
 
 Split Right (Ctrl+Alt+Shift+V) and Split Down (Ctrl+Alt+Shift+D), in the View
 menu and in a document tab's context menu, show the document in a second
@@ -215,6 +217,11 @@ Commit… (Ctrl+K) goes to the message from anywhere. Enter starts another line.
 from the checked files with your configured identity, hooks and signing.
 Failures appear in Output and keep the message for another try. Amend adds the
 checked files to the last commit and replaces its message.
+
+View > Git Blame (Ctrl+Alt+H) opens a pane on the right that tells who last
+changed the line of the caret, when, and in which commit, with its message.
+While it is open it follows the caret, also in unsaved text. The button beside
+its tab copies the id of the commit.
 [Limits of Git status and the review](docs/architecture.md#git-status)
 
 ## Switch branches and sync with remotes
@@ -752,7 +759,9 @@ lists direct callers and callees.
 **View > Outline** (`Ctrl+Alt+U`) hides or shows Outline, below Projects.
 It follows the active file and refreshes after unsaved edits while leaving
 keyboard focus in the editor. Click a symbol to jump to its name. The
-innermost symbol containing the caret is highlighted and kept in view. The
+innermost symbol containing the caret is highlighted and kept in view. An icon
+tells what each symbol is, and its type or signature follows its name. The
+button beside the tab sorts the symbols as in the text, by name or by kind. The
 view shows up to 1,000 symbols and uses the hierarchy the language server supplies. A flat
 server response appears as a flat list. Files without a server that supports
 document symbols show an explanation.
@@ -796,11 +805,19 @@ diagnostic count limit.
 buffers. Type or press Backspace to refine it. Use the arrow keys to select
 a choice, then press Enter or Tab to accept it, or click a choice once.
 Escape or a click outside closes the list. One editor undo removes the
-insertion and any import it added. Signature Help (`Ctrl+Shift+Space`),
-Show Documentation (`Ctrl+Alt+D`) and Code Actions (`Alt+Enter`) show their
-answers in the *Assistance* view. Double-click a code action to apply it.
-Rename Symbol (`F2`) asks
-for the new name in that view. Edits to several files or any closed file show
+insertion and any import it added. Code Actions (`Alt+Enter`) lists the changes
+that the language server offers at the caret in the same way.
+
+**Show Documentation** (`Ctrl+Alt+D`) opens the *Documentation* pane on the
+right. It explains the code at the caret: its declaration, its documentation
+and, inside a call, the function that is called and the parameter that comes
+next. Signature Help (`Ctrl+Shift+Space`) opens the same pane. While it is open
+it follows the caret and leaves the keyboard in the editor. The pin beside its
+tab keeps the text until you ask again. A link to a type or function opens its
+source, and other links open in the browser.
+
+Rename Symbol (`F2`) asks for the new name in the *Assistance* view. Edits to
+several files or any closed file show
 a line-by-line preview in *Assistance*. **Apply** makes the changes and
 **Cancel** discards the preview. Open files change in their editors and still
 need saving. Closed files change on disk. Actions can create, move and
@@ -865,7 +882,8 @@ transitive dependencies, or open its source from the tree. **More dependencies**
 continues a long or deep list on a new page. Go to Definition,
 Show Documentation and Find References work in read-only dependency tabs using
 the owning workspace's rust-analyzer. Shared files elsewhere in a Git checkout
-use that same analyzer. If a local dependency becomes a workspace member,
+use that same analyzer, and so does the source of the standard library if the
+toolchain has the `rust-src` component. If a local dependency becomes a workspace member,
 reload restores editing in its open tab when the file is writable.
 File Finder searches project files and excludes dependency checkouts by
 default. **Tools > Include Dependency Sources**

@@ -78,6 +78,7 @@ impl Workbench {
                 self.hint("source", "This content requires a document")
             }
             ViewContent::Text(model) => self.render_text(prefix, model, window, cx),
+            ViewContent::Markdown(model) => self.render_markdown(prefix, target, model, cx),
             ViewContent::Properties(model) => self.render_properties(prefix, model),
         }
     }
@@ -333,24 +334,7 @@ impl Workbench {
             header,
             selected,
         } = model;
-        let header = header.map(|line| {
-            div()
-                .relative()
-                .flex_none()
-                .h(px(ROW_HEIGHT + 4.))
-                .px_2()
-                .flex()
-                .items_center()
-                .bg(chrome())
-                .border_b_1()
-                .border_color(border_light())
-                .text_color(theme::tone(line.tone))
-                .child(div().truncate().child(line.text.clone()))
-                .child(
-                    Probe::new(format!("{prefix}.header"), Role::Text, line.text)
-                        .element(&self.frame),
-                )
-        });
+        let header = header.map(|line| self.text_header(&prefix, line));
         let list = self.list(&prefix);
         let body = if lines.is_empty() {
             list.seen_len = 0;

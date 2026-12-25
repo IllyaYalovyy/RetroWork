@@ -14,6 +14,9 @@ pub struct FlatDocumentSymbol {
     pub parent: Option<usize>,
     /// The name returned by the server.
     pub name: String,
+    /// More about the symbol, such as its signature.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
     /// The server's classification of the symbol.
     pub kind: SymbolKind,
     /// The symbol's declaration range.
@@ -34,6 +37,8 @@ pub struct FlatDocumentSymbols {
 #[serde(rename_all = "camelCase")]
 struct WireSymbol {
     name: String,
+    #[serde(default)]
+    detail: Option<String>,
     kind: SymbolKind,
     range: Range,
     selection_range: Range,
@@ -59,6 +64,7 @@ impl Symbol {
         };
         let WireSymbol {
             name,
+            detail,
             kind,
             range,
             selection_range,
@@ -66,6 +72,7 @@ impl Symbol {
         Some(FlatDocumentSymbol {
             parent: self.parent,
             name,
+            detail,
             kind,
             range,
             selection_range,

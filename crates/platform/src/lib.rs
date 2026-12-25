@@ -57,6 +57,8 @@ mod gutter;
 pub mod id;
 pub mod layout;
 pub mod line_edit;
+mod markdown;
+pub use markdown::markdown_text;
 pub mod model;
 pub mod module;
 mod native;
@@ -99,9 +101,10 @@ pub use layout::{DockLayout, DockState};
 pub use line_edit::{LineCommand, LineEdit, TextChange};
 pub use model::{
     CloseError, FilterModel, Followed, Indentation, IndentationOrigin, InputAction, InputModel,
-    PropertyModel, Reveal, RowAction, RowKind, RowMark, Severity, SourceChoiceEvent, SourceChoices,
-    SourceModel, SourceStyle, TableColumn, TableModel, TableRow, TextLine, TextModel, TextPoint,
-    Tone, TreeModel, TreeNode, ViewContent, ViewEvent, ViewProvider,
+    MarkdownModel, NameKind, PropertyModel, Reveal, RowAction, RowKind, RowMark, Severity,
+    SourceChoiceEvent, SourceChoices, SourceModel, SourceStyle, TableColumn, TableModel, TableRow,
+    TextLine, TextModel, TextPoint, Tone, TreeModel, TreeNode, ViewContent, ViewEvent,
+    ViewProvider,
 };
 pub use module::{
     ActivationError, Dependency, Extension, Module, ModuleDirectory, ModuleKind, ModuleManifest,

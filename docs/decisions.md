@@ -108,7 +108,7 @@ dependency in the test harness.
 
 Use [gix 0.90](https://docs.rs/gix/0.90.0/gix/) (MIT or Apache-2.0) for
 discovery, linked-worktree handling, both sides of status, branch state and
-index blobs. Enable SHA-1, SHA-256 and status. Its filtered hash
+index blobs. Enable SHA-1, SHA-256, status, blame and mailmap. Its filtered hash
 comparison handles raw byte-size changes due to line-ending conversion. The
 library provides structured errors, ignore handling and built-in attribute
 normalization. Running Git for each refresh would require
@@ -126,6 +126,13 @@ thread.
 Git is a runtime and test prerequisite. Fixture setup uses the installed CLI to create
 commits, linked worktrees and conflicts independently of the reader being
 tested. The standard prerequisite script reports a missing executable.
+
+Blame uses gix-blame through gix. It can blame text that is not saved, which
+`git blame` does only for a text on its standard input, and it reads a single line
+without parsing command output. It cannot be interrupted, so the pane reads on
+its own thread and skips the lines that the caret has left. The lock file holds
+gix-mailmap at 0.36.1: 0.36.2 needs a newer gix-actor than gix 0.90 uses, and
+the two do not compile together.
 
 ## Git writes
 
@@ -834,8 +841,8 @@ process-group cleanup. This change adds no dependencies or tools.
   dock itself is built on.
 - **Fixed places.** Navigation tabs are in the upper left pane and Outline in
   the lower one, so both are in view together, and tabs cannot be rearranged.
-  The one choice is which bottom view, if any, the right dock shows. It is a
-  command with choices, Right Pane, so the command palette offers it as well as
+  The one choice is which bottom views the right dock shows. It is a command
+  with choices, Show on the Right, so the command palette offers it as well as
   the View menu.
 - **Submenus: `PopupMenu` of gpui-component 0.10.** The View menu has no room
   for every bottom view, so a command can ask for its choices in a submenu. It
@@ -879,7 +886,8 @@ process-group cleanup. This change adds no dependencies or tools.
   schema number stays at 1. A layout saved with only two docks keeps its sizes
   and visibility and opens with Outline shown and nothing on the right.
 - **Shortcuts.** Ctrl+B and Ctrl+J hide and show the left and bottom docks,
-  Ctrl+Alt+U Outline alone, and Ctrl+0 resets the layout. Showing a view of a
+  Ctrl+Shift+B the right one, Ctrl+Alt+U Outline alone, and Ctrl+0 resets the
+  layout. Showing a view of a
   hidden dock shows the dock.
 - **Reset is not a layout change like the others.** Any other change, and a
   restart, keep the tab in front of each dock while it is still there. Reset
@@ -1368,6 +1376,15 @@ branches stay expanded so users can jump from a parent row with the same
 interaction as a child row. The component tree uses branch clicks for
 disclosure, so it would need a separate navigation interaction.
 
+## Formatted text in views
+
+Documentation from language servers is Markdown. gpui-component's `TextView`
+parses and draws it, with highlighted code, selection, copying and scrolling, so
+a view can hold Markdown (`ViewContent::Markdown`) and no parser is added. Its
+links are reported to the plugin instead of being opened, because most of them
+lead to source files, and its images are replaced by nothing, so that a text
+from a library loads nothing.
+
 ## Rust module trees
 
 Reuse the existing rust-analyzer process, LSP transport and `lsp-types`. Cargo
@@ -1575,7 +1592,7 @@ modules and a local dependency to exercise a cross-crate completion.
   gpui-component's `Tooltip`, which the workbench already uses, with the
   command's description, its shortcut and why it cannot run.
 - **The style is a session value of the workbench module.** View > Toolbar
-  is a choosing command like Right Pane, drawn by the existing submenu. The
+  is a choosing command like Show on the Right, drawn by the existing submenu. The
   choice is kept through `SessionState`, not the settings file, because it
   is a view of the window rather than a setting people edit.
 

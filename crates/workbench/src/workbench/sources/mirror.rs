@@ -16,6 +16,9 @@
 use super::*;
 use gpui::{MouseUpEvent, Point, component::input::InputEdit};
 
+/// The most lines that stay above the caret when the editor scrolls to it.
+const LINES_ABOVE: f64 = 8.;
+
 /// What one view shows of its text: the selection, the end the caret is at,
 /// and how far it is scrolled.
 #[derive(Clone)]
@@ -52,13 +55,31 @@ impl SourceEditor {
         }
     }
 
-    /// Scrolls to the caret, with a few lines above it, when the editor is
-    /// next laid out.
-    fn reveal_caret(&mut self, cx: &mut App) {
+    /// Whether the line with the caret was on screen when the editor was last
+    /// laid out.
+    pub(super) fn shows_caret(&self, cx: &App) -> bool {
+        let state = self.input.read(cx);
+        let (Some(text), Some(height)) = (state.text_bounds(), state.line_height()) else {
+            return false;
+        };
+        let height = f64::from(f32::from(height));
+        let top = caret_row(state) as f64 * height + state.scroll_y_f64();
+        (0. ..=f64::from(f32::from(text.size.height)) - height).contains(&top)
+    }
+
+    /// Scrolls to the caret when the editor is next laid out. Some lines stay
+    /// above it, so that what follows it and what leads to it can be read.
+    /// Text of `font_size` pixels is assumed until the editor was laid out.
+    pub(super) fn reveal_caret(&mut self, font_size: u32, cx: &mut App) {
         self.input.update(cx, |state, cx| {
-            let above = state.cursor_position().line.saturating_sub(8);
-            let height = state.line_height().map_or(0., f32::from);
-            state.set_scroll_y_f64(-f64::from(above) * f64::from(height), cx);
+            let height = f64::from(
+                (state.line_height()).map_or((font_size as f32 * 1.5).round(), f32::from),
+            );
+            let third = (state.text_bounds())
+                .map(|text| f64::from(f32::from(text.size.height)) / height / 3.);
+            let above = third.map_or(LINES_ABOVE, |third| third.min(LINES_ABOVE));
+            let first = (caret_row(state) as f64 - above.floor()).max(0.);
+            state.set_scroll_y_f64(-first * height, cx);
         });
     }
 
@@ -72,6 +93,12 @@ impl SourceEditor {
         });
         self.pending_scroll = Some(view.scroll);
     }
+}
+
+/// The row that the line with the caret starts at.
+fn caret_row(state: &EditorState) -> usize {
+    let line = state.cursor_position().line as usize;
+    state.display_map().buffer_line_to_display_row(line)
 }
 
 /// The bytes that a batch of edits replaced in the text before the batch, and
@@ -226,7 +253,7 @@ impl Workbench {
                             live.show_view(view, cx);
                         } else if live.place.review.is_some() {
                             // The review scrolled the editor; its caret is what counts.
-                            live.reveal_caret(cx);
+                            live.reveal_caret(0, cx);
                         }
                         if shown {
                             live.other_views.push((live.place, left));

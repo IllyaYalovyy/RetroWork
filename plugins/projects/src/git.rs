@@ -1,5 +1,6 @@
 //! Git state and actions for project worktrees and source files.
 
+mod blame;
 mod index;
 mod mutation;
 mod repository;

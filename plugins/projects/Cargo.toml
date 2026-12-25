@@ -8,7 +8,7 @@ publish.workspace = true
 
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["std"] }
-gix = { version = "0.90", default-features = false, features = ["sha1", "sha256", "status"] }
+gix = { version = "0.90", default-features = false, features = ["blame", "mailmap", "sha1", "sha256", "status"] }
 notify = { workspace = true }
 ropey = { workspace = true }
 retrowork-editor = { workspace = true }

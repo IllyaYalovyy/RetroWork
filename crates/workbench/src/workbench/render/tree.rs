@@ -64,9 +64,14 @@ fn pressed(node: &TreeNode, twice: bool) -> ViewEvent {
 }
 
 /// The icon of a row and its colour.
-fn icon(node: &TreeNode) -> Option<Icon> {
+fn icon(node: &TreeNode, cx: &App) -> Option<Icon> {
     let (name, color) = match node.kind? {
         RowKind::Output => return None,
+        kind @ RowKind::Name(name) => {
+            let color = crate::views::name_color(name, cx);
+            let icon = crate::views::row_icon(kind);
+            return Some(icon.text_color(color.unwrap_or(text_muted().into())));
+        }
         RowKind::Folder if node.expanded => (IconName::FolderOpen, Tone::Muted),
         RowKind::Folder => (IconName::Folder, Tone::Muted),
         RowKind::File => file_icon(&node.label),
@@ -242,7 +247,7 @@ impl Workbench {
                 node.check
                     .map(|check| self.tree_checkbox(tree, &id, node, check, cx)),
             )
-            .children(icon(node).map(|icon| {
+            .children(icon(node, cx).map(|icon| {
                 div()
                     .h(px(TREE_ROW_HEIGHT))
                     .flex_none()
@@ -381,8 +386,8 @@ impl Workbench {
             )
     }
 
-    /// The label in the colour of the row's state, and the detail, which is
-    /// the first to be shortened.
+    /// The label in the colour of the row's state, and the detail in the space
+    /// that the label leaves.
     fn tree_label(&self, depth: usize, node: &TreeNode, cx: &mut Context<Self>) -> AnyElement {
         if wraps(node) {
             return div()
@@ -418,12 +423,20 @@ impl Workbench {
                     .child(node.label.clone()),
             )
             .children(node.detail.clone().map(|detail| {
+                // The end of a folder says most, and the start of a signature.
+                let is_code = matches!(node.kind, Some(RowKind::Name(_)));
                 div()
+                    .flex_1()
                     .min_w_0()
-                    .flex_shrink(1000.)
                     .whitespace_nowrap()
                     .overflow_hidden()
-                    .text_ellipsis_start()
+                    .map(|part| {
+                        if is_code {
+                            part.text_ellipsis()
+                        } else {
+                            part.text_ellipsis_start()
+                        }
+                    })
                     .text_color(text_muted())
                     .child(detail)
             }))

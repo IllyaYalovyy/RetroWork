@@ -3,12 +3,12 @@
 
 use std::{cell::RefCell, rc::Rc};
 
-use serde_json::{Value, json};
+use serde_json::json;
 
 use crate::{
     activation::ActivationContext,
     command::{Choice, CommandContext, CommandDefinition, CommandError},
-    contribution::{MenuContext, ViewLocation},
+    contribution::{MenuContext, ViewLocation, ViewSpec},
     groups::{EditorGroup, SplitAxis},
     id::{CommandId, MenuId, ViewId},
     model::{TextModel, Tone, ViewContent, ViewProvider},
@@ -50,12 +50,14 @@ pub const COMMAND_CLEAR_OUTPUT: &str = "output.clear";
 pub const COMMAND_TOGGLE_LEFT_DOCK: &str = "view.toggle-left-dock";
 /// Shows or hides the bottom dock (View > Bottom Dock, Ctrl+J).
 pub const COMMAND_TOGGLE_BOTTOM_DOCK: &str = "view.toggle-bottom-dock";
-/// Brings a view of the bottom dock to the front, giving it a tab if it has
-/// none (View > Panel). Argument: `view`.
+/// Shows or hides the right dock (View > Right Dock, Ctrl+Shift+B).
+pub const COMMAND_TOGGLE_RIGHT_DOCK: &str = "view.toggle-right-dock";
+/// Brings a view of the bottom or right dock to the front, giving it a tab if
+/// it has none (View > Panel). Argument: `view`.
 pub const COMMAND_SHOW_PANEL: &str = "view.show-panel";
-/// Shows a view of the bottom dock in the right dock instead, or empties the
-/// right dock (View > Right Pane). Argument: `view`, the view's id or null.
-pub const COMMAND_RIGHT_PANE: &str = "view.right-pane";
+/// Shows a view in the right dock, or takes it out of there when it is shown
+/// (View > Show on the Right). Argument: `view`.
+pub const COMMAND_SHOW_ON_RIGHT: &str = "view.show-on-right";
 /// Restores the docks of a fresh launch: default sizes and visibility, nothing
 /// on the right and the first tab of each in front (View > Reset Layout, Ctrl+0).
 pub const COMMAND_RESET_LAYOUT: &str = "view.reset-layout";
@@ -91,9 +93,9 @@ pub(crate) struct CoreModule {
 
 struct OutputView(Rc<OutputLog>);
 
-/// Every view that belongs in the bottom dock. Those with a tab are selected.
+/// Every view of the bottom and the right dock. Those with a tab are selected.
 fn panel_choices(shell: &Shell) -> Vec<Choice> {
-    (shell.views_of(ViewLocation::Bottom))
+    (shell.panels())
         .map(|view| Choice {
             id: view.id.to_string(),
             label: view.title.clone(),
@@ -105,51 +107,44 @@ fn panel_choices(shell: &Shell) -> Vec<Choice> {
 }
 
 fn show_panel(cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
-    let name = cx.string_arg("view")?;
-    let view = (cx.shell.views_of(ViewLocation::Bottom))
-        .find(|view| view.id.as_str() == name)
-        .map(|view| view.id.clone())
-        .ok_or_else(|| {
-            CommandError::InvalidArguments(format!("`{name}` is not a view of the bottom dock"))
-        })?;
+    let view = panel(cx)?.id.clone();
     cx.shell.show_view(view);
     Ok(())
 }
 
-/// None, and every view that can be in the right dock.
-fn right_pane_choices(shell: &Shell) -> Vec<Choice> {
-    let chosen = (shell.docked_views(ViewLocation::Right).first()).map(|view| &view.id);
-    let none = Choice {
-        id: "none".to_owned(),
-        label: "None".to_owned(),
-        args: json!({"view": null}),
-        selected: chosen.is_none(),
-        unavailable: None,
-    };
-    let views = shell.right_dock_choices().map(|view| Choice {
-        id: view.id.to_string(),
-        label: view.title.clone(),
-        args: json!({"view": view.id}),
-        selected: chosen == Some(&view.id),
-        unavailable: None,
-    });
-    std::iter::once(none).chain(views).collect()
+/// The view of the bottom or right dock that the argument `view` names.
+fn panel<'a>(cx: &'a CommandContext<'_>) -> Result<&'a ViewSpec, CommandError> {
+    let name = cx.string_arg("view")?;
+    (cx.shell.panels())
+        .find(|view| view.id.as_str() == name)
+        .ok_or_else(|| {
+            CommandError::InvalidArguments(format!(
+                "`{name}` is not a view of the bottom or the right dock"
+            ))
+        })
 }
 
-fn set_right_pane(cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
-    let chosen = cx.args.and_then(|args| args.get("view"));
-    let view = if chosen.is_some_and(Value::is_null) {
-        None
+/// Every view that can be in the right dock. Those that are there are selected.
+fn right_choices(shell: &Shell) -> Vec<Choice> {
+    (shell.panels())
+        .map(|view| Choice {
+            id: view.id.to_string(),
+            label: view.title.clone(),
+            args: json!({"view": view.id}),
+            selected: shell.is_on_right(view),
+            unavailable: None,
+        })
+        .collect()
+}
+
+fn show_on_right(cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
+    let view = panel(cx)?;
+    let (id, shown) = (view.id.clone(), cx.shell.is_on_right(view));
+    if shown {
+        cx.shell.take_from_right(&id);
     } else {
-        let name = cx.string_arg("view")?;
-        let view = (cx.shell.right_dock_choices())
-            .find(|view| view.id.as_str() == name)
-            .ok_or_else(|| {
-                CommandError::InvalidArguments(format!("`{name}` is not a view of the bottom dock"))
-            })?;
-        Some(view.id.clone())
-    };
-    cx.shell.set_right_view(view);
+        cx.shell.show_on_right(&id);
+    }
     Ok(())
 }
 
@@ -321,14 +316,33 @@ impl Module for CoreModule {
                 "ctrl-j",
                 110,
             ),
+            (
+                COMMAND_TOGGLE_RIGHT_DOCK,
+                "Right Dock",
+                "toggle-right-dock",
+                ViewLocation::Right,
+                "ctrl-shift-b",
+                111,
+            ),
         ] {
-            cx.command(CommandId::literal(command), name, move |cx| {
-                let visible = cx.shell.layout().is_visible(location);
-                cx.shell.set_dock_visible(location, !visible);
-                let state = if visible { "hidden" } else { "shown" };
-                cx.shell.set_status(format!("{name} {state}"));
-                Ok(())
-            })?;
+            cx.register_command(
+                CommandDefinition::new(CommandId::literal(command), name, move |cx| {
+                    let visible = cx.shell.layout().is_visible(location);
+                    cx.shell.set_dock_visible(location, !visible);
+                    let state = if visible { "hidden" } else { "shown" };
+                    cx.shell.set_status(format!("{name} {state}"));
+                    Ok(())
+                })
+                .available_when(move |shell, _, _| {
+                    if location == ViewLocation::Right && shell.docked_views(location).is_empty() {
+                        return Err("The right dock is empty".into());
+                    }
+                    Ok(())
+                })
+                .checked_when(move |shell| {
+                    shell.layout().is_visible(location) && shell.active_view(location).is_some()
+                }),
+            )?;
             cx.menu_item(
                 MenuId::literal(MENU_VIEW),
                 item,
@@ -357,19 +371,19 @@ impl Module for CoreModule {
 
         cx.register_command(
             CommandDefinition::new(
-                CommandId::literal(COMMAND_RIGHT_PANE),
-                "Right Pane",
-                set_right_pane,
+                CommandId::literal(COMMAND_SHOW_ON_RIGHT),
+                "Show on the Right",
+                show_on_right,
             )
             .requires_arguments()
-            .choices(|shell, _| right_pane_choices(shell))
+            .choices(|shell, _| right_choices(shell))
             .choices_in_submenu(),
         )?;
         cx.menu_item(
             MenuId::literal(MENU_VIEW),
-            "right-pane",
-            "Right Pane",
-            CommandId::literal(COMMAND_RIGHT_PANE),
+            "show-on-right",
+            "Show on the Right",
+            CommandId::literal(COMMAND_SHOW_ON_RIGHT),
             None,
             115,
         )?;
@@ -401,6 +415,8 @@ impl Module for CoreModule {
             (COMMAND_CLOSE_DOCUMENT, &["tab"] as &[_]),
             (COMMAND_TOGGLE_LEFT_DOCK, &["sidebar", "explorer"] as &[_]),
             (COMMAND_TOGGLE_BOTTOM_DOCK, &["panel"] as &[_]),
+            (COMMAND_TOGGLE_RIGHT_DOCK, &["pane", "sidebar"] as &[_]),
+            (COMMAND_SHOW_ON_RIGHT, &["pane", "side by side"] as &[_]),
             (COMMAND_SHOW_OUTPUT, &["console"] as &[_]),
             (COMMAND_RESET_LAYOUT, &["default windows"] as &[_]),
             (COMMAND_SPLIT_RIGHT, &["side by side", "columns"] as &[_]),

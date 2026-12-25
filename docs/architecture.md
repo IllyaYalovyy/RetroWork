@@ -128,6 +128,13 @@ comparison accepts UTF-8 text and index blobs up to 1 MiB and shares the
 editor's 256-mark budget. Materialized files under collapsed sparse index
 directories report unavailable gutter comparisons.
 
+The Blame pane has a worker of its own, because the history of a line can take
+longer to read than the status. Once the caret rests, it takes the newest line
+and drops the ones before it. It gives gix the text of the editor, normalized as Git
+would store it, on top of the last commit, so that lines without a commit are
+those the user changed. An answer is shown only while the caret is still on that
+line of that text.
+
 Each Projects tree uses its project's worktree snapshot, including when a
 parent and nested repository both track a path. Changes identifies rows by
 worktree. At dispatch the editor must still resolve a regular working file
@@ -459,19 +466,19 @@ A front end:
   the tabs of `shell.docked_views(location)`, and reports a finished resize with
   `platform.set_dock_size(location, size)` and a closed tab with
   `platform.close_view(view)`. The View commands that hide, show
-  and reset the docks and choose the right pane run in the platform. The layout
+  and reset the docks and move views to the right one run in the platform. The layout
   is saved in the state file with the active views and read back loosely, so an
   outdated or damaged layout gives the default layout and a message, never a
   lost session.
-  A module registers a view in the upper or the lower pane of the left dock, or
-  in the bottom dock. The right dock shows at most one view of the bottom dock,
-  which the user chooses and the layout records, and is not drawn without one.
-  The view keeps its scroll position and its context there, and returns to its
-  place among the bottom tabs. A view that is empty until the user asks for
+  A module registers a view in the upper or the lower pane of the left dock, in
+  the bottom dock or in the right dock. The user can move views of the bottom
+  dock to the right one, which the layout records. A view keeps its scroll
+  position and its context there, and returns to its place among the bottom
+  tabs. A dock without tabs is not drawn. A view that is empty until the user asks for
   something is registered as shown on demand
   (`ActivationContext::view_on_demand`): it gets its tab when something shows it
   and keeps it until the user or its module closes it. View > Panel lists every
-  view of the bottom dock. A toolbar button of a mode, such as a debugger's
+  view of the bottom and the right dock. A toolbar button of a mode, such as a debugger's
   controls, names the command that can run in it
   (`ActivationContext::toolbar_item_while`) and is drawn only then. A module adds
   buttons to the front view of a
@@ -1496,11 +1503,20 @@ formatting without a replacement.
 
 ### Explicit assistance
 
-`assist.rs` runs Complete, Signature Help, Show Documentation, Rename Symbol
+`documentation.rs` fills the Documentation pane. While the pane is on screen and
+not pinned, it asks for the hover text and the signature at the caret once the
+caret rests, as background requests that never delay a command. A question
+belongs to a document, a path, a text revision, an analysis epoch and a place.
+Any other place withdraws it, except within the word that the last answer is
+about. The last answer stays for a moment while the next one is under way, so
+that the pane does not flicker. `documentation/page.rs` turns the answers into
+Markdown, which the workbench draws with the text view of the component library.
+
+`assist.rs` runs Complete, Rename Symbol
 and Code Actions for the active document's cursor, one request at a time; a
 new request withdraws the one waiting. Answers are read in `answers.rs` with
-`lsp-types` into text lines or choices, capped at 1000 items and 200 lines.
-The Assistance view is a tree with the heading, then its lines or choices; its
+`lsp-types` into choices, capped at 1000 items.
+The Assistance view is a tree with the heading, then its choices; its
 input field holds the name for Rename Symbol. Activating a choice or submitting
 a new name prepares the edit. The adapter reads text edits and ordered
 create, rename and delete operations with `lsp-types`. It checks the

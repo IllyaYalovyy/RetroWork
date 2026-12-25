@@ -28,11 +28,18 @@ pub(crate) fn params(text_document: TextDocumentIdentifier) -> Value {
 /// A symbol in server order, with its nesting depth and protocol coordinates.
 pub(crate) struct Symbol {
     pub(crate) name: String,
+    /// More about it, such as its signature.
+    pub(crate) detail: Option<String>,
     pub(crate) kind: SymbolKind,
     pub(crate) path: PathBuf,
     pub(crate) depth: usize,
     pub(crate) range: Range,
     pub(crate) selection: Position,
+}
+
+/// A parameter list that is written over several lines, as if it was on one.
+fn on_one_line(signature: &str) -> String {
+    signature.replace("( ", "(").replace(", )", ")")
 }
 
 /// Returns at most the shared result limit. Legacy flat responses have no
@@ -44,6 +51,7 @@ pub(crate) fn decode(value: Value, origin: &Path) -> serde_json::Result<Vec<Symb
             let depth = symbol.parent.map_or(0, |parent| result[parent].depth + 1);
             result.push(Symbol {
                 name: symbol.name,
+                detail: symbol.detail.map(|detail| on_one_line(&detail)),
                 kind: symbol.kind,
                 path: origin.to_owned(),
                 depth,
@@ -62,6 +70,7 @@ pub(crate) fn decode(value: Value, origin: &Path) -> serde_json::Result<Vec<Symb
                     let location = symbol.location;
                     Some(Symbol {
                         name: symbol.name,
+                        detail: None,
                         kind: symbol.kind,
                         path: path_of(&location.uri)?,
                         depth: 0,
@@ -156,7 +165,7 @@ fn nested(
             #[allow(deprecated)]
             DocumentSymbol {
                 name: symbol.name.clone(),
-                detail: None,
+                detail: symbol.detail.clone(),
                 kind: symbol.kind,
                 tags: None,
                 deprecated: None,
@@ -175,6 +184,7 @@ fn flatten(symbols: Vec<DocumentSymbol>, depth: usize, path: &Path, result: &mut
         }
         result.push(Symbol {
             name: symbol.name,
+            detail: symbol.detail,
             kind: symbol.kind,
             path: path.to_owned(),
             depth,

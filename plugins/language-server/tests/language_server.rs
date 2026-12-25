@@ -15,18 +15,19 @@ use std::{
 use retrowork_editor::{DOCUMENT_SOURCE, EditorModule};
 use retrowork_language_server::{
     COMMAND_CALL_HIERARCHY, COMMAND_CODE_ACTIONS, COMMAND_COMPLETE, COMMAND_DECLARATION,
-    COMMAND_DEFINITION, COMMAND_DOCUMENTATION, COMMAND_IMPLEMENTATIONS, COMMAND_REFERENCES,
-    COMMAND_RENAME, COMMAND_RESTART, COMMAND_RESTART_SERVER, COMMAND_SIGNATURE, COMMAND_SYMBOLS,
-    COMMAND_TYPE_DEFINITION, COMMAND_UNDO_EDIT, COMMAND_WORKSPACE_SYMBOLS, LanguageServerModule,
-    LanguageServers, MAX_DIAGNOSTICS, MAX_PENDING_REQUESTS, MAX_RESULTS, RequestError,
-    RequestHandle, ServerSpec, ServerState, VIEW_ASSIST, VIEW_LOCATIONS, VIEW_SERVERS,
-    WorkspaceRoot,
+    COMMAND_DEFINITION, COMMAND_DOCUMENTATION, COMMAND_IMPLEMENTATIONS, COMMAND_PIN_DOCUMENTATION,
+    COMMAND_REFERENCES, COMMAND_RENAME, COMMAND_RESTART, COMMAND_RESTART_SERVER, COMMAND_SIGNATURE,
+    COMMAND_SYMBOLS, COMMAND_TYPE_DEFINITION, COMMAND_UNDO_EDIT, COMMAND_WORKSPACE_SYMBOLS,
+    LanguageServerModule, LanguageServers, MAX_DIAGNOSTICS, MAX_PENDING_REQUESTS, MAX_RESULTS,
+    RequestError, RequestHandle, ServerSpec, ServerState, VIEW_ASSIST, VIEW_DOCUMENTATION,
+    VIEW_LOCATIONS, VIEW_SERVERS, WorkspaceRoot,
 };
 use retrowork_platform::workspace_edit::PreviewDecision;
 use retrowork_platform::{
-    ActivationContext, ActivationError, CommandId, Dependency, DocumentId, DocumentKind,
-    FocusTarget, MenuId, Module, ModuleManifest, Platform, SourceChoiceEvent, StatusProgress,
-    TableModel, TextPoint, ViewContent, ViewEvent, ViewId, ViewTarget,
+    ActivationContext, ActivationError, CommandId, Dependency, DesktopRequest, DocumentId,
+    DocumentKind, FocusTarget, MenuId, Module, ModuleManifest, NameKind, Platform, RowKind,
+    SourceChoiceEvent, StatusProgress, TableModel, TextPoint, ViewContent, ViewEvent, ViewId,
+    ViewLocation, ViewTarget,
     document_session::{DiagnosticDetails, DocumentSession, RelatedInformation, SourceEvent},
     task::Cancellation,
 };
@@ -1252,6 +1253,67 @@ fn cancelled_and_outdated_answers_are_never_applied() {
         2,
         "the cancelled answer was dropped"
     );
+}
+
+#[test]
+fn outline_rows_say_what_they_are_and_can_be_sorted() {
+    let project = Project::new();
+    let symbol = |name: &str, kind: u32, column: u32, detail: &str| {
+        json!({
+            "name": name, "kind": kind, "detail": detail,
+            "range": range(0, column), "selectionRange": range(0, column),
+        })
+    };
+    let answers = json!({ "textDocument/documentSymbol": [
+        symbol("alpha", 12, 0, "fn(u32)"), symbol("Zone", 23, 1, ""), symbol("MAX", 14, 2, "u8"),
+    ]});
+    let mut platform = Platform::builder()
+        .module(EditorModule)
+        .module(LanguageServerModule)
+        .module(project.adapter(
+            FAKE,
+            &[
+                "--answers",
+                &answering(&project, &answers)[1],
+                "--capabilities",
+                r#"{"documentSymbolProvider":true}"#,
+            ],
+            Duration::from_secs(20),
+        ))
+        .user_settings(project.directory.path().join("settings.toml"))
+        .build();
+    open_ready(&mut platform, &project);
+    let rows = |platform: &Platform| {
+        let view = ViewId::literal("language-server.outline");
+        let Some(ViewContent::Tree(tree)) = platform.view_content(&view) else {
+            panic!("expected the Outline tree");
+        };
+        (tree.roots.into_iter())
+            .map(|node| (node.label, node.kind, node.detail.unwrap_or_default()))
+            .collect::<Vec<_>>()
+    };
+    let name = |kind| Some(RowKind::Name(kind));
+    let alpha = (
+        "alpha".to_owned(),
+        name(NameKind::Function),
+        "fn(u32)".to_owned(),
+    );
+    let zone = ("Zone".to_owned(), name(NameKind::Struct), String::new());
+    let max = ("MAX".to_owned(), name(NameKind::Constant), "u8".to_owned());
+    let source = [alpha.clone(), zone.clone(), max.clone()];
+    settle(&mut platform, "the symbols arrive", |platform| {
+        rows(platform) == source
+    });
+
+    for (order, expected) in [
+        ("name", [alpha.clone(), max.clone(), zone.clone()]),
+        ("kind", [zone.clone(), max.clone(), alpha.clone()]),
+        ("source", source),
+    ] {
+        let command = CommandId::literal("language-server.outline-order");
+        (platform.execute(&command, Some(&json!({ "order": order })))).unwrap();
+        assert_eq!(rows(&platform), expected, "{order}");
+    }
 }
 
 #[test]
@@ -2802,13 +2864,6 @@ fn menu_and_palette_commands_follow_static_capabilities_including_false_and_opti
         ("go", COMMAND_REFERENCES, "textDocument/references", false),
         ("go", COMMAND_SYMBOLS, "textDocument/documentSymbol", false),
         ("code", COMMAND_COMPLETE, "textDocument/completion", true),
-        (
-            "code",
-            COMMAND_SIGNATURE,
-            "textDocument/signatureHelp",
-            false,
-        ),
-        ("code", COMMAND_DOCUMENTATION, "textDocument/hover", false),
         ("code", COMMAND_RENAME, "textDocument/rename", true),
         (
             "code",
@@ -2997,16 +3052,10 @@ fn a_definition_in_a_shared_checkout_module_uses_the_owning_server() {
             "textDocument/references": [{ "uri": project.uri("main.fake"), "range": range(0, 0) }],
         }),
     );
-    run_until(
-        &mut platform,
-        COMMAND_DOCUMENTATION,
-        "Documentation for `greet`",
-    );
-    assert!(
-        assistance(&platform)
-            .iter()
-            .any(|row| row.contains("Documentation for the shared module"))
-    );
+    execute(&mut platform, COMMAND_DOCUMENTATION);
+    settle(&mut platform, "the owning server explains it", |platform| {
+        documentation(platform) == "Documentation for the shared module"
+    });
     run_until(&mut platform, COMMAND_REFERENCES, "1 reference");
     for method in ["textDocument/hover", "textDocument/references"] {
         assert_eq!(
@@ -3646,85 +3695,177 @@ fn assistance_requests(project: &Project) -> usize {
         .sum()
 }
 
-#[test]
-fn assistance_is_asked_only_by_commands_and_never_edits_the_text() {
-    let project = Project::new();
-    fs::write(project.file("main.fake"), "fn main() { gre }").unwrap();
-    let answers = json!({
-        "textDocument/hover": { "contents": { "kind": "plaintext", "value": "fn greet()\n\nSays hello.\n```" } },
-        "textDocument/signatureHelp": {
-            "signatures": [
-                { "label": "greet(name: &str)", "documentation": "Greets.",
-                  "parameters": [{ "label": "name: &str" }] },
-                { "label": "greet()" },
-            ],
-            "activeSignature": 0,
-            "activeParameter": 0,
-        },
+/// What the Documentation pane says: the line above its text and the text, or
+/// why it is empty.
+fn documentation(platform: &Platform) -> String {
+    let view = ViewId::literal(VIEW_DOCUMENTATION);
+    let Some(ViewContent::Markdown(shown)) = platform.view_content(&view) else {
+        panic!("expected formatted text");
+    };
+    match shown.header {
+        _ if shown.text.is_empty() => shown.empty_hint,
+        Some(header) => format!("{}\n{}", header.text, shown.text),
+        None => shown.text.to_string(),
+    }
+}
+
+/// Answers a hover with a text about `word`, which starts at column `start` of
+/// the first line.
+fn explain(project: &Project, word: &str, start: u32) -> Vec<String> {
+    let hover = json!({
+        "contents": { "kind": "markdown", "value": format!("About **{word}**.") },
+        "range": range_in_line(start, start + word.len() as u32),
     });
-    let mut platform = platform_with_flags(&project, &answering(&project, &answers));
+    answering(project, &json!({ "textDocument/hover": hover }))
+}
+
+#[test]
+fn documentation_follows_the_caret_while_its_pane_is_open_and_not_pinned() {
+    let project = Project::new();
+    fs::write(project.file("main.fake"), "fn main() { greet(name) }").unwrap();
+    let mut platform = platform_with_flags(&project, &explain(&project, "greet", 12));
     let id = open_ready(&mut platform, &project);
-    session(&platform, id)
-        .unwrap()
-        .set_cursor(TextPoint::new(1, 16));
+    let go = |platform: &mut Platform, column| {
+        let session = session(platform, id).unwrap();
+        session.set_cursor(TextPoint::new(1, column));
+        platform.caret_rested();
+    };
+    let asked = || project.received_of("textDocument/hover").len();
 
-    // Typing, moving and waiting ask for nothing.
-    edit(&mut platform, id, "fn main() { gre() }");
-    platform.pump();
-    edit(&mut platform, id, "fn main() { gre }");
-    settle_log(
-        &mut platform,
-        &project,
-        "the text reaches the server",
-        |log| {
-            log.iter()
-                .filter(|m| m["method"] == "textDocument/didChange")
-                .count()
-                == 2
-        },
-    );
+    // Nothing is asked before the pane is open.
+    go(&mut platform, 14);
+    edit(&mut platform, id, "fn main() { greet(name); }");
+    settle_log(&mut platform, &project, "the text arrives", |log| {
+        log.iter()
+            .any(|message| message["method"] == "textDocument/didChange")
+    });
     assert_eq!(assistance_requests(&project), 0);
-    assert!(assistance(&platform).is_empty());
 
-    run_until(
+    execute(&mut platform, COMMAND_DOCUMENTATION);
+    settle(&mut platform, "the word is explained", |platform| {
+        documentation(platform) == "About **greet**."
+    });
+    assert_eq!(
+        platform
+            .shell()
+            .dock_of(&ViewId::literal(VIEW_DOCUMENTATION)),
+        Some(ViewLocation::Right)
+    );
+
+    // The answer holds for the whole word. Another word is asked about.
+    go(&mut platform, 17);
+    assert_eq!(documentation(&platform), "About **greet**.");
+    assert_eq!(asked(), 1);
+    explain(&project, "name", 18);
+    go(&mut platform, 20);
+    settle(&mut platform, "the pane follows the caret", |platform| {
+        documentation(platform) == "About **name**."
+    });
+
+    // A pinned pane stays, until it is asked about another place.
+    execute(&mut platform, COMMAND_PIN_DOCUMENTATION);
+    explain(&project, "greet", 12);
+    go(&mut platform, 14);
+    assert_eq!(documentation(&platform), "Pinned\nAbout **name**.");
+    execute(&mut platform, COMMAND_DOCUMENTATION);
+    settle(
         &mut platform,
-        COMMAND_DOCUMENTATION,
-        "Documentation for `gre`",
+        "the pinned pane shows the caret's word",
+        |platform| documentation(platform) == "Pinned\nAbout **greet**.",
     );
-    assert_eq!(
-        assistance(&platform),
-        ["Documentation for `gre`", "  fn greet()", "  Says hello."]
-    );
-    assert_eq!(project.received_of("textDocument/hover").len(), 1);
-    assert_eq!(
-        project.received_of("textDocument/hover")[0]["params"]["position"],
-        json!({ "line": 0, "character": 15 })
-    );
+    execute(&mut platform, COMMAND_PIN_DOCUMENTATION);
 
-    run_until(&mut platform, COMMAND_SIGNATURE, "Signature help for `gre`");
-    assert_eq!(
-        assistance(&platform),
-        [
-            "Signature help for `gre`",
-            "  ▶ greet(name: &str)",
-            "      parameter: name: &str",
-            "      Greets.",
-            "    greet()",
-        ]
-    );
-
-    // Nothing was inserted, and no other request was sent.
-    assert_eq!(session(&platform, id).unwrap().text(), "fn main() { gre }");
-    assert_eq!(assistance_requests(&project), 2);
-
-    // No answer says so.
+    // Nothing is known about the start of the line.
     answering(&project, &json!({}));
-    run_until(
-        &mut platform,
-        COMMAND_DOCUMENTATION,
-        "No documentation for `gre`",
+    go(&mut platform, 1);
+    settle(&mut platform, "the old answer is gone", |platform| {
+        documentation(platform) == "Nothing to explain at the caret"
+    });
+
+    let before = asked();
+    platform.close_view(&ViewId::literal(VIEW_DOCUMENTATION));
+    go(&mut platform, 14);
+    platform.wait(Duration::from_millis(200));
+    platform.pump();
+    assert_eq!(asked(), before);
+    assert_eq!(
+        session(&platform, id).unwrap().text(),
+        "fn main() { greet(name); }"
     );
-    assert_eq!(assistance(&platform), ["No documentation for `gre`"]);
+}
+
+#[test]
+fn links_in_the_documentation_lead_to_source_or_to_the_web() {
+    let project = Project::new();
+    let other = other_project(&project);
+    let lib = other.join("lib.fake");
+    let mut flags = explain(&project, "main", 3);
+    let answers = json!({
+        "textDocument/hover": { "contents": "About main." },
+        "workspace/symbol": [
+            { "name": "Greeting", "kind": 23, "containerName": "Other<T>",
+              "location": { "uri": project.uri("main.fake"), "range": range(0, 0) } },
+            { "name": "Greeting", "kind": 23,
+              "location": { "uri": uri_of(&lib), "range": range(2, 4) } },
+            { "name": "greet", "kind": 6, "containerName": "Greeting<T>",
+              "location": { "uri": uri_of(&lib), "range": range(1, 0) } },
+        ],
+    });
+    flags.extend(answering(&project, &answers));
+    let mut platform = platform_with_flags(&project, &flags);
+    open_ready(&mut platform, &project);
+    execute(&mut platform, COMMAND_DOCUMENTATION);
+    settle(&mut platform, "the text", |platform| {
+        documentation(platform) == "About main."
+    });
+    let follow = |platform: &mut Platform, link: &str| {
+        let view = ViewTarget::View(ViewId::literal(VIEW_DOCUMENTATION));
+        platform.view_event(&view, ViewEvent::OpenLink(link.to_owned()))
+    };
+    let at = |platform: &Platform| {
+        let document = platform.shell().active_document()?;
+        Some((
+            document.backing_file()?.to_owned(),
+            revealed(platform, document.id)?,
+        ))
+    };
+
+    let place = format!("{}#0:3", uri_of(&lib));
+    follow(&mut platform, &place).unwrap();
+    assert_eq!(at(&platform), Some((lib.clone(), TextPoint::new(1, 4))));
+
+    // The pages of generated documentation lead to the items they describe.
+    let explained = |platform: &mut Platform| {
+        open(platform, &project.file("main.fake"));
+        settle(platform, "the text", |platform| {
+            documentation(platform) == "About main."
+        });
+    };
+    for (page, point) in [
+        ("struct.Greeting.html#method.greet", TextPoint::new(2, 1)),
+        ("struct.Greeting.html", TextPoint::new(1, 1)),
+    ] {
+        explained(&mut platform);
+        let page = format!("https://docs.rs/app/1.0.0/app/{page}");
+        follow(&mut platform, &page).unwrap();
+        settle(&mut platform, "the item opens", |platform| {
+            at(platform).is_some_and(|(_, at)| at == point)
+        });
+    }
+    let web = "https://doc.rust-lang.org/std/struct.Unknown.html";
+    explained(&mut platform);
+    follow(&mut platform, web).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let asked = loop {
+        if let Some(request) = platform.shell_mut().take_desktop_request() {
+            break request;
+        }
+        assert!(Instant::now() < deadline, "the browser was not asked");
+        platform.wait(Duration::from_millis(20));
+        platform.pump();
+    };
+    assert_eq!(asked, DesktopRequest::Browse(web.to_owned()));
+    assert!(follow(&mut platform, "javascript:alert(1)").is_err());
 }
 
 fn pick_completion(platform: &mut Platform, row: usize) -> Result<(), String> {
@@ -5949,16 +6090,7 @@ fn progress_names_the_project_and_empty_answers_during_work_are_incomplete() {
     });
     assert_eq!(revealed(&platform, id), None);
     execute(&mut platform, COMMAND_DOCUMENTATION);
-    settle(
-        &mut platform,
-        "empty Markdown during indexing is incomplete",
-        |platform| {
-            platform
-                .shell()
-                .status()
-                .contains("results may be incomplete")
-        },
-    );
+    assert_eq!(documentation(&platform), "Waiting for language analysis…");
 
     execute(&mut platform, retrowork_language_server::COMMAND_SHOW_LOG);
     let log = ViewId::literal(retrowork_language_server::VIEW_LOG);
@@ -5994,11 +6126,10 @@ fn progress_names_the_project_and_empty_answers_during_work_are_incomplete() {
     settle(&mut platform, "a complete empty answer", |platform| {
         platform.shell().status().starts_with("No definition")
     });
-    execute(&mut platform, COMMAND_DOCUMENTATION);
     settle(
         &mut platform,
-        "empty Markdown after indexing has no documentation",
-        |platform| platform.shell().status().starts_with("No documentation"),
+        "empty Markdown after indexing explains nothing",
+        |platform| documentation(platform) == "Nothing to explain at the caret",
     );
 }
 

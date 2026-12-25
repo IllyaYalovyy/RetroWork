@@ -1,11 +1,11 @@
-//! The size and visibility of the docks, and the view the right dock shows.
+//! The size and visibility of the docks, and the views the user put in the
+//! right one.
 //!
-//! The layout is shell state: commands show and hide docks and choose the view
-//! on the right, the front end reports a resize once a drag ends, and the
-//! platform saves the layout with the rest of the session. Sizes are logical
-//! pixels.
+//! The layout is shell state: commands show and hide docks and move views to
+//! the right, the front end reports a resize once a drag ends, and the platform
+//! saves the layout with the rest of the session. Sizes are logical pixels.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -33,8 +33,8 @@ const MAX_SHARE: f32 = 0.6;
 /// One dock: how large it is and whether it is shown.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DockState {
-    /// Width of the left dock, or height of the bottom dock or the lower left
-    /// pane.
+    /// Width of the left or right dock, or height of the bottom dock or the
+    /// lower left pane.
     pub size: f32,
     /// Whether the dock is shown.
     pub visible: bool,
@@ -51,14 +51,13 @@ pub struct DockLayout {
     pub left_lower: DockState,
     /// The bottom dock's size and visibility.
     pub bottom: DockState,
-    #[serde(default = "default_right_width")]
-    /// Width of the right dock.
-    pub right_width: f32,
-    /// The view of the bottom dock that is shown in the right dock instead. The
-    /// right dock is hidden without one. The view of a module that is not loaded
-    /// is kept.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub right_view: Option<ViewId>,
+    /// The right dock's size and visibility. Without views it is not shown.
+    #[serde(default = "default_right")]
+    pub right: DockState,
+    /// The views registered for the bottom dock that are in the right dock
+    /// instead. The view of a module that is not loaded is kept.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(crate) on_right: BTreeSet<ViewId>,
     /// The views whose tab was opened (`true`) or closed (`false`) against
     /// what [`ViewSpec::on_demand`] says.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -72,8 +71,11 @@ fn default_left_lower() -> DockState {
     }
 }
 
-fn default_right_width() -> f32 {
-    280.
+fn default_right() -> DockState {
+    DockState {
+        size: 320.,
+        visible: true,
+    }
 }
 
 impl Default for DockLayout {
@@ -89,8 +91,8 @@ impl Default for DockLayout {
                 size: 190.,
                 visible: true,
             },
-            right_width: default_right_width(),
-            right_view: None,
+            right: default_right(),
+            on_right: BTreeSet::new(),
             tabs: BTreeMap::new(),
         }
     }
@@ -98,8 +100,9 @@ impl Default for DockLayout {
 
 impl std::fmt::Display for DockLayout {
     /// The layout in one line, e.g. `left 300 shown, left-lower 240 hidden,
-    /// bottom 190 shown, right 280 output`, followed by the tabs that were
-    /// opened and closed, e.g. `, tab projects.coverage opened`.
+    /// bottom 190 shown, right 320 shown`, followed by the views moved to the
+    /// right and the tabs that were opened and closed, e.g. `, output on the
+    /// right, tab projects.coverage opened`.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let word = |dock: &DockState| if dock.visible { "shown" } else { "hidden" };
         write!(
@@ -111,9 +114,12 @@ impl std::fmt::Display for DockLayout {
             word(&self.left_lower),
             self.bottom.size,
             word(&self.bottom),
-            self.right_width,
-            self.right_view.as_ref().map_or("empty", ViewId::as_str),
+            self.right.size,
+            word(&self.right),
         )?;
+        for view in &self.on_right {
+            write!(formatter, ", {view} on the right")?;
+        }
         for (view, open) in &self.tabs {
             let state = if *open { "opened" } else { "closed" };
             write!(formatter, ", tab {view} {state}")?;
@@ -144,7 +150,7 @@ impl DockLayout {
             ViewLocation::Left => Some(self.left.size),
             ViewLocation::LeftLower => Some(self.left_lower.size),
             ViewLocation::Bottom => Some(self.bottom.size),
-            ViewLocation::Right => Some(self.right_width),
+            ViewLocation::Right => Some(self.right.size),
             ViewLocation::Dialog => None,
         }
     }
@@ -155,7 +161,7 @@ impl DockLayout {
             ViewLocation::Left => self.left.visible,
             ViewLocation::LeftLower => self.left.visible && self.left_lower.visible,
             ViewLocation::Bottom => self.bottom.visible,
-            ViewLocation::Right => self.right_view.is_some(),
+            ViewLocation::Right => self.right.visible,
             ViewLocation::Dialog => false,
         }
     }
@@ -181,7 +187,7 @@ impl DockLayout {
             ViewLocation::Left => &mut self.left.size,
             ViewLocation::LeftLower => &mut self.left_lower.size,
             ViewLocation::Bottom => &mut self.bottom.size,
-            ViewLocation::Right => &mut self.right_width,
+            ViewLocation::Right => &mut self.right.size,
             ViewLocation::Dialog => return false,
         };
         if !size.is_finite() {
@@ -195,14 +201,18 @@ impl DockLayout {
     }
 
     /// Shows or hides a dock. Showing the lower left pane shows the left dock
-    /// too. The right dock has no setting of its own: it is shown while it has a
-    /// view. Returns whether the layout changed.
+    /// too. Returns whether the layout changed.
     pub fn set_visible(&mut self, location: ViewLocation, visible: bool) -> bool {
-        let before = (
-            self.left.visible,
-            self.left_lower.visible,
-            self.bottom.visible,
-        );
+        let shown = |layout: &Self| {
+            [
+                &layout.left,
+                &layout.left_lower,
+                &layout.bottom,
+                &layout.right,
+            ]
+            .map(|dock| dock.visible)
+        };
+        let before = shown(self);
         match location {
             ViewLocation::Left => self.left.visible = visible,
             ViewLocation::LeftLower => {
@@ -210,14 +220,10 @@ impl DockLayout {
                 self.left.visible |= visible;
             }
             ViewLocation::Bottom => self.bottom.visible = visible,
-            ViewLocation::Right | ViewLocation::Dialog => {}
+            ViewLocation::Right => self.right.visible = visible,
+            ViewLocation::Dialog => {}
         }
-        before
-            != (
-                self.left.visible,
-                self.left_lower.visible,
-                self.bottom.visible,
-            )
+        before != shown(self)
     }
 
     /// The layout saved as `saved`, or why it cannot be used. Sizes outside
@@ -259,7 +265,7 @@ mod tests {
         assert!(layout.set_size(ViewLocation::Left, 10.));
         assert_eq!(layout.left.size, SIDE_LIMITS.0);
         assert!(layout.set_size(ViewLocation::Right, 9999.));
-        assert_eq!(layout.right_width, SIDE_LIMITS.1);
+        assert_eq!(layout.right.size, SIDE_LIMITS.1);
         assert!(layout.set_size(ViewLocation::LeftLower, 5.));
         assert_eq!(layout.left_lower.size, LEAST_PANE_HEIGHT);
         assert!(layout.set_size(ViewLocation::Bottom, 9999.));
@@ -290,10 +296,10 @@ mod tests {
         layout.set_visible(ViewLocation::Bottom, false);
         assert_eq!(
             layout.to_string(),
-            "left 300 shown, left-lower 240 shown, bottom 190 hidden, right 280 empty"
+            "left 300 shown, left-lower 240 shown, bottom 190 hidden, right 320 shown"
         );
-        layout.right_view = Some(ViewId::literal("a"));
-        assert!(layout.to_string().ends_with("right 280 a"));
+        layout.on_right.insert(ViewId::literal("a"));
+        assert!(layout.to_string().ends_with("shown, a on the right"));
     }
 
     #[test]
@@ -302,13 +308,11 @@ mod tests {
         assert!(layout.set_visible(ViewLocation::Left, false));
         assert!(!layout.set_visible(ViewLocation::Left, false));
         assert!(!layout.left.visible && layout.bottom.visible);
-        for location in [ViewLocation::Right, ViewLocation::Dialog] {
-            assert!(!layout.set_visible(location, true));
-            assert!(!layout.is_visible(location));
-        }
+        assert!(layout.set_visible(ViewLocation::Right, false));
+        assert!(!layout.is_visible(ViewLocation::Right));
+        assert!(!layout.set_visible(ViewLocation::Dialog, true));
+        assert!(!layout.is_visible(ViewLocation::Dialog));
         assert_eq!(layout.size(ViewLocation::Dialog), None);
-        layout.right_view = Some(ViewId::literal("a"));
-        assert!(layout.is_visible(ViewLocation::Right));
     }
 
     #[test]
@@ -336,7 +340,7 @@ mod tests {
         layout.set_size(ViewLocation::LeftLower, 150.);
         layout.set_visible(ViewLocation::LeftLower, false);
         layout.set_size(ViewLocation::Right, 345.);
-        layout.right_view = Some(ViewId::literal("a"));
+        layout.on_right.insert(ViewId::literal("a"));
         let saved = serde_json::to_value(&layout).unwrap();
         assert_eq!(DockLayout::restore(&saved), Ok(layout));
     }
@@ -351,7 +355,7 @@ mod tests {
         let layout = DockLayout::restore(&saved).unwrap();
         assert_eq!(
             layout.to_string(),
-            "left 301 hidden, left-lower 240 shown, bottom 123 shown, right 280 empty"
+            "left 301 hidden, left-lower 240 shown, bottom 123 shown, right 320 shown"
         );
     }
 

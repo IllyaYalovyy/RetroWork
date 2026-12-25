@@ -549,6 +549,13 @@ impl Platform {
         ))
     }
 
+    /// Whether what `command` switches on and off is on, or `None` for a
+    /// command that is not a switch.
+    pub fn command_checked(&self, command: &CommandId) -> Option<bool> {
+        let command = self.contributions.commands.get(command)?;
+        command.checked.as_ref().map(|is_on| is_on(&self.shell))
+    }
+
     /// The values a choosing command can run with now, or `None` for a
     /// command that is not a choice.
     pub fn command_choices(&self, command: &CommandId) -> Option<Vec<crate::command::Choice>> {
@@ -1001,6 +1008,14 @@ impl Platform {
         }
         self.shell.focus_held_document(host, document);
         self.save_if_changed();
+    }
+
+    /// Lets the modules follow the caret of an editor once it rests after a
+    /// move. Called by the front end, which has told the shell where it is.
+    pub fn caret_rested(&mut self) {
+        if !self.shutting_down.get() {
+            self.save_if_changed();
+        }
     }
 
     /// Gives `group` the focus and brings `id` to its front, as a click on the

@@ -36,6 +36,9 @@ use retrowork_platform::{
 };
 use std::sync::Arc;
 
+/// How long the caret stays in place before the modules are told.
+const CARET_REST: Duration = Duration::from_millis(100);
+
 /// Where a view of a document is: in an editor group, as the front tab or as
 /// one of the files of the review in front.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -351,6 +354,7 @@ impl Workbench {
                     )
                 });
             if previous.as_ref() != Some(&current) {
+                let moved = previous.as_ref().is_none_or(|(at, ..)| *at != current.0);
                 previous = Some(current);
                 report_selection(
                     &mut this.platform,
@@ -375,6 +379,9 @@ impl Workbench {
                 {
                     this.refresh_source_choices();
                 }
+                if moved {
+                    this.follow_caret(window, cx);
+                }
                 cx.notify();
             }
             if let Some(editor) = this.source_editors.get_mut(&id)
@@ -386,6 +393,17 @@ impl Workbench {
                 cx.notify();
             }
         })
+    }
+
+    /// Tells the modules about the caret when it has not moved for a moment.
+    fn follow_caret(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.caret_rest = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(CARET_REST).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.platform.caret_rested();
+                this.after_change(window, cx);
+            });
+        }));
     }
 
     /// Brings the editor of `view` up to date with its document, whose content
@@ -491,6 +509,10 @@ impl Workbench {
                     input.unfold_at(position, cx);
                     place_caret(input, position, focused, window, cx)
                 });
+                // A review scrolls the editors that it shows.
+                if place.review.is_none() && !editor.shows_caret(cx) {
+                    editor.reveal_caret(model.style.font_size, cx);
+                }
                 // Revealing the source moves the caret and focuses the editor
                 // of the group with the focus. A focused table must keep
                 // receiving navigation keys.
@@ -927,9 +949,10 @@ impl Workbench {
 
 impl SourceEditor {
     /// Shows text that a tool put in the session as one undoable edit, with
-    /// the cursor where the tool asked for it, or else kept where it was. The editor reports the edit back; the
-    /// session recognises its own text and does not count it again. The
-    /// editor takes the keyboard only when `take_keyboard`.
+    /// the cursor where the tool asked for it, or else kept where it was. The
+    /// editor reports the edit back; the session recognises its own text and
+    /// does not count it again. The editor takes the keyboard only when
+    /// `take_keyboard`.
     fn show_replacement(
         &mut self,
         session: &DocumentSession,

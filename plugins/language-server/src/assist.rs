@@ -1,5 +1,4 @@
-//! Language assistance on request: completion, signature help,
-//! documentation, rename and code actions.
+//! Language assistance on request: completion, rename and code actions.
 //!
 //! Assistance actions run from commands on the active document. The import
 //! probe only determines whether the Organize Imports command can be offered.
@@ -22,12 +21,9 @@ use std::{
 
 use lsp_types::{
     CodeActionContext, CodeActionKind, CodeActionParams, CodeActionTriggerKind,
-    Diagnostic as ProtocolDiagnostic, DiagnosticSeverity, HoverParams, Position, Range,
-    RenameParams, SignatureHelpContext, SignatureHelpParams, SignatureHelpTriggerKind,
+    Diagnostic as ProtocolDiagnostic, DiagnosticSeverity, Position, Range, RenameParams,
     TextDocumentIdentifier, TextDocumentPositionParams,
-    request::{
-        CodeActionRequest, Completion, HoverRequest, Rename, Request as _, SignatureHelpRequest,
-    },
+    request::{CodeActionRequest, Completion, Rename, Request as _},
 };
 use retrowork_platform::{
     CommandContext, CommandError, DocumentId, DocumentObserver as _, FocusTarget, InputModel,
@@ -53,8 +49,6 @@ use crate::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Action {
     Complete,
-    Signature,
-    Documentation,
     Rename,
     CodeActions,
     OrganizeImports,
@@ -65,26 +59,15 @@ impl Action {
     pub(crate) fn title(self) -> &'static str {
         match self {
             Self::Complete => "Complete",
-            Self::Signature => "Signature Help",
-            Self::Documentation => "Show Documentation",
             Self::Rename => "Rename Symbol",
             Self::CodeActions => "Code Actions",
             Self::OrganizeImports => "Organize Imports",
         }
     }
 
-    fn needs_editable_source(self) -> bool {
-        matches!(
-            self,
-            Self::Complete | Self::Rename | Self::CodeActions | Self::OrganizeImports
-        )
-    }
-
     fn method(self) -> &'static str {
         match self {
             Self::Complete => Completion::METHOD,
-            Self::Signature => SignatureHelpRequest::METHOD,
-            Self::Documentation => HoverRequest::METHOD,
             Self::Rename => Rename::METHOD,
             Self::CodeActions | Self::OrganizeImports => CodeActionRequest::METHOD,
         }
@@ -106,20 +89,6 @@ impl Action {
         };
         let value = match self {
             Self::Complete => unreachable!("completion builds its own parameters"),
-            Self::Signature => serde_json::to_value(SignatureHelpParams {
-                text_document_position_params: at,
-                context: Some(SignatureHelpContext {
-                    trigger_kind: SignatureHelpTriggerKind::INVOKED,
-                    trigger_character: None,
-                    is_retrigger: false,
-                    active_signature_help: None,
-                }),
-                work_done_progress_params: Default::default(),
-            }),
-            Self::Documentation => serde_json::to_value(HoverParams {
-                text_document_position_params: at,
-                work_done_progress_params: Default::default(),
-            }),
             Self::Rename => serde_json::to_value(RenameParams {
                 text_document_position: at,
                 new_name: name.to_owned(),
@@ -170,10 +139,6 @@ impl Action {
             Self::Complete => ("completion", "completions", " for"),
             Self::CodeActions => ("code action", "code actions", " at"),
             Self::OrganizeImports => ("organize-imports action", "organize-imports actions", ""),
-            Self::Signature => return found_or_none(count, "Signature help", &subject(" for")),
-            Self::Documentation => {
-                return found_or_none(count, "Documentation", &subject(" for"));
-            }
             Self::Rename => return format!("Renamed{}", subject("")),
         };
         match count {
@@ -188,14 +153,6 @@ pub(crate) fn is_organize_imports(kind: &str) -> bool {
     let family = CodeActionKind::SOURCE_ORGANIZE_IMPORTS;
     kind.strip_prefix(family.as_str())
         .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('.'))
-}
-
-/// `what` and `subject`, or that there is no `what`.
-fn found_or_none(lines: usize, what: &str, subject: &str) -> String {
-    match lines {
-        0 => format!("No {}{subject}", what.to_lowercase()),
-        _ => format!("{what}{subject}"),
-    }
 }
 
 /// Where the user asked in a document at a particular revision.
@@ -251,7 +208,6 @@ struct Asked {
 struct Shown {
     /// One line describing what is listed; empty before the first request.
     summary: String,
-    lines: Vec<String>,
     choices: Vec<Choice>,
     selected: Option<String>,
     /// Where choices were asked for, so that picking one can be checked.
@@ -341,9 +297,7 @@ impl Assist {
     /// Why assistance cannot be asked for now, for command availability.
     pub(crate) fn available(&self, shell: &Shell, action: Action) -> Result<(), String> {
         self.idle()?;
-        if action.needs_editable_source()
-            && active_session(shell).is_ok_and(|(_, session)| session.is_read_only())
-        {
+        if active_session(shell).is_ok_and(|(_, session)| session.is_read_only()) {
             return Err("Dependency source is read-only".into());
         }
         available(&self.servers, shell, action.method())?;
@@ -388,7 +342,7 @@ impl Assist {
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
         let (spot, session) = Spot::active(cx.shell)?;
-        if action.needs_editable_source() && session.is_read_only() {
+        if session.is_read_only() {
             return Err(CommandError::failed("Dependency source is read-only"));
         }
         self.dismiss_completion(cx.shell);
@@ -836,7 +790,7 @@ impl Assist {
         shell.show_view(ViewId::literal(VIEW_ASSIST));
     }
 
-    /// What to show for documentation, signature help or proposed actions.
+    /// The proposed actions to show.
     fn present(
         &self,
         action: Action,
@@ -845,62 +799,35 @@ impl Assist {
         shell: &mut Shell,
     ) -> Result<Shown, String> {
         let crate::servers::Answered { value, loading } = answer;
-        let incomplete = || {
-            loading
-                .clone()
-                .map(|name| RequestError::Loading(name).to_string())
-        };
-        let word = asked.word.clone();
         let spot = &asked.spot;
-        let mut shown = Shown::default();
-        let count = match action {
-            Action::Documentation => {
-                shown.lines = answers::documentation(value)?;
-                shown.lines.len()
-            }
-            Action::Signature => {
-                shown.lines = answers::signatures(value)?;
-                shown.lines.len()
-            }
-            Action::CodeActions | Action::OrganizeImports => {
-                let current = if action == Action::CodeActions {
-                    shell
-                        .source_choices()
-                        .is_some_and(|list| Self::current_choices(shell, list.presentation, spot))
-                } else {
-                    spot.session(shell).is_some()
-                };
-                if !current || self.servers.generation(spot.document) != Some(asked.generation) {
-                    return Err(RequestError::Outdated.to_string());
-                }
-                let Choices { choices, hidden } = answers::code_actions(value, |kind| {
-                    action != Action::OrganizeImports || is_organize_imports(kind)
-                })?;
-                shown.choices = choices;
-                let count = shown.choices.len();
-                if count == 0
-                    && let Some(message) = incomplete()
-                {
-                    return Err(message);
-                }
-                shown.summary = action.summary(count, &word);
-                if hidden > 0 {
-                    shown
-                        .summary
-                        .push_str(&format!(" ({hidden} more require unsupported operations)"));
-                }
-                shown.asked = Some(asked);
-                return Ok(shown);
-            }
-            Action::Complete | Action::Rename => unreachable!("separate reply handler"),
+        let current = if action == Action::CodeActions {
+            shell
+                .source_choices()
+                .is_some_and(|list| Self::current_choices(shell, list.presentation, spot))
+        } else {
+            spot.session(shell).is_some()
         };
-        if count == 0
-            && let Some(message) = incomplete()
-        {
-            return Err(message);
+        if !current || self.servers.generation(spot.document) != Some(asked.generation) {
+            return Err(RequestError::Outdated.to_string());
         }
-        shown.summary = action.summary(count, &word);
-        Ok(shown)
+        let Choices { choices, hidden } = answers::code_actions(value, |kind| {
+            action != Action::OrganizeImports || is_organize_imports(kind)
+        })?;
+        if choices.is_empty()
+            && let Some(name) = loading
+        {
+            return Err(RequestError::Loading(name).to_string());
+        }
+        let mut summary = action.summary(choices.len(), &asked.word);
+        if hidden > 0 {
+            summary.push_str(&format!(" ({hidden} more require unsupported operations)"));
+        }
+        Ok(Shown {
+            summary,
+            choices,
+            asked: Some(asked),
+            ..Shown::default()
+        })
     }
 
     fn plan(
@@ -1430,9 +1357,6 @@ impl ViewProvider for AssistView {
         if let Some(preview) = &shown.preview {
             return ViewContent::EditPreview(preview.edit.preview());
         }
-        let leaf = |id: String, label: String| TreeNode::leaf(id, label);
-        let lines = (shown.lines.iter().enumerate())
-            .map(|(index, line)| leaf(format!("line:{index}"), line.clone()));
         let choices = (shown.choices.iter().enumerate())
             .filter(|_| {
                 shown
@@ -1442,7 +1366,7 @@ impl ViewProvider for AssistView {
             })
             .map(|(index, choice)| {
                 let label = format!("{}  {}", choice.label, choice.detail);
-                leaf(format!("choice:{index}"), label.trim_end().to_owned())
+                TreeNode::leaf(format!("choice:{index}"), label.trim_end())
             });
         let roots = if shown.summary.is_empty() {
             Vec::new()
@@ -1451,7 +1375,7 @@ impl ViewProvider for AssistView {
                 "summary",
                 shown.summary.clone(),
                 true,
-                lines.chain(choices).collect(),
+                choices.collect(),
             )]
         };
         ViewContent::Tree(TreeModel {

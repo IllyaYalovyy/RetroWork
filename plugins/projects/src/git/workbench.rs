@@ -1,6 +1,7 @@
 //! Publishes Git snapshots through existing project, view and document contributions.
 
 mod actions;
+mod blame;
 mod changes;
 mod review;
 mod sync;
@@ -148,6 +149,7 @@ pub(crate) struct Git {
     /// The file that each open document's marks are about.
     marked: RefCell<BTreeMap<DocumentId, PathBuf>>,
     reviews: review::Reviews,
+    blame: blame::Blame,
     actions: actions::Actions,
     sync: sync::Sync,
 }
@@ -170,6 +172,7 @@ impl Git {
             source_error: RefCell::default(),
             marked: RefCell::default(),
             reviews: review::Reviews::default(),
+            blame: blame::Blame::default(),
             actions: actions::Actions::new(cx.inbox().clone()),
             sync: sync::Sync::default(),
         });
@@ -178,6 +181,7 @@ impl Git {
         cx.observe_documents(git.clone());
         git.contribute_changes(cx)?;
         git.contribute_review(cx)?;
+        git.contribute_blame(cx)?;
         git.contribute_actions(cx)?;
         git.contribute_sync(cx)?;
         Ok(git)
@@ -406,6 +410,7 @@ impl DocumentObserver for Git {
     fn update_documents(&self, cx: &mut CommandContext<'_>) {
         // A file that a write waits for may have been saved.
         self.write_next(cx);
+        self.follow_line(cx);
         let projects: Vec<_> = self
             .workspace
             .open_projects()

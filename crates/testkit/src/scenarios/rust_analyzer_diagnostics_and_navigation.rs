@@ -184,21 +184,22 @@ pub fn diagnose_and_navigate_rust(ui: &mut Ui<'_>, main: &str) -> Outcome {
 
 /// Puts Navigation and then Problems in the right dock, which has the width it
 /// starts with, and checks that each still shows what its rows are about and
-/// opens it. Both end up in the bottom dock again.
+/// opens it. Then both go back to the bottom dock.
 fn read_results_in_the_right_dock(ui: &mut Ui<'_>) -> Outcome {
-    panes::choose_right_pane_by_keyboard(ui, "language-server.locations", "Navigation")?;
+    panes::show_on_right_by_keyboard(ui, "language-server.locations", "Navigation")?;
     let symbol = expect_stacked(ui, NAVIGATION_ROW, "app/src/main.rs:1:5")?;
     ui.checkpoint("navigation-on-the-right")?;
     ui.click(&symbol)?;
     ui.expect_text_contains("doc.position", "Ln 1, Col 5")?;
-    panes::choose_right_pane_by_keyboard(ui, "projects.problems", "Problems")?;
-    ui.expect_present(NAVIGATION_TAB)?;
+    panes::show_on_right_by_keyboard(ui, "projects.problems", "Problems")?;
     let problem = expect_stacked(ui, PROBLEM_ROW, "unresolved module")?;
     ui.checkpoint("problems-on-the-right")?;
     ui.click(&problem)?;
     ui.expect_text_contains("doc.position", "Ln 1, Col 1")?;
-    panes::choose_right_pane(ui, "none")?;
+    panes::toggle_on_right(ui, "projects.problems")?;
+    panes::toggle_on_right(ui, "language-server.locations")?;
     ui.expect_absent("dock.right")?;
+    ui.expect_present(NAVIGATION_TAB)?;
     ui.expect_present(PROBLEMS_TAB)
 }
 

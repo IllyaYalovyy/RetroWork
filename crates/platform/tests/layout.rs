@@ -1,4 +1,4 @@
-//! Dock layout through the platform's public API: commands, resizing, the view
+//! Dock layout through the platform's public API: commands, resizing, the views
 //! on the right, revealing a hidden dock, and what survives a restart.
 
 use std::{fs, rc::Rc, time::Duration};
@@ -7,8 +7,8 @@ use retrowork_platform::{
     ActivationContext, ActivationError, CommandId, DockLayout, Module, ModuleManifest, Platform,
     Shell, StateStore, TextModel, ViewContent, ViewId, ViewLocation, ViewProvider,
     core::{
-        COMMAND_RESET_LAYOUT, COMMAND_RIGHT_PANE, COMMAND_SHOW_OUTPUT, COMMAND_SHOW_PANEL,
-        COMMAND_TOGGLE_BOTTOM_DOCK, COMMAND_TOGGLE_LEFT_DOCK, MENU_VIEW,
+        COMMAND_RESET_LAYOUT, COMMAND_SHOW_ON_RIGHT, COMMAND_SHOW_OUTPUT, COMMAND_SHOW_PANEL,
+        COMMAND_TOGGLE_BOTTOM_DOCK, COMMAND_TOGGLE_LEFT_DOCK, COMMAND_TOGGLE_RIGHT_DOCK, MENU_VIEW,
     },
 };
 use serde_json::{Value, json};
@@ -35,7 +35,16 @@ impl Module for OnDemand {
             20,
             Rc::new(Blank),
         )?;
-        cx.view_on_demand(&view)
+        cx.view_on_demand(&view)?;
+        let beside = ViewId::literal("views.beside");
+        cx.view(
+            beside.clone(),
+            "Beside",
+            ViewLocation::Right,
+            10,
+            Rc::new(Blank),
+        )?;
+        cx.view_on_demand(&beside)
     }
 }
 
@@ -86,9 +95,9 @@ fn tabs(platform: &Platform, location: ViewLocation) -> String {
     names.collect::<Vec<_>>().join(" ")
 }
 
-/// Picks `choice` of Right Pane, as the menu and the command palette do.
+/// Picks `choice` of Show on the Right, as the menu and the command palette do.
 fn pick_right(platform: &mut Platform, choice: &str) {
-    let command = CommandId::literal(COMMAND_RIGHT_PANE);
+    let command = CommandId::literal(COMMAND_SHOW_ON_RIGHT);
     let choices = platform.command_choices(&command).unwrap();
     let picked = (choices.iter().find(|offered| offered.id == choice))
         .unwrap_or_else(|| panic!("no choice `{choice}` in {choices:?}"));
@@ -199,6 +208,7 @@ fn view_menu_and_shortcuts_reach_every_layout_command() {
     for (command, chord) in [
         (COMMAND_TOGGLE_LEFT_DOCK, "ctrl-b"),
         (COMMAND_TOGGLE_BOTTOM_DOCK, "ctrl-j"),
+        (COMMAND_TOGGLE_RIGHT_DOCK, "ctrl-shift-b"),
         (COMMAND_RESET_LAYOUT, "ctrl-0"),
     ] {
         assert!(
@@ -333,12 +343,12 @@ fn a_session_saved_without_a_layout_restores_silently_with_the_default() {
 }
 
 #[test]
-fn the_right_dock_takes_one_view_of_the_bottom_dock_at_a_time() {
+fn views_of_the_bottom_dock_move_to_the_right_one_and_back() {
     let mut platform = Platform::builder().module(Views).build();
     let bottom = |platform: &Platform| tabs(platform, ViewLocation::Bottom);
     let right = |platform: &Platform| tabs(platform, ViewLocation::Right);
-    let command = CommandId::literal(COMMAND_RIGHT_PANE);
-    // The choices and which is in effect; they are the same wherever the views are.
+    let command = CommandId::literal(COMMAND_SHOW_ON_RIGHT);
+    // Every choice, with a star at the views on the right.
     let offered = |platform: &Platform| {
         let choices = platform.command_choices(&command).unwrap();
         let names = choices.iter().map(|choice| {
@@ -347,8 +357,14 @@ fn the_right_dock_takes_one_view_of_the_bottom_dock_at_a_time() {
         });
         names.collect::<Vec<_>>().join(" ")
     };
-    assert_eq!(offered(&platform), "*none output views.extra views.last");
+    let toggle = CommandId::literal(COMMAND_TOGGLE_RIGHT_DOCK);
+    assert_eq!(offered(&platform), "output views.extra views.last");
     assert_eq!(right(&platform), "");
+    assert_eq!(platform.command_checked(&toggle), Some(false));
+    assert_eq!(
+        platform.command_disabled_reason(&toggle, None).as_deref(),
+        Some("The right dock is empty")
+    );
 
     // The front tab leaves the first one in front.
     assert!(platform.activate_view(&ViewId::literal("views.extra")));
@@ -356,23 +372,26 @@ fn the_right_dock_takes_one_view_of_the_bottom_dock_at_a_time() {
     assert_eq!(bottom(&platform), "[output] last");
     assert_eq!(right(&platform), "[extra]");
     assert!(platform.shell().is_view_shown("views.extra"));
-    assert_eq!(offered(&platform), "none output *views.extra views.last");
+    assert_eq!(offered(&platform), "output *views.extra views.last");
+    assert_eq!(platform.command_checked(&toggle), Some(true));
 
-    // The next one takes its place, and it returns to its own, behind the front tab.
-    assert!(platform.activate_view(&ViewId::literal("views.last")));
+    // The next one joins it, and stays there when its command shows it.
     pick_right(&mut platform, "output");
-    assert_eq!(bottom(&platform), "extra [last]");
-    assert_eq!(right(&platform), "[output]");
-
-    // Showing it leaves it there.
-    run(&mut platform, COMMAND_TOGGLE_BOTTOM_DOCK);
+    assert_eq!(bottom(&platform), "[last]");
+    assert_eq!(right(&platform), "[output] extra");
+    run(&mut platform, COMMAND_TOGGLE_RIGHT_DOCK);
+    assert!(!platform.shell().is_view_shown("output"));
+    assert_eq!(offered(&platform), "output views.extra views.last");
     run(&mut platform, COMMAND_SHOW_OUTPUT);
-    assert_eq!(right(&platform), "[output]");
-    assert!(!platform.shell().layout().bottom.visible);
+    assert!(platform.shell().is_view_shown("output"));
+    assert_eq!(right(&platform), "[output] extra");
 
-    pick_right(&mut platform, "none");
-    assert_eq!(right(&platform), "");
+    // Each returns to its own place, behind the front tab.
+    pick_right(&mut platform, "output");
+    assert_eq!(bottom(&platform), "output [last]");
+    pick_right(&mut platform, "views.extra");
     assert_eq!(bottom(&platform), "output extra [last]");
+    assert_eq!(right(&platform), "");
 
     for args in [
         json!({"view": "views.one"}),
@@ -382,6 +401,25 @@ fn the_right_dock_takes_one_view_of_the_bottom_dock_at_a_time() {
         assert!(platform.execute(&command, Some(&args)).is_err(), "{args}");
     }
     assert!(platform.execute(&command, None).is_err());
+    assert_eq!(right(&platform), "");
+}
+
+#[test]
+fn a_view_made_for_the_right_opens_there_and_hides_the_dock_when_it_closes() {
+    let mut platform = Platform::builder().module(Views).module(OnDemand).build();
+    let beside = ViewId::literal("views.beside");
+    let right = |platform: &Platform| tabs(platform, ViewLocation::Right);
+    assert_eq!(right(&platform), "");
+    show_panel(&mut platform, "views.beside");
+    assert_eq!(right(&platform), "[beside]");
+    assert_eq!(platform.shell().dock_of(&beside), Some(ViewLocation::Right));
+
+    platform.close_view(&beside);
+    assert!(!platform.shell().is_view_shown("views.beside"));
+    pick_right(&mut platform, "views.beside");
+    assert!(platform.shell().is_view_shown("views.beside"));
+    // It has no other dock to go to.
+    pick_right(&mut platform, "views.beside");
     assert_eq!(right(&platform), "");
 }
 
@@ -428,9 +466,10 @@ fn a_view_on_demand_has_a_tab_from_when_it_is_shown_until_it_is_closed() {
     pick_right(&mut platform, "views.answers");
     assert_eq!(tabs(&platform, ViewLocation::Right), "[answers]");
     platform.close_view(&ViewId::literal("views.answers"));
-    assert_eq!(tabs(&platform, ViewLocation::Right), "");
-    assert_eq!(bottom(&platform), "output [extra] last answers");
+    assert!(!platform.shell().layout().right.visible);
+    assert_eq!(bottom(&platform), "output [extra] last");
     run(&mut platform, COMMAND_RESET_LAYOUT);
+    assert_eq!(tabs(&platform, ViewLocation::Right), "");
     assert_eq!(bottom(&platform), "[output] extra last");
 }
 
@@ -469,7 +508,7 @@ fn showing_the_lower_left_pane_shows_its_dock() {
 }
 
 #[test]
-fn the_right_view_survives_a_restart_even_without_its_module() {
+fn a_view_on_the_right_survives_a_restart_even_without_its_module() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("state.json");
     let two = ViewId::literal("views.two");
@@ -488,7 +527,7 @@ fn the_right_view_survives_a_restart_even_without_its_module() {
         assert_eq!(tabs(platform, ViewLocation::Bottom), "[output] last");
         assert_eq!(tabs(platform, ViewLocation::Right), "[extra]");
         let layout = platform.shell().layout();
-        assert_eq!((layout.right_width, layout.left_lower.size), (345., 155.));
+        assert_eq!((layout.right.size, layout.left_lower.size), (345., 155.));
         assert!(layout.left.visible && !layout.left_lower.visible);
     };
     let restored = platform(&path);
@@ -531,22 +570,4 @@ fn a_session_saved_with_two_docks_opens_with_the_lower_pane_and_an_empty_right()
     assert_eq!((layout.left.size, layout.left.visible), (301., true));
     assert_eq!((layout.bottom.size, layout.bottom.visible), (123., false));
     assert!(output(&platform).is_empty());
-}
-
-#[test]
-fn a_module_cannot_register_a_view_in_the_right_dock() {
-    struct OnTheRight;
-    impl Module for OnTheRight {
-        fn manifest(&self) -> ModuleManifest {
-            ModuleManifest::bundled("right", "Right", semver::Version::new(1, 0, 0))
-        }
-
-        fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
-            let view = ViewId::literal("right.view");
-            cx.view(view, "View", ViewLocation::Right, 10, Rc::new(Blank))
-        }
-    }
-    let platform = Platform::builder().module(OnTheRight).build();
-    let reason = output(&platform).join("\n");
-    assert!(reason.contains("register it at the bottom"), "{reason}");
 }

@@ -3,31 +3,60 @@
 use std::{
     cell::{Cell, RefCell},
     cmp::Reverse,
-    path::PathBuf,
     rc::Rc,
     time::{Duration, Instant},
 };
 
-use lsp_types::Position;
+use lsp_types::{Position, SymbolKind};
 use retrowork_platform::{
-    ActivationContext, ActivationError, CommandContext, CommandDefinition, CommandError, CommandId,
-    DocumentId, DocumentObserver, Followed, MenuId, Shell, TreeModel, TreeNode, ViewContent,
-    ViewEvent, ViewId, ViewLocation, ViewProvider, core::MENU_VIEW,
-    document_session::DocumentSession,
+    ActivationContext, ActivationError, Choice, CommandContext, CommandDefinition, CommandError,
+    CommandId, DocumentObserver, Followed, MenuId, NameKind, RowKind, Setting, SettingDefinition,
+    Settings, Shell, TreeModel, TreeNode, ViewContent, ViewEvent, ViewId, ViewLocation,
+    ViewProvider, core::MENU_VIEW,
 };
+use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 use crate::{
     LanguageServers, RequestError, RequestHandle,
-    navigation::active_session,
+    source::Source,
     symbols::{self, Symbol},
     text,
 };
 
 const VIEW: &str = "language-server.outline";
 const COMMAND: &str = "language-server.show-outline";
+/// Chooses the order of the symbols. Argument: `order`, a value of the setting.
+const COMMAND_ORDER: &str = "language-server.outline-order";
+const ORDER_SETTING: &str = "editor.outline-order";
 const REFRESH_DELAY: Duration = Duration::from_millis(180);
 const LOADING: &str = "Updating document symbols…";
-const UNSERVED: &str = "No language server";
+const PURPOSE: &str = "its outline";
+
+/// The order of the symbols that belong to the same parent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Order {
+    /// As in the text.
+    #[default]
+    Source,
+    /// By name.
+    Name,
+    /// Types before functions, each kind by name.
+    Kind,
+}
+
+impl Order {
+    const ALL: [Self; 3] = [Self::Source, Self::Name, Self::Kind];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Source => "As in the Text",
+            Self::Name => "By Name",
+            Self::Kind => "By Kind",
+        }
+    }
+}
 
 /// Registers the pane and the View menu command that hides or shows it without
 /// moving editor focus.
@@ -35,10 +64,17 @@ pub(crate) fn contribute(
     cx: &mut ActivationContext<'_>,
     servers: Rc<LanguageServers>,
 ) -> Result<(), ActivationError> {
+    let order = Rc::new(cx.setting(SettingDefinition::new(
+        ORDER_SETTING,
+        Order::default(),
+        "Order of the symbols in Outline: \"source\", \"name\" or \"kind\".",
+    ))?);
+    contribute_order(cx, order.clone())?;
     let outline = Rc::new(Outline {
         servers,
         next: Cell::new(0),
         active: Rc::default(),
+        order,
     });
     cx.observe_documents(outline.clone());
     cx.view(
@@ -71,13 +107,41 @@ pub(crate) fn contribute(
     cx.key_binding("ctrl-alt-u", CommandId::literal(COMMAND), None)
 }
 
-/// The source and analysis state a request or its result belongs to.
-#[derive(PartialEq, Eq)]
-struct Source {
-    document: DocumentId,
-    path: PathBuf,
-    revision: u64,
-    epoch: (u64, u64),
+/// Registers the command that sorts the symbols, with a button in the pane.
+fn contribute_order(
+    cx: &mut ActivationContext<'_>,
+    current: Rc<Setting<Order>>,
+) -> Result<(), ActivationError> {
+    let settings = cx.require_service::<Settings>()?;
+    let command = CommandId::literal(COMMAND_ORDER);
+    cx.register_command(
+        CommandDefinition::new(command.clone(), "Sort Outline", move |cx| {
+            let order = (cx.args.and_then(|args| args.get("order")).cloned())
+                .and_then(|order| serde_json::from_value::<Order>(order).ok())
+                .ok_or_else(|| CommandError::InvalidArguments("unknown order".into()))?;
+            (settings.set_user(ORDER_SETTING, &order, cx.shell)).map_err(CommandError::failed)
+        })
+        .requires_arguments()
+        .choices(move |_, _| {
+            (Order::ALL.into_iter())
+                .map(|order| Choice {
+                    id: json!(order).as_str().unwrap_or_default().to_owned(),
+                    label: order.label().into(),
+                    args: json!({ "order": order }),
+                    selected: current.get() == order,
+                    unavailable: None,
+                })
+                .collect()
+        }),
+    )?;
+    cx.command_keywords(&command, &["alphabetical", "order", "symbols"])?;
+    cx.view_action(
+        ViewId::literal(VIEW),
+        "arrow-down-narrow-wide",
+        command,
+        None,
+        0,
+    )
 }
 
 enum Phase {
@@ -98,41 +162,16 @@ struct Outline {
     servers: Rc<LanguageServers>,
     next: Cell<u64>,
     active: Rc<RefCell<Option<Active>>>,
-}
-
-fn source(servers: &LanguageServers, shell: &Shell) -> Result<(Source, DocumentSession), String> {
-    let (document, session) = active_session(shell).map_err(|_| {
-        if shell.active_document().is_some() {
-            UNSERVED.to_owned()
-        } else {
-            "Open a source file to see its outline".into()
-        }
-    })?;
-    let epoch = servers
-        .analysis_epoch(document, symbols::METHOD)
-        .map_err(|error| match error {
-            RequestError::NotServed => UNSERVED.into(),
-            RequestError::Loading(_) => "Waiting for language analysis…".into(),
-            RequestError::Unsupported { .. } => {
-                "This server does not support document symbols".into()
-            }
-            other => other.to_string(),
-        })?;
-    let source = Source {
-        document,
-        path: session.path(),
-        revision: session.revision(),
-        epoch,
-    };
-    Ok((source, session))
+    order: Rc<Setting<Order>>,
 }
 
 impl DocumentObserver for Outline {
     fn documents_changed(&self, shell: &Shell) {
         let target = shell
             .is_view_shown(VIEW)
-            .then(|| source(&self.servers, shell).ok().map(|(source, _)| source))
-            .flatten();
+            .then(|| Source::active(&self.servers, shell, symbols::METHOD, PURPOSE).ok())
+            .flatten()
+            .map(|(source, _)| source);
         let mut slot = self.active.borrow_mut();
         if slot.as_ref().map(|active| &active.source) != target.as_ref() {
             if let Some(old) = slot.take()
@@ -176,8 +215,9 @@ impl DocumentObserver for Outline {
                 let Some(active) = slot.as_mut().filter(|active| active.serial == serial) else {
                     return;
                 };
+                let now = Source::active(&servers, cx.shell, symbols::METHOD, PURPOSE);
                 if !cx.shell.is_view_shown(VIEW)
-                    || !source(&servers, cx.shell).is_ok_and(|(source, _)| source == active.source)
+                    || !now.is_ok_and(|(source, _)| source == active.source)
                 {
                     return;
                 }
@@ -191,9 +231,12 @@ impl DocumentObserver for Outline {
                             Phase::Unavailable("The server sent invalid document symbols".into())
                         }
                     },
-                    Err(RequestError::Outdated | RequestError::Loading(_)) => {
-                        Phase::Debounce(Instant::now() + REFRESH_DELAY)
-                    }
+                    // A server that just started may answer the next time.
+                    Err(
+                        RequestError::Outdated
+                        | RequestError::Loading(_)
+                        | RequestError::TimedOut(_),
+                    ) => Phase::Debounce(Instant::now() + REFRESH_DELAY),
                     Err(error) => Phase::Unavailable(error.to_string()),
                 };
             },
@@ -215,20 +258,55 @@ impl Active {
         format!("{}.{}", self.serial, index)
     }
 
-    /// Builds the tree in server order. Symbol branches stay open so their
-    /// rows can navigate to the parent item as well as to its children.
-    fn nodes(&self, symbols: &[Symbol], depth: usize, index: &mut usize) -> Vec<TreeNode> {
+    /// Builds the tree. Symbol branches stay open so their rows can navigate
+    /// to the parent item as well as to its children.
+    fn nodes(
+        &self,
+        symbols: &[Symbol],
+        depth: usize,
+        index: &mut usize,
+        order: Order,
+    ) -> Vec<TreeNode> {
         let mut nodes = Vec::new();
         while let Some(symbol) = symbols.get(*index).filter(|symbol| symbol.depth == depth) {
             let id = self.row_id(*index);
             *index += 1;
-            nodes.push(TreeNode {
-                children: self.nodes(symbols, depth + 1, index),
+            let kind = name_kind(symbol.kind);
+            let node = TreeNode {
+                children: self.nodes(symbols, depth + 1, index, order),
                 expanded: true,
+                detail: symbol.detail.clone().filter(|detail| !detail.is_empty()),
                 ..TreeNode::leaf(id, &*symbol.name)
+            };
+            nodes.push((kind, node.of_kind(RowKind::Name(kind))));
+        }
+        if order != Order::Source {
+            nodes.sort_by_cached_key(|(kind, node)| {
+                let kind = (order == Order::Kind).then_some(*kind);
+                (kind, node.label.to_lowercase())
             });
         }
-        nodes
+        nodes.into_iter().map(|(_, node)| node).collect()
+    }
+}
+
+/// What a symbol is, in the words of the IDE. Servers for Rust report traits as
+/// interfaces and implementations as objects.
+fn name_kind(kind: SymbolKind) -> NameKind {
+    match kind {
+        SymbolKind::MODULE | SymbolKind::NAMESPACE | SymbolKind::PACKAGE => NameKind::Module,
+        SymbolKind::STRUCT | SymbolKind::CLASS => NameKind::Struct,
+        SymbolKind::ENUM => NameKind::Enum,
+        SymbolKind::ENUM_MEMBER => NameKind::Variant,
+        SymbolKind::INTERFACE => NameKind::Trait,
+        SymbolKind::TYPE_PARAMETER => NameKind::Type,
+        SymbolKind::OBJECT => NameKind::Implementation,
+        SymbolKind::CONSTANT => NameKind::Constant,
+        SymbolKind::FUNCTION => NameKind::Function,
+        SymbolKind::METHOD | SymbolKind::CONSTRUCTOR => NameKind::Method,
+        SymbolKind::FIELD | SymbolKind::PROPERTY => NameKind::Field,
+        SymbolKind::VARIABLE => NameKind::Variable,
+        _ => NameKind::Other,
     }
 }
 
@@ -252,7 +330,8 @@ fn tree(empty_hint: impl Into<String>) -> ViewContent {
 
 impl ViewProvider for Outline {
     fn content(&self, shell: &Shell) -> ViewContent {
-        let (source, session) = match source(&self.servers, shell) {
+        let source = Source::active(&self.servers, shell, symbols::METHOD, PURPOSE);
+        let (source, session) = match source {
             Ok(target) => target,
             Err(message) => return tree(message),
         };
@@ -266,7 +345,7 @@ impl ViewProvider for Outline {
                 let encoding = self.servers.encoding(source.document);
                 let caret = text::position(&session.text(), cursor, encoding);
                 ViewContent::Tree(TreeModel {
-                    roots: active.nodes(symbols, 0, &mut 0),
+                    roots: active.nodes(symbols, 0, &mut 0, self.order.get()),
                     selected: containing(symbols, caret).map(|index| active.row_id(index)),
                     follows: Some(Followed::Caret(cursor)),
                     empty_hint: "No document symbols".into(),
@@ -282,7 +361,8 @@ impl ViewProvider for Outline {
         let (ViewEvent::TreeSelect(id) | ViewEvent::TreeActivate(id)) = event else {
             return Ok(());
         };
-        let Ok((source, session)) = source(&self.servers, cx.shell) else {
+        let source = Source::active(&self.servers, cx.shell, symbols::METHOD, PURPOSE);
+        let Ok((source, session)) = source else {
             return Ok(());
         };
         let slot = self.active.borrow();

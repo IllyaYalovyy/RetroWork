@@ -23,7 +23,7 @@ use retrowork_language_server::{
     COMMAND_CODE_ACTIONS, COMMAND_COMPLETE, COMMAND_DEFINITION, COMMAND_DOCUMENTATION,
     COMMAND_REFERENCES, COMMAND_RENAME, COMMAND_RESTART, COMMAND_SIGNATURE, COMMAND_SYMBOLS,
     COMMAND_UNDO_EDIT, LanguageServerModule, LanguageServers, RequestError, ServerState,
-    VIEW_ASSIST, VIEW_LOCATIONS,
+    VIEW_ASSIST, VIEW_DOCUMENTATION, VIEW_LOCATIONS,
 };
 use retrowork_platform::workspace_edit::PreviewDecision;
 use retrowork_platform::{
@@ -93,6 +93,10 @@ fn rust_analyzer_never_runs_project_code() {
     let options = (spec.initialization_options)(Path::new("/work"), None);
     assert_eq!(options["cargo"]["buildScripts"]["enable"], false);
     assert_eq!(options["procMacro"]["enable"], false);
+    assert_eq!(
+        options["diagnostics"]["disabled"],
+        json!(["proc-macro-disabled"])
+    );
     assert_eq!(options["checkOnSave"], false);
     assert!(
         spec.install_hint
@@ -1289,6 +1293,14 @@ fn assistance(platform: &Platform) -> Vec<String> {
     }
 }
 
+/// What the Documentation pane says.
+fn documentation(platform: &Platform) -> String {
+    match platform.view_content(&ViewId::literal(VIEW_DOCUMENTATION)) {
+        Some(ViewContent::Markdown(shown)) => shown.text.to_string(),
+        other => panic!("not formatted text: {other:?}"),
+    }
+}
+
 /// Opens `path` and waits until its editing session exists.
 fn open(platform: &mut Platform, path: &Path) -> DocumentId {
     platform.shell_mut().open_document(
@@ -1329,32 +1341,20 @@ fn rust_analyzer_documents_signs_and_completes_only_on_request() {
         },
     );
 
-    // `greeting` in the call on line 4.
-    search(
-        &mut platform,
-        id,
-        COMMAND_DOCUMENTATION,
-        TextPoint::new(4, 30),
-        |platform| assistance(platform).len() > 1,
-    );
-    assert!(assistance(&platform)[0].starts_with("Documentation for `greeting`"));
-
-    // Inside the parentheses of the call.
-    search(
-        &mut platform,
-        id,
-        COMMAND_SIGNATURE,
-        TextPoint::new(4, 39),
-        |platform| {
-            let shown = assistance(platform);
-            shown[0].starts_with("Signature help") && shown.len() > 1
-        },
-    );
-    assert!(
-        assistance(&platform)[1].trim_start().starts_with("▶ "),
-        "{:?}",
-        assistance(&platform)
-    );
+    // `greeting` in the call on line 4, and then inside its parentheses.
+    for (command, column, part) in [
+        (COMMAND_DOCUMENTATION, 30, "pub fn greeting("),
+        (COMMAND_SIGNATURE, 39, "· 1 of 1"),
+    ] {
+        session.set_cursor(TextPoint::new(4, column));
+        let command = CommandId::new(command).unwrap();
+        platform.execute(&command, None).unwrap();
+        settle(
+            &mut platform,
+            "the Documentation pane explains it",
+            |platform| documentation(platform).contains(part),
+        );
+    }
     assert_eq!(
         text(&platform, id).lines().nth(3).unwrap().trim(),
         "println!(\"{}\", greeter::greeting(\"RetroWork\"));"

@@ -193,6 +193,10 @@ pub type CommandChoices = Rc<dyn Fn(&Shell, &ServiceAccess<'_>) -> Vec<Choice>>;
 /// application state.
 pub type CommandDescription = Rc<dyn Fn(&Shell, &ServiceAccess<'_>) -> String>;
 
+/// Whether what a command switches on and off is on. Called while rendering
+/// controls, so it must be cheap.
+pub type CommandChecked = Rc<dyn Fn(&Shell) -> bool>;
+
 /// One command registration, including its execution and availability policy.
 pub struct CommandDefinition {
     pub(crate) id: CommandId,
@@ -201,6 +205,7 @@ pub struct CommandDefinition {
     pub(crate) availability: Option<CommandAvailability>,
     pub(crate) choices: Option<CommandChoices>,
     pub(crate) description: Option<CommandDescription>,
+    pub(crate) checked: Option<CommandChecked>,
     pub(crate) choices_in_submenu: bool,
     pub(crate) requires_arguments: bool,
     pub(crate) hide_when_unavailable: bool,
@@ -219,6 +224,7 @@ impl CommandDefinition {
             availability: None,
             choices: None,
             description: None,
+            checked: None,
             choices_in_submenu: false,
             requires_arguments: false,
             hide_when_unavailable: false,
@@ -268,10 +274,17 @@ impl CommandDefinition {
         self.description = Some(Rc::new(describe));
         self
     }
+    /// Makes the command a switch: menus and buttons show whether what it
+    /// switches is on.
+    pub fn checked_when(mut self, is_on: impl Fn(&Shell) -> bool + 'static) -> Self {
+        self.checked = Some(Rc::new(is_on));
+        self
+    }
 }
 
 /// A command and all policies committed with it during activation.
 pub(crate) struct RegisteredCommand {
+    pub(crate) checked: Option<CommandChecked>,
     pub(crate) spec: CommandSpec,
     pub(crate) keywords: &'static [&'static str],
     pub(crate) handler: CommandHandler,

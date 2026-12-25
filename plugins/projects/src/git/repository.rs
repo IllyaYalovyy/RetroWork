@@ -651,20 +651,9 @@ pub(super) fn gutter(path: &Path, text: &str, limit: usize) -> gix::Result<Vec<(
         }
         Vec::new()
     };
-    if let Some(filter) = external_filter(&matches, &external_clean_drivers(&repo)?) {
-        return Err(gix::Error::from_error(std::io::Error::other(format!(
-            "Content comparison requires external Git filter '{filter}'"
-        ))));
-    }
-    let cache = attrs.detach();
-    remove_drivers(&mut repo, "filter")?;
-    let mut pipeline = gix::filter::Pipeline::new(&repo, cache)?;
-    let mut normalized = Vec::new();
-    pipeline
-        .convert_to_git(text.as_bytes(), relative, &index)?
-        .take(MAX_TEXT_BYTES as u64 + 1)
-        .read_to_end(&mut normalized)
-        .map_err(gix::Error::from_error)?;
+    drop(attrs);
+    let relative = relative.to_owned();
+    let normalized = stored_text(&mut repo, &index, &relative, text)?;
     let (Ok(before), Ok(after)) = (
         std::str::from_utf8(&baseline),
         std::str::from_utf8(&normalized),
@@ -684,6 +673,39 @@ pub(super) fn gutter(path: &Path, text: &str, limit: usize) -> gix::Result<Vec<(
         text.bytes().filter(|byte| *byte == b'\n').count() + 1,
         limit,
     ))
+}
+
+/// `text`, that of the file at `relative`, as Git would store it. It has one
+/// byte more than the limit when it is larger. Fails when that takes an
+/// external filter.
+pub(super) fn stored_text(
+    repo: &mut gix::Repository,
+    index: &gix::index::State,
+    relative: &Path,
+    text: &str,
+) -> gix::Result<Vec<u8>> {
+    let mut attributes = repo.attributes(
+        index,
+        gix::worktree::stack::state::attributes::Source::WorktreeThenIdMapping,
+        gix::worktree::stack::state::ignore::Source::WorktreeThenIdMappingIfNotSkipped,
+        None,
+    )?;
+    let mut matches = attributes.selected_attribute_matches(["filter"]);
+    (attributes.at_path(relative, None)?).matching_attributes(&mut matches);
+    if let Some(filter) = external_filter(&matches, &external_clean_drivers(repo)?) {
+        return Err(gix::Error::from_error(std::io::Error::other(format!(
+            "Content comparison requires external Git filter '{filter}'"
+        ))));
+    }
+    let cache = attributes.detach();
+    remove_drivers(repo, "filter")?;
+    let mut stored = Vec::new();
+    gix::filter::Pipeline::new(repo, cache)?
+        .convert_to_git(text.as_bytes(), relative, index)?
+        .take(MAX_TEXT_BYTES as u64 + 1)
+        .read_to_end(&mut stored)
+        .map_err(gix::Error::from_error)?;
+    Ok(stored)
 }
 
 /// Pairs replacement lines, then anchors any excess deletions on the next

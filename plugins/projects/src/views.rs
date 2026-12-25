@@ -363,6 +363,7 @@ impl TreeView {
             | ViewEvent::FilterChanged(_)
             | ViewEvent::InputEdited(_)
             | ViewEvent::InputAction { .. }
+            | ViewEvent::OpenLink(_)
             | ViewEvent::TreeCheck(_) => Ok(()),
         }
     }

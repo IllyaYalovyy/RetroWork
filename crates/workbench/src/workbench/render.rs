@@ -16,6 +16,7 @@ mod components;
 mod content;
 mod docks;
 mod groups;
+mod markdown;
 mod status;
 mod tables;
 mod toolbar;
@@ -23,6 +24,7 @@ mod tree;
 pub(super) use components::{ComponentTable, ComponentTree, bind_keys as bind_table_keys};
 pub(super) use docks::ShownDocks;
 pub(super) use groups::DocumentView;
+pub(super) use markdown::ShownMarkdown;
 pub(super) use status::ShownMessage;
 pub(super) use toolbar::icon_named;
 
@@ -83,12 +85,17 @@ fn distinguishing_folders(tabs: &[(&str, Option<&Path>)]) -> Vec<Option<String>>
         .collect()
 }
 
+/// Width of the column before the titles of a menu, for its check marks.
+const MENU_CHECK_WIDTH: f32 = 22.;
+
 /// What one clickable row of an open menu shows and runs.
 struct MenuRow {
     element_id: String,
     /// The contributed control recorded as operated when the row is clicked.
     control: String,
     title: String,
+    /// Whether what it switches is on, or the choice is the one in effect.
+    checked: bool,
     /// The shortcut shown at the right; empty for none.
     chord: String,
     command: CommandId,
@@ -199,6 +206,7 @@ impl Workbench {
                         element_id: element_id.clone(),
                         control: element_id,
                         title: item.title.clone(),
+                        checked: self.platform.command_checked(&command) == Some(true),
                         chord,
                         command,
                         args,
@@ -228,7 +236,8 @@ impl Workbench {
                 div()
                     .relative()
                     .h(px(22.))
-                    .px_3()
+                    .pl(px(MENU_CHECK_WIDTH))
+                    .pr_3()
                     .flex()
                     .items_center()
                     .text_color(text_muted())
@@ -242,13 +251,13 @@ impl Workbench {
                     .into_any_element(),
             );
             for (id, choice) in choice_ids(&choices).into_iter().zip(choices) {
-                let mark = if choice.selected { "✓" } else { " " };
                 rows.push(
                     self.menu_row(
                         MenuRow {
                             element_id: format!("{element_id}.{id}"),
                             control: element_id.clone(),
-                            title: format!("{mark}  {}", choice.label),
+                            title: choice.label,
+                            checked: choice.selected,
                             chord: self
                                 .keymap
                                 .chord(scope, &command, Some(&choice.args))
@@ -315,13 +324,15 @@ impl Workbench {
             element_id,
             control,
             title,
+            checked,
             chord,
             command,
             args,
             disabled,
         } = row;
-        let mut probe =
-            Probe::new(&element_id, Role::MenuItem, &title).disabled_reason(disabled.clone());
+        let mut probe = Probe::new(&element_id, Role::MenuItem, &title)
+            .selected(checked)
+            .disabled_reason(disabled.clone());
         if !chord.is_empty() {
             probe = probe.value(&chord);
         }
@@ -329,11 +340,9 @@ impl Workbench {
             .id(eid(element_id))
             .relative()
             .h(px(24.))
-            .px_3()
+            .pr_3()
             .flex()
             .items_center()
-            .justify_between()
-            .gap_6()
             .hover(|style| style.bg(selection()).text_color(selection_text()))
             // The backdrop closes the menu on mouse down; an item must
             // survive until its click completes.
@@ -355,8 +364,16 @@ impl Workbench {
                     .text_color(text_muted())
                     .tooltip(move |window, cx| Tooltip::new(reason.clone()).build(window, cx))
             })
-            .child(title)
-            .child(div().text_color(text_muted()).child(chord))
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(MENU_CHECK_WIDTH))
+                    .flex()
+                    .justify_center()
+                    .children(checked.then(|| Icon::new(IconName::Check).size(px(12.)))),
+            )
+            .child(div().flex_1().child(title))
+            .child(div().pl_6().text_color(text_muted()).child(chord))
             .child(probe.element(&self.frame))
             .into_any_element()
     }
@@ -442,7 +459,8 @@ impl Workbench {
             .ghost()
             .w_full()
             .h(px(24.))
-            .px_3()
+            .pl(px(MENU_CHECK_WIDTH))
+            .pr_3()
             .rounded(px(0.))
             .child(
                 div()

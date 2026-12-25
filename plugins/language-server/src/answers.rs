@@ -1,15 +1,12 @@
-//! What a server's answers to assistance requests say, as lines of text and
-//! as choices that change text.
+//! What a server's answers to assistance requests offer, as choices that change
+//! text.
 //!
-//! Servers' answers are shown as they are. Nothing here edits a document;
-//! a [`Choice`] only carries the edits to apply if the user picks it.
+//! Nothing here edits a document; a [`Choice`] only carries the edits to apply
+//! if the user picks it.
 
 use std::collections::HashMap;
 
-use lsp_types::{
-    CodeAction, CodeActionOrCommand, Documentation, Hover, HoverContents, MarkedString,
-    ParameterLabel, SignatureHelp, WorkspaceEdit,
-};
+use lsp_types::{CodeAction, CodeActionOrCommand, WorkspaceEdit};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
@@ -17,12 +14,6 @@ use crate::{
     MAX_RESULTS,
     edits::{self, Operation},
 };
-
-/// Lines of documentation or signature text shown at most.
-const MAX_LINES: usize = 200;
-
-/// Characters shown of one line.
-const MAX_LINE_CHARS: usize = 300;
 
 /// Something the user can pick to change text.
 #[derive(Clone, Debug)]
@@ -47,71 +38,6 @@ pub(crate) struct Choices {
 fn read<T: DeserializeOwned>(value: Value) -> Result<Option<T>, String> {
     serde_json::from_value(value)
         .map_err(|error| format!("the server sent an invalid answer ({error})"))
-}
-
-/// The lines of a hover answer.
-pub(crate) fn documentation(value: Value) -> Result<Vec<String>, String> {
-    let Some(Hover { contents, .. }) = read(value)? else {
-        return Ok(Vec::new());
-    };
-    let marked = |marked: MarkedString| match marked {
-        MarkedString::String(text) => text,
-        MarkedString::LanguageString(code) => code.value,
-    };
-    let texts = match contents {
-        HoverContents::Scalar(text) => vec![marked(text)],
-        HoverContents::Array(texts) => texts.into_iter().map(marked).collect(),
-        HoverContents::Markup(markup) => vec![markup.value],
-    };
-    Ok(lines(texts.iter().map(String::as_str), ""))
-}
-
-/// The lines of a signature help answer: every signature, the active one
-/// marked and followed by its active parameter and documentation.
-pub(crate) fn signatures(value: Value) -> Result<Vec<String>, String> {
-    let Some(help) = read::<SignatureHelp>(value)? else {
-        return Ok(Vec::new());
-    };
-    let active = help.active_signature.unwrap_or(0) as usize;
-    let mut shown = Vec::new();
-    for (index, signature) in help.signatures.iter().enumerate() {
-        let marker = if index == active { "▶ " } else { "  " };
-        shown.push(format!("{marker}{}", signature.label));
-        if index != active {
-            continue;
-        }
-        let parameter = signature.active_parameter.or(help.active_parameter);
-        let label = (signature.parameters.iter().flatten())
-            .nth(parameter.unwrap_or(u32::MAX) as usize)
-            .map(|parameter| &parameter.label);
-        if let Some(ParameterLabel::Simple(label)) = label {
-            shown.push(format!("    parameter: {label}"));
-        }
-        let documentation = match &signature.documentation {
-            Some(Documentation::String(text)) => text.as_str(),
-            Some(Documentation::MarkupContent(markup)) => markup.value.as_str(),
-            None => "",
-        };
-        shown.extend(lines([documentation], "    "));
-    }
-    shown.truncate(MAX_LINES);
-    Ok(shown)
-}
-
-/// Non-empty lines of `texts` without code fences, each indented by
-/// `indent`, at most [`MAX_LINES`] of at most [`MAX_LINE_CHARS`] characters.
-fn lines<'a>(texts: impl IntoIterator<Item = &'a str>, indent: &str) -> Vec<String> {
-    (texts.into_iter().flat_map(str::lines))
-        .map(str::trim_end)
-        .filter(|line| !line.is_empty() && !line.starts_with("```"))
-        .take(MAX_LINES)
-        .map(|line| {
-            format!(
-                "{indent}{}",
-                line.chars().take(MAX_LINE_CHARS).collect::<String>()
-            )
-        })
-        .collect()
 }
 
 /// Lists edit-only code actions, including file operations. Hides disabled
@@ -225,54 +151,6 @@ mod tests {
         offered.insert(0, action("New action"));
         let found = retried_code_action(json!(offered), &first.choices[0]).unwrap();
         assert_eq!(found.label, "Fix greeting");
-    }
-
-    #[test]
-    fn documentation_lines_come_from_every_form_of_hover_contents() {
-        let shown = |contents| documentation(json!({ "contents": contents })).unwrap();
-        assert_eq!(shown(json!("one\n\ntwo")), ["one", "two"]);
-        assert_eq!(
-            shown(json!(["plain", { "language": "rust", "value": "fn x()" }])),
-            ["plain", "fn x()"]
-        );
-        assert_eq!(
-            shown(json!({ "kind": "markdown", "value": "```rust\nfn x()\n```\nText" })),
-            ["fn x()", "Text"]
-        );
-        assert!(documentation(json!(null)).unwrap().is_empty());
-        assert!(
-            documentation(json!(7))
-                .unwrap_err()
-                .contains("invalid answer")
-        );
-    }
-
-    #[test]
-    fn long_documentation_is_cut_to_a_bounded_size() {
-        let text = format!("{}\n", "x".repeat(MAX_LINE_CHARS + 50)).repeat(MAX_LINES + 5);
-        let shown = documentation(json!({ "contents": text })).unwrap();
-        assert_eq!(shown.len(), MAX_LINES);
-        assert!(shown.iter().all(|line| line.len() == MAX_LINE_CHARS));
-    }
-
-    #[test]
-    fn signatures_mark_the_active_one_and_parameter() {
-        let help = json!({
-            "signatures": [
-                { "label": "a()" },
-                { "label": "b(x, y)", "activeParameter": 1,
-                  "documentation": { "kind": "plaintext", "value": "About b." },
-                  "parameters": [{ "label": "x" }, { "label": [3, 4] }] },
-            ],
-            "activeSignature": 1,
-        });
-        assert_eq!(
-            signatures(help).unwrap(),
-            ["  a()", "▶ b(x, y)", "    About b."]
-        );
-        let no_parameter = json!({ "signatures": [{ "label": "c()" }] });
-        assert_eq!(signatures(no_parameter).unwrap(), ["▶ c()"]);
-        assert!(signatures(json!(null)).unwrap().is_empty());
     }
 
     #[test]

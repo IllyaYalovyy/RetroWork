@@ -106,6 +106,10 @@ closed may require a new measurement.
   requires an external clean filter. Files beneath collapsed sparse index
   directories omit gutter marks and show the reason.
   See the limits in [Architecture](architecture.md#git-status).
+- View > Git Blame (Ctrl+Alt+H) opens a pane on the right with the author, the
+  date, the commit and the message for the line of the caret. It follows the
+  caret and unsaved edits, and says when a line is not committed yet, a file is
+  not tracked or a file is not in a worktree. A `.mailmap` gives the names.
 
 - The check boxes, buttons and context menu of Changes stage, unstage and
   discard whole files. Checking a file saves it first. Discard refuses files
@@ -193,9 +197,10 @@ closed may require a new measurement.
   [Save As over an existing file](#save-as-over-an-existing-file).
 - Projects, Files and Changes are tabs of the upper left pane, with Outline
   in a pane below them. View > Outline (Ctrl+Alt+U) hides or shows Outline
-  alone. View > Right Pane and the command palette show one view of the bottom
-  dock in the right dock, or none; the one that was there returns to its place
-  among the bottom tabs.
+  alone. The right dock holds the Documentation and Blame panes and any views
+  that View > Show on the Right moved there from the bottom dock. The same
+  choice moves a view back to its place among the bottom tabs. The dock is
+  hidden while it has no tabs.
 - Split Right and Split Down, in the View menu, a document tab's context menu
   and their shortcuts, divide the document area into two editor groups. Every
   way of opening a file, including Files, Find File and Problems, opens it in
@@ -215,11 +220,12 @@ closed may require a new measurement.
   documents, and the left panes by the divider between them. Each stays
   between a least size and the smaller of a most size and 60% of the window
   (side docks 140–640 px wide, bottom 70–480 px high, a left pane at least
-  70 px high). View > Left Dock (Ctrl+B), Bottom Dock (Ctrl+J) and Reset Layout
+  70 px high). View > Left Dock (Ctrl+B), Bottom Dock (Ctrl+J), Right Dock
+  (Ctrl+Shift+B) and Reset Layout
   (Ctrl+0) hide, show and reset them; showing a view of a hidden dock shows the
   dock. Reset Layout also empties the right dock and brings the first tab of
-  each dock to the front, as in a fresh launch. Sizes, visibility, the right
-  pane, open and closed tabs and the front view of each dock are saved in the
+  each dock to the front, as in a fresh launch. Sizes, visibility, the views on
+  the right, open and closed tabs and the front view of each dock are saved in the
   state folder and come back after a restart. A layout saved without the two newer panes keeps its
   sizes. A saved layout of
   another version, or one that cannot be read, is replaced by the default
@@ -315,7 +321,10 @@ closed may require a new measurement.
   session only. See [Back and forward navigation](#back-and-forward-navigation).
 - File finding is the File Finder module (`plugins/file-finder`). Ctrl+P opens
   Find File, a fuzzy search across every open project; see
-  [File Finder plugin](#file-finder-plugin).
+  [File Finder plugin](#file-finder-plugin). What is typed replaces the last
+  search. Enter opens the selected match of the typed text, also when it is
+  pressed before the matches are listed.
+- A jump to a place that is not on screen leaves up to eight lines above it.
 - Rust sources (`.rs`) are highlighted by GPUI Kit's Tree-sitter editor
   integration with the `tree-sitter-rust` grammar. The editor module names the
   language in `SourceModel::language`, following Save As; the workbench hands
@@ -463,6 +472,8 @@ closed may require a new measurement.
 - Registry, Git and non-member path sources in the discovered graph are
   read-only. Projects and Go to Definition open them, and Go to Definition,
   Show Documentation and Find References use the owning workspace's analyzer.
+  The same holds for the source of the standard library, when the project's
+  toolchain has the `rust-src` component.
   Git checkout ownership includes shared modules outside the package
   directory. When reload makes a local dependency a workspace member, its
   existing tab keeps its draft and becomes editable if the file is writable.
@@ -512,12 +523,16 @@ closed may require a new measurement.
   Background refresh leaves focus alone and
   discards replies for old text or tabs. The list is capped at 1,000 symbols,
   requires a language server with document symbol support and uses the
-  hierarchy provided by that server.
-- Completion, signature help, documentation, rename and code actions run only
-  from the Code menu or their shortcuts and answer in the Assistance view;
-  there are no automatic popups, hover text or inserted virtual text. A
-  completion or code action is applied by double-clicking it; Rename Symbol
-  (F2) takes the new name in the view. Multi-file edits and edits to closed
+  hierarchy provided by that server. Rows show the kind of a symbol and its
+  signature, and keep the order of the text or are sorted by name or by kind
+  (setting `editor.outline-order`).
+- Completion, rename and code actions run only from the Code menu or their
+  shortcuts; there are no automatic popups, hover text or inserted virtual
+  text. Completions and code actions are chosen from a list at the caret;
+  Rename Symbol (F2) takes the new name in the Assistance view. Show
+  Documentation (Ctrl+Alt+D) and Signature Help (Ctrl+Shift+Space) open the
+  Documentation pane on the right, which follows the caret while it is open and
+  not pinned. Multi-file edits and edits to closed
   files show a diff with Apply and Cancel. Code > Undo Language Edit restores
   the last complete change when its buffers and disk files still match.
 - Documents have non-reused IDs within a platform instance. Closing another tab
@@ -1089,12 +1104,17 @@ confirmed. Preview is limited to 128 files and uses the same 1,000-match and
 
 ### Explicit language assistance
 
-The Language Servers module gained a Code menu, an Assistance view and six
-commands: Complete, Signature Help, Show Documentation, Rename Symbol, Code
-Actions and Undo Language Edit. Each sends one request for the active
-document's cursor when its command runs, and nothing else asks: typing,
-moving and waiting send no request, and the editor's own completion, hover and
-code-action providers are not used, so no popup or inline text appears.
+The Language Servers module gained a Code menu, an Assistance view and the
+commands Complete, Rename Symbol, Code Actions and Undo Language Edit. Each
+sends one request for the active document's cursor when its command runs. The
+editor's own completion, hover and code-action providers are not used, so no
+popup or inline text appears by itself.
+
+Show Documentation and Signature Help open the Documentation pane. Typing and
+moving the caret ask the server only while that pane is on screen and not
+pinned, and only once the caret rests. The answer is formatted text that can be
+selected and copied. Links to items open their source, also those that the
+server gives as web pages of generated documentation. Images are not loaded.
 
 Rename and code actions can change open and closed workspace files. An edit
 that touches several paths or any closed path opens a unified diff in

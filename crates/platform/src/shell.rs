@@ -245,6 +245,8 @@ pub enum PathRequest {
 pub enum DesktopRequest {
     /// Open a local file or folder in the program the user chose for it.
     Open(PathBuf),
+    /// Open a web page, an `http` or `https` address, in the browser.
+    Browse(String),
     /// Put text on the clipboard.
     Copy(String),
 }
@@ -1705,16 +1707,11 @@ impl Shell {
     }
 
     /// Takes the tab of `view` out of its dock, and brings the next one to the
-    /// front if it was there. The last tab stays, and its dock is hidden. The
-    /// view in the right dock goes back to the bottom dock instead.
+    /// front if it was there. The last tab stays, and its dock is hidden.
     pub fn close_view_tab(&mut self, view: &ViewId) {
         let Some(location) = self.dock_of(view) else {
             return;
         };
-        if location == ViewLocation::Right {
-            self.set_right_view(None);
-            return;
-        }
         let views = self.docked_views(location);
         let Some(position) = views.iter().position(|spec| &spec.id == view) else {
             return;
@@ -1753,37 +1750,60 @@ impl Shell {
     }
 
     fn place_of(&self, view: &ViewSpec) -> ViewLocation {
-        let chosen = self.layout.right_view.as_ref() == Some(&view.id);
-        if chosen && view.location == ViewLocation::Bottom {
+        let moved = self.layout.on_right.contains(&view.id);
+        if moved && view.location == ViewLocation::Bottom {
             ViewLocation::Right
         } else {
             view.location
         }
     }
 
-    /// The views that can be shown in the right dock, in display order: those
-    /// registered for the bottom dock, wherever they are now.
-    pub(crate) fn right_dock_choices(&self) -> impl Iterator<Item = &ViewSpec> {
-        (self.dockable_views.iter()).filter(|view| view.location == ViewLocation::Bottom)
+    /// The views of the bottom and the right dock, in display order.
+    pub(crate) fn panels(&self) -> impl Iterator<Item = &ViewSpec> {
+        (self.dockable_views.iter())
+            .filter(|view| matches!(view.location, ViewLocation::Bottom | ViewLocation::Right))
     }
 
-    /// Shows `view`, one of [`Self::right_dock_choices`], in the right dock, or
-    /// empties that dock. The view that was there returns to its place among the
-    /// tabs of the bottom dock.
-    pub(crate) fn set_right_view(&mut self, view: Option<ViewId>) {
-        let context = (view.as_ref())
-            .and_then(|view| {
-                self.dock_of(view)
-                    .filter(|at| self.active_view(*at) == Some(view))
-            })
-            .and_then(|location| self.view_contexts.remove(&location));
+    /// Whether `view` can be seen, or brought to the front with a click, in the
+    /// right dock.
+    pub(crate) fn is_on_right(&self, view: &ViewSpec) -> bool {
+        self.layout.right.visible
+            && self.layout.has_tab(view)
+            && self.place_of(view) == ViewLocation::Right
+    }
+
+    /// Brings `view`, one of [`Self::panels`], to the front of the right dock.
+    pub(crate) fn show_on_right(&mut self, view: &ViewId) {
+        let Some(spec) = self.dockable_view(view) else {
+            return;
+        };
+        let place = self.place_of(spec);
         let mut layout = self.layout.clone();
-        if let Some(spec) = view.as_ref().and_then(|view| self.dockable_view(view)) {
-            layout.set_tab(spec, true);
+        layout.set_tab(spec, true);
+        layout.right.visible = true;
+        if spec.location == ViewLocation::Bottom {
+            layout.on_right.insert(view.clone());
         }
-        layout.right_view = view;
+        let context = (self.active_view(place) == Some(view))
+            .then(|| self.view_contexts.remove(&place))
+            .flatten();
         self.set_layout(layout);
+        self.set_active_view(ViewLocation::Right, view.clone());
         self.set_view_context(ViewLocation::Right, context);
+    }
+
+    /// Takes `view` out of the right dock. A view of the bottom dock returns to
+    /// its place among the tabs there; another one loses its tab.
+    pub(crate) fn take_from_right(&mut self, view: &ViewId) {
+        let Some(spec) = self.dockable_view(view) else {
+            return;
+        };
+        let mut layout = self.layout.clone();
+        if spec.location == ViewLocation::Right {
+            layout.set_tab(spec, false);
+        }
+        layout.on_right.remove(view);
+        self.set_layout(layout);
     }
 
     /// Gives every dock a front view that is docked there: the one it has, or
@@ -1822,7 +1842,7 @@ impl Shell {
             }
         }
         self.trace.record("layout.changed", layout.to_string());
-        let moved = self.layout.right_view != layout.right_view || self.layout.tabs != layout.tabs;
+        let moved = self.layout.on_right != layout.on_right || self.layout.tabs != layout.tabs;
         self.layout = layout;
         if moved {
             self.settle_active_views();
@@ -1849,7 +1869,7 @@ impl Shell {
     }
 
     /// Shows or hides the dock at `location`. Records `layout.changed` when
-    /// that changes it. The right dock is shown while it has a view.
+    /// that changes it. A dock without views is not shown either way.
     pub fn set_dock_visible(&mut self, location: ViewLocation, visible: bool) {
         let mut layout = self.layout.clone();
         layout.set_visible(location, visible);
@@ -2022,7 +2042,7 @@ mod tests {
         shell.set_view_context(ViewLocation::Bottom, Some(NativeValue::new(42_u64)));
         // Choosing it again changes nothing.
         for _ in 0..2 {
-            shell.set_right_view(Some(view.clone()));
+            shell.show_on_right(&view);
             assert_eq!(shell.dock_of(&view), Some(ViewLocation::Right));
             assert_eq!(shell.view_context::<u64>(view.as_str()), Some(&42));
         }

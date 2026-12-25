@@ -126,6 +126,39 @@ pub struct Reveal {
     pub serial: u64,
 }
 
+/// What a name in a program stands for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum NameKind {
+    /// A module, namespace or package.
+    Module,
+    /// A structure or class.
+    Struct,
+    /// An enumeration.
+    Enum,
+    /// One of the values of an enumeration.
+    Variant,
+    /// A trait or interface.
+    Trait,
+    /// Any other type, such as an alias or a type parameter.
+    Type,
+    /// An implementation of methods for a type.
+    Implementation,
+    /// A constant or static.
+    Constant,
+    /// A function that belongs to no type.
+    Function,
+    /// A function that belongs to a type.
+    Method,
+    /// A macro.
+    Macro,
+    /// A field or property.
+    Field,
+    /// A local variable or parameter.
+    Variable,
+    /// Any other name.
+    Other,
+}
+
 /// What a labeled row represents, independent of its controls and artwork.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -153,6 +186,8 @@ pub enum RowKind {
     Repository,
     /// A text search match.
     Match,
+    /// A name that a program declares.
+    Name(NameKind),
     /// An explanation shown in full, on several lines in a narrow tree.
     Message,
     /// A line of tool output shown in full as the tool printed it, in a
@@ -544,6 +579,18 @@ pub struct PropertyModel {
     pub empty_hint: String,
 }
 
+/// Formatted text, such as the documentation of an item.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MarkdownModel {
+    /// A line above the text that stays in place while the text scrolls.
+    pub header: Option<TextLine>,
+    /// The text as Markdown. A link in it that the user follows is reported as
+    /// [`ViewEvent::OpenLink`]. Images are not loaded.
+    pub text: Rc<str>,
+    /// Shown instead of an empty text.
+    pub empty_hint: String,
+}
+
 /// What a view or document shows.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ViewContent {
@@ -565,6 +612,8 @@ pub enum ViewContent {
     InputForm(Vec<TextLine>, InputModel),
     /// Read-only lines of text.
     Text(TextModel),
+    /// Formatted text that can be selected and copied.
+    Markdown(MarkdownModel),
     /// An editable or read-only source document.
     Source(SourceModel),
     /// A list of name and value pairs.
@@ -655,6 +704,8 @@ pub enum ViewEvent {
     TreeToggle(String),
     /// The checkbox of a tree row was pressed.
     TreeCheck(String),
+    /// A link in formatted text was followed; this is its address.
+    OpenLink(String),
     /// A table row was selected.
     RowSelect(usize),
     /// A table row was opened (double click or Enter).

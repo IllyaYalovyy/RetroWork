@@ -107,14 +107,14 @@ pub fn arrange_docks(ui: &mut Ui<'_>) -> Outcome {
         true,
         default.bottom.size + ARRANGED_BOTTOM_GAIN,
     )?;
-    panes::choose_right_pane(ui, "projects.problems")?;
+    panes::toggle_on_right(ui, "projects.problems")?;
     let right = ui.visible("dock.right")?.bounds;
     let (x, y) = (right.x, right.y + right.height / 2.);
     ui.drag((x, y), (x - ARRANGED_RIGHT_GAIN, y))?;
     ui.expect_extent(
         "dock.right",
         false,
-        default.right_width + ARRANGED_RIGHT_GAIN,
+        default.right.size + ARRANGED_RIGHT_GAIN,
     )?;
     let lower = ui.visible("dock.left-lower")?.bounds;
     let (x, y) = bottom_divider(&lower);
@@ -142,7 +142,7 @@ pub fn expect_arranged_docks(ui: &mut Ui<'_>) -> Outcome {
     ui.expect_extent(
         "dock.right",
         false,
-        default.right_width + ARRANGED_RIGHT_GAIN,
+        default.right.size + ARRANGED_RIGHT_GAIN,
     )?;
     let problems = panes::dock_tab(ViewLocation::Right, "projects.problems");
     ui.click(&problems)?;

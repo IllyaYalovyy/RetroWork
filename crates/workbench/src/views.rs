@@ -7,11 +7,13 @@ use crate::{
     toolbar::ToolbarChoice,
 };
 use gpui::{
-    AnyElement, App, Context, FocusHandle, IntoElement, Styled, WeakEntity, Window,
-    assets::IconName, component::Icon, px,
+    AnyElement, App, Context, FocusHandle, Hsla, IntoElement, Styled, WeakEntity, Window,
+    assets::IconName,
+    component::{ActiveTheme as _, Icon},
+    px,
 };
 use retrowork_platform::{
-    ActivationContext, ActivationError, CommandContext, Module, ModuleId, ModuleManifest,
+    ActivationContext, ActivationError, CommandContext, Module, ModuleId, ModuleManifest, NameKind,
     NativeModel, NativeValue, Registry, RowKind, SessionState, ViewEvent, ViewTarget,
 };
 use serde_json::{Value, json};
@@ -31,11 +33,45 @@ pub fn row_icon(kind: RowKind) -> Icon {
         RowKind::File => IconName::FileText,
         RowKind::Repository => IconName::GitBranch,
         RowKind::Match => IconName::Search,
+        RowKind::Name(kind) => name_icon(kind),
         RowKind::Message => IconName::Info,
         RowKind::Retry => IconName::RefreshCw,
         _ => IconName::File,
     };
     Icon::new(name).size(px(14.))
+}
+
+/// The icon of a name in a program.
+fn name_icon(kind: NameKind) -> IconName {
+    match kind {
+        NameKind::Module => IconName::Braces,
+        NameKind::Struct => IconName::Box,
+        NameKind::Enum => IconName::Layers2,
+        NameKind::Variant => IconName::CircleDot,
+        NameKind::Trait => IconName::Puzzle,
+        NameKind::Type => IconName::Type,
+        NameKind::Implementation => IconName::Component,
+        NameKind::Constant => IconName::SquarePi,
+        NameKind::Function => IconName::SquareFunction,
+        NameKind::Method => IconName::SquareM,
+        NameKind::Macro => IconName::SquareExclamationPoint,
+        NameKind::Field => IconName::Tag,
+        NameKind::Variable => IconName::Variable,
+        NameKind::Other => IconName::Square,
+    }
+}
+
+/// The colour that names of `kind` have in source code.
+pub(crate) fn name_color(kind: NameKind, cx: &App) -> Option<Hsla> {
+    let name = match kind {
+        NameKind::Module | NameKind::Implementation | NameKind::Other => return None,
+        NameKind::Struct | NameKind::Enum | NameKind::Trait | NameKind::Type => "type",
+        NameKind::Constant | NameKind::Variant => "constant",
+        NameKind::Function | NameKind::Method | NameKind::Macro => "function",
+        NameKind::Field => "property",
+        NameKind::Variable => "variable",
+    };
+    cx.theme().highlight_theme.style(name)?.color
 }
 
 /// Module that owns the native renderer registry.

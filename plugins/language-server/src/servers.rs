@@ -2882,7 +2882,12 @@ fn initialize_params(root: &Path, root_uri: Uri, options: Value) -> InitializePa
         initialization_options: Some(options),
         trace: Some(lsp_types::TraceValue::Messages),
         capabilities: ClientCapabilities {
-            experimental: Some(serde_json::json!({ "serverStatusNotification": true })),
+            experimental: Some(serde_json::json!({
+                "serverStatusNotification": true,
+                // rust-analyzer names the types that an item mentions.
+                "hoverActions": true,
+                "commands": { "commands": [crate::documentation::GO_TO] },
+            })),
             window: Some(lsp_types::WindowClientCapabilities {
                 work_done_progress: Some(true),
                 ..Default::default()
@@ -2942,12 +2947,15 @@ fn initialize_params(root: &Path, root_uri: Uri, options: Value) -> InitializePa
                     ..CompletionClientCapabilities::default()
                 }),
                 hover: Some(HoverClientCapabilities {
-                    content_format: Some(vec![MarkupKind::PlainText]),
+                    content_format: Some(vec![MarkupKind::Markdown, MarkupKind::PlainText]),
                     ..HoverClientCapabilities::default()
                 }),
                 signature_help: Some(SignatureHelpClientCapabilities {
                     signature_information: Some(SignatureInformationSettings {
-                        documentation_format: Some(vec![MarkupKind::PlainText]),
+                        documentation_format: Some(vec![
+                            MarkupKind::Markdown,
+                            MarkupKind::PlainText,
+                        ]),
                         parameter_information: Some(ParameterInformationSettings {
                             label_offset_support: Some(false),
                         }),

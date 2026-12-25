@@ -190,6 +190,8 @@ pub struct Workbench {
     /// Protects newly requested focus until layout has registered its control.
     focus_requested_frame: Option<u64>,
     path_prompt: Option<Task<()>>,
+    /// Tells the modules about the caret once it rests.
+    caret_rest: Option<Task<()>>,
     /// A modal dialog owns input until it has finished closing.
     dialog_open: bool,
     open_menu: Option<MenuId>,
@@ -214,6 +216,8 @@ pub struct Workbench {
     /// Scroll position of each tree and property list, by element id prefix, so
     /// that it lasts while the docks change or another tab is in front.
     scrolls: HashMap<String, ScrollState>,
+    /// The formatted text of each view, by element id prefix.
+    markdown: HashMap<String, render::ShownMarkdown>,
     /// The tab rows of the docks and the documents, by name.
     tab_strips: HashMap<String, TabStrip>,
     /// Inputs of docked views, including filters created on first focus.
@@ -394,7 +398,8 @@ impl Workbench {
                 }
             });
         });
-        let subscriptions = vec![filter_edits, keystrokes, shutdown, appearance];
+        let focus_lost = cx.on_focus_lost(window, Self::return_keyboard);
+        let subscriptions = vec![filter_edits, keystrokes, shutdown, appearance, focus_lost];
 
         let focus = cx.focus_handle();
         focus.focus(window, cx);
@@ -414,6 +419,7 @@ impl Workbench {
             focus,
             focus_requested_frame: None,
             path_prompt: None,
+            caret_rest: None,
             dialog_open: false,
             open_menu: None,
             menu_from_status: None,
@@ -427,6 +433,7 @@ impl Workbench {
             frame: SharedFrame::default(),
             lists: HashMap::new(),
             scrolls: HashMap::new(),
+            markdown: HashMap::new(),
             tab_strips: HashMap::new(),
             view_inputs: BTreeMap::new(),
             submitted_inputs: BTreeMap::new(),
@@ -806,6 +813,10 @@ impl Workbench {
                         .record("desktop.open-url", url.as_str());
                 }
             }
+            Some(DesktopRequest::Browse(address)) => {
+                cx.open_url(&address);
+                (self.platform.shell_mut().trace_mut()).record("desktop.open-url", address);
+            }
             Some(DesktopRequest::Copy(text)) => {
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
             }
@@ -866,8 +877,11 @@ impl Workbench {
                 return;
             }
             Some(FocusTarget::DocumentFilter) => {
-                self.filter_input
-                    .update(cx, |input, cx| input.focus(window, cx));
+                // What is typed next replaces an old text.
+                self.filter_input.update(cx, |input, cx| {
+                    input.focus(window, cx);
+                    input.select_all(window, cx);
+                });
             }
             Some(FocusTarget::DocumentEditor) => {
                 let editor = (self.platform.shell().active_document())
@@ -929,6 +943,20 @@ impl Workbench {
             self.show_dialog_view(view.clone(), window, cx);
         }
         cx.notify();
+    }
+
+    /// Gives the keyboard to the active editor, or else to the workbench, when
+    /// what had it is no longer on screen, such as a pane that was hidden.
+    fn return_keyboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dialog_open || self.path_prompt.is_some() || self.shutdown.is_some() {
+            return;
+        }
+        let editor = (self.platform.shell().active_document())
+            .and_then(|document| self.source_editors.get(&document.id));
+        match editor {
+            Some(editor) => (editor.input).update(cx, |input, cx| input.focus(window, cx)),
+            None => self.focus.focus(window, cx),
+        }
     }
 
     /// Creates the view's table filter on first focus and synchronizes it

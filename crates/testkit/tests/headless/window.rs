@@ -235,7 +235,17 @@ impl UiDriver for Headless {
         self.frame();
         let os = self.cx.read(|cx| cx.platform_info().os);
         let keystroke = Keystroke::parse_with_os(chord, os).map_err(|error| error.to_string())?;
-        self.cx.dispatch_keystroke(self.window, keystroke.clone());
+        if ["enter", "tab"].contains(&keystroke.key.as_str()) {
+            // The toolkit's simulation would also type a character, which the
+            // desktop does not.
+            self.events().simulate_event(KeyDownEvent {
+                keystroke: keystroke.clone(),
+                is_held: false,
+                prefer_character_input: false,
+            });
+        } else {
+            self.cx.dispatch_keystroke(self.window, keystroke.clone());
+        }
         self.events().simulate_event(KeyUpEvent { keystroke });
         self.frame();
         Ok(())
