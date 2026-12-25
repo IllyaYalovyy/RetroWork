@@ -888,11 +888,12 @@ fn clean_documents_follow_modification_and_atomic_replacement() {
     let mut platform = platform();
     let id = open_source(&mut platform, &path);
     let session = session_of(&platform, id);
+    platform.shell_mut().set_status("Discarded file changes");
     fs::write(&path, "changed in place").unwrap();
     settle(&mut platform, "modification shown", |_| {
         session.text() == "changed in place"
     });
-    assert!(platform.shell().status().contains("changed on disk"));
+    assert_eq!(platform.shell().status(), "Discarded file changes");
     assert!(output_mentions(&platform, "Reloaded"));
     let temporary = directory.path().join("tool.tmp");
     fs::write(&temporary, "replaced atomically").unwrap();

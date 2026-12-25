@@ -1521,8 +1521,8 @@ impl SourceDocument {
             None => self.observe_read_only(observation.disk),
         };
         let path = self.monitor.path.borrow().clone().unwrap_or_default();
-        let (message, tone) = match outcome {
-            Observed::Unchanged => return,
+        match outcome {
+            Observed::Unchanged => {}
             Observed::Resolved => {
                 let message = format!("{}: file on disk matches again", path.display());
                 cx.shell.output().append(&message, Tone::Info);
@@ -1534,24 +1534,27 @@ impl SourceDocument {
                 {
                     cx.shell.set_status(message);
                 }
-                return;
             }
-            Observed::Stale => return self.monitor.recheck(),
+            Observed::Stale => self.monitor.recheck(),
             Observed::Refreshed(text) => {
                 if self.editing.borrow().is_some() {
                     cx.shell.document_reloaded(observation.path);
                 }
                 *self.text.borrow_mut() = text;
                 self.reveal.set(None);
-                (
+                // The status bar may hold the answer to the command that
+                // changed the file, such as a discard.
+                cx.shell.output().append(
                     format!("Reloaded {}: it changed on disk", path.display()),
                     Tone::Info,
-                )
+                );
             }
-            Observed::Flagged(change) => (format!("{}: {change}", path.display()), Tone::Warning),
-        };
-        cx.shell.set_status(&message);
-        cx.shell.output().append(message, tone);
+            Observed::Flagged(change) => {
+                let message = format!("{}: {change}", path.display());
+                cx.shell.set_status(&message);
+                cx.shell.output().append(message, Tone::Warning);
+            }
+        }
     }
 
     /// Documents without an editing session show the file as it is and keep no baseline.
