@@ -226,11 +226,13 @@ pub struct ReviewBase {
     pub detail: String,
 }
 
-/// The commands of a review whose changed lines can be measured with tests.
+/// The commands that test what a review shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ReviewCoverage {
-    /// Runs the tests and measures which lines they run.
-    pub measure: CommandId,
+pub struct ReviewTests {
+    /// Runs the tests that can run the changed code.
+    pub run: CommandId,
+    /// Runs them and measures which lines they run, if the project can.
+    pub measure: Option<CommandId>,
     /// Goes to the next changed line that no test runs.
     pub next: CommandId,
 }
@@ -265,9 +267,8 @@ pub struct ReviewModel {
     pub hides_reviewed: bool,
     /// The uses that the files show beside their changes.
     pub uses: Option<ShownUses>,
-    /// How to find out which of the changed lines the tests run, if the project
-    /// can tell.
-    pub coverage: Option<ReviewCoverage>,
+    /// How to test the changes, if the project has tests.
+    pub tests: Option<ReviewTests>,
     /// Shown while there are no files, such as `No changes`.
     pub empty_hint: String,
     /// What the user should know about the list, such as a limit it reached.

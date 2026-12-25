@@ -181,7 +181,7 @@ impl ProjectProvider for FakeProvider {
         }
         let scope = match scope {
             Scope::Project => "project".to_owned(),
-            Scope::Unit(unit) => format!("unit-{unit}"),
+            Scope::Unit(_) | Scope::Units(_) => format!("unit-{}", scope.units().join("-")),
             Scope::Target { unit, target } => {
                 let selected = project
                     .unit(unit)

@@ -94,7 +94,7 @@ impl ProjectProvider for NinjaProvider {
             return Err("unsupported Ninja action".into());
         }
         let unit = match scope {
-            Scope::Project => "build",
+            Scope::Project | Scope::Units(_) => "build",
             Scope::Unit(unit) | Scope::Target { unit, .. } => unit,
         };
         let unit = project

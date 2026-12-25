@@ -695,6 +695,60 @@ fn the_workspace_fixture_is_discovered_with_all_packages_and_targets() {
 }
 
 #[test]
+fn a_change_is_tested_in_its_package_and_in_those_that_use_it() {
+    let (_keep, root) = fixture("workspace");
+    let git = |arguments: &str| {
+        let status = std::process::Command::new("git")
+            .envs(["GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"].map(|name| (name, "/dev/null")))
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+            ])
+            .args(arguments.split(' '))
+            .current_dir(&root)
+            .status();
+        assert!(status.unwrap().success(), "git {arguments}");
+    };
+    git("init -q -b main");
+    git("add .");
+    git("commit -q -m Base");
+    let mut platform = opened(&root);
+    let changed = |platform: &Platform| labels(platform, "git.changes").join("\n");
+    settle(
+        &mut platform,
+        "Git is read",
+        Duration::from_secs(20),
+        |platform| !changed(platform).is_empty(),
+    );
+    let test = CommandId::literal("git.test-changes");
+    let nothing = platform.execute(&test, None).unwrap_err().to_string();
+    assert!(nothing.contains("no changes"), "{nothing}");
+
+    // The package `app` is built with `greeter`. The others are not.
+    let source = root.join("greeter/src/lib.rs");
+    let text = fs::read_to_string(&source).unwrap();
+    fs::write(&source, format!("{text}\n// changed\n")).unwrap();
+    settle(
+        &mut platform,
+        "Git sees the change",
+        Duration::from_secs(20),
+        |platform| changed(platform).contains("lib.rs"),
+    );
+    let (header, lines) = act(&mut platform, test.as_str());
+    assert!(
+        header.contains("Test app, greeter: succeeded"),
+        "{header}: {lines:#?}"
+    );
+    let started = "cargo test -p app -p greeter ";
+    assert!(
+        lines.iter().any(|line| line.contains(started)),
+        "{lines:#?}"
+    );
+}
+
+#[test]
 fn project_targets_with_the_same_name_run_the_selected_package() {
     let (_keep, root) = fixture("module-tree");
     let mut platform = opened(&root);

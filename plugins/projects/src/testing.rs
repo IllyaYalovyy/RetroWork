@@ -141,8 +141,9 @@ impl Suite {
 fn within(inner: &Scope, outer: &Scope) -> bool {
     match (outer, inner) {
         (Scope::Project, _) => true,
-        (Scope::Unit(outer), Scope::Unit(unit) | Scope::Target { unit, .. }) => outer == unit,
-        (outer, inner) => outer == inner,
+        (_, Scope::Project) => false,
+        (Scope::Target { .. }, _) => outer == inner,
+        _ => (inner.units().iter()).all(|unit| outer.units().contains(unit)),
     }
 }
 
@@ -1453,6 +1454,11 @@ mod tests {
         );
         assert!(within(&target("x"), &Scope::Unit("app".into())));
         assert!(!within(&Scope::Project, &Scope::Unit("app".into())));
+        let both = Scope::Units(vec!["app".into(), "core".into()]);
+        assert!(within(&target("x"), &both));
+        assert!(within(&Scope::Unit("core".into()), &both));
+        assert!(!within(&both, &Scope::Unit("app".into())));
+        assert!(!within(&Scope::Project, &both));
         assert!(within(&target("x"), &target("x")));
     }
 

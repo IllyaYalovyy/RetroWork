@@ -10,7 +10,8 @@ use retrowork_platform::{
 };
 use retrowork_projects::{
     ActionDefinition, ActionId, CoverageCounts, CoverageFile, CoverageRead, CoverageReport,
-    Interpretation, Project, ProjectProvider, ProjectRegistry, Request, Scope,
+    Interpretation, Project, ProjectProvider, ProjectRegistry, Request, Scope, Unit,
+    model::{PackageDependency, WorkspaceDetails},
 };
 use retrowork_testkit::scenarios::git_fixture;
 
@@ -110,7 +111,8 @@ impl Module for Callers {
 }
 
 /// Stands in for a build tool whose tests run the lines that say `tested` but
-/// not those that say `missed`.
+/// not those that say `missed`. Its project has the packages `app`, which is
+/// built with `core`, and `docs`.
 struct Tests;
 
 impl Module for Tests {
@@ -135,14 +137,16 @@ impl ProjectProvider for Tests {
     }
 
     fn actions(&self) -> &'static [ActionDefinition] {
-        &[ActionDefinition {
-            id: "cargo.coverage",
-            title: "Test with Coverage",
-        }]
-    }
-
-    fn action_shortcut(&self, _: &ActionId) -> Option<&'static str> {
-        Some("alt-shift-f6")
+        &[
+            ActionDefinition {
+                id: "test",
+                title: "Test",
+            },
+            ActionDefinition {
+                id: "cargo.coverage",
+                title: "Test with Coverage",
+            },
+        ]
     }
 
     fn detect(&self, _: &Path) -> bool {
@@ -154,13 +158,40 @@ impl ProjectProvider for Tests {
     }
 
     fn parse_discovery(&self, directory: &Path, _: &Captured) -> Result<Project, String> {
+        let names = ["app", "core", "docs"];
+        let core = PackageDependency {
+            name: "core".into(),
+            version: String::new(),
+            source: String::new(),
+            features: Vec::new(),
+            kind: "normal".into(),
+            package: Some("core".into()),
+            file: None,
+        };
         Ok(Project {
-            workspace: None,
+            workspace: Some(WorkspaceDetails {
+                package_ids: names.map(|name| (name.into(), name.into())).into(),
+                members: [("app".into(), vec![core])].into(),
+                ..WorkspaceDetails::default()
+            }),
             provider: "cargo".into(),
             name: "demo".into(),
             root: directory.to_owned(),
-            units: Vec::new(),
+            units: names
+                .map(|name| Unit {
+                    id: name.into(),
+                    name: name.into(),
+                    version: None,
+                    manifest: directory.join(name).join("build"),
+                    targets: Vec::new(),
+                    features: Vec::new(),
+                })
+                .into(),
         })
+    }
+
+    fn discovery_inputs(&self, project: &Project) -> Vec<PathBuf> {
+        vec![project.root.join("lock")]
     }
 
     fn availability(&self, _: &Project, _: &ActionId, _: &Scope) -> Result<(), String> {
@@ -187,7 +218,7 @@ impl ProjectProvider for Tests {
                 count: 0,
                 covered: 0,
             };
-            let files = ["lib.txt", "other.txt"].map(|name| {
+            let files = ["core/lib.txt", "other.txt"].map(|name| {
                 let path = root.join(name);
                 let text = fs::read_to_string(&path).unwrap();
                 let lines = (1..).zip(text.lines()).filter_map(|(at, line)| {
@@ -444,7 +475,14 @@ fn changes_that_no_test_runs_are_found_in_the_review(cx: &mut TestAppContext) {
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path().canonicalize().unwrap();
     let write = |file: &str, text: &str| fs::write(root.join(file), text).unwrap();
-    write("lib.txt", "start\nmissed before\nend\n");
+    for package in ["app", "core", "docs"] {
+        fs::create_dir(root.join(package)).unwrap();
+        write(&format!("{package}/build"), "");
+    }
+    write("lock", "1\n");
+    // The folder gets a project file when it is opened.
+    write(".gitignore", ".retrowork/\n");
+    write("core/lib.txt", "start\nmissed before\nend\n");
     write("other.txt", "other\n");
     git(
         &root,
@@ -455,23 +493,30 @@ fn changes_that_no_test_runs_are_found_in_the_review(cx: &mut TestAppContext) {
         ],
     );
     write(
-        "lib.txt",
+        "core/lib.txt",
         "start\ntested\nmissed 1\nmissed 2\nmissed before\nend\nmissed 3\n",
     );
     write("other.txt", "other\nmissed 4\n");
     let mut driver = open_review(cx, &root);
     let mut ui = Ui::new(&mut driver);
-    let lib = |rest: &str| format!("doc.review.lib.txt{rest}");
+    let lib = |rest: &str| format!("doc.review.core/lib.txt{rest}");
     let other = "doc.review.other.txt.source";
     ui.expect_text("doc.review.summary", "2 files, +5 −0")
         .unwrap();
-    ui.expect_absent("doc.review.measure").unwrap();
+    ui.expect_absent("doc.review.test").unwrap();
     ui.press("ctrl-o").unwrap();
     ui.choose_folder(root.to_str()).unwrap();
 
-    // Before the tests ran nothing is known. Lines that did not change do not
-    // count.
-    ui.visible("doc.review.measure").unwrap();
+    // No test of `docs` can run what changed in `core`.
+    ui.click("doc.review.test").unwrap();
+    let done = |ui: &mut Ui<'_>, what: &str| {
+        ui.expect_text_contains("status.message", &format!("{what}: succeeded"))
+            .unwrap();
+    };
+    done(&mut ui, "Test app, core");
+
+    // Before the tests were measured nothing is known. Lines that did not
+    // change do not count.
     ui.expect_absent("doc.review.coverage").unwrap();
     ui.click("doc.review.measure").unwrap();
     ui.expect_text("doc.review.coverage", "1 of 5 lines covered")
@@ -513,10 +558,17 @@ fn changes_that_no_test_runs_are_found_in_the_review(cx: &mut TestAppContext) {
         .unwrap();
     ui.press("shift-end").unwrap();
     ui.type_text("tested").unwrap();
-    ui.press("alt-shift-f6").unwrap();
+    ui.click("doc.review.measure").unwrap();
     ui.expect_text("doc.review.coverage", "2 of 5 lines covered")
         .unwrap();
     ui.expect_text(&lib(".covered.2"), "2 lines").unwrap();
+
+    // Every package is built with what the lock file names.
+    write("lock", "2\n");
+    ui.expect_text("doc.review.summary", "3 files, +6 −1")
+        .unwrap();
+    ui.press("alt-shift-f6").unwrap();
+    done(&mut ui, "Test app, core, docs");
 }
 
 #[gpui::test]

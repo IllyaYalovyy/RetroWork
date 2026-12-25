@@ -21,6 +21,12 @@ dependency graph, to format the report completion time in UTC. The standard
 library supplies the clock value and Chrono supplies the calendar
 formatting.
 
+Test Changes finds the packages to test in the dependencies that
+`cargo metadata` reports and that Projects already keeps. The `determinator`
+crate answers the same question, but it needs `guppy` with a package graph of
+its own, and a second graph of the older commit. A walk over the known
+dependencies is enough to leave out the packages that cannot run a change.
+
 ## External terminals
 
 Use Rust's standard process API, the desktop's `xdg-terminal-exec` when

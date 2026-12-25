@@ -370,6 +370,19 @@ impl State {
             })
     }
 
+    /// The project that the user works on in the folder `root`: the active one,
+    /// or else another one that is there.
+    fn session_near(&self, root: &Path) -> Option<&Session> {
+        std::iter::once(&self.active)
+            .chain(self.others.values())
+            .find(|session| {
+                (session.current.as_ref()).is_some_and(|open| {
+                    let project = open.project.root.as_path();
+                    project.starts_with(root) || root.starts_with(project)
+                })
+            })
+    }
+
     fn session_for_root_mut(&mut self, root: &Path) -> Option<&mut Session> {
         let id = self.session_for_root(root)?.id;
         self.session_mut(id)
@@ -822,6 +835,7 @@ impl ProjectWorkspace {
                     .ok_or_else(|| format!("the project has no unit `{unit}`"))?;
                 unit_node(unit)
             }
+            Scope::Units(_) => return Err("select a single package".into()),
             Scope::Target { unit, target } => {
                 let found = project
                     .unit(unit)

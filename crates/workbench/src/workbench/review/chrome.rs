@@ -14,7 +14,7 @@ use gpui::{
 };
 use retrowork_platform::{
     changes::{Block, Edit, Staged},
-    review::{Boxes, FileChange, ReviewBase, ReviewCommand, ReviewCoverage, ShownUses},
+    review::{Boxes, FileChange, ReviewBase, ReviewCommand, ReviewTests, ShownUses},
 };
 
 use super::{
@@ -160,31 +160,39 @@ impl Workbench {
         })
     }
 
-    /// The button that measures which of the changed lines the tests run, and
-    /// what the last measurement found. A click on that goes to the next lines
-    /// that no test runs.
-    fn coverage(
+    /// The button `name` of the toolbar that runs `command`, or tells why it
+    /// cannot run now.
+    fn command_button(
+        &self,
+        drawn: &Drawn,
+        (name, icon): (&str, IconName),
+        command: CommandId,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let disabled = self.platform.command_disabled_reason(&command, None);
+        let tip = self.command_tip(&command);
+        let id = format!("{}.{name}", drawn.prefix);
+        self.icon_button(id, icon, tip, cx, move |this, window, cx| {
+            this.run_or_explain(&command, None, window, cx);
+        })
+        .when(disabled.is_some(), |button| button.opacity(DISABLED))
+    }
+
+    /// The buttons that test what changed, and how many of the changed lines
+    /// the tests ran when that was measured last. A click on that goes to the
+    /// next lines that no test runs.
+    fn tests(
         &self,
         drawn: &Drawn,
         review: &ReviewView,
-        commands: &ReviewCoverage,
+        commands: &ReviewTests,
         cx: &mut Context<Self>,
     ) -> Div {
-        let ReviewCoverage { measure, next } = commands.clone();
-        let disabled = self.platform.command_disabled_reason(&measure, None);
-        let tip = self.command_tip(&measure);
-        let id = format!("{}.measure", drawn.prefix);
-        let button = self
-            .icon_button(
-                id,
-                IconName::FlaskConical,
-                tip,
-                cx,
-                move |this, window, cx| {
-                    this.run_or_explain(&measure, None, window, cx);
-                },
-            )
-            .when(disabled.is_some(), |button| button.opacity(DISABLED));
+        let ReviewTests { run, measure, next } = commands.clone();
+        let run = self.command_button(drawn, ("test", IconName::FlaskConical), run, cx);
+        let measure = measure.map(|measure| {
+            self.command_button(drawn, ("measure", IconName::ShieldCheck), measure, cx)
+        });
         let (measured, ran) = (drawn.model.files.iter())
             .map(|file| review.files[&file.id].coverage())
             .fold((0, 0), |sum, file| (sum.0 + file.0, sum.1 + file.1));
@@ -220,7 +228,8 @@ impl Workbench {
             .flex_none()
             .items_center()
             .gap_1()
-            .child(button)
+            .child(run)
+            .children(measure)
             .children(found)
     }
 
@@ -282,9 +291,9 @@ impl Workbench {
                     )
             }))
             .children(
-                (model.coverage.as_ref())
+                (model.tests.as_ref())
                     .filter(|_| count > 0)
-                    .map(|commands| self.coverage(drawn, review, commands, cx)),
+                    .map(|commands| self.tests(drawn, review, commands, cx)),
             )
             .children(model.note.clone().map(|note| {
                 div()

@@ -736,9 +736,19 @@ written before the run started. Otherwise nobody knows which text the tools
 read, and the file has no marks. `MeasuredLines::in_text` carries the lines to
 the text a file has now. A line that differs from the measured text is left
 out, so marks and navigation stay right through edits, undo and changes by
-other programs. A review gets the same lines with its files,
-`ReviewFile::measured_changes` picks the changed ones, and `ReviewCoverage`
-names the commands of its controls, so the workbench knows nothing of Cargo.
+other programs. A review gets the same lines with its files, and
+`ReviewFile::measured_changes` picks the changed ones.
+
+**Test Changes** and **Test Changes with Coverage** belong to the Git part of
+Projects (`git/workbench/affected.rs`), which knows the changed files.
+`Project::units_that_run` leads from the files to the packages that hold them
+and to all packages that are built with these. A dev-dependency adds the
+package that has it but not its users, because only its tests are built with
+it. In the same way a file in the folder of a test, an example or a benchmark
+only adds its own package. The run then has the scope `Scope::Units`. A file
+that the provider reads for the whole project, such as `Cargo.lock`, stands for
+every package. `ReviewTests` names the commands of the controls in the review,
+so the workbench knows nothing of Cargo.
 
 The Cargo module also contributes **File > New Project** and
 **Project > New Package**. Both share the workbench's submitted-name field

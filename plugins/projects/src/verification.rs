@@ -226,6 +226,7 @@ impl Run {
             }
             Scope::Project => format!("{} workspace", project.name),
             Scope::Unit(_) => format!("package {}", ProjectWorkspace::describe(project, &scope)),
+            Scope::Units(_) => ProjectWorkspace::describe(project, &scope),
             Scope::Target { unit, .. } => {
                 format!("{unit} · {}", ProjectWorkspace::describe(project, &scope))
             }

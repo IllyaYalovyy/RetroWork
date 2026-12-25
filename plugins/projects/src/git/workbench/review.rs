@@ -11,12 +11,12 @@ use retrowork_platform::{
     changes::{Staged, line_changes, take_changes},
     document_session::SourceEvent,
     review::{
-        Boxes, FileChange, ReviewBase, ReviewCoverage, ReviewEvent, ReviewFile, ReviewModel,
-        ReviewPlace, ReviewUses,
+        Boxes, FileChange, ReviewBase, ReviewEvent, ReviewFile, ReviewModel, ReviewPlace,
+        ReviewTests, ReviewUses,
     },
 };
 
-use super::{compare::CHOOSE, uses::Uses, *};
+use super::{affected, compare::CHOOSE, uses::Uses, *};
 use crate::{
     coverage::{self, Coverage},
     git::{
@@ -164,8 +164,9 @@ impl State {
                 Arc::make_mut(file).measured = Some(Arc::clone(measured));
             }
         }
-        model.coverage = self.coverage.offered.then(|| ReviewCoverage {
-            measure: CommandId::literal(coverage::MEASURE),
+        model.tests = self.coverage.has_tests.then(|| ReviewTests {
+            run: CommandId::literal(affected::TEST),
+            measure: (self.coverage.has_coverage).then(|| CommandId::literal(affected::MEASURE)),
             next: CommandId::literal(coverage::NEXT_UNCOVERED),
         });
         if let Some(uses) = &mut self.uses
@@ -420,6 +421,21 @@ impl Review {
         });
     }
 
+    /// The files that differ from the older commit that they are compared with,
+    /// also the reviewed ones that are hidden. `None` if they are compared with
+    /// the last commit or were not read yet.
+    pub(super) fn files_since(&self) -> Option<Vec<PathBuf>> {
+        let mut state = self.state.borrow_mut();
+        let files = (state.comparison()?.files.iter()).map(|compared| &compared.file);
+        let changed = files.filter(|file| file.change != FileChange::Unchanged);
+        let old = |file: &ReviewFile| Some(self.root.join(file.old_path.as_ref()?));
+        Some(
+            changed
+                .flat_map(|file| std::iter::once(file.file.clone()).chain(old(file)))
+                .collect(),
+        )
+    }
+
     /// Whether the tests of a listed file were measured.
     fn is_measured(&self) -> bool {
         let state = self.state.borrow();
@@ -429,7 +445,7 @@ impl Review {
     /// Goes to the next changed lines that no test runs, or to the ones before.
     fn go_to_uncovered(&self, shell: &mut Shell, forward: bool) -> Result<(), String> {
         if !self.is_measured() {
-            return Err("Run Test with Coverage first".into());
+            return Err(coverage::NOT_MEASURED.into());
         }
         let model = Rc::clone(&self.state.borrow().model);
         let mut places = Vec::new();
@@ -721,7 +737,7 @@ impl Git {
     }
 
     /// The review whose document is in front.
-    fn front_review(&self, shell: &Shell) -> Option<Rc<Review>> {
+    pub(super) fn front_review(&self, shell: &Shell) -> Option<Rc<Review>> {
         let front = (shell.front_document()).filter(|front| front.kind.as_str() == KIND)?;
         self.review_of(Path::new(&front.resource))
     }

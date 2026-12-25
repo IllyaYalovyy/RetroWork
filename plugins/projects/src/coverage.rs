@@ -8,10 +8,10 @@ use retrowork_platform::{DocumentId, GutterMark, GutterShape, review::MeasuredLi
 use super::{git::Git, *};
 
 pub(super) const VIEW: &str = "projects.coverage";
-/// Runs the tests of a project and measures the lines they run.
-pub(crate) const MEASURE: &str = "projects.action.cargo.coverage";
 /// Goes to the next lines that no test runs.
 pub(crate) const NEXT_UNCOVERED: &str = "projects.next-uncovered-line";
+/// Why a review cannot go to an uncovered line.
+pub(crate) const NOT_MEASURED: &str = "Run Test Changes with Coverage first";
 
 /// Line counts reported by the coverage tool.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
@@ -79,8 +79,10 @@ impl Measured {
 /// What is known of the tests that run the files of a folder.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct Coverage {
-    /// Whether the project there can be measured.
-    pub(crate) offered: bool,
+    /// Whether the project there has a command that runs its tests.
+    pub(crate) has_tests: bool,
+    /// Whether it can measure which lines they run.
+    pub(crate) has_coverage: bool,
     /// The last report of each open project, first that of the active one.
     reports: Vec<Rc<MeasuredFiles>>,
 }
@@ -195,13 +197,15 @@ impl ProjectWorkspace {
     pub(crate) fn coverage_in(&self, root: &Path) -> Coverage {
         let state = self.state.borrow();
         let measured = |session: &Session| Some(Rc::clone(&session.coverage.as_ref()?.files));
-        let nearby = |open: &ProjectSession| {
-            let project = open.project.root.as_path();
-            project.starts_with(root) || root.starts_with(project)
+        let offers = |action| {
+            let session = state.session_near(root);
+            session.is_some_and(|session| {
+                Self::supported_in(session, &action, &Scope::Project).is_ok()
+            })
         };
         Coverage {
-            offered: state.active.current.as_ref().is_some_and(nearby)
-                && Self::supported_in(&state.active, &ActionId::COVERAGE, &Scope::Project).is_ok(),
+            has_tests: offers(ActionId::TEST),
+            has_coverage: offers(ActionId::COVERAGE),
             reports: std::iter::once(&state.active)
                 .chain(state.others.values())
                 .filter_map(measured)
@@ -439,9 +443,7 @@ pub(super) fn contribute(
             .available_when(move |shell, services, _| {
                 let git = services.get::<Git>();
                 if let Some(measured) = git.and_then(|git| git.front_review_is_measured(shell)) {
-                    return measured
-                        .then_some(())
-                        .ok_or_else(|| "Run Test with Coverage first".into());
+                    return measured.then_some(()).ok_or_else(|| NOT_MEASURED.into());
                 }
                 services
                     .get::<ProjectWorkspace>()

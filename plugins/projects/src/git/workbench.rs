@@ -1,6 +1,7 @@
 //! Publishes Git snapshots through existing project, view and document contributions.
 
 mod actions;
+mod affected;
 mod blame;
 mod changes;
 mod compare;
@@ -188,6 +189,7 @@ impl Git {
         cx.observe_documents(git.clone());
         git.contribute_changes(cx)?;
         git.contribute_review(cx)?;
+        git.contribute_tests(cx)?;
         git.contribute_compare(cx)?;
         git.contribute_blame(cx)?;
         git.contribute_actions(cx)?;

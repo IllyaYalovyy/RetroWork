@@ -109,11 +109,78 @@ impl Project {
     pub(crate) fn contains_scope(&self, scope: &Scope) -> bool {
         match scope {
             Scope::Project => true,
-            Scope::Unit(unit) => self.unit(unit).is_some(),
+            Scope::Unit(_) | Scope::Units(_) => {
+                (scope.units().iter()).all(|unit| self.unit(unit).is_some())
+            }
             Scope::Target { unit, target } => self
                 .unit(unit)
                 .is_some_and(|unit| unit.targets.iter().any(|candidate| &candidate.id == target)),
         }
+    }
+
+    /// The unit whose folder holds `file`. A unit can be inside of another one.
+    fn unit_of(&self, file: &Path) -> Option<&Unit> {
+        (self.units.iter())
+            .filter_map(|unit| Some((unit.manifest.parent()?, unit)))
+            .filter(|(folder, _)| file.starts_with(folder))
+            .max_by_key(|(folder, _)| folder.components().count())
+            .map(|(_, unit)| unit)
+    }
+
+    /// The units that need each unit, and whether only their tests do.
+    fn users(&self) -> BTreeMap<&str, Vec<(&str, bool)>> {
+        let mut users: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        let Some(details) = &self.workspace else {
+            return users;
+        };
+        let units: BTreeMap<_, _> = (details.package_ids.iter())
+            .map(|(unit, package)| (package, unit))
+            .collect();
+        for (user, needed) in &details.members {
+            for dependency in needed {
+                let unit = match &dependency.package {
+                    Some(package) => units.get(package).copied(),
+                    None => Some(&dependency.name),
+                };
+                if let Some(unit) = unit {
+                    let only_tests = dependency.kind.starts_with("dev");
+                    let entry = users.entry(unit.as_str()).or_default();
+                    entry.push((user.as_str(), only_tests));
+                }
+            }
+        }
+        users
+    }
+
+    /// The units whose tests can run the code in `files`: those that hold one
+    /// of the files, and those that are built with such a unit. The tests of a
+    /// unit, and what only they need, do not get into other units.
+    pub(crate) fn units_that_run(&self, files: &[PathBuf]) -> BTreeSet<String> {
+        let users = self.users();
+        let (mut built, mut tested) = (BTreeSet::new(), BTreeSet::new());
+        let mut next = Vec::new();
+        for file in files {
+            match self.unit_of(file) {
+                Some(unit) if unit.only_tests_need(file) => {
+                    tested.insert(unit.id.as_str());
+                }
+                Some(unit) => next.push(unit.id.as_str()),
+                None => {}
+            }
+        }
+        while let Some(unit) = next.pop() {
+            if !built.insert(unit) {
+                continue;
+            }
+            for &(user, only_tests) in users.get(unit).into_iter().flatten() {
+                if only_tests {
+                    tested.insert(user);
+                } else {
+                    next.push(user);
+                }
+            }
+        }
+        (built.union(&tested)).map(ToString::to_string).collect()
     }
 }
 
@@ -133,6 +200,25 @@ pub struct Unit {
     /// The features the unit declares, sorted, including `default` when it
     /// declares one; actions may enable them.
     pub features: Vec<String>,
+}
+
+impl Unit {
+    /// Whether the folders tell that `file` is only built into tests, examples
+    /// or benchmarks. The target whose main file is nearest above it decides.
+    fn only_tests_need(&self, file: &Path) -> bool {
+        let nearest = (self.targets.iter())
+            .filter_map(|target| Some((target.source.as_deref()?.parent()?, &target.kind)))
+            .filter(|(folder, _)| file.starts_with(folder))
+            .map(|(folder, kind)| {
+                let for_tests = matches!(
+                    kind,
+                    TargetKind::Test | TargetKind::Example | TargetKind::Benchmark
+                );
+                (folder.components().count(), !for_tests)
+            })
+            .max();
+        nearest.is_some_and(|(_, is_shared)| !is_shared)
+    }
 }
 
 /// Something a unit produces.
@@ -253,6 +339,8 @@ pub enum Scope {
     Project,
     /// One unit, by id.
     Unit(String),
+    /// Several units, by id.
+    Units(Vec<String>),
     /// One target of a unit.
     Target {
         /// Id of the unit that owns the target.
@@ -260,6 +348,17 @@ pub enum Scope {
         /// Id of the target within the unit.
         target: String,
     },
+}
+
+impl Scope {
+    /// The ids of the units it names: none for the whole project.
+    pub fn units(&self) -> &[String] {
+        match self {
+            Self::Project => &[],
+            Self::Unit(unit) | Self::Target { unit, .. } => std::slice::from_ref(unit),
+            Self::Units(units) => units,
+        }
+    }
 }
 
 /// What a planned action runs with besides the project.
@@ -782,5 +881,70 @@ mod tests {
             "custom.check"
         );
         assert!(ActionId::new("bad action").is_err());
+    }
+
+    #[test]
+    fn code_is_run_by_the_tests_of_its_unit_and_of_the_units_built_with_it() {
+        let target = |name: &str, kind, source: &str| Target {
+            id: source.into(),
+            name: source.into(),
+            kind,
+            source: Some(format!("/work/{name}/{source}").into()),
+        };
+        let unit = |name: &str| Unit {
+            id: name.into(),
+            name: name.into(),
+            version: None,
+            manifest: format!("/work/{name}/build").into(),
+            targets: vec![
+                target(name, TargetKind::Library, "src/lib.rs"),
+                target(name, TargetKind::Test, "tests/it.rs"),
+                target(name, TargetKind::BuildScript, "build.rs"),
+            ],
+            features: Vec::new(),
+        };
+        // `app` is built with `core`, and `tool` with `checks`. The tests of
+        // `checks` need `core`. The folder of `extra` is inside of `core`.
+        let needs = |user: &str, unit: &str, kind: &str| {
+            let needed = PackageDependency {
+                name: unit.into(),
+                version: String::new(),
+                source: String::new(),
+                features: Vec::new(),
+                kind: kind.into(),
+                package: Some(format!("{unit} 1.0")),
+                file: None,
+            };
+            (user.to_owned(), vec![needed])
+        };
+        let names = ["app", "checks", "core", "core/extra", "tool"];
+        let project = Project {
+            provider: "custom".into(),
+            name: "project".into(),
+            root: "/work".into(),
+            units: names.map(unit).into(),
+            workspace: Some(WorkspaceDetails {
+                package_ids: names
+                    .map(|name| (name.into(), format!("{name} 1.0")))
+                    .into(),
+                members: [
+                    needs("app", "core", "normal (unix)"),
+                    needs("checks", "core", "dev"),
+                    needs("tool", "checks", "build"),
+                ]
+                .into(),
+                ..WorkspaceDetails::default()
+            }),
+        };
+        let tested = |file: &str| {
+            let units = project.units_that_run(&[file.into()]);
+            units.into_iter().collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(tested("/work/core/src/lib.rs"), "app checks core");
+        assert_eq!(tested("/work/core/build"), "app checks core");
+        assert_eq!(tested("/work/core/tests/common/mod.rs"), "core");
+        assert_eq!(tested("/work/checks/src/lib.rs"), "checks tool");
+        assert_eq!(tested("/work/core/extra/lib.rs"), "core/extra");
+        assert_eq!(tested("/work/README"), "");
     }
 }

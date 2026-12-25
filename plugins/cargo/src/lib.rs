@@ -644,7 +644,6 @@ impl ProjectProvider for CargoProvider {
             CLIPPY => Some("ctrl-shift-f9"),
             CLEAN => Some("ctrl-shift-f11"),
             DOC => Some("ctrl-shift-f12"),
-            "cargo.coverage" => Some("alt-shift-f6"),
             _ => None,
         }
     }
@@ -850,6 +849,14 @@ impl ProjectProvider for CargoProvider {
                     ));
                 }
             }
+            Scope::Units(units) => {
+                if let Some(unit) = units.iter().find(|unit| project.unit(unit).is_none()) {
+                    return Err(format!("the project has no package `{unit}`"));
+                }
+                if *action == ActionId::RUN {
+                    return Err("select a single package to run".into());
+                }
+            }
             Scope::Target { unit, target } => {
                 let target = find_target(project, unit, target)?;
                 let (kind, name) = (&target.kind, &target.name);
@@ -975,8 +982,10 @@ impl ProjectProvider for CargoProvider {
                 args.push("--workspace".into())
             }
             Scope::Project => {}
-            Scope::Unit(unit) => {
-                args.extend(["-p".to_owned(), unit.clone()]);
+            Scope::Unit(_) | Scope::Units(_) => {
+                for unit in scope.units() {
+                    args.extend(["-p".to_owned(), unit.clone()]);
+                }
             }
             Scope::Target { unit, target } => {
                 args.extend(["-p".to_owned(), unit.clone()]);
@@ -1222,7 +1231,9 @@ impl ProjectProvider for CargoProvider {
         let manifest = Path::new(message["manifest_path"].as_str()?);
         let belongs = match scope {
             Scope::Project => project.units.iter().any(|unit| unit.manifest == manifest),
-            Scope::Unit(unit) => project.unit(unit)?.manifest == manifest,
+            Scope::Unit(_) | Scope::Units(_) => (scope.units().iter())
+                .filter_map(|unit| project.unit(unit))
+                .any(|unit| unit.manifest == manifest),
             Scope::Target { unit, target } => {
                 let target = find_target(project, unit, target).ok()?;
                 project.unit(unit)?.manifest == manifest
@@ -2193,6 +2204,16 @@ mod tests {
             args(ActionId::BUILD, Scope::Unit("app".into())).unwrap(),
             expect(&["build", "-p", "app"])
         );
+        let units = |names: &[&str]| Scope::Units(names.iter().map(ToString::to_string).collect());
+        assert_eq!(
+            args(ActionId::TEST, units(&["app"])).unwrap(),
+            expect(&["test", "-p", "app"])
+        );
+        assert_eq!(
+            args(ActionId::TEST, units(&["app", "ghost"])).unwrap_err(),
+            "the project has no package `ghost`"
+        );
+        assert!(args(ActionId::RUN, units(&["app"])).is_err());
         assert_eq!(
             args(ActionId::RUN, target(TargetKind::Binary, "tool")).unwrap(),
             expect(&["run", "-p", "app", "--bin", "tool"])

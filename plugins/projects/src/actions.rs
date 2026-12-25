@@ -1,14 +1,24 @@
 //! Project action planning, task ownership and output.
 
 use super::*;
+use crate::session::counted;
+
+/// How many units a label names before it only counts them.
+const MAX_NAMES: usize = 3;
+const NOT_OPEN: &str = "Open the project of these changes first";
 
 impl ProjectWorkspace {
     pub(super) fn describe(project: &Project, scope: &Scope) -> String {
         match scope {
             Scope::Project => project.name.clone(),
-            Scope::Unit(unit) => project
-                .unit(unit)
-                .map_or_else(|| unit.clone(), |unit| unit.name.clone()),
+            Scope::Units(units) if units.len() > MAX_NAMES => counted(units.len(), "package"),
+            Scope::Unit(_) | Scope::Units(_) => {
+                let names = scope.units().iter().map(|id| {
+                    let unit = project.unit(id);
+                    unit.map_or(id.as_str(), |unit| unit.name.as_str())
+                });
+                names.collect::<Vec<_>>().join(", ")
+            }
             Scope::Target { unit, target } => project
                 .unit(unit)
                 .and_then(|unit| unit.targets.iter().find(|item| &item.id == target))
@@ -370,6 +380,63 @@ impl ProjectWorkspace {
         .map_err(CommandError::failed)
     }
 
+    /// Explains why `action` cannot run now on what changed below `root`.
+    pub(super) fn available_for_changes(
+        &self,
+        action: &ActionId,
+        root: &Path,
+    ) -> Result<(), String> {
+        self.idle()?;
+        let state = self.state.borrow();
+        let session = state.session_near(root).ok_or(NOT_OPEN)?;
+        Self::available_in(session, action, &Scope::Project)
+    }
+
+    /// Starts `action`, which runs tests, on the units whose tests can run the
+    /// code in `files`. These are the changed files below `root`.
+    pub(super) fn start_for_changes(
+        &self,
+        action: &ActionId,
+        root: &Path,
+        files: &[PathBuf],
+        cx: &mut CommandContext<'_>,
+    ) -> Result<(), CommandError> {
+        let id = self.state.borrow().session_near(root).map(|near| near.id);
+        let id = id.ok_or_else(|| CommandError::failed(NOT_OPEN))?;
+        self.state.borrow_mut().activate(id)?;
+        let units: Vec<_> = self.units_that_run(files).into_iter().collect();
+        let scope = match units.as_slice() {
+            [] => {
+                return Err(CommandError::failed(
+                    "The changes are in no package of the project",
+                ));
+            }
+            [unit] => Scope::Unit(unit.clone()),
+            _ => Scope::Units(units),
+        };
+        self.start_on_scope(action, scope, Vec::new(), cx)
+    }
+
+    /// The units of the active project whose tests can run the code in `files`,
+    /// which are all of them for a file that the whole project is built with,
+    /// such as the lock file.
+    fn units_that_run(&self, files: &[PathBuf]) -> BTreeSet<String> {
+        let state = self.state.borrow();
+        let Some(current) = &state.active.current else {
+            return BTreeSet::new();
+        };
+        let project = &current.project;
+        let mut shared = (current.provider.iter()).flat_map(|provider| {
+            let manifest = provider.workspace_manifest(&project.root);
+            (manifest.into_iter()).chain(provider.discovery_inputs(project))
+        });
+        if shared.any(|input| files.contains(&input)) {
+            project.units.iter().map(|unit| unit.id.clone()).collect()
+        } else {
+            project.units_that_run(files)
+        }
+    }
+
     /// Starts `action` on the selected scope. The command's `arguments`
     /// argument, a list of strings, goes to the program or test harness.
     pub(super) fn start(
@@ -531,9 +598,9 @@ impl ProjectWorkspace {
             let mut choices = project
                 .units
                 .iter()
-                .filter(|unit| match &launch.scope {
-                    Scope::Unit(id) => unit.id == *id,
-                    _ => true,
+                .filter(|unit| {
+                    let chosen = launch.scope.units();
+                    chosen.is_empty() || chosen.contains(&unit.id)
                 })
                 .flat_map(|unit| unit.targets.iter().map(move |target| (unit, target)))
                 .filter(|(_, target)| target.kind == TargetKind::Binary);
@@ -981,6 +1048,7 @@ impl ProjectWorkspace {
                 let scope = match &launch.scope {
                     Scope::Project => format!("Workspace {}", project.name),
                     Scope::Unit(_) => format!("Package {target}"),
+                    Scope::Units(_) => target.clone(),
                     Scope::Target { unit, .. } => format!("{unit} · {target}"),
                 };
                 let scope = match &launch.run {
