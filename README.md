@@ -217,7 +217,8 @@ tab, and Go to Definition stays in the review when the review shows the file.
 | Compare with the last commit or with what is staged | The list in the toolbar |
 | Show the texts in one column, or all unchanged lines | The other toolbar buttons |
 
-With lines selected, Ctrl+Alt+A and Ctrl+Alt+R act on those lines only.
+The View menu has these commands too while a review is in front. With lines
+selected, Ctrl+Alt+A and Ctrl+Alt+R act on those lines only.
 An undone change is an edit, so Ctrl+Z brings it back. Staging saves the file
 first, exactly as it is. Discarding a new file deletes it and asks before.
 The arrow at the end of a row in Changes discards the file as a whole.

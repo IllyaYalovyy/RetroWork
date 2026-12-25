@@ -484,7 +484,8 @@ fn register_review_commands(cx: &mut ActivationContext<'_>) -> Result<(), Activa
                     .filter(|document| document.provider.is_review())
                     .map(drop)
                     .ok_or_else(|| "Open a review of changed files first".to_owned())
-            }),
+            })
+            .hide_when_unavailable(),
         )?;
         cx.menu_item(
             MenuId::literal(MENU_VIEW),

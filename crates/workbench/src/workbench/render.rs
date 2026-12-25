@@ -8,6 +8,7 @@ use gpui::component::{
     button::{Button, ButtonVariants as _},
     menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
     progress::Progress,
+    scroll::Scrollbar,
     spinner::Spinner,
 };
 use gpui::{assets::IconName, component::Icon};
@@ -178,14 +179,21 @@ impl Workbench {
         self.platform.command_disabled_reason(command, args)
     }
 
-    /// The open menu's popup over a backdrop that swallows outside clicks.
+    /// The open menu's popup over a backdrop that swallows outside clicks. A
+    /// menu that is taller than the window scrolls.
     fn render_open_menu(
         &self,
         left: f32,
         scope: Scope,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement> {
         let menu = self.open_menu.clone()?;
+        let height = window.viewport_size().height - px(MENU_BAR_HEIGHT + STATUS_BAR_HEIGHT);
+        let scroll = window.use_keyed_state(eid(format!("menu.{menu}.scroll")), cx, |_, _| {
+            ScrollHandle::new()
+        });
+        let scroll = scroll.read(cx).clone();
         let contributions = self.platform.contributions();
         let mut rows = Vec::new();
         for item in contributions.menu_items(&menu) {
@@ -307,12 +315,20 @@ impl Workbench {
                             }
                         })
                         .min_w(px(230.))
-                        .py_1()
                         .bg(surface())
                         .border_1()
                         .border_color(border())
                         .shadow_md()
-                        .children(rows),
+                        .child(
+                            div()
+                                .id("menu-items")
+                                .max_h(height)
+                                .py_1()
+                                .overflow_y_scroll()
+                                .track_scroll(&scroll)
+                                .children(rows),
+                        )
+                        .child(Scrollbar::vertical(&scroll)),
                 ),
         )
     }
@@ -856,7 +872,7 @@ impl Render for Workbench {
             .child(self.render_toolbar(cx))
             .child(dock_area)
             .child(self.render_status_bar(cx))
-            .children(self.render_open_menu(menu_left, self.menu_scope, cx))
+            .children(self.render_open_menu(menu_left, self.menu_scope, window, cx))
             .children(self.render_context_menu())
             .children(self.render_source_choices(window, cx))
             .when(self.automation_enabled, |element| {
