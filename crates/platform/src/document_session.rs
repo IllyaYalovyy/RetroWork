@@ -9,6 +9,7 @@ use crate::{
 use ropey::Rope;
 use std::{
     cell::RefCell,
+    collections::BTreeMap,
     fmt,
     ops::Range,
     path::PathBuf,
@@ -197,6 +198,25 @@ pub struct RelatedInformation {
     pub place: Option<(PathBuf, TextPoint)>,
 }
 
+/// Lines that a plugin sets apart with a light background.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LineTint {
+    /// The lines, counted from zero.
+    pub lines: Range<usize>,
+    /// What the colour means.
+    pub tone: crate::Tone,
+    /// Whether they stand out among other tinted lines, as those of the item
+    /// the user is at.
+    pub strong: bool,
+}
+
+/// The tints of one plugin for one revision of the text.
+#[derive(Debug)]
+struct Tints {
+    revision: u64,
+    lines: Rc<[LineTint]>,
+}
+
 /// Shared document text and save state, independent of editor views and undo engines.
 ///
 /// The session also carries what editors and analysis tools share about the
@@ -249,6 +269,7 @@ struct State {
     /// Diagnostics for one saved revision, merged with live analysis for painting.
     saved_diagnostics: Option<SavedDiagnostics>,
     gutter: GutterMarks,
+    tints: BTreeMap<ModuleId, Tints>,
 }
 
 #[derive(Debug)]
@@ -389,6 +410,7 @@ impl DocumentSession {
             semantic_highlighting: None,
             saved_diagnostics: None,
             gutter: GutterMarks::default(),
+            tints: BTreeMap::new(),
         })))
     }
 
@@ -783,6 +805,38 @@ impl DocumentSession {
         }
         let lines = state.current.len_lines(ropey::LineType::LF);
         state.gutter.set_snapshot(owner, marks, lines)
+    }
+
+    /// The tinted lines of the text as it is now, in the order of the plugins.
+    pub fn line_tints(&self) -> Vec<Rc<[LineTint]>> {
+        let state = self.0.borrow();
+        (state.tints.values())
+            .filter(|tints| tints.revision == state.revision)
+            .map(|tints| Rc::clone(&tints.lines))
+            .collect()
+    }
+
+    pub(crate) fn set_line_tints(
+        &self,
+        owner: &ModuleId,
+        revision: u64,
+        lines: Vec<LineTint>,
+    ) -> Result<(), CommandError> {
+        let mut state = self.0.borrow_mut();
+        let end = state.current.len_lines(ropey::LineType::LF);
+        if state.revision != revision || lines.iter().any(|tint| tint.lines.end > end) {
+            return Err(CommandError::failed(
+                "Tinted lines are not in the current revision",
+            ));
+        }
+        if lines.is_empty() {
+            state.tints.remove(owner);
+        } else {
+            let lines = lines.into();
+            let tints = Tints { revision, lines };
+            state.tints.insert(owner.clone(), tints);
+        }
+        Ok(())
     }
 
     pub(crate) fn clear_gutter(&self) {

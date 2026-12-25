@@ -95,6 +95,23 @@ impl CommandContext<'_> {
         session.set_gutter_snapshot(owner, revision, marks)
     }
 
+    /// Replaces the lines that this plugin tints in an open source, which may
+    /// be read-only. They belong to `revision`: once the text changes, nothing
+    /// is tinted until the plugin says where its lines are now.
+    pub fn set_line_tints(
+        &mut self,
+        document: crate::DocumentId,
+        revision: u64,
+        lines: Vec<crate::document_session::LineTint>,
+    ) -> Result<(), CommandError> {
+        let owner = (self.services.owner())
+            .ok_or_else(|| CommandError::failed("Tinted lines require a plugin owner"))?;
+        let session = (self.shell.document(document))
+            .and_then(|document| document.provider.analysis_session())
+            .ok_or_else(|| CommandError::failed("Tinted lines require an open source"))?;
+        session.set_line_tints(owner, revision, lines)
+    }
+
     fn gutter_session(
         &self,
         document: crate::DocumentId,

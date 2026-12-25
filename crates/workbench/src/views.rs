@@ -4,13 +4,18 @@ use crate::{
     Workbench,
     palette_choices::PaletteChoices,
     semantics::{Control, SharedFrame},
+    theme::FONT_SIZE,
     toolbar::ToolbarChoice,
 };
 use gpui::{
-    AnyElement, App, Context, FocusHandle, Hsla, IntoElement, Styled, WeakEntity, Window,
+    AnyElement, App, ClickEvent, Context, FocusHandle, Hsla, ImageSource, IntoElement, MouseButton,
+    StyleRefinement, Styled, WeakEntity, Window,
     assets::IconName,
-    component::{ActiveTheme as _, Icon},
-    px,
+    component::{
+        ActiveTheme as _, Icon,
+        text::{TextView, TextViewStyle},
+    },
+    px, rems,
 };
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, Module, ModuleId, ModuleManifest, NameKind,
@@ -78,6 +83,46 @@ pub(crate) fn name_color(kind: NameKind, cx: &App) -> Option<Hsla> {
         NameKind::Keyword => "keyword",
     };
     cx.theme().highlight_theme.style(name)?.color
+}
+
+/// Gives formatted text the look of the views and lets the user select in it.
+///
+/// Such text comes from tools, libraries and other people, so it loads no
+/// images. `follow` gets the address of each link that the user follows.
+pub fn formatted(
+    text: TextView,
+    follow: impl Fn(String, &mut Window, &mut App) + Send + Sync + 'static,
+    cx: &App,
+) -> TextView {
+    let style = TextViewStyle::default()
+        .paragraph_gap(rems(0.5))
+        .heading_font_size(|level, _| match level {
+            1 => px(FONT_SIZE + 2.),
+            2 => px(FONT_SIZE + 1.),
+            _ => px(FONT_SIZE),
+        })
+        .code_block(
+            StyleRefinement::default()
+                .bg(cx.theme().muted)
+                .px_2()
+                .py_1()
+                .border_0()
+                .text_size(px(FONT_SIZE - 0.5)),
+        );
+    text.style(style)
+        .selectable(true)
+        .image_source(|_| ImageSource::from(|_: &mut Window, _: &mut App| None))
+        // A block of code is shown without a bar of controls above it.
+        .code_block_actions(|_, _, _| gpui::Empty)
+        .on_link_click(move |address, event, window, cx| {
+            let pressed = match event {
+                ClickEvent::Mouse(click) => click.up.button != MouseButton::Right,
+                _ => true,
+            };
+            if pressed {
+                follow(address.to_string(), window, cx);
+            }
+        })
 }
 
 /// Module that owns the native renderer registry.

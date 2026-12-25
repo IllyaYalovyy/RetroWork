@@ -1000,6 +1000,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1aa79e62e7697b8e29b513a68abacf485adcd1fe8284a4316c5ae868e6633327"
 dependencies = [
  "num-traits",
+ "serde",
 ]
 
 [[package]]
@@ -7383,11 +7384,45 @@ dependencies = [
 ]
 
 [[package]]
+name = "retrowork-comments"
+version = "0.8.7"
+dependencies = [
+ "chrono",
+ "gix-discover",
+ "notify 8.2.2",
+ "retrowork-editor",
+ "retrowork-platform",
+ "retrowork-projects",
+ "ropey",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "similar",
+ "tempfile",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "retrowork-comments-view"
+version = "0.8.7"
+dependencies = [
+ "gpui-kit",
+ "retrowork-comments",
+ "retrowork-platform",
+ "retrowork-workbench",
+ "semver",
+]
+
+[[package]]
 name = "retrowork-demo"
 version = "0.8.7"
 dependencies = [
  "gpui-kit",
  "retrowork-cargo",
+ "retrowork-comments",
+ "retrowork-comments-view",
  "retrowork-editor",
  "retrowork-file-finder",
  "retrowork-language-server",

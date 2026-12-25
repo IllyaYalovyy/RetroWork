@@ -994,6 +994,17 @@ occurrences and enough matches to decide uniqueness.
 The platform discards the marks when a tab closes or modules shut down.
 Marks live in memory for the open document.
 
+### Tinted lines
+
+`CommandContext::set_line_tints` sets lines of a source document apart from
+the others: with a light background in one of the tones of the platform, and a
+mark in the middle lane of the scroll bar. A tint can be strong, for the lines
+that the user is at. A module replaces all its tints of a document at once and
+names the revision of the text they are for. An edit makes them out of date,
+so they never show on other lines, and the module gives new ones in the same
+turn. Tints work wherever the document is drawn, also in the review and in
+sources that cannot be edited.
+
 ### Navigation history
 
 There is one path for jumps. `open_source` delivers `ViewEvent::Jump(point)`
@@ -1120,6 +1131,58 @@ Key bindings may share a chord. The workbench runs the binding's command when
 it is available and otherwise lets the key go on to another binding of the same
 chord whose command is (`Workbench::yields_chord`); Ctrl+F is Find in a source
 and Focus Filter in a log.
+
+## Comments on code
+
+`plugins/comments` keeps the comments and knows nothing of the front end. Its
+view model is native, and `plugins/comments-view` draws it. A comment is a
+*thread*: a path in the repository, the lines it is about, what was said by
+whom, and whether the matter is settled. An author is the user or a program
+with a name.
+
+**Where threads are kept.** The state directory has a folder `comments`, in it
+a folder for each repository, and in that a JSON file for each thread. The
+name of a repository's folder comes from the path of its main worktree, so all
+worktrees share it. Files outside a repository belong to the open project
+around them, or to their folder. One thread for one makes a change, reads the
+file again, applies the change to what is there now and replaces the file, so
+two windows and other programs do not lose each other's remarks. The folders are
+watched, and changes made elsewhere show up at once. A file that cannot be
+read, or that a newer version wrote, is named in the view and left as it is.
+
+**How a comment stays at its lines.** In an open document the module compares
+the text before and after each edit and moves the rows of the comments along.
+Only the rows that differ are compared. Lines typed inside a commented range
+belong to it, and lines right above and below do not. When all lines of a
+comment are deleted, it waits for them to come back, by undo or where they are
+pasted.
+
+A thread remembers its lines when their file is saved: their text, five lines
+on each side, and the first line of each block around them. By these it is
+found in a text that it was not followed in, such as a file that is opened, or
+one that another program changed. Equal lines win, and of several the ones
+with the same surroundings. Indentation does not count. Otherwise the most
+similar lines are taken if they are similar enough. Short lines, such as a
+closing bracket, are only found among the lines around them. On the history of
+three open-source projects, over half a year and a year, this found unchanged
+lines always, or in 99% of the cases if they are very short. It put comments on
+edited lines in the right place in 82% of the cases, in a wrong one in 7%, and
+in none in the rest. A comment whose lines were deleted in the editor only
+returns with the same lines.
+
+Opening a file never changes a thread. The code that a thread was started on
+is always kept, and the view shows it when the file has other code now.
+
+**What is not kept.** Text that was not submitted is in the session, with its
+thread if that has no remark yet. A thread is written with its first remark,
+and its file is deleted with the last one.
+
+**What a remark can do.** Remarks can come from other programs. They are drawn
+as Markdown that loads nothing, and a link does something only when the user
+follows it: it opens a file of the worktree in the editor, or a web address in
+the browser.
+
+A comment can have up to 500 lines, and its file up to 4 MiB.
 
 ## Appearance
 

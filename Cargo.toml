@@ -7,6 +7,8 @@ members = [
     "crates/testkit",
     "crates/workbench",
     "plugins/cargo",
+    "plugins/comments",
+    "plugins/comments-view",
     "plugins/editor",
     "plugins/external-sample",
     "plugins/file-finder",
@@ -28,6 +30,8 @@ publish = false
 
 [workspace.dependencies]
 retrowork-cargo = { path = "plugins/cargo" }
+retrowork-comments = { path = "plugins/comments" }
+retrowork-comments-view = { path = "plugins/comments-view" }
 retrowork-demo = { path = "apps/demo" }
 retrowork-editor = { path = "plugins/editor" }
 retrowork-file-finder = { path = "plugins/file-finder" }

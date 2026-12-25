@@ -14,6 +14,7 @@
 mod definition;
 mod gutter;
 mod mirror;
+mod tints;
 
 use super::{find::SearchBar, render::DocumentView, review::Dressing, *};
 use gpui::component::{
@@ -79,6 +80,8 @@ pub(super) struct SourceEditor {
     semantic_colors: Option<(Rc<[SemanticColor]>, ThemeMode)>,
     brackets: BracketMatch,
     gutter: Option<gutter::SourceGutter>,
+    /// The lines that plugins set apart, once there were any.
+    tints: Option<tints::Tinted>,
     /// A scroll position given to the editor since it was last drawn. The
     /// component applies it only when it lays the editor out, and reports the
     /// old one until then.
@@ -106,6 +109,8 @@ pub(super) struct SyncedSource {
     gutter: Option<AnyElement>,
     /// Where the marked brackets are.
     brackets: String,
+    /// Which lines are tinted.
+    tints: String,
 }
 
 /// What the status bar says about the text the user works on.
@@ -241,6 +246,7 @@ impl Workbench {
             semantic_colors: None,
             brackets: BracketMatch::default(),
             gutter: None,
+            tints: None,
             pending_scroll: None,
             other_views: Vec::new(),
             dressing: None,
@@ -536,6 +542,7 @@ impl Workbench {
             .document(id)
             .and_then(|document| document.provider.analysis_session());
         editor.show_semantic(semantic.as_ref(), cx);
+        let tints = editor.show_tints(semantic.as_ref(), cx);
         // A review shows the changes itself, and its texts have to stay level.
         let marked = model
             .editing
@@ -583,6 +590,7 @@ impl Workbench {
                 .is_some_and(|shown| matches!(shown, SemanticHighlighting::Reduced)),
             gutter,
             brackets,
+            tints,
         }
     }
 
@@ -911,11 +919,24 @@ impl Workbench {
                 "Matching brackets",
                 source.brackets.clone(),
             ))
+            .child(fact("tints", "Tinted lines", source.tints.clone()))
             .into_any_element()
     }
 }
 
 impl SourceEditor {
+    /// Shows the lines that plugins set apart in the text of `session`, and
+    /// returns them in words.
+    fn show_tints(&mut self, session: Option<&DocumentSession>, cx: &mut App) -> String {
+        let tints = session.map_or_else(Vec::new, DocumentSession::line_tints);
+        if tints.is_empty() && self.tints.is_none() {
+            return String::new();
+        }
+        let tinted = (self.tints).get_or_insert_with(|| tints::Tinted::new(&self.input, cx));
+        tinted.show(tints, &self.input, cx);
+        tinted.describe()
+    }
+
     /// Shows text that a tool put in the session as one undoable edit, with
     /// the cursor where the tool asked for it, or else kept where it was. The
     /// editor reports the edit back; the session recognises its own text and

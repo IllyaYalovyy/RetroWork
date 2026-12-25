@@ -1528,3 +1528,38 @@ file back, and it handles other drives and mounted folders. The `trash` crate
 does the same in process, but crates.io marks it as no longer maintained, and
 the bindings of GIO would add GLib to the build for one call. A desktop
 without `gio` gets an error that says so, and the file stays.
+
+## Comments on code
+
+**Decision.** Comments are files in the state directory, one for each comment,
+and find their lines by text rather than by line number or commit.
+
+**Why files outside the repository.** Comments are notes for the user and for
+programs that help with the code, not a part of it. In the worktree they would
+need an ignore rule in every repository, and Git notes are tied to commits,
+while comments are about files that are being edited. With a file for each
+comment, two windows or programs rarely touch the same file, and a damaged one
+costs one comment. A database would need a program to read it.
+
+**Why text.** A line number is wrong after a pull. A syntax tree would tie
+comments to languages with a parser, and says little about lines inside a
+function. The rules were tuned on 15,000 made-up comments in the history of
+three projects, over half a year and a year.
+
+**Libraries.** All of them were in the build already.
+
+- `gix-discover` finds the worktree around a file and the repository it shares
+  with others, as Git does. It is the part of `gix` that does only this.
+- `similar` compares the words and lines of two places, and the change
+  comparison of the platform follows edits.
+- `notify` tells about changes that other programs make in the folder.
+- `uuid` names comments. Version 7 starts with the time, so names sort by age
+  and two programs never pick the same one.
+- `chrono` reads and writes times, as it does for Projects.
+- `sha2` makes the part of a folder name that tells repositories of the same
+  name apart.
+
+**A view of its own crate.** Modules do not depend on the front end, and the
+built-in view contents have no text fields among their rows. The view is a
+native one with the text field, the Markdown text and the virtual list of
+the component library.

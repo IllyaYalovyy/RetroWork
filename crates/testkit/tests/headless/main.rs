@@ -38,6 +38,7 @@ use retrowork_testkit::{
 };
 use retrowork_workbench::{Workbench, open_workbench, semantics::UiSnapshot};
 
+mod comments;
 mod editing;
 mod language;
 mod palette;

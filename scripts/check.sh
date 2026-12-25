@@ -235,7 +235,7 @@ fi
 step "License policy for private path dependencies"
 bash scripts/test-install-licenses.sh
 
-step "Line coverage (at least 90% across platform, editor, projects, file-finder, cargo, ninja, language-server, rust, logs and log-stats, and at least 90% across platform, projects, cargo, logs and log-stats)"
+step "Line coverage (at least 90% across platform, editor, projects, comments, file-finder, cargo, ninja, language-server, rust, logs and log-stats, and at least 90% across platform, projects, cargo, logs and log-stats)"
 bash scripts/test-coverage.sh
 bash scripts/coverage.sh
 

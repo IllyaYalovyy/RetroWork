@@ -8,11 +8,12 @@ use crate::e2e::{App, io, save_state};
 
 pub(super) const SCENARIO: NativeScenario = NativeScenario {
     name: "session-restore-across-restart",
-    proves: "after File > Exit the next start reopens the plain Cargo workspace and the configured project, the source tabs in their order, the active tab, each cursor, the active project and its selected target; a deleted project and a deleted file are skipped and named in Output; File > Recent Projects reopens a closed project and removes a deleted one; --no-restore starts with an empty window and keeps the recent projects; no project configuration is written",
+    proves: "after File > Exit the next start reopens the plain Cargo workspace and the configured project, the source tabs in their order, the active tab, each cursor, the active project and its selected target, and a comment is still at its line; a deleted project and a deleted file are skipped and named in Output; File > Recent Projects reopens a closed project and removes a deleted one; --no-restore starts with an empty window and keeps the recent projects; no project configuration is written",
     run: NativeRun::Restarts(restart_three_times),
     checkpoints: &[
         "before-exit",
         "restored",
+        "restored-comment",
         "recent-projects",
         "empty-start",
         "recent-project-in-empty-start",
@@ -34,6 +35,19 @@ fn move_cursor(ui: &mut Ui<'_>, line: usize, column: usize) -> Outcome {
         ui.press("right")?;
     }
     ui.expect_text_contains("doc.position", &format!("Ln {line}, Col {column}"))
+}
+
+/// The text of the comment in the Comments pane.
+const COMMENT: &str = "view.comments.list.row.0.said.0";
+
+/// Writes a comment on the line of the cursor with the keyboard.
+fn write_comment(ui: &mut Ui<'_>, text: &str) -> Outcome {
+    ui.press("ctrl-alt-c")?;
+    ui.expect_focused("view.comments.list.row.0.text")?;
+    ui.type_text(text)?;
+    ui.press("ctrl-enter")?;
+    ui.expect_text(COMMENT, text)?;
+    ui.expect_focused("doc.source")
 }
 
 /// Checks that the tab of each cursor shows the cursor where it was left,
@@ -104,6 +118,7 @@ fn restart_three_times(run: &mut Restarts<'_>) -> Outcome {
             .map_err(|tabs| format!("expected two source tabs, found {tabs:?}"))?;
         ui.click(&main)?;
         move_cursor(ui, 2, 9)?;
+        write_comment(ui, "Greet the user by name")?;
         ui.click(FILES_TAB)?;
         ui.expect_selected(&file_node("app/src/main.rs"), true)?;
         open_project(ui, "finder-alpha", "alpha")?;
@@ -165,6 +180,11 @@ fn restart_three_times(run: &mut Restarts<'_>) -> Outcome {
         ))?;
         expect_cursors(ui, &cursors)?;
         ui.checkpoint("restored")?;
+        let pane = panes::dock_tab(ViewLocation::Right, "comments.list");
+        ui.expect_selected(&pane, true)?;
+        ui.expect_text(COMMENT, "Greet the user by name")?;
+        ui.expect_text("doc.tints", "2 strong")?;
+        ui.checkpoint("restored-comment")?;
 
         let alpha = "view.projects.tree.node.p2/project";
         reveal_project_item(ui, alpha)?;

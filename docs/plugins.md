@@ -153,6 +153,47 @@ instead of subscribing. File Finder (`plugins/file-finder`) is the working
 example: it keeps one index for all projects, reads only a newly opened project,
 and re-checks that a project is still open before it opens one of its files.
 
+## Comment files
+
+Other programs can read the comments on code, reply to them and add some. In
+the state directory, `$XDG_STATE_HOME/retrowork-demo` by default, `comments`
+has a folder for each repository. Its name is the one of the main worktree
+with a digest of its path. Each comment is a JSON file in it:
+
+```json
+{
+  "schema": 1,
+  "path": "src/main.rs",
+  "lines": {
+    "line": 7,
+    "code": ["    let question = remember_the_question();"],
+    "before": ["", "fn second() {"],
+    "after": ["    repeat(question);", "}"],
+    "within": ["fn second() {"]
+  },
+  "entries": [
+    { "author": "user", "written": "2026-01-02T03:04:05Z", "text": "Why this name?" },
+    { "author": { "assistant": "Claude" }, "written": "2026-01-02T03:05:00Z", "text": "It is `answered` later." }
+  ]
+}
+```
+
+- `path` is relative to the root of the worktree, with `/` between the parts.
+- `line` counts from one. The comment is found by `code` first, so the number
+  only has to be about right. `before`, `after` and `within`, the first lines
+  of the blocks around the code, can be left out. They help to find short or
+  repeated lines and code that was edited.
+- `written` tells the remarks of a comment apart, so each has a time of its
+  own. `text` is Markdown. Images in it are not loaded. A link to
+  `src/main.rs:12` goes to that line of the worktree.
+- `resolved` is true for a settled comment. `original` has the code that the
+  comment was made on, if it reads differently now. `deleted` is true when
+  the user deleted the lines.
+
+To reply, read the file, add an entry, write the result to a new file and
+rename it over the old one. The file name of a new comment is free, except
+that it ends in `.json`. RetroWork shows the change at once.
+
 ## Project provider (bundled module)
 
 Support for a build tool is a bundled module that depends on

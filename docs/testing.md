@@ -335,21 +335,22 @@ browses nested modules in the installed release build.
 The native `session-restore-across-restart` scenario starts the demo three
 times over one state directory. The first instance opens a Cargo project and
 two plain projects with Ctrl+O and the system picker, opens three files from
-the Projects tree, moves the cursor of two tabs with the keyboard, selects a
-target and exits through File > Exit. The runner then deletes one project
-folder and one open file. The second instance must show the remaining tabs in
-the same order with the same active tab and cursors, the selected target in
-the active project, and Output lines naming the skipped project and file; it
-closes a project and reopens it through File > Recent Projects, then chooses
-the deleted project there and checks that it is removed. The third instance
-starts with `--no-restore`, must show no tabs and no project, and reopens a
-project from Recent Projects. Each instance's state file is kept, and the
-project configuration files must be unchanged at the end. The gate's
-scenario declares the checkpoints `before-exit`, `restored`,
-`recent-projects`, `empty-start` and `recent-project-in-empty-start`, each
-of which must have its screenshot, snapshot and trace. While the scenario is
-under review, the gate exports them with each instance's state file and exit
-report as `session-restore-across-restart-*` files.
+the Projects tree, moves the cursor of two tabs with the keyboard, writes a
+comment on a line, selects a target and exits through File > Exit. The runner
+then deletes one project folder and one open file. The second instance must
+show the remaining tabs in the same order with the same active tab and cursors,
+the comment at its line, the selected target in the active project, and Output
+lines naming the skipped project and file; it closes a project and reopens it
+through File > Recent Projects, then chooses the deleted project there and
+checks that it is removed. The third instance starts with `--no-restore`, must
+show no tabs and no project, and reopens a project from Recent Projects. Each
+instance's state file is kept, and the project configuration files must be
+unchanged at the end. The gate's scenario declares the checkpoints
+`before-exit`, `restored`, `restored-comment`, `recent-projects`, `empty-start`
+and `recent-project-in-empty-start`, each of which must have its screenshot,
+snapshot and trace. While the scenario is under review, the gate exports them
+with each instance's state file and exit report as
+`session-restore-across-restart-*` files.
 Checkpoints of a restarted instance carry its name first, such as
 `second-01-restored.png`.
 
@@ -476,8 +477,8 @@ Only when that is still over either limit does it copy nothing and fail; then
 reduce screenshot size, and do not raise the budget.
 
 The full gate runs the unit and integration tests for platform, editor, Projects,
-file finder, Cargo, Ninja, language server, Rust, logs and log-stats under
-coverage once. Aggregate line coverage must reach 90% across those ten
+comments, file finder, Cargo, Ninja, language server, Rust, logs and log-stats
+under coverage once. Aggregate line coverage must reach 90% across those eleven
 packages and independently reach 90% across platform, Projects, Cargo, logs
 and log-stats.
 Stable rustdoc runs their doctests separately. The remaining workspace packages

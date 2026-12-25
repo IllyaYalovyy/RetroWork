@@ -1,10 +1,10 @@
 //! Formatted text, such as documentation.
 
 use super::*;
+use crate::views::formatted;
 use gpui::{
-    ClickEvent, ListOffset, StyleRefinement,
-    component::text::{TextView, TextViewState, TextViewStyle},
-    rems,
+    ListOffset,
+    component::text::{TextView, TextViewState},
 };
 use retrowork_platform::{MarkdownModel, TextLine};
 
@@ -79,25 +79,11 @@ impl Workbench {
             });
         }
         let owner = cx.weak_entity();
-        let view = TextView::new(&shown.state)
-            .style(markdown_style(cx))
-            .scrollable(true)
-            .selectable(true)
-            // The text comes from tools and libraries. It loads nothing.
-            .image_source(|_| gpui::ImageSource::from(|_: &mut Window, _: &mut App| None))
-            // A block of code is shown without a bar of controls above it.
-            .code_block_actions(|_, _, _| gpui::Empty)
-            .on_link_click(move |address, event, window, cx| {
-                let pressed = match event {
-                    ClickEvent::Mouse(click) => click.up.button != MouseButton::Right,
-                    _ => true,
-                };
-                if pressed {
-                    let event = ViewEvent::OpenLink(address.to_string());
-                    let _ =
-                        owner.update(cx, |this, cx| this.view_event(&target, event, window, cx));
-                }
-            });
+        let follow = move |address, window: &mut Window, cx: &mut App| {
+            let event = ViewEvent::OpenLink(address);
+            let _ = owner.update(cx, |this, cx| this.view_event(&target, event, window, cx));
+        };
+        let view = formatted(TextView::new(&shown.state), follow, cx).scrollable(true);
         let recorded: String = text.chars().take(RECORDED).collect();
         div()
             .relative()
@@ -114,24 +100,4 @@ impl Workbench {
             )
             .into_any_element()
     }
-}
-
-/// Formatted text in the size of the other views, with code on a quiet
-/// background.
-fn markdown_style(cx: &App) -> TextViewStyle {
-    TextViewStyle::default()
-        .paragraph_gap(rems(0.5))
-        .heading_font_size(|level, _| match level {
-            1 => px(FONT_SIZE + 2.),
-            2 => px(FONT_SIZE + 1.),
-            _ => px(FONT_SIZE),
-        })
-        .code_block(
-            StyleRefinement::default()
-                .bg(cx.theme().muted)
-                .px_2()
-                .py_1()
-                .border_0()
-                .text_size(px(FONT_SIZE - 0.5)),
-        )
 }

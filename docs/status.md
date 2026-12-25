@@ -98,6 +98,14 @@ closed may require a new measurement.
 - The review tells why it cannot show a file: binary or non-UTF-8 content, an
   external filter, a link or submodule, or a size beyond its limits. It names
   the old path of a staged rename.
+- Lines of any source can have comments, with replies, that are kept outside
+  the repository and shared by its worktrees. The editor tints the lines and
+  has an icon beside them, and the Comments pane lists what was said on the
+  file or in the repository.
+  Comments follow edits, undo and moved lines, and are found again by their
+  text after other programs changed the file. Other programs can write them
+  too. See [Comments on code](architecture.md#comments-on-code). They are not
+  sent to a code host.
 - The editable source gutter marks added, modified and deleted lines relative to
   the Git index, including unsaved edits, with a thin bar beside the text and
   along the scroll bar; deleted lines are a short mark between two lines. The
@@ -680,17 +688,17 @@ closed may require a new measurement.
   bounded recent list and removal of entries that are gone; `apps/demo`
   covers `--no-restore`. The native XTEST workflow
   `session-restore-across-restart` opens a Cargo project, two plain projects
-  and three files by keyboard and pointer, leaves cursors in two tabs and a
-  target selected, exits through File > Exit, deletes one project and one
-  file, and checks tabs, order, active tab, cursors, selection, the skipped
-  items in Output, Recent Projects (reopen and removal) and a `--no-restore`
-  start. It keeps screenshots, frame snapshots, traces and each instance's
-  state file. `retrowork-evidence`
-  fails unless the scenario passed and the five checkpoints `before-exit`, `restored`, `recent-projects`,
-  `empty-start` and `recent-project-in-empty-start` each have a screenshot,
-  snapshot and trace; while the scenario is under review it exports them, the
-  state files and exit reports of the three instances as
-  `session-restore-across-restart-*`.
+  and three files by keyboard and pointer, leaves cursors in two tabs, a
+  comment on a line and a target selected, exits through File > Exit, deletes
+  one project and one file, and checks tabs, order, active tab, cursors, the
+  comment, selection, the skipped items in Output, Recent Projects (reopen and
+  removal) and a `--no-restore` start. It keeps screenshots, frame snapshots,
+  traces and each instance's state file. `retrowork-evidence` fails unless the
+  scenario passed and the six checkpoints `before-exit`, `restored`,
+  `restored-comment`, `recent-projects`, `empty-start` and
+  `recent-project-in-empty-start` each have a screenshot, snapshot and trace;
+  while the scenario is under review it exports them, the state files and exit
+  reports of the three instances as `session-restore-across-restart-*`.
 - **Limits.** While projects reopen, Open Folder reports that discovery is
   running and Recent Projects is disabled. Window size, collapsed tree
   folders, editor scroll positions and selections other than the cursor are

@@ -235,6 +235,42 @@ While it is open it follows the caret, also in unsaved text. The button beside
 its tab copies the id of the commit.
 [Limits of Git status and the review](docs/architecture.md#git-status)
 
+## Comments on code
+
+A comment belongs to one or more lines of a file. It is kept outside the code
+and is never committed. Put the caret on a line or select lines, in a tab or
+in the review, and choose Edit > Add Comment to Lines (Ctrl+Alt+C). The editor
+only tints the lines, marks them along its scroll bar and has an icon beside
+the first one. What was said is in the Comments pane on the right, which a
+click on the icon or View > Comments (Ctrl+Alt+Shift+C) opens too.
+
+| To | Use |
+|---|---|
+| Save what you wrote | Ctrl+Enter |
+| Return to the editor and keep the text for later | Escape |
+| Reply | Ctrl+Alt+C on a line with a comment, or the button of its card |
+| Go to the next or previous comment in the file | Alt+F9, Alt+Shift+F9 |
+| Go to the lines of a comment | Its first line |
+| Settle a comment, or open it again | Ctrl+Alt+Enter on its lines, or the button of its card |
+| See the comments on all files, or the settled ones | The controls above the list |
+| Take the listed comments along as Markdown | Copy Listed Comments in the command palette |
+
+The text of a comment is Markdown. A link such as `[the loop](src/main.rs:12)`
+goes to that line of the repository, and a web address opens in the browser.
+
+Comments follow their lines through every edit, also when lines are moved,
+and return with lines that come back. After another program changed the file,
+for example with a pull or on another branch, they are found again by the
+text of the lines and what is around them. A card shows the code that the
+comment was made on when the file has other code now. A comment whose lines
+are gone stays in the list, and its Attach button moves it to the lines at the
+caret.
+
+All branches and worktrees of a repository share their comments. They are in
+the folder `comments` of the state directory, one file for each comment, and
+other programs can read them, add some and reply.
+[Format of the comment files](docs/plugins.md#comment-files)
+
 ## Switch branches and sync with remotes
 
 Open the Git menu or click the branch indicator for the active project.
@@ -1078,7 +1114,7 @@ has no single default set.
 | `cargo test --workspace` | Unit, integration, headless GPUI and source-rule tests. |
 | `cargo run -p retrowork-testkit --bin retrowork-e2e` | Real windows driven by XTEST: one scenario for each everyday Rust workflow. Add `-- --only installed-application` for the installed release application, which needs `cargo-about`. |
 | `cargo run --release -p retrowork-testkit --bin retrowork-perf` | Manual exclusive-host run; suspended from the default gate. Budgets remain in `perf/budgets.toml`. |
-| `bash scripts/coverage.sh` | At least 90% aggregate line coverage across the ten measured packages, with a separate 90% floor across platform, Projects, Cargo, Logs and Log Stats. See [line coverage](docs/quality.md#line-coverage) for both package lists. |
+| `bash scripts/coverage.sh` | At least 90% aggregate line coverage across the eleven measured packages, with a separate 90% floor across platform, Projects, Cargo, Logs and Log Stats. See [line coverage](docs/quality.md#line-coverage) for both package lists. |
 
 Before running E2E directly, build its application and sample executable with
 `cargo build -p retrowork-demo -p retrowork-plugin-sample`. For an exclusive-host
@@ -1102,6 +1138,8 @@ UI test; [docs/quality.md](docs/quality.md) explains the gates and budgets.
 | `crates/workbench` | GPUI presentation: the workbench window, the Settings document, the semantic element registry and the opt-in automation channel. |
 | `plugins/editor` | Bundled module: editable source documents, Save, Save As, Save All, Reload from Disk, Find, Replace, Go to Line, the line commands, Back and Forward and `open_source`. |
 | `plugins/projects` | Bundled module: build-tool independent projects, Build/Run/Test/Stop, Build Output, Problems and the provider contract. |
+| `plugins/comments` | Bundled module: comments on lines of code, kept outside the code, and how they find their lines again. |
+| `plugins/comments-view` | The Comments view, drawn with GPUI. |
 | `plugins/language-server` | Bundled module: language server processes, document synchronization, diagnostics, the code commands of the Go menu and the Navigation view. |
 | `plugins/rust` | Bundled module: the rust-analyzer adapter for Cargo workspaces and standalone packages. |
 | `plugins/cargo` | Bundled module: the Cargo provider (`cargo metadata`, JSON compiler messages). |

@@ -16,6 +16,8 @@ use std::{
 };
 
 use retrowork_cargo::CargoModule;
+use retrowork_comments::CommentsModule;
+use retrowork_comments_view::CommentsViewModule;
 use retrowork_editor::EditorModule;
 use retrowork_file_finder::FileFinderModule;
 use retrowork_language_server::LanguageServerModule;
@@ -220,6 +222,10 @@ pub fn build_platform(options: &Options) -> Platform {
         ))
         .module(FileFinderModule)
         .module(project_search::SearchResultsModule)
+        .module(CommentsModule::with_folder(
+            (options.state_dir.as_ref()).map(|directory| directory.join("comments")),
+        ))
+        .module(CommentsViewModule)
         .module(CargoModule)
         .module(retrowork_ninja::NinjaModule)
         .module(LanguageServerModule)
