@@ -41,6 +41,7 @@ const SCOPE_FILE: &str = "scope.file";
 const SCOPE_ALL: &str = "scope.all";
 const RESOLVED: &str = "resolved";
 const ADD: &str = "add";
+const REVIEW: &str = "review";
 
 /// Text, and what is less important than it.
 const TEXT: f32 = 13.;
@@ -308,6 +309,10 @@ impl ViewRenderer for CommentsRenderer {
         let theme = context.app.theme();
         let (muted, warning) = (theme.muted_foreground, theme.warning);
         let bar = cards.bar(model);
+        let review = (model.review.as_ref()).map(|asked| {
+            let events = (PaneEvent::Review, PaneEvent::StopReview);
+            (div().px_2()).child(cards.asked(REVIEW, asked, events, context.app))
+        });
         let problems = (model.problems.iter().enumerate()).map(|(index, problem)| {
             div()
                 .relative()
@@ -355,6 +360,7 @@ impl ViewRenderer for CommentsRenderer {
             .flex_col()
             .text_size(px(TEXT))
             .child(bar)
+            .children(review)
             .children(problems)
             .child(div().flex_1().min_h_0().child(content))
             .into_any_element()
@@ -451,6 +457,21 @@ impl Cards {
             .disabled(reason.is_some());
         let control = Control::new(ADD, Role::Button, label).disabled_reason(reason);
         let add = self.observed(add, control, PaneEvent::Add);
+        let offered = model
+            .assistant
+            .filter(|_| model.reviews && model.review.is_none());
+        let review = offered.map(|assistant| {
+            let label = format!("Review with {assistant}");
+            let button = Button::new(REVIEW)
+                .icon(IconName::MessageSquareDiff)
+                .label(label.clone())
+                .tooltip(format!("{assistant} comments on the changes in front"));
+            self.observed(
+                button,
+                Control::new(REVIEW, Role::Button, label),
+                PaneEvent::Review,
+            )
+        });
         div()
             .flex()
             .flex_wrap()
@@ -469,6 +490,7 @@ impl Cards {
             )
             .child(resolved)
             .child(div().flex_1())
+            .children(review)
             .child(add)
     }
 

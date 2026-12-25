@@ -93,13 +93,7 @@ pub(crate) fn question(
         ),
     };
     question.push_str("\nThe comment:\n");
-    for Entry { author, text, .. } in &thread.entries {
-        let author = match author {
-            Author::User => "The programmer",
-            Author::Assistant(name) => name,
-        };
-        let _ = write!(question, "\n{author} wrote:\n{text}\n");
-    }
+    write_remarks(&mut question, thread);
     if !others.is_empty() {
         question.push_str("\nOther comments on this file, for your information:\n");
     }
@@ -110,6 +104,17 @@ pub(crate) fn question(
         }
     }
     question
+}
+
+/// Writes what was said in a thread, and by whom.
+pub(crate) fn write_remarks(to: &mut String, thread: &Thread) {
+    for Entry { author, text, .. } in &thread.entries {
+        let author = match author {
+            Author::User => "The programmer",
+            Author::Assistant(name) => name,
+        };
+        let _ = write!(to, "\n{author} wrote:\n{text}\n");
+    }
 }
 
 /// The commented lines, marked and numbered, with the code around them.

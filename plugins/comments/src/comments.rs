@@ -3,6 +3,7 @@
 use std::{
     cell::RefCell,
     collections::{BTreeMap, HashMap},
+    fs,
     ops::Range,
     path::{Path, PathBuf},
     rc::Rc,
@@ -11,10 +12,13 @@ use std::{
 
 use chrono::{DateTime, Utc};
 use retrowork_assistant::{Answer, Assistant, Heard, Listener};
-use retrowork_editor::{open_source, open_source_file};
+use retrowork_editor::{go_to_source_file, open_source, reveal_source};
 use retrowork_platform::{
     CommandContext, CommandError, DesktopRequest, DocumentId, DocumentObserver, FocusTarget,
-    GutterClick, Inbox, ModuleResource, SessionState, Shell, ShutdownWorker, TextPoint, ViewId,
+    GutterClick, Inbox, ModuleResource, SessionState, Shell, ShutdownWorker, TextPoint, Tone,
+    ViewId,
+    changes::line_changes,
+    review::{ReviewFile, ReviewModel},
 };
 use retrowork_projects::ProjectWorkspace;
 use serde::{Deserialize, Serialize};
@@ -28,6 +32,7 @@ use crate::{
     documents::{File, Open},
     follow::Place,
     pane::{Asked, Card, Draft, FileCards, Lines, PaneModel, Scope, lines, name},
+    review::{self, Remark},
     store::Home,
     thread::{Author, Change, Entry, Thread, ThreadId},
     worker::{Deliver, Job, Reply, Wanted, Worker},
@@ -37,6 +42,8 @@ use crate::{
 const MAX_LINES: usize = 500;
 
 const LOADING: &str = "The comments are still being read";
+const NO_ASSISTANT: &str = "Choose an assistant in the settings first";
+const ASKED: &str = "The assistant works on that already";
 
 type Directories = HashMap<PathBuf, Option<(Rc<Home>, PathBuf)>>;
 
@@ -66,6 +73,8 @@ struct State {
     drafts: BTreeMap<ThreadId, Draft>,
     /// The questions to the assistant that have no answer, by thread.
     questions: BTreeMap<ThreadId, Question>,
+    /// The review by the assistant, until it ends.
+    review: Option<Question>,
     /// How many questions there were.
     asked: u64,
     /// Drafts of the last session whose threads were not read yet.
@@ -96,6 +105,23 @@ struct Question {
     state: Asked,
     /// Withdraws the question when it is dropped.
     _listener: Option<Listener>,
+}
+
+impl Question {
+    /// Takes note of what the assistant does, and returns its answer.
+    fn hear(&mut self, heard: Heard, root: &Path) -> Option<Result<Answer, String>> {
+        let step = match heard {
+            Heard::Answer(answer) => return Some(answer),
+            Heard::Reads(file) => {
+                let file = Path::new(&file);
+                let file = file.strip_prefix(root).unwrap_or(file);
+                format!("reads {}", file.display())
+            }
+            Heard::Searches(text) => format!("looks for “{text}”"),
+        };
+        self.state = Asked::Working(format!("{} {step}…", self.by));
+        None
+    }
 }
 
 /// The threads of one home.
@@ -160,6 +186,24 @@ impl State {
 
     fn thread(&self, id: &ThreadId) -> Option<&Thread> {
         self.kept.values().find_map(|kept| kept.threads.get(id))
+    }
+
+    /// A changed file with the text that its editor has, and whether the file
+    /// on disk is older.
+    fn edited(&self, file: &ReviewFile, shell: &Shell) -> (ReviewFile, bool) {
+        let open = (self.documents.iter())
+            .find(|(document, open)| open.path == file.file && is_unsaved(**document, shell));
+        let Some((_, open)) = open else {
+            return (file.clone(), false);
+        };
+        let text: Arc<str> = open.text.to_string().into();
+        let changes = line_changes(file.base.as_deref().unwrap_or_default(), &text);
+        let edited = ReviewFile {
+            working: Some(text),
+            changes: changes.into(),
+            ..file.clone()
+        };
+        (edited, true)
     }
 
     /// The open document in which the lines of a thread are, or could be.
@@ -307,8 +351,10 @@ impl Comments {
                     return;
                 };
                 open.found(&text, places);
-                if let Some(id) = state.going.take_if(|id| open.places.contains_key(id)) {
-                    go(open, &id, cx.shell);
+                if let Some(id) = state.going.take_if(|id| open.places.contains_key(id))
+                    && let Some(point) = start(open, &id)
+                {
+                    reveal_source(cx.shell, &open.path, point);
                 }
             }
             Reply::Surveyed { root, rows } => {
@@ -403,12 +449,12 @@ impl Comments {
         let active = (shell.active_document())
             .and_then(|document| documents.get(&document.id)?.file.as_ref())
             .map(|file| Rc::clone(&file.home));
-        let project = || {
-            let project = self.workspace.project()?;
-            self.find_home(directories, projects, Some(&project.root));
-            Some(Rc::clone(&directories.get(&project.root)?.as_ref()?.0))
-        };
-        if let Some(now) = active.or_else(project)
+        // Without such a file they are those of the review, or of the project.
+        let review = review::in_front(shell).map(|(root, _)| root);
+        let root = review.or_else(|| Some(self.workspace.project()?.root.clone()));
+        self.find_home(directories, projects, root.as_deref());
+        let around = || Some(Rc::clone(&directories.get(&root?)?.as_ref()?.0));
+        if let Some(now) = active.or_else(around)
             && home.as_ref() != Some(&now)
         {
             *home = Some(now);
@@ -639,7 +685,7 @@ impl Comments {
     /// The thread at the caret if the assistant can answer it, or why not.
     pub(crate) fn can_ask(&self, shell: &Shell) -> Result<ThreadId, String> {
         if self.assistant.name().is_none() {
-            return Err("Choose an assistant in the settings first".into());
+            return Err(NO_ASSISTANT.into());
         }
         let id = self.current(shell)?;
         let state = self.state.borrow();
@@ -648,7 +694,7 @@ impl Comments {
             return Err("Write what you want to know first".into());
         }
         match state.questions.get(&id).map(|question| &question.state) {
-            Some(Asked::Working(_)) => Err("This was asked already".into()),
+            Some(Asked::Working(_)) => Err(ASKED.into()),
             _ => Ok(id),
         }
     }
@@ -735,16 +781,9 @@ impl Comments {
             return;
         };
         state.revision += 1;
-        let step = match heard {
-            Heard::Answer(answer) => return self.answer(state, id, answer, shell),
-            Heard::Reads(file) => {
-                let file = Path::new(&file);
-                let file = file.strip_prefix(root).unwrap_or(file);
-                format!("reads {}", file.display())
-            }
-            Heard::Searches(text) => format!("looks for “{text}”"),
-        };
-        question.state = Asked::Working(format!("{} {step}…", question.by));
+        if let Some(answer) = question.hear(heard, root) {
+            self.answer(state, id, answer, shell);
+        }
     }
 
     /// Adds an answer to its thread, or says there why there is none.
@@ -780,6 +819,198 @@ impl Comments {
                 self.change(state, id, Change::Say(entry));
             }
         }
+    }
+
+    /// Why the assistant cannot review the changes in front.
+    pub(crate) fn can_review(&self, shell: &Shell) -> Result<(), String> {
+        if self.assistant.name().is_none() {
+            return Err(NO_ASSISTANT.into());
+        }
+        let (_, changes) =
+            review::in_front(shell).ok_or("Open the review of your changes first")?;
+        if !changes.files.iter().any(|file| review::is_changed(file)) {
+            return Err("There are no changes to review".into());
+        }
+        match self
+            .state
+            .borrow()
+            .review
+            .as_ref()
+            .map(|review| &review.state)
+        {
+            Some(Asked::Working(_)) => Err(ASKED.into()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Has the assistant comment on the changes in front.
+    pub(crate) fn review(&self, shell: &mut Shell) -> Result<(), CommandError> {
+        self.can_review(shell).map_err(CommandError::failed)?;
+        let Some((root, changes)) = review::in_front(shell) else {
+            return Ok(());
+        };
+        let mut state = self.state.borrow_mut();
+        let state = &mut *state;
+        let by = (self.assistant.signature(ask::MODEL)).unwrap_or_default();
+        state.asked += 1;
+        state.revision += 1;
+        let (number, name) = (state.asked, by.clone());
+        let question = self.put_review(state, number, &root, &changes, shell);
+        state.review = Some(match question {
+            Ok(listener) => Question {
+                number,
+                state: Asked::Working(format!("{name} reads the changes…")),
+                by,
+                _listener: Some(listener),
+            },
+            Err(problem) => Question {
+                number,
+                state: Asked::Failed(problem),
+                by,
+                _listener: None,
+            },
+        });
+        shell.show_view(ViewId::literal(VIEW_COMMENTS));
+        Ok(())
+    }
+
+    /// Sends the changes to the assistant, with the remarks that were made on
+    /// their files before.
+    fn put_review(
+        &self,
+        state: &State,
+        number: u64,
+        root: &Path,
+        changes: &ReviewModel,
+        shell: &Shell,
+    ) -> Result<Listener, String> {
+        let files: Vec<_> = (changes.files.iter())
+            .map(|file| state.edited(file, shell))
+            .filter(|(file, _)| review::is_changed(file))
+            .collect();
+        // The user can be in another repository when the answer comes.
+        let home = match state.directories.get(root) {
+            Some(Some((home, _))) => Home::clone(home),
+            _ => return Err(LOADING.into()),
+        };
+        let kept = state.kept.get(&home.name).ok_or(LOADING)?;
+        let made = review::made_before(kept.threads.values(), &files);
+        let question = review::question(&files, &made)?;
+        let mut listener =
+            (self.assistant).listen(&review::topic(root.to_owned()), self.inbox.clone())?;
+        listener.ask(&question, move |heard, cx| {
+            let Some(comments) = cx.services.get::<Comments>() else {
+                return;
+            };
+            let mut state = comments.state.borrow_mut();
+            let state = &mut *state;
+            let Some(review) = (state.review.as_mut()).filter(|review| review.number == number)
+            else {
+                return;
+            };
+            state.revision += 1;
+            if let Some(answer) = review.hear(heard, &home.root) {
+                match comments.reviewed(state, &home, &files, answer, cx.shell) {
+                    Ok(summary) => {
+                        state.review = None;
+                        cx.shell.set_status(summary);
+                    }
+                    Err(problem) => {
+                        if let Some(review) = &mut state.review {
+                            review.state = Asked::Failed(problem);
+                        }
+                    }
+                }
+            }
+        })?;
+        Ok(listener)
+    }
+
+    /// Makes comments of what the assistant says about changes in `files`. What
+    /// is about files outside of the project goes to the output. Returns how
+    /// many remarks there are, in words.
+    fn reviewed(
+        &self,
+        state: &mut State,
+        home: &Home,
+        files: &[(ReviewFile, bool)],
+        answer: Result<Answer, String>,
+        shell: &Shell,
+    ) -> Result<String, String> {
+        let answer = answer?;
+        let price = answer
+            .price
+            .map_or(String::new(), |price| format!(", worth ${price:.3}"));
+        let remarks = review::remarks(answer)?;
+        let by = state
+            .review
+            .as_ref()
+            .map_or(String::new(), |review| review.by.clone());
+        let (mut count, mut outside) = (0, 0);
+        for remark in remarks {
+            if let Some(path) = remark.path_below(&home.root) {
+                self.place(state, home, files, &by, path, remark);
+                count += 1;
+            } else {
+                let line = format!("{by} on {}: {}", remark.file, remark.text);
+                shell.output().append(&line, Tone::Warning);
+                outside += 1;
+            }
+        }
+        if count > 0 {
+            state.scope = Scope::All;
+        }
+        let remarks = match count {
+            0 => format!("{by} has no remarks on the changes{price}"),
+            1 => format!("{by} has 1 remark on the changes{price}"),
+            count => format!("{by} has {count} remarks on the changes{price}"),
+        };
+        Ok(match outside {
+            0 => remarks,
+            1 => format!("{remarks}. The output has 1 on a file outside of the project"),
+            count => {
+                format!("{remarks}. The output has {count} on files outside of the project")
+            }
+        })
+    }
+
+    /// Starts a thread with a `remark` on lines of the file at `path`, which
+    /// may be one of the `files` that the assistant was told about.
+    fn place(
+        &self,
+        state: &mut State,
+        home: &Home,
+        files: &[(ReviewFile, bool)],
+        by: &str,
+        path: String,
+        remark: Remark,
+    ) {
+        // The lines of a file that is gone are those that it had. Without any
+        // text the remark still counts, and is listed with the name.
+        let told = files.iter().find(|(file, _)| file.path == path);
+        let text = told
+            .and_then(|(file, _)| file.working.clone().or_else(|| file.base.clone()))
+            .or_else(|| Some(fs::read_to_string(home.root.join(&path)).ok()?.into()))
+            .unwrap_or_default();
+        let source = Source::new(&text);
+        let lines = source.anchor(remark.rows(source.len()));
+        let id = ThreadId::unique();
+        let kept = state.kept.entry(home.name.clone()).or_default();
+        (kept.threads).insert(id.clone(), Thread::new(path, lines));
+        let entry = Entry {
+            author: Author::Assistant(by.to_owned()),
+            written: now(),
+            edited: None,
+            text: remark.text,
+        };
+        self.change(state, &id, Change::Say(entry));
+    }
+
+    /// Ends the review by the assistant, or puts away why it had no result.
+    pub(crate) fn stop_review(&self) {
+        let mut state = self.state.borrow_mut();
+        state.review = None;
+        state.revision += 1;
     }
 
     /// Withdraws the question in a thread, or puts away why it has no answer.
@@ -848,7 +1079,8 @@ impl Comments {
         .map_err(CommandError::failed)
     }
 
-    /// Goes to the lines of a thread, opening their file if necessary.
+    /// Goes to the lines of a thread, in the review in front if that shows their
+    /// file. Otherwise their file opens.
     pub(crate) fn open(&self, id: &ThreadId, shell: &mut Shell) -> Result<(), CommandError> {
         let mut state = self.state.borrow_mut();
         if let Some((_, open)) = state.document_of(id) {
@@ -864,7 +1096,7 @@ impl Comments {
             return Err(CommandError::failed(problem));
         }
         state.going = Some(id.clone());
-        open_source_file(shell, &path);
+        go_to_source_file(shell, &path);
         Ok(())
     }
 
@@ -1012,6 +1244,11 @@ impl Comments {
             target: target.map(|target| lines(&target.rows)),
             add,
             assistant: self.assistant.name(),
+            reviews: self.assistant.name().is_some()
+                && review::in_front(shell).is_some_and(|(_, changes)| {
+                    changes.files.iter().any(|file| review::is_changed(file))
+                }),
+            review: state.review.as_ref().map(|review| review.state.clone()),
             files,
             active,
             focus: state.focus.clone(),
@@ -1343,18 +1580,24 @@ fn file(directories: &Directories, path: &Path) -> Option<File> {
     })
 }
 
-/// Goes to the first line of a thread in an open document. A thread whose
-/// lines are not there leads to where they were.
+/// Goes to the first line of a thread in an open document.
 fn go(open: &Open, id: &ThreadId, shell: &mut Shell) {
-    let row = match open.places.get(id) {
-        Some(Place::At(rows)) => rows.start,
-        Some(Place::Gone { lines, .. }) => {
+    if let Some(point) = start(open, id) {
+        open_source(shell, &open.path, point);
+    }
+}
+
+/// The first line of a thread in an open document. A thread whose lines are not
+/// there leads to where they were.
+fn start(open: &Open, id: &ThreadId) -> Option<TextPoint> {
+    let line = match open.places.get(id)? {
+        Place::At(rows) => rows.start + 1,
+        Place::Gone { lines, .. } => {
             let last = open.text.len_lines(ropey::LineType::LF);
-            lines.line.clamp(1, last) - 1
+            lines.line.clamp(1, last)
         }
-        None => return,
     };
-    open_source(shell, &open.path, TextPoint::new(row + 1, 1));
+    Some(TextPoint::new(line, 1))
 }
 
 /// The file and the line that a link such as `src/main.rs:12` or

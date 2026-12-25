@@ -324,6 +324,7 @@ click on the icon or View > Comments (Ctrl+Alt+Shift+C) opens too.
 | Settle a comment, or open it again | Ctrl+Alt+Enter on its lines, or the button of its card |
 | See the comments on all files, or the settled ones | The controls above the list |
 | Ask Claude, and get the answer as a reply | Ctrl+Shift+Enter instead of Ctrl+Enter, or the buttons of the card |
+| Have Claude comment on your changes | Review with Claude above the list, while a review is in front |
 | Take the listed comments along as Markdown | Copy Listed Comments in the command palette |
 
 The text of a comment is Markdown. A link such as `[the loop](src/main.rs:12)`
@@ -344,10 +345,12 @@ other programs can read them, add some and reply.
 
 Claude is off until you choose it, in the Suggestions pane or with
 `assistant.provider = "claude"` in the settings. It then answers only when you
-ask. It gets the code around the comment and the other comments on the file, and
-may read the other files of the repository. It cannot change or run anything.
-While it works, the pane tells which file it reads, and Stop ends it. The status
-bar tells what an answer is worth. `assistant.model` chooses the model.
+ask. It gets the code around the comment, or the changes in the review, with the
+comments on these files, and may read the other files of the repository. It
+cannot change or run anything. While it works, the pane tells which file it
+reads, and Stop ends it. The status bar tells what an answer is worth.
+`assistant.model` chooses the model. Claude is told which comments you resolved
+or answered, so that it does not make them again.
 
 ## Switch branches and sync with remotes
 

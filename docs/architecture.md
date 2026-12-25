@@ -1294,6 +1294,17 @@ the model as the author, and the caret and the keyboard stay where they are. A
 question ends with its thread, with Stop, or with the session, and what went
 wrong is said in the card.
 
+**Remarks on changes.** `review.rs` does the same for the changes of the review
+in front, whoever made its model. The question has the changed lines with ten
+lines on each side, numbered as they are now, also those that are not saved yet.
+It also has the comments on these files and what the assistant said about others,
+settled or not, so that nothing is said twice. The answer is a list of files,
+lines and texts. Each becomes a thread at these lines, in the repository of the
+review, wherever the user is by then. A remark can be about a file without
+changes, such as a caller that was forgotten, and about one that is gone or
+missing. One about a file outside the worktree goes to the output, and the status
+bar says so. Changes of more than 256 KB are refused.
+
 A comment can have up to 500 lines, and its file up to 4 MiB.
 
 ## Suggestions while writing

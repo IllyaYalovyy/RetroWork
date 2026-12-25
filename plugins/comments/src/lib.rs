@@ -26,7 +26,8 @@
 //! # Questions
 //!
 //! If the user chose an assistant, it can be asked in a comment. Its answer
-//! becomes a reply there. It reads the project and changes nothing.
+//! becomes a reply there. It can also look through the changes in a review, and
+//! what it says becomes comments. It reads the project and changes nothing.
 //!
 //! The view model of the pane is native. The module of the comments view draws
 //! it.
@@ -37,6 +38,7 @@ mod comments;
 mod documents;
 mod follow;
 pub mod pane;
+mod review;
 mod store;
 mod thread;
 mod worker;
@@ -73,6 +75,8 @@ pub const COMMAND_PREVIOUS: &str = "comments.previous";
 pub const COMMAND_RESOLVE: &str = "comments.resolve";
 /// Has the assistant answer the comment at the caret.
 pub const COMMAND_ASK: &str = "comments.ask";
+/// Has the assistant comment on the changes of the review in front.
+pub const COMMAND_REVIEW: &str = "comments.review";
 /// Puts the listed comments on the clipboard.
 pub const COMMAND_COPY: &str = "comments.copy";
 
@@ -226,6 +230,27 @@ fn contribute_commands(
         None,
         62,
     )?;
+    let review = CommandId::literal(COMMAND_REVIEW);
+    let can_review = Rc::clone(comments);
+    cx.register_command(
+        CommandDefinition::new(
+            review.clone(),
+            "Have Assistant Review Changes",
+            handler(|comments, cx| comments.review(cx.shell)),
+        )
+        .available_when(move |shell, _, _| can_review.can_review(shell))
+        .hide_when_unavailable(),
+    )?;
+    cx.command_keywords(&review, &["claude", "ai", "diff", "check"])?;
+    let view = MenuId::literal(MENU_VIEW);
+    cx.menu_item(
+        view,
+        "review-with-assistant",
+        "Have Assistant Review Changes",
+        review,
+        None,
+        165,
+    )?;
     let copy = CommandId::literal(COMMAND_COPY);
     cx.command(
         copy.clone(),
@@ -266,6 +291,8 @@ impl NativeProvider for Pane {
             }
             PaneEvent::Ask(id) => comments.ask(id, cx.shell),
             PaneEvent::StopAsking(id) => comments.stop_asking(id),
+            PaneEvent::Review => return comments.review(cx.shell),
+            PaneEvent::StopReview => comments.stop_review(),
             PaneEvent::Leave(id) => comments.leave(id, cx.shell),
             PaneEvent::Discard(id) => comments.discard(id),
             PaneEvent::Resolve(id, resolved) => comments.resolve(id, *resolved),

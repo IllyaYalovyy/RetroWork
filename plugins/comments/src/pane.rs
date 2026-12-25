@@ -37,6 +37,10 @@ pub struct PaneModel {
     pub add: Option<String>,
     /// Who can be asked in a comment, if anybody.
     pub assistant: Option<&'static str>,
+    /// Whether there are changes in front that the assistant can review.
+    pub reviews: bool,
+    /// What the assistant does about them, or why it ended without a result.
+    pub review: Option<Asked>,
     /// The comments by file, in the order of the files and their lines.
     pub files: Rc<[FileCards]>,
     /// The comment at the caret.
@@ -153,6 +157,10 @@ pub enum PaneEvent {
     Ask(ThreadId),
     /// Withdraw the question to the assistant.
     StopAsking(ThreadId),
+    /// Have the assistant comment on the changes in front.
+    Review,
+    /// End that.
+    StopReview,
     /// Go back to the editor. Text in the field stays.
     Leave(ThreadId),
     /// Take away the field with its text.

@@ -1,7 +1,7 @@
 //! Comments on lines of code: writing, reading, settling and finding them.
 
 use super::*;
-use retrowork_platform::test_support::write_script;
+use retrowork_platform::{DocumentKind, test_support::write_script};
 use retrowork_testkit::scenarios::git_fixture;
 
 fn id(rest: &str) -> String {
@@ -11,6 +11,17 @@ fn id(rest: &str) -> String {
 /// Writes a repository with two sources of some length to `folder`, and
 /// opens both. Comments are kept in `folder` too.
 fn comments_window(cx: &mut TestAppContext, folder: &Path) -> Headless {
+    let platform = comments_platform(cx, folder);
+    let root = folder.join("repository");
+    let platform = open_test_source(platform, &root.join("src/steps.rs"));
+    let platform = open_test_source(platform, &root.join("src/main.rs"));
+    let mut driver = Headless::launch(cx, platform);
+    driver.files = Some(root);
+    driver
+}
+
+/// The application with that repository, in which nothing is open yet.
+fn comments_platform(cx: &mut TestAppContext, folder: &Path) -> Platform {
     cx.background_executor.allow_parking();
     let root = folder.join("repository");
     fs::create_dir_all(root.join("src")).unwrap();
@@ -27,16 +38,11 @@ fn comments_window(cx: &mut TestAppContext, folder: &Path) -> Headless {
         format!("fn main() {{}}\n\n{steps}"),
     )
     .unwrap();
-    let platform = build_platform(&Options {
+    build_platform(&Options {
         state_dir: Some(folder.join("state")),
         settings: Some(folder.join("settings.toml")),
         ..Options::default()
-    });
-    let platform = open_test_source(platform, &root.join("src/steps.rs"));
-    let platform = open_test_source(platform, &root.join("src/main.rs"));
-    let mut driver = Headless::launch(cx, platform);
-    driver.files = Some(root);
-    driver
+    })
 }
 
 /// Puts the caret on the line `line` of the source in front.
@@ -257,6 +263,86 @@ fn a_question_in_a_comment_is_answered_there(cx: &mut TestAppContext) {
     ui.click(&id("row.0.asked.stop")).unwrap();
     ui.expect_absent(&id("row.0.asked")).unwrap();
     ui.visible(&id("row.0.ask")).unwrap();
+}
+
+/// What the assistant says about changes becomes comments, which lead to the
+/// lines in the review.
+#[gpui::test]
+fn the_assistant_comments_on_the_changes_in_the_review(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let remark = |file: &str, line: usize, text: &str| serde_json::json!({ "file": file, "first_line": line, "last_line": line, "text": text });
+    let remarks = [
+        remark("src/main.rs", 4, "`part` can be empty."),
+        remark("./src/steps.rs", 148, "This one never ends."),
+        remark("tests/steps.rs", 7, "This test is missing."),
+        remark("../secret", 1, "Not in the project."),
+    ];
+    let answer = serde_json::json!({
+        "type": "result",
+        "structured_output": { "remarks": remarks },
+        "total_cost_usd": 0.05,
+    });
+    let [question, go] = ["question", "go"].map(|file| folder.path().join(file));
+    answer_with(
+        folder.path(),
+        &format!(
+            "read -r question\necho \"$question\" > {question:?}\n\
+             until [ -e {go:?} ]; do sleep 0.05; done\necho '{answer}'\n"
+        ),
+    );
+    let platform = comments_platform(cx, folder.path());
+    let elsewhere = folder.path().join("elsewhere/other.rs");
+    fs::create_dir(elsewhere.parent().unwrap()).unwrap();
+    fs::write(&elsewhere, "fn other() {}\n").unwrap();
+    let mut platform = open_test_source(platform, &elsewhere);
+    let root = folder.path().join("repository").canonicalize().unwrap();
+    let review = DocumentKind::literal("git.review");
+    (platform.shell_mut()).open_document(review, root.to_string_lossy());
+    platform.flush_requests().unwrap();
+    let mut driver = Headless::launch_sized(cx, platform, (1600, 900));
+    let mut ui = Ui::new(&mut driver);
+    ui.expect_text("doc.review.summary", "2 files, +302 −0")
+        .unwrap();
+    // What is typed there counts before it is saved.
+    ui.click("doc.review.src/main.rs.source").unwrap();
+    ui.press("ctrl-home").unwrap();
+    ui.press("end").unwrap();
+    ui.type_text(" // Not saved").unwrap();
+    ui.press("ctrl-alt-shift-c").unwrap();
+    ui.expect_text(&id("review"), "Review with Claude").unwrap();
+    ui.click(&id("review")).unwrap();
+    ui.expect_text_contains(&id("review"), "reads the changes")
+        .unwrap();
+    // The remarks stay with the changes, wherever the user is meanwhile.
+    ui.click(&format!("doc.tab.projects.source:{}", elsewhere.display()))
+        .unwrap();
+    ui.expect_text_contains("doc.source", "fn other()").unwrap();
+    fs::write(&go, "").unwrap();
+    ui.expect_text(
+        "status.message",
+        "Claude (sonnet) has 3 remarks on the changes, worth $0.050. The output has 1 on a file \
+         outside of the project",
+    )
+    .unwrap();
+    ui.expect_absent(&id("row.0")).unwrap();
+    ui.click(&format!("doc.tab.git.review:{}", root.display()))
+        .unwrap();
+    ui.expect_text(&id("row.0"), "1").unwrap();
+    ui.expect_text(&id("row.1.said.0"), "`part` can be empty.")
+        .unwrap();
+    ui.expect_text(&id("row.3.said.0"), "This one never ends.")
+        .unwrap();
+    ui.click(&id("row.3.go")).unwrap();
+    ui.expect_text("status.position", "Ln 148, Col 1").unwrap();
+    ui.visible("doc.review.src/steps.rs").unwrap();
+    let asked = fs::read_to_string(question).unwrap();
+    for part in [
+        "## src/main.rs: Added",
+        "on disk it is older",
+        "fn main() {} // Not saved",
+    ] {
+        assert!(asked.contains(part), "{part:?} in {asked}");
+    }
 }
 
 #[gpui::test]

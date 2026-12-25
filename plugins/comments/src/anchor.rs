@@ -67,6 +67,11 @@ impl<'a> Source<'a> {
         Self { lines, bare }
     }
 
+    /// How many lines there are.
+    pub(crate) fn len(&self) -> usize {
+        self.lines.len()
+    }
+
     /// The text of `rows`, which must be in the text.
     pub(crate) fn code(&self, rows: Range<usize>) -> Vec<String> {
         self.lines[rows]
