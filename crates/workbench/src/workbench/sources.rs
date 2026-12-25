@@ -189,16 +189,9 @@ fn semantic_color(kind: SemanticKind, mode: ThemeMode) -> gpui::Hsla {
         SemanticKind::Mutable => (0x9f2863, 0xff9bd1),
         SemanticKind::Lifetime => (0x496312, 0xb6d87b),
         SemanticKind::Unsafe => (0xa3291c, 0xff9d8b),
+        SemanticKind::Format => (0x1d5fa8, 0x8cc8ff),
     };
     gpui::rgb(if mode == ThemeMode::Dark { dark } else { light }).into()
-}
-
-/// The editor can show input-method preedit before it reports a session edit.
-fn semantic_for_text(session: &DocumentSession, displayed: &Rope) -> Option<SemanticHighlighting> {
-    match session.semantic_highlighting()? {
-        SemanticHighlighting::Colors(_) if displayed != &session.text() => None,
-        highlighting => Some(highlighting),
-    }
 }
 
 impl Workbench {
@@ -273,11 +266,9 @@ impl Workbench {
                 }
                 if let Some(editor) = this.source_editors.get_mut(&id) {
                     editor.brackets.cursor = None;
-                    editor.clear_semantic(cx);
                 }
                 if let Some(mirror) = this.mirrors.get_mut(&id) {
                     mirror.brackets.cursor = None;
-                    mirror.clear_semantic(cx);
                     mirror::mirror_edits(mirror, event.edits(), window, cx);
                 }
                 this.refresh_search(id, false, cx);
@@ -349,17 +340,6 @@ impl Workbench {
                 state.scroll_offset(),
                 state.focus_handle(cx).is_focused(window),
             );
-            let has_semantic = this
-                .platform
-                .shell()
-                .document(id)
-                .and_then(|document| document.provider.analysis_session())
-                .is_some_and(|session| {
-                    matches!(
-                        semantic_for_text(&session, state.text()),
-                        Some(SemanticHighlighting::Colors(_))
-                    )
-                });
             if previous.as_ref() != Some(&current) {
                 let moved = previous.as_ref().is_none_or(|(at, ..)| *at != current.0);
                 previous = Some(current);
@@ -388,14 +368,6 @@ impl Workbench {
                 }
                 if moved {
                     this.follow_caret(window, cx);
-                }
-                cx.notify();
-            }
-            if let Some(editor) = this.source_editors.get_mut(&id)
-                && has_semantic != editor.semantic_colors.is_some()
-            {
-                if !has_semantic {
-                    editor.clear_semantic(cx);
                 }
                 cx.notify();
             }
@@ -562,8 +534,7 @@ impl Workbench {
             .platform
             .shell()
             .document(id)
-            .and_then(|document| document.provider.analysis_session())
-            .and_then(|session| semantic_for_text(&session, editor.input.read(cx).text()));
+            .and_then(|document| document.provider.analysis_session());
         editor.show_semantic(semantic.as_ref(), cx);
         // A review shows the changes itself, and its texts have to stay level.
         let marked = model
@@ -607,7 +578,9 @@ impl Workbench {
             live,
             editable,
             protected,
-            reduced: matches!(semantic, Some(SemanticHighlighting::Reduced)),
+            reduced: semantic
+                .and_then(|session| session.semantic_highlighting())
+                .is_some_and(|shown| matches!(shown, SemanticHighlighting::Reduced)),
             gutter,
             brackets,
         }
@@ -1026,8 +999,7 @@ impl SourceEditor {
         marks.set(decorations, cx);
     }
 
-    /// Clears tracked ranges before the next frame of the changed buffer.
-    pub(super) fn clear_semantic(&mut self, cx: &mut Context<Workbench>) {
+    fn clear_semantic(&mut self, cx: &mut Context<Workbench>) {
         if self.semantic_colors.take().is_some()
             && let Some(collection) = &self.semantic
         {
@@ -1035,17 +1007,22 @@ impl SourceEditor {
         }
     }
 
-    /// Projects current semantic ranges over the editor's syntax foregrounds.
-    fn show_semantic(
-        &mut self,
-        highlighting: Option<&SemanticHighlighting>,
-        cx: &mut Context<Workbench>,
-    ) {
-        let Some(SemanticHighlighting::Colors(colors)) = highlighting else {
-            self.clear_semantic(cx);
+    /// Shows the colours by meaning of `session` over those of the syntax. While
+    /// they are not known for the text on screen, the former ones stay, and the
+    /// editor moves them with the text.
+    fn show_semantic(&mut self, session: Option<&DocumentSession>, cx: &mut Context<Workbench>) {
+        let mode = cx.theme().mode;
+        let current = session
+            .filter(|session| self.input.read(cx).text() == &session.text())
+            .and_then(DocumentSession::semantic_highlighting);
+        let Some(SemanticHighlighting::Colors(colors)) = &current else {
+            let kept = session.is_some_and(DocumentSession::keeps_semantic_colors)
+                && matches!(self.semantic_colors, Some((_, theme)) if theme == mode);
+            if !kept {
+                self.clear_semantic(cx);
+            }
             return;
         };
-        let mode = cx.theme().mode;
         if self
             .semantic_colors
             .as_ref()
@@ -1647,85 +1624,43 @@ mod tests {
     }
 
     #[gpui::test]
-    fn semantic_colors_wait_for_the_displayed_text_during_preedit(cx: &mut TestAppContext) {
+    fn colors_move_with_the_text_until_newer_ones_are_known(cx: &mut TestAppContext) {
         use gpui::EntityInputHandler as _;
 
-        let (window, workbench, session) = open_editable_source(cx, "semantic-preedit", "Thing");
-        let revision = session.revision();
-        let publish = |range| {
-            session.set_semantic_highlighting(
-                revision,
-                Some(SemanticHighlighting::Colors(
-                    vec![SemanticColor {
-                        range,
-                        kind: SemanticKind::Type,
-                    }]
-                    .into(),
-                )),
-            );
+        let (window, workbench, session) = open_editable_source(cx, "semantic", "a Thing");
+        let publish = |revision, range| {
+            let kind = SemanticKind::Type;
+            let colors = SemanticHighlighting::Colors([SemanticColor { range, kind }].into());
+            session.set_semantic_highlighting(revision, Some(colors));
         };
         let ranges = |cx: &mut TestAppContext| {
+            draw(cx, window);
             workbench.read_with(cx, |workbench, cx| {
                 let editor = workbench.source_editors.values().next().unwrap();
-                editor
-                    .semantic
-                    .as_ref()
-                    .map_or_else(Vec::new, |layer| layer.get_ranges(cx))
+                (editor.semantic.as_ref()).map_or_else(Vec::new, |layer| layer.get_ranges(cx))
             })
         };
-        let preedit = |cx: &mut TestAppContext, text: &str, finish| {
-            cx.update_window(window, |_, window, cx| {
-                let input = workbench
-                    .read(cx)
-                    .source_editors
-                    .values()
-                    .next()
-                    .unwrap()
-                    .input
-                    .clone();
-                input.update(cx, |state, cx| {
-                    state.replace_and_mark_text_in_range(Some(1..2), text, Some(0..0), window, cx);
-                    if finish {
-                        state.unmark_text(window, cx);
-                    }
-                });
-            })
-            .unwrap();
-        };
-        publish(0..5);
+        let analyzed = session.revision();
+        publish(analyzed, 2..7);
         draw(cx, window);
-        assert_eq!(ranges(cx).as_slice(), std::slice::from_ref(&(0..5)));
+        assert_eq!(ranges(cx), std::slice::from_ref(&(2..7)));
 
-        preedit(cx, "x", false);
-        assert_eq!(session.revision(), revision);
-        assert!(
-            ranges(cx).is_empty(),
-            "the existing layer must clear on preedit notification"
-        );
+        cx.update_window(window, |_, window, cx| {
+            let editor = workbench.read(cx).source_editors.values().next().unwrap();
+            editor.input.clone().update(cx, |input, cx| {
+                input.replace_text_in_range(Some(0..0), "in ", window, cx);
+            });
+        })
+        .unwrap();
+        assert_ne!(session.revision(), analyzed);
+        assert_eq!(ranges(cx), std::slice::from_ref(&(5..10)));
+        publish(analyzed, 0..1);
+        assert_eq!(ranges(cx), std::slice::from_ref(&(5..10)), "a late answer");
 
-        publish(1..4);
-        draw(cx, window);
-        assert!(
-            ranges(cx).is_empty(),
-            "a late reply must not decorate preedit"
-        );
-
-        preedit(cx, "h", true);
-        draw(cx, window);
-        assert_eq!(session.revision(), revision);
-        assert_eq!(
-            ranges(cx).as_slice(),
-            std::slice::from_ref(&(1..4)),
-            "restoring the analyzed text can restore its colors"
-        );
-
-        preedit(cx, "x", true);
-        draw(cx, window);
-        assert_ne!(session.revision(), revision);
-        assert!(
-            ranges(cx).is_empty(),
-            "committed text needs a fresh analysis"
-        );
+        publish(session.revision(), 0..2);
+        assert_eq!(ranges(cx), std::slice::from_ref(&(0..2)));
+        session.set_semantic_highlighting(session.revision(), None);
+        assert!(ranges(cx).is_empty());
     }
 
     /// Text that a tool puts in the session reaches the editor with the

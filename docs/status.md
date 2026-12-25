@@ -343,10 +343,10 @@ closed may require a new measurement.
   its name, its extension or the program in a first line that starts with
   `#!`. Files of these types have no Outline.
 - In the active Rust source, rust-analyzer refines the foreground for types,
-  traits, functions, macros, mutable bindings, lifetimes and unsafe operations
-  in both themes. During indexing, after an edit, or without a ready server,
-  Tree-sitter supplies the colors until tokens for the current text arrive.
-  Closing the tab or switching away releases its semantic colors and cancels
+  traits, functions, macros, mutable bindings, lifetimes, unsafe operations and
+  what format strings insert, in both themes. During indexing or without a ready
+  server, Tree-sitter supplies the colors. After an edit the colors stay with
+  their text until those for the current text arrive. Switching away cancels
   pending work. The live `editor.semantic-highlighting` setting defaults to
   `true`. Sources over 256 KiB or results over 16,384 tokens use syntax colors
   with a limit message on the editor status line.

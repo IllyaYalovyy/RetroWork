@@ -1462,9 +1462,11 @@ keeps one request or result and withdraws it when the active tab, path,
 revision or analysis epoch changes. Semantic refresh requests invalidate
 only semantic colors. A reply must match the synchronized document and
 process before it can publish ranges. The session exposes those ranges only
-for its current revision. The editor clears applied decorations before
-drawing changed text, including input-method composition that has yet to
-reach the session. Undo and redo need fresh tokens like any other edit.
+for its current revision. Until newer ones come, the editor keeps the colors it
+shows and moves them with the text, so that they do not flicker while the user
+types. They go when the session drops them, which it does when highlighting is
+switched off or the document shows another file. Undo and redo need fresh tokens
+like any other edit.
 
 The workbench uses GPUI's text decoration collection to add foreground
 colors to the existing Tree-sitter styles. The live

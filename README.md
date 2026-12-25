@@ -157,8 +157,10 @@ workspace. The debugger handles one local session at a time. See
 [MVP support and limits](docs/status.md#rust-mvp-support).
 
 The active Rust editor uses rust-analyzer to color types, traits, functions,
-macros, mutable bindings, lifetimes and unsafe operations in both themes.
-Tree-sitter supplies syntax colors while analysis is pending or unavailable.
+macros, mutable bindings, lifetimes and unsafe operations in both themes. What a
+format string inserts, such as `{name}`, stands out from the text around it, so a
+placeholder that is not recognized is easy to see. Tree-sitter supplies syntax
+colors while analysis is pending or unavailable.
 In **File > Settings**, open the user or project settings file and set
 `editor.semantic-highlighting = false` to use syntax colors alone. The editor
 status line reports when semantic highlighting reaches its file or token limit.

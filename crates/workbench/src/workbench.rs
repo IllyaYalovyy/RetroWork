@@ -845,12 +845,6 @@ impl Workbench {
             .active_document()
             .map(|document| document.id);
         if self.active_document != active {
-            if let Some(editor) = self
-                .active_document
-                .and_then(|id| self.source_editors.get_mut(&id))
-            {
-                editor.clear_semantic(cx);
-            }
             self.active_document = active;
             // In a review the keyboard went to the new document already.
             if self.path_prompt.is_none()

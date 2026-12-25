@@ -36,6 +36,8 @@ pub enum SemanticKind {
     Lifetime,
     /// Code in an `unsafe` context.
     Unsafe,
+    /// What a format string inserts, with its braces.
+    Format,
 }
 
 /// One semantic foreground style and its UTF-8 byte range.
@@ -957,11 +959,21 @@ impl DocumentSession {
         Rc::clone(&state.diagnostics)
     }
 
-    /// Semantic styles are visible only for the current text revision.
+    /// The semantic styles of the current text, if they are known.
     pub fn semantic_highlighting(&self) -> Option<SemanticHighlighting> {
         let state = self.0.borrow();
         let (revision, highlighting) = state.semantic_highlighting.as_ref()?;
         (*revision == state.revision).then(|| highlighting.clone())
+    }
+
+    /// Whether the styles of an earlier text still hold where it was not
+    /// edited, until those of the current text are known.
+    pub fn keeps_semantic_colors(&self) -> bool {
+        let state = self.0.borrow();
+        matches!(
+            &state.semantic_highlighting,
+            Some((_, SemanticHighlighting::Colors(_)))
+        )
     }
 
     /// Publishes styles for a checked revision, or drops any retained styles.

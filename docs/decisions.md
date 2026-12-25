@@ -1384,7 +1384,7 @@ byte ranges and foreground styles layered over syntax. Its
 `DocumentRangeSemanticTokensProvider` asks for the whole buffer via its
 range interface, maps only token types to colors, and keeps the previous
 result while a new request runs. The decoration collection lets RetroWork
-use modifier bits and clear the previous revision on edit while sharing its
+use modifier bits and moves the colors with the text on edit, while sharing its
 existing language client. Range fills and frames affect the background
 and outline. No upstream API change, new library or external tool is needed.
 

@@ -130,7 +130,8 @@ struct Active {
     phase: Phase,
 }
 
-/// Retains one result or in-flight request. Switching tabs releases both.
+/// Asks for the colours of the source in front, one request at a time. Each
+/// document keeps its last colours until newer ones come.
 struct Highlighting {
     enabled: Setting<bool>,
     servers: Rc<LanguageServers>,
@@ -160,17 +161,32 @@ impl Highlighting {
     }
 }
 
+/// Drops the colours of `active` when its document no longer shows that file,
+/// and those of all documents when they are switched off.
+fn forget_unwanted(active: &Active, enabled: bool, shell: &Shell) {
+    let is_open = (shell.document(active.key.document))
+        .and_then(file_session)
+        .is_some_and(|session| session.path() == active.key.path);
+    if !enabled || !is_open {
+        (active.session).set_semantic_highlighting(active.key.revision, None);
+    }
+    if !enabled {
+        for session in shell.documents().iter().filter_map(file_session) {
+            session.set_semantic_highlighting(session.revision(), None);
+        }
+    }
+}
+
 impl DocumentObserver for Highlighting {
     fn documents_changed(&self, shell: &Shell) {
         let target = self.target(shell);
         let mut slot = self.active.borrow_mut();
         if slot.as_ref().map(|active| &active.key) != target.as_ref().map(|(key, _)| key) {
             if let Some(old) = slot.take() {
-                if let Phase::Waiting(request) = old.phase {
-                    self.servers.cancel(&request);
+                if let Phase::Waiting(request) = &old.phase {
+                    self.servers.cancel(request);
                 }
-                old.session
-                    .set_semantic_highlighting(old.key.revision, None);
+                forget_unwanted(&old, self.enabled.get(), shell);
             }
             if let Some((key, session)) = target {
                 let phase = if key.epoch == Epoch::Large {
@@ -272,6 +288,8 @@ fn decode(
     let mut colors = Vec::new();
     let (mut line, mut start) = (0_u32, 0_u32);
     let mut previous_end = 0;
+    // Where the last part of a placeholder in a format string ended.
+    let mut placeholder = None;
     for token in tokens.data {
         line = line.checked_add(token.delta_line)?;
         if token.delta_line != 0 {
@@ -282,12 +300,25 @@ fn decode(
         let Some(name) = legend.token_types.get(token.token_type as usize) else {
             continue;
         };
-        let Some(kind) = kind(
-            name.as_str(),
-            token.token_modifiers_bitset,
-            mutable,
-            unsafe_,
-        ) else {
+        let inserted = match name.as_str() {
+            "formatSpecifier" => true,
+            "variable" | "parameter" | "constParameter" | "const" | "static" => {
+                placeholder == Some((line, start))
+            }
+            _ => false,
+        };
+        placeholder = inserted.then_some((line, end));
+        let known = if inserted {
+            Some(SemanticKind::Format)
+        } else {
+            kind(
+                name.as_str(),
+                token.token_modifiers_bitset,
+                mutable,
+                unsafe_,
+            )
+        };
+        let Some(kind) = known else {
             continue;
         };
         let Some(range) = byte_range(text, encoding, line as usize, start as usize..end as usize)

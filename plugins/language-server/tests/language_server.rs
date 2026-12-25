@@ -1582,7 +1582,7 @@ fn semantic_colors_debounce_cancel_and_follow_only_the_active_revision() {
         "fake/semantic-refresh",
         Value::Null,
     );
-    assert!(reopened_session.semantic_highlighting().is_none());
+    assert!(reopened_session.semantic_highlighting().is_some());
     let stale = wait_request(&mut platform, 6);
     server_control(
         &mut platform,
@@ -1591,13 +1591,14 @@ fn semantic_colors_debounce_cancel_and_follow_only_the_active_revision() {
         Value::Null,
     );
     let fresh = wait_request(&mut platform, 7);
-    reply(&mut platform, reopened, &stale, json!([0, 0, 4, 0, 0]));
-    assert!(reopened_session.semantic_highlighting().is_none());
-    reply(&mut platform, reopened, &fresh, json!([0, 0, 4, 0, 0]));
-    assert!(matches!(
-        reopened_session.semantic_highlighting(),
-        Some(SemanticHighlighting::Colors(_))
-    ));
+    let colors = |session: &DocumentSession| match session.semantic_highlighting() {
+        Some(SemanticHighlighting::Colors(colors)) => colors.len(),
+        other => panic!("no colors: {other:?}"),
+    };
+    reply(&mut platform, reopened, &stale, json!([]));
+    assert_eq!(colors(&reopened_session), 1);
+    reply(&mut platform, reopened, &fresh, json!([]));
+    assert_eq!(colors(&reopened_session), 0);
     assert_eq!(
         servers(&platform)
             .analysis_epoch(reopened, "fake/echo")
