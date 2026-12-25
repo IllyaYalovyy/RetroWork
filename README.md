@@ -234,6 +234,7 @@ tab, and Go to Definition stays in the review when the review shows the file.
 | Stage or unstage a change | Its check box, or Ctrl+Alt+A at the caret |
 | Undo a change | Its arrow button, or Ctrl+Alt+R at the caret |
 | Show who uses the function at the caret, or leave that | Ctrl+F12 |
+| Go from code that moved to where it was, or is now | The arrow beside it, or Ctrl+Alt+Shift+M |
 | Test what changed | The flask in the toolbar, or Alt+Shift+F6 |
 | Find out which changes the tests run | The shield in the toolbar |
 | Go to the next or previous change that no test runs, or that none notices | Alt+Shift+F8, Alt+Shift+F7 |
@@ -257,6 +258,11 @@ shows the first one with their number beside it, for example **×12**. The
 others are in rows that tell what they do, and a click shows them. Staging the
 first one includes those that are still hidden. A new number, sign or
 indentation is never hidden, because its effect depends on the line.
+
+Code that only moved is not red and green but purple where it was and blue
+where it is now, also if it went to another file or got another indentation. An
+arrow beside it leads to the same line in the other place. What you edited on the
+way is marked in it, and the toolbar counts the lines that moved.
 
 A changed function may break code that nobody touched. Put the caret in it and
 choose Go > Show Uses in Review (Ctrl+F12). The review then also shows the

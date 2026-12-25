@@ -7,11 +7,12 @@ use gpui::component::input::{EditorState, TabSize};
 use retrowork_platform::{
     SourceStyle,
     changes::{
-        Block, CONTEXT_LINES, ChangeLayout, Edit, HiddenSet, LineChange, Sides, Staged,
-        WordChanges, editor_lines, edits, line_changes, staged, word_changes,
+        Block, CONTEXT_LINES, ChangeLayout, Edit, HiddenSet, LineChange, MovedLine, Sides, Staged,
+        WordChanges, edited_words, editor_lines, edits, line_after, line_changes, staged,
+        word_changes,
     },
     document_session::DocumentSession,
-    review::{Boxes, FileChange, FileUses, ReviewFile, TriedChange},
+    review::{Boxes, FileChange, FileUses, MovedCode, MovedPart, ReviewFile, TriedChange},
 };
 
 use super::{
@@ -98,6 +99,12 @@ pub(super) struct FileView {
     pub(super) measured: Vec<(Range<usize>, bool)>,
     /// What the tests say without each change, or nothing if none was tried.
     pub(super) tried: Vec<Option<TriedChange>>,
+    /// The code that is in another place, too, by the text on disk.
+    moved: MovedCode,
+    /// The same by the text that is shown, with its lines in the old text and
+    /// in the working one as runs.
+    pub(super) moved_now: MovedCode,
+    moved_lines: [Vec<Range<usize>>; 2],
     /// The working text that the layout is for.
     pub(super) text: Arc<str>,
     pub(super) old: Option<OldText>,
@@ -213,12 +220,12 @@ impl FileView {
         };
         self.names = self.uses.as_ref().map_or_else(Vec::new, names);
         self.outdated = true;
-        self.words = None;
         let before = self.made.replace(Made {
             file: file.clone(),
             revision,
             sides,
         });
+        self.follow_moved();
         // What was reviewed is out of the way until something in it is new.
         let reviewed = boxes == Boxes::Review && self.state == Staged::Yes;
         if self.reviewed != reviewed {
@@ -233,6 +240,103 @@ impl FileView {
             self.before_uses = self.uses.as_ref().map(|_| self.hidden.clone());
         }
         true
+    }
+
+    /// Takes the code that is in another place, too, by the text on disk.
+    pub(super) fn set_moved(&mut self, moved: MovedCode) {
+        self.moved = moved;
+        self.follow_moved();
+    }
+
+    /// Finds the code that moved in the text that is shown.
+    fn follow_moved(&mut self) {
+        let working = self.file().and_then(|file| file.working.clone());
+        let edits = match working {
+            Some(working) if !self.moved.came.is_empty() && working != self.text => {
+                line_changes(&working, &self.text)
+            }
+            _ => Vec::new(),
+        };
+        self.moved_now = self.moved.after(&edits);
+        self.moved_lines = [&self.moved_now.gone, &self.moved_now.came].map(|parts| runs(parts));
+        self.words = None;
+    }
+
+    /// Where a line of the text on disk is in the one that is shown, unless the
+    /// user deleted it there.
+    pub(super) fn line_now(&self, line: usize) -> Option<usize> {
+        match self.file().and_then(|file| file.working.as_ref()) {
+            Some(working) if *working != self.text => {
+                line_after(&line_changes(working, &self.text), line)
+            }
+            _ => Some(line),
+        }
+    }
+
+    /// The code that moved, each part with the rows that it is on and whether
+    /// it came from its other place. Hidden code is left out.
+    pub(super) fn moved_parts(&self) -> impl Iterator<Item = (&MovedPart, Range<usize>, bool)> {
+        let MovedCode { gone, came } = &self.moved_now;
+        (gone.iter().map(|part| (part, false)))
+            .chain(came.iter().map(|part| (part, true)))
+            .filter_map(move |(part, came)| {
+                let (first, last) = (part.lines.first()?, part.lines.last()?);
+                let rows = self.moved_row(first, came)?..self.moved_row(last, came)? + 1;
+                Some((part, rows, came))
+            })
+    }
+
+    /// The row of a line that `came` from another place or went to one, unless
+    /// it is hidden.
+    pub(super) fn moved_row(&self, moved: &MovedLine, came: bool) -> Option<usize> {
+        let (row, hidden) = if came || self.panes == Panes::Old {
+            self.layout.row_of_new(moved.line)
+        } else {
+            self.layout.row_of_old(moved.line)
+        };
+        (!hidden).then_some(row)
+    }
+
+    /// The code at `line` of the text that is shown that is in another place,
+    /// too: which part it is, which line of that, and whether it came from
+    /// there. A change that took code away has the `old` line there, or else
+    /// its first one that moved.
+    pub(super) fn moved_at(
+        &self,
+        line: usize,
+        old: Option<usize>,
+    ) -> Option<(&MovedPart, usize, bool)> {
+        fn find(parts: &[MovedPart], lines: Range<usize>) -> Option<(&MovedPart, usize)> {
+            parts.iter().find_map(|part| {
+                let mut moved = part.lines.iter();
+                let nth = moved.position(|moved| lines.contains(&moved.line))?;
+                Some((part, nth))
+            })
+        }
+        let MovedCode { gone, came } = &self.moved_now;
+        if self.panes != Panes::Old
+            && let Some((part, nth)) = find(came, line..line + 1)
+        {
+            return Some((part, nth, true));
+        }
+        let lines = match old {
+            _ if self.panes == Panes::Old => line..line + 1,
+            Some(old) => old..old + 1,
+            None => (self.layout.changes[self.layout.change_at_new(line)?].old).clone(),
+        };
+        find(gone, lines).map(|(part, nth)| (part, nth, false))
+    }
+
+    /// The old and the working lines of a change, as runs that are in another
+    /// place, too, or are not.
+    pub(super) fn side_runs(&self, change: usize) -> [Vec<(Range<usize>, bool)>; 2] {
+        let LineChange { old, new } = &self.layout.changes[change];
+        let [gone, came] = &self.moved_lines;
+        match self.panes {
+            // The only text of a deleted file is laid out as the new one.
+            Panes::Old => [split(new, gone), Vec::new()],
+            _ => [split(old, gone), split(new, came)],
+        }
     }
 
     fn hide(&mut self, lines: HiddenSet) {
@@ -410,10 +514,15 @@ impl FileView {
         compared.then(|| self.layout.old_line_at(row)).flatten()
     }
 
-    /// The rows of the change that `line` belongs to, or the row of the line.
-    pub(super) fn rows_of_line(&self, line: usize) -> Range<usize> {
+    /// The rows of the change that `line` belongs to, or the row of the line. A
+    /// line further down in a change with more than `most` rows is alone.
+    pub(super) fn rows_of_line(&self, line: usize, most: usize) -> Range<usize> {
         (self.layout.change_at_new(line))
-            .and_then(|index| self.layout.change_rows(index))
+            .and_then(|index| {
+                let is_first = line <= self.layout.changes[index].new.start;
+                let rows = self.layout.change_rows(index)?;
+                (is_first || rows.len() <= most).then_some(rows)
+            })
             .unwrap_or_else(|| {
                 let row = self.layout.row_of_new(line).0;
                 row..row + 1
@@ -432,11 +541,6 @@ impl FileView {
             .map(|(line, at)| (line, at as f64 * row - above))
             .filter(|(_, down)| *down + row > 0. && *down < height)
             .collect()
-    }
-
-    /// The changed words of the old text, in bytes.
-    pub(super) fn old_words(&self) -> Vec<Range<usize>> {
-        (self.words.as_ref()).map_or_else(Vec::new, |words| words.old.clone())
     }
 
     /// The changes that `lines` touch, cut to these lines.
@@ -508,43 +612,57 @@ impl FileView {
     ) -> (Look, Look) {
         let base = file.base.as_deref().unwrap_or_default();
         let (text, changes) = (&*self.text, &self.layout.changes);
-        let words = self
-            .words
-            .get_or_insert_with(|| word_changes(base, text, changes));
-        let lines = |of: fn(&LineChange) -> &Range<usize>| {
-            (changes
-                .iter()
-                .map(of)
-                .filter(|lines| !lines.is_empty())
-                .cloned())
-            .collect()
+        let ([gone, came], moved) = (&self.moved_lines, &self.moved_now);
+        let words = (self.words).get_or_insert_with(|| {
+            let has_moved = |lines: &Range<usize>, runs: &[Range<usize>]| {
+                split(lines, runs).iter().any(|(_, moved)| *moved)
+            };
+            // The new code in a place that others left has nothing to do with
+            // the old one.
+            let alone = |change: &&LineChange| {
+                !has_moved(&change.old, gone) && !has_moved(&change.new, came)
+            };
+            let alone: Vec<_> = changes.iter().filter(alone).cloned().collect();
+            let mut words = word_changes(base, text, &alone);
+            let edited = |text: &str, parts: &[MovedPart]| {
+                edited_words(text, parts.iter().flat_map(|part| &part.lines))
+            };
+            words.old.extend(edited(base, &moved.gone));
+            words.new.extend(edited(text, &moved.came));
+            words
+        });
+        let words = words.clone();
+        let (mut old, mut new) = (Vec::new(), Vec::new());
+        for change in 0..changes.len() {
+            let [removed, added] = self.side_runs(change);
+            old.extend(removed);
+            new.extend(added);
+        }
+        let lines = |runs: &[(Range<usize>, bool)], moved: bool| {
+            let runs = runs.iter().filter(|(_, is_moved)| *is_moved == moved);
+            runs.map(|(lines, _)| lines.clone()).collect()
         };
-        let old = match self.panes {
-            // The only text of a deleted file is laid out as the new one.
-            Panes::Old => Look {
-                side: self.layout.new_side(),
-                lines: lines(|change| &change.new),
-                words: Vec::new(),
-                names: Vec::new(),
-                colors: removed,
+        let old = Look {
+            side: match self.panes {
+                Panes::Old => self.layout.new_side(),
+                _ => self.layout.old_side(),
             },
-            _ => Look {
-                side: self.layout.old_side(),
-                lines: lines(|change| &change.old),
-                words: words.old.clone(),
-                names: Vec::new(),
-                colors: removed,
-            },
+            lines: lines(&old, false),
+            moved: lines(&old, true),
+            words: words.old,
+            names: Vec::new(),
+            colors: removed,
         };
         let new = Look {
             side: self.layout.new_side(),
-            lines: lines(|change| &change.new),
-            words: words.new.clone(),
+            lines: lines(&new, false),
+            moved: lines(&new, true),
+            words: words.new,
             names: self.names.clone(),
             colors: SideColors {
                 blank: match self.panes {
-                    // The blank rows are where the old lines are painted.
-                    Panes::Working => removed.line,
+                    // The old lines are painted there, with their own colours.
+                    Panes::Working => gpui::transparent_black(),
                     _ => added.blank,
                 },
                 ..added
@@ -552,6 +670,39 @@ impl FileView {
         };
         (old, new)
     }
+}
+
+/// The lines of `parts` as runs, in order.
+fn runs(parts: &[MovedPart]) -> Vec<Range<usize>> {
+    let lines = parts.iter().flat_map(|part| &part.lines);
+    let mut lines: Vec<_> = lines.map(|moved| moved.line).collect();
+    lines.sort_unstable();
+    let mut runs: Vec<Range<usize>> = Vec::new();
+    for line in lines {
+        match runs.last_mut() {
+            Some(run) if run.end == line => run.end += 1,
+            _ => runs.push(line..line + 1),
+        }
+    }
+    runs
+}
+
+/// Splits `lines` into runs that are in one of `moved`, which are in order, and
+/// runs that are not.
+fn split(lines: &Range<usize>, moved: &[Range<usize>]) -> Vec<(Range<usize>, bool)> {
+    let first = moved.partition_point(|run| run.end <= lines.start);
+    let within = moved[first..].iter();
+    let mut runs = Vec::new();
+    let mut at = lines.start;
+    for run in within.take_while(|run| run.start < lines.end) {
+        let run = run.start.max(lines.start)..run.end.min(lines.end);
+        runs.push((at..run.start, false));
+        at = run.end;
+        runs.push((run, true));
+    }
+    runs.push((at..lines.end, false));
+    runs.retain(|(run, _)| !run.is_empty());
+    runs
 }
 
 /// Where the lines of `uses` have the name, as a word of its own.

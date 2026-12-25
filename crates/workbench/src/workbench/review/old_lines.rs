@@ -10,7 +10,7 @@ use gpui::{
 };
 use retrowork_platform::SourceStyle;
 
-use super::*;
+use super::{dressing::Look, *};
 
 /// An old text, ready to be painted line by line in the colours of its language.
 pub(super) struct OldSource {
@@ -83,12 +83,11 @@ const NUMBER_MARGIN: f32 = 24.;
 
 /// Paints lines of `source` over the editor `input`: each of `rows` is a
 /// zero-based line and the distance of its row from the top of the editor.
-/// `words` are the changed bytes, marked with `mark`.
+/// `look` tells which bytes and lines are marked, and how.
 pub(super) fn old_lines(
     source: Rc<OldSource>,
     rows: Vec<(usize, f64)>,
-    words: Vec<Range<usize>>,
-    mark: Hsla,
+    look: Look,
     row_height: Pixels,
     style: &SourceStyle,
     input: Entity<EditorState>,
@@ -122,6 +121,19 @@ pub(super) fn old_lines(
             let gutter_end = view.left() + origin;
             for (line, down) in rows {
                 let top = bounds.top() + px(down as f32);
+                let moved = look.moved.iter().any(|lines| lines.contains(&line));
+                let color = if moved {
+                    look.colors.moved
+                } else {
+                    look.colors.line
+                };
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(bounds.left(), top),
+                        size(bounds.size.width, row_height),
+                    ),
+                    color,
+                ));
                 let number = SharedString::from((line + 1).to_string());
                 let number_run = TextRun {
                     len: number.len(),
@@ -140,14 +152,14 @@ pub(super) fn old_lines(
                 );
                 window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
                     let bytes = source.line(line);
-                    for word in &words {
+                    for word in &look.words {
                         let word = word.start.max(bytes.start)..word.end.min(bytes.end);
                         if word.start < word.end {
                             let from = drawn.x_for_index(word.start - bytes.start);
                             let to = drawn.x_for_index(word.end - bytes.start);
                             window.paint_quad(fill(
                                 Bounds::new(point(left + from, top), size(to - from, row_height)),
-                                mark,
+                                look.colors.word,
                             ));
                         }
                     }

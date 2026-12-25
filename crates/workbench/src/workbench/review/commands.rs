@@ -3,11 +3,13 @@
 
 use gpui::component::input::{EditorState, RopeExt as _};
 use retrowork_platform::{
-    changes::{LineChange, Staged, undo_changes},
+    changes::{LineChange, Staged, line_after, undo_changes},
     review::{Boxes, FileChange, ReviewCommand},
 };
 
 use super::*;
+
+const NO_OTHER_PLACE: &str = "The code at the caret is in no other place of the review";
 
 /// The lines that are selected in `state`, or that of the caret. A line that
 /// the selection only ends before is not selected.
@@ -64,10 +66,8 @@ impl ReviewView {
                 file.stops()
             }
         };
-        let goal = |index: usize, stop: &Range<usize>| Goal {
-            file: self.order[index].clone(),
-            line: Some(stop.start),
-            shown: false,
+        let goal = |index: usize, stop: &Range<usize>| {
+            Goal::new(self.order[index].clone(), Some(stop.start))
         };
         let (current, line) = self.current()?;
         let line = line.unwrap_or(0);
@@ -131,11 +131,7 @@ impl ReviewView {
         }
         let here = (current, lines.map(|lines| lines.start));
         let (index, line) = (places.iter().find(|place| **place > here)).or(places.first())?;
-        Some(Goal {
-            file: self.order[*index].clone(),
-            line: *line,
-            shown: false,
-        })
+        Some(Goal::new(self.order[*index].clone(), *line))
     }
 
     /// The file at the top of the window.
@@ -181,12 +177,12 @@ impl ReviewView {
                 .and_then(FileView::first_change)
                 .map_or(0, |change| change.new.start),
             file,
+            old: None,
         });
         if self.goal.is_none() {
             self.goal = next.map(|file| Goal {
-                file,
-                line: None,
                 shown: !seen,
+                ..Goal::new(file, None)
             });
         }
     }
@@ -200,11 +196,7 @@ impl ReviewView {
             _ if forward => current + 1,
             _ => current + count - 1,
         };
-        Some(Goal {
-            file: self.order[next % count].clone(),
-            line: None,
-            shown: false,
-        })
+        Some(Goal::new(self.order[next % count].clone(), None))
     }
 }
 
@@ -266,6 +258,18 @@ impl Workbench {
                 let goal = review.neighbor_file(command == ReviewCommand::NextFile);
                 review.goal = goal;
             }
+            ReviewCommand::OtherPlace => {
+                let old = review.spot.as_ref().and_then(|spot| spot.old);
+                let here = review.spot().and_then(|(index, line)| {
+                    let (part, nth, came) =
+                        review.files[&review.order[index]].moved_at(line, old)?;
+                    Some((part.clone(), nth, came))
+                });
+                match here {
+                    Some((part, nth, came)) => self.go_to_other_place(key, &part, nth, came),
+                    None => self.platform.shell_mut().set_status(NO_OTHER_PLACE),
+                }
+            }
             ReviewCommand::ToggleFile => {
                 let Some((index, line)) = review.spot() else {
                     return;
@@ -274,11 +278,7 @@ impl Workbench {
                 let file = review.files.get_mut(&id).expect("every file has a view");
                 if file.collapsed {
                     // Going to a line opens its file.
-                    review.goal = Some(Goal {
-                        file: id,
-                        line: Some(line),
-                        shown: false,
-                    });
+                    review.goal = Some(Goal::new(id, Some(line)));
                 } else {
                     file.collapsed = true;
                 }
@@ -320,6 +320,45 @@ impl Workbench {
             }
         }
         cx.notify();
+    }
+
+    /// Goes to where line `nth` of the code `part` was if it `came` from there,
+    /// or to where it is now.
+    pub(super) fn go_to_other_place(
+        &mut self,
+        key: ReviewKey,
+        part: &MovedPart,
+        nth: usize,
+        came: bool,
+    ) {
+        let Some(review) = self.reviews.get_mut(&key) else {
+            return;
+        };
+        let other = part.lines[nth].other;
+        let there = (part.file.as_ref()).and_then(|id| Some((id, review.files.get(id)?)));
+        let Some((id, file)) = there else {
+            (self.platform.shell_mut())
+                .set_status(format!("You reviewed {}, so it is hidden", part.path));
+            return;
+        };
+        let changes = &file.layout.changes;
+        let (old, line) = if !came {
+            (None, file.line_now(other))
+        } else if file.panes == Panes::Old {
+            // The text of a deleted file is there itself.
+            (None, Some(other))
+        } else if let Some(change) = changes.iter().find(|change| change.old.contains(&other)) {
+            // Code that is gone stands beside the line that comes after it now.
+            (Some(other), Some(change.new.start))
+        } else {
+            (None, line_after(changes, other))
+        };
+        if line.is_some() {
+            let goal = Goal::new(id.clone(), line);
+            review.goal = Some(Goal { old, ..goal });
+        } else {
+            self.platform.shell_mut().set_status(NO_OTHER_PLACE);
+        }
     }
 
     /// The file with the caret, and the lines of its working text to act on:

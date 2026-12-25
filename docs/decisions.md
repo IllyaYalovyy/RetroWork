@@ -131,6 +131,11 @@ existing tree, status item, gutter and inbox contributions. The worker receives
 a Ropey snapshot from the editing session and converts it to text off the UI
 thread.
 
+Neither gix nor the diff library finds code that moved, which `git diff
+--color-moved` does for whole lines of its output. The review needs the places on
+both sides and the words that were edited on the way, so it has a search of its
+own over the changes that the diff library finds.
+
 Git is a runtime and test prerequisite. Fixture setup uses the installed CLI to create
 commits, linked worktrees and conflicts independently of the reader being
 tested. The standard prerequisite script reports a missing executable.

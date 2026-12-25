@@ -624,6 +624,7 @@ fn register_review_commands(cx: &mut ActivationContext<'_>) -> Result<(), Activa
             ReviewCommand::PreviousFile => "ctrl-alt-pageup",
             ReviewCommand::RevertChange => "ctrl-alt-r",
             ReviewCommand::StageChange => "ctrl-alt-a",
+            ReviewCommand::OtherPlace => "ctrl-alt-shift-m",
             ReviewCommand::ToggleFile => "ctrl-alt-x",
             ReviewCommand::ToggleSides
             | ReviewCommand::ToggleUnchanged

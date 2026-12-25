@@ -227,7 +227,7 @@ impl ProjectProvider for Tests {
                 count: 0,
                 covered: 0,
             };
-            let files = ["core/lib.txt", "other.txt"].map(|name| {
+            let files = ["core/lib.txt", "core/other.txt"].map(|name| {
                 let path = root.join(name);
                 let text = fs::read_to_string(&path).unwrap();
                 let lines = (1..).zip(text.lines()).filter_map(|(at, line)| {
@@ -350,6 +350,93 @@ fn changes_are_edited_staged_and_undone_in_the_review(cx: &mut TestAppContext) {
     ui.press("ctrl-z").unwrap();
     ui.expect_text("doc.review.place", "2 of 4 changes")
         .unwrap();
+}
+
+#[gpui::test]
+fn code_that_moved_leads_to_its_other_place(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().canonicalize().unwrap();
+    let write = |file: &str, text: &str| fs::write(root.join(file), text).unwrap();
+    let function = "\
+/// Reads a number that may have spaces around it.
+fn parse(text: &str) -> Option<u32> {
+    let number = text.trim();
+    number.parse().ok()
+}
+";
+    let numbered = |lines: std::ops::RangeInclusive<u32>, what: &str| -> String {
+        lines.map(|line| format!("// {what} {line}\n")).collect()
+    };
+    let lines = numbered(1..=80, "line");
+    // More than a window shows.
+    let notes = numbered(1..=95, "note number");
+    write("a.txt", &format!("{lines}{function}{notes}"));
+    git(
+        &root,
+        &[
+            &["init", "-b", "main"],
+            &["add", "."],
+            &["commit", "-m", "Base"],
+        ],
+    );
+    write("a.txt", &lines);
+    let edited = function.replace("trim()", "trim_start()");
+    write("b.txt", &format!("{lines}{edited}{notes}"));
+    let mut driver = open_review(cx, &root);
+    let mut ui = Ui::new(&mut driver);
+
+    // What is only in another place now is told apart from what is new.
+    ui.expect_text("doc.review.summary", "2 files, +180 −100, 100 moved")
+        .unwrap();
+    let gone = "doc.review.a.txt.gone.81";
+    ui.expect_text(gone, "Moved to b.txt:81").unwrap();
+    ui.click(gone).unwrap();
+    ui.expect_focused("doc.review.b.txt.source").unwrap();
+    ui.expect_text("status.position", "Ln 81, Col 1").unwrap();
+    ui.expect_text("doc.review.b.txt.came.81", "Moved from a.txt:81")
+        .unwrap();
+
+    // The keyboard goes from a line to its other place and back. What is gone
+    // is in view there, and the caret comes after it.
+    ui.press_repeatedly("down", 2).unwrap();
+    for is_split in [true, true, false] {
+        ui.press("ctrl-alt-shift-m").unwrap();
+        ui.expect_focused("doc.review.a.txt.source").unwrap();
+        ui.expect_text("status.position", "Ln 81, Col 1").unwrap();
+        ui.visible(gone).unwrap();
+        if !is_split {
+            ui.click("doc.review.sides").unwrap();
+            ui.visible(gone).unwrap();
+        }
+        ui.press("ctrl-alt-shift-m").unwrap();
+        ui.expect_focused("doc.review.b.txt.source").unwrap();
+        ui.expect_text("status.position", "Ln 83, Col 5").unwrap();
+    }
+
+    // A line that the user edits is new.
+    ui.type_text("// ").unwrap();
+    ui.expect_text("doc.review.summary", "2 files, +180 −100, 99 moved")
+        .unwrap();
+    ui.press("ctrl-alt-pageup").unwrap();
+    ui.press("ctrl-home").unwrap();
+    ui.press("ctrl-alt-shift-m").unwrap();
+    ui.expect_text(
+        "status.message",
+        "The code at the caret is in no other place of the review",
+    )
+    .unwrap();
+
+    // Lines that were typed above it and are not saved count as well.
+    ui.press("ctrl-alt-pagedown").unwrap();
+    ui.expect_focused("doc.review.b.txt.source").unwrap();
+    ui.press("ctrl-home").unwrap();
+    ui.press_repeatedly("enter", 3).unwrap();
+    ui.press("ctrl-alt-pageup").unwrap();
+    ui.expect_focused("doc.review.a.txt.source").unwrap();
+    ui.press("ctrl-end").unwrap();
+    ui.press("ctrl-alt-shift-m").unwrap();
+    ui.expect_focused("doc.review.b.txt.source").unwrap();
+    ui.expect_text("status.position", "Ln 84, Col 1").unwrap();
 }
 
 #[gpui::test]
@@ -501,7 +588,7 @@ fn changes_that_no_test_runs_are_found_in_the_review(cx: &mut TestAppContext) {
     // The folder gets a project file when it is opened.
     write(".gitignore", ".retrowork/\n");
     write("core/lib.txt", "start\nmissed before\nend\n");
-    write("other.txt", "other\n");
+    write("core/other.txt", "other\n");
     git(
         &root,
         &[
@@ -514,11 +601,11 @@ fn changes_that_no_test_runs_are_found_in_the_review(cx: &mut TestAppContext) {
         "core/lib.txt",
         "start\ntested\nmissed 1\nmissed 2\nmissed before\nend\nmissed 3\n",
     );
-    write("other.txt", "other\nmissed 4\n");
+    write("core/other.txt", "other\nmissed 4\n");
     let mut driver = open_review(cx, &root);
     let mut ui = Ui::new(&mut driver);
     let lib = |rest: &str| format!("doc.review.core/lib.txt{rest}");
-    let other = "doc.review.other.txt.source";
+    let other = "doc.review.core/other.txt.source";
     ui.expect_text("doc.review.summary", "2 files, +5 −0")
         .unwrap();
     ui.expect_absent("doc.review.test").unwrap();

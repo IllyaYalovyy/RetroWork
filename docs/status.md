@@ -92,7 +92,9 @@ to closed files, but the marks of such a file are right when it is opened.
   changed words of a line are marked, unchanged lines are folded away and open
   on request, and the marks beside the scrollbar show where changes are. An
   edit that three or more changes repeat, such as a new name, is shown once
-  with their number. The rows for the others tell what they do. Packages come
+  with their number. The rows for the others tell what they do. Code that only
+  went to another place, also in another file, has colours of its own and a link
+  to the other place, and what was edited on the way is marked. Packages come
   before those that are built with them, and tests and documents after the code.
 - Each change has a check box that stages or unstages it, together with its
   hidden repetitions, and a button that undoes it. Keys do the same for the

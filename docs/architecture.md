@@ -192,6 +192,17 @@ layout may hide all but the first one, together with the unchanged lines around
 them. A change that was visible stays so, which means that nothing disappears
 while the user types.
 
+`moves` finds code that changes took from one place to another. It looks for
+runs of changed lines that are equal apart from the blank space around them, in
+the texts on disk of all files. Runs with a few other lines between them are one
+move, and the words that differ there are marked. Such code has at least two
+lines and 50 letters or digits, since shorter code is often equal by chance:
+most of what was found below that in 1,500 commits of ripgrep had not moved.
+Changes that are hidden because the user reviewed them take part in the search:
+code does not turn into new code when the place that it left is reviewed. The
+workbench looks again when a file on disk changes, and follows the lines through
+unsaved edits.
+
 A review can show uses beside the changes. The language plugin finds them and
 sends `ReviewEvent::ShowUses` to the review in front, so neither plugin depends
 on the other. It asks the server for the symbol around the caret, then for the

@@ -337,11 +337,20 @@ impl Workbench {
             .filter(|file| review.files[&file.id].change() != FileChange::Unchanged);
         let count = model.progress.map_or(changed.count(), |(_, count)| count);
         let files = match model.progress {
+            _ if model.is_reading => "Reading the changes…".to_owned(),
             Some((done, _)) => format!("{done} of {} reviewed", counted(count, "file")),
             None => counted(count, "file"),
         };
-        let summary = format!("{files}, +{} −{}", total.0, total.1);
         let narrow = drawn.width < NARROW;
+        let parts = review.files.values().flat_map(|file| &file.moved_now.came);
+        let moved = match parts.map(|part| part.lines.len()).sum::<usize>() {
+            0 => None,
+            lines => Some(format!("{lines} moved")),
+        };
+        let mut summary = format!("{files}, +{} −{}", total.0, total.1);
+        if let Some(moved) = &moved {
+            summary = format!("{summary}, {moved}");
+        }
         let place = review.place();
         let position = place.map(|(change, count)| match change {
             Some(change) if narrow => format!("{change}/{count}"),
@@ -370,6 +379,7 @@ impl Workbench {
                     .gap_2()
                     .child(files)
                     .child(counts(total))
+                    .children(moved.filter(|_| !narrow))
                     .child(
                         Probe::new(format!("{}.summary", drawn.prefix), Role::Text, summary)
                             .element(&self.frame),
@@ -561,6 +571,8 @@ impl Workbench {
             .dropdown_caret(true)
             .disabled(bases.len() < 2)
             .dropdown_menu(move |menu, _, _| {
+                // A name, a description and the space around them.
+                let menu = menu.max_w(px(2. * MAX_BASE + 60.));
                 (bases.iter().enumerate()).fold(menu, |menu, (index, choice)| {
                     let item = format!("{control}.{}", choice.id);
                     let (label, frame) = (choice.label.clone(), Rc::clone(&frame));
@@ -895,7 +907,6 @@ impl Workbench {
             if bottom <= 0. || top >= slice.height {
                 continue;
             }
-            let (old, new) = state.side_lines(number);
             let band = |top: f64, bottom: f64| {
                 div()
                     .absolute()
@@ -904,23 +915,41 @@ impl Workbench {
                     .top(px(top as f32))
                     .h(px((bottom - top) as f32))
             };
-            if state.panes == Panes::Both {
-                let color = |lines: usize, side: SideColors| {
-                    if lines == 0 { side.blank } else { side.line }
-                };
-                children.push(
-                    band(top, bottom)
-                        .bg(linear_gradient(
-                            90.,
-                            linear_color_stop(color(old, removed), 0.),
-                            linear_color_stop(color(new, added), 1.),
-                        ))
-                        .into_any_element(),
-                );
-            } else {
-                let split = top + old as f64 * row;
-                children.push(band(top, split).bg(removed.line).into_any_element());
-                children.push(band(split, bottom).bg(added.line).into_any_element());
+            let is_split = state.panes == Panes::Both;
+            let mut end = top;
+            for (side, runs) in state.side_runs(number).into_iter().enumerate() {
+                let colors = [removed, added][side];
+                let mut runs: Vec<_> = (runs.into_iter())
+                    .map(|(lines, moved)| {
+                        let color = if moved { colors.moved } else { colors.line };
+                        (lines.len() as f64 * row, color)
+                    })
+                    .collect();
+                if is_split {
+                    // Both sides start at the same row.
+                    end = top;
+                    let tall: f64 = runs.iter().map(|(tall, _)| tall).sum();
+                    runs.push((bottom - top - tall, colors.blank));
+                }
+                for (tall, color) in runs {
+                    let start = end;
+                    end += tall;
+                    if tall <= 0. || end <= 0. || start >= slice.height {
+                        continue;
+                    }
+                    // Beside each other, one side fades into the other.
+                    let (left, right) = match (is_split, side) {
+                        (false, _) => (color, color),
+                        (true, 0) => (color, color.opacity(0.)),
+                        (true, _) => (color.opacity(0.), color),
+                    };
+                    let color = linear_gradient(
+                        90.,
+                        linear_color_stop(left, 0.),
+                        linear_color_stop(right, 1.),
+                    );
+                    children.push(band(start, end).bg(color).into_any_element());
+                }
             }
             // Only a change to an existing text can be handled by itself.
             if file.base.is_none() || file.working.is_none() {
@@ -954,7 +983,7 @@ impl Workbench {
                 div()
                     .absolute()
                     .left_0()
-                    .w_full()
+                    .w(px(drawn.strip - drawn.moved))
                     .top(px(at as f32))
                     .h(drawn.row_height)
                     .flex()
@@ -969,23 +998,72 @@ impl Workbench {
                         let column = div().w(px(TRIED - 4.)).flex().justify_center();
                         controls.child(column.children(tried))
                     })
-                    .when(drawn.strip > STRIP + drawn.tried, |controls| {
-                        // The controls of all changes stay in one column.
-                        let hidden = state.stands_for.get(&number);
-                        controls.child(
-                            div()
-                                .relative()
-                                .w(px(REPEATS - 4.))
-                                .text_size(px(11.))
-                                .text_color(text_muted())
-                                .children(hidden.map(|hidden| {
-                                    let times = format!("×{}", hidden.len() + 1);
-                                    let probe =
-                                        Probe::new(format!("{id}.times"), Role::Text, &times);
-                                    div().child(times).child(probe.element(&self.frame))
-                                })),
-                        )
-                    })
+                    .when(
+                        drawn.strip > STRIP + drawn.tried + drawn.moved,
+                        |controls| {
+                            // The controls of all changes stay in one column.
+                            let hidden = state.stands_for.get(&number);
+                            controls.child(
+                                div()
+                                    .relative()
+                                    .w(px(REPEATS - 4.))
+                                    .text_size(px(11.))
+                                    .text_color(text_muted())
+                                    .children(hidden.map(|hidden| {
+                                        let times = format!("×{}", hidden.len() + 1);
+                                        let probe =
+                                            Probe::new(format!("{id}.times"), Role::Text, &times);
+                                        div().child(times).child(probe.element(&self.frame))
+                                    })),
+                            )
+                        },
+                    )
+                    .into_any_element(),
+            );
+        }
+        for (part, rows, came) in state.moved_parts() {
+            let top = rows.start as f64 * row - slice.above;
+            let bottom = rows.end as f64 * row - slice.above;
+            if bottom <= 0. || top >= slice.height {
+                continue;
+            }
+            let (name, way, icon) = if came {
+                ("came", "from", IconName::ArrowDownLeft)
+            } else {
+                ("gone", "to", IconName::ArrowUpRight)
+            };
+            // The button stays in view, and leads to the line beside it.
+            let top = top.max(0.).min(bottom - row);
+            let beside = ((top + slice.above) / row).round() as usize;
+            let is_beside = |moved| {
+                state
+                    .moved_row(moved, came)
+                    .is_some_and(|row| row >= beside)
+            };
+            let nth = part.lines.iter().position(is_beside).unwrap_or_default();
+            let other = part.lines[nth].other + 1;
+            let tip = match &part.file {
+                Some(_) if part.path == file.path => format!("Moved {way} line {other}"),
+                Some(_) => format!("Moved {way} {}:{other}", part.path),
+                None => format!("Moved {way} {}, which you reviewed", part.path),
+            };
+            let first = part.lines[0].line + 1;
+            let id = format!("{}.{}.{name}.{first}", drawn.prefix, file.path);
+            let to = part.clone();
+            let button = self.icon_button(id, icon, tip, cx, move |this, _, _| {
+                this.go_to_other_place(key, &to, nth, came);
+            });
+            // In one column, the two sides are never on the same row.
+            let left = if came { MOVED } else { drawn.moved };
+            children.push(
+                div()
+                    .absolute()
+                    .left(px(drawn.strip - left))
+                    .top(px(top as f32))
+                    .h(drawn.row_height)
+                    .flex()
+                    .items_center()
+                    .child(button)
                     .into_any_element(),
             );
         }

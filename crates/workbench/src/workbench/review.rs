@@ -30,7 +30,7 @@ use retrowork_platform::{
     DocumentId, GroupId, SourceLanguages, SourceModel, SourceStyle,
     changes::Sides,
     document_session::DocumentSession,
-    review::{ReviewEvent, ReviewFile, ReviewModel},
+    review::{MovedCode, MovedPart, ReviewEvent, ReviewFile, ReviewModel},
 };
 
 use super::{
@@ -40,7 +40,7 @@ use super::{
     *,
 };
 pub(super) use dressing::Dressing;
-use dressing::{SideColors, without_fold_arrows};
+use dressing::{Look, SideColors, without_fold_arrows};
 use file::{ChangeId, FileView, OldText, Panes};
 use old_lines::{OldSource, old_lines};
 use stack::{GAP, HEADER, Section, Slice, StackScroll, in_window, stack};
@@ -54,6 +54,8 @@ const STRIP: f32 = 48.;
 const REPEATS: f32 = 30.;
 /// How much wider it is when it has to tell what the tests say without a change.
 const TRIED: f32 = 20.;
+/// Width of the part of it that leads to the other place of code that moved.
+const MOVED: f32 = 22.;
 /// How many changes have to make the same edit until only one is shown.
 const MIN_REPEATS: usize = 3;
 /// Width of the scrollbar and the marks of the changes beside it.
@@ -75,6 +77,10 @@ pub(super) struct ReviewView {
     /// The files of the last frame, in their order, and where they were.
     order: Vec<String>,
     sections: Vec<Section>,
+    /// The commit whose changes the last frame showed, if it was only one.
+    commit: Option<String>,
+    /// The files among which code that moved was looked for.
+    searched: Vec<Arc<ReviewFile>>,
     row_height: f64,
     /// How the user chose to show the texts. Without a choice the width decides.
     sides: Option<Sides>,
@@ -95,6 +101,8 @@ pub(super) struct ReviewView {
 struct Spot {
     file: String,
     line: usize,
+    /// The line of the older text beside it that the user went to.
+    old: Option<usize>,
 }
 
 /// A place that the user asked to go to. The caret follows as soon as the
@@ -103,8 +111,21 @@ struct Goal {
     file: String,
     /// The line to go to, or the first change of the file.
     line: Option<usize>,
+    /// The line of the older text beside it to bring into view.
+    old: Option<usize>,
     /// Whether the review was scrolled there.
     shown: bool,
+}
+
+impl Goal {
+    fn new(file: String, line: Option<usize>) -> Self {
+        Self {
+            file,
+            line,
+            old: None,
+            shown: false,
+        }
+    }
 }
 
 /// What is at the top of the window, to keep it there when heights change.
@@ -153,6 +174,9 @@ struct Drawn<'a> {
     /// Width of its part that tells what the tests say without a change, or
     /// zero if nothing is known of that.
     tried: f32,
+    /// Width of its part that leads to the other place of code that moved, or
+    /// zero if none did.
+    moved: f32,
 }
 
 impl ReviewView {
@@ -172,6 +196,8 @@ impl ReviewView {
             files: HashMap::new(),
             order: Vec::new(),
             sections: Vec::new(),
+            commit: None,
+            searched: Vec::new(),
             row_height: 1.,
             sides: None,
             unchanged: false,
@@ -202,6 +228,21 @@ impl ReviewView {
         for (id, repeats) in self.order.iter().zip(repeats) {
             if let Some(file) = self.files.get_mut(id) {
                 file.set_repeats(repeats);
+            }
+        }
+    }
+
+    /// Finds the code that changes only took to another place, by the texts on
+    /// disk, unless it was looked for in the same ones.
+    fn find_moved(&mut self, model: &ReviewModel) {
+        let files = model.files.iter().chain(&model.reviewed);
+        if self.searched.iter().eq(files.clone()) {
+            return;
+        }
+        self.searched = files.cloned().collect();
+        for (file, moved) in model.files.iter().zip(model.moved_code()) {
+            if let Some(file) = self.files.get_mut(&file.id) {
+                file.set_moved(moved);
             }
         }
     }
@@ -327,6 +368,7 @@ impl Workbench {
             width: (review.scroll.width() - SCROLLBAR).max(0.),
             strip: STRIP,
             tried: 0.,
+            moved: 0.,
         };
         let active = self.active_review_file(&drawn);
         self.follow_editors(&drawn, active, review, window, cx);
@@ -341,6 +383,13 @@ impl Workbench {
         if (review.files.values()).any(|file| file.tried.iter().any(Option::is_some)) {
             drawn.tried = TRIED;
             drawn.strip += TRIED;
+        }
+        if (review.files.values()).any(|file| file.moved_now != MovedCode::default()) {
+            drawn.moved = match review.sides() {
+                Sides::Split => 2. * MOVED,
+                Sides::Unified => MOVED,
+            };
+            drawn.strip += drawn.moved;
         }
         self.pursue_goal(&drawn, review, window, cx);
         let active = self.active_review_file(&drawn);
@@ -564,15 +613,24 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         let model = drawn.model;
+        let commit = (model.steps.as_ref()).and_then(|_| model.bases.get(model.base));
+        let commit = commit.map(|commit| commit.id.clone());
+        if review.commit != commit {
+            review.commit = commit;
+            // The user reads another commit from its start. A review that was
+            // just opened still has to go to the place it was opened for.
+            if !review.order.is_empty() {
+                review.files.clear();
+                review.searched.clear();
+                (review.spot, review.goal) = (None, None);
+                review.scroll.set_top(0.);
+            }
+        }
         if let Some(place) = &model.reveal
             && review.revealed != Some(place.number)
         {
             review.revealed = Some(place.number);
-            review.goal = Some(Goal {
-                file: place.file.clone(),
-                line: place.line,
-                shown: false,
-            });
+            review.goal = Some(Goal::new(place.file.clone(), place.line));
         }
         let anchor = review.anchor();
         let sides = review.sides();
@@ -591,6 +649,7 @@ impl Workbench {
         let before = std::mem::take(&mut review.order);
         review.order = model.files.iter().map(|file| file.id.clone()).collect();
         review.files.retain(|id, _| review.order.contains(id));
+        review.find_moved(model);
         regroup |= review.order != before;
         if regroup {
             review.find_repeats();
@@ -623,6 +682,7 @@ impl Workbench {
             review.spot = Some(Spot {
                 file: file.id.clone(),
                 line,
+                old: None,
             });
             if let Some(state) = review.files.get_mut(&file.id) {
                 state.collapsed = false;
@@ -679,11 +739,7 @@ impl Workbench {
             let first = (drawn.model.files.iter())
                 .find(|file| !review.files[&file.id].layout.changes.is_empty())
                 .or(drawn.model.files.first());
-            review.goal = first.map(|file| Goal {
-                file: file.id.clone(),
-                line: None,
-                shown: false,
-            });
+            review.goal = first.map(|file| Goal::new(file.id.clone(), None));
         }
         let Some(mut goal) = review.goal.take() else {
             if review.order.is_empty() {
@@ -709,11 +765,19 @@ impl Workbench {
         let line = (goal.line).unwrap_or_else(|| first.map_or(0, |change| change.new.start));
         if !goal.shown {
             goal.shown = true;
-            let rows = file.rows_of_line(line);
+            let half = review.scroll.height() / review.row_height / 2.;
+            let rows = match goal.old {
+                Some(old) => {
+                    let row = file.layout.row_of_old(old).0;
+                    row..row + 1
+                }
+                None => file.rows_of_line(line, half as usize),
+            };
             let rows = review.rows_at(index, rows);
             review.spot = Some(Spot {
                 file: goal.file.clone(),
                 line,
+                old: goal.old,
             });
             let header = review.sections[index].top;
             if goal.line.is_none() && rows.start <= header + review.scroll.height() / 2. {
@@ -748,6 +812,12 @@ impl Workbench {
                 });
                 let state = input.read(cx);
                 review.caret = Some((view.document, state.selected_range(), state.cursor()));
+                // The review shows the place already. An old line can be out of
+                // sight of the caret, which the editor must not scroll to then.
+                let editor = self.source_editors.get_mut(&view.document);
+                if let Some(dressing) = editor.and_then(|editor| editor.dressing.as_mut()) {
+                    dressing.park();
+                }
                 Some(view.document)
             }
             (Working::Waiting, Panes::Both | Panes::Working) if !nowhere => {
@@ -949,6 +1019,7 @@ impl Workbench {
         }
         let (removed, added) = side_colors(cx);
         let (old_look, new_look) = state.looks(file, (removed, added));
+        let painted = (state.panes == Panes::Working).then(|| old_look.clone());
         let skipped = |side: &retrowork_platform::changes::SideLayout| {
             side.skipped as f64 * f64::from(f32::from(row_height))
         };
@@ -1030,15 +1101,11 @@ impl Workbench {
                     .h_full()
                     .child(without_fold_arrows(&input))
                     .child(area)
-                    .children(
-                        (state.panes == Panes::Working && slice.is_some())
-                            .then(|| {
-                                self.painted_old_lines(
-                                    file, state, input, above, height, style, row_height, cx,
-                                )
-                            })
-                            .flatten(),
-                    )
+                    .children(painted.filter(|_| slice.is_some()).and_then(|look| {
+                        self.painted_old_lines(
+                            file, state, look, input, above, height, style, row_height,
+                        )
+                    }))
                     .into_any_element(),
             );
         }
@@ -1049,19 +1116,19 @@ impl Workbench {
         body.children(children).into_any_element()
     }
 
-    /// The old lines of the changes in view, for the blank rows that the
-    /// working editor has for them.
+    /// The old lines of the changes in view, which are to look like `look`, for
+    /// the blank rows that the working editor has for them.
     #[allow(clippy::too_many_arguments)]
     fn painted_old_lines(
         &self,
         file: &ReviewFile,
         state: &mut FileView,
+        look: Look,
         input: Entity<gpui::component::input::EditorState>,
         above: f64,
         height: f32,
         style: &SourceStyle,
         row_height: Pixels,
-        cx: &App,
     ) -> Option<AnyElement> {
         let base = file.base.as_ref()?;
         let rows = f64::from(f32::from(row_height));
@@ -1077,13 +1144,8 @@ impl Workbench {
             let source = OldSource::new(base, language.map(|language| language.name));
             state.painted = Some(Rc::new(source));
         }
-        let (removed, _) = side_colors(cx);
-        let words = state.old_words();
         let source = state.painted.clone()?;
-        Some(
-            old_lines(source, lines, words, removed.word, row_height, style, input)
-                .into_any_element(),
-        )
+        Some(old_lines(source, lines, look, row_height, style, input).into_any_element())
     }
 }
 
@@ -1121,22 +1183,24 @@ impl Panels {
     }
 }
 
-/// The colours of removed and of added lines.
+/// The colours of removed and of added lines. Those that moved have others, as
+/// Git shows them, too.
 fn side_colors(cx: &App) -> (SideColors, SideColors) {
     let (removed, added, line, word) = if cx.theme().mode == ThemeMode::Dark {
         (0xf85149, 0x2ea043, 0.16, 0.42)
     } else {
         (0xff6b62, 0x2da44e, 0.16, 0.36)
     };
-    let side = |color: u32| {
+    let side = |color: u32, moved: u32| {
         let color = gpui::Hsla::from(gpui::rgb(color));
         SideColors {
             line: color.opacity(line),
             word: color.opacity(word),
+            moved: gpui::Hsla::from(gpui::rgb(moved)).opacity(line),
             blank: gpui::Hsla::from(text_muted()).opacity(0.10),
         }
     };
-    (side(removed), side(added))
+    (side(removed, 0xa371f7), side(added, 0x2f9fd0))
 }
 
 /// The files that are in view, or nearly, and whose documents are still to be

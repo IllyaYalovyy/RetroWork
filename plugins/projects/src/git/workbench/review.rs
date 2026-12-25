@@ -297,6 +297,10 @@ impl State {
         model.progress = Some((changed.filter(|file| !left(file)).count(), count));
         let used = |id: &str| self.uses.as_ref().is_some_and(|uses| uses.are_in(id));
         model.files = if self.hides_reviewed {
+            model.reviewed = (files.iter())
+                .filter(|compared| compared.file.state != Staged::No)
+                .map(|compared| Arc::clone(&compared.file))
+                .collect();
             (files.iter())
                 .filter(|compared| left(&compared.file) || used(&compared.file.id))
                 .map(|compared| Arc::clone(&compared.open))
@@ -1856,6 +1860,9 @@ mod tests {
         review.send(check(None));
         review.wait_until_saved("list.txt", &more);
         review.wait(|model| paths(model) == ["note.txt"]);
+        let reviewed = review.model().reviewed.clone();
+        assert_eq!(reviewed.len(), 1, "known although it is not shown");
+        assert_eq!(reviewed[0].checked.as_deref(), Some(more.as_str()));
 
         // What another program changes is all that shows of a reviewed file.
         fs::write(review.root.join("list.txt"), format!("0\n{more}")).unwrap();

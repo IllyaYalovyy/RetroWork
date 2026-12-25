@@ -11,7 +11,9 @@ use std::{ops::Range, path::PathBuf, sync::Arc};
 
 use crate::{
     CommandId, SourceStyle, ViewEvent,
-    changes::{LineChange, Staged, line_after, line_changes, unchanged_line},
+    changes::{
+        ChangedText, LineChange, MovedLine, Staged, line_after, line_changes, moves, unchanged_line,
+    },
 };
 
 /// What happened to a file since the text it is compared with.
@@ -267,6 +269,53 @@ impl FileUses {
     }
 }
 
+/// The code of a file that is in another place of the review as well.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MovedCode {
+    /// What went to another place, in the text that the file is compared with.
+    pub gone: Vec<MovedPart>,
+    /// What came from another place, in the text on disk.
+    pub came: Vec<MovedPart>,
+}
+
+impl MovedCode {
+    /// The same code after `changes` of the text on disk. A line that was
+    /// edited is no longer among what came from another place.
+    pub fn after(&self, changes: &[LineChange]) -> Self {
+        let came = self.came.iter().filter_map(|part| {
+            let lines: Vec<_> = (part.lines.iter())
+                .filter_map(|moved| {
+                    let line = unchanged_line(changes, moved.line)?;
+                    let moved = moved.clone();
+                    Some(MovedLine { line, ..moved })
+                })
+                .collect();
+            (!lines.is_empty()).then(|| MovedPart {
+                lines,
+                ..part.clone()
+            })
+        });
+        Self {
+            gone: self.gone.clone(),
+            came: came.collect(),
+        }
+    }
+}
+
+/// Lines that moved together.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MovedPart {
+    /// The lines, in their order.
+    pub lines: Vec<MovedLine>,
+    /// The file that has the other place, below the root of the review. The
+    /// lines there are of the working text if the code went there, and of the
+    /// older one if it came from there.
+    pub path: String,
+    /// The id of that file, or `None` if the review does not show it, because
+    /// the user has reviewed it.
+    pub file: Option<String>,
+}
+
 /// A line of a file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileLine {
@@ -362,7 +411,7 @@ pub struct ReviewModel {
     /// The texts that the files can be compared with, and other choices that
     /// lead to one.
     pub bases: Vec<ReviewBase>,
-    /// The position in `bases` of the chosen one.
+    /// The position in `bases` of the one that the files are compared with.
     pub base: usize,
     /// Whether the changes since another text are being read, which the files
     /// will show instead.
@@ -376,6 +425,9 @@ pub struct ReviewModel {
     pub progress: Option<(usize, usize)>,
     /// Whether the files only show what is left to review.
     pub hides_reviewed: bool,
+    /// The files with changes that are not shown because the user reviewed
+    /// them. These are the ones that are checked.
+    pub reviewed: Vec<Arc<ReviewFile>>,
     /// The uses that the files show beside their changes.
     pub uses: Option<ShownUses>,
     /// How to test the changes, if the project has tests.
@@ -388,6 +440,44 @@ pub struct ReviewModel {
     pub reveal: Option<ReviewPlace>,
     /// The font and the indentation while no file is open.
     pub style: SourceStyle,
+}
+
+impl ReviewModel {
+    /// Finds the code of each file that only went to another place.
+    pub fn moved_code(&self) -> Vec<MovedCode> {
+        fn text(text: &Option<Arc<str>>) -> &str {
+            text.as_deref().unwrap_or_default()
+        }
+        let shown =
+            (self.files.iter()).map(|file| (file, text(&file.working), file.changes.to_vec()));
+        // What is out of sight still tells where the rest came from.
+        let reviewed = self.reviewed.iter().map(|file| {
+            let checked = text(&file.checked);
+            (file, checked, line_changes(text(&file.base), checked))
+        });
+        let files: Vec<_> = shown.chain(reviewed).collect();
+        let texts: Vec<_> = (files.iter())
+            .map(|(file, new, changes)| ChangedText {
+                old: text(&file.base),
+                new,
+                changes,
+            })
+            .collect();
+        let mut moved = vec![MovedCode::default(); files.len()];
+        for found in moves(&texts) {
+            let (from, to) = (found.from, found.to);
+            let [gone, came] = found.lines(texts[from].old, texts[to].new);
+            let part = |lines, other: usize| MovedPart {
+                lines,
+                path: files[other].0.path.clone(),
+                file: self.files.get(other).map(|file| file.id.clone()),
+            };
+            moved[from].gone.push(part(gone, to));
+            moved[to].came.push(part(came, from));
+        }
+        moved.truncate(self.files.len());
+        moved
+    }
 }
 
 /// A place in a review to go to.
@@ -461,6 +551,8 @@ pub enum ReviewCommand {
     /// Check the change at the caret, or the selected lines of it: stage it or
     /// mark it as reviewed. Takes the check from a change that has it.
     StageChange,
+    /// Go to where the code at the caret was, or to where it is now.
+    OtherPlace,
     /// Show only the header of the file that the user is in, or all of it.
     ToggleFile,
     /// Show the texts side by side, or the old lines above the new ones.
@@ -475,13 +567,14 @@ pub enum ReviewCommand {
 
 impl ReviewCommand {
     /// Every command of a review, in the order menus list them.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::NextChange,
         Self::PreviousChange,
         Self::NextFile,
         Self::PreviousFile,
         Self::RevertChange,
         Self::StageChange,
+        Self::OtherPlace,
         Self::ToggleFile,
         Self::ToggleSides,
         Self::ToggleUnchanged,
@@ -498,6 +591,7 @@ impl ReviewCommand {
             Self::PreviousFile => "review.previous-file",
             Self::RevertChange => "review.revert-change",
             Self::StageChange => "review.stage-change",
+            Self::OtherPlace => "review.other-place",
             Self::ToggleFile => "review.toggle-file",
             Self::ToggleSides => "review.toggle-sides",
             Self::ToggleUnchanged => "review.toggle-unchanged",
@@ -515,6 +609,7 @@ impl ReviewCommand {
             Self::PreviousFile => "Previous Changed File",
             Self::RevertChange => "Undo Change",
             Self::StageChange => "Stage or Mark as Reviewed",
+            Self::OtherPlace => "Go to Other Place of Moved Code",
             Self::ToggleFile => "Collapse or Expand File",
             Self::ToggleSides => "Toggle Side by Side",
             Self::ToggleUnchanged => "Toggle Unchanged Lines",
@@ -527,6 +622,7 @@ impl ReviewCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::changes::edited_words;
 
     #[test]
     fn measured_lines_are_lost_with_an_edit_and_come_back_with_undo() {
@@ -543,6 +639,90 @@ mod tests {
             measured.in_text(&measured.text),
             [(0..2, true), (2..3, false), (4..5, false)]
         );
+    }
+
+    /// A file of which `checked` has the changes that are checked.
+    fn compared(path: &str, [base, checked, working]: [Option<&str>; 3]) -> Arc<ReviewFile> {
+        let [base, checked, working] = [base, checked, working].map(|text| text.map(Arc::from));
+        let text = |text: &Option<Arc<str>>| text.as_deref().unwrap_or_default().to_owned();
+        Arc::new(ReviewFile {
+            id: format!("id of {path}"),
+            path: path.into(),
+            old_path: None,
+            file: path.into(),
+            change: FileChange::Modified,
+            changes: line_changes(&text(&base), &text(&working)).into(),
+            base,
+            checked,
+            working,
+            state: Staged::No,
+            discards: false,
+            problem: None,
+            uses: None,
+            measured: None,
+            tried: None,
+        })
+    }
+
+    #[test]
+    fn code_that_moved_leads_to_its_other_place() {
+        let code = "\
+/// Reads a number that may have spaces around it.
+fn parse(text: &str) -> Option<u32> {
+    let number = text.trim();
+    number.parse().ok()
+}
+";
+        let edited = code.replace("trim()", "trim_start()");
+        let (rest, new) = ("// The rest.\n", format!("mod new;\n\n{edited}"));
+        let old = format!("{rest}{code}");
+        let places = |model: &ReviewModel| -> Vec<_> {
+            let line = |part: &MovedPart| {
+                let lines = part.lines.iter().map(|moved| (moved.line, moved.other));
+                (
+                    lines.collect::<Vec<_>>(),
+                    part.path.clone(),
+                    part.file.clone(),
+                )
+            };
+            (model.moved_code().iter())
+                .map(|moved| {
+                    let side = |parts: &[MovedPart]| parts.iter().map(line).collect::<Vec<_>>();
+                    (side(&moved.gone), side(&moved.came))
+                })
+                .collect()
+        };
+        let from = compared("from.rs", [Some(&old), Some(&old), Some("")]);
+        let to = compared("to.rs", [None, None, Some(&new)]);
+        let mut model = ReviewModel {
+            files: vec![from, to.clone()],
+            ..ReviewModel::default()
+        };
+        let (old_lines, new_lines) = (1..6, 2..7);
+        let gone: Vec<_> = old_lines.clone().zip(new_lines.clone()).collect();
+        let gone = (gone, "to.rs".to_owned(), Some("id of to.rs".to_owned()));
+        let came: Vec<_> = new_lines.zip(old_lines).collect();
+        let came =
+            |file: Option<&str>| (came.clone(), "from.rs".to_owned(), file.map(str::to_owned));
+        let from = Some("id of from.rs");
+        assert_eq!(
+            places(&model),
+            [(vec![gone], vec![]), (vec![], vec![came(from)])]
+        );
+        // What was reviewed is not shown, but known.
+        model.files = vec![to];
+        model.reviewed = vec![compared("from.rs", [Some(&old), Some(rest), Some(rest)])];
+        assert_eq!(places(&model), [(vec![], vec![came(None)])]);
+
+        // Lines that the user is editing are new until the file is saved.
+        let moved = &model.moved_code()[0];
+        let typed = new.replace("/// Reads", "\n/// Takes");
+        let now = moved.after(&line_changes(&new, &typed));
+        let lines: Vec<_> = now.came[0].lines.iter().map(|moved| moved.line).collect();
+        assert_eq!(lines, [4, 5, 6, 7]);
+        let words = edited_words(&typed, &now.came[0].lines);
+        assert_eq!(&typed[words[0].clone()], "trim_start");
+        assert!(moved.after(&line_changes(&new, "")).came.is_empty());
     }
 
     #[test]

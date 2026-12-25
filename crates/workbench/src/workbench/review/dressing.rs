@@ -35,6 +35,8 @@ pub(super) struct SideColors {
     pub(super) line: Hsla,
     /// Behind a changed word.
     pub(super) word: Hsla,
+    /// Behind a changed line whose code is in another place, too.
+    pub(super) moved: Hsla,
     /// Behind the blank rows of a change.
     pub(super) blank: Hsla,
 }
@@ -43,8 +45,10 @@ pub(super) struct SideColors {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Look {
     pub(super) side: SideLayout,
-    /// The changed lines.
+    /// The changed lines, without those that moved.
     pub(super) lines: Vec<Range<usize>>,
+    /// The changed lines whose code is in another place, too.
+    pub(super) moved: Vec<Range<usize>>,
     /// The changed words, in bytes.
     pub(super) words: Vec<Range<usize>>,
     /// The names whose uses the user looks at, in bytes.
@@ -202,9 +206,14 @@ impl Dressing {
                 .collect();
             (self.input).update(cx, |state, cx| state.refresh_spacers(cx));
         }
-        if recolored || before.is_none_or(|before| before.lines != look.lines) {
-            *self.rows.lines.borrow_mut() = (look.lines.iter())
-                .map(|lines| (lines.clone(), look.colors.line))
+        if recolored
+            || before
+                .is_none_or(|before| (&before.lines, &before.moved) != (&look.lines, &look.moved))
+        {
+            let lines = look.lines.iter().map(|lines| (lines, look.colors.line));
+            let moved = look.moved.iter().map(|lines| (lines, look.colors.moved));
+            *self.rows.lines.borrow_mut() = (lines.chain(moved))
+                .map(|(lines, color)| (lines.clone(), color))
                 .collect();
         }
         // The editor moves the marks when its text changes, and stretches them
@@ -301,7 +310,8 @@ impl Dressing {
         });
     }
 
-    /// Keeps the editor for the keyboard while none of its rows are in view.
+    /// Forgets where the editor is, while none of its rows are in view or
+    /// before the review places it anew.
     pub(super) fn park(&mut self) {
         self.given = None;
         self.before = None;

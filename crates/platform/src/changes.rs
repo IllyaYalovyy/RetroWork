@@ -8,10 +8,12 @@
 //! and [`undo_changes`] tells the edit that undoes some. [`Reviewed`] tells
 //! which changes the user has seen, although the texts went on changing, and
 //! [`without_older`] tells what is left of a change that was made long ago.
+//! [`moves`] finds the code that changes only took to another place.
 //!
 //! Lines are counted from zero, as an editor shows them: a text that ends with
 //! a line break has an empty last line.
 
+mod moved;
 mod older;
 mod repeated;
 mod reviewed;
@@ -20,6 +22,7 @@ use std::ops::Range;
 
 use gix_imara_diff::{Algorithm, Diff, InternedInput, sources};
 
+pub use moved::{ChangedText, Move, MovedLine, edited_words, moves};
 pub use older::without_older;
 pub use repeated::{Edit, edits};
 pub use reviewed::Reviewed;
