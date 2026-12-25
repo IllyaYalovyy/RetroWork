@@ -1319,6 +1319,11 @@ impl Shell {
             let before = self.active_document_index();
             let name = self.group_name(group);
             self.groups.remove_tab(group, id);
+            if self.has_no_tab(id)
+                && let Some(index) = self.document_index(id)
+            {
+                self.closed.add(&self.documents[index]);
+            }
             self.trace.record("document.view-closed", name);
             self.record_activation(before);
             return true;
@@ -1413,7 +1418,9 @@ impl Shell {
     /// get a tab.
     pub(crate) fn remove_document(&mut self, index: usize) {
         let document = self.documents.remove(index);
-        (self.closed).add(&document, !self.has_no_tab(document.id));
+        if !self.has_no_tab(document.id) {
+            self.closed.add(&document);
+        }
         self.keep_document(document.id);
         let parts = self.held.remove(&document.id).unwrap_or_default().documents;
         for held in self.held.values_mut() {

@@ -14,6 +14,7 @@ use retrowork_platform::{
         COMMAND_FOCUS_OTHER_GROUP, COMMAND_GROW_GROUP, COMMAND_LIST_MODULES, COMMAND_RESET_LAYOUT,
         COMMAND_SHRINK_GROUP, COMMAND_SPLIT_DOWN, COMMAND_SPLIT_RIGHT, MENU_TOOLS, VIEW_OUTPUT,
     },
+    tabs::COMMAND_REOPEN,
 };
 use semver::Version;
 use serde_json::{Value, json};
@@ -988,6 +989,7 @@ fn a_document_shows_files_as_parts_of_itself() {
     assert!(platform.command_disabled_reason(&next, None).is_some());
     (platform.execute(&command(COMMAND_CLOSE_DOCUMENT), None)).unwrap();
     assert!(platform.shell().document(one).is_some());
+    assert_eq!(tabs(&platform), ["folder", "other"]);
 
     // The files close with it, except the one that would lose its edits.
     platform.activate_document(folder);
@@ -999,6 +1001,15 @@ fn a_document_shows_files_as_parts_of_itself() {
     open.sort_unstable();
     assert_eq!(open, ["other", "unsaved"]);
     assert_eq!(tabs(&platform), ["other", "unsaved"]);
+
+    // What had a tab can be opened again, the last one first.
+    let reopen = command(COMMAND_REOPEN);
+    for name in ["folder", "one"] {
+        platform.execute(&reopen, None).unwrap();
+        platform.flush_requests().unwrap();
+        assert_eq!(active(&platform), [name, name]);
+    }
+    assert!(platform.command_disabled_reason(&reopen, None).is_some());
 }
 
 /// The trace after `mark` without the commands that ran.

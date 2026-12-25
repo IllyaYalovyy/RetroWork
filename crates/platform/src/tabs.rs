@@ -44,17 +44,17 @@ struct ClosedDocument {
     resource: String,
     /// Its own state, such as where the caret was.
     state: Option<Value>,
-    /// Whether it had a tab that the user can ask for again.
-    had_tab: bool,
+    /// Whether Reopen Closed Tab still has to bring it back.
+    missed: bool,
 }
 
-/// The documents that were closed since the start, the last one last.
+/// The documents with a tab that were closed since the start, the last one last.
 #[derive(Debug, Default)]
 pub(crate) struct ClosedDocuments(VecDeque<ClosedDocument>);
 
 impl ClosedDocuments {
-    /// Remembers `document`, which is about to close.
-    pub fn add(&mut self, document: &Document, had_tab: bool) {
+    /// Remembers `document`, whose tab closes.
+    pub fn add(&mut self, document: &Document) {
         if !document.provider.reopen_with_session() {
             return;
         }
@@ -64,7 +64,7 @@ impl ClosedDocuments {
             kind: kind.clone(),
             resource: resource.clone(),
             state: document.provider.persisted_state(),
-            had_tab,
+            missed: true,
         });
         if self.0.len() > MAX_CLOSED {
             self.0.pop_front();
@@ -75,7 +75,7 @@ impl ClosedDocuments {
     /// misses its tab.
     pub fn gave_way(&mut self) {
         if let Some(closed) = self.0.back_mut() {
-            closed.had_tab = false;
+            closed.missed = false;
         }
     }
 
@@ -88,12 +88,17 @@ impl ClosedDocuments {
 }
 
 impl Shell {
+    fn has_tab(&self, kind: &DocumentKind, resource: &str) -> bool {
+        (self.find_document(kind, resource))
+            .is_some_and(|index| !self.has_no_tab(self.documents()[index].id))
+    }
+
     /// Opens the tab again that was closed last. Returns whether there is one.
     fn reopen_closed_tab(&mut self) -> bool {
-        while let Some(closed) = (self.closed.0.iter_mut().rev()).find(|closed| closed.had_tab) {
-            closed.had_tab = false;
+        while let Some(closed) = (self.closed.0.iter_mut().rev()).find(|closed| closed.missed) {
+            closed.missed = false;
             let (kind, resource) = (closed.kind.clone(), closed.resource.clone());
-            if self.find_document(&kind, &resource).is_none() {
+            if !self.has_tab(&kind, &resource) {
                 self.open_document(kind, resource);
                 return true;
             }
@@ -228,9 +233,11 @@ fn contribute_closing(cx: &mut ActivationContext<'_>) -> Result<(), ActivationEr
         },
     )
     .available_when(|shell, _, _| {
-        let closed = shell.closed.0.iter().any(|closed| {
-            closed.had_tab && (shell.find_document(&closed.kind, &closed.resource)).is_none()
-        });
+        let closed = shell
+            .closed
+            .0
+            .iter()
+            .any(|closed| closed.missed && !shell.has_tab(&closed.kind, &closed.resource));
         (closed.then_some(())).ok_or_else(|| "No tab was closed".to_owned())
     });
     // After Close, which the File menu and the menu of a tab have as well.
