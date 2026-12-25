@@ -1,0 +1,277 @@
+//! Runs tests as if some files had other contents.
+
+use std::{
+    mem,
+    path::{Path, PathBuf},
+    sync::{Arc, mpsc},
+    time::{Duration, Instant},
+};
+
+use retrowork_platform::{
+    Severity,
+    task::{self, Cancellation, OutputLine, ProcessSpec, Stream, TaskEvent},
+    trial::Trial,
+};
+use serde_json::Value;
+
+use crate::{
+    ActionId, BuildConfiguration, Diagnostic, Interpretation, Project, ProjectProvider,
+    ProjectWorkspace, Request, Scope, Session, TestEvent, TestOutcome, actions,
+};
+
+/// The most that is kept of what one test wrote, in bytes.
+const MAX_OUTPUT: usize = 1 << 20;
+/// How long it takes at most until a run notices that it has to stop.
+const PAUSE: Duration = Duration::from_millis(50);
+
+/// What it takes to run tests of a project on any thread: its build tool and
+/// the build configuration that is chosen.
+pub struct TestSetup {
+    /// The project of the tests.
+    pub project: Arc<Project>,
+    provider: Arc<dyn ProjectProvider>,
+    build: Option<BuildConfiguration>,
+    facts: Value,
+}
+
+/// How certain tests of a project are run.
+pub struct TestPlan {
+    /// Starts the tool.
+    pub spec: ProcessSpec,
+    /// Understands its output.
+    pub provider: Arc<dyn ProjectProvider>,
+    /// The project of the tests.
+    pub project: Arc<Project>,
+}
+
+impl ProjectWorkspace {
+    /// How to run the tests of `file` with a name that contains one of `names`.
+    pub fn test_plan(&self, file: &Path, names: &[String]) -> Result<TestPlan, String> {
+        let state = self.state.borrow();
+        let session = state.session_with(file);
+        let setup = TestSetup::of(session.ok_or("The file is in no open project")?)?;
+        let unit = setup.project.unit_of(file);
+        let scope = unit.ok_or("The file is in no package")?.scope_of(file);
+        setup.plan(&scope, names)
+    }
+
+    /// Runs tests of the project that the user works on in the folder `root`.
+    pub(crate) fn test_setup(&self, root: &Path) -> Result<TestSetup, String> {
+        let state = self.state.borrow();
+        TestSetup::of(state.session_near(root).ok_or(actions::NOT_OPEN)?)
+    }
+
+    /// Where the tools of a trial write.
+    pub fn trial_space(&self) -> PathBuf {
+        let folder = self.local_state.as_ref();
+        folder.map_or_else(std::env::temp_dir, |folder| folder.join("trials"))
+    }
+}
+
+impl TestSetup {
+    fn of(session: &Session) -> Result<Self, String> {
+        let open = session.current.as_ref().ok_or("No project is open")?;
+        let configured = &session.configured;
+        let build = configured.active_build();
+        Ok(Self {
+            project: Arc::clone(&open.project),
+            provider: (open.provider.clone()).ok_or("The project has no build tool")?,
+            build: build.map(|build| configured.effective_build(build)),
+            facts: configured.facts.clone(),
+        })
+    }
+
+    /// Runs all tests that can run the code in `files`.
+    pub(crate) fn plan_for_changes(self, files: &[PathBuf]) -> Result<TestPlan, String> {
+        let scope = actions::scope_for_changes(&self.project, Some(&*self.provider), files)?;
+        self.plan(&scope, &[])
+    }
+
+    /// Runs the tests in `scope` with a name that contains one of `names`, or
+    /// all of them.
+    fn plan(self, scope: &Scope, names: &[String]) -> Result<TestPlan, String> {
+        let request = Request {
+            action: &ActionId::TEST,
+            scope,
+            arguments: names,
+            build: self.build.as_ref(),
+            working_directory: None,
+            facts: &self.facts,
+        };
+        let mut spec = self.provider.plan(&self.project, &request)?;
+        // What the tool says itself is not what a test wrote.
+        spec.merge_output = false;
+        if let Some(build) = self.build {
+            // What the tool itself needs comes first.
+            let needed = mem::replace(&mut spec.env, build.environment);
+            spec.env.extend(needed);
+        }
+        Ok(TestPlan {
+            spec,
+            provider: self.provider,
+            project: self.project,
+        })
+    }
+}
+
+/// One test that ran.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RanTest {
+    /// Its name with its modules.
+    pub name: String,
+    /// How it ended.
+    pub outcome: TestOutcome,
+    /// What it wrote, which the tool shows of tests that failed.
+    pub output: String,
+}
+
+/// How long a run may take.
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    /// Until the first test starts.
+    pub build: Duration,
+    /// From then on.
+    pub tests: Duration,
+}
+
+/// What a run of the tests showed.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TrialRun {
+    /// The tests that ran to their end.
+    pub tests: Vec<RanTest>,
+    /// Why the code does not build.
+    pub errors: Vec<Diagnostic>,
+    /// Whether the tool found nothing wrong.
+    pub succeeded: bool,
+    /// How long the tests ran, if they came to that.
+    pub took: Option<Duration>,
+    /// Whether that was longer than they may, so that they were stopped.
+    pub hangs: bool,
+    /// The last line of its messages, which can say why it stopped.
+    pub last_words: String,
+}
+
+impl TestPlan {
+    /// Runs the tests in `trial`. Nothing of the run is left when this returns.
+    pub fn run(
+        &self,
+        trial: &Trial,
+        limits: Limits,
+        stop: &Cancellation,
+    ) -> Result<TrialRun, String> {
+        let spec = trial.run(self.spec.clone());
+        let spec = spec.map_err(|error| error.to_string())?;
+        let started = Instant::now();
+        let (sender, events) = mpsc::channel();
+        let limit = task::MAX_STDOUT_RECORD_BYTES;
+        let tool = task::spawn_with_stdout_limit(&spec, limit, move |event| {
+            let _ = sender.send(event);
+        })?;
+        let mut reader = Reader {
+            plan: self,
+            run: TrialRun::default(),
+            writer: None,
+            begun: None,
+        };
+        loop {
+            match events.recv_timeout(PAUSE) {
+                Ok(TaskEvent::Output(batch)) => {
+                    batch.lines.iter().for_each(|line| reader.read(line));
+                }
+                Ok(TaskEvent::Finished { outcome, .. }) => {
+                    reader.run.succeeded = outcome.succeeded();
+                    break;
+                }
+                Err(_) => {}
+            }
+            reader.run.hangs = match reader.begun {
+                Some(begun) => begun.elapsed() > limits.tests,
+                None => started.elapsed() > limits.build,
+            };
+            if reader.run.hangs || stop.is_cancelled() {
+                drop(tool);
+                // The rest comes until nothing runs any more.
+                events.into_iter().for_each(drop);
+                break;
+            }
+        }
+        if stop.is_cancelled() {
+            return Err("The tests were stopped".into());
+        }
+        let Reader { mut run, begun, .. } = reader;
+        if run.hangs && begun.is_none() {
+            let minutes = limits.build.as_secs() / 60;
+            return Err(format!("The code does not build within {minutes} minutes"));
+        }
+        run.took = begun.map(|begun| begun.elapsed());
+        if run.last_words.is_empty() {
+            run.last_words = format!("{} said nothing", self.spec.program);
+        }
+        Ok(run)
+    }
+}
+
+/// Takes in the output of a run.
+struct Reader<'a> {
+    plan: &'a TestPlan,
+    run: TrialRun,
+    /// The position of the test that wrote the lines that mean nothing else.
+    writer: Option<usize>,
+    /// When the first test began.
+    begun: Option<Instant>,
+}
+
+impl Reader<'_> {
+    fn read(&mut self, line: &OutputLine) {
+        // The tool speaks on one stream and the tests on the other. Their lines
+        // can get here in another order than they were written.
+        let is_from_tool = line.stream == Stream::Stderr;
+        let mut is_event = false;
+        for meaning in self.plan.provider.interpret(&self.plan.project, line) {
+            match meaning {
+                Interpretation::Test(TestEvent::Executable { .. }) => is_event = true,
+                Interpretation::Test(event) => {
+                    is_event = true;
+                    self.begun.get_or_insert_with(Instant::now);
+                    if !is_from_tool {
+                        self.hear(event);
+                    }
+                }
+                Interpretation::Diagnostic(problem) if problem.severity == Severity::Error => {
+                    self.run.errors.push(problem);
+                }
+                _ => {}
+            }
+        }
+        if is_from_tool {
+            if !line.text.trim().is_empty() {
+                self.run.last_words.clone_from(&line.text);
+            }
+        } else if let Some(at) = self.writer.filter(|_| !is_event) {
+            let output = &mut self.run.tests[at].output;
+            if output.len() + line.text.len() < MAX_OUTPUT {
+                output.push_str(&line.text);
+                output.push('\n');
+            }
+        }
+    }
+
+    /// Takes in what a line says about a test.
+    fn hear(&mut self, event: TestEvent) {
+        match event {
+            TestEvent::Finished { name, outcome, .. } => {
+                self.writer = None;
+                self.run.tests.push(RanTest {
+                    name,
+                    outcome,
+                    output: String::new(),
+                });
+            }
+            TestEvent::OutputStart(name) => {
+                self.writer = self.run.tests.iter().rposition(|test| test.name == name);
+            }
+            TestEvent::Panicked { .. } => {}
+            _ => self.writer = None,
+        }
+    }
+}

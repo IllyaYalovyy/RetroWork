@@ -760,6 +760,23 @@ that the provider reads for the whole project, such as `Cargo.lock`, stands for
 every package. `ReviewTests` names the commands of the controls in the review,
 so the workbench knows nothing of Cargo.
 
+**Find Changes That No Test Notices** (`git/workbench/trials.rs`,
+`git/without.rs`) takes back each change by itself and runs the same tests in a
+`Trial`, on a thread. The trial keeps all files that Git knows as they are at the
+start, so the user can go on and save. The tests run once with all changes first,
+because tests that fail anyway tell nothing. Twice the time that they took, and
+one minute more, is the limit for the tests of each later run. When the compiler
+finds errors in other changes of the tested code, these are taken back as well and
+the tests run again. A test that no longer builds has noticed the change, and so
+has one that crashes. Changed files that are in no package of the project have no
+tests, and the status bar counts them. `TriedChanges`
+holds the results with the two texts that they are for, and
+`ReviewFile::tried_changes` finds the same changes in the present text. An edited
+change has no result. A module tells with
+`ProjectWorkspace::register_language` which part of a source its tests can
+check, and which files only the tests need. The Rust module leaves out comments,
+imports, visibility and tests. Files of other languages are not tried.
+
 The Cargo module also contributes **File > New Project** and
 **Project > New Package**. Both share the workbench's submitted-name field
 and binary and library actions. New Project hands the selected kind and name
@@ -1333,6 +1350,27 @@ known by its file, name and documentation, and a value by its place. The answers
 are kept for the session. What is no Rust is dropped. A field goes into the text
 as one edit that Undo takes back, and `DocumentSession::replace_selecting` lets
 the editor select its value.
+
+## Trials
+
+Tools can run as if some files had other contents. A `Trial` of the platform gives
+a tool namespaces of its own. An overlay covers the folder of the project, so the
+tool finds what was built there before, and what it writes goes to a folder that
+is deleted afterwards. All else that is mounted becomes read-only except for a
+folder for temporary files, which also stands in for `/tmp`. The trial counts what
+is still writable before the tool starts, because an older `mount` can ignore the
+option without a word, and runs nothing if that is too much.
+
+The tool cannot reach other programs either. The only network is the one inside,
+and it sees no processes but its own. Sockets work on a read-only disk as well, so
+the trial covers all that `/proc/net/unix` lists outside of the project. What the
+tool leaves running ends with the first process of the trial.
+
+A `TestPlan` of Projects runs tests in a trial, with the command and the build
+configuration that the project has. The build and the tests have a limit each. The
+time of the tests counts from the first one that the report names. Files that are
+kept or set look new to a build tool, so it builds them in the trial and does not
+take what the user has built meanwhile.
 
 ## Appearance
 

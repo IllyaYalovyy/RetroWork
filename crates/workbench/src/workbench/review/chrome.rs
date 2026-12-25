@@ -14,7 +14,7 @@ use gpui::{
 };
 use retrowork_platform::{
     changes::{Block, Edit, Staged},
-    review::{Boxes, FileChange, ReviewBase, ReviewCommand, ReviewTests, ShownUses},
+    review::{Boxes, FileChange, ReviewBase, ReviewCommand, ReviewTests, ShownUses, TriedChange},
 };
 
 use super::{
@@ -178,9 +178,43 @@ impl Workbench {
         .when(disabled.is_some(), |button| button.opacity(DISABLED))
     }
 
-    /// The buttons that test what changed, and how many of the changed lines
-    /// the tests ran when that was measured last. A click on that goes to the
-    /// next lines that no test runs.
+    /// Tells on the toolbar what the tests check. With a `gap`, a kind of
+    /// place that they leave out, a click goes to the next one of these, as
+    /// the text with it says.
+    fn found(
+        &self,
+        drawn: &Drawn,
+        next: &CommandId,
+        (name, label): (&str, String),
+        gap: Option<(&str, &str)>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let id = format!("{}.{name}", drawn.prefix);
+        let probe = Probe::new(id.clone(), Role::Button, label.clone());
+        let color = gap.map_or(Tone::Success, |_| Tone::Error);
+        div()
+            .id(eid(id.clone()))
+            .relative()
+            .text_color(tone(color))
+            .child(label)
+            .child(probe.element(&self.frame))
+            .when_some(gap, |found, (gap, tip)| {
+                let (tip, shown) = (self.with_chord(tip, next), format!("{id}.tooltip"));
+                let (next, args) = (next.clone(), serde_json::json!({ "gap": gap }));
+                found
+                    .cursor_pointer()
+                    .hover(|style| style.text_color(text()))
+                    .tooltip(probed_tooltip(tip, shown, &self.frame))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.activated(&id);
+                        this.run_or_explain(&next, Some(&args), window, cx);
+                    }))
+            })
+    }
+
+    /// The buttons that test what changed, and what is known of that: how many
+    /// of the changed lines the tests ran, and how many changes could be taken
+    /// back without a test that fails.
     fn tests(
         &self,
         drawn: &Drawn,
@@ -188,41 +222,18 @@ impl Workbench {
         commands: &ReviewTests,
         cx: &mut Context<Self>,
     ) -> Div {
-        let ReviewTests { run, measure, next } = commands.clone();
-        let run = self.command_button(drawn, ("test", IconName::FlaskConical), run, cx);
-        let measure = measure.map(|measure| {
-            self.command_button(drawn, ("measure", IconName::ShieldCheck), measure, cx)
-        });
-        let (measured, ran) = (drawn.model.files.iter())
-            .map(|file| review.files[&file.id].coverage())
-            .fold((0, 0), |sum, file| (sum.0 + file.0, sum.1 + file.1));
-        let found = (measured > 0).then(|| {
-            let id = format!("{}.coverage", drawn.prefix);
-            let label = if drawn.width < NARROW {
-                format!("{ran}/{measured} covered")
-            } else {
-                format!("{ran} of {} covered", counted(measured, "line"))
-            };
-            let probe = Probe::new(id.clone(), Role::Button, label.clone());
-            let all = ran == measured;
-            div()
-                .id(eid(id.clone()))
-                .relative()
-                .text_color(tone(if all { Tone::Success } else { Tone::Error }))
-                .child(label)
-                .child(probe.element(&self.frame))
-                .when(!all, |found| {
-                    let (tip, shown) = (self.command_tip(&next), format!("{id}.tooltip"));
-                    found
-                        .cursor_pointer()
-                        .hover(|style| style.text_color(text()))
-                        .tooltip(probed_tooltip(tip, shown, &self.frame))
-                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                            this.activated(&id);
-                            this.run_or_explain(&next, None, window, cx);
-                        }))
-                })
-        });
+        let button = |name, icon, command: &CommandId, cx: &mut Context<Self>| {
+            self.command_button(drawn, (name, icon), command.clone(), cx)
+        };
+        let run = button("test", IconName::FlaskConical, &commands.run, cx);
+        let measure = (commands.measure.as_ref())
+            .map(|measure| button("measure", IconName::ShieldCheck, measure, cx));
+        let covered = self.covered(drawn, review, &commands.next, cx);
+        let try_changes = match commands.trying {
+            Some(_) => button("stop", IconName::CircleStop, &commands.stop, cx),
+            None => button("try", IconName::FlaskConicalOff, &commands.try_changes, cx),
+        };
+        let noticed = self.noticed(drawn, review, commands, cx);
         div()
             .flex()
             .flex_none()
@@ -230,7 +241,80 @@ impl Workbench {
             .gap_1()
             .child(run)
             .children(measure)
-            .children(found)
+            .children(covered)
+            .child(try_changes)
+            .children(noticed)
+    }
+
+    /// How many of the changed lines the tests ran, once that was measured.
+    fn covered(
+        &self,
+        drawn: &Drawn,
+        review: &ReviewView,
+        next: &CommandId,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        let (measured, ran) = (drawn.model.files.iter())
+            .map(|file| review.files[&file.id].coverage())
+            .fold((0, 0), |sum, file| (sum.0 + file.0, sum.1 + file.1));
+        let label = if drawn.width < NARROW {
+            format!("{ran}/{measured} covered")
+        } else {
+            format!("{ran} of {} covered", counted(measured, "line"))
+        };
+        let gap = (ran < measured).then_some(("uncovered", "Next Uncovered Line"));
+        (measured > 0).then(|| self.found(drawn, next, ("coverage", label), gap, cx))
+    }
+
+    /// How many changes no test notices, or how far the runs are that find that
+    /// out.
+    fn noticed(
+        &self,
+        drawn: &Drawn,
+        review: &ReviewView,
+        commands: &ReviewTests,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        if let Some((done, count)) = commands.trying {
+            let label = match count {
+                0 => "running the tests".to_owned(),
+                _ => format!("{done} of {} tried", counted(count, "change")),
+            };
+            let id = format!("{}.trying", drawn.prefix);
+            let probe = Probe::new(id.clone(), Role::Text, label.clone());
+            let progress = div().id(eid(id)).relative().text_color(text_muted());
+            return Some(progress.child(label).child(probe.element(&self.frame)));
+        }
+        let files = || (drawn.model.files.iter()).map(|file| &review.files[&file.id]);
+        let tried = files().flat_map(|file| file.tried.iter().flatten()).count();
+        let unnoticed: usize = files().map(FileView::unnoticed).sum();
+        let (label, gap) = match unnoticed {
+            // There can be others that were not tried.
+            0 => (format!("{tried} noticed"), None),
+            count => (
+                format!("{count} unnoticed"),
+                Some(("unnoticed", "Next Change That No Test Notices")),
+            ),
+        };
+        (tried > 0).then(|| self.found(drawn, &commands.next, ("unnoticed", label), gap, cx))
+    }
+
+    /// Tells beside a change what the tests say without it.
+    fn tried(&self, id: String, tried: &TriedChange) -> Stateful<Div> {
+        let (icon, color) = if tried.is_unnoticed() {
+            (IconName::FlaskConicalOff, Tone::Error)
+        } else {
+            (IconName::FlaskConical, Tone::Success)
+        };
+        let about = tried.description();
+        let probe = Probe::new(id.clone(), Role::Text, about.clone());
+        let tip = probed_tooltip(about, format!("{id}.tooltip"), &self.frame);
+        div()
+            .id(eid(id))
+            .relative()
+            .tooltip(tip)
+            .child(Icon::new(icon).size(px(13.)).text_color(tone(color)))
+            .child(probe.element(&self.frame))
     }
 
     /// The row above the files: what they are compared with, how much changed,
@@ -860,7 +944,13 @@ impl Workbench {
                     .gap_1()
                     .children(stage)
                     .child(revert)
-                    .when(drawn.strip > STRIP, |controls| {
+                    .when(drawn.tried > 0., |controls| {
+                        let tried = state.tried.get(number).and_then(Option::as_ref);
+                        let tried = tried.map(|tried| self.tried(format!("{id}.tried"), tried));
+                        let column = div().w(px(TRIED - 4.)).flex().justify_center();
+                        controls.child(column.children(tried))
+                    })
+                    .when(drawn.strip > STRIP + drawn.tried, |controls| {
                         // The controls of all changes stay in one column.
                         let hidden = state.stands_for.get(&number);
                         controls.child(

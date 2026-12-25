@@ -17,13 +17,15 @@ use retrowork_platform::{
     ActivationContext, ActivationError, CommandId, Dependency, Module, ModuleManifest, Platform,
     TextPoint, ViewContent, ViewEvent, ViewId, ViewTarget,
     task::{Captured, OutputLine, ProcessSpec, capture},
+    trial::Trial,
 };
 use retrowork_projects::{
     ActionId, BuildConfiguration, COMMAND_BUILD, COMMAND_RERUN_FAILED, COMMAND_RERUN_TESTS,
     COMMAND_RUN, COMMAND_SELECT_BUILD, COMMAND_SELECT_RUN, COMMAND_STOP, COMMAND_TEST,
     Interpretation, Project, ProjectProvider, ProjectRegistry, ProjectWorkspace, ProjectsModule,
-    Request, Scope, SettingField, Severity, TargetKind, VIEW_CONFIGURATIONS, VIEW_FILES,
-    VIEW_OUTPUT, VIEW_TESTS, VIEW_TREE,
+    Request, Scope, SettingField, Severity, TargetKind, TestOutcome, VIEW_CONFIGURATIONS,
+    VIEW_FILES, VIEW_OUTPUT, VIEW_TESTS, VIEW_TREE,
+    trial::{Limits, TestPlan},
 };
 use semver::Version;
 
@@ -48,6 +50,70 @@ fn isolate(mut spec: ProcessSpec) -> ProcessSpec {
         .extend(ISOLATED.iter().map(|name| (*name).to_owned()));
     spec.env.insert("CARGO_NET_OFFLINE".into(), "true".into());
     spec
+}
+
+/// Runs the tests of a file as if it had another text. The file and what was
+/// built from it stay as they are.
+#[test]
+fn tests_run_with_another_text_than_the_file_has() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().canonicalize().unwrap().join("sum");
+    fs::create_dir_all(root.join("src")).unwrap();
+    let manifest = "[package]\nname = \"sum\"\nedition = \"2024\"\n";
+    fs::write(root.join("Cargo.toml"), manifest).unwrap();
+    let code = |sum: &str| {
+        format!(
+            "pub fn sum(a: u8, b: u8) -> u8 {{\n    {sum}\n}}\n\n#[test]\nfn adds() {{\n    \
+             println!(\"now\");\n    assert_eq!(sum(1, 2), 3);\n}}\n\n#[test]\nfn is_there() {{}}\n"
+        )
+    };
+    let file = root.join("src/lib.rs");
+    fs::write(&file, code("a + b")).unwrap();
+    let plan = TestPlan {
+        spec: isolate(ProcessSpec::new("cargo", &root).args(["test", "--message-format=json"])),
+        provider: Arc::new(CargoProvider),
+        project: Arc::new(Project {
+            provider: "cargo".into(),
+            name: "sum".into(),
+            root: root.clone(),
+            units: Vec::new(),
+            workspace: None,
+        }),
+    };
+    let trial = Trial::new(&root, folder.path()).unwrap();
+    let mut limits = Limits {
+        build: Duration::from_secs(60),
+        tests: Duration::from_secs(60),
+    };
+    let run_for = |sum: &str, limits| {
+        trial.set(Path::new("src/lib.rs"), &code(sum)).unwrap();
+        plan.run(&trial, limits, &Default::default()).unwrap()
+    };
+    let run = |sum: &str| run_for(sum, limits);
+    let good = run("a + b");
+    assert!(good.succeeded && good.errors.is_empty(), "{good:?}");
+    assert!(good.took.is_some() && !good.hangs);
+    assert_eq!(good.tests.len(), 2);
+    let wrong = run("a - b");
+    let failed: Vec<_> = (wrong.tests.iter())
+        .filter(|test| test.outcome == TestOutcome::Failed)
+        .collect();
+    assert_eq!(failed.len(), 1, "{wrong:?}");
+    assert_eq!(failed[0].name, "adds");
+    assert!(failed[0].output.contains("now"), "{}", failed[0].output);
+    let broken = run("a + c");
+    assert!(!broken.succeeded && broken.tests.is_empty() && broken.took.is_none());
+    let place = broken.errors[0].location.as_ref().unwrap();
+    assert_eq!((place.line, &place.file), (2, &file));
+    // All tests of a program end with it.
+    let crashed = run("{ let _ = (a, b); std::process::abort() }");
+    assert!(!crashed.succeeded && crashed.errors.is_empty() && crashed.took.is_some());
+    assert!(crashed.last_words.contains("SIGABRT"), "{crashed:?}");
+    limits.tests = Duration::from_millis(200);
+    let endless = run_for("{ let _ = (a, b); loop {} }", limits);
+    assert!(endless.hangs && !endless.succeeded, "{endless:?}");
+    assert!(!root.join("target").exists());
+    assert_eq!(fs::read_to_string(&file).unwrap(), code("a + b"));
 }
 
 /// The real provider, with the test's environment isolation added.

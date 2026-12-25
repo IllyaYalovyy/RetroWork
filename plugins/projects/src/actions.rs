@@ -5,7 +5,30 @@ use crate::session::counted;
 
 /// How many units a label names before it only counts them.
 const MAX_NAMES: usize = 3;
-const NOT_OPEN: &str = "Open the project of these changes first";
+pub(super) const NOT_OPEN: &str = "Open the project of these changes first";
+
+/// The units whose tests can run the code in `files`. These are all of them for a
+/// file that the whole project is built with, such as the lock file.
+pub(super) fn scope_for_changes(
+    project: &Project,
+    provider: Option<&dyn ProjectProvider>,
+    files: &[PathBuf],
+) -> Result<Scope, String> {
+    let mut shared = provider.into_iter().flat_map(|provider| {
+        let manifest = provider.workspace_manifest(&project.root);
+        (manifest.into_iter()).chain(provider.discovery_inputs(project))
+    });
+    let units: Vec<_> = if shared.any(|input| files.contains(&input)) {
+        project.units.iter().map(|unit| unit.id.clone()).collect()
+    } else {
+        project.units_that_run(files).into_iter().collect()
+    };
+    match units.as_slice() {
+        [] => Err("The changes are in no package of the project".into()),
+        [unit] => Ok(Scope::Unit(unit.clone())),
+        _ => Ok(Scope::Units(units)),
+    }
+}
 
 impl ProjectWorkspace {
     pub(super) fn describe(project: &Project, scope: &Scope) -> String {
@@ -404,37 +427,12 @@ impl ProjectWorkspace {
         let id = self.state.borrow().session_near(root).map(|near| near.id);
         let id = id.ok_or_else(|| CommandError::failed(NOT_OPEN))?;
         self.state.borrow_mut().activate(id)?;
-        let units: Vec<_> = self.units_that_run(files).into_iter().collect();
-        let scope = match units.as_slice() {
-            [] => {
-                return Err(CommandError::failed(
-                    "The changes are in no package of the project",
-                ));
-            }
-            [unit] => Scope::Unit(unit.clone()),
-            _ => Scope::Units(units),
+        let scope = match &self.state.borrow().active.current {
+            Some(open) => scope_for_changes(&open.project, open.provider.as_deref(), files),
+            None => Err(NOT_OPEN.into()),
         };
+        let scope = scope.map_err(CommandError::failed)?;
         self.start_on_scope(action, scope, Vec::new(), cx)
-    }
-
-    /// The units of the active project whose tests can run the code in `files`,
-    /// which are all of them for a file that the whole project is built with,
-    /// such as the lock file.
-    fn units_that_run(&self, files: &[PathBuf]) -> BTreeSet<String> {
-        let state = self.state.borrow();
-        let Some(current) = &state.active.current else {
-            return BTreeSet::new();
-        };
-        let project = &current.project;
-        let mut shared = (current.provider.iter()).flat_map(|provider| {
-            let manifest = provider.workspace_manifest(&project.root);
-            (manifest.into_iter()).chain(provider.discovery_inputs(project))
-        });
-        if shared.any(|input| files.contains(&input)) {
-            project.units.iter().map(|unit| unit.id.clone()).collect()
-        } else {
-            project.units_that_run(files)
-        }
     }
 
     /// Starts `action` on the selected scope. The command's `arguments`

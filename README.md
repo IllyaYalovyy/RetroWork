@@ -235,7 +235,7 @@ tab, and Go to Definition stays in the review when the review shows the file.
 | Show who uses the function at the caret, or leave that | Ctrl+F12 |
 | Test what changed | The flask in the toolbar, or Alt+Shift+F6 |
 | Find out which changes the tests run | The shield in the toolbar |
-| Go to the next or previous change that no test runs | Alt+Shift+F8, Alt+Shift+F7 |
+| Go to the next or previous change that no test runs, or that none notices | Alt+Shift+F8, Alt+Shift+F7 |
 | Stage, open or discard a whole file | The buttons in its header |
 | Compare with the last commit, with what is staged or with another branch | The list in the toolbar |
 | Show the texts in one column, or all unchanged lines | The other toolbar buttons |
@@ -276,6 +276,25 @@ a test runs it, and a red one that none does. The toolbar counts the lines, and
 a click there goes to the next change that no test runs, in any of the files. A
 line without a bar has no code of its own or changed after the tests ran. Add a
 test, measure again, and the red bars go away.
+
+A line that a test runs can still be wrong without a test that notices. The
+crossed-out flask, Run > Find Changes That No Test Notices, finds that out. It
+takes back one change after the other and runs the tests without it. This
+happens beside your files, which stay as they are, and unsaved edits count. A
+red mark beside a change then tells that all tests pass without it, so none of
+them checks it. A green one names the tests that fail, or tells that they crash.
+If the code does not build without a change, those that belong to it are taken
+back as well. Changes of comments, of imports and of the tests themselves are
+left out. The toolbar counts the red marks, and a click there goes to the next
+one. The tests have to pass with all changes first. If one fails, the status bar
+names it. They run once for each change, so this takes a while. Go on working
+meanwhile, or stop it with the same button.
+
+The tests run on their own then: nothing that they or the build write gets into
+the project, all other files are read-only, and they reach neither the network
+nor your other programs. What you save meanwhile does not count. This works for
+changed Rust files, not for new ones, and needs Linux with user namespaces,
+util-linux 2.39 and a build folder inside of the project.
 
 To review a whole branch, choose the main branch in the list of the toolbar.
 The review then has everything that changed since your branch left it: its

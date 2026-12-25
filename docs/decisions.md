@@ -1671,3 +1671,29 @@ documentation and usual values are facts that rust-analyzer has at hand within
 
 **Libraries.** `ra_ap_syntax`, which the Rust module uses already, finds the
 struct at the caret and rejects proposals that are not Rust.
+
+## Trials
+
+**Decision.** Tools can run as if some files had other contents. A trial covers
+the project folder with an overlay in namespaces of its own, through `unshare` and
+`mount` of util-linux.
+
+**Why not a copy of the project.** A copy or a second worktree has another path,
+so Cargo builds everything again and the build folder takes gigabytes. In a trial
+Cargo finds all that is built. On a public project, a changed file was compiled and
+tested in 5 seconds, with 50 MB written.
+
+**Why it also protects the rest.** What runs there can be code of a language model
+that nobody has read. Such a test must not reach other files or the network. It
+must not reach other programs either: the session bus or a container service would
+do for it what it may not do itself. Read-only mounts do not stop that, so the
+sockets of other programs are covered one by one, all in one call of `mount` with a
+table, which takes 20 milliseconds for 200 of them.
+
+**Why not Bubblewrap.** It does the same, but is not part of every Linux
+distribution, and util-linux is.
+
+**Why not cargo-mutants.** It invents changes, such as a function that returns a
+default value, and tells which of these no test notices. A review asks about the
+changes that are there: taking one back is the change to try. cargo-mutants also
+builds a copy of the project, and knows no other build tool.

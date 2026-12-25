@@ -11,7 +11,7 @@ use retrowork_platform::{
         WordChanges, editor_lines, edits, line_changes, staged, word_changes,
     },
     document_session::DocumentSession,
-    review::{Boxes, FileChange, FileUses, ReviewFile},
+    review::{Boxes, FileChange, FileUses, ReviewFile, TriedChange},
 };
 
 use super::{
@@ -96,6 +96,8 @@ pub(super) struct FileView {
     /// The changed lines that were measured, as runs of lines that the tests
     /// ran or did not run.
     pub(super) measured: Vec<(Range<usize>, bool)>,
+    /// What the tests say without each change, or nothing if none was tried.
+    pub(super) tried: Vec<Option<TriedChange>>,
     /// The working text that the layout is for.
     pub(super) text: Arc<str>,
     pub(super) old: Option<OldText>,
@@ -187,6 +189,12 @@ impl FileView {
         self.measured = match self.panes {
             Panes::Both | Panes::Working => file.measured_changes(&self.text, &changes),
             Panes::Old | Panes::Message => Vec::new(),
+        };
+        self.tried = match self.panes {
+            Panes::Both | Panes::Working if file.tried.is_some() => {
+                file.tried_changes(&self.text, &changes)
+            }
+            _ => Vec::new(),
         };
         let alike = self.checks.windows(2).all(|pair| pair[0] == pair[1]);
         self.state = match self.checks.first() {
@@ -379,6 +387,12 @@ impl FileView {
             let lines = run.len();
             (measured + lines, covered + if *ran { lines } else { 0 })
         })
+    }
+
+    /// How many changes no test notices.
+    pub(super) fn unnoticed(&self) -> usize {
+        let tried = self.tried.iter().flatten();
+        tried.filter(|tried| tried.is_unnoticed()).count()
     }
 
     /// Lines added and lines removed.

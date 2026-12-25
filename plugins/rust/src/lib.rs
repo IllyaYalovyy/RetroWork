@@ -24,6 +24,7 @@ mod policy;
 mod runnables;
 mod save_checks;
 mod test_code;
+mod tested_code;
 
 use std::{
     path::{Path, PathBuf},
@@ -39,7 +40,7 @@ use retrowork_platform::{
     ActivationContext, ActivationError, Dependency, Module, ModuleManifest, SettingDefinition,
     task::ProcessSpec,
 };
-use retrowork_projects::{BuildConfiguration, ProjectWorkspace};
+use retrowork_projects::{BuildConfiguration, Language, ProjectWorkspace};
 use save_checks::SaveChecks;
 use semver::Version;
 use serde_json::{Value, json};
@@ -48,6 +49,10 @@ use serde_json::{Value, json};
 pub const MODULE_ID: &str = "retrowork.rust";
 
 const LANGUAGE: &str = "rust";
+const KNOWN: Language = Language {
+    tested_code: tested_code::tested_code,
+    test_files: modules::reader::test_files,
+};
 const EXTENSIONS: &[&str] = &["rs"];
 const CLOSING_PAIRS: &[ClosingPair] = &[
     pair("(", ")"),
@@ -301,6 +306,9 @@ impl Module for RustModule {
         macro_expansion::contribute(cx, &servers, &workspace)?;
         let modules = modules::contribute(cx, &workspace, &servers)?;
         test_code::contribute(cx)?;
+        for extension in EXTENSIONS {
+            workspace.register_language(cx, extension, KNOWN)?;
+        }
         let projects = Rc::downgrade(&workspace);
         servers.register_project_names(cx, move || {
             projects

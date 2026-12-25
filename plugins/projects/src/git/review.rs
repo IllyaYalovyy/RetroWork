@@ -359,6 +359,7 @@ impl Known {
             problem: problem.clone(),
             uses: None,
             measured: None,
+            tried: None,
         };
         let in_index = match (source.staged, source.unstaged) {
             (None, _) => Staged::No,

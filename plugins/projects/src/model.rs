@@ -119,7 +119,7 @@ impl Project {
     }
 
     /// The unit whose folder holds `file`. A unit can be inside of another one.
-    fn unit_of(&self, file: &Path) -> Option<&Unit> {
+    pub(crate) fn unit_of(&self, file: &Path) -> Option<&Unit> {
         (self.units.iter())
             .filter_map(|unit| Some((unit.manifest.parent()?, unit)))
             .filter(|(folder, _)| file.starts_with(folder))
@@ -203,21 +203,42 @@ pub struct Unit {
 }
 
 impl Unit {
-    /// Whether the folders tell that `file` is only built into tests, examples
-    /// or benchmarks. The target whose main file is nearest above it decides.
-    fn only_tests_need(&self, file: &Path) -> bool {
-        let nearest = (self.targets.iter())
-            .filter_map(|target| Some((target.source.as_deref()?.parent()?, &target.kind)))
-            .filter(|(folder, _)| file.starts_with(folder))
-            .map(|(folder, kind)| {
-                let for_tests = matches!(
-                    kind,
-                    TargetKind::Test | TargetKind::Example | TargetKind::Benchmark
-                );
-                (folder.components().count(), !for_tests)
-            })
-            .max();
-        nearest.is_some_and(|(_, is_shared)| !is_shared)
+    /// The targets that `file` can be a part of, as the folders tell: the one
+    /// whose main file it is, or else those whose main file is nearest above it.
+    pub(crate) fn targets_with(&self, file: &Path) -> Vec<&Target> {
+        let nearness = |target: &Target| {
+            let main = target.source.as_deref()?;
+            let folder = main.parent().filter(|folder| file.starts_with(folder))?;
+            Some((main == file, folder.components().count()))
+        };
+        let nearest = (self.targets.iter()).filter_map(nearness).max();
+        (self.targets.iter())
+            .filter(|target| nearest.is_some() && nearness(target) == nearest)
+            .collect()
+    }
+
+    /// Whether `file` is only built into tests, examples or benchmarks.
+    pub(crate) fn only_tests_need(&self, file: &Path) -> bool {
+        let targets = self.targets_with(file);
+        let for_tests = |target: &&Target| {
+            matches!(
+                target.kind,
+                TargetKind::Test | TargetKind::Example | TargetKind::Benchmark
+            )
+        };
+        !targets.is_empty() && targets.iter().all(for_tests)
+    }
+
+    /// What has the tests in `file`: a target, or the whole unit if several
+    /// targets can have the file.
+    pub(crate) fn scope_of(&self, file: &Path) -> Scope {
+        match self.targets_with(file)[..] {
+            [target] => Scope::Target {
+                unit: self.id.clone(),
+                target: target.id.clone(),
+            },
+            _ => Scope::Unit(self.id.clone()),
+        }
     }
 }
 
@@ -941,5 +962,23 @@ mod tests {
         assert_eq!(tested("/work/checks/src/lib.rs"), "checks tool");
         assert_eq!(tested("/work/core/extra/lib.rs"), "core/extra");
         assert_eq!(tested("/work/README"), "");
+
+        let mut unit = project.units[2].clone();
+        let target = |id: &str| Scope::Target {
+            unit: "core".into(),
+            target: id.into(),
+        };
+        let module = Path::new("/work/core/src/a/b.rs");
+        assert_eq!(unit.scope_of(module), target("src/lib.rs"));
+        let test = Path::new("/work/core/tests/it.rs");
+        assert_eq!(unit.scope_of(test), target("tests/it.rs"));
+        // A module next to two main files can belong to each of them.
+        let mut binary = unit.targets[0].clone();
+        binary.id = "src/main.rs".into();
+        binary.source = Some("/work/core/src/main.rs".into());
+        unit.targets.push(binary);
+        assert_eq!(unit.scope_of(module), Scope::Unit("core".into()));
+        let main = Path::new("/work/core/src/main.rs");
+        assert_eq!(unit.scope_of(main), target("src/main.rs"));
     }
 }

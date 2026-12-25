@@ -12,16 +12,17 @@ use std::{
 
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandError, CommandId, Dependency, DesktopRequest,
-    MenuContext, Module, ModuleManifest, Platform, RowKind, SourceModel, TableModel, TextLine,
-    TextLog, TextModel, TextPoint, Tone, TreeModel, ViewContent, ViewEvent, ViewId, ViewLocation,
-    ViewTarget, document_session,
+    DocumentKind, MenuContext, Module, ModuleManifest, Platform, RowKind, SourceModel, TableModel,
+    TextLine, TextLog, TextModel, TextPoint, Tone, TreeModel, ViewContent, ViewEvent, ViewId,
+    ViewLocation, ViewTarget, document_session,
+    review::{ReviewFile, Without},
     task::{Captured, OutputLine, ProcessSpec},
 };
 use retrowork_projects::{
     ActionId, BuildConfiguration, COMMAND_BUILD, COMMAND_CLOSE, COMMAND_EDIT_CONFIGURATIONS,
     COMMAND_OPEN, COMMAND_OPEN_ITEM, COMMAND_RERUN_FAILED, COMMAND_RERUN_TESTS, COMMAND_RUN,
     COMMAND_SELECT_BUILD, COMMAND_SELECT_RUN, COMMAND_STOP, COMMAND_TEST, CompilerInputs,
-    Diagnostic, DiagnosticDetails, Fix, FixPart, Interpretation, Location, Project,
+    Diagnostic, DiagnosticDetails, Fix, FixPart, Interpretation, Language, Location, Project,
     ProjectProvider, ProjectRegistry, ProjectWorkspace, ProjectsModule, Request, Scope,
     SettingField, SettingKind, Severity, Target, TargetKind, TestEvent, TestOutcome, Unit,
     VIEW_CONFIGURATIONS, VIEW_OUTPUT, VIEW_PROBLEMS, VIEW_TESTS, VIEW_TREE, VerificationOutcome,
@@ -295,6 +296,15 @@ impl Module for FakeModule {
         cx.require_service::<ProjectRegistry>()?
             .register(cx, Arc::new(FakeProvider))?;
         let workspace: Rc<ProjectWorkspace> = cx.require_service()?;
+        // Comments begin with `#`.
+        let language = Language {
+            tested_code: |text| {
+                let code = text.lines().filter(|line| !line.starts_with('#'));
+                code.collect::<Vec<_>>().join("\n")
+            },
+            test_files: |main| [main.with_file_name("checks.src")].into(),
+        };
+        workspace.register_language(cx, "src", language)?;
         cx.command(command("test.import-created"), "Import generated files", {
             let workspace = workspace.clone();
             move |cx| {
@@ -5292,4 +5302,213 @@ target = "bin:obsolete"
             .any(|line| line.text.contains("Dropped launch configuration Obsolete"))
     );
     assert_eq!(fs::read_to_string(config).unwrap(), text);
+}
+
+/// Tests that check the words `checked` and `use x`. The code builds only if
+/// `let x` belongs to `use x`, and if it says `needed`. A program that the build
+/// needs fails without `fed`, and the tests crash without `steady`.
+const CHECKS: &str = r#"
+if ! grep -q fed tool.src; then
+    echo "the generator is ill" >&2
+    exit 1
+fi
+use=$(grep -n "use x" main.src | cut -d: -f1)
+if [ "$use" ] && ! grep -q "let x" tool.src; then
+    echo "E main.src:$use there is no x"
+    exit 1
+fi
+if ! grep -q needed tool.src; then
+    echo "E tool.src:2 something is needed"
+    exit 1
+fi
+result=0
+check() {
+    if [ "$2" ]; then
+        echo "PASS $1"
+    else
+        echo "FAIL $1 main.src:1"
+        result=1
+    fi
+}
+check first "$(grep checked main.src)"
+if ! grep -q steady tool.src; then
+    kill -9 $$
+fi
+check uses_x "$use"
+exit $result
+"#;
+
+/// The files that the review in front shows.
+fn reviewed_files(platform: &Platform) -> Vec<Arc<ReviewFile>> {
+    let document = platform.shell().front_document().unwrap().id;
+    match platform.document_content(document) {
+        Some(ViewContent::Review(model)) => model.files.to_vec(),
+        other => panic!("not a review: {other:?}"),
+    }
+}
+
+/// Makes a repository with all files of `root` in its first commit.
+fn commit(root: &Path) {
+    let author = ["user.name=Test", "user.email=test@example.invalid"];
+    let author = author.map(|setting| ["-c", setting]).concat();
+    for args in [
+        &["init", "-q"][..],
+        &["add", "."],
+        &["commit", "-qm", "Base"],
+    ] {
+        let git = std::process::Command::new("git")
+            .args(&author)
+            .args(args)
+            .current_dir(root)
+            .status();
+        assert!(git.unwrap().success());
+    }
+}
+
+#[test]
+fn the_tests_run_without_each_change_of_a_review() {
+    let directory = project("");
+    let root = canonical(&directory);
+    let write = |name: &str, text: &str| fs::write(root.join(name), text).unwrap();
+    write("tool.src", "tool source\nend\nlast\n");
+    write("checks.src", "a check\n");
+    write("test.sh", CHECKS);
+    commit(&root);
+    let saved = "first\nsecond\n# why\nthird\nmore\nfourth\nuse x\n";
+    write("main.src", saved);
+    write(
+        "tool.src",
+        "fed\ntool source\nlet x\nend\nneeded\nlast\nsteady\n",
+    );
+    write("checks.src", "a better check\n");
+
+    let mut platform = platform();
+    open(&mut platform, &root);
+    // The first change is not on disk yet.
+    let session = editor_session(&mut platform, &root.join("main.src"));
+    session.edit(saved.replace("first", "first checked").into());
+    let kind = DocumentKind::literal("git.review");
+    (platform.shell_mut()).open_document(kind.clone(), root.to_string_lossy());
+    platform.flush_requests().unwrap();
+    settle(&mut platform, "the review is read", |platform| {
+        reviewed_files(platform).len() == 3
+    });
+    execute(&mut platform, "git.try-changes").unwrap();
+    let again = execute(&mut platform, "git.try-changes").unwrap_err();
+    assert!(again.to_string().contains("run already"), "{again}");
+    let is_done = |platform: &Platform| {
+        platform
+            .command_disabled_reason(&command("git.stop-trying-changes"), None)
+            .is_some()
+    };
+    settle(&mut platform, "each change was tried", is_done);
+    let status = |platform: &Platform| platform.shell().status().to_owned();
+    assert_eq!(status(&platform), "No test notices 1 of 7 changes");
+
+    let fails = |test: &str| Without::Fails([test.to_owned()].into());
+    let mut said = Vec::new();
+    for file in reviewed_files(&platform) {
+        for tried in file.tried.iter().flat_map(|tried| &tried.changes) {
+            let change = (file.path.clone(), tried.change.new.start);
+            said.push((change, tried.others, tried.without.clone()));
+        }
+    }
+    let at = |file: &str, line| (file.to_owned(), line);
+    assert_eq!(
+        said,
+        [
+            (at("main.src", 0), 0, fails("first")),
+            (at("main.src", 4), 0, Without::Passes),
+            (at("main.src", 6), 0, fails("uses_x")),
+            (at("tool.src", 0), 0, Without::Breaks),
+            // Without its definition the use has to go as well.
+            (at("tool.src", 2), 1, fails("uses_x")),
+            (at("tool.src", 4), 0, Without::Breaks),
+            (at("tool.src", 6), 0, Without::Crashes),
+        ]
+    );
+    assert_eq!(fs::read_to_string(root.join("main.src")).unwrap(), saved);
+    execute(&mut platform, "projects.next-uncovered-line").unwrap();
+    assert_eq!(status(&platform), "Unnoticed change 1 of 1");
+
+    // Tests that fail anyway tell nothing.
+    for (script, problem) in [
+        (
+            "echo 'FAIL old main.src:1'; exit 1",
+            "old fails already with all changes",
+        ),
+        (
+            "echo 'E main.src:1 no'; exit 1",
+            "The code does not build: no",
+        ),
+        ("echo 'the tool is ill' >&2; exit 1", "the tool is ill"),
+        ("echo no tests", "The changed packages have no tests"),
+    ] {
+        write("test.sh", script);
+        execute(&mut platform, "git.try-changes").unwrap();
+        settle(&mut platform, "that is told", is_done);
+        assert_eq!(status(&platform), problem);
+    }
+    write("test.sh", "sleep 60");
+    execute(&mut platform, "git.try-changes").unwrap();
+    execute(&mut platform, "git.stop-trying-changes").unwrap();
+    assert_eq!(status(&platform), "You stopped the tests");
+    assert!(is_done(&platform));
+
+    // Comments are nothing that a test can notice.
+    session.edit("first\nsecond\n# why\nthird\nfourth\n".into());
+    let tool = editor_session(&mut platform, &root.join("tool.src"));
+    tool.edit("tool source\nend\nlast\n".into());
+    (platform.shell_mut()).open_document(kind, root.to_string_lossy());
+    platform.flush_requests().unwrap();
+    execute(&mut platform, "git.try-changes").unwrap();
+    settle(&mut platform, "that is told", is_done);
+    assert_eq!(
+        status(&platform),
+        "There is no change that a test could notice"
+    );
+}
+
+/// A repository can have more than the project. Its tests are not built with
+/// the rest.
+#[test]
+fn files_of_no_package_are_not_tried() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = canonical(&directory);
+    fs::rename(project("").keep(), root.join("inner")).unwrap();
+    let write = |name: &str, text: &str| fs::write(root.join(name), text).unwrap();
+    write("outside.src", "old\n");
+    write(
+        "inner/test.sh",
+        "grep -q new main.src && echo 'PASS new' || exit 1",
+    );
+    commit(&root);
+    let mut platform = platform();
+    open(&mut platform, &root.join("inner"));
+    let mut try_with = |main: &str| {
+        write("outside.src", "new\n");
+        write("inner/main.src", main);
+        let kind = DocumentKind::literal("git.review");
+        (platform.shell_mut()).open_document(kind, root.to_string_lossy());
+        platform.flush_requests().unwrap();
+        let count = 1 + usize::from(main.contains("new"));
+        settle(&mut platform, "the review is read", |platform| {
+            reviewed_files(platform).len() == count
+        });
+        platform.shell_mut().set_status("");
+        execute(&mut platform, "git.try-changes").unwrap();
+        settle(&mut platform, "that is told", |platform| {
+            let command = command("git.stop-trying-changes");
+            (platform.command_disabled_reason(&command, None)).is_some()
+        });
+        platform.shell().status().to_owned()
+    };
+    assert_eq!(
+        try_with("first\nsecond\nthird\nfourth\nnew\n"),
+        "The tests notice the change. One more file is in no package of the project."
+    );
+    assert_eq!(
+        try_with("first\nsecond\nthird\nfourth\n"),
+        "The changes are in no package of the project"
+    );
 }

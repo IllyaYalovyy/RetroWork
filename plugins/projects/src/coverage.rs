@@ -398,6 +398,26 @@ impl ViewProvider for CoverageView {
     }
 }
 
+/// What the tests can leave out of a change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Gap {
+    /// No test runs it.
+    Uncovered,
+    /// No test fails without it.
+    Unnoticed,
+}
+
+impl Gap {
+    /// The kind that a command is asked for in its argument `gap`.
+    fn wanted(args: Option<&serde_json::Value>) -> Option<Self> {
+        match args?.get("gap")?.as_str()? {
+            "uncovered" => Some(Self::Uncovered),
+            "unnoticed" => Some(Self::Unnoticed),
+            _ => None,
+        }
+    }
+}
+
 pub(super) fn contribute(
     cx: &mut ActivationContext<'_>,
     workspace: &Rc<ProjectWorkspace>,
@@ -431,7 +451,8 @@ pub(super) fn contribute(
         cx.register_command(
             CommandDefinition::new(command.clone(), title, move |cx| {
                 let git = cx.services.get::<Git>();
-                if let Some(went) = git.and_then(|git| git.go_to_uncovered(cx.shell, forward)) {
+                let kind = Gap::wanted(cx.args);
+                if let Some(went) = git.and_then(|git| git.go_to_gap(cx.shell, forward, kind)) {
                     return went.map_err(CommandError::failed);
                 }
                 let (path, line) = projects

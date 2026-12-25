@@ -422,6 +422,7 @@ impl Source {
             problem,
             uses: None,
             measured: None,
+            tried: None,
             base: shown[0].clone(),
             working: shown[1].clone(),
         };

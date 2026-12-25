@@ -52,6 +52,8 @@ const SPLIT_WIDTH: f32 = 1000.;
 const STRIP: f32 = 48.;
 /// How much wider it is when it has to tell how often edits repeat.
 const REPEATS: f32 = 30.;
+/// How much wider it is when it has to tell what the tests say without a change.
+const TRIED: f32 = 20.;
 /// How many changes have to make the same edit until only one is shown.
 const MIN_REPEATS: usize = 3;
 /// Width of the scrollbar and the marks of the changes beside it.
@@ -148,6 +150,9 @@ struct Drawn<'a> {
     width: f32,
     /// Width of the strip with the controls of the changes.
     strip: f32,
+    /// Width of its part that tells what the tests say without a change, or
+    /// zero if nothing is known of that.
+    tried: f32,
 }
 
 impl ReviewView {
@@ -321,6 +326,7 @@ impl Workbench {
             row_height: px(row_height),
             width: (review.scroll.width() - SCROLLBAR).max(0.),
             strip: STRIP,
+            tried: 0.,
         };
         let active = self.active_review_file(&drawn);
         self.follow_editors(&drawn, active, review, window, cx);
@@ -331,6 +337,10 @@ impl Workbench {
             .any(|file| !file.stands_for.is_empty())
         {
             drawn.strip += REPEATS;
+        }
+        if (review.files.values()).any(|file| file.tried.iter().any(Option::is_some)) {
+            drawn.tried = TRIED;
+            drawn.strip += TRIED;
         }
         self.pursue_goal(&drawn, review, window, cx);
         let active = self.active_review_file(&drawn);

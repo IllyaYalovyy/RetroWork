@@ -156,14 +156,7 @@ impl Parts {
         (self.tests.iter())
             .flat_map(|module| module.syntax().descendants())
             .filter_map(ast::Fn::cast)
-            .filter(|function| {
-                (function.attrs()).any(|attribute| {
-                    let path = attribute
-                        .path()
-                        .map(|path| path.syntax().text().to_string());
-                    path.is_some_and(|path| path.ends_with("test"))
-                })
-            })
+            .filter(is_test)
     }
 
     /// Where the first item of the code is declared that the test at `offset`
@@ -176,6 +169,14 @@ impl Parts {
             .map(|name| start(name.syntax()))
             .find(|place| self.tests_around(*place).is_none())
     }
+}
+
+/// Whether `function` is a test by its attributes. That of another crate counts,
+/// too, such as `#[tokio::test]`.
+pub fn is_test(function: &ast::Fn) -> bool {
+    (function.attrs())
+        .filter_map(|attribute| attribute.path())
+        .any(|path| path.syntax().text().to_string().ends_with("test"))
 }
 
 /// The name of `node` if it is a function, a type or another item. A module is

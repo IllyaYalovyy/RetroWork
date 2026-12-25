@@ -10,7 +10,8 @@ use retrowork_platform::{
 };
 use retrowork_projects::{
     ActionDefinition, ActionId, CoverageCounts, CoverageFile, CoverageRead, CoverageReport,
-    Interpretation, Project, ProjectProvider, ProjectRegistry, Request, Scope, Unit,
+    Interpretation, Language, Project, ProjectProvider, ProjectRegistry, ProjectWorkspace, Request,
+    Scope, TestEvent, TestOutcome, Unit,
     model::{PackageDependency, WorkspaceDetails},
 };
 use retrowork_testkit::scenarios::git_fixture;
@@ -111,8 +112,8 @@ impl Module for Callers {
 }
 
 /// Stands in for a build tool whose tests run the lines that say `tested` but
-/// not those that say `missed`. Its project has the packages `app`, which is
-/// built with `core`, and `docs`.
+/// not those that say `missed`. One of them fails without such a line. Its
+/// project has the packages `app`, which is built with `core`, and `docs`.
 struct Tests;
 
 impl Module for Tests {
@@ -122,6 +123,12 @@ impl Module for Tests {
     }
 
     fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+        let projects: Rc<ProjectWorkspace> = cx.require_service()?;
+        let language = Language {
+            tested_code: str::to_owned,
+            test_files: |_| Default::default(),
+        };
+        projects.register_language(cx, "txt", language)?;
         cx.require_service::<ProjectRegistry>()?
             .register(cx, Arc::new(Tests))
     }
@@ -199,7 +206,8 @@ impl ProjectProvider for Tests {
     }
 
     fn plan(&self, project: &Project, _: &Request<'_>) -> Result<ProcessSpec, String> {
-        Ok(ProcessSpec::new("true", &project.root))
+        let tests = "grep -q tested core/lib.txt && echo passed || { echo failed; exit 1; }";
+        Ok(ProcessSpec::new("sh", &project.root).args(["-c", tests]))
     }
 
     fn reads_sources(&self, _: &ActionId) -> bool {
@@ -240,8 +248,17 @@ impl ProjectProvider for Tests {
         }))
     }
 
-    fn interpret(&self, _: &Project, _: &OutputLine) -> Vec<Interpretation> {
-        Vec::new()
+    fn interpret(&self, _: &Project, line: &OutputLine) -> Vec<Interpretation> {
+        let outcome = match line.text.as_str() {
+            "passed" => TestOutcome::Passed,
+            "failed" => TestOutcome::Failed,
+            _ => return Vec::new(),
+        };
+        vec![Interpretation::Test(TestEvent::Finished {
+            name: "runs_a_tested_line".into(),
+            outcome,
+            location: None,
+        })]
     }
 }
 
@@ -562,6 +579,38 @@ fn changes_that_no_test_runs_are_found_in_the_review(cx: &mut TestAppContext) {
     ui.expect_text("doc.review.coverage", "2 of 5 lines covered")
         .unwrap();
     ui.expect_text(&lib(".covered.2"), "2 lines").unwrap();
+
+    // No test fails without two of the changes.
+    ui.expect_absent("doc.review.unnoticed").unwrap();
+    ui.click("doc.review.try").unwrap();
+    ui.expect_text("doc.review.unnoticed", "2 unnoticed")
+        .unwrap();
+    ui.expect_text("status.message", "No test notices 2 of 3 changes")
+        .unwrap();
+    ui.expect_text(
+        &lib(".change.1.tried"),
+        "runs_a_tested_line fails without this change",
+    )
+    .unwrap();
+    ui.expect_text(&lib(".change.2.tried"), "No test fails without this change")
+        .unwrap();
+    ui.click("doc.review.unnoticed").unwrap();
+    ui.expect_text("status.message", "Unnoticed change 1 of 2")
+        .unwrap();
+    ui.expect_text("status.position", "Ln 7, Col 1").unwrap();
+    // The key goes to the lines that no test runs as well.
+    ui.press("alt-shift-f8").unwrap();
+    ui.expect_text("status.message", "Uncovered change 3 of 3")
+        .unwrap();
+    ui.expect_focused(other).unwrap();
+    ui.type_text("now ").unwrap();
+    ui.expect_text("doc.review.unnoticed", "1 unnoticed")
+        .unwrap();
+    ui.expect_absent("doc.review.core/other.txt.change.1.tried")
+        .unwrap();
+    ui.press("ctrl-z").unwrap();
+    ui.expect_text("doc.review.unnoticed", "2 unnoticed")
+        .unwrap();
 
     // Every package is built with what the lock file names.
     write("lock", "2\n");

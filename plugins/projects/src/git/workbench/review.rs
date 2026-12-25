@@ -12,17 +12,24 @@ use retrowork_platform::{
     document_session::SourceEvent,
     review::{
         Boxes, FileChange, ReviewBase, ReviewEvent, ReviewFile, ReviewModel, ReviewPlace,
-        ReviewTests, ReviewUses,
+        ReviewTests, ReviewUses, TriedChange, TriedChanges,
     },
 };
 
-use super::{affected, compare::CHOOSE, uses::Uses, *};
+use super::{
+    affected,
+    compare::CHOOSE,
+    trials::{self, Trying},
+    uses::Uses,
+    *,
+};
 use crate::{
-    coverage::{self, Coverage},
+    coverage::{self, Coverage, Gap},
     git::{
         comparison::{Comparison, Since},
         mutation::{self, Target},
         review::{Snapshot, Text, Wanted, changes, is_worktree},
+        without::News,
     },
 };
 
@@ -131,6 +138,10 @@ struct State {
     done: Option<String>,
     uses: Option<Uses>,
     coverage: Coverage,
+    /// What the tests say without single changes, by file.
+    tried: BTreeMap<PathBuf, Arc<TriedChanges>>,
+    /// The runs of the tests that tell more of that.
+    trying: Option<Trying>,
     reveal: Option<ReviewPlace>,
     style: SourceStyle,
     model: Rc<ReviewModel>,
@@ -160,14 +171,20 @@ impl State {
             }
         }
         for file in &mut model.files {
-            if let Some(measured) = self.coverage.of(&file.file) {
-                Arc::make_mut(file).measured = Some(Arc::clone(measured));
+            let measured = self.coverage.of(&file.file).map(Arc::clone);
+            let tried = self.tried.get(&file.file).map(Arc::clone);
+            if measured.is_some() || tried.is_some() {
+                let file = Arc::make_mut(file);
+                (file.measured, file.tried) = (measured, tried);
             }
         }
         model.tests = self.coverage.has_tests.then(|| ReviewTests {
             run: CommandId::literal(affected::TEST),
             measure: (self.coverage.has_coverage).then(|| CommandId::literal(affected::MEASURE)),
             next: CommandId::literal(coverage::NEXT_UNCOVERED),
+            try_changes: CommandId::literal(trials::TRY),
+            stop: CommandId::literal(trials::STOP),
+            trying: self.trying.as_ref().map(|trying| trying.progress),
         });
         if let Some(uses) = &mut self.uses
             && let Some(Ok(snapshot)) = &self.snapshot
@@ -436,42 +453,89 @@ impl Review {
         )
     }
 
-    /// Whether the tests of a listed file were measured.
+    /// Whether it is known for a listed file what its tests check.
     fn is_measured(&self) -> bool {
         let state = self.state.borrow();
-        state.model.files.iter().any(|file| file.measured.is_some())
+        (state.model.files.iter()).any(|file| file.measured.is_some() || file.tried.is_some())
     }
 
-    /// Goes to the next changed lines that no test runs, or to the ones before.
-    fn go_to_uncovered(&self, shell: &mut Shell, forward: bool) -> Result<(), String> {
+    pub(super) fn model(&self) -> Rc<ReviewModel> {
+        Rc::clone(&self.state.borrow().model)
+    }
+
+    pub(super) fn is_trying(&self) -> bool {
+        self.state.borrow().trying.is_some()
+    }
+
+    /// Shows how far the runs of the tests are, or `None` once they ended. What
+    /// they told is still shown then.
+    pub(super) fn show_trying(&self, trying: Option<Trying>) {
+        self.update(|state| state.trying = trying);
+    }
+
+    /// Takes what the runs with this number tell, unless they were stopped.
+    pub(super) fn hear_of_trials(&self, number: u64, news: News) {
+        self.update(|state| {
+            let Some(trying) = (state.trying.as_mut()).filter(|trying| trying.number == number)
+            else {
+                return;
+            };
+            match news {
+                News::Begins(tried, count) => (state.tried, trying.progress.1) = (tried, count),
+                News::Tried(file, change) => {
+                    trying.progress.0 += 1;
+                    if let Some(tried) = state.tried.get_mut(&file) {
+                        Arc::make_mut(tried).changes.push(change);
+                    }
+                }
+            }
+        });
+    }
+
+    /// Ends the runs with this number. Returns how many changes no test
+    /// notices, and how many were tried.
+    pub(super) fn tried_all(&self, number: u64) -> Option<(usize, usize)> {
+        let counts = {
+            let state = self.state.borrow();
+            (state.trying.as_ref()).filter(|trying| trying.number == number)?;
+            let tried = state.tried.values().flat_map(|tried| &tried.changes);
+            let unnoticed = tried.clone().filter(|tried| tried.is_unnoticed());
+            (unnoticed.count(), tried.count())
+        };
+        self.show_trying(None);
+        Some(counts)
+    }
+
+    /// Goes to the next gap of this kind, or of any, or to the one before.
+    fn go_to_gap(&self, shell: &mut Shell, forward: bool, kind: Option<Gap>) -> Result<(), String> {
         if !self.is_measured() {
             return Err(coverage::NOT_MEASURED.into());
         }
-        let model = Rc::clone(&self.state.borrow().model);
+        let model = self.model();
         let mut places = Vec::new();
         for (index, file) in model.files.iter().enumerate() {
-            let Some(working) = &file.working else {
-                continue;
-            };
-            let runs = match shown_text(shell, &file.file).filter(|shown| shown != working) {
-                Some(shown) => {
-                    let base = file.base.as_deref().unwrap_or_default();
-                    file.measured_changes(&shown, &line_changes(base, &shown))
-                }
-                None => file.measured_changes(working, &file.changes),
-            };
-            let uncovered = runs.into_iter().filter(|(_, covered)| !covered);
-            places.extend(uncovered.map(|(run, _)| (index, run.start)));
+            let gaps = gaps(file, shell).into_iter();
+            let wanted = gaps.filter(|(_, gap)| kind.is_none_or(|kind| kind == *gap));
+            places.extend(wanted.map(|(line, gap)| ((index, line), gap)));
         }
+        // A change can have both gaps.
+        places.dedup_by_key(|(place, _)| *place);
         let here = shell.active_document().and_then(|document| {
             let path = document.backing_file()?;
             let index = model.files.iter().position(|file| file.file == path)?;
             Some((index, shell.cursor(document.id)?.line.checked_sub(1)?))
         });
-        let side = |(_, place): &(usize, &(usize, usize))| Some(**place).cmp(&here);
+        let side = |(_, (place, _)): &(usize, &((usize, usize), Gap))| Some(*place).cmp(&here);
         let next = coverage::neighbor(places.iter().enumerate(), side, forward);
-        let (at, (index, line)) = next.ok_or("The tests run every measured change")?;
-        shell.set_status(format!("Uncovered change {} of {}", at + 1, places.len()));
+        let (at, ((index, line), kind)) =
+            next.ok_or("The tests check every change that was measured")?;
+        let is_same = places.iter().all(|(_, gap)| gap == kind);
+        let what = match kind {
+            Gap::Uncovered if is_same => "Uncovered",
+            Gap::Unnoticed if is_same => "Unnoticed",
+            _ => "Untested",
+        };
+        shell.set_status(format!("{what} change {} of {}", at + 1, places.len()));
         self.show(model.files[*index].id.clone(), Some(*line));
         Ok(())
     }
@@ -649,6 +713,29 @@ pub(super) fn open_document<'a>(shell: &'a Shell, path: &Path) -> Option<&'a Doc
     })
 }
 
+/// What the tests leave out of the changes of `file`, in the order of the lines.
+fn gaps(file: &ReviewFile, shell: &Shell) -> Vec<(usize, Gap)> {
+    let Some(working) = &file.working else {
+        return Vec::new();
+    };
+    let shown = shown_text(shell, &file.file).filter(|shown| shown != working);
+    let edited =
+        (shown.as_ref()).map(|shown| line_changes(file.base.as_deref().unwrap_or_default(), shown));
+    let text = shown.as_ref().unwrap_or(working);
+    let changes = edited.as_deref().unwrap_or(&file.changes);
+    let runs = file.measured_changes(text, changes).into_iter();
+    let uncovered = runs
+        .filter(|(_, ran)| !ran)
+        .map(|(run, _)| (run.start, Gap::Uncovered));
+    let tried = file.tried_changes(text, changes).into_iter().zip(changes);
+    let unnoticed = tried
+        .filter(|(tried, _)| tried.as_ref().is_some_and(TriedChange::is_unnoticed))
+        .map(|(_, change)| (change.new.start, Gap::Unnoticed));
+    let mut gaps: Vec<_> = uncovered.chain(unnoticed).collect();
+    gaps.sort_by_key(|(line, _)| *line);
+    gaps
+}
+
 /// The text of the file at `path` as its editor shows it, if it is open.
 pub(super) fn shown_text(shell: &Shell, path: &Path) -> Text {
     let session = open_document(shell, path)?.provider.session()?;
@@ -750,14 +837,15 @@ impl Git {
         Some(self.front_review(shell)?.is_measured())
     }
 
-    /// Goes to the next changed lines of the review in front that no test runs,
-    /// or to the ones before. `None` without a review.
-    pub(crate) fn go_to_uncovered(
+    /// Goes to the next gap of this kind, or of any, in the review in front, or to
+    /// the one before. `None` without a review.
+    pub(crate) fn go_to_gap(
         &self,
         shell: &mut Shell,
         forward: bool,
+        kind: Option<Gap>,
     ) -> Option<Result<(), String>> {
-        Some(self.front_review(shell)?.go_to_uncovered(shell, forward))
+        Some(self.front_review(shell)?.go_to_gap(shell, forward, kind))
     }
 
     /// Goes to `file` when the review of its worktree is in front.

@@ -89,6 +89,7 @@ pub mod task;
 pub mod test_support;
 mod text_log;
 pub mod text_search;
+pub mod trial;
 pub mod workspace_edit;
 mod workspace_recovery;
 

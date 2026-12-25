@@ -345,6 +345,26 @@ impl Declaration {
     }
 }
 
+/// The files of the test modules in the crate with the root `main`, as they are
+/// on disk.
+pub(crate) fn test_files(main: &Path) -> BTreeSet<PathBuf> {
+    fn collect(modules: Vec<Module>, is_inside: bool, files: &mut BTreeSet<PathBuf>) {
+        for module in modules {
+            let is_for_tests = is_inside || module.is_for_tests();
+            collect(module.modules, is_for_tests, files);
+            if let Body::File(file) = module.body
+                && is_for_tests
+            {
+                files.insert(file);
+            }
+        }
+    }
+    let modules = Reader::default().modules(main, &Build::default(), &OpenTexts::default());
+    let mut files = BTreeSet::new();
+    collect(modules.unwrap_or_default(), false, &mut files);
+    files
+}
+
 /// Whether only builds for tests have `module`, by its own attributes.
 pub(crate) fn is_test_code(module: &ast::Module) -> bool {
     module.attrs().any(|attribute| match attribute.meta() {
@@ -593,5 +613,23 @@ mod tests {
             names(&OpenTexts::new()),
             ("longer_name".into(), TextPoint::new(1, 5))
         );
+    }
+
+    #[test]
+    fn files_of_test_modules_are_known_by_their_declaration() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("checks")).unwrap();
+        for (name, text) in [
+            ("lib.rs", "mod code;\n#[cfg(test)]\nmod checks;\n"),
+            ("code.rs", "fn half() {}\n"),
+            ("checks.rs", "mod help;\n"),
+            ("checks/help.rs", "fn two() {}\n"),
+        ] {
+            fs::write(root.join(name), text).unwrap();
+        }
+        let files = ["checks.rs", "checks/help.rs"].map(|name| root.join(name));
+        assert_eq!(test_files(&root.join("lib.rs")), files.into());
+        assert_eq!(test_files(&root.join("gone.rs")), BTreeSet::new());
     }
 }

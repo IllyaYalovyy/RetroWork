@@ -7,6 +7,7 @@ mod changes;
 mod compare;
 mod review;
 mod sync;
+mod trials;
 mod uses;
 
 use std::{
@@ -157,6 +158,7 @@ pub(crate) struct Git {
     blame: blame::Blame,
     actions: actions::Actions,
     sync: sync::Sync,
+    trials: trials::Trials,
 }
 
 impl Git {
@@ -183,6 +185,7 @@ impl Git {
             blame: blame::Blame::default(),
             actions: actions::Actions::new(cx.inbox().clone()),
             sync: sync::Sync::default(),
+            trials: trials::Trials::default(),
         });
         cx.provide(git.clone())?;
         cx.manage(git.clone());
@@ -190,6 +193,7 @@ impl Git {
         git.contribute_changes(cx)?;
         git.contribute_review(cx)?;
         git.contribute_tests(cx)?;
+        git.contribute_trials(cx)?;
         git.contribute_compare(cx)?;
         git.contribute_blame(cx)?;
         git.contribute_actions(cx)?;

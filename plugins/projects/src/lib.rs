@@ -54,6 +54,7 @@ mod files;
 mod follow;
 mod git;
 mod health;
+mod languages;
 mod launch_save;
 pub mod model;
 mod module_tests;
@@ -66,6 +67,7 @@ mod session;
 mod source_trees;
 mod terminal;
 mod testing;
+pub mod trial;
 mod verification;
 mod views;
 pub use configurations::RunConfiguration;
@@ -74,6 +76,7 @@ pub use dep_info::{CompilerInputs, DependencyFiles};
 pub use dependencies::DependencyPackage;
 pub use files::{COMMAND_NEW_FILE, COMMAND_SELECT_OPENED};
 pub use health::ProjectIssue;
+pub use languages::Language;
 pub use registry::ProjectRegistry;
 pub use session::MAX_RECENT_PROJECTS;
 pub use source_trees::{SourceLink, SourceTreeTarget, SourceTrees, TargetSourceTree};
@@ -345,6 +348,15 @@ impl State {
             })
     }
 
+    /// The project whose folder has `file`, the innermost one if there are
+    /// several.
+    fn session_with(&self, file: &Path) -> Option<&Session> {
+        let root = |session: &Session| Some(session.project()?.root.clone());
+        (std::iter::once(&self.active).chain(self.others.values()))
+            .filter(|session| root(session).is_some_and(|root| file.starts_with(root)))
+            .max_by_key(|session| root(session).map(|root| root.components().count()))
+    }
+
     /// The project that the user works on in the folder `root`: the active one,
     /// or else another one that is there.
     fn session_near(&self, root: &Path) -> Option<&Session> {
@@ -471,6 +483,7 @@ pub struct ProjectWorkspace {
     cargo_save_observers: retrowork_platform::Registry<CargoSaveObserver>,
     health: retrowork_platform::Registry<health::IssueProvider>,
     source_trees: retrowork_platform::Registry<SourceTrees>,
+    languages: retrowork_platform::Registry<Language>,
     coverage_editor: RefCell<coverage::Editor>,
 }
 
@@ -515,6 +528,7 @@ impl ProjectWorkspace {
             cargo_save_observers: retrowork_platform::Registry::new(ModuleId::literal(MODULE_ID)),
             health: retrowork_platform::Registry::new(ModuleId::literal(MODULE_ID)),
             source_trees: retrowork_platform::Registry::new(ModuleId::literal(MODULE_ID)),
+            languages: retrowork_platform::Registry::new(ModuleId::literal(MODULE_ID)),
             state: RefCell::new(State {
                 last_launch: None,
                 active: Session::default(),
@@ -626,6 +640,12 @@ impl ProjectWorkspace {
         if let Some(session) = self.state.borrow_mut().session_for_root_mut(root) {
             session.background_problems = Some((source, diagnostics));
         }
+    }
+
+    /// The folder of the open project that has `file`.
+    pub fn root_of(&self, file: &Path) -> Option<PathBuf> {
+        let state = self.state.borrow();
+        Some(state.session_with(file)?.project()?.root.clone())
     }
 
     /// Every open project, oldest first, with the paths it declares as
