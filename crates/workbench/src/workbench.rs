@@ -196,6 +196,8 @@ pub struct Workbench {
     caret_rest: Option<Task<()>>,
     /// A modal dialog owns input until it has finished closing.
     dialog_open: bool,
+    /// Whether the open dialog shows a view of a module, other than a list.
+    dialog_view: bool,
     open_menu: Option<MenuId>,
     /// The status label the open menu belongs to; `None` for the menu bar.
     menu_from_status: Option<String>,
@@ -427,6 +429,7 @@ impl Workbench {
             path_prompt: None,
             caret_rest: None,
             dialog_open: false,
+            dialog_view: false,
             open_menu: None,
             menu_from_status: None,
             message: render::ShownMessage::default(),
@@ -539,26 +542,8 @@ impl Workbench {
         if self.shutdown.is_some() {
             return false;
         }
-        let dialog = self
-            .platform
-            .shell()
-            .active_view(ViewLocation::Dialog)
-            .is_some();
         let accepted = self.platform.view_event(target, event).is_ok();
-        if dialog
-            && self.dialog_open
-            && self.chooser.is_none()
-            && self
-                .platform
-                .shell()
-                .active_view(ViewLocation::Dialog)
-                .is_none()
-        {
-            window.close_dialog(cx);
-            self.close_dialog_view(window, cx);
-        } else {
-            self.after_change(window, cx);
-        }
+        self.after_change(window, cx);
         accepted
     }
 
@@ -797,9 +782,16 @@ impl Workbench {
         self.apply_theme(Some(window), cx);
         self.keymap.reload(&self.platform, cx);
         if self.dialog_open {
+            // A module can close its dialog at any time, for example when a
+            // worker has finished.
             let shown = self.platform.shell().active_view(ViewLocation::Dialog);
-            if self.chooser.is_some() && shown.is_none() {
-                self.close_chooser(window, cx);
+            if shown.is_none() {
+                if self.chooser.is_some() {
+                    self.close_chooser(window, cx);
+                } else if self.dialog_view {
+                    window.close_dialog(cx);
+                    self.close_dialog_view(window, cx);
+                }
             }
             cx.notify();
             return;

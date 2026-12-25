@@ -20,6 +20,7 @@ impl Workbench {
         let title = (self.platform.contributions().view(&view))
             .map_or_else(|| view.to_string(), |spec| spec.title.clone());
         self.dialog_open = true;
+        self.dialog_view = true;
         self.open_menu = None;
         self.platform
             .shell_mut()
@@ -102,6 +103,7 @@ impl Workbench {
         if !self.dialog_open {
             return;
         }
+        self.dialog_view = false;
         self.platform.close_dialog();
         let owner = cx.weak_entity();
         window.on_next_frame(move |window, cx| {
