@@ -362,8 +362,23 @@ checked files to the last commit and replaces its message.
 
 Git > Blame (Ctrl+Alt+H) opens a pane on the right that tells who last
 changed the line of the caret, when, and in which commit, with its message.
-While it is open it follows the caret, also in unsaved text. The button beside
-its tab copies the id of the commit.
+While it is open it follows the caret, also in unsaved text. The buttons beside
+its tab review that commit, copy its id, and list all commits that changed the
+line.
+
+Git > History (Ctrl+Alt+Y) lists the commits of the branch below the editor.
+Beside the list are the message of the selected one and the files that it
+changed. Enter reviews the commit: the files open as they are now without what it
+changed, so you can go on working in them. A click on a file goes to its changes.
+The field above the list finds commits by words of the message, by author or by
+id, and Ctrl+F in the list leads to it. The context menu also compares all files
+with a commit and copies its id.
+
+Git > File History lists only the commits that changed the file in front, also
+under an older name. The context menus of the project trees have it for files and
+folders. Line History in the editor's context menu does the same for the selected
+lines or the line of the caret, through all edits above them. Both show the
+changed lines, too, which may be gone from the present file.
 [Limits of Git status and the review](docs/architecture.md#git-status)
 
 ## Comments on code

@@ -47,6 +47,11 @@ const READING: &str = "Reading the changes…";
 #[derive(Clone, Debug, PartialEq)]
 struct ShowFile(String, Option<usize>);
 
+/// Asks an open review to compare the files with something else, and to go to a
+/// file then if that is among the changes.
+#[derive(Clone, Debug, PartialEq)]
+struct ShowSince(Base, Option<ShowFile>);
+
 /// What a review compares the files with.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) enum Base {
@@ -130,6 +135,8 @@ struct State {
     /// The commit that takes the place of `base` as soon as the changes since
     /// then were read.
     next: Option<Since>,
+    /// The file to go to in the changes since the commit, once they were read.
+    awaited: Option<ShowFile>,
     /// The commit that the user chose beside the ones that are offered.
     chosen: Option<Since>,
     /// Whether a comparison with an older commit only shows what is left to
@@ -317,6 +324,22 @@ impl State {
         } else {
             "You reviewed every change.".into()
         };
+    }
+
+    /// Goes to the file that the user asked for together with a commit, once it
+    /// is known what differs since then. Perhaps nothing does in this file.
+    fn go_to_awaited(&mut self) {
+        let Some(ShowFile(id, line)) = self.awaited.take_if(|_| self.next.is_none()) else {
+            return;
+        };
+        let Some(comparison) = self.comparison() else {
+            self.awaited = Some(ShowFile(id, line));
+            return;
+        };
+        if let Some(state) = comparison.file(&id).map(|compared| compared.file.state) {
+            self.hides_reviewed &= state == Staged::No;
+            self.reveal = Some(next_place(self.reveal.as_ref(), id, line));
+        }
     }
 
     /// The comparison with an older commit that is shown.
@@ -705,7 +728,7 @@ impl Review {
     pub(super) fn compare_with(&self, base: Base, marks: &Marks) {
         self.update(|state| {
             let mut choices: &[Choice] = &[];
-            state.next = None;
+            (state.next, state.awaited) = (None, None);
             if let Some(Ok(snapshot)) = &state.snapshot {
                 marks.set_base(&snapshot.branch, base.id());
                 choices = &snapshot.choices;
@@ -754,6 +777,7 @@ impl Review {
                 state.done.take_if(|id| !unchanged(id));
             }
             state.snapshot = Some(snapshot);
+            state.go_to_awaited();
         });
     }
 }
@@ -782,6 +806,14 @@ impl ViewProvider for Review {
         }
         let git = (cx.services.get::<Git>())
             .ok_or_else(|| CommandError::failed("Git is not available"))?;
+        if let Some(ShowSince(base, file)) = event.get() {
+            self.compare_with(base.clone(), &git.marks);
+            self.update(|state| {
+                state.awaited.clone_from(file);
+                state.go_to_awaited();
+            });
+            return Ok(());
+        }
         match event.get::<ReviewEvent>() {
             Some(event) => git.review_event(self, event, cx),
             None => Ok(()),
@@ -924,17 +956,22 @@ impl Git {
             Some(click) => shell.document(click.document),
             None => shell.active_document(),
         };
-        let repos = self.repositories.borrow();
-        let within = document.and_then(Document::backing_file).and_then(|path| {
-            let roots = (repos.worktrees.keys()).filter(|root| path.starts_with(root));
-            let root = roots.max_by_key(|root| root.components().count())?;
-            Some((root.clone(), path.strip_prefix(root).ok()?.to_owned()))
-        });
-        drop(repos);
-        match within {
+        let file = document.and_then(Document::backing_file);
+        match file.and_then(|path| self.place_in_worktree(path)) {
             Some((root, file)) => Some((root, Some(file))),
             None => Some((self.commit_root()?, None)),
         }
+    }
+
+    /// The worktree that has the file or folder at `path`, and the path in it. One
+    /// without an open project is known as long as its review is open.
+    pub(super) fn place_in_worktree(&self, path: &Path) -> Option<(PathBuf, PathBuf)> {
+        let (repos, reviews) = (self.repositories.borrow(), self.reviews.list());
+        let roots = (repos.worktrees.keys()).chain(reviews.iter().map(|review| &review.root));
+        let root = roots
+            .filter(|root| path.starts_with(root))
+            .max_by_key(|root| root.components().count())?;
+        Some((root.clone(), path.strip_prefix(root).ok()?.to_owned()))
     }
 
     /// The review whose document is in front.
@@ -1408,6 +1445,23 @@ pub(super) fn open_review(
         ),
         None => shell.open_document(kind, root),
     }
+}
+
+/// Opens the review of the worktree at `root` to compare the files with `base`.
+/// Goes to a zero-based line of a file in it, or to the first change of the file,
+/// if that has any.
+pub(super) fn open_with_base(
+    shell: &mut Shell,
+    root: &Path,
+    base: Base,
+    place: Option<(PathBuf, Option<usize>)>,
+) {
+    let file = place.map(|(file, line)| ShowFile(navigation::file_id(&file), line));
+    shell.open_document_with_event(
+        DocumentKind::literal(KIND),
+        root.to_string_lossy(),
+        ViewEvent::Native(NativeValue::new(ShowSince(base, file))),
+    );
 }
 
 impl DocumentFactory for Git {

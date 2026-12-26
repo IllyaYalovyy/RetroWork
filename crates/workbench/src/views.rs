@@ -62,6 +62,7 @@ pub fn row_icon(kind: RowKind) -> Icon {
         RowKind::GeneratedSource => IconName::Sparkles,
         RowKind::File => IconName::FileText,
         RowKind::Repository => IconName::GitBranch,
+        RowKind::Commit => IconName::GitCommitHorizontal,
         RowKind::Review => IconName::GitCompare,
         RowKind::Match => IconName::Search,
         RowKind::Name(kind) => name_icon(kind),

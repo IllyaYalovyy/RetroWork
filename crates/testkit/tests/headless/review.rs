@@ -907,3 +907,54 @@ fn a_branch_is_reviewed_commit_by_commit(cx: &mut TestAppContext) {
     ui.expect_text("doc.review.summary", "1 of 3 files reviewed, +63 −4")
         .unwrap();
 }
+
+#[gpui::test]
+fn a_commit_from_the_history_is_reviewed(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().canonicalize().unwrap();
+    let mut driver = review_window(cx, &root, Some("topic"));
+    fs::write(root.join("other.txt"), "one\nII\n").unwrap();
+    git(&root, &[&["commit", "-a", "-m", "Numbers"]]);
+    let mut ui = Ui::new(&mut driver);
+    ui.expect_text("doc.review.base", "main").unwrap();
+
+    // The list has the keyboard. Enter goes on in the review.
+    ui.press("ctrl-alt-y").unwrap();
+    let summary = "view.git.history.summary";
+    ui.expect_text(summary, "3 commits").unwrap();
+    let text = "view.git.history.text";
+    ui.expect_text_contains(text, "1 file changed +1 −1")
+        .unwrap();
+    ui.press("down").unwrap();
+    ui.expect_text_contains(text, "3 files changed +62 −3")
+        .unwrap();
+    ui.press("enter").unwrap();
+    ui.expect_text("doc.review.base", "Commit 1 of 2: Topic")
+        .unwrap();
+    ui.press("ctrl-alt-pagedown").unwrap();
+    ui.expect_focused(&id(".source")).unwrap();
+
+    // A search starts from the list and goes back to it.
+    ui.press("ctrl-alt-y").unwrap();
+    ui.expect_text(summary, "3 commits").unwrap();
+    ui.press("ctrl-f").unwrap();
+    ui.expect_focused("view.git.history.field.query").unwrap();
+    ui.type_text("numbers").unwrap();
+    ui.expect_text(summary, "1 commit").unwrap();
+    ui.press("enter").unwrap();
+    ui.press("enter").unwrap();
+    ui.expect_text("doc.review.base", "Commit 2 of 2: Numbers")
+        .unwrap();
+
+    // The lines of an editor have a history of their own.
+    let other = "doc.review.other.txt.source";
+    ui.click(other).unwrap();
+    ui.press("ctrl-end").unwrap();
+    ui.press("up").unwrap();
+    ui.right_click(other).unwrap();
+    ui.click("context.editor.line-history").unwrap();
+    ui.expect_text("view.git.history.field.about", "Line 2 of other.txt")
+        .unwrap();
+    ui.expect_text(summary, "3 commits").unwrap();
+    ui.expect_text_contains(text, "+II").unwrap();
+}

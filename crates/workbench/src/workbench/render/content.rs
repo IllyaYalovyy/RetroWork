@@ -82,6 +82,11 @@ impl Workbench {
                 let text = self.render_text(format!("{prefix}.text"), target, text, window, cx);
                 self.with_text(&prefix, list, text, cx)
             }
+            ViewContent::TreeMarkdown(tree, text) => {
+                let list = self.render_tree(prefix.clone(), target.clone(), tree, window, cx);
+                let text = self.render_markdown(prefix.clone(), target, text, cx);
+                self.with_text(&prefix, list, text, cx)
+            }
             ViewContent::ComponentTable(model) => {
                 self.render_component_table(prefix, target, model, window, cx)
             }

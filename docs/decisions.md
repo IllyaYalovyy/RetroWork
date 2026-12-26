@@ -172,6 +172,11 @@ its own thread and skips the lines that the caret has left. The lock file holds
 gix-mailmap at 0.36.1: 0.36.2 needs a newer gix-actor than gix 0.90 uses, and
 the two do not compile together.
 
+The history of a branch is gix's revision walk. Gix has no history of a file or
+of lines. `git log -L` has one, but it takes no unsaved text and tells it as a
+patch to parse, so the pane has its own walk on top of gix, with the rows moved
+through each change as those of comments are.
+
 ## Git writes
 
 Use the native Git executable (2.56 on the development host) through the

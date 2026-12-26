@@ -192,6 +192,8 @@ pub enum RowKind {
     File,
     /// A Git worktree.
     Repository,
+    /// A commit. Who made it and when stand at the end of its row.
+    Commit,
     /// The files under review.
     Review,
     /// A text search match.
@@ -846,6 +848,8 @@ pub enum ViewContent {
     /// Such a tree with the text about its selected node beside it, or below it
     /// in a narrow place.
     TreeText(TreeModel, TextModel),
+    /// The same with formatted text.
+    TreeMarkdown(TreeModel, MarkdownModel),
     /// A table with an optional filter.
     Table(TableModel),
     /// A row-selectable table with component-provided pointer and keyboard navigation.
@@ -875,7 +879,10 @@ impl ViewContent {
     /// The tree in the content, if there is one.
     pub fn into_tree(self) -> Option<TreeModel> {
         match self {
-            Self::Tree(tree) | Self::TreeForm(tree, _) | Self::TreeText(tree, _) => Some(tree),
+            Self::Tree(tree)
+            | Self::TreeForm(tree, _)
+            | Self::TreeText(tree, _)
+            | Self::TreeMarkdown(tree, _) => Some(tree),
             _ => None,
         }
     }

@@ -5,6 +5,7 @@ mod affected;
 mod blame;
 mod changes;
 mod compare;
+mod history;
 mod order;
 mod repeat;
 mod review;
@@ -158,6 +159,7 @@ pub(crate) struct Git {
     marks: Arc<Marks>,
     compare: compare::Compare,
     blame: blame::Blame,
+    history: history::History,
     actions: actions::Actions,
     sync: sync::Sync,
     trials: trials::Trials,
@@ -185,6 +187,7 @@ impl Git {
             marks: Arc::new(Marks::new(reviewed)),
             compare: compare::Compare::default(),
             blame: blame::Blame::default(),
+            history: history::History::default(),
             actions: actions::Actions::new(cx.inbox().clone()),
             sync: sync::Sync::default(),
             trials: trials::Trials::default(),
@@ -199,6 +202,7 @@ impl Git {
         git.contribute_repeat(cx)?;
         git.contribute_compare(cx)?;
         git.contribute_blame(cx)?;
+        git.contribute_history(cx)?;
         git.contribute_actions(cx)?;
         git.contribute_sync(cx)?;
         contribute_profile(cx)?;
@@ -451,6 +455,7 @@ impl DocumentObserver for Git {
         // A file that a write waits for may have been saved.
         self.write_next(cx);
         self.follow_line(cx);
+        self.follow_history(cx);
         let projects: Vec<_> = self
             .workspace
             .open_projects()
@@ -727,6 +732,7 @@ fn contribute_profile(cx: &mut ActivationContext<'_>) -> Result<(), ActivationEr
         ("git.push", "Push", "arrow-up-from-line"),
         ("git.switch-branch", "Switch Branch…", "git-branch"),
         ("git.show-blame", "Git Blame", "user-round-search"),
+        ("git.show-history", "Git History", "git-graph"),
     ];
     cx.toolbar_buttons(BUTTONS, 410, &buttons)?;
     cx.profile(

@@ -4,11 +4,16 @@ use chrono::{DateTime, FixedOffset};
 use retrowork_platform::{CommandDefinition, DesktopRequest, MarkdownModel, ago, markdown_text};
 
 use super::*;
-use crate::git::blame::{Authored, Origin, origin};
+use crate::git::{
+    blame::{Authored, Origin, origin},
+    comparison::Since,
+};
+use gix::{ObjectId, date::Time};
 
 pub(super) const VIEW: &str = "git.blame";
 const SHOW: &str = "git.show-blame";
 const COPY: &str = "git.copy-commit-id";
+const REVIEW: &str = "git.review-blamed-commit";
 
 /// How long the caret rests before the history of its line is read.
 const REST: Duration = Duration::from_millis(120);
@@ -87,7 +92,33 @@ impl Git {
                 (checked.blame.commit().map(drop)).ok_or_else(|| "Blame shows no commit".into())
             }),
         )?;
-        cx.view_action(view, "copy", copy, None, 0)
+        cx.view_action(view.clone(), "copy", copy, None, 2)?;
+        let review = CommandId::literal(REVIEW);
+        let (blame, checked) = (self.clone(), self.clone());
+        cx.register_command(
+            CommandDefinition::new(review.clone(), "Review Commit of This Line", move |cx| {
+                blame.review_line(cx.shell);
+                Ok(())
+            })
+            .available_when(move |_, _, _| {
+                (checked.blame.commit().map(drop)).ok_or_else(|| "Blame shows no commit".into())
+            }),
+        )?;
+        cx.view_action(view, "git-compare", review, None, 0)
+    }
+
+    /// Reviews the commit that the line of the caret comes from.
+    fn review_line(&self, shell: &mut Shell) {
+        let shown = self.blame.shown.borrow();
+        let place = shown.as_ref().and_then(|shown| {
+            let id = ObjectId::from_hex(shown.commit.as_ref()?.as_bytes()).ok()?;
+            let (root, file) = self.place_in_worktree(&shown.line.path)?;
+            Some((root, id, (file, Some(shown.line.number - 1))))
+        });
+        if let Some((root, id, place)) = place {
+            let base = review::Base::Since(Since::Only(id));
+            review::open_with_base(shell, &root, base, Some(place));
+        }
     }
 
     /// Asks about the line of the caret while the pane is on screen.
@@ -180,10 +211,7 @@ impl Shown {
     fn new(line: Line, result: Result<Origin, String>) -> Self {
         let (text, hint, commit) = match result {
             Ok(Origin::Commit(commit)) => {
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |now| now.as_secs() as i64);
-                (describe(&commit, now), String::new(), Some(commit.id))
+                (describe(&commit, "", now()), String::new(), Some(commit.id))
             }
             Ok(Origin::Uncommitted) => {
                 (String::new(), "This line is not committed yet".into(), None)
@@ -205,23 +233,37 @@ impl Shown {
     }
 }
 
-/// The commit as formatted text: its summary, its author, when it was made,
-/// its id and the rest of its message.
-fn describe(commit: &Authored, now: i64) -> String {
+/// The seconds since 1970, by which commits tell their time.
+pub(super) fn now() -> i64 {
+    (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH))
+        .map_or(0, |now| now.as_secs() as i64)
+}
+
+/// When a commit was made, in the time zone of its author, with the parts that
+/// `format` names.
+pub(super) fn made(time: Time, format: &str) -> String {
+    let zone = FixedOffset::east_opt(time.offset);
+    (DateTime::from_timestamp(time.seconds, 0).zip(zone))
+        .map(|(time, zone)| time.with_timezone(&zone))
+        .map(|time| time.format(format).to_string())
+        .unwrap_or_default()
+}
+
+/// The commit as formatted text: its summary, its author, when it was made, its
+/// id, the `names` of its branches and tags, and the rest of its message.
+pub(super) fn describe(commit: &Authored, names: &str, now: i64) -> String {
     let mut text = format!(
         "**{}**\n\n{}, {}\n\n",
         markdown_text(&commit.summary),
         markdown_text(&commit.author),
         ago(now - commit.time.seconds)
     );
-    let made = DateTime::from_timestamp(commit.time.seconds, 0)
-        .zip(FixedOffset::east_opt(commit.time.offset))
-        .map(|(time, zone)| time.with_timezone(&zone));
-    if let Some(made) = made {
-        text.push_str(&format!("{} · ", made.format("%-d %b %Y, %H:%M")));
-    }
     let id = commit.id.get(..10).unwrap_or(&commit.id);
-    text.push_str(&format!("`{id}`"));
+    let time = made(commit.time, "%-d %b %Y, %H:%M");
+    text.push_str(&format!("{time} · `{id}`"));
+    if !names.is_empty() {
+        text.push_str(&format!(" · {}", markdown_text(names)));
+    }
     if !commit.body.is_empty() {
         text.push_str(&format!("\n\n{}", markdown_text(&unwrapped(&commit.body))));
     }
@@ -293,8 +335,9 @@ mod tests {
             body: "A line that is long enough to be broken by the editor\nof messages. End.\n\nReviewed-by: Bob".into(),
         };
         assert_eq!(
-            describe(&commit, 1_700_000_000 + 3 * 86_400),
-            "**Use \\<T\\>**\n\nAda \\*L\\*, 3 days ago\n\n14 Nov 2023, 23:13 · `0123456789`\n\n\
+            describe(&commit, "main, v1", 1_700_000_000 + 3 * 86_400),
+            "**Use \\<T\\>**\n\nAda \\*L\\*, 3 days ago\n\n\
+             14 Nov 2023, 23:13 · `0123456789` · main\\, v1\n\n\
              A line that is long enough to be broken by the editor of messages\\. End\\.\n\n\
              Reviewed\\-by\\: Bob"
         );

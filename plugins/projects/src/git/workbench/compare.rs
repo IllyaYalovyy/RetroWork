@@ -210,7 +210,7 @@ impl Git {
     }
 
     /// The review in front, or else the place that Review Changes goes to.
-    fn review_or_place(&self, shell: &Shell) -> Option<(PathBuf, Option<PathBuf>)> {
+    pub(super) fn review_or_place(&self, shell: &Shell) -> Option<(PathBuf, Option<PathBuf>)> {
         let front = shell.front_document();
         match front.filter(|front| front.kind.as_str() == review::KIND) {
             Some(review) => Some((PathBuf::from(&review.resource), None)),

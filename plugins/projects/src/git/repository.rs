@@ -128,6 +128,8 @@ impl FileStatus {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Status {
     pub(super) branch: String,
+    /// The commit that is checked out, once there is one.
+    pub(super) commit: Option<gix::ObjectId>,
     pub(super) files: BTreeMap<PathBuf, FileStatus>,
     pub(super) limited: bool,
     pub(super) skipped_filters: usize,
@@ -200,6 +202,7 @@ pub(super) fn status(repo: &gix::Repository) -> gix::Result<Status> {
     );
     let mut result = Status {
         branch,
+        commit: head.id().map(gix::Id::detach),
         files: BTreeMap::new(),
         limited: false,
         skipped_filters: 0,

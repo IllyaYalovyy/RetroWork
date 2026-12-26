@@ -162,6 +162,13 @@ would store it, on top of the last commit, so that lines without a commit are
 those the user changed. An answer is shown only while the caret is still on that
 line of that text.
 
+The History pane reads each list on a thread of its own, which sends the commits
+in parts and ends when another list is asked for. The walk for a file goes back
+through its versions by their object ids and compares texts only for a commit that
+changed the file, to find a rename or to move the rows on. Of a merge it follows
+only the side that the file came from. A list is read again only if a branch or a
+tag moved.
+
 Each Projects tree uses its project's worktree snapshot, including when a
 parent and nested repository both track a path. Changes identifies rows by
 worktree. At dispatch the editor must still resolve a regular working file

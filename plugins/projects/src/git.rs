@@ -2,6 +2,7 @@
 
 mod blame;
 mod comparison;
+mod history;
 mod index;
 mod marks;
 mod mutation;

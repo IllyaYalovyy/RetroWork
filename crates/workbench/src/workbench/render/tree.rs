@@ -13,7 +13,7 @@ use super::*;
 use gpui::{
     Bounds, HighlightStyle, ListAlignment, ListState, StrikethroughStyle, StyledText,
     component::{checkbox::Checkbox, scroll::ScrollableElement as _},
-    list,
+    list, relative,
 };
 use retrowork_platform::{
     CodeLine, MenuContext, RowAction, RowKind, TreeNode, changes::Staged, counted, nodes_to,
@@ -914,6 +914,8 @@ impl Workbench {
                 .children(detail)
                 .into_any_element();
         }
+        // Details that every row has stand in a column of their own.
+        let has_column = node.kind == Some(RowKind::Commit);
         let heading = depth == 0
             && matches!(
                 node.kind,
@@ -928,6 +930,7 @@ impl Workbench {
                 div()
                     .min_w_0()
                     .truncate()
+                    .when(has_column, |label| label.flex_1())
                     .when(heading, |label| label.font_weight(gpui::FontWeight::BOLD))
                     .when_some(color, |label, color| label.text_color(tone(color)))
                     .child(name),
@@ -939,8 +942,14 @@ impl Workbench {
                     Some(RowKind::Name(_) | RowKind::Value | RowKind::Run(_))
                 );
                 div()
-                    .flex_1()
                     .min_w_0()
+                    .map(|part| {
+                        if has_column {
+                            part.flex_none().max_w(relative(0.4))
+                        } else {
+                            part.flex_1()
+                        }
+                    })
                     .whitespace_nowrap()
                     .overflow_hidden()
                     .map(|part| {

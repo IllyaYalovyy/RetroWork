@@ -179,6 +179,14 @@ to closed files, but the marks of such a file are right when it is opened.
   date, the commit and the message for the line of the caret. It follows the
   caret and unsaved edits, and says when a line is not committed yet, a file is
   not tracked or a file is not in a worktree. A `.mailmap` gives the names.
+- Git > History (Ctrl+Alt+Y) lists the commits of the branch, latest first, with
+  their branches and tags, author and date. File History and Line History list
+  those that changed a file, a folder or some lines, and follow a file to its
+  older names but not a folder. Each shows 1,000 commits at first. The search
+  goes through all of them. Beside the list are the message, the first 200
+  changed files with the numbers of changed lines, and for a file up to 500 of
+  these lines. Enter reviews a commit in the present files. The list follows
+  commits, fetches and checkouts.
 
 - The check boxes, buttons and context menu of Changes stage, unstage and
   discard whole files. Checking a file saves it first. Discard refuses files

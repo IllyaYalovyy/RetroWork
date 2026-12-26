@@ -37,6 +37,26 @@ pub(super) struct Authored {
     pub(super) body: String,
 }
 
+impl Authored {
+    /// Reads who made a commit and why, with the names from `mailmap`.
+    pub(super) fn of(
+        commit: &gix::Commit<'_>,
+        mailmap: &gix::mailmap::Snapshot,
+    ) -> gix::Result<Self> {
+        let author = mailmap.resolve(commit.author()?);
+        let message = commit.message()?;
+        Ok(Self {
+            id: commit.id.to_string(),
+            author: author.name.to_str_lossy().into_owned(),
+            time: author.time,
+            summary: message.summary().to_str_lossy().into_owned(),
+            body: (message.body)
+                .map(|body| body.to_str_lossy().trim().to_owned())
+                .unwrap_or_default(),
+        })
+    }
+}
+
 /// Finds the commit that last changed `line`, counted from one, of the file at
 /// `path`. `text` is the file as it is in the editor, saved or not. Reads the
 /// history back to that commit, so it belongs on a worker.
@@ -91,18 +111,8 @@ pub(super) fn origin(path: &Path, text: &str, line: usize) -> gix::Result<Origin
     let Some(id) = commit else {
         return Ok(Origin::Uncommitted);
     };
-    let commit = repo.find_commit(id)?;
-    let author = repo.open_mailmap().resolve(commit.author()?);
-    let message = commit.message()?;
-    Ok(Origin::Commit(Authored {
-        id: id.to_string(),
-        author: author.name.to_str_lossy().into_owned(),
-        time: author.time,
-        summary: message.summary().to_str_lossy().into_owned(),
-        body: (message.body)
-            .map(|body| body.to_str_lossy().trim().to_owned())
-            .unwrap_or_default(),
-    }))
+    let commit = Authored::of(&repo.find_commit(id)?, &repo.open_mailmap())?;
+    Ok(Origin::Commit(commit))
 }
 
 #[cfg(test)]

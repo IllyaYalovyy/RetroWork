@@ -911,8 +911,8 @@ impl Workbench {
         };
         let (bar, sections) = match content {
             Some(ViewContent::TreeForm(tree, form)) => (tree.bar, form.sections),
-            Some(ViewContent::Tree(tree)) => (tree.bar, Vec::new()),
-            _ => return,
+            Some(content) => (content.into_tree().and_then(|tree| tree.bar), Vec::new()),
+            None => return,
         };
         let above = (bar.into_iter().flat_map(|bar| bar.fields))
             .map(|field| (field.id, field.value, Sent::WithEveryChange));

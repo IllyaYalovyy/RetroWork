@@ -17,7 +17,7 @@ use retrowork_editor::{go_to_source_file, open_source, reveal_source};
 use retrowork_platform::{
     CommandContext, CommandError, DesktopRequest, DocumentId, DocumentObserver, FocusTarget,
     GutterClick, Inbox, ModuleResource, SessionState, Shell, ShutdownWorker, TextPoint, ViewId,
-    changes::line_changes, counted, document_session::DocumentSession, review::ReviewFile,
+    changes::line_changes, counted, review::ReviewFile,
 };
 use retrowork_projects::ProjectWorkspace;
 use serde::{Deserialize, Serialize};
@@ -558,7 +558,7 @@ impl Comments {
         if !state.kept.contains_key(&file.home.name) || open.revision != session.revision() {
             return Err(LOADING.into());
         }
-        let selected = selected_rows(&session);
+        let selected = session.selected_rows();
         let is_selected = selected.is_some();
         let rows = selected.unwrap_or_else(|| {
             let row = session.cursor().line - 1;
@@ -1422,17 +1422,6 @@ impl ModuleResource for Comments {
     fn begin_shutdown(&self) -> Option<ShutdownWorker> {
         self.worker.borrow_mut().take().map(Worker::finish)
     }
-}
-
-/// The rows of the text that is selected in an editor.
-fn selected_rows(session: &DocumentSession) -> Option<Range<usize>> {
-    let bytes = session.selection().filter(|bytes| !bytes.is_empty())?;
-    let text = session.text();
-    let row = |byte| text.byte_to_line_idx(byte, ropey::LineType::LF);
-    let (first, last) = (row(bytes.start), row(bytes.end));
-    // A selection of whole lines ends before the first character of the next one.
-    let ends_before = last > first && text.line_to_byte_idx(last, ropey::LineType::LF) == bytes.end;
-    Some(first..last + usize::from(!ends_before))
 }
 
 /// Whether the editor of a document has changes that are not on disk.

@@ -84,8 +84,9 @@ impl<'a> MovedRows<'a> {
         }
     }
 
-    /// Where `rows` are now. When every one of them was replaced by another
-    /// number of rows, fails with the part of those that is in their place.
+    /// Where `rows` are now, which must be at least one. When every one of them
+    /// was replaced by another number of rows, fails with the part of those that
+    /// is in their place.
     pub fn moved(&self, rows: &Range<usize>) -> Result<Range<usize>, Range<usize>> {
         let end_within = |change: &LineChange| {
             if rows.end >= change.old.end {

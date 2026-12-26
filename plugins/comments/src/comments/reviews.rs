@@ -395,7 +395,7 @@ impl Comments {
         if let Some(session) = session
             && let Some(path) = session.backing_path()
         {
-            return Ok((path, selected_rows(&session)));
+            return Ok((path, session.selected_rows()));
         }
         (self.workspace.project())
             .map(|project| (project.root.clone(), None))

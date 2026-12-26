@@ -1055,6 +1055,19 @@ impl DocumentSession {
         self.0.borrow().selection.clone()
     }
 
+    /// The rows of the selected text, counted from zero, or `None` if no text is
+    /// selected.
+    pub fn selected_rows(&self) -> Option<Range<usize>> {
+        let bytes = self.selection().filter(|bytes| !bytes.is_empty())?;
+        let text = self.text();
+        let row = |byte| text.byte_to_line_idx(byte, ropey::LineType::LF);
+        let (first, last) = (row(bytes.start), row(bytes.end));
+        // A selection of whole lines ends before the first character of the next one.
+        let end = text.line_to_byte_idx(last, ropey::LineType::LF);
+        let ends_before = last > first && end == bytes.end;
+        Some(first..last + usize::from(!ends_before))
+    }
+
     /// What tools found wrong, by place, for editors to mark. Edits move the
     /// places with their text. A problem found in the saved file is left out
     /// once its own text is edited. A new list is a new allocation, so viewers
