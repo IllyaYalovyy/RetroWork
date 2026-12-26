@@ -37,7 +37,7 @@ mod overlooked;
 mod pane;
 mod remarks;
 
-use std::rc::Rc;
+use std::{path::Path, rc::Rc};
 
 use retrowork_assistant::Assistant;
 use retrowork_comments::Comments;
@@ -48,6 +48,7 @@ use retrowork_platform::{
     DocumentId, MenuId, Module, ModuleManifest, Shell, ViewId, ViewLocation, core::MENU_VIEW,
     document_session::DocumentSession, settings::SettingDefinition,
 };
+use retrowork_projects::ProjectWorkspace;
 use semver::Version;
 
 use needs::Needs;
@@ -104,11 +105,17 @@ impl Module for SuggestionsModule {
             )
             .user_only(),
         )?;
-        let needs = Needs::new(Rc::clone(&assistant), servers, cx.inbox());
+        let workspace = cx.require_service::<ProjectWorkspace>()?;
+        let needs = Needs::new(
+            Rc::clone(&assistant),
+            Rc::clone(&workspace),
+            servers,
+            cx.inbox(),
+        );
         let services = Services {
             assistant: Rc::clone(&assistant),
             comments: Rc::clone(&comments),
-            workspace: cx.require_service()?,
+            workspace,
             settings: cx.require_service()?,
         };
         let remarks = Rc::new(Remarks::new(services, critical, cx.inbox()));
@@ -134,6 +141,13 @@ impl Module for SuggestionsModule {
         contribute_pane_commands(cx, pane)?;
         contribute_remark_commands(cx, &remarks)
     }
+}
+
+/// Whether the assistant may be told what is in the file at `path`, or why not.
+fn may_see(assistant: &Assistant, workspace: &ProjectWorkspace, path: &Path) -> Result<(), String> {
+    let root = workspace.root_of(path);
+    let below = root.as_ref().and_then(|root| path.strip_prefix(root).ok());
+    assistant.may_see(below.unwrap_or(path))
 }
 
 /// The commands that show the pane and use what it lists.

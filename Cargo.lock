@@ -7443,6 +7443,7 @@ dependencies = [
 name = "retrowork-assistant"
 version = "0.8.7"
 dependencies = [
+ "ignore",
  "retrowork-platform",
  "semver",
  "serde",

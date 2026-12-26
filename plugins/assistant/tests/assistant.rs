@@ -12,7 +12,7 @@ use std::{
 use retrowork_assistant::{
     Answer, Assistant, AssistantModule, Heard, Listener, Model, Provider, Topic,
 };
-use retrowork_platform::{Platform, test_support::write_script};
+use retrowork_platform::{Platform, settings::Settings, test_support::write_script};
 use serde_json::json;
 
 /// Answers with what it was sent, after messages that are no answer.
@@ -46,6 +46,11 @@ fn topic() -> Topic {
 impl Fixture {
     /// `script` is the program of Claude. Without one there is none.
     fn new(script: Option<&str>) -> Self {
+        Self::with_settings(script, "")
+    }
+
+    /// The user has more `settings` of the assistant.
+    fn with_settings(script: Option<&str>, more: &str) -> Self {
         let folder = tempfile::tempdir().unwrap();
         let program = folder.path().join("claude");
         if let Some(script) = script {
@@ -53,7 +58,8 @@ impl Fixture {
             write_script(&program, &start);
         }
         let settings = folder.path().join("settings.toml");
-        fs::write(&settings, format!("[assistant]\nprogram = {program:?}\n")).unwrap();
+        let content = format!("[assistant]\nprogram = {program:?}\n{more}\n");
+        fs::write(&settings, content).unwrap();
         let platform = Platform::builder()
             .user_settings(settings)
             .module(AssistantModule)
@@ -176,6 +182,42 @@ fn a_model_reads_only_the_folder_it_gets() {
     }
     let place = fixture.file("place").unwrap();
     assert_eq!(Path::new(place.trim()), project.canonicalize().unwrap());
+}
+
+#[test]
+fn a_model_sees_only_the_hidden_files_that_the_user_opened() {
+    let topic = Topic {
+        folder: Some(std::env::temp_dir()),
+        ..topic()
+    };
+    let mut fixture = Fixture::with_settings(Some(ECHO), "hidden-files = [\".cargo/config.toml\"]");
+    fixture.ask(&topic).unwrap();
+    let arguments = fixture.file("arguments").unwrap();
+    for part in [
+        "Read(**/.*/**),Read(!/.cargo),Read(.cargo/*),Read(!/.cargo/config.toml),",
+        "Be kind.\n\nHidden files are closed to your tools, apart from these: .cargo/config.toml.\n",
+    ] {
+        assert!(arguments.contains(part), "{part:?} in {arguments}");
+    }
+    let assistant = fixture.assistant();
+    for path in ["src/main.rs", ".cargo/config.toml"] {
+        assert_eq!(assistant.may_see(path), Ok(()));
+    }
+    assert_eq!(
+        assistant.may_see("app/.env").unwrap_err(),
+        "Claude gets no hidden files. Add app/.env to assistant.hidden-files in the settings if it \
+         may read it."
+    );
+    // A pattern could open more than the user thinks of.
+    let fixture = Fixture::with_settings(Some(ECHO), "hidden-files = [\"**/.*\"]");
+    let problems = fixture
+        .platform
+        .services()
+        .get::<Settings>()
+        .unwrap()
+        .problems();
+    assert!(problems[0].reason.contains("is no path"), "{problems:?}");
+    assert!(fixture.assistant().may_see(".env").is_err());
 }
 
 #[test]

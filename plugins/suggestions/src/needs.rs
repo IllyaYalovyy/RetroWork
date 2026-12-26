@@ -15,6 +15,7 @@ use retrowork_language_server::{LanguageServers, RequestError, RequestHandle};
 use retrowork_platform::{
     CommandContext, DocumentId, DocumentObserver, Inbox, Shell, document_session::DocumentSession,
 };
+use retrowork_projects::ProjectWorkspace;
 use ropey::Rope;
 use serde_json::Value;
 
@@ -138,6 +139,7 @@ pub(crate) struct Shown {
 /// Follows the caret and knows what the code there may need.
 pub(crate) struct Needs {
     assistant: Rc<Assistant>,
+    workspace: Rc<ProjectWorkspace>,
     servers: Rc<LanguageServers>,
     inbox: Inbox,
     alarm: Alarm,
@@ -284,11 +286,13 @@ impl State {
 impl Needs {
     pub(crate) fn new(
         assistant: Rc<Assistant>,
+        workspace: Rc<ProjectWorkspace>,
         servers: Rc<LanguageServers>,
         inbox: Inbox,
     ) -> Rc<Self> {
         Rc::new_cyclic(|me| Self {
             assistant,
+            workspace,
             servers,
             alarm: Alarm::new(inbox.clone()),
             inbox,
@@ -546,7 +550,8 @@ impl Needs {
     /// Asks a model about the struct at the caret if there is no answer yet,
     /// once the user pauses. The model gets ready before.
     fn ask(&self, rested: Duration, session: &DocumentSession, state: &mut State) {
-        if self.assistant.name().is_none() {
+        let may_see = || crate::may_see(&self.assistant, &self.workspace, &session.path());
+        if self.assistant.name().is_none() || may_see().is_err() {
             (state.ready, state.asked) = (None, None);
             return;
         }

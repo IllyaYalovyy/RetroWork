@@ -431,12 +431,24 @@ Claude is off until you choose it, in the Suggestions pane or with
 `assistant.provider = "claude"` in the settings. It then answers when you ask. It
 gets the code around the comment, the changes in the review or the code that you
 choose, with the comments on these files. It may read the other files of the
-repository, but no hidden ones such as `.env`, and cannot change or run anything.
+repository, and cannot change or run anything.
 While it works, the pane tells how far it is, and Stop ends it. The status bar
 tells what an answer is worth at the prices of Anthropic's API. A subscription
 counts it towards your limits instead.
 `assistant.model` chooses the model. Claude is told which comments you resolved or
 answered, so that it does not make them again.
+
+Hidden files stay closed to Claude, because some, such as `.env`, hold secrets.
+These are all files and folders whose names start with a dot. They are neither read
+nor sent, also when they are among the changes of a review. If Claude needs one,
+list its path from the folder of the project in the settings:
+
+```toml
+[assistant]
+hidden-files = [".cargo/config.toml", ".github"]
+```
+
+A folder stands for the files in it, but not for hidden ones in there.
 
 **Review code, not a change.** The list that opens has the selected lines, the
 file, its module, the folders around it and the whole project. Type to find any

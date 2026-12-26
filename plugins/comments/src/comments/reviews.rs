@@ -92,6 +92,15 @@ impl CodeReview {
     }
 }
 
+/// What the assistant got of the changes in front.
+struct Sent {
+    home: Home,
+    /// The changed files, each with a flag that tells whether it is older on disk.
+    files: Vec<(ReviewFile, bool)>,
+    /// How many more changed, which it does not get because they are hidden.
+    hidden: usize,
+}
+
 /// What came out of a review.
 #[derive(Default)]
 struct Report {
@@ -104,6 +113,8 @@ struct Report {
     outside: usize,
     /// How many files were not reviewed.
     left_out: usize,
+    /// How many more were not, because they are hidden.
+    hidden: usize,
     /// What the answers are worth in US dollars, if that is known.
     price: Option<f64>,
 }
@@ -124,6 +135,9 @@ impl Report {
         if self.left_out > 0 {
             let left_out = counted(self.left_out, "file");
             summary += &format!(". It did not get {left_out}, too large or not readable");
+        }
+        if self.hidden > 0 {
+            summary += &format!(". It did not get {}", counted(self.hidden, "hidden file"));
         }
         summary
     }
@@ -220,7 +234,7 @@ impl Comments {
     }
 
     /// Sends the changes to the assistant, with the remarks that were made on
-    /// their files before.
+    /// their files before. The old text of a file that was hidden counts, too.
     fn put_changes(
         &self,
         state: &State,
@@ -229,36 +243,44 @@ impl Comments {
         changes: &ReviewModel,
         shell: &Shell,
     ) -> Result<Listener, String> {
-        let files: Vec<_> = (changes.files.iter())
+        let may_see = |file: &ReviewFile| {
+            let mut paths = std::iter::once(&file.path).chain(&file.old_path);
+            paths.try_for_each(|path| self.assistant.may_see(path))
+        };
+        let (files, hidden): (Vec<_>, Vec<_>) = (changes.files.iter())
             .map(|file| state.edited(file, shell))
             .filter(|(file, _)| review::is_changed(file))
-            .collect();
+            .partition(|(file, _)| may_see(file).is_ok());
+        if let (true, Some((file, _))) = (files.is_empty(), hidden.first()) {
+            may_see(file)?;
+        }
         // The user can be in another repository when the answer comes.
         let home = match state.directories.get(root) {
             Some(Some((home, _))) => Home::clone(home),
             _ => return Err(LOADING.into()),
         };
         let kept = state.kept.get(&home.name).ok_or(LOADING)?;
-        let question = review::question(&files, kept.threads.values())?;
+        let threads =
+            (kept.threads.values()).filter(|thread| self.assistant.may_see(&thread.path).is_ok());
+        let question = review::question(&files, threads)?;
         let topic = review::topic(root.to_owned(), review::CHANGES);
         let mut listener = self.assistant.listen(&topic, self.inbox.clone())?;
+        let sent = Sent {
+            home,
+            files,
+            hidden: hidden.len(),
+        };
         listener.ask(&question, move |heard, cx| {
             if let Some(comments) = cx.services.get::<Comments>() {
-                comments.hear_about_changes(number, heard, &home, &files, cx.shell);
+                comments.hear_about_changes(number, heard, &sent, cx.shell);
             }
         })?;
         Ok(listener)
     }
 
-    /// Takes what the assistant does about the changes in `files`, and its answer.
-    fn hear_about_changes(
-        &self,
-        number: u64,
-        heard: Heard,
-        home: &Home,
-        files: &[(ReviewFile, bool)],
-        shell: &mut Shell,
-    ) {
+    /// Takes what the assistant does about the changes that were `sent`, and its
+    /// answer.
+    fn hear_about_changes(&self, number: u64, heard: Heard, sent: &Sent, shell: &mut Shell) {
         let mut state = self.state.borrow_mut();
         let state = &mut *state;
         let Some(Review::Changes(question)) = &mut state.review else {
@@ -268,21 +290,22 @@ impl Comments {
             return;
         }
         state.revision += 1;
-        let Some(answer) = question.hear(heard, &home.root) else {
+        let Some(answer) = question.hear(heard, &sent.home.root) else {
             return;
         };
         let mut report = Report {
             by: question.by.clone(),
             subject: "the changes".into(),
+            hidden: sent.hidden,
             ..Report::default()
         };
         // The lines of a file that is gone are those that it had.
-        let told = |path: &str| {
-            let (file, _) = files.iter().find(|(file, _)| file.path == path)?;
+        let text = |path: &str| {
+            let (file, _) = sent.files.iter().find(|(file, _)| file.path == path)?;
             file.working.as_deref().or(file.base.as_deref())
         };
-        let taken =
-            answer.and_then(|answer| self.take(state, home, told, answer, &mut report, shell));
+        let taken = answer
+            .and_then(|answer| self.take(state, &sent.home, text, answer, &mut report, shell));
         match (taken, &mut state.review) {
             (Err(problem), Some(Review::Changes(question))) => {
                 question.state = Asked::Failed(problem);
@@ -507,6 +530,7 @@ impl Comments {
             return Ok(());
         };
         let subject = (choice.subjects.get(index)).ok_or("No file with code matches")?;
+        (self.assistant).may_see(listing.home.visible_path(subject.as_ref()))?;
         let name = subject.name();
         let parts = listing.parts(subject);
         if parts.questions.is_empty() {

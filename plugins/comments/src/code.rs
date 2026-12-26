@@ -488,10 +488,7 @@ mod tests {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, "x".repeat(*size)).unwrap();
         }
-        let home = Home {
-            root: root.clone(),
-            name: "home".into(),
-        };
+        let home = Home::find(&root, &[]);
         let project = Some(root.join("app")).filter(|app| app.exists());
         let skipped = [root.join("app/generated")];
         Listing::new(home, &root.join(at), project.as_deref(), &skipped)

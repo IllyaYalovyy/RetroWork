@@ -296,12 +296,13 @@ fn the_assistant_comments_on_the_changes_in_the_review(cx: &mut TestAppContext) 
     fs::write(&elsewhere, "fn other() {}\n").unwrap();
     let mut platform = open_test_source(platform, &elsewhere);
     let root = folder.path().join("repository").canonicalize().unwrap();
+    fs::write(root.join(".env"), "KEY=1\n").unwrap();
     let review = DocumentKind::literal("git.review");
     (platform.shell_mut()).open_document(review, root.to_string_lossy());
     platform.flush_requests().unwrap();
     let mut driver = Headless::launch_sized(cx, platform, (1600, 900));
     let mut ui = Ui::new(&mut driver);
-    ui.expect_text("doc.review.summary", "2 files, +302 −0")
+    ui.expect_text("doc.review.summary", "3 files, +303 −0")
         .unwrap();
     // What is typed there counts before it is saved.
     ui.click("doc.review.src/main.rs.source").unwrap();
@@ -321,7 +322,7 @@ fn the_assistant_comments_on_the_changes_in_the_review(cx: &mut TestAppContext) 
     ui.expect_text(
         "status.message",
         "Claude (sonnet) has 3 remarks on the changes, worth $0.050. The output has 1 remark on \
-         files outside of the project",
+         files outside of the project. It did not get 1 hidden file",
     )
     .unwrap();
     ui.expect_absent(&id("row.0")).unwrap();
@@ -343,6 +344,7 @@ fn the_assistant_comments_on_the_changes_in_the_review(cx: &mut TestAppContext) 
     ] {
         assert!(asked.contains(part), "{part:?} in {asked}");
     }
+    assert!(!asked.contains("KEY=1"), "{asked}");
 }
 
 /// The user chooses code for a review: a folder in the tree, then selected lines
@@ -433,7 +435,8 @@ fn the_assistant_reviews_code_that_the_user_chooses(cx: &mut TestAppContext) {
 /// changed is commented on without being asked. The rest waits in the pane.
 #[gpui::test]
 fn the_assistant_comments_by_itself_only_on_critical_mistakes(cx: &mut TestAppContext) {
-    let folder = tempfile::tempdir().unwrap();
+    // Nothing is told of files in a folder whose name starts with a dot.
+    let folder = tempfile::Builder::new().prefix("code").tempdir().unwrap();
     let remark = |line: &str, text: &str, critical: bool| serde_json::json!({ "line": line, "remark": text, "critical": critical });
     let remarks = [
         remark("part.finish().twice()", "It deletes the input.", true),

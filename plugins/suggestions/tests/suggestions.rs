@@ -78,7 +78,8 @@ impl Fixture {
     }
 
     fn with(modules: PlatformBuilder, provider: &str, text: &str) -> Self {
-        let folder = tempfile::tempdir().unwrap();
+        // Files in a folder whose name starts with a dot are hidden.
+        let folder = tempfile::Builder::new().prefix("order").tempdir().unwrap();
         let path = |name: &str| folder.path().join(name);
         let start = format!("cd {}\n{PROPOSE}", folder.path().display());
         write_script(&path("claude"), &start);
@@ -87,34 +88,41 @@ impl Fixture {
             path("claude")
         );
         fs::write(path("settings.toml"), settings).unwrap();
-        fs::write(path("order.rs"), text).unwrap();
         let manifest =
             "[package]\nname = \"order\"\nedition = \"2024\"\n\n[lib]\npath = \"order.rs\"\n";
         fs::write(path("Cargo.toml"), manifest).unwrap();
-        let mut platform = modules
+        let platform = modules
             .user_settings(path("settings.toml"))
             .module(AssistantModule)
             .module(CommentsModule::default())
             .module(SuggestionsModule)
             .build();
         assert!(platform.modules().iter().all(|module| module.is_active()));
-        let source = path("order.rs");
-        (platform.shell_mut()).open_document(
-            DocumentKind::literal(DOCUMENT_SOURCE),
-            source.to_str().unwrap(),
-        );
-        platform.flush_requests().unwrap();
         let mut fixture = Self {
             folder,
             platform,
             patience: Duration::from_secs(20),
         };
-        fixture.settle("the file is open", |fixture| {
-            let document = fixture.platform.shell().active_document();
-            document.is_some_and(|document| document.provider.session().is_some())
-        });
+        fixture.open("order.rs", text);
         fixture.answer(&[("customer", "u64"), ("lines", "Vec<Line>")]);
         fixture
+    }
+
+    /// Opens a file with `text`.
+    fn open(&mut self, name: &str, text: &str) {
+        let path = self.path(name);
+        fs::write(&path, text).unwrap();
+        (self.platform.shell_mut()).open_document(
+            DocumentKind::literal(DOCUMENT_SOURCE),
+            path.to_str().unwrap(),
+        );
+        self.platform.flush_requests().unwrap();
+        self.settle("the file is open", |fixture| {
+            let document = fixture.platform.shell().active_document();
+            document
+                .and_then(|document| document.provider.session())
+                .is_some_and(|session| session.path() == path)
+        });
     }
 
     fn path(&self, name: &str) -> PathBuf {
@@ -363,6 +371,20 @@ fn nothing_is_asked_while_the_pane_is_hidden_or_nobody_was_chosen() {
     fixture.settle("the model answers", |fixture| {
         fixture.names() == ["customer", "lines"]
     });
+}
+
+#[test]
+fn nothing_is_told_of_a_hidden_file() {
+    let mut fixture = Fixture::new("claude", TEXT);
+    fs::create_dir(fixture.path(".secret")).unwrap();
+    fixture.open(".secret/order.rs", &format!("{TEXT}{FUNCTIONS}"));
+    fixture.execute(COMMAND_SHOW).unwrap();
+    fixture.go("struct Order {");
+    fixture.wait(Duration::from_millis(1200));
+    fixture.go("let mut sum");
+    let refused = fixture.execute(COMMAND_CHECK).unwrap_err();
+    assert!(refused.to_string().contains("no hidden files"), "{refused}");
+    assert_eq!(fixture.lines("started"), 0);
 }
 
 #[test]

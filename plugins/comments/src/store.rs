@@ -32,6 +32,9 @@ pub(crate) struct Home {
     /// The name of the folder that keeps the threads. Worktrees of one
     /// repository have different roots and the same name.
     pub(crate) name: String,
+    /// Whether the root is a repository or a project, or else just the folder of
+    /// a file that was opened by itself.
+    is_project: bool,
 }
 
 impl Home {
@@ -40,17 +43,31 @@ impl Home {
     /// or else the directory itself. A project that becomes a repository
     /// later keeps its name.
     pub(crate) fn find(directory: &Path, projects: &[PathBuf]) -> Self {
-        let (root, repository) = worktree(directory).unwrap_or_else(|| {
+        let project = || {
             let root = (projects.iter())
                 .filter_map(|project| project.canonicalize().ok())
                 .filter(|project| directory.starts_with(project))
-                .max_by_key(|project| project.as_os_str().len())
-                .unwrap_or_else(|| directory.to_owned());
-            (root.clone(), root)
-        });
+                .max_by_key(|project| project.as_os_str().len())?;
+            Some((root.clone(), root))
+        };
+        let found = worktree(directory).or_else(project);
+        let is_project = found.is_some();
+        let (root, repository) =
+            found.unwrap_or_else(|| (directory.to_owned(), directory.to_owned()));
         Self {
             name: folder_name(&repository),
             root,
+            is_project,
+        }
+    }
+
+    /// The part of a path that tells whether the file is hidden: what comes after
+    /// the folder of the project, or all of it outside of projects.
+    pub(crate) fn visible_path(&self, path: &str) -> PathBuf {
+        if self.is_project {
+            path.into()
+        } else {
+            self.root.join(path)
         }
     }
 }
@@ -254,7 +271,10 @@ mod tests {
         assert_eq!(home.root, inner);
         let home = Home::find(&project, &projects);
         assert_eq!(home.root, project);
-        assert_eq!(Home::find(&root, &projects).root, root);
+        assert_eq!(home.visible_path("a.rs"), Path::new("a.rs"));
+        let folder = Home::find(&root, &projects);
+        assert_eq!(folder.root, root);
+        assert_eq!(folder.visible_path("a.rs"), root.join("a.rs"));
         // Its comments stay when the project becomes a repository.
         git(&project, &["init"]);
         assert_eq!(Home::find(&project, &[]), home);

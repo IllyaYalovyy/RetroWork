@@ -1776,6 +1776,12 @@ projects, up to 115 KB each, such questions found 8 of 9 known mistakes. On whol
 modules of 24 to 74 KB they made one to five remarks each, which all look right.
 Smaller parts would pay again and again for reading what is around them.
 
+**Hidden files are closed.** In a Rust project they are settings of tools that a
+question about code hardly ever needs, and some hold secrets. So none is read or
+sent, not even as a part of the changes in a review, unless the user lists its
+path. The setting takes no patterns, because a pattern can open more than the user
+thinks of.
+
 **Libraries.** `ra_ap_syntax`, which the Rust module uses already, finds the code
 at the caret and the functions of a file, and rejects proposals that are not Rust.
 `ignore` lists the files of a project, and Nucleo finds the ones that the user

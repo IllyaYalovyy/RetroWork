@@ -180,24 +180,30 @@ impl Fixture {
         assert!(platform.modules().iter().all(|module| module.is_active()));
         let open = json!({ "directory": root });
         (platform.execute(&CommandId::literal(COMMAND_OPEN), Some(&open))).unwrap();
-        let source = root.join("lib.rs");
-        (platform.shell_mut()).open_document(
-            DocumentKind::literal(DOCUMENT_SOURCE),
-            source.to_str().unwrap(),
-        );
-        platform.flush_requests().unwrap();
         let mut fixture = Self { folder, platform };
-        fixture.settle("the project and the file are open", |fixture| {
+        fixture.open("parts/lib.rs");
+        fixture
+    }
+
+    /// Opens a file of the project, with the caret in `cut`.
+    fn open(&mut self, name: &str) {
+        let path = self.path(name);
+        (self.platform.shell_mut()).open_document(
+            DocumentKind::literal(DOCUMENT_SOURCE),
+            path.to_str().unwrap(),
+        );
+        self.platform.flush_requests().unwrap();
+        self.settle("the project and the file are open", |fixture| {
             let document = fixture.platform.shell().active_document();
+            let session = document.and_then(|document| document.provider.session());
             let write = CommandId::literal(COMMAND_WRITE);
-            document.is_some_and(|document| document.provider.session().is_some())
+            session.is_some_and(|session| session.path() == path)
                 && fixture
                     .platform
                     .command_disabled_reason(&write, None)
                     .is_none()
         });
-        fixture.caret("text\n");
-        fixture
+        self.caret("text\n");
     }
 
     fn path(&self, name: &str) -> PathBuf {
@@ -374,6 +380,17 @@ fn tests_run_before_the_user_sees_them_and_get_into_the_file_on_request() {
         refused.contains("Put the caret in a function that is not a test"),
         "{refused}"
     );
+}
+
+#[test]
+fn nothing_is_asked_about_a_hidden_file() {
+    let mut fixture = Fixture::new("claude");
+    fs::create_dir(fixture.path("parts/.secret")).unwrap();
+    fs::write(fixture.path("parts/.secret/lib.rs"), TEXT).unwrap();
+    fixture.open("parts/.secret/lib.rs");
+    fixture.write().unwrap();
+    fixture.expect("Claude gets no hidden files");
+    assert!(!fixture.path("questions").exists());
 }
 
 #[test]

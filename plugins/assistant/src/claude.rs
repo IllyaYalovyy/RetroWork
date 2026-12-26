@@ -18,14 +18,12 @@ use retrowork_platform::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{Answer, Heard, Topic};
+use crate::{Answer, Heard, Topic, hidden};
 
 /// Runs the program for messages on its standard streams, without
 /// customizations, permissions that the user gave it elsewhere, or a history.
-/// It reads no files outside its folder, and no hidden ones in it, because files
-/// such as `.env` hold secrets. The rule for `Read` holds for all [`READING`]
-/// tools.
-const ARGUMENTS: [&str; 12] = [
+/// It reads no files outside its folder.
+const ARGUMENTS: [&str; 10] = [
     "--print",
     "--input-format",
     "stream-json",
@@ -36,8 +34,6 @@ const ARGUMENTS: [&str; 12] = [
     "--restricted",
     "--strict-mcp-config",
     "--no-session-persistence",
-    "--disallowedTools",
-    "Read(**/.*),Read(**/.*/**)",
 ];
 /// The tools of a model that may read a folder.
 const READING: &str = "Read,Grep,Glob";
@@ -75,16 +71,29 @@ impl Listener {
         program: &str,
         model: &str,
         topic: &Topic,
+        opened: &[String],
         inbox: Inbox,
     ) -> Result<Self, String> {
         let schema = topic.schema.to_string();
         let tools = if topic.folder.is_some() { READING } else { "" };
         // A model that reads nothing has no business in a project.
         let folder = topic.folder.clone().unwrap_or_else(std::env::temp_dir);
+        // The rules for `Read` hold for all tools that read.
+        let closed: Vec<_> = (hidden::closed(opened).iter())
+            .map(|pattern| format!("Read({pattern})"))
+            .collect();
+        let mut instructions = topic.instructions.clone();
+        if topic.folder.is_some() && !opened.is_empty() {
+            instructions += &format!(
+                "\n\nHidden files are closed to your tools, apart from these: {}.",
+                opened.join(", ")
+            );
+        }
         let spec = ProcessSpec::new(program, folder)
             .args(ARGUMENTS)
+            .args(["--disallowedTools", &closed.join(",")])
             .args(["--tools", tools, "--model", model])
-            .args(["--system-prompt", &topic.instructions])
+            .args(["--system-prompt", &instructions])
             .args(["--json-schema", &schema]);
         let (process, input, output) = Process::start(&spec)?;
         let (question, asked) = channel::<(Value, Reply)>();

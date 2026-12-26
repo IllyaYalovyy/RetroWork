@@ -809,6 +809,7 @@ impl Comments {
             Some(file) => &file.home,
             None => state.home.as_ref().ok_or(LOADING)?,
         };
+        (self.assistant).may_see(home.visible_path(&thread.path))?;
         let shown = open.and_then(|(document, open)| {
             Some(ask::Shown {
                 text: &open.text,

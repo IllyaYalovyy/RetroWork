@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use retrowork_assistant::AssistantModule;
+use retrowork_assistant::{Assistant, AssistantModule};
 use retrowork_comments::{
     COMMAND_ADD, COMMAND_ASK, COMMAND_COPY, COMMAND_NEXT, COMMAND_PREVIOUS, COMMAND_RESOLVE,
     COMMAND_REVIEW_CODE, CommentsModule, ThreadId, VIEW_COMMENTS, VIEW_REVIEW,
@@ -75,7 +75,15 @@ impl Fixture {
         let program = self.state.join("claude");
         let start = format!("pwd > {0:?}/place\ncd {0:?}\n{script}", self.state);
         write_script(&program, &start);
-        let settings = format!("[assistant]\nprovider = \"claude\"\nprogram = {program:?}\n");
+        self.open_to_claude(&[]);
+    }
+
+    /// Lets Claude see these hidden files.
+    fn open_to_claude(&self, hidden: &[&str]) {
+        let program = self.state.join("claude");
+        let settings = format!(
+            "[assistant]\nprovider = \"claude\"\nprogram = {program:?}\nhidden-files = {hidden:?}\n"
+        );
         fs::write(self.settings(), settings).unwrap();
     }
 
@@ -931,6 +939,51 @@ fn a_review_goes_on_after_a_failure() {
     platform.wait(Duration::from_millis(200));
     platform.pump();
     assert_eq!(cards(&platform).len(), 2);
+}
+
+#[test]
+fn a_hidden_file_is_told_only_when_the_user_opened_it() {
+    let fixture = Fixture::new();
+    fixture.answer_with(REVIEWER);
+    fs::write(fixture.state.join("go"), "").unwrap();
+    let hidden = fixture.root.join(".env");
+    let outside = fixture.state.join(".secrets/key.rs");
+    fs::create_dir(outside.parent().unwrap()).unwrap();
+    for path in [&hidden, &outside] {
+        fs::write(path, "// Keys\nKEY=1\n").unwrap();
+    }
+    let mut platform = fixture.platform();
+    let refused = "Claude gets no hidden files";
+    let add = "Add .env to assistant.hidden-files in the settings if it may read it.";
+    for (path, reason) in [
+        // The folders around a file outside of projects count, too.
+        (&outside, format!("{refused} outside of projects")),
+        (&hidden, format!("{refused}. {add}")),
+    ] {
+        let id = open(&mut platform, path);
+        let thread = comment(&mut platform, id, 2, "Is it safe?");
+        send(&mut platform, PaneEvent::Ask(thread));
+        assert_eq!(
+            cards(&platform)[0].asked,
+            Some(Asked::Failed(reason.clone()))
+        );
+        open_dialog(&mut platform);
+        choices(&mut platform);
+        let error = in_dialog(&mut platform, ViewEvent::RowActivate(0)).unwrap_err();
+        assert!(error.to_string().contains(&reason), "{error}");
+    }
+    assert_eq!(fixture.questions(), []);
+
+    fixture.open_to_claude(&[".env"]);
+    settle(&mut platform, "the settings are read", |platform| {
+        let assistant = platform.services().get::<Assistant>().unwrap();
+        assistant.may_see(".env").is_ok()
+    });
+    in_dialog(&mut platform, ViewEvent::RowActivate(0)).unwrap();
+    settle(&mut platform, "the file is reviewed", |platform| {
+        cards(platform).len() == 2
+    });
+    assert!(fixture.questions()[0].1.contains("KEY=1"));
 }
 
 #[test]

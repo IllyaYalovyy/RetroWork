@@ -10,8 +10,12 @@
 //! question, and the files of a folder if the topic names one.
 
 mod claude;
+mod hidden;
 
-use std::{path::PathBuf, rc::Rc};
+use std::{
+    path::{Path, PathBuf},
+    rc::Rc,
+};
 
 use retrowork_platform::{
     ActivationContext, ActivationError, Inbox, Module, ModuleManifest, Shell,
@@ -28,6 +32,8 @@ pub const MODULE_ID: &str = "retrowork.assistant";
 
 /// Names who answers.
 const PROVIDER: &str = "assistant.provider";
+/// Lists the hidden files that a model may see.
+const HIDDEN: &str = "assistant.hidden-files";
 
 /// Who answers questions.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,8 +63,8 @@ pub struct Topic {
     pub instructions: String,
     /// The JSON schema of the answer.
     pub schema: Value,
-    /// The folder whose files the model may read, except hidden ones. Without
-    /// one it sees nothing but the question.
+    /// The folder whose files the model may read, except hidden ones that the
+    /// user did not open to it. Without one it sees nothing but the question.
     pub folder: Option<PathBuf>,
 }
 
@@ -89,6 +95,8 @@ pub struct Assistant {
     quick: Setting<String>,
     capable: Setting<String>,
     program: Setting<String>,
+    /// The hidden files that a model may see.
+    opened: Setting<Vec<String>>,
     settings: Rc<Settings>,
 }
 
@@ -119,6 +127,25 @@ impl Assistant {
         self.settings.set_user(PROVIDER, &provider, shell)
     }
 
+    /// Whether a question may tell what is in the file at `path`, or why not:
+    /// nobody gets a hidden file that the user did not open. The path starts from
+    /// the folder of the project. That of a file outside of projects is absolute,
+    /// so that all folders around it count.
+    pub fn may_see(&self, path: impl AsRef<Path>) -> Result<(), String> {
+        let path = path.as_ref();
+        if hidden::is_open(&self.opened.get(), path) {
+            return Ok(());
+        }
+        let name = self.name().unwrap_or("The assistant");
+        let path = match path.is_absolute() {
+            true => return Err(format!("{name} gets no hidden files outside of projects")),
+            false => path.display(),
+        };
+        Err(format!(
+            "{name} gets no hidden files. Add {path} to {HIDDEN} in the settings if it may read it."
+        ))
+    }
+
     /// Gets a model ready for one question about `topic`. That takes a while,
     /// and can be done before it is clear whether there is a question. What is
     /// heard comes through `inbox`, the one of the module that asks, so that it
@@ -128,7 +155,13 @@ impl Assistant {
             Provider::None => Err("No assistant is chosen in the settings".into()),
             Provider::Claude => {
                 let model = self.model(topic.model);
-                Listener::start(&self.program.get(), &model, topic, inbox)
+                Listener::start(
+                    &self.program.get(),
+                    &model,
+                    topic,
+                    &self.opened.get(),
+                    inbox,
+                )
             }
         }
     }
@@ -182,11 +215,24 @@ impl Module for AssistantModule {
             )
             .user_only(),
         )?;
+        let opened = cx.setting(
+            SettingDefinition::new(
+                HIDDEN,
+                Vec::new(),
+                "The hidden files that the assistant may read, by their paths from the folder of \
+                 the project, such as .cargo/config.toml. A folder stands for the files in it. \
+                 All other files and folders whose names start with a dot stay closed to it, \
+                 because they can hold secrets.",
+            )
+            .check(|paths: &Vec<String>| paths.iter().try_for_each(|path| hidden::check(path)))
+            .user_only(),
+        )?;
         cx.provide(Rc::new(Assistant {
             provider,
             quick,
             capable,
             program,
+            opened,
             settings: cx.require_service()?,
         }))
     }

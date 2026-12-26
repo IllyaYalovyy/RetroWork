@@ -509,6 +509,7 @@ impl Remarks {
     /// Has the model look at the function at the caret now.
     pub(crate) fn check_here(&self, shell: &Shell) -> Result<(), String> {
         let reading = here(shell).ok_or(NO_FUNCTION)?;
+        self.may_see(&reading.subject.path)?;
         self.ask(&mut self.state.borrow_mut(), reading);
         Ok(())
     }
@@ -563,6 +564,10 @@ impl Remarks {
             critical: remark.critical,
         };
         self.comments.add_remark(path, row..row + 1, comment, shell)
+    }
+
+    fn may_see(&self, path: &Path) -> Result<(), String> {
+        crate::may_see(&self.assistant, &self.workspace, path)
     }
 
     /// Whether changed functions are asked about.
@@ -657,7 +662,7 @@ impl Remarks {
         let mut due = Vec::new();
         let mut next: Option<Instant> = None;
         let open = (state.files.iter())
-            .filter(|(_, file)| !file.edited.is_empty())
+            .filter(|(_, file)| !file.edited.is_empty() && self.may_see(&file.path).is_ok())
             .filter_map(|(document, file)| Some((document, file, session(shell, *document)?)))
             .filter(|(_, file, session)| session.revision() == file.revision);
         for (document, file, session) in open {

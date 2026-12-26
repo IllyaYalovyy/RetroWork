@@ -178,8 +178,10 @@ impl Writer {
         };
         *count += 1;
         let number = *count;
-        let listener = (self.assistant)
-            .listen(&ask::topic(work.root.clone()), self.inbox.clone())
+        let listener = (self.assistant.may_see(&work.subject.path))
+            .and_then(|()| {
+                (self.assistant).listen(&ask::topic(work.root.clone()), self.inbox.clone())
+            })
             .and_then(|mut listener| {
                 listener.ask(&ask::question(&work.subject), move |heard, cx| {
                     if let Some(writer) = cx.services.get::<Self>() {
