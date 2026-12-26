@@ -1392,6 +1392,11 @@ pub fn take(_: u8) {}
     let method = TextPoint::new(2, receiver.len() + 1);
     let arg = TextPoint::new(7, argument.len() + 1);
     request(&mut platform, method, "probe_left");
+    // On a busy machine the analysis can start over after an answer.
+    let servers = platform.services().get::<LanguageServers>().unwrap();
+    settle(&mut platform, "the analysis is ready", |_| {
+        servers.analysis_epoch(main, Completion::METHOD).is_ok()
+    });
     platform
         .execute(&CommandId::literal(COMMAND_COMPLETE), None)
         .unwrap();
