@@ -22,8 +22,10 @@ use crate::{Answer, Heard, Topic};
 
 /// Runs the program for messages on its standard streams, without
 /// customizations, permissions that the user gave it elsewhere, or a history.
-/// It reads no files outside its folder.
-const ARGUMENTS: [&str; 10] = [
+/// It reads no files outside its folder, and no hidden ones in it, because files
+/// such as `.env` hold secrets. The rule for `Read` holds for all [`READING`]
+/// tools.
+const ARGUMENTS: [&str; 12] = [
     "--print",
     "--input-format",
     "stream-json",
@@ -34,6 +36,8 @@ const ARGUMENTS: [&str; 10] = [
     "--restricted",
     "--strict-mcp-config",
     "--no-session-persistence",
+    "--disallowedTools",
+    "Read(**/.*),Read(**/.*/**)",
 ];
 /// The tools of a model that may read a folder.
 const READING: &str = "Read,Grep,Glob";

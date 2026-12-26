@@ -57,8 +57,8 @@ pub struct Topic {
     pub instructions: String,
     /// The JSON schema of the answer.
     pub schema: Value,
-    /// The folder whose files the model may read. Without one it sees nothing
-    /// but the question.
+    /// The folder whose files the model may read, except hidden ones. Without
+    /// one it sees nothing but the question.
     pub folder: Option<PathBuf>,
 }
 

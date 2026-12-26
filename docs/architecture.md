@@ -1446,7 +1446,9 @@ question. The answer arrives on the thread of the window, through the inbox of t
 module that asked, which can use its own services then. The settings of the
 module apply to the user only, so a project cannot choose who gets the code.
 A topic can name a folder that the model may read. The program then has its
-tools for reading and searching, limited to that folder, and no others.
+tools for reading and searching, limited to that folder, and no others. Hidden
+files stay closed to them, because files such as `.env` hold secrets, and a search
+for a name would return these too.
 
 `plugins/suggestions` has two parts with one pane.
 

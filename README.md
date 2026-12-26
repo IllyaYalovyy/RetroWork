@@ -408,10 +408,11 @@ other programs can read them, add some and reply.
 Claude is off until you choose it, in the Suggestions pane or with
 `assistant.provider = "claude"` in the settings. It then answers when you ask. It
 gets the code around the comment, the changes in the review or the code that you
-choose, with the comments on these files, and may read the other files of the
-repository. It cannot change or run anything. While it works, the pane tells how
-far it is, and Stop ends it. The status bar tells what an answer is worth at the
-prices of Anthropic's API. A subscription counts it towards your limits instead.
+choose, with the comments on these files. It may read the other files of the
+repository, but no hidden ones such as `.env`, and cannot change or run anything.
+While it works, the pane tells how far it is, and Stop ends it. The status bar
+tells what an answer is worth at the prices of Anthropic's API. A subscription
+counts it towards your limits instead.
 `assistant.model` chooses the model. Claude is told which comments you resolved or
 answered, so that it does not make them again.
 
@@ -421,9 +422,9 @@ other file or folder. Each entry tells about what its review is worth. Claude ge
 the files in parts of about 100 KB, three at the same time, and makes up to five
 remarks for each part, or fewer if there are many parts. After a failure, such as
 a used up limit, Ask Again goes on with the parts that are left. The result stays
-above the list until you dismiss it. Only code is sent: not what Git ignores,
-hidden and generated files, dependencies, and files of more than 300 KB. A file
-without code is sent if you choose it itself.
+above the list until you dismiss it. Claude gets only files with code: not what Git
+ignores, hidden and generated files, dependencies, and files of more than 300 KB. A
+file without code is reviewed if you choose it itself.
 
 Remarks on critical mistakes, which destroy data, open a security hole or make the
 program crash in ordinary use, are red in the editor. In All Files they come

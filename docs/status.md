@@ -140,10 +140,10 @@ to closed files, but the marks of such a file are right when it is opened.
   sent to a code host.
 - If the user chose Claude in the settings, it can answer in a comment, and
   comment on the changes in a review or on code that the user chooses: lines, a
-  file, a module, a folder or the whole project. It reads the project for that
-  and changes nothing. Comments on critical mistakes are red and come first. A
-  review of code goes on after a failure, but not after a restart. Its remarks
-  stay.
+  file, a module, a folder or the whole project. It reads the project for that,
+  but no hidden files such as `.env`, and changes nothing. Comments on critical
+  mistakes are red and come first. A review of code goes on after a failure, but
+  not after a restart. Its remarks stay.
 - Suggestions (Ctrl+Alt+I) opens a pane that tells what the code at the caret
   lacks: the fields of a value with their types, documentation and usual values,
   the arms of a `match`, the items of an `impl`, and the fields that open files

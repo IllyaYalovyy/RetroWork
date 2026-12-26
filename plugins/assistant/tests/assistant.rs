@@ -168,6 +168,7 @@ fn a_model_reads_only_the_folder_it_gets() {
     let arguments = fixture.file("arguments").unwrap();
     for part in [
         "--tools\nRead,Grep,Glob\n",
+        "--disallowedTools\nRead(**/.*),Read(**/.*/**)\n",
         "--restricted\n",
         "--model\nsonnet\n",
     ] {
