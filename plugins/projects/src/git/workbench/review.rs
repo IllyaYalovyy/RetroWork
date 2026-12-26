@@ -8,7 +8,7 @@ use retrowork_editor::{DOCUMENT_SOURCE, DefaultStyle};
 use retrowork_platform::{
     CommandDefinition, Document, DocumentFactory, DocumentKind, GutterClick, MenuContext,
     NativeValue, OpenedDocument, SourceStyle,
-    changes::{Staged, line_changes, take_changes},
+    changes::{Staged, compare_merged, line_changes, take_changes},
     document_session::SourceEvent,
     review::{
         Boxes, FileChange, ReviewBase, ReviewCommand, ReviewEvent, ReviewFile, ReviewModel,
@@ -19,6 +19,7 @@ use retrowork_platform::{
 use super::{
     affected,
     compare::{self, CHOOSE},
+    conflicts::{conflicts_first, review_merge},
     order::ReadingOrder,
     trials::{self, Trying},
     uses::Uses,
@@ -46,6 +47,11 @@ const READING: &str = "Reading the changes…";
 /// zero-based line of the working text.
 #[derive(Clone, Debug, PartialEq)]
 struct ShowFile(String, Option<usize>);
+
+/// Asks an open review to go to the first conflict that an operation of Git just
+/// left, once that was read.
+#[derive(Clone, Debug, PartialEq)]
+struct ShowConflict;
 
 /// Asks an open review to compare the files with something else, and to go to a
 /// file then if that is among the changes.
@@ -82,11 +88,13 @@ impl Base {
 
 /// How a staged state gets into the index.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Write {
+pub(super) enum Write {
     /// As `git add` does it, with the file on disk.
     Add,
     /// As `git reset` does it, with the last commit.
     Reset,
+    /// With the versions of a merge that the user decided before.
+    Unresolve,
     /// With this text in place of the entry it was made from.
     Text(Arc<str>),
 }
@@ -114,8 +122,16 @@ impl Asked {
     /// `file` as it is once this is staged.
     fn apply(&self, file: &ReviewFile, base: &Base) -> ReviewFile {
         let mut file = file.clone();
-        file.checked.clone_from(&self.staged);
         file.state = self.in_index;
+        file.checked.clone_from(&self.staged);
+        if file.merged.is_some() {
+            file.change = match (file.state, file.change) {
+                (Staged::No, _) => FileChange::Conflicted,
+                (_, FileChange::Conflicted) => FileChange::Modified,
+                (_, change) => change,
+            };
+            return file;
+        }
         if *base == Base::Index {
             file.base.clone_from(&self.staged);
             file.state = Staged::No;
@@ -137,6 +153,8 @@ struct State {
     next: Option<Since>,
     /// The file to go to in the changes since the commit, once they were read.
     awaited: Option<ShowFile>,
+    /// Whether to go to the first conflict with the next snapshot.
+    awaits_conflict: bool,
     /// The commit that the user chose beside the ones that are offered.
     chosen: Option<Since>,
     /// Whether a comparison with an older commit only shows what is left to
@@ -187,6 +205,8 @@ impl State {
             }
         }
         self.order.sort(&mut model.files, |file| &file.file);
+        // The user has to decide these before anything else.
+        (model.files).sort_by_key(|file| file.merged.is_none());
         for file in &mut model.files {
             let measured = self.coverage.of(&file.file).map(Arc::clone);
             let tried = self.tried.get(&file.file).map(Arc::clone);
@@ -275,6 +295,7 @@ impl State {
             })
             .collect();
         model.note.clone_from(&snapshot.note);
+        model.merge = snapshot.merge.as_deref().map(review_merge);
         model.empty_hint = if self.base == Base::Index && !snapshot.commit.is_empty() {
             "Every change is staged. Compare with the last commit to see them.".into()
         } else {
@@ -342,6 +363,23 @@ impl State {
         }
     }
 
+    /// Goes to the first conflict if the user waits for that.
+    fn go_to_conflict(&mut self) {
+        if !std::mem::take(&mut self.awaits_conflict) {
+            return;
+        }
+        let Some(Ok(snapshot)) = &self.snapshot else {
+            return;
+        };
+        let is_left = |file: &&Arc<ReviewFile>| file.change == FileChange::Conflicted;
+        let mut files: Vec<_> = snapshot.commit.iter().filter(is_left).collect();
+        self.order.sort(&mut files, |file| &file.file);
+        if let Some(file) = files.first() {
+            let place = next_place(self.reveal.as_ref(), file.id.clone(), None);
+            (self.base, self.next, self.reveal) = (Base::Commit, None, Some(place));
+        }
+    }
+
     /// The comparison with an older commit that is shown.
     fn comparison(&mut self) -> Option<&mut Comparison> {
         let (Some(Ok(snapshot)), Base::Since(since)) = (&mut self.snapshot, &self.base) else {
@@ -383,8 +421,12 @@ fn beside(choices: &[Choice], base: &Base) -> Option<Since> {
 }
 
 /// What a review starts with: the last choice for this branch, or else the last
-/// commit. With nothing to commit there may still be a branch to review.
+/// commit. With nothing to commit there may still be a branch to review. What Git
+/// left to the user can only be decided beside the last commit.
 fn first_base(snapshot: &Snapshot, marks: &Marks) -> Base {
+    if snapshot.merge.is_some() {
+        return Base::Commit;
+    }
     let is_there = |base: &Base| match base {
         // A rebase replaces the commits.
         Base::Since(Since::Only(id)) => snapshot.commits.contains(id),
@@ -503,7 +545,15 @@ impl Review {
     fn show(&self, id: String, line: Option<usize>) {
         self.update(|state| {
             let lists = |files: &[Arc<ReviewFile>]| files.iter().any(|file| file.id == id);
-            if !lists(&state.model.files) {
+            let is_merged = |snapshot: &Snapshot| {
+                let mut files = snapshot.commit.iter();
+                files.any(|file| file.id == id && file.merged.is_some())
+            };
+            if matches!(state.base, Base::Since(_))
+                && matches!(&state.snapshot, Some(Ok(snapshot)) if is_merged(snapshot))
+            {
+                (state.base, state.next) = (Base::Commit, None);
+            } else if !lists(&state.model.files) {
                 if (state.comparison()).is_some_and(|comparison| comparison.file(&id).is_some()) {
                     state.hides_reviewed = false;
                 } else if let Some(Ok(snapshot)) = &state.snapshot
@@ -514,6 +564,12 @@ impl Review {
             }
             state.reveal = Some(next_place(state.reveal.as_ref(), id, line));
         });
+    }
+
+    /// What Git left to the user in the worktree, once that was read.
+    pub(super) fn merge(&self) -> Option<Option<Arc<Merge>>> {
+        let state = self.state.borrow();
+        Some(state.snapshot.as_ref()?.as_ref().ok()?.merge.clone())
     }
 
     /// The files that differ from the older commit that they are compared with,
@@ -760,7 +816,11 @@ impl Review {
                 if let Some((_, Ok(comparison))) = &mut snapshot.since {
                     comparison.follow(marks);
                 }
-                if state.branch.as_ref() != Some(&snapshot.branch) {
+                let had_merge =
+                    matches!(&state.snapshot, Some(Ok(before)) if before.merge.is_some());
+                if state.branch.as_ref() != Some(&snapshot.branch)
+                    || had_merge != snapshot.merge.is_some()
+                {
                     state.next = None;
                     if state.branch.is_none() && state.base != Base::Commit {
                         // The user chose it before anything was read.
@@ -778,6 +838,7 @@ impl Review {
             }
             state.snapshot = Some(snapshot);
             state.go_to_awaited();
+            state.go_to_conflict();
         });
     }
 }
@@ -802,6 +863,10 @@ impl ViewProvider for Review {
         };
         if let Some(ShowFile(id, line)) = event.get() {
             self.show(id.clone(), *line);
+            return Ok(());
+        }
+        if let Some(ShowConflict) = event.get() {
+            self.update(|state| state.awaits_conflict = true);
             return Ok(());
         }
         let git = (cx.services.get::<Git>())
@@ -871,7 +936,11 @@ pub(super) fn shown_text(shell: &Shell, path: &Path) -> Text {
     Some(session.text().to_string().into())
 }
 
-fn target(review: &Review, file: &ReviewFile, staged: bool) -> Result<Target, CommandError> {
+pub(super) fn target(
+    review: &Review,
+    file: &ReviewFile,
+    staged: bool,
+) -> Result<Target, CommandError> {
     let path = navigation::file_id_path(&file.id)
         .ok_or_else(|| CommandError::failed("The file is no longer listed"))?;
     let renamed_from = file.old_path.as_ref().filter(|_| staged);
@@ -1149,6 +1218,9 @@ impl Git {
             }
             ReviewEvent::Check { file, lines } => {
                 let (file, lines) = (listed(file)?, lines.as_deref());
+                if file.merged.is_some() {
+                    return self.resolve(review, &file, cx);
+                }
                 if review.stages() {
                     return self.stage(review, &file, lines, cx);
                 }
@@ -1165,6 +1237,9 @@ impl Git {
                 Ok(())
             }
             ReviewEvent::Discard(file) => self.discard_file(review, &*listed(file)?, cx),
+            ReviewEvent::Settle { file, theirs } => {
+                self.settle(review, &*listed(file)?, *theirs, cx)
+            }
             ReviewEvent::OpenTab(file) => {
                 let file = listed(file)?;
                 if open_working_file(cx.shell, &file.file)? {
@@ -1218,6 +1293,23 @@ impl Git {
         self.wake(cx);
     }
 
+    /// Tells Git that a file which it could not merge is to be as the editor shows
+    /// it, once nothing is left to decide there.
+    pub(super) fn resolve(
+        &self,
+        review: &Review,
+        file: &ReviewFile,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<(), CommandError> {
+        let text = shown_text(cx.shell, &file.file).or_else(|| file.working.clone());
+        let base = file.base.as_deref().unwrap_or_default();
+        let merged = compare_merged(base, None, text.as_deref().unwrap_or_default());
+        match conflicts_first(merged.conflicts.len(), &file.path) {
+            None => self.stage(review, file, None, cx),
+            Some(reason) => Err(CommandError::failed(reason)),
+        }
+    }
+
     /// Stages changes of a file as the editor shows them. Unsaved edits are
     /// saved first, exactly as they are, so that the disk is not behind.
     fn stage(
@@ -1227,11 +1319,6 @@ impl Git {
         lines: Option<&[Range<usize>]>,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
-        if lines.is_some() && file.change == FileChange::Conflicted {
-            return Err(CommandError::failed(
-                "Resolve the conflicts first, then stage the whole file",
-            ));
-        }
         let shown = shown_text(cx.shell, &file.file);
         let saved = !save_exactly(&file.file, cx)?;
         let working = shown.or_else(|| file.working.clone());
@@ -1260,7 +1347,7 @@ impl Git {
     }
 
     /// Takes changes of a file out of the next commit. The file on disk and in
-    /// the editor stays as it is.
+    /// the editor stays as it is. One that a merge was waiting for waits again.
     fn unstage(
         &self,
         review: &Review,
@@ -1268,6 +1355,10 @@ impl Git {
         lines: Option<&[Range<usize>]>,
         cx: &mut CommandContext<'_>,
     ) {
+        if file.merged.is_some() {
+            review.ask(&file.id, None, Staged::No, Write::Unresolve);
+            return self.write_next(cx);
+        }
         let committed = review.committed(&file.id);
         let next = match (lines, &committed, &file.checked) {
             (Some(lines), Some(committed), Some(staged)) => {
@@ -1318,6 +1409,9 @@ impl Git {
                     Write::Add | Write::Reset => {
                         mutation::file(&task, &target)?;
                         mutation::entry_id(&target)
+                    }
+                    Write::Unresolve => {
+                        mutation::unresolve(&task, &target.root, &target.paths()).map(|()| None)
                     }
                 },
                 move |git, result, cx| {
@@ -1447,6 +1541,13 @@ pub(super) fn open_review(
     }
 }
 
+/// Opens the review of the worktree at `root`, and goes to the first conflict that an
+/// operation left there which just ended.
+pub(super) fn open_at_conflict(shell: &mut Shell, root: &Path) {
+    let event = ViewEvent::Native(NativeValue::new(ShowConflict));
+    shell.open_document_with_event(DocumentKind::literal(KIND), root.to_string_lossy(), event);
+}
+
 /// Opens the review of the worktree at `root` to compare the files with `base`.
 /// Goes to a zero-based line of a file in it, or to the first change of the file,
 /// if that has any.
@@ -1501,7 +1602,7 @@ mod tests {
         super::tests::{await_git, changes_rows, platform, send},
         *,
     };
-    use crate::git::repository::tests::{git, init};
+    use crate::git::repository::tests::{git, init, stopped_git};
 
     /// An open review of a repository.
     struct Fixture {
@@ -1809,6 +1910,110 @@ mod tests {
         let renamed = id(&review, "to.txt");
         let refusal = review.try_send(ReviewEvent::Discard(renamed));
         assert!(refusal.unwrap_err().to_string().contains("rename"));
+    }
+
+    #[test]
+    fn what_git_could_not_merge_is_decided_in_the_review() {
+        let files = [
+            ("text.txt", "one\ntwo\n"),
+            ("image.png", "\0base"),
+            ("gone.txt", "old\n"),
+        ];
+        let mut review = Fixture::new(&files, |root| {
+            let write = |name: &str, text: &str| fs::write(root.join(name), text).unwrap();
+            git(root, &["switch", "-c", "topic"]);
+            write("text.txt", "their one\ntwo\n");
+            write("image.png", "\0theirs");
+            fs::remove_file(root.join("gone.txt")).unwrap();
+            git(root, &["commit", "-a", "-m", "Theirs"]);
+            git(root, &["switch", "main"]);
+            write("text.txt", "our one\ntwo\n");
+            write("image.png", "\0ours");
+            write("gone.txt", "new\n");
+            git(root, &["commit", "-a", "-m", "Ours"]);
+            write("apart.txt", "new\n");
+            stopped_git(root, &["merge", "topic"]);
+        });
+        let model = review.model();
+        let merge = model.merge.as_ref().unwrap();
+        assert_eq!(merge.title, "Merging topic into main");
+        let paths: Vec<_> = model.files.iter().map(|file| &*file.path).collect();
+        assert_eq!(paths, ["gone.txt", "image.png", "text.txt", "apart.txt"]);
+        let text = review.file("text.txt");
+        assert_eq!(text.change, FileChange::Conflicted);
+        assert_eq!(text.base.as_deref(), Some("our one\ntwo\n"));
+        let before = &text.merged.as_ref().unwrap().before;
+        assert_eq!(before.as_deref(), Some("one\ntwo\n"));
+        // What `main` changed in the file is lost if it goes, as on `topic`.
+        assert_eq!(review.file("gone.txt").base.as_deref(), Some("old\n"));
+
+        // Nothing is resolved while there is something to decide.
+        let check = |review: &mut Fixture, path: &str| {
+            let (file, lines) = (review.file(path).id.clone(), None);
+            review.try_send(ReviewEvent::Check { file, lines })
+        };
+        let refusal = check(&mut review, "text.txt").unwrap_err().to_string();
+        assert!(
+            refusal.contains("Decide the 1 conflict in text.txt first"),
+            "{refusal}"
+        );
+        let session = review.enter("text.txt");
+        session.edit("one\ntwo\n".into());
+        check(&mut review, "text.txt").unwrap();
+        let text = review.file("text.txt");
+        assert_eq!(
+            (text.state, text.checked.as_deref()),
+            (Staged::Yes, Some("one\ntwo\n")),
+            "it is shown before it is written"
+        );
+        review.settle();
+        assert_eq!(review.staged("text.txt"), "one\ntwo\n");
+
+        let settle = |review: &mut Fixture, path: &str, theirs| {
+            let file = review.file(path).id.clone();
+            review.send(ReviewEvent::Settle { file, theirs });
+        };
+        let is_resolved = |path: &'static str| {
+            move |model: &ReviewModel| {
+                (model.files.iter()).any(|file| file.path == path && file.state == Staged::Yes)
+            }
+        };
+        settle(&mut review, "image.png", true);
+        review.wait(is_resolved("image.png"));
+        assert_eq!(review.saved("image.png"), "\0theirs");
+
+        // What the user did in a file since then is not lost without a question.
+        fs::write(review.root.join("gone.txt"), "edited\n").unwrap();
+        settle(&mut review, "gone.txt", true);
+        let mut question = None;
+        await_git(&mut review.platform, |_| true);
+        while question.is_none() {
+            review.platform.pump();
+            question = review.platform.shell_mut().take_confirmation();
+        }
+        let question = question.unwrap();
+        assert!(
+            question
+                .question()
+                .detail
+                .contains("What you changed in it is lost")
+        );
+        review.platform.answer_confirmation(&question, false);
+        settle(&mut review, "gone.txt", false);
+        review.settle();
+        assert_eq!(review.file("gone.txt").state, Staged::Yes);
+        assert_eq!(review.saved("gone.txt"), "edited\n");
+        assert_eq!(review.staged("gone.txt"), "edited\n");
+
+        // It is taken back, and decided the other way.
+        let file = review.file("gone.txt").id.clone();
+        review.send(ReviewEvent::Uncheck { file, lines: None });
+        review.settle();
+        assert_eq!(review.file("gone.txt").change, FileChange::Conflicted);
+        fs::write(review.root.join("gone.txt"), "new\n").unwrap();
+        settle(&mut review, "gone.txt", true);
+        review.wait(is_resolved("gone.txt"));
+        assert!(!review.root.join("gone.txt").exists());
     }
 
     #[test]

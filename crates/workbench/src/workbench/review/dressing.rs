@@ -25,35 +25,19 @@ use retrowork_platform::changes::SideLayout;
 
 use super::*;
 
-/// How strong the colour is behind a name whose uses the user looks at.
-const NAME_OPACITY: f32 = 0.4;
-
-/// The colours of the changes on one side.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct SideColors {
-    /// Behind a changed line.
-    pub(super) line: Hsla,
-    /// Behind a changed word.
-    pub(super) word: Hsla,
-    /// Behind a changed line whose code is in another place, too.
-    pub(super) moved: Hsla,
-    /// Behind the blank rows of a change.
-    pub(super) blank: Hsla,
-}
+/// Lines or bytes of a text, and the colour behind them.
+pub(super) type ColoredRange = (Range<usize>, Hsla);
 
 /// How one side of a file is to look.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Look {
     pub(super) side: SideLayout,
-    /// The changed lines, without those that moved.
-    pub(super) lines: Vec<Range<usize>>,
-    /// The changed lines whose code is in another place, too.
-    pub(super) moved: Vec<Range<usize>>,
-    /// The changed words, in bytes.
-    pub(super) words: Vec<Range<usize>>,
-    /// The names whose uses the user looks at, in bytes.
-    pub(super) names: Vec<Range<usize>>,
-    pub(super) colors: SideColors,
+    /// The lines that have a colour.
+    pub(super) lines: Vec<ColoredRange>,
+    /// The words that have one of their own, in bytes.
+    pub(super) words: Vec<ColoredRange>,
+    /// The colour of the blank rows.
+    pub(super) blank: Hsla,
 }
 
 /// Hides only the lines in `folds`. The editor forgets some when it finds new
@@ -98,7 +82,7 @@ fn without_fold_arrows(cx: &App) -> InputEditorStyle {
 #[derive(Default)]
 struct Rows {
     blanks: RefCell<Vec<Spacer>>,
-    lines: RefCell<Vec<(Range<usize>, Hsla)>>,
+    lines: RefCell<Vec<ColoredRange>>,
 }
 
 impl SpacerProvider for Rows {
@@ -193,8 +177,9 @@ impl Dressing {
     /// Makes the editor look like `look`.
     pub(super) fn wear(&mut self, look: Look, cx: &mut App) {
         let before = self.look.as_ref();
-        let recolored = before.is_none_or(|before| before.colors != look.colors);
-        if recolored || before.is_none_or(|before| before.side.blanks != look.side.blanks) {
+        if before.is_none_or(|before| {
+            (&before.side.blanks, before.blank) != (&look.side.blanks, look.blank)
+        }) {
             *self.rows.blanks.borrow_mut() = (look.side.blanks.iter())
                 .map(|blank| {
                     let spacer = if blank.above {
@@ -202,35 +187,24 @@ impl Dressing {
                     } else {
                         Spacer::below(blank.line, blank.rows)
                     };
-                    spacer.with_background(look.colors.blank)
+                    spacer.with_background(look.blank)
                 })
                 .collect();
             (self.input).update(cx, |state, cx| state.refresh_spacers(cx));
         }
-        if recolored
-            || before
-                .is_none_or(|before| (&before.lines, &before.moved) != (&look.lines, &look.moved))
-        {
-            let lines = look.lines.iter().map(|lines| (lines, look.colors.line));
-            let moved = look.moved.iter().map(|lines| (lines, look.colors.moved));
-            *self.rows.lines.borrow_mut() = (lines.chain(moved))
-                .map(|(lines, color)| (lines.clone(), color))
-                .collect();
+        if before.is_none_or(|before| before.lines != look.lines) {
+            self.rows.lines.borrow_mut().clone_from(&look.lines);
         }
         // The editor moves the marks when its text changes, and stretches them
         // when all of it is replaced.
-        if recolored
-            || before
-                .is_none_or(|before| (&before.words, &before.names) != (&look.words, &look.names))
+        if before.is_none_or(|before| before.words != look.words)
             || self.words.get_ranges(cx) != self.marked
         {
-            let name = Hsla::from(accent()).opacity(NAME_OPACITY);
-            let words = (look.words.iter().map(|word| (word, look.colors.word)))
-                .chain(look.names.iter().map(|found| (found, name)))
+            let words = (look.words.iter())
                 .map(|(range, color)| {
                     RangeDecoration::new(range.clone())
                         .with_style(RangeDecorationStyle::Fill)
-                        .with_color(color)
+                        .with_color(*color)
                 })
                 .collect();
             self.words.set(words, cx);
@@ -374,15 +348,8 @@ mod tests {
                     ..SideLayout::default()
                 },
                 lines: Vec::new(),
-                moved: Vec::new(),
                 words: Vec::new(),
-                names: Vec::new(),
-                colors: SideColors {
-                    line: gpui::red(),
-                    word: gpui::red(),
-                    moved: gpui::red(),
-                    blank: gpui::red(),
-                },
+                blank: gpui::red(),
             };
             self.dressing.wear(look, cx);
             let (input, drawn) = (self.input.clone(), self.drawn.clone());

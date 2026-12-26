@@ -54,6 +54,21 @@ fn badge(change: FileChange) -> (&'static str, Tone) {
     }
 }
 
+/// How much of `what` is checked, in words, and what a click on its box does.
+fn about_check(boxes: Boxes, state: Staged, what: &str) -> (&'static str, String) {
+    match (boxes, state) {
+        (Boxes::Review, Staged::No) => ("not reviewed", format!("Mark {what} as reviewed")),
+        (Boxes::Review, Staged::Partly) => (
+            "partly reviewed",
+            format!("Mark the rest of {what} as reviewed"),
+        ),
+        (Boxes::Review, Staged::Yes) => ("reviewed", format!("Mark {what} as not reviewed")),
+        (_, Staged::No) => ("not staged", format!("Stage {what}")),
+        (_, Staged::Partly) => ("partly staged", format!("Stage the rest of {what}")),
+        (_, Staged::Yes) => ("staged", format!("Unstage {what}")),
+    }
+}
+
 /// What the row for hidden changes says, as text and as it is drawn: how often
 /// they repeat `edit`, or else only how many there are, and among how many
 /// `lines`.
@@ -67,7 +82,7 @@ fn repeats_hint(edit: Option<&Edit>, count: usize, lines: usize, cx: &App) -> (S
         1 => format!("once more in {lines}"),
         _ => format!("{count} more times in {lines}"),
     };
-    let (removed, added) = side_colors(cx);
+    let Colors { removed, added, .. } = Colors::of(cx);
     let words = |words: &str, side: SideColors| {
         (!words.is_empty()).then(|| {
             div()
@@ -143,7 +158,7 @@ impl Workbench {
     }
 
     /// `title` with the keys that run `command`, if there are any.
-    fn with_chord(&self, title: &str, command: &CommandId) -> String {
+    pub(super) fn with_chord(&self, title: &str, command: &CommandId) -> String {
         match self.keymap.chord(Scope::Workbench, command, None) {
             Some(chord) => format!("{title} ({})", chord.display()),
             None => title.to_owned(),
@@ -151,7 +166,7 @@ impl Workbench {
     }
 
     /// What a click on a control for `command` does: its title and its keys.
-    fn command_tip(&self, command: &CommandId) -> String {
+    pub(super) fn command_tip(&self, command: &CommandId) -> String {
         let command = self.platform.contributions().command(command);
         command.map_or_else(String::new, |command| {
             self.with_chord(&command.title, &command.id)
@@ -675,8 +690,13 @@ impl Workbench {
         let prefix = format!("{}.{}", drawn.prefix, file.path);
         let change = state.change();
         let is_changed = change != FileChange::Unchanged;
+        // A file that was decided like the side that is checked out is shown as
+        // long as that can be taken back.
+        let has_box = is_changed || file.merged.is_some();
         let (letter, color) = badge(change);
         let (added, removed) = state.counts();
+        // The lines of a conflict are not counted before it is decided.
+        let has_counts = is_changed && (added + removed > 0 || state.undecided.is_empty());
         let (measured, ran) = state.coverage();
         let uncovered = measured - ran;
         let dirty = (drawn.documents[index].session()).is_some_and(|session| {
@@ -761,13 +781,20 @@ impl Workbench {
                     move |this, _, _| toggle(this)
                 }),
             )
-            .children((drawn.model.boxes != Boxes::None && is_changed).then(|| {
+            .children((drawn.model.boxes != Boxes::None && has_box).then(|| {
                 let id = file.id.clone();
-                let shown = (state.state, "the file");
+                let about = if file.merged.is_some() {
+                    match state.state {
+                        Staged::Yes => ("resolved", "Mark the file as not resolved".to_owned()),
+                        _ => ("not resolved", "Mark the file as resolved".to_owned()),
+                    }
+                } else {
+                    about_check(drawn.model.boxes, state.state, "the file")
+                };
                 let act = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
                     this.check_file(key, &id, window, cx);
                 };
-                self.check_box(format!("{prefix}.stage"), drawn.model.boxes, shown, cx, act)
+                self.check_box(format!("{prefix}.stage"), state.state, about, cx, act)
             }))
             .child(
                 div()
@@ -844,7 +871,8 @@ impl Workbench {
                     .child(label)
                     .child(probe.element(&self.frame))
             }))
-            .when(file.problem.is_none() && is_changed, |row| {
+            .children(self.merged_controls(drawn, index, state, cx))
+            .when(file.problem.is_none() && has_counts, |row| {
                 row.child(counts((added, removed)))
             })
             .children(discards.then(|| {
@@ -864,26 +892,16 @@ impl Workbench {
             )
     }
 
-    /// A box that shows how much of `what` is checked. `act` changes that.
+    /// A box that is checked as `state` says. A click runs `act`, and the text
+    /// tells what that does.
     fn check_box(
         &self,
         id: String,
-        boxes: Boxes,
-        (state, what): (Staged, &str),
+        state: Staged,
+        (value, tip): (&'static str, String),
         cx: &Context<Self>,
         act: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> Div {
-        let (value, tip) = match (boxes, state) {
-            (Boxes::Review, Staged::No) => ("not reviewed", format!("Mark {what} as reviewed")),
-            (Boxes::Review, Staged::Partly) => (
-                "partly reviewed",
-                format!("Mark the rest of {what} as reviewed"),
-            ),
-            (Boxes::Review, Staged::Yes) => ("reviewed", format!("Mark {what} as not reviewed")),
-            (_, Staged::No) => ("not staged", format!("Stage {what}")),
-            (_, Staged::Partly) => ("partly staged", format!("Stage the rest of {what}")),
-            (_, Staged::Yes) => ("staged", format!("Unstage {what}")),
-        };
         div()
             .relative()
             .flex_none()
@@ -924,7 +942,7 @@ impl Workbench {
     ) -> AnyElement {
         let file = &drawn.model.files[index];
         let row = f64::from(f32::from(drawn.row_height));
-        let (removed, added) = side_colors(cx);
+        let colors = Colors::of(cx);
         let key = drawn.key;
         let mut children = Vec::new();
         for placed in &state.layout.blocks {
@@ -946,13 +964,9 @@ impl Workbench {
             };
             let is_split = state.panes == Panes::Both;
             let mut end = top;
-            for (side, runs) in state.side_runs(number).into_iter().enumerate() {
-                let colors = [removed, added][side];
+            for (side, runs) in (state.side_runs(number, &colors).into_iter()).enumerate() {
                 let mut runs: Vec<_> = (runs.into_iter())
-                    .map(|(lines, moved)| {
-                        let color = if moved { colors.moved } else { colors.line };
-                        (lines.len() as f64 * row, color)
-                    })
+                    .map(|(lines, color)| (lines.len() as f64 * row, color))
                     .collect();
                 if is_split {
                     // Both sides start at the same row.
@@ -980,8 +994,9 @@ impl Workbench {
                     children.push(band(start, end).bg(color).into_any_element());
                 }
             }
-            // Only a change to an existing text can be handled by itself.
-            if file.base.is_none() || file.working.is_none() {
+            // Only a change to an existing text can be handled by itself, and a
+            // conflict has controls of its own.
+            if file.base.is_none() || file.working.is_none() || state.undecided(number).is_some() {
                 continue;
             }
             let at = top.max(0.).min(bottom - row);
@@ -992,11 +1007,11 @@ impl Workbench {
                     Some(hidden) => format!("this change and {} like it", hidden.len()),
                     None => "this change".to_owned(),
                 };
-                let shown = (*check, what.as_str());
+                let about = about_check(drawn.model.boxes, *check, &what);
                 let act = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
                     this.check_change(key, &file, number, window, cx);
                 };
-                self.check_box(format!("{id}.stage"), drawn.model.boxes, shown, cx, act)
+                self.check_box(format!("{id}.stage"), *check, about, cx, act)
             });
             let revert = self.icon_button(
                 format!("{id}.revert"),
@@ -1277,7 +1292,8 @@ impl Workbench {
         review: &ReviewView,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (removed, added) = side_colors(cx);
+        let Colors { removed, added, .. } = Colors::of(cx);
+        let undecided = signal(Tone::Error, cx);
         let content = review.scroll.content().max(1.);
         let height = review.scroll.height();
         let mut marks: Vec<(f32, f32, gpui::Hsla)> = Vec::new();
@@ -1298,8 +1314,11 @@ impl Workbench {
                 if marks.last().is_some_and(|(last, _, _)| top - last < 1.) {
                     continue;
                 }
-                let (_, new) = state.side_lines(number);
-                let color = if new == 0 { removed.word } else { added.word };
+                let color = match state.side_lines(number) {
+                    _ if state.undecided(number).is_some() => undecided,
+                    (_, 0) => removed.word,
+                    _ => added.word,
+                };
                 marks.push((top, tall, color.opacity(0.9)));
             }
             for line in state.uses.iter().flat_map(|uses| &uses.lines) {

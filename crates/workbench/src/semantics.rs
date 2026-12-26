@@ -74,6 +74,13 @@
 //! | `doc.review.<path>.toggle`, `.stage`, `.open`, `.discard` | buttons in the header of a file; the value of `.stage` says what is staged |
 //! | `doc.review.<path>.old`, `.source`, `.caret` | the old text, the working text, and its caret |
 //! | `doc.review.<path>.change.<n>.stage`, `.revert` | check box and undo button of the n-th change of a file, from 1 |
+//! | `doc.review.merge` | the merge that waits for the user; its value is what is left to decide |
+//! | `doc.review.merge.next`, `.continue`, `.abort` | buttons for the next conflict and the end of the merge |
+//! | `doc.review.<path>.merged` | what is left to decide in a file that Git could not merge |
+//! | `doc.review.<path>.merged.ours`, `.theirs`, `.keep`, `.delete` | buttons that decide the file as a whole |
+//! | `doc.review.<path>.merged.all` (`.ours`, `.theirs`, `.both`) | decides all conflicts of a file at once |
+//! | `doc.review.<path>.conflict.<n>.ours`, `.theirs`, `.both`, `.combine` | buttons that decide the n-th conflict of a file, from 1 |
+//! | `doc.review.<path>.conflict.<n>.ancestor` | title above what both sides of a conflict started from |
 //! | `doc.review.<path>.hidden.<line>` (`.above`, `.below`) | bar in place of the unchanged lines from a one-based working line, and its buttons that show some of them |
 //! | `doc.review.<path>.empty`, `doc.review.empty` | why a file has no texts; hint when nothing changed |
 //! | `doc.gutter.<line>` | the place beside a one-based source line; the value describes its marks |

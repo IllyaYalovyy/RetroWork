@@ -506,20 +506,45 @@ Open the Git menu or click the branch indicator for the active project.
 Choose **Switch Branch** (Ctrl+Alt+B) and type to filter local and
 remote-tracking branches. Switch to a remote branch to create its local
 tracking branch. **New Branch** creates and checks out a branch at HEAD.
+**Merge Branch** brings what another branch has into yours. **Rebase Onto** puts
+the commits of your branch on top of another one.
 
 **Fetch**, **Pull** and **Push** use native Git with the repository's
 configured remotes, credential helpers and SSH. Pull accepts fast-forwards
-and reports divergence. Git Output shows progress, exit status and errors.
+and reports divergence. Git Output shows progress, exit status and errors, and
+comes to the front when one of them fails.
 Use **Cancel Git Task** to stop a running command. Git has no terminal in the
 workbench, so authentication needs an agent, helper or askpass program.
 
 Save editor drafts before changing the worktree. Switch and Pull refuse
 overwrites of conflicting local files, and clean editors follow changes
 on disk. **Stash** saves staged and unstaged tracked changes. **Pop** applies
-the latest stash. An in-progress merge or rebase appears beside the branch.
-Resolve and stage its files before choosing **Continue**, or choose **Abort**
-to ask Git to end it. Resolve conflicts in the ordinary editor.
+the latest stash.
 [Git synchronization limits](docs/architecture.md#branches-and-remotes)
+
+## Resolve conflicts
+
+When a merge, a rebase or a stash stops because Git cannot merge some files, the
+review opens at the first of them. They stand first in Changes, too, in a group
+of their own. On the left is what both sides started from, and on the right is the
+file with what each side made of it. `F7` and `Shift+F7` go through the conflicts
+of all files, and the line above them tells how much is left to decide. Git >
+**Conflicts** has these commands and those below.
+
+Take one side or both with the buttons beside a conflict, or with
+`Ctrl+Alt+1` for the side that is checked out, `Ctrl+Alt+2` for the other one and
+`Ctrl+Alt+3` for both. **Combine** keeps what both sides changed in the same
+lines, and appears where that is possible. Or type what the lines should be.
+Every choice is an edit that `Ctrl+Z` takes back, and the keys work in an ordinary
+tab, too. A file that one side deleted shows what the other one changed in it, with
+**Keep the File** and **Delete the File**. One that is no text offers either side.
+
+Check a file once no conflict is left in it. That marks it as resolved, and
+unchecking takes it back. When all files are, **Continue** commits the merge with
+the message of Git, or with yours from the field in Changes, or goes on with the
+rebase, whose commits keep their messages. **Abort** brings back what was there
+before the merge, and Git > **Skip This Commit** leaves a commit out of a rebase.
+Both ask first.
 
 ## Start with files or folders
 

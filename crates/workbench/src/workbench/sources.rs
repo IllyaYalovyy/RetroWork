@@ -20,6 +20,7 @@ mod tints;
 
 pub(super) use exchange::{exchange, exchange_all};
 pub(super) use mirror::{caret_in_view, scroll_to_caret};
+pub(super) use tints::signal;
 
 use super::{
     find::{SearchBar, Searched},

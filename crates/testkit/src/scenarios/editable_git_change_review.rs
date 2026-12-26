@@ -189,8 +189,8 @@ fn review_changes(ui: &mut Ui<'_>) -> Outcome {
     // The header opens the file on its own.
     ui.click(&note(".open"))?;
     ui.expect_focused("doc.source")?;
-    // The caret is where the undone edit left it.
-    ui.expect_text("doc.source", "keep")
+    // The caret is at the change that came back.
+    ui.expect_text("doc.source", "changed")
 }
 
 /// Edits the file in its own tab and checks its marks and its project rows.
@@ -215,7 +215,7 @@ fn edit_ordinary_source(ui: &mut Ui<'_>) -> Outcome {
     ui.expect_selected(&source, false)?;
     ui.checkpoint("project-deleted")?;
     ui.click(&source)?;
-    ui.expect_text("doc.source", "keep")?;
+    ui.expect_text("doc.source", "changed")?;
 
     ui.click("doc.source")?;
     ui.press("ctrl-end")?;

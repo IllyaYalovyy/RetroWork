@@ -7,16 +7,16 @@ use gpui::component::input::{EditorState, TabSize};
 use retrowork_platform::{
     SourceStyle,
     changes::{
-        Block, CONTEXT_LINES, ChangeLayout, Edit, HiddenSet, LineChange, MovedLine, Sides, Staged,
-        WordChanges, edited_words, editor_lines, edits, line_after, line_changes, staged,
-        word_changes,
+        Block, CONTEXT_LINES, ChangeLayout, Conflict, Edit, HiddenSet, LineChange, MovedLine,
+        Sides, Staged, WordChanges, combine, compare_merged, edited_words, editor_lines, edits,
+        line_after, line_changes, staged, word_changes,
     },
     document_session::DocumentSession,
     review::{Boxes, FileChange, FileUses, MovedCode, MovedPart, ReviewFile, TriedChange},
 };
 
 use super::{
-    dressing::{Dressing, Look, SideColors},
+    dressing::{Dressing, Look},
     old_lines::OldSource,
     *,
 };
@@ -25,6 +25,9 @@ use super::{
 /// [`OPEN_STEP`] beyond.
 pub(super) const OPEN_AT_ONCE: usize = 60;
 pub(super) const OPEN_STEP: usize = 20;
+
+/// How strong the colour is behind a name whose uses the user looks at.
+const NAME_OPACITY: f32 = 0.4;
 
 /// A change of a review: the position of its file and its own in there.
 pub(super) type ChangeId = (usize, usize);
@@ -54,6 +57,25 @@ impl Panes {
     }
 }
 
+/// A place in the working text that a merge could not decide.
+pub(super) struct Undecided {
+    /// The position of its change.
+    pub(super) change: usize,
+    pub(super) conflict: Conflict,
+    /// What both sides make of the place together, unless they changed the same
+    /// words.
+    pub(super) combined: Option<String>,
+}
+
+/// The words that differ, in bytes.
+#[derive(Default)]
+struct Words {
+    /// Those of ordinary changes.
+    changed: WordChanges,
+    /// Those that each side of a conflict changed.
+    sides: [WordChanges; 2],
+}
+
 /// What a layout was made from.
 struct Made {
     file: Arc<ReviewFile>,
@@ -78,6 +100,11 @@ pub(super) struct FileView {
     /// How far the texts are scrolled sideways.
     pub(super) sideways: Pixels,
     pub(super) panes: Panes,
+    /// The text that the working one is compared with. At each conflict it has
+    /// an empty line and then what both sides started from.
+    pub(super) base: Arc<str>,
+    /// What is left to decide of a merge, in order.
+    pub(super) undecided: Vec<Undecided>,
     pub(super) layout: ChangeLayout,
     /// Whether something changed that the rows of the layout do not have yet.
     outdated: bool,
@@ -114,7 +141,7 @@ pub(super) struct FileView {
     /// What is hidden again once the user leaves the uses.
     before_uses: Option<HiddenSet>,
     made: Option<Made>,
-    words: Option<WordChanges>,
+    words: Option<Words>,
 }
 
 impl FileView {
@@ -150,34 +177,32 @@ impl FileView {
         boxes: Boxes,
     ) -> bool {
         let revision = session.map(DocumentSession::revision);
+        let mut is_new_base = false;
         if let Some(made) = &mut self.made {
             if made.file == *file && made.revision == revision && made.sides == sides {
                 made.file = Arc::clone(file);
                 return false;
             }
-            // The hidden lines are lines of the old text.
-            if made.file.base != file.base {
-                self.hide(HiddenSet::default());
-            }
+            is_new_base = made.file.base != file.base;
         }
         self.panes = Panes::of(file, sides);
         self.text = match session {
             Some(session) => session.text().to_string().into(),
             None => file.working.clone().unwrap_or_default(),
         };
-        let base = file.base.as_deref().unwrap_or_default();
-        let changes = match self.panes {
-            Panes::Message => Vec::new(),
-            Panes::Old => line_changes("", base),
-            _ if session.is_none() => file.changes.to_vec(),
-            _ => line_changes(base, &self.text),
-        };
+        let changes = self.compare(file, session.is_some(), is_new_base);
+        let base = &*self.base;
         self.edits = match self.panes {
             Panes::Both | Panes::Working => edits(base, &self.text, &changes),
             Panes::Old | Panes::Message => Vec::new(),
         };
+        for undecided in &self.undecided {
+            self.edits[undecided.change] = None;
+        }
         self.checks = match &file.checked {
             _ if boxes == Boxes::None || self.panes == Panes::Old => Vec::new(),
+            // Such a file is decided as a whole.
+            _ if file.merged.is_some() => Vec::new(),
             Some(checked) if **checked == *self.text => vec![Staged::Yes; changes.len()],
             checked if checked.as_deref().unwrap_or_default() == base => {
                 vec![Staged::No; changes.len()]
@@ -207,6 +232,13 @@ impl FileView {
         self.state = match self.checks.first() {
             Some(_) if !alike => Staged::Partly,
             Some(Staged::Yes) if file.working.as_ref() != Some(&self.text) => Staged::Yes,
+            // The editor has something else than what was resolved.
+            None if file.merged.is_some()
+                && file.state == Staged::Yes
+                && (file.checked.as_ref()).is_some_and(|checked| *checked != self.text) =>
+            {
+                Staged::Partly
+            }
             // A new name, for example, is not among the changes of the text.
             Some(Staged::Yes) | None => file.state,
             Some(first) => *first,
@@ -240,6 +272,64 @@ impl FileView {
             self.before_uses = self.uses.as_ref().map(|_| self.hidden.clone());
         }
         true
+    }
+
+    /// Finds what changed between the text that `file` is compared with and the
+    /// working one, which is the text on disk unless the file `is_open`. Hidden
+    /// lines of the old text stay hidden, unless this `is_new_base`.
+    fn compare(&mut self, file: &ReviewFile, is_open: bool, is_new_base: bool) -> Vec<LineChange> {
+        let mut base = file.base.clone().unwrap_or_default();
+        let mut undecided = Vec::new();
+        let changes = match (self.panes, &file.merged) {
+            (Panes::Message, _) => Vec::new(),
+            (Panes::Old, _) => line_changes("", &base),
+            (_, Some(merged)) => {
+                let merged = compare_merged(&base, merged.before.as_deref(), &self.text);
+                if !merged.conflicts.is_empty() {
+                    base = merged.old.into();
+                    undecided = merged.conflicts;
+                }
+                merged.changes
+            }
+            _ if !is_open => file.changes.to_vec(),
+            _ => line_changes(&base, &self.text),
+        };
+        if is_new_base {
+            self.hide(HiddenSet::default());
+        } else if self.made.is_some() && *base != *self.base {
+            let moves = line_changes(&self.base, &base);
+            for hidden in self.before_uses.iter_mut().chain([&mut self.hidden]) {
+                hidden.follow(&moves);
+            }
+        }
+        let lines = |text: &str, lines: &Range<usize>| -> String {
+            let lines = text
+                .split_inclusive('\n')
+                .skip(lines.start)
+                .take(lines.len());
+            lines.collect()
+        };
+        self.undecided = (undecided.into_iter())
+            .map(|(change, conflict)| {
+                let before = origin(&changes[change]);
+                let [ours, theirs] =
+                    [&conflict.ours, &conflict.theirs].map(|side| lines(&self.text, side));
+                Undecided {
+                    change,
+                    combined: combine(&lines(&base, &before), &ours, &theirs),
+                    conflict,
+                }
+            })
+            .collect();
+        self.base = base;
+        changes
+    }
+
+    /// The conflict that is the change with this position, if it is one.
+    pub(super) fn undecided(&self, change: usize) -> Option<&Undecided> {
+        self.undecided
+            .iter()
+            .find(|undecided| undecided.change == change)
     }
 
     /// Takes the code that is in another place, too, by the text on disk.
@@ -289,10 +379,10 @@ impl FileView {
     /// The row of a line that `came` from another place or went to one, unless
     /// it is hidden.
     pub(super) fn moved_row(&self, moved: &MovedLine, came: bool) -> Option<usize> {
-        let (row, hidden) = if came || self.panes == Panes::Old {
+        let (row, hidden) = if came {
             self.layout.row_of_new(moved.line)
         } else {
-            self.layout.row_of_old(moved.line)
+            self.row_of_old(moved.line)
         };
         (!hidden).then_some(row)
     }
@@ -327,15 +417,28 @@ impl FileView {
         find(gone, lines).map(|(part, nth)| (part, nth, false))
     }
 
-    /// The old and the working lines of a change, as runs that are in another
-    /// place, too, or are not.
-    pub(super) fn side_runs(&self, change: usize) -> [Vec<(Range<usize>, bool)>; 2] {
+    /// The old and the working lines of a change as runs, with the colour behind
+    /// each. Code that is in another place, too, has a colour of its own, and so
+    /// has each side of a conflict.
+    pub(super) fn side_runs(&self, change: usize, colors: &Colors) -> [Vec<ColoredRange>; 2] {
         let LineChange { old, new } = &self.layout.changes[change];
+        if let Some(undecided) = self.undecided(change) {
+            let conflict = conflict_runs(&undecided.conflict, colors);
+            return [vec![(old.clone(), colors.blank)], conflict];
+        }
         let [gone, came] = &self.moved_lines;
+        let runs = |lines, moved: &[Range<usize>], side: SideColors| {
+            let color = |moved| if moved { side.moved } else { side.line };
+            let runs = split(lines, moved).into_iter();
+            runs.map(|(lines, moved)| (lines, color(moved))).collect()
+        };
         match self.panes {
             // The only text of a deleted file is laid out as the new one.
-            Panes::Old => [split(new, gone), Vec::new()],
-            _ => [split(old, gone), split(new, came)],
+            Panes::Old => [runs(new, gone, colors.removed), Vec::new()],
+            _ => [
+                runs(old, gone, colors.removed),
+                runs(new, came, colors.added),
+            ],
         }
     }
 
@@ -393,11 +496,9 @@ impl FileView {
         if !std::mem::take(&mut self.outdated) {
             return false;
         }
-        let base = (self.made.as_ref()).and_then(|made| made.file.base.as_deref());
-        let base = base.unwrap_or_default();
         let (old, new) = match self.panes {
-            Panes::Old => ("", base),
-            _ => (base, &*self.text),
+            Panes::Old => ("", &*self.base),
+            _ => (&*self.base, &*self.text),
         };
         let sides = match self.panes {
             Panes::Both => Sides::Split,
@@ -439,11 +540,12 @@ impl FileView {
         })
     }
 
-    /// Where a visit of the file starts: at the first change that is not
-    /// hidden, if there is one.
+    /// Where a visit of the file starts: at the first conflict, or else at the
+    /// first change that is not hidden, if there is one.
     pub(super) fn first_change(&self) -> Option<&LineChange> {
-        let shown = self.shown_changes().next();
-        self.layout.changes.get(shown.unwrap_or(0))
+        let undecided = self.undecided.first().map(|undecided| undecided.change);
+        let first = undecided.or_else(|| self.shown_changes().next());
+        self.layout.changes.get(first.unwrap_or(0))
     }
 
     /// The edit that all of `changes` make, if it is the same one.
@@ -499,19 +601,35 @@ impl FileView {
         tried.filter(|tried| tried.is_unnoticed()).count()
     }
 
-    /// Lines added and lines removed.
+    /// Lines added and lines removed. Nobody knows yet what becomes of those in a
+    /// conflict.
     pub(super) fn counts(&self) -> (usize, usize) {
-        (0..self.layout.changes.len()).fold((0, 0), |(added, removed), change| {
-            let (old, new) = self.side_lines(change);
-            (added + new, removed + old)
-        })
+        (0..self.layout.changes.len())
+            .filter(|change| self.undecided(*change).is_none())
+            .fold((0, 0), |(added, removed), change| {
+                let (old, new) = self.side_lines(change);
+                (added + new, removed + old)
+            })
     }
 
     /// The line of the old text at `row`, or the last one before it. `None`
     /// when there is no old text or none of it is above.
     pub(super) fn old_line_at(&self, row: usize) -> Option<usize> {
-        let compared = (self.file()?.base.is_some()) && self.panes != Panes::Old;
-        compared.then(|| self.layout.old_line_at(row)).flatten()
+        self.file()?.base.as_ref()?;
+        match self.panes {
+            // Every line of a deleted file is shown.
+            Panes::Old => Some(row),
+            _ => self.layout.old_line_at(row),
+        }
+    }
+
+    /// The row that shows a line of the old text, and whether the line is hidden.
+    pub(super) fn row_of_old(&self, line: usize) -> (usize, bool) {
+        match self.panes {
+            // The only text of a deleted file is laid out as the new one.
+            Panes::Old => self.layout.row_of_new(line),
+            _ => self.layout.row_of_old(line),
+        }
     }
 
     /// The rows of the change that `line` belongs to, or the row of the line. A
@@ -604,72 +722,124 @@ impl FileView {
         }
     }
 
-    /// How the old and the working text are to look.
-    pub(super) fn looks(
-        &mut self,
-        file: &ReviewFile,
-        (removed, added): (SideColors, SideColors),
-    ) -> (Look, Look) {
-        let base = file.base.as_deref().unwrap_or_default();
-        let (text, changes) = (&*self.text, &self.layout.changes);
+    /// The changed words of ordinary changes.
+    fn changed_words(&self) -> WordChanges {
         let ([gone, came], moved) = (&self.moved_lines, &self.moved_now);
-        let words = (self.words).get_or_insert_with(|| {
-            let has_moved = |lines: &Range<usize>, runs: &[Range<usize>]| {
-                split(lines, runs).iter().any(|(_, moved)| *moved)
-            };
-            // The new code in a place that others left has nothing to do with
-            // the old one.
-            let alone = |change: &&LineChange| {
-                !has_moved(&change.old, gone) && !has_moved(&change.new, came)
-            };
-            let alone: Vec<_> = changes.iter().filter(alone).cloned().collect();
-            let mut words = word_changes(base, text, &alone);
-            let edited = |text: &str, parts: &[MovedPart]| {
-                edited_words(text, parts.iter().flat_map(|part| &part.lines))
-            };
-            words.old.extend(edited(base, &moved.gone));
-            words.new.extend(edited(text, &moved.came));
-            words
-        });
-        let words = words.clone();
-        let (mut old, mut new) = (Vec::new(), Vec::new());
-        for change in 0..changes.len() {
-            let [removed, added] = self.side_runs(change);
-            old.extend(removed);
-            new.extend(added);
-        }
-        let lines = |runs: &[(Range<usize>, bool)], moved: bool| {
-            let runs = runs.iter().filter(|(_, is_moved)| *is_moved == moved);
-            runs.map(|(lines, _)| lines.clone()).collect()
+        let has_moved = |lines: &Range<usize>, runs: &[Range<usize>]| {
+            split(lines, runs).iter().any(|(_, moved)| *moved)
         };
-        let old = Look {
+        // The new code in a place that others left has nothing to do with
+        // the old one.
+        let alone =
+            |change: &LineChange| !has_moved(&change.old, gone) && !has_moved(&change.new, came);
+        let alone: Vec<_> = (self.layout.changes.iter().enumerate())
+            .filter(|(at, change)| self.undecided(*at).is_none() && alone(change))
+            .map(|(_, change)| change.clone())
+            .collect();
+        let mut words = word_changes(&self.base, &self.text, &alone);
+        let edited = |text: &str, parts: &[MovedPart]| {
+            edited_words(text, parts.iter().flat_map(|part| &part.lines))
+        };
+        words.old.extend(edited(&self.base, &moved.gone));
+        words.new.extend(edited(&self.text, &moved.came));
+        words
+    }
+
+    /// The words that each side of a conflict changed. Where neither started
+    /// from anything, these are the words in which the sides differ.
+    fn undecided_words(&self) -> [WordChanges; 2] {
+        let before = |undecided: &Undecided| origin(&self.layout.changes[undecided.change]);
+        let since = |side: fn(&Conflict) -> &Range<usize>| {
+            let changes = (self.undecided.iter()).map(|undecided| LineChange {
+                old: before(undecided),
+                new: side(&undecided.conflict).clone(),
+            });
+            word_changes(&self.base, &self.text, &changes.collect::<Vec<_>>())
+        };
+        let mut sides = [
+            since(|conflict| &conflict.ours),
+            since(|conflict| &conflict.theirs),
+        ];
+        let new = (self.undecided.iter()).filter(|undecided| before(undecided).is_empty());
+        let new = new.map(|Undecided { conflict, .. }| LineChange {
+            old: conflict.ours.clone(),
+            new: conflict.theirs.clone(),
+        });
+        let differ = word_changes(&self.text, &self.text, &new.collect::<Vec<_>>());
+        sides[0].new.extend(differ.old);
+        sides[1].new.extend(differ.new);
+        sides
+    }
+
+    /// How the old and the working text are to look.
+    pub(super) fn looks(&mut self, colors: &Colors) -> (Look, Look) {
+        if self.words.is_none() {
+            self.words = Some(Words {
+                changed: self.changed_words(),
+                sides: self.undecided_words(),
+            });
+        }
+        let Words { changed, sides } = self.words.as_ref().expect("words were just found");
+        let words = |pick: fn(&WordChanges) -> &Vec<Range<usize>>, side: SideColors| {
+            let [ours, theirs] = colors.conflict;
+            let lists = [(changed, side), (&sides[0], ours), (&sides[1], theirs)];
+            let words = (lists.into_iter())
+                .flat_map(|(words, side)| pick(words).iter().map(move |word| (word, side.word)));
+            words.map(|(word, color)| (word.clone(), color)).collect()
+        };
+        let mut old = Look {
             side: match self.panes {
                 Panes::Old => self.layout.new_side(),
                 _ => self.layout.old_side(),
             },
-            lines: lines(&old, false),
-            moved: lines(&old, true),
-            words: words.old,
-            names: Vec::new(),
-            colors: removed,
+            lines: Vec::new(),
+            words: words(|words| &words.old, colors.removed),
+            blank: colors.blank,
         };
-        let new = Look {
+        let mut new = Look {
             side: self.layout.new_side(),
-            lines: lines(&new, false),
-            moved: lines(&new, true),
-            words: words.new,
-            names: self.names.clone(),
-            colors: SideColors {
-                blank: match self.panes {
-                    // The old lines are painted there, with their own colours.
-                    Panes::Working => gpui::transparent_black(),
-                    _ => added.blank,
-                },
-                ..added
+            lines: Vec::new(),
+            words: words(|words| &words.new, colors.added),
+            blank: match self.panes {
+                // The old lines are painted there, with their own colours.
+                Panes::Working => gpui::transparent_black(),
+                _ => colors.blank,
             },
         };
+        let name = gpui::Hsla::from(accent()).opacity(NAME_OPACITY);
+        (new.words).extend(self.names.iter().map(|found| (found.clone(), name)));
+        for change in 0..self.layout.changes.len() {
+            let [removed, added] = self.side_runs(change, colors);
+            old.lines.extend(removed);
+            new.lines.extend(added);
+        }
         (old, new)
     }
+}
+
+/// What both sides of a conflict started from, as lines of the old text. It stands
+/// below the empty line that begins the change there.
+fn origin(change: &LineChange) -> Range<usize> {
+    change.old.start + 1..change.old.end
+}
+
+/// The lines of a conflict, with the colours of both sides. The markers beside a
+/// side stand out more.
+fn conflict_runs(conflict: &Conflict, colors: &Colors) -> Vec<ColoredRange> {
+    let Conflict {
+        lines,
+        ours,
+        theirs,
+        ..
+    } = conflict;
+    let [our, their] = colors.conflict;
+    vec![
+        (lines.start..ours.start, our.marker),
+        (ours.clone(), our.line),
+        (ours.end..theirs.start, colors.blank),
+        (theirs.clone(), their.line),
+        (theirs.end..lines.end, their.marker),
+    ]
 }
 
 /// The lines of `parts` as runs, in order.
@@ -738,8 +908,9 @@ pub(super) struct OldText {
     text: Arc<str>,
     language: Option<&'static str>,
     width: Option<usize>,
-    /// Whether spaces are marked and levels of indentation have lines.
-    marks: Option<(bool, bool)>,
+    /// Whether spaces are marked, levels of indentation have lines, and lines
+    /// have numbers.
+    marks: Option<(bool, bool, bool)>,
     _redraws: Subscription,
 }
 
@@ -770,11 +941,12 @@ impl OldText {
         }
     }
 
-    /// Shows `text`, which is written in `language`.
+    /// Shows `text`, which is written in `language`. Its lines have numbers if
+    /// they `are_numbered`.
     pub(super) fn show(
         &mut self,
         text: &Arc<str>,
-        language: Option<&'static str>,
+        (language, are_numbered): (Option<&'static str>, bool),
         style: &SourceStyle,
         window: &mut Window,
         cx: &mut App,
@@ -787,11 +959,12 @@ impl OldText {
             };
             (self.input).update(cx, |input, cx| input.set_tab_size(size, cx));
         }
-        let marks = (style.whitespace, style.indent_guides);
+        let marks = (style.whitespace, style.indent_guides, are_numbered);
         if self.marks.replace(marks) != Some(marks) {
             (self.input).update(cx, |input, cx| {
                 input.set_show_whitespaces(marks.0, window, cx);
                 input.set_indent_guides(marks.1, window, cx);
+                input.set_line_number(marks.2, window, cx);
             });
         }
         if self.language != language {

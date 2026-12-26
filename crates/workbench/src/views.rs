@@ -64,6 +64,7 @@ pub fn row_icon(kind: RowKind) -> Icon {
         RowKind::Repository => IconName::GitBranch,
         RowKind::Commit => IconName::GitCommitHorizontal,
         RowKind::Review => IconName::GitCompare,
+        RowKind::Merge => IconName::GitMerge,
         RowKind::Match => IconName::Search,
         RowKind::Name(kind) => name_icon(kind),
         RowKind::Message => IconName::Info,

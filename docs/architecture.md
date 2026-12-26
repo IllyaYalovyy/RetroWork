@@ -260,9 +260,34 @@ that, and the review goes on to the next file.
 
 A text is limited to 1 MiB and 20,000 lines, and a review to 500 files and
 64 MiB. Files beyond the limits, binary and non-UTF-8 files, links, submodules
-and files that need an external filter are listed with the reason. The review
-cannot resolve conflicts yet; it lists the file, and staging it marks the
-conflict as solved.
+and files that need an external filter are listed with the reason.
+
+### Files that Git could not merge
+
+With the status the worker reads what Git left to the user: the operation that
+waits, what the two sides are called, and the files that Git could not merge.
+Their versions come from the index, which also remembers them of files that are
+resolved by now. So these stay listed, and can be taken back, until the operation
+ends. After a commit Git still remembers them. They count only while an
+operation waits or a file is unresolved, and a stash that did not fit has files
+without an operation.
+
+A review shows these files first and compares each with the side that is checked
+out. While one side has no such file, it is compared with what both sides started
+from, which shows what gets lost with the file. `compare_merged` finds the
+conflicts by their markers in the working text. In the old text it puts what both
+sides started from in the place of each, below an empty line for the title, so
+that both columns have the same rows. The markers stay ordinary text that the
+user can edit, and lines that only look like one are left alone. A choice
+replaces them with one edit in the editor. `combine` joins what both sides changed
+in the same lines if their changes do not touch.
+
+Checking such a file runs `git add`, and is refused while a conflict is left.
+Unchecking runs `git update-index --unresolve` on a copy of the index and leaves the
+file on disk alone. A file that was deleted for it returns. A side of a file that is
+no text, or that the other side does not have, is written from the index. If the
+file is none of the versions that Git knows, the user changed it, and a question
+comes first.
 
 ### Reviewing since an older commit
 
@@ -379,19 +404,26 @@ names that cannot be passed to the runner as UTF-8. It shows up to 100 matches
 at once and rejects a scan exceeding 10,000 refs of either kind. A picker
 opened for a different worktree cannot start a write.
 
-Native Git runs switch, fetch, pull, push, stash and merge or rebase recovery
-through the platform task runner. The worktree's native metadata directory,
-including the per-worktree directory for a linked checkout, gives the branch
-indicator its merge or rebase state. Continue uses Git's prepared message.
-Git Output keeps the latest command's bounded output and exit state. Git
-actions are serialized with index and commit actions. Cancellation signals
-Git's process group. Once it exits, the workbench releases the document lease
-and rereads Git and editor state. Cancellation leaves any changes Git already
-published in place.
+Native Git runs switch, fetch, pull, push, stash and what ends a merge or a
+rebase through the platform task runner. Continue makes the commit of a merge
+itself, with the message from the commit field or the one that Git prepared. For
+anything else it runs `--continue` with the messages as they are. Skip and Abort ask
+first. These three are about the worktree of the review in front, else of the
+active project or of the row chosen in Changes. Whatever stops at conflicts brings
+Changes to the front and opens the review at the first file to decide.
+
+Git Output keeps the latest command's bounded output and exit state, and comes
+to the front only when that fails. Git actions are serialized with index and
+commit actions. Cancellation signals Git's process group. Once it exits, the
+workbench releases the document lease and rereads Git and editor state.
+Cancellation leaves any changes Git already published in place.
 
 Switch protects ignored paths and does not allow Git to guess the branch.
 Selecting a remote ref asks Git to create a local tracking branch. New Branch
-creates and switches at HEAD. Pull explicitly fetches the configured
+creates and switches at HEAD. Merge Branch and Rebase Onto choose from the same
+list without the current branch, and never stash changes by themselves. A merge
+calls the branch by its short name, which Git puts into the message of the commit,
+or by the full one if a tag has that name, too. Pull explicitly fetches the configured
 upstream into a temporary worktree ref unique to that operation. It resolves
 the commit before deleting the ref and merges that commit in fast-forward-only
 mode. A competing fetch can update its own refs during this process. The
@@ -402,8 +434,7 @@ local ignored paths and skips autostash. A refused or cancelled
 pull may leave remote-tracking refs updated by the fetch.
 Push follows the user's configured push remote and refspec, including Git's
 upstream requirements. Stash saves tracked changes and Pop applies the latest
-stash. There is no remote editor,
-interactive terminal or dedicated conflict editor. Use configured credential
+stash. There is no remote editor or interactive terminal. Use configured credential
 helpers, SSH agents or askpass programs for authentication.
 
 Before a worktree update, Projects refuses unsaved and saving editor

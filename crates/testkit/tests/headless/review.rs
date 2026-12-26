@@ -73,6 +73,51 @@ fn review_window(cx: &mut TestAppContext, root: &Path, branch: Option<&str>) -> 
     open_review(cx, root)
 }
 
+/// The 60 lines of a file, with other texts in the lines 5, 20 and 40.
+fn list_with(changed: [&str; 3]) -> String {
+    let mut lines: Vec<_> = (1..=60).map(|line| format!("line {line}\n")).collect();
+    for (line, text) in [5, 20, 40].into_iter().zip(changed) {
+        lines[line - 1] = format!("{text}\n");
+    }
+    lines.concat()
+}
+
+/// Opens the review of a merge that Git cannot end: `main` and `topic` changed the
+/// same three lines of `list.txt`, and `topic` has no `gone.txt` any more, which
+/// `main` changed.
+fn merge_window(cx: &mut TestAppContext, root: &Path) -> Headless {
+    let write = |name: &str, text: &str| fs::write(root.join(name), text).unwrap();
+    write("list.txt", &list_with(["line 5", "line 20", "line 40"]));
+    write("gone.txt", "one\ntwo\n");
+    git(
+        root,
+        &[
+            &["init", "-b", "main"],
+            &["config", "user.name", "RetroWork"],
+            &["config", "user.email", "test@example.invalid"],
+            &["config", "commit.gpgsign", "false"],
+            &["config", "core.hooksPath", ".git/hooks"],
+            &["add", "."],
+            &["commit", "-m", "Base"],
+            &["switch", "-c", "topic"],
+        ],
+    );
+    write(
+        "list.txt",
+        &list_with(["their 5", "their 20", "line 40, their way"]),
+    );
+    fs::remove_file(root.join("gone.txt")).unwrap();
+    git(
+        root,
+        &[&["commit", "-a", "-m", "Theirs"], &["switch", "main"]],
+    );
+    write("list.txt", &list_with(["our 5", "our 20", "our line 40"]));
+    write("gone.txt", "one\nII\n");
+    git(root, &[&["commit", "-a", "-m", "Ours"]]);
+    git_fixture(root, &["merge", "topic"]).unwrap_err();
+    open_review(cx, root)
+}
+
 /// Stands in for a language server, which knows where the function in the
 /// first line of `lib.txt` is called: in line 30 of `calls.txt`.
 struct Callers(PathBuf);
@@ -351,6 +396,72 @@ fn changes_are_edited_staged_and_undone_in_the_review(cx: &mut TestAppContext) {
     ui.press("ctrl-z").unwrap();
     ui.expect_text("doc.review.place", "2 of 4 changes")
         .unwrap();
+}
+
+#[gpui::test]
+fn a_merge_with_conflicts_is_finished_in_the_review(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().canonicalize().unwrap();
+    let mut driver = merge_window(cx, &root);
+    let mut ui = Ui::new(&mut driver);
+    let merge = "doc.review.merge";
+    ui.expect_text(merge, "3 conflicts left, 2 files to resolve")
+        .unwrap();
+
+    // The file that one side deleted goes. All of its old text stays in view.
+    let height = |ui: &mut Ui<'_>, id: &str| ui.visible(id).unwrap().bounds.height;
+    let gone = "doc.review.gone.txt";
+    let before = height(&mut ui, &format!("{gone}.source"));
+    ui.click(&format!("{gone}.merged.delete")).unwrap();
+    ui.expect_text(merge, "3 conflicts left, 1 file to resolve")
+        .unwrap();
+    assert_eq!(height(&mut ui, &format!("{gone}.old")), before);
+
+    // Undo takes back what decided all conflicts, and shows the first one again.
+    ui.press("f7").unwrap();
+    ui.expect_text(&id(".source"), "<<<<<<< HEAD").unwrap();
+    let place = ui.visible("status.position").unwrap().label;
+    ui.click(&id(".merged.all")).unwrap();
+    ui.click(&id(".merged.all.theirs")).unwrap();
+    ui.expect_text(&id(".merged"), "No conflicts left").unwrap();
+    ui.press("ctrl-z").unwrap();
+    ui.expect_text(&id(".merged"), "3 conflicts").unwrap();
+    ui.expect_text("status.position", &place).unwrap();
+    ui.visible(&id(".conflict.1.ancestor")).unwrap();
+
+    // One side with the mouse, and the other one with a key, which undo takes back.
+    ui.click(&id(".conflict.1.ours")).unwrap();
+    ui.expect_text(merge, "2 conflicts left, 1 file to resolve")
+        .unwrap();
+    ui.press("f7").unwrap();
+    ui.press("ctrl-alt-2").unwrap();
+    ui.expect_text(merge, "1 conflict left, 1 file to resolve")
+        .unwrap();
+    ui.press("ctrl-z").unwrap();
+    ui.expect_text(merge, "2 conflicts left, 1 file to resolve")
+        .unwrap();
+    ui.press("ctrl-y").unwrap();
+    ui.expect_text(merge, "1 conflict left, 1 file to resolve")
+        .unwrap();
+
+    // The file can be resolved once nothing is left to decide in it.
+    ui.click(&id(".stage")).unwrap();
+    ui.expect_text("status.message", "Decide the 1 conflict in the file first")
+        .unwrap();
+    ui.click(&id(".conflict.1.combine")).unwrap();
+    ui.expect_text(&id(".merged"), "No conflicts left").unwrap();
+    ui.click(&id(".stage")).unwrap();
+    ui.expect_text(&id(".merged"), "Resolved").unwrap();
+    ui.expect_text(merge, "Everything is resolved").unwrap();
+    ui.click("doc.review.merge.continue").unwrap();
+    ui.expect_absent(merge).unwrap();
+    let git = |args: &[&str]| git_fixture(&root, args).unwrap();
+    assert_eq!(git(&["log", "-1", "--format=%s"]), "Merge branch 'topic'\n");
+    assert_eq!(git(&["status", "--porcelain"]), "");
+    assert_eq!(
+        fs::read_to_string(root.join("list.txt")).unwrap(),
+        list_with(["our 5", "their 20", "our line 40, their way"])
+    );
 }
 
 #[gpui::test]

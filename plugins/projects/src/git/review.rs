@@ -17,13 +17,14 @@ use gix::{
 };
 use retrowork_platform::{
     changes::{LineChange, Staged, line_changes},
-    review::{FileChange, ReviewFile},
+    review::{FileChange, MergedFile, ReviewFile},
 };
 
 use super::{
     comparison::{Choice, Comparer, Comparison, Since, Title},
     index::read as read_index,
     marks::{Branch, Marks},
+    merge::{Merge, Unmerged, Version},
     repository::{
         FileStatus, Kind, MAX_TEXT_BYTES, Status, binary_attribute, external_clean_drivers,
         external_filter, remove_drivers, sparse_parent,
@@ -73,6 +74,8 @@ pub(super) struct Snapshot {
     pub(super) commits: Vec<ObjectId>,
     /// The comparison with the older commit that was asked for.
     pub(super) since: Option<(Since, Result<Comparison, String>)>,
+    /// What Git left to the user there.
+    pub(super) merge: Option<Arc<Merge>>,
 }
 
 impl Snapshot {
@@ -92,6 +95,8 @@ struct Source {
     /// The entry, whether it is a regular file, and whether it has a text.
     index: Option<(ObjectId, bool, bool)>,
     working: Option<Stamp>,
+    /// What Git could not merge of the file.
+    unmerged: Option<Unmerged>,
 }
 
 /// Tells one state of a file on disk from another.
@@ -129,6 +134,7 @@ pub(super) struct Worktree<'a> {
     pub(super) repo: &'a gix::Repository,
     pub(super) index: &'a gix::index::State,
     pub(super) status: &'a Status,
+    pub(super) merge: Option<&'a Arc<Merge>>,
     /// The files that stay listed although Git may call them unchanged.
     pub(super) keep: &'a BTreeSet<PathBuf>,
 }
@@ -210,13 +216,14 @@ pub(super) struct Reader {
 }
 
 impl Reader {
-    /// Reads the files that `status` lists, and those to keep that Git tracks.
-    /// A file whose text cannot be shown says why. Performs repository I/O and
-    /// belongs on the Git worker.
+    /// Reads the files that `status` lists, those that Git could not `merge`, and
+    /// those to keep that it tracks. A file whose text cannot be shown says why.
+    /// Performs repository I/O and belongs on the Git worker.
     pub(super) fn read(
         &mut self,
         root: &Path,
         status: &Status,
+        merge: Option<&Arc<Merge>>,
         wanted: &Wanted,
         marks: &Marks,
     ) -> Result<Snapshot, String> {
@@ -233,6 +240,7 @@ impl Reader {
                 repo: &repo,
                 index: &index,
                 status,
+                merge,
                 keep: &wanted.keep,
             };
             let mut texts = LazyTexts {
@@ -243,6 +251,7 @@ impl Reader {
             };
             let mut snapshot = self.read_uncommitted(&worktree, &mut texts)?;
             snapshot.kept.clone_from(&wanted.keep);
+            snapshot.merge = merge.cloned();
             snapshot.branch.clone_from(&branch);
             snapshot.head = (repo.head_commit().and_then(|head| Title::of(&head)).ok())
                 .map(|title| title.since());
@@ -267,19 +276,28 @@ impl Reader {
         let (root, repo) = (worktree.root, worktree.repo);
         let tree = repo.find_tree(repo.head_tree_id_or_empty()?.detach())?;
         let clean = FileStatus::default();
-        let mut files: BTreeMap<&Path, &FileStatus> = worktree.changed_files().collect();
+        let unmerged = |path: &Path| worktree.merge.and_then(|merge| merge.files.get(path));
+        // Those that wait for the user come first, also when there are too many.
+        let key = |path| (unmerged(path).is_none(), path);
+        let mut files: BTreeMap<(bool, &Path), &FileStatus> = (worktree.changed_files())
+            .map(|(path, file)| (key(path), file))
+            .collect();
+        for path in worktree.merge.iter().flat_map(|merge| merge.files.keys()) {
+            let file = worktree.status.files.get(path).unwrap_or(&clean);
+            files.insert(key(path), file);
+        }
         let count = files.len();
-        if count > MAX_FILES {
+        while files.len() > MAX_FILES {
             files.pop_last();
         }
         for path in worktree.keep {
-            files.entry(path).or_insert(&clean);
+            files.entry(key(path)).or_insert(&clean);
         }
 
         let mut known = BTreeMap::new();
         let mut snapshot = Snapshot::default();
         let mut budget = Budget::default();
-        for (path, file) in files {
+        for ((_, path), file) in files {
             let old = file.renamed_from.as_deref().unwrap_or(path);
             let source = Source {
                 staged: file.staged,
@@ -295,9 +313,14 @@ impl Reader {
                     )
                 }),
                 working: Stamp::of(&root.join(path)),
+                unmerged: unmerged(path).cloned(),
             };
             // An ignored file or one that was never saved is not a change.
-            if std::ptr::eq(file, &clean) && source.commit.is_none() && source.index.is_none() {
+            if std::ptr::eq(file, &clean)
+                && source.commit.is_none()
+                && source.index.is_none()
+                && source.unmerged.is_none()
+            {
                 continue;
             }
             let read = match self.known.remove(path) {
@@ -320,7 +343,7 @@ impl Reader {
             let entry = read.source.index.map(|(id, ..)| id.to_string());
             snapshot.entries.insert(read.commit.id.clone(), entry);
             snapshot.commit.push(read.commit.clone());
-            if file.staged.is_none() || file.unstaged.is_some() {
+            if file.staged.is_none() || file.unstaged.is_some() || read.source.unmerged.is_some() {
                 snapshot.index.push(read.index.clone());
             }
             known.insert(path.to_owned(), read);
@@ -331,11 +354,14 @@ impl Reader {
     }
 }
 
-/// The three texts of a file. Each is `None` when there is no such file.
+/// The texts of a file. Each is `None` when there is no such file.
+#[derive(Default)]
 struct FileTexts {
     commit: Text,
     index: Text,
     working: Text,
+    /// What both sides of a merge started from.
+    before: Text,
 }
 
 impl Known {
@@ -344,15 +370,16 @@ impl Known {
     fn new(root: &Path, path: &Path, source: Source, texts: Result<FileTexts, String>) -> Self {
         let (texts, problem) = match texts {
             Ok(texts) => (texts, None),
-            Err(problem) => {
-                let none = FileTexts {
-                    commit: None,
-                    index: None,
-                    working: None,
-                };
-                (none, Some(problem))
-            }
+            Err(problem) => (FileTexts::default(), Some(problem)),
         };
+        if let Some(unmerged) = &source.unmerged {
+            let file = Arc::new(merged_file(root, path, &source, unmerged, (texts, problem)));
+            return Self {
+                commit: Arc::clone(&file),
+                index: file,
+                source,
+            };
+        }
         let clean = source.staged.is_none() && source.unstaged.is_none();
         let change = |had_file: bool| match source.unstaged {
             Some(Kind::Conflicted) => FileChange::Conflicted,
@@ -377,6 +404,7 @@ impl Known {
             uses: None,
             measured: None,
             tried: None,
+            merged: None,
         };
         let in_index = match (source.staged, source.unstaged) {
             (None, _) => Staged::No,
@@ -401,6 +429,55 @@ impl Known {
             index: Arc::new(index),
             source,
         }
+    }
+}
+
+/// Describes a file that Git could not merge. The file is checked, all of it, once
+/// the user has decided it.
+fn merged_file(
+    root: &Path,
+    path: &Path,
+    source: &Source,
+    unmerged: &Unmerged,
+    (texts, problem): (FileTexts, Option<String>),
+) -> ReviewFile {
+    let FileTexts {
+        commit: base,
+        working,
+        before,
+        ..
+    } = texts;
+    let change = match (&source.working, &base) {
+        _ if unmerged.resolved == Staged::No => FileChange::Conflicted,
+        (None, _) => FileChange::Deleted,
+        (Some(_), None) if problem.is_none() => FileChange::Added,
+        _ if problem.is_none() && base == working => FileChange::Unchanged,
+        _ => FileChange::Modified,
+    };
+    ReviewFile {
+        id: navigation::file_id(path),
+        path: path.display().to_string(),
+        old_path: None,
+        file: root.join(path),
+        change,
+        checked: (working.clone()).filter(|_| unmerged.resolved == Staged::Yes),
+        // The review itself compares a text that may have conflicts.
+        changes: match unmerged.resolved {
+            Staged::No => Arc::default(),
+            _ => changes(&base, &working),
+        },
+        state: unmerged.resolved,
+        discards: false,
+        problem,
+        uses: None,
+        measured: None,
+        tried: None,
+        merged: Some(Arc::new(MergedFile {
+            before,
+            has_file: unmerged.has_file(),
+        })),
+        base,
+        working,
     }
 }
 
@@ -459,8 +536,11 @@ impl<'a> Texts<'a> {
         })
     }
 
-    /// Reads the three texts of `path`, or tells why they cannot be shown.
+    /// Reads the texts of `path`, or tells why they cannot be shown.
     fn read(&mut self, root: &Path, path: &Path, source: &Source) -> Result<FileTexts, String> {
+        if let Some(unmerged) = &source.unmerged {
+            return self.read_unmerged(root, path, unmerged);
+        }
         let regular = source.commit.is_none_or(|(_, regular)| regular)
             && source.index.is_none_or(|(_, regular, _)| regular);
         self.check(root, path, regular)?;
@@ -474,6 +554,43 @@ impl<'a> Texts<'a> {
             commit: commit.transpose()?,
             index: index.transpose()?,
             working: working_text(&root.join(path))?,
+            before: None,
+        })
+    }
+
+    /// The same for a file that Git could not merge. What stands for the last
+    /// commit is what the present file is compared with: the version of the side
+    /// that is checked out. While one side has no such file, it is what both
+    /// sides started from, because that shows what is lost without the file.
+    fn read_unmerged(
+        &mut self,
+        root: &Path,
+        path: &Path,
+        unmerged: &Unmerged,
+    ) -> Result<FileTexts, String> {
+        let regular = unmerged
+            .versions
+            .iter()
+            .flatten()
+            .all(|(_, regular)| *regular);
+        self.check(root, path, regular)?;
+        let mut text = |version: &Option<Version>| {
+            let blob = version.map(|(id, _)| self.blob(id, path));
+            blob.transpose()
+        };
+        // Nobody can choose between sides of which one cannot be shown.
+        let [before, ours, theirs] = [
+            text(&unmerged.versions[0])?,
+            text(&unmerged.versions[1])?,
+            text(&unmerged.versions[2])?,
+        ];
+        let is_decided = unmerged.resolved != Staged::No;
+        let base = ours.filter(|_| is_decided || theirs.is_some());
+        Ok(FileTexts {
+            commit: base.or_else(|| before.clone()),
+            index: None,
+            working: working_text(&root.join(path))?,
+            before,
         })
     }
 
@@ -594,7 +711,7 @@ mod tests {
         };
         let mut read = || {
             let status = snapshot(&root);
-            (reader.read(&root, &status, &wanted, &Marks::default())).unwrap()
+            (reader.read(&root, &status, None, &wanted, &Marks::default())).unwrap()
         };
         let first = read();
         let file = |snapshot: &Snapshot, path: &str| {

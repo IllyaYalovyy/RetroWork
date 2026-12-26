@@ -5,6 +5,7 @@ mod comparison;
 mod history;
 mod index;
 mod marks;
+mod merge;
 mod mutation;
 mod repository;
 mod review;

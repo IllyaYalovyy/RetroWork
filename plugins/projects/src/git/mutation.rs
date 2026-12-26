@@ -3,18 +3,21 @@
 mod index_edit;
 
 use std::{
+    collections::BTreeMap,
+    fs,
     io::Write,
     path::{Path, PathBuf},
     sync::mpsc,
     time::Duration,
 };
 
+use gix::ObjectId;
 use retrowork_platform::{
     Inbox, Tone,
     task::{self, Cancellation, CapturedBytes, ProcessSpec, TaskEvent, TaskOutcome},
 };
 
-use super::repository::Kind;
+use super::{merge::Versions, repository::Kind};
 
 /// Shown when a file is no longer as the user saw it.
 pub(super) const STALE: &str = "The file changed in the meantime. Look at it again and retry.";
@@ -289,6 +292,120 @@ pub(super) fn restore(target: &Target) -> Result<(), String> {
     checked(query(spec)?).map(drop)
 }
 
+/// The versions that the index has of the files that Git could not merge. With
+/// `resolved` those that it remembers of the ones that the user decided since.
+pub(super) fn versions(root: &Path, resolved: bool) -> Result<BTreeMap<PathBuf, Versions>, String> {
+    let which = if resolved {
+        "--resolve-undo"
+    } else {
+        "--unmerged"
+    };
+    list_versions(git(root).args(["ls-files", which, "-z"]))
+}
+
+fn list_versions(list: ProcessSpec) -> Result<BTreeMap<PathBuf, Versions>, String> {
+    let output = checked(query_index(list)?)?;
+    let mut files = BTreeMap::<PathBuf, Versions>::new();
+    for (record, path) in index_edit::records(&output) {
+        let mut fields = record.split(|byte| matches!(byte, b' ' | b'\t'));
+        let (Some(mode), Some(id), Some([stage @ b'1'..=b'3'])) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if let Ok(id) = ObjectId::from_hex(id) {
+            let versions = files.entry(path.to_owned()).or_default();
+            versions[usize::from(stage - b'1')] = Some((id, mode.starts_with(b"100")));
+        }
+    }
+    Ok(files)
+}
+
+/// The versions of the file of `target`, which must be one that Git could not merge.
+fn unmerged(target: &Target) -> Result<Versions, String> {
+    let list = git(&target.root).args(["ls-files", "--unmerged", "-z", "--"]);
+    let mut files = list_versions(list.args([target.utf8_path()?]))?;
+    files.remove(&target.path).ok_or_else(|| STALE.into())
+}
+
+/// Whether the file of `target` is still one of the versions that a merge had of
+/// it, or gone, so that nobody loses work when it changes.
+pub(super) fn is_as_merged(target: &Target) -> Result<bool, String> {
+    let file = target.file();
+    if file.symlink_metadata().is_err() {
+        return Ok(true);
+    }
+    let versions = unmerged(target)?;
+    let hash = git(&target.root).args(["hash-object", "--", target.utf8_path()?]);
+    let id = checked(query(hash)?)?;
+    let id = ObjectId::from_hex(id.trim_ascii()).map_err(|error| error.to_string())?;
+    Ok((versions.iter().flatten()).any(|(version, _)| *version == id))
+}
+
+/// Makes a file that Git could not merge what one side has, also in the index:
+/// `theirs` or the one that is checked out. That may be no file at all.
+pub(super) fn settle(task: &WriteTask, target: &Target, theirs: bool) -> Result<(), String> {
+    let side = 1 + usize::from(theirs);
+    if unmerged(target)?[side].is_some() {
+        write_version(target, side)?;
+    } else {
+        reject_directory(&target.file())?;
+        match fs::remove_file(target.file()) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(format!("Cannot delete the file: {error}"));
+            }
+            _ => {}
+        }
+    }
+    files(task, &target.root, &target.paths(), true)
+}
+
+/// Writes a version that the index has of a file that Git could not merge: the one
+/// at this position of its [`Versions`].
+fn write_version(target: &Target, position: usize) -> Result<(), String> {
+    reject_directory(&target.file())?;
+    let stage = format!("--stage={}", position + 1);
+    let write = git(&target.root).args(["checkout-index", "--force", &stage, "--"]);
+    checked(query(write.args([target.utf8_path()?]))?).map(drop)
+}
+
+/// Takes back that the files `paths` are resolved. They stay as they are on disk,
+/// and those that were deleted for it return.
+pub(super) fn unresolve(task: &WriteTask, root: &Path, paths: &[PathBuf]) -> Result<(), String> {
+    let mut targets = Vec::new();
+    for path in paths {
+        targets.push(Target {
+            root: root.to_owned(),
+            path: path.clone(),
+            staged: true,
+            kind: Kind::Conflicted,
+            renamed_from: None,
+        });
+    }
+    let names = targets.iter().map(Target::utf8_path);
+    let names = names.collect::<Result<Vec<_>, _>>()?;
+    index_edit::edit(task, root, paths, |base| {
+        let undo = base.clone().args(["update-index", "--unresolve"]);
+        task.write(undo.args(names))
+    })?;
+    for target in &targets {
+        if target.file().symlink_metadata().is_ok() {
+            continue;
+        }
+        let versions = unmerged(target)?;
+        match [1, 2].map(|side| versions[side].is_some()) {
+            [true, true] => {
+                let merge = git(root).args(["checkout", "--merge", "--", target.utf8_path()?]);
+                checked(query(merge)?)?;
+            }
+            [true, false] => write_version(target, 1)?,
+            [false, true] => write_version(target, 2)?,
+            [false, false] => {}
+        }
+    }
+    Ok(())
+}
+
 /// A directory pathspec could act on unrelated children if a file was replaced.
 pub(super) fn reject_directory(file: &Path) -> Result<(), String> {
     if (file.symlink_metadata()).is_ok_and(|meta| meta.is_dir()) {
@@ -418,7 +535,7 @@ mod tests {
     use std::fs;
 
     use super::*;
-    use crate::git::repository::tests::{git as fixture_git, init};
+    use crate::git::repository::tests::{git as fixture_git, init, stopped_git};
 
     fn file(target: &Target) -> Result<(), String> {
         super::file(&WriteTask::default(), target)
@@ -484,6 +601,66 @@ mod tests {
         fs::write(&path, "typed\r\n").unwrap();
         assert!(restore(&change).is_err(), "a file is never overwritten");
         assert_eq!(fs::read(&path).unwrap(), b"typed\r\n");
+    }
+
+    #[test]
+    fn a_file_that_git_could_not_merge_is_decided_and_undecided_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let commit = |subject: &str, text: &str, gone: Option<&str>| {
+            fs::write(root.join("source.txt"), text).unwrap();
+            match gone {
+                Some(text) => fs::write(root.join("gone.txt"), text).unwrap(),
+                None => fs::remove_file(root.join("gone.txt")).unwrap(),
+            }
+            fixture_git(root, &["add", "--all"]);
+            fixture_git(root, &["commit", "-m", subject]);
+        };
+        init(root);
+        commit("Base", "base\n", Some("base\n"));
+        fixture_git(root, &["switch", "-c", "topic"]);
+        commit("Theirs", "theirs\n", None);
+        fixture_git(root, &["switch", "main"]);
+        commit("Ours", "ours\n", Some("ours\n"));
+        stopped_git(root, &["merge", "topic"]);
+        let conflicts = fs::read_to_string(root.join("source.txt")).unwrap();
+        assert!(conflicts.starts_with("<<<<<<< HEAD\nours\n"));
+
+        let task = WriteTask::default();
+        let text = target(root, false, Kind::Conflicted);
+        let gone = Target {
+            path: "gone.txt".into(),
+            ..text.clone()
+        };
+        let left = || versions(root, false).unwrap().len();
+        let shown = |target: &Target| fs::read_to_string(target.file()).ok();
+        assert_eq!(left(), 2);
+        assert!(is_as_merged(&gone).unwrap());
+        fs::write(gone.file(), "edited\n").unwrap();
+        assert!(!is_as_merged(&gone).unwrap(), "the edit would be lost");
+
+        settle(&task, &text, true).unwrap();
+        settle(&task, &gone, true).unwrap();
+        assert_eq!(left(), 0);
+        assert_eq!(versions(root, true).unwrap().len(), 2);
+        assert_eq!(shown(&text).as_deref(), Some("theirs\n"));
+        assert_eq!(shown(&gone), None);
+        assert!(settle(&task, &text, true).is_err(), "it is decided");
+
+        let paths = [text.path.clone(), gone.path.clone()];
+        unresolve(&task, root, &paths).unwrap();
+        assert_eq!(left(), 2);
+        assert_eq!(shown(&text).as_deref(), Some("theirs\n"), "it stays");
+        assert_eq!(shown(&gone).as_deref(), Some("ours\n"), "it returns");
+        settle(&task, &text, false).unwrap();
+        settle(&task, &gone, false).unwrap();
+        assert_eq!(shown(&text).as_deref(), Some("ours\n"));
+        assert_eq!(run(root, &["status", "--porcelain"]), b"");
+
+        fs::remove_file(text.file()).unwrap();
+        unresolve(&task, root, &paths).unwrap();
+        let again = shown(&text).unwrap();
+        assert!(again.contains("ours\n=======\ntheirs\n"), "{again}");
     }
 
     #[test]

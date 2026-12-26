@@ -10,6 +10,7 @@
 
 mod chrome;
 mod commands;
+mod conflicts;
 mod dressing;
 mod file;
 mod old_lines;
@@ -30,17 +31,17 @@ use retrowork_platform::{
     DocumentId, GroupId, SourceLanguages, SourceModel, SourceStyle,
     changes::Sides,
     document_session::DocumentSession,
-    review::{MovedCode, MovedPart, ReviewEvent, ReviewFile, ReviewModel},
+    review::{FileChange, MovedCode, MovedPart, ReviewEvent, ReviewFile, ReviewModel},
 };
 
 use super::{
     find::Searched,
     render::DocumentView,
-    sources::{Place, place_caret},
+    sources::{Place, place_caret, signal},
     *,
 };
 pub(super) use dressing::Dressing;
-use dressing::{Look, SideColors};
+use dressing::{ColoredRange, Look};
 use file::{ChangeId, FileView, OldText, Panes};
 use old_lines::{OldSource, old_lines};
 use stack::{GAP, HEADER, Section, Slice, StackScroll, in_window, stack};
@@ -285,7 +286,7 @@ impl ReviewView {
         let line = Some(row)
             .filter(|row| *row < file.rows())
             .and_then(|row| file.old_line_at(row));
-        let above = line.map_or(0, |line| file.layout.row_of_old(line).0);
+        let above = line.map_or(0, |line| file.row_of_old(line).0);
         Some(Anchor {
             file: id,
             line,
@@ -307,7 +308,7 @@ impl ReviewView {
                 self.scroll.set_top(header);
                 return;
             }
-            let row = (anchor.line).map_or(0, |line| file.layout.row_of_old(line).0);
+            let row = (anchor.line).map_or(0, |line| file.row_of_old(line).0);
             let above = row as f64 * self.row_height;
             self.scroll.set_top(header + above + anchor.offset);
         } else if let Some(next) = (before.iter())
@@ -406,6 +407,7 @@ impl Workbench {
         }
 
         let toolbar = self.review_toolbar(&drawn, review, cx);
+        let merge = self.merge_bar(&drawn, review, cx);
         let bar = active
             .and_then(|index| drawn.documents[index].open())
             .and_then(|(view, _)| self.source_bar(view, window, cx));
@@ -441,6 +443,7 @@ impl Workbench {
                 }
             }))
             .child(toolbar)
+            .children(merge)
             .children(bar)
             .child(files)
             .child(
@@ -734,10 +737,13 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // A review starts at its first change.
+        // A review starts at the first change, or at the first file to decide.
         if review.spot.is_none() && review.goal.is_none() {
             let first = (drawn.model.files.iter())
-                .find(|file| !review.files[&file.id].layout.changes.is_empty())
+                .find(|file| {
+                    file.change == FileChange::Conflicted
+                        || !review.files[&file.id].layout.changes.is_empty()
+                })
                 .or(drawn.model.files.first());
             review.goal = first.map(|file| Goal::new(file.id.clone(), None));
         }
@@ -768,7 +774,7 @@ impl Workbench {
             let half = review.scroll.height() / review.row_height / 2.;
             let rows = match goal.old {
                 Some(old) => {
-                    let row = file.layout.row_of_old(old).0;
+                    let row = file.row_of_old(old).0;
                     row..row + 1
                 }
                 None => file.rows_of_line(line, half as usize),
@@ -1017,8 +1023,7 @@ impl Workbench {
                 .child(self.hint(&format!("{}.{}", drawn.prefix, file.path), reason))
                 .into_any_element();
         }
-        let (removed, added) = side_colors(cx);
-        let (old_look, new_look) = state.looks(file, (removed, added));
+        let (old_look, new_look) = state.looks(&Colors::of(cx));
         let painted = (state.panes == Panes::Working).then(|| old_look.clone());
         let skipped = |side: &retrowork_platform::changes::SideLayout| {
             side.skipped as f64 * f64::from(f32::from(row_height))
@@ -1026,15 +1031,17 @@ impl Workbench {
         let above = slice.map_or(0., |slice| slice.above);
 
         let mut children = Vec::new();
-        if let (Some(left), Some(base), Some(_)) = (area.old, &file.base, slice) {
+        if let (Some(left), Some(_)) = (area.old.clone(), slice) {
+            let base = state.base.clone();
             let languages = self.platform.services().get::<SourceLanguages>();
             let path = file.old_path.as_deref().unwrap_or(&file.path);
             let language =
-                languages.and_then(|languages| languages.for_file(Path::new(path), base));
+                languages.and_then(|languages| languages.for_file(Path::new(path), &base));
+            let are_numbered = state.undecided.is_empty();
             let old = (state.old).get_or_insert_with(|| OldText::new(window, cx));
             old.show(
-                base,
-                language.map(|language| language.name),
+                &base,
+                (language.map(|language| language.name), are_numbered),
                 style,
                 window,
                 cx,
@@ -1076,7 +1083,9 @@ impl Workbench {
                     .into_any_element(),
             );
         }
-        if let (Some(right), Some((view, source))) = (area.new, drawn.documents[index].open()) {
+        if let (Some(right), Some((view, source))) =
+            (area.new.clone(), drawn.documents[index].open())
+        {
             let mut synced = self.sync_source(view, source, window, cx);
             let down = above + skipped(&new_look.side);
             let sideways = state.sideways;
@@ -1114,6 +1123,7 @@ impl Workbench {
         if let Some(slice) = slice {
             children.push(self.review_strip(drawn, index, state, area.strip, slice, cx));
             children.extend(self.hidden_rows(drawn, index, state, slice, cx));
+            children.extend(self.conflict_rows(drawn, index, state, &area, slice, cx));
         }
         body.children(children).into_any_element()
     }
@@ -1132,7 +1142,7 @@ impl Workbench {
         style: &SourceStyle,
         row_height: Pixels,
     ) -> Option<AnyElement> {
-        let base = file.base.as_ref()?;
+        let base = &state.base;
         let rows = f64::from(f32::from(row_height));
         let lines = state.old_rows_within(above, f64::from(height), rows);
         if lines.is_empty() {
@@ -1147,7 +1157,9 @@ impl Workbench {
             state.painted = Some(Rc::new(source));
         }
         let source = state.painted.clone()?;
-        Some(old_lines(source, lines, look, row_height, style, input).into_any_element())
+        let are_numbered = state.undecided.is_empty();
+        let painted = old_lines(source, lines, look, are_numbered, row_height, style, input);
+        Some(painted.into_any_element())
     }
 }
 
@@ -1185,24 +1197,56 @@ impl Panels {
     }
 }
 
-/// The colours of removed and of added lines. Those that moved have others, as
-/// Git shows them, too.
-fn side_colors(cx: &App) -> (SideColors, SideColors) {
-    let (removed, added, line, word) = if cx.theme().mode == ThemeMode::Dark {
-        (0xf85149, 0x2ea043, 0.16, 0.42)
-    } else {
-        (0xff6b62, 0x2da44e, 0.16, 0.36)
-    };
-    let side = |color: u32, moved: u32| {
-        let color = gpui::Hsla::from(gpui::rgb(color));
-        SideColors {
-            line: color.opacity(line),
+/// The colours of the changes on one side.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SideColors {
+    /// Behind a changed line.
+    line: gpui::Hsla,
+    /// Behind a changed word.
+    word: gpui::Hsla,
+    /// Behind a changed line whose code is in another place, too.
+    moved: gpui::Hsla,
+    /// Behind the marker of a side of a conflict.
+    marker: gpui::Hsla,
+}
+
+/// The colours of a review.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Colors {
+    removed: SideColors,
+    added: SideColors,
+    /// Those of the two sides of a conflict.
+    conflict: [SideColors; 2],
+    /// Behind the blank rows of a change, and behind what both sides of a
+    /// conflict started from.
+    blank: gpui::Hsla,
+}
+
+impl Colors {
+    /// The colours of the theme. Lines that moved have others, as Git shows them,
+    /// too.
+    fn of(cx: &App) -> Self {
+        let is_dark = cx.theme().mode == ThemeMode::Dark;
+        let (removed, added, word) = if is_dark {
+            (0xf85149, 0x2ea043, 0.42)
+        } else {
+            (0xff6b62, 0x2da44e, 0.36)
+        };
+        let [ours, theirs] = [Tone::Info, Tone::Warning].map(|tone| signal(tone, cx));
+        let side = |color: gpui::Hsla, moved: gpui::Hsla| SideColors {
+            line: color.opacity(0.16),
             word: color.opacity(word),
-            moved: gpui::Hsla::from(gpui::rgb(moved)).opacity(line),
+            moved: moved.opacity(0.16),
+            marker: color.opacity(0.28),
+        };
+        let color = |color| gpui::Hsla::from(gpui::rgb(color));
+        Self {
+            removed: side(color(removed), color(0xa371f7)),
+            added: side(color(added), color(0x2f9fd0)),
+            conflict: [side(ours, ours), side(theirs, theirs)],
             blank: gpui::Hsla::from(text_muted()).opacity(0.10),
         }
-    };
-    (side(removed, 0xa371f7), side(added, 0x2f9fd0))
+    }
 }
 
 /// The files that are in view, or nearly, and whose documents are still to be

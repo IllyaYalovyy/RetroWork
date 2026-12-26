@@ -5,11 +5,19 @@ use std::cell::Cell;
 use retrowork_platform::{
     CommandDefinition, Completion, InputAction, InputModel, MenuContext, ModuleResource, Question,
     document_file::FileIdentity,
+    review::left_to_merge,
     task::{self, TaskEvent, TaskHandle},
 };
 
-use super::{changes::Change, *};
-use crate::git::mutation::{self, STALE, WriteTask};
+use super::{
+    changes::Change,
+    conflicts::{is_ended_by_commit, prepared_message, refusal},
+    *,
+};
+use crate::git::{
+    merge::Merge,
+    mutation::{self, STALE, WriteTask},
+};
 
 const MAX_MESSAGE_BYTES: usize = 64 * 1024;
 
@@ -91,8 +99,20 @@ impl Git {
     pub(super) fn commit_input(&self) -> Option<InputModel> {
         let root = self.commit_root()?;
         let staged = self.count_staged(&root);
+        let merge = self.merge_in(&root).ok().flatten();
+        let is_decided = (merge.as_ref()).is_none_or(|merge| self.left(&root, merge).0 == 0);
+        let goes_on = (merge.as_deref()).is_some_and(Merge::makes_commit);
+        let ends_merge = (merge.as_deref()).is_some_and(is_ended_by_commit);
+        // Git has a message for the commit if the user writes none.
+        let prepared = merge.as_deref().and_then(prepared_message);
+        let placeholder = match prepared {
+            Some(prepared) => prepared,
+            None if goes_on => "Continue keeps the message",
+            None => "Message (Ctrl+Enter commits)",
+        };
         // A commit can follow the checkboxes at once: it waits for them.
         let idle = !self.actions.busy.get() || self.wishes.borrow().unwritten();
+        let is_ready = idle && is_decided && !goes_on;
         let mut input_root = self.actions.input_root.borrow_mut();
         if input_root.as_ref() != Some(&root) {
             *input_root = Some(root.clone());
@@ -112,22 +132,23 @@ impl Git {
             // With one worktree there is no doubt about where a commit goes.
             caption: (self.repositories.borrow().worktrees.len() > 1)
                 .then(|| format!("Commit to {}", changes::folder_name(&root))),
-            placeholder: "Message (Ctrl+Enter commits)".into(),
+            placeholder: placeholder.into(),
             multi_line: true,
             actions: vec![
                 InputAction {
                     id: "commit",
                     label: match staged {
+                        _ if ends_merge => "Commit Merge".into(),
                         0 => "Commit".into(),
                         1 => "Commit 1 File".into(),
                         count => format!("Commit {count} Files"),
                     },
-                    enabled: idle && staged > 0,
+                    enabled: is_ready && (staged > 0 || ends_merge),
                 },
                 InputAction {
                     id: "amend",
                     label: "Amend".into(),
-                    enabled: idle,
+                    enabled: is_ready && prepared.is_none(),
                 },
             ],
             ..InputModel::default()
@@ -193,7 +214,19 @@ impl Git {
         let root = self
             .commit_root()
             .ok_or_else(|| CommandError::failed("Select a Git worktree"))?;
-        if message.trim().is_empty() || message.contains('\0') {
+        let merge = self.merge_in(&root).map_err(CommandError::failed)?;
+        let has_prepared =
+            (merge.as_deref()).is_some_and(|merge| prepared_message(merge).is_some());
+        if let Some(merge) = &merge {
+            let (files, conflicts) = self.left(&root, merge);
+            if files > 0 {
+                return Err(CommandError::failed(left_to_merge(files, conflicts)));
+            }
+            if merge.makes_commit() || amend && has_prepared {
+                return Err(CommandError::failed(refusal(merge)));
+            }
+        }
+        if message.contains('\0') || (message.trim().is_empty() && !has_prepared) {
             return Err(CommandError::failed("Enter a commit message"));
         }
         if message.len() > MAX_MESSAGE_BYTES {
@@ -204,7 +237,8 @@ impl Git {
                 "Wait for the commit field to show the selected worktree",
             ));
         }
-        if !amend && self.count_staged(&root) == 0 {
+        let ends_merge = merge.as_deref().is_some_and(is_ended_by_commit);
+        if !amend && !ends_merge && self.count_staged(&root) == 0 {
             return Err(CommandError::failed(
                 "Check the files to commit in Changes first",
             ));
@@ -219,6 +253,23 @@ impl Git {
             *self.actions.next_commit.borrow_mut() = Some(commit);
             return Ok(());
         }
+        self.start_commit(commit, cx)
+    }
+
+    /// Ends the merge in the worktree at `root` with a commit. It gets the message in
+    /// the field, or else the one that Git prepared.
+    pub(super) fn commit_merge(
+        &self,
+        root: PathBuf,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<(), CommandError> {
+        self.idle()?;
+        let message = self.actions.drafts.borrow().get(&root).cloned();
+        let commit = Commit {
+            root,
+            amend: false,
+            message: message.unwrap_or_default(),
+        };
         self.start_commit(commit, cx)
     }
 
@@ -249,8 +300,14 @@ impl Git {
             message,
         } = commit;
         let input = mutation::input_file(message.as_bytes()).map_err(CommandError::failed)?;
-        let mut spec =
-            mutation::git(&root).args(["commit", "--file", &input.path().to_string_lossy()]);
+        let file = input.path().to_string_lossy();
+        let text = if message.trim().is_empty() {
+            // Git has one, with remarks about the conflicts that do not belong to it.
+            ["--no-edit", "--cleanup=strip"]
+        } else {
+            ["--file", &file]
+        };
+        let mut spec = mutation::git(&root).args(["commit"]).args(text);
         if amend {
             spec.args.push("--amend".into());
         }
@@ -319,11 +376,18 @@ impl Git {
             .highlighted(selection.selected.as_deref())
             .and_then(|row| self.repositories.borrow().change(row))
             .ok_or_else(|| CommandError::failed("Select an uncommitted change first"))?;
-        match (action, self.shown_state(&change)) {
-            (Action::Stage, Staged::Yes) => Err(CommandError::failed("The file is staged already")),
-            (Action::Unstage, Staged::No) => Err(CommandError::failed("The file is not staged")),
-            _ => Ok(change),
-        }
+        let refused = match (action, self.shown_state(&change)) {
+            (Action::Stage, Staged::Yes) => Some("The file is staged already".into()),
+            (Action::Stage, _) => self.undecided(&change, true),
+            (Action::Unstage, Staged::No) => Some("The file is not staged".into()),
+            (Action::Discard, _) if change.merged.is_some() => {
+                Some("Take one side of the file instead".into())
+            }
+            _ => None,
+        };
+        refused.map_or(Ok(change), |reason: String| {
+            Err(CommandError::failed(reason))
+        })
     }
 
     fn act(&self, action: Action, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
@@ -397,7 +461,15 @@ impl Git {
         staged: bool,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
-        discard_guard(cx.shell, &target)?;
+        let refused = match target.kind {
+            Kind::Conflicted => Some("Take one side of the file instead"),
+            Kind::Renamed => Some("Discard this rename with Git outside the IDE"),
+            _ => None,
+        };
+        if let Some(reason) = refused {
+            return Err(CommandError::failed(reason));
+        }
+        write_guard(cx.shell, &target)?;
         let request = target.clone();
         self.work(
             move || {
@@ -427,7 +499,7 @@ impl Git {
         patch: Vec<u8>,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
-        discard_guard(cx.shell, &target)?;
+        write_guard(cx.shell, &target)?;
         let path = target.root.join(&target.path);
         let detail = if target.kind == Kind::Untracked {
             format!(
@@ -453,21 +525,9 @@ impl Git {
                     .services
                     .get::<Git>()
                     .ok_or_else(|| CommandError::failed("Git service unavailable"))?;
-                git.idle()?;
-                let (path, identity) = discard_guard(cx.shell, &target)?;
-                let lease = cx
-                    .shell
-                    .reserve_edit(vec![(path.clone(), identity)])
-                    .ok_or_else(|| CommandError::failed("A workspace edit is in progress"))?;
-                for session in sessions_for_file(cx.shell, &path, identity) {
-                    session
-                        .protect_edits(&lease)
-                        .map_err(CommandError::failed)?;
-                }
-                let root = target.root.clone();
-                let identities = git.repositories.borrow().linked_files(&root);
                 let task = git.actions.write_task.clone();
-                git.work(
+                let write = {
+                    let target = target.clone();
                     move || {
                         if mutation::diff(&target, staged)? != patch {
                             return Err(STALE.into());
@@ -477,15 +537,42 @@ impl Git {
                         }
                         mutation::undo(&target, &patch)?;
                         Ok("Discarded file changes")
-                    },
-                    move |git, result, cx| {
-                        drop(lease);
-                        git.finish(&root, identities.as_deref(), result, cx);
-                    },
-                )
+                    }
+                };
+                git.write_file(&target, write, cx)
             },
         )
         .map_err(CommandError::failed)
+    }
+
+    /// Runs `write`, which changes the file of `target` on disk or deletes it. Until
+    /// it is done nobody edits or saves the file in the IDE. The text that `write`
+    /// returns tells the user what it did.
+    pub(super) fn write_file(
+        &self,
+        target: &Target,
+        write: impl FnOnce() -> Result<&'static str, String> + Send + 'static,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<(), CommandError> {
+        self.idle()?;
+        let (path, identity) = write_guard(cx.shell, target)?;
+        let lease = (cx.shell)
+            .reserve_edit(vec![(path.clone(), identity)])
+            .ok_or_else(|| CommandError::failed("A workspace edit is in progress"))?;
+        for session in sessions_for_file(cx.shell, &path, identity) {
+            session
+                .protect_edits(&lease)
+                .map_err(CommandError::failed)?;
+        }
+        let root = target.root.clone();
+        let identities = self.repositories.borrow().linked_files(&root);
+        self.work(write, move |git, result, cx| {
+            drop(lease);
+            if result.is_ok() && path.symlink_metadata().is_err() {
+                cx.shell.close_files(&path);
+            }
+            git.finish(&root, identities.as_deref(), result, cx);
+        })
     }
 
     /// Serializes writes and confirmation preparation, leaving the UI responsive.
@@ -644,7 +731,9 @@ fn sessions_for_file<'a>(
     })
 }
 
-fn discard_guard(
+/// The path and the identity of the file of `target`, if Git can change it on disk
+/// without a loss of what the user does with it in the IDE.
+fn write_guard(
     shell: &Shell,
     target: &Target,
 ) -> Result<(PathBuf, Option<FileIdentity>), CommandError> {
@@ -656,7 +745,7 @@ fn discard_guard(
         status.dirty || status.saving
     }) {
         return Err(CommandError::failed(format!(
-            "Cannot discard {} while it has unsaved edits or a save in progress.",
+            "{} has unsaved edits. Save them or take them back first.",
             target.path.display()
         )));
     }
@@ -669,11 +758,6 @@ fn discard_guard(
     }
     if let Some(reason) = shell.file_reservation_reason(&path, identity) {
         return Err(CommandError::failed(reason));
-    }
-    if target.kind == Kind::Conflicted || target.kind == Kind::Renamed {
-        return Err(CommandError::failed(
-            "Discard this conflict or rename with Git outside the IDE",
-        ));
     }
     Ok((path, identity))
 }

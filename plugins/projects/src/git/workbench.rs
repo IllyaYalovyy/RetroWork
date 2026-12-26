@@ -5,6 +5,7 @@ mod affected;
 mod blame;
 mod changes;
 mod compare;
+mod conflicts;
 mod history;
 mod order;
 mod repeat;
@@ -31,6 +32,7 @@ use retrowork_platform::{
 
 use super::{
     marks::Marks,
+    merge::{self, Merge},
     mutation::Target,
     repository::{self, FileStatus, Kind, Status},
     review::{Reader, Snapshot, Wanted},
@@ -71,7 +73,8 @@ struct Repositories {
     /// The worktree of each project that was read.
     projects: BTreeMap<PathBuf, Result<Option<PathBuf>, String>>,
     worktrees: BTreeMap<PathBuf, Result<Status, String>>,
-    operations: BTreeMap<PathBuf, Result<Option<sync::InProgress>, String>>,
+    /// What Git left to the user in each worktree.
+    merges: BTreeMap<PathBuf, Result<Option<Arc<Merge>>, String>>,
 }
 
 impl Repositories {
@@ -84,10 +87,12 @@ impl Repositories {
                     repo.map(|repo| {
                         let root = repo.workdir().expect("discovered worktree").to_owned();
                         result.worktrees.entry(root.clone()).or_insert_with(|| {
-                            result
-                                .operations
-                                .insert(root.clone(), sync::in_progress(&root));
-                            repository::status(&repo).map_err(|error| format!("{error:?}"))
+                            let status =
+                                repository::status(&repo).map_err(|error| format!("{error:?}"));
+                            let merge = merge::read(&repo, status.as_ref().ok());
+                            let merge = merge.map(|merge| merge.map(Arc::new));
+                            result.merges.insert(root.clone(), merge);
+                            status
                         });
                         root
                     })
@@ -108,6 +113,10 @@ impl Repositories {
             .ok()
             .filter(|status| !status.limited)
             .map(|status| status.linked_files.clone())
+    }
+
+    fn merge(&self, root: &Path) -> Option<&Arc<Merge>> {
+        self.merges.get(root)?.as_ref().ok()?.as_ref()
     }
 
     fn status_for_project(&self, project: &Path) -> Option<Result<&Status, &str>> {
@@ -158,6 +167,7 @@ pub(crate) struct Git {
     reviews: review::Reviews,
     marks: Arc<Marks>,
     compare: compare::Compare,
+    conflicts: conflicts::Conflicts,
     blame: blame::Blame,
     history: history::History,
     actions: actions::Actions,
@@ -186,6 +196,7 @@ impl Git {
             reviews: review::Reviews::default(),
             marks: Arc::new(Marks::new(reviewed)),
             compare: compare::Compare::default(),
+            conflicts: conflicts::Conflicts::default(),
             blame: blame::Blame::default(),
             history: history::History::default(),
             actions: actions::Actions::new(cx.inbox().clone()),
@@ -201,6 +212,7 @@ impl Git {
         git.contribute_trials(cx)?;
         git.contribute_repeat(cx)?;
         git.contribute_compare(cx)?;
+        git.contribute_conflicts(cx)?;
         git.contribute_blame(cx)?;
         git.contribute_history(cx)?;
         git.contribute_actions(cx)?;
@@ -233,17 +245,17 @@ impl Git {
         let gutter = gutter.as_ref().map(|error| format!("Gutter: {error}"));
         let label = match status {
             Some(Ok(status)) => {
-                let operation = project
+                let merge = project
                     .as_ref()
                     .and_then(|project| repos.projects.get(&project.root)?.as_ref().ok()?.as_ref())
-                    .and_then(|root| repos.operations.get(root))
-                    .map_or("", |state| match state {
-                        Ok(Some(state)) => state.description(),
-                        Ok(None) => "",
-                        Err(_) => " · Repository state unavailable",
-                    });
-                let mut label = StatusLabel::new(format!("Git: {}{operation}", status.branch));
-                let shown = format!("{}{operation}", status.branch);
+                    .and_then(|root| repos.merges.get(root));
+                let (merge, operation) = match merge {
+                    Some(Ok(Some(merge))) => (Some(&**merge), format!(" · {}", merge.label())),
+                    Some(Err(_)) => (None, " · Repository state unavailable".to_owned()),
+                    Some(Ok(None)) | None => (None, String::new()),
+                };
+                let shown = format!("{}{operation}", merge::branch_name(status, merge));
+                let mut label = StatusLabel::new(format!("Git: {shown}"));
                 label.parts = vec![StatusPart::icon("git-branch", shown, Tone::Muted)];
                 let warnings = [
                     status.limited.then(|| "Status limit reached".to_owned()),
@@ -259,7 +271,8 @@ impl Git {
                     1 => "1 changed file".to_owned(),
                     count => format!("{count} changed files"),
                 });
-                let detail: Vec<_> = changed.into_iter().chain(warnings).collect();
+                let title = merge.map(|merge| merge.title.clone());
+                let detail: Vec<_> = title.into_iter().chain(changed).chain(warnings).collect();
                 label.detail = Some(detail.join("\n"));
                 label
             }
@@ -280,7 +293,6 @@ impl Git {
         Some(label)
     }
 
-    /// Labels visible paths and lists tracked deletions after their disk rows disappear.
     /// The files and folders of the project at `project` that Git ignores.
     pub(crate) fn ignored(&self, project: &Path) -> BTreeSet<PathBuf> {
         let repos = self.repositories.borrow();
@@ -291,6 +303,7 @@ impl Git {
         ignored.map(|(path, _)| root.join(path)).collect()
     }
 
+    /// Labels visible paths and lists tracked deletions after their disk rows disappear.
     pub(crate) fn decorate(
         &self,
         project: &Path,
@@ -456,6 +469,7 @@ impl DocumentObserver for Git {
         self.write_next(cx);
         self.follow_line(cx);
         self.follow_history(cx);
+        self.follow_conflicts(cx);
         let projects: Vec<_> = self
             .workspace
             .open_projects()
@@ -611,13 +625,17 @@ fn run(request: Arc<Mutex<Request>>, wake: Receiver<()>, inbox: &Inbox, marks: &
                 .cloned()
                 .collect();
             let others = Repositories::read(&others);
-            let status =
-                |root| (repositories.worktrees.get(root)).or_else(|| others.worktrees.get(root));
+            let state_of = |root| {
+                let known = repositories.worktrees.contains_key(root);
+                let read = if known { &*repositories } else { &others };
+                (read.worktrees.get(root), read.merge(root))
+            };
             let mut fresh = Vec::new();
             for (root, wanted) in &current.reviews {
                 let (reader, known) = readers.entry(root.clone()).or_default();
-                let result = match status(root) {
-                    Some(Ok(status)) => reader.read(root, status, wanted, marks),
+                let (status, merge) = state_of(root);
+                let result = match status {
+                    Some(Ok(status)) => reader.read(root, status, merge, wanted, marks),
                     Some(Err(error)) => Err(error.clone()),
                     None => Err("There is no Git worktree here any more".into()),
                 };

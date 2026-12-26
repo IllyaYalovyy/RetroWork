@@ -83,11 +83,13 @@ const NUMBER_MARGIN: f32 = 24.;
 
 /// Paints lines of `source` over the editor `input`: each of `rows` is a
 /// zero-based line and the distance of its row from the top of the editor.
-/// `look` tells which bytes and lines are marked, and how.
+/// `look` tells which bytes and lines are marked, and how. The lines have their
+/// numbers if they `are_numbered`.
 pub(super) fn old_lines(
     source: Rc<OldSource>,
     rows: Vec<(usize, f64)>,
     look: Look,
+    are_numbered: bool,
     row_height: Pixels,
     style: &SourceStyle,
     input: Entity<EditorState>,
@@ -121,29 +123,23 @@ pub(super) fn old_lines(
             let gutter_end = view.left() + origin;
             for (line, down) in rows {
                 let top = bounds.top() + px(down as f32);
-                let moved = look.moved.iter().any(|lines| lines.contains(&line));
-                let color = if moved {
-                    look.colors.moved
-                } else {
-                    look.colors.line
-                };
-                window.paint_quad(fill(
-                    Bounds::new(
-                        point(bounds.left(), top),
-                        size(bounds.size.width, row_height),
-                    ),
-                    color,
-                ));
-                let number = SharedString::from((line + 1).to_string());
-                let number_run = TextRun {
-                    len: number.len(),
-                    color: cx.theme().muted_foreground.opacity(0.8),
-                    ..run.clone()
-                };
-                let number =
-                    (window.text_system()).shape_line(number, font_size, &[number_run], None);
-                let at = point(numbers_end - number.width, top);
-                let _ = number.paint(at, row_height, TextAlign::Left, None, window, cx);
+                let mut colored = look.lines.iter();
+                if let Some((_, color)) = colored.find(|(lines, _)| lines.contains(&line)) {
+                    let row = size(bounds.size.width, row_height);
+                    let row = Bounds::new(point(bounds.left(), top), row);
+                    window.paint_quad(fill(row, *color));
+                }
+                if are_numbered {
+                    let number = SharedString::from((line + 1).to_string());
+                    let run = TextRun {
+                        len: number.len(),
+                        color: cx.theme().muted_foreground.opacity(0.8),
+                        ..run.clone()
+                    };
+                    let number = (window.text_system()).shape_line(number, font_size, &[run], None);
+                    let at = point(numbers_end - number.width, top);
+                    let _ = number.paint(at, row_height, TextAlign::Left, None, window, cx);
+                }
                 let (drawn, runs) = source.drawn(line, style.indentation.width, &run, cx);
                 let drawn = (window.text_system()).shape_line(drawn.into(), font_size, &runs, None);
                 let clip = Bounds::from_corners(
@@ -152,14 +148,14 @@ pub(super) fn old_lines(
                 );
                 window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
                     let bytes = source.line(line);
-                    for word in &look.words {
+                    for (word, color) in &look.words {
                         let word = word.start.max(bytes.start)..word.end.min(bytes.end);
                         if word.start < word.end {
                             let from = drawn.x_for_index(word.start - bytes.start);
                             let to = drawn.x_for_index(word.end - bytes.start);
                             window.paint_quad(fill(
                                 Bounds::new(point(left + from, top), size(to - from, row_height)),
-                                look.colors.word,
+                                *color,
                             ));
                         }
                     }

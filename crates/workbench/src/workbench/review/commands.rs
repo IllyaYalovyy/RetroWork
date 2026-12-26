@@ -3,7 +3,8 @@
 
 use gpui::component::input::{EditorState, RopeExt as _};
 use retrowork_platform::{
-    changes::{LineChange, Staged, line_after, undo_changes},
+    changes::{LineChange, Staged, Version, line_after, settle, undo_changes},
+    counted,
     review::{Boxes, FileChange, ReviewCommand},
 };
 
@@ -429,6 +430,15 @@ impl Workbench {
         let view = (self.reviews.get(&key)).and_then(|review| review.files.get(id));
         let Some(view) = view else { return false };
         let checks = view.state != Staged::Yes;
+        if checks && let Some(first) = view.undecided.first() {
+            let count = counted(view.undecided.len(), "conflict");
+            let line = first.conflict.lines.start;
+            (self.platform.shell_mut()).set_status(format!("Decide the {count} in the file first"));
+            if let Some(review) = self.reviews.get_mut(&key) {
+                review.goal = Some(Goal::new(id.to_owned(), Some(line)));
+            }
+            return false;
+        }
         let (file, lines) = (id.to_owned(), None);
         let event = if checks {
             ReviewEvent::Check { file, lines }
@@ -455,8 +465,8 @@ impl Workbench {
         }
     }
 
-    /// Undoes what changed in `lines` of the working text, as one edit in the
-    /// file's editor that can be undone there. The caret goes to the place.
+    /// Undoes what changed in `lines` of the working text. A conflict there gets
+    /// back what the file had before the merge.
     fn revert_lines(
         &mut self,
         key: ReviewKey,
@@ -465,12 +475,35 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.edit_file(key, id, window, cx, |file| {
+            file.file()?.base.as_ref()?;
+            let conflicts: Vec<_> = (file.undecided.iter())
+                .map(|undecided| &undecided.conflict)
+                .filter(|conflict| conflict.lines.start < lines.end)
+                .filter(|conflict| lines.start < conflict.lines.end)
+                .cloned()
+                .collect();
+            if conflicts.is_empty() {
+                undo_changes(&file.base, &file.text, &file.changes_in(&lines))
+            } else {
+                settle(&file.text, &conflicts, Version::Ours)
+            }
+        });
+    }
+
+    /// Makes one edit in the editor of the file `id`, which can be undone there.
+    /// `edit` tells the bytes of the shown text to replace, and what comes there.
+    /// The caret goes to the place, and is there again after an undo.
+    pub(super) fn edit_file(
+        &mut self,
+        key: ReviewKey,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        edit: impl FnOnce(&FileView) -> Option<(Range<usize>, String)>,
+    ) {
         let file = (self.reviews.get(&key)).and_then(|review| review.files.get(id));
-        let Some((file, base)) =
-            file.and_then(|file| Some((file, file.file()?.base.as_ref()?.clone())))
-        else {
-            return;
-        };
+        let Some(file) = file else { return };
         let session = file
             .document
             .and_then(|document| self.platform.shell().document(document))
@@ -487,11 +520,11 @@ impl Workbench {
         if *input.read(cx).text() != *file.text {
             return;
         }
-        if let Some((range, text)) = undo_changes(&base, &file.text, &file.changes_in(&lines)) {
+        if let Some((range, text)) = edit(file) {
             input.update(cx, |state, cx| {
                 let start = range.start;
-                state.set_selected_range(range, cx);
-                state.replace(text, window, cx);
+                state.set_selected_range(start..start, cx);
+                sources::exchange(state, range, text, window, cx);
                 state.set_selected_range(start..start, cx);
                 state.focus(window, cx);
             });
@@ -527,6 +560,11 @@ impl Workbench {
     ) -> bool {
         let review = self.reviews.get(&key);
         let file = review.and_then(|review| Some((review, review.files.get(id)?)));
+        let is_merged = |file: &FileView| file.file().is_some_and(|file| file.merged.is_some());
+        if file.is_some_and(|(_, file)| is_merged(file)) {
+            // Such a file is decided as a whole.
+            return self.check_file(key, id, window, cx);
+        }
         let Some((review, file)) = file.filter(|(_, file)| !file.checks.is_empty()) else {
             let message = "Changes cannot be checked here";
             self.platform.shell_mut().set_status(message);

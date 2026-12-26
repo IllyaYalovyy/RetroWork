@@ -1,5 +1,6 @@
 //! Commands on the text of a source: toggling comments, duplicating, moving
-//! and deleting lines, and what the editor component does itself.
+//! and deleting lines, deciding the conflicts of a merge, and what the editor
+//! component does itself.
 //!
 //! Undoing, selecting everything, indenting, outdenting, the clipboard, folding
 //! and several carets are the component's own, so they are only named here. Each
@@ -12,6 +13,8 @@
 //! `\r\n`; a break that a command adds is the first one the text uses.
 
 use std::ops::Range;
+
+use crate::changes::{Version, conflicts, settle};
 
 /// A command the front end carries out in the active source's editor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,6 +84,8 @@ pub enum LineEdit {
     MoveDown,
     /// Removes the lines.
     Delete,
+    /// Decides the conflicts that a merge left in the lines.
+    Settle(Version),
 }
 
 fn is_in_word(letter: char) -> bool {
@@ -146,6 +151,7 @@ impl LineEdit {
             LineEdit::MoveUp => move_up(text, &lines, &selection),
             LineEdit::MoveDown => move_down(text, &lines, &selection),
             LineEdit::Delete => Ok(delete(text, &lines, &selection)),
+            LineEdit::Settle(version) => settle_lines(text, &lines, version),
         }
     }
 }
@@ -465,6 +471,21 @@ fn delete(text: &str, lines: &Lines, selection: &Range<usize>) -> TextChange {
     }
 }
 
+/// Puts `version` in the place of the conflicts that `lines` meet.
+fn settle_lines(text: &str, lines: &Lines, version: Version) -> Result<TextChange, &'static str> {
+    let line = |at: usize| text[..at].matches('\n').count();
+    let (first, last) = (line(lines.start), line(lines.end));
+    let mut met = conflicts(text);
+    met.retain(|conflict| conflict.lines.start <= last && first < conflict.lines.end);
+    let (range, replacement) =
+        settle(text, &met, version).ok_or("There is no conflict at the caret")?;
+    Ok(TextChange {
+        selection: range.start..range.start,
+        range,
+        replacement,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -526,6 +547,31 @@ mod tests {
         assert!(places_like(text, &(4..4)).is_empty());
         let last = word_at(text, text.len()).unwrap();
         assert_eq!(&text[last], "naïve_name");
+    }
+
+    #[test]
+    fn the_conflicts_at_the_selection_are_decided() {
+        let conflict = |ours: &str, theirs: &str| {
+            format!("<<<<<<< main\n{ours}\n=======\n{theirs}\n>>>>>>> topic\n")
+        };
+        let (first, second) = (conflict("a", "b"), conflict("c", "d"));
+        let ours = LineEdit::Settle(Version::Ours);
+        let both = LineEdit::Settle(Version::Both);
+        let caret = first.replace("b\n", "b|\n");
+        assert_eq!(
+            run(ours, &format!("x\n{caret}{second}")).unwrap(),
+            format!("x\n|a\n{second}")
+        );
+        let (start, end) = first.split_at(3);
+        assert_eq!(
+            run(both, &format!("{start}[{end}y\n]{second}")).unwrap(),
+            format!("|a\nb\ny\n{second}")
+        );
+        assert_eq!(
+            run(both, &format!("{start}[{end}y\n<]{}", &second[1..])).unwrap(),
+            "|a\nb\ny\nc\nd\n"
+        );
+        assert!(run(ours, &format!("|x\n{first}")).is_err());
     }
 
     #[test]

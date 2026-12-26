@@ -97,7 +97,7 @@ impl Since {
 }
 
 /// The name of a branch without the folder that all of its kind are in.
-fn short(name: &str) -> &str {
+pub(super) fn short(name: &str) -> &str {
     ["refs/heads/", "refs/remotes/"]
         .iter()
         .find_map(|folder| name.strip_prefix(folder))
@@ -130,6 +130,19 @@ fn main_branch(repo: &gix::Repository) -> Option<String> {
     (named.as_deref().into_iter().chain(["main", "master"]))
         .flat_map(|name| ["heads", "remotes/origin"].map(|folder| format!("refs/{folder}/{name}")))
         .find(|name| tip(repo, name).is_some())
+}
+
+/// What the user knows `commit` by when the branch with the full name `branch` is
+/// put onto it: another branch that ends there, or else the start of its id.
+pub(super) fn name_of(repo: &gix::Repository, commit: ObjectId, branch: &str) -> String {
+    let main = main_branch(repo);
+    let followed = [Some(branch), main.as_deref()].map(|name| followed(repo, name?));
+    (main.iter().chain(followed.iter().flatten()))
+        .find(|name| tip(repo, name) == Some(commit))
+        .map_or_else(
+            || commit.to_hex_with_len(7).to_string(),
+            |name| short(name).to_owned(),
+        )
 }
 
 /// The commits to offer in any case: where the branch left the main one, and
@@ -476,6 +489,7 @@ impl Source {
             uses: None,
             measured: None,
             tried: None,
+            merged: None,
             base: shown[0].clone(),
             working: shown[1].clone(),
         };
@@ -881,7 +895,7 @@ mod tests {
         fn read(&mut self) -> Snapshot {
             let status = snapshot(&self.root);
             (self.reader)
-                .read(&self.root, &status, &self.wanted, &self.marks)
+                .read(&self.root, &status, None, &self.wanted, &self.marks)
                 .unwrap()
         }
 

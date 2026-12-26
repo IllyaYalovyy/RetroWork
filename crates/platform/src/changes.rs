@@ -10,10 +10,13 @@
 //! [`without_older`] tells what is left of a change that was made long ago.
 //! [`moves`] finds the code that changes only took to another place, and
 //! [`MovedRows`] tells where the rows of a text are after it changed.
+//! [`conflicts()`] finds what a merge could not decide, [`settle`] decides it, and
+//! [`compare_merged`] tells what changed in a text that has such places.
 //!
 //! Lines are counted from zero, as an editor shows them: a text that ends with
 //! a line break has an empty last line.
 
+mod conflicts;
 mod moved;
 mod older;
 mod repeated;
@@ -24,6 +27,7 @@ use std::ops::Range;
 
 use gix_imara_diff::{Algorithm, Diff, InternedInput, sources};
 
+pub use conflicts::{Conflict, Merged, Version, combine, compare_merged, conflicts, settle};
 pub use moved::{ChangedText, Move, MovedLine, edited_words, moves};
 pub use older::without_older;
 pub use repeated::{Edit, edits};
@@ -347,6 +351,18 @@ impl HiddenSet {
                     hidden.start.max(lines.end)..hidden.end,
                 ]
             })
+            .filter(|part| !part.is_empty())
+            .collect();
+    }
+
+    /// Goes along with `changes` that the old text went through.
+    pub fn follow(&mut self, changes: &[LineChange]) {
+        let place = |line: usize| match line {
+            usize::MAX => line,
+            _ => follow(changes, line).unwrap_or_else(|change| change.new.start),
+        };
+        self.0 = (self.0.iter())
+            .map(|hidden| place(hidden.start)..place(hidden.end))
             .filter(|part| !part.is_empty())
             .collect();
     }

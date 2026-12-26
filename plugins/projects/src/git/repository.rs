@@ -742,12 +742,15 @@ fn line_changes(before: &str, after: &str, lines: usize, limit: usize) -> Vec<(u
 
 #[cfg(test)]
 pub(super) mod tests {
-    use std::{fs, process::Command};
+    use std::{
+        fs,
+        process::{Command, Output},
+    };
 
     use super::*;
 
-    pub(in crate::git) fn git(root: &Path, args: &[&str]) {
-        let output = Command::new("git")
+    fn run(root: &Path, args: &[&str]) -> Output {
+        Command::new("git")
             .current_dir(root)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -759,12 +762,21 @@ pub(super) mod tests {
             ])
             .args(args)
             .output()
-            .expect("Git is required for repository fixtures");
+            .expect("Git is required for repository fixtures")
+    }
+
+    pub(in crate::git) fn git(root: &Path, args: &[&str]) {
+        let output = run(root, args);
         assert!(
             output.status.success(),
             "{args:?}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    /// Runs a command that Git ends early because of conflicts.
+    pub(in crate::git) fn stopped_git(root: &Path, args: &[&str]) {
+        assert_eq!(run(root, args).status.code(), Some(1), "{args:?}");
     }
 
     pub(in crate::git) fn init(root: &Path) {

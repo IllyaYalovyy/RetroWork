@@ -196,6 +196,8 @@ pub enum RowKind {
     Commit,
     /// The files under review.
     Review,
+    /// The files that Git could not merge.
+    Merge,
     /// A text search match.
     Match,
     /// A name that a program declares.

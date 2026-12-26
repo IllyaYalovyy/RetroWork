@@ -1826,6 +1826,20 @@ tell code from other files: they include files with secrets, such as `.env` amon
 the shell scripts. A fixed list of endings decides instead, and other files are
 only sent if the user chooses them one by one.
 
+## Conflicts
+
+**Decision.** A small parser of our own finds the conflicts that Git marked in a
+file. The conflict view of `gpui-component` has one, too.
+
+**Why not that one.** It needs GPUI, which the platform and the Git part do not
+use, and they count the conflicts of files that no editor shows. It also gives up a
+whole file with one marker in a wrong place. While somebody edits a file by hand, that
+happens all the time, and the other conflicts must stay where they are.
+
+**Why the versions are not merged again.** Git did that already, with the strategy
+and the rename detection that the user configured. The markers in the file are its
+result, and what the user typed since then is there as well.
+
 ## Trials
 
 **Decision.** Tools can run as if some files had other contents. A trial covers

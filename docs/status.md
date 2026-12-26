@@ -29,7 +29,7 @@ native workbench views still need to be compiled into the application.
 | External terminal | Open a Linux terminal from the Project menu, palette or Projects tree. The shell starts in the selected directory or project root with the Cargo workspace's toolchain, and survives project and IDE closure. User settings override discovery. Launchers that delegate to a server can report only the handoff. |
 | Check, Clippy, Clean and Build Documentation | The Run and Projects context menus and keyboard shortcuts launch the selected Cargo scope in the shared task runner with Stop and visible commands. Check and Clippy diagnostics open their source from Problems and Clippy includes lint names. Check, Clippy and Doc use Cargo's default members at the workspace root. A target Clean applies to the owning package across profiles. Doc builds HTML for libraries, binaries and examples without dependency docs. A successful Doc offers to open the first reported index through the desktop handler until the next task starts for that project. |
 | Debug | Launch a local Cargo binary, example or single Rust test. Attach to a process under the current Linux user with GDB and detach without terminating it. One local session is supported at a time. Remote debugging is outside the MVP. |
-| Search and Git | Find text in open projects, including open editor revisions. Review, stage, discard, commit or amend changes, switch branches, fetch, fast-forward pull and push. Resolve conflicts in the editor and use Git to continue or abort an in-progress merge or rebase. |
+| Search and Git | Find text in open projects, including open editor revisions. Review, stage, discard, commit or amend changes, switch, merge and rebase branches, fetch, fast-forward pull and push. Decide the conflicts of a merge, a rebase, a cherry-pick or a stash in the review, then continue or abort it. |
 | Restore and recover | Restore projects, source tabs and saved breakpoint state after normal exit. Restore drafts durably recorded before interruption. Conflicting disk revisions require explicit resolution. Project Health reports bad manifests and missing tools and offers actions to retry discovery or restart analysis. |
 
 Search covers open projects. Generated sources are excluded by default.
@@ -213,14 +213,24 @@ to closed files, but the marks of such a file are right when it is opened.
   The [Git architecture notes](architecture.md#git-writes) describe the limits.
 - The Git menu and branch indicator target the active project's worktree.
   The branch picker filters local and remote-tracking branches. New Branch
-  creates and switches at HEAD. Fetch, fast-forward Pull and Push use
+  creates and switches at HEAD. Merge Branch and Rebase Onto take one of these
+  branches, too. Fetch, fast-forward Pull and Push use
   native Git, with cancellable execution and diagnostics in Git Output.
   Save worktree buffers before switching or pulling. Open clean buffers follow
   disk changes. Stash and Pop handle the latest stash of tracked changes.
-  The indicator reports an in-progress merge or rebase, with Abort and
-  Continue in the menu. Use the editor and Changes to resolve and stage files.
+  The indicator reports what waits for the user, such as a merge or a rebase.
   Native credentials need a helper, agent or askpass program.
   [Branch and remote limits](architecture.md#branches-and-remotes)
+- Files that Git could not merge are a group of their own in Changes, with the
+  conflicts and files that are left. The review opens at the first of them when a
+  merge, a rebase or a stash stops there. It has buttons and keys that take
+  either side, both or a combination, and every choice can be undone. A file can be
+  marked as resolved, and not resolved again, until the merge ends. Continue,
+  Skip and Abort are in the Git menu, and Continue and Abort also above the files.
+  A rebase that waits shows its branch, and Commit and Amend are off, because only
+  Continue keeps the author of the commit and leaves the one before alone.
+  The headless test `a_merge_with_conflicts_is_finished_in_the_review` does this with
+  mouse and keys.
 
 - Debug > Start Debugging (Ctrl+F5) builds the selected Cargo binary or
   example with debug information after the same workspace save checks as

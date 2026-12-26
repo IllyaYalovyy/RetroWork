@@ -36,24 +36,24 @@ impl LineDecorationProvider for Rows {
                 .filter(|tint| tint.lines.contains(&row))
                 .max_by_key(|tint| tint.strong)?;
             let share = if tint.strong { STRONG } else { FAINT };
-            Some(LineDecoration::new(row).with_background(color(tint, share, cx)))
+            Some(LineDecoration::new(row).with_background(signal(tint.tone, cx).opacity(share)))
         })
         .collect()
     }
 }
 
-/// The signal colour of the theme. The one for text is too dull behind text.
-fn color(tint: &LineTint, share: f32, cx: &App) -> Hsla {
+/// The signal colour of the theme for `tone`. The one for text is too dull behind
+/// text.
+pub(in crate::workbench) fn signal(tone: Tone, cx: &App) -> Hsla {
     let theme = cx.theme();
-    let color = match tint.tone {
+    match tone {
         Tone::Normal => theme.foreground,
         Tone::Muted => theme.muted_foreground,
         Tone::Info => theme.info,
         Tone::Success => theme.success,
         Tone::Warning => theme.warning,
         Tone::Error => theme.danger,
-    };
-    color.opacity(share)
+    }
 }
 
 /// The tinted lines of one editor.
@@ -89,7 +89,7 @@ impl Tinted {
                 let end = text.line_end_offset(tint.lines.end - 1);
                 OverviewRulerDecoration::new(start..end)
                     .with_lane(OverviewRulerLane::Center)
-                    .with_color(color(tint, MARK, cx))
+                    .with_color(signal(tint.tone, cx).opacity(MARK))
             })
             .collect();
         self.marks.set(marks, cx);

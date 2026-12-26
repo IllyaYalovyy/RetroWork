@@ -14,6 +14,7 @@ use crate::{
     changes::{
         ChangedText, LineChange, MovedLine, Staged, line_after, line_changes, moves, unchanged_line,
     },
+    counted,
 };
 
 /// What happened to a file since the text it is compared with.
@@ -82,6 +83,20 @@ pub struct ReviewFile {
     pub measured: Option<Arc<MeasuredLines>>,
     /// What the tests say without single changes, as far as that was tried.
     pub tried: Option<Arc<TriedChanges>>,
+    /// What a merge knows of the file that it could not decide by itself. The
+    /// file is checked once the user has decided that, all of it at once.
+    pub merged: Option<Arc<MergedFile>>,
+}
+
+/// A file that a merge could not decide by itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MergedFile {
+    /// What both sides started from. `None` if there was no such file, or if it
+    /// cannot be shown as text.
+    pub before: Option<Arc<str>>,
+    /// Whether the side that is checked out has the file, and whether the one
+    /// that is merged has it.
+    pub has_file: [bool; 2],
 }
 
 impl ReviewFile {
@@ -391,6 +406,38 @@ pub struct ReviewTests {
     pub trying: Option<(usize, usize)>,
 }
 
+/// A merge that stopped because it could not decide everything by itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewMerge {
+    /// What goes on, such as `Merging topic into main`.
+    pub title: String,
+    /// What the user knows the side by that is checked out, and the one that is
+    /// merged into it, such as the names of their branches.
+    pub sides: [String; 2],
+    /// Take what the first side has at the caret, what the second one has, and
+    /// what both have.
+    pub settle: [CommandId; 3],
+    /// Goes to the next conflict.
+    pub next: CommandId,
+    /// Goes on with the merge once everything is decided. `None` if nothing waits
+    /// for that.
+    pub proceed: Option<CommandId>,
+    /// Gives the merge up, if that is possible.
+    pub abort: Option<CommandId>,
+}
+
+/// Says how much is left to decide of a merge.
+pub fn left_to_merge(files: usize, conflicts: usize) -> String {
+    match (files, conflicts) {
+        (0, _) => "Everything is resolved".to_owned(),
+        (_, 0) => format!("{} to resolve", counted(files, "file")),
+        _ => {
+            let conflicts = counted(conflicts, "conflict");
+            format!("{conflicts} left, {} to resolve", counted(files, "file"))
+        }
+    }
+}
+
 /// What the boxes beside the files and the changes of a review stand for.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Boxes {
@@ -432,6 +479,8 @@ pub struct ReviewModel {
     pub uses: Option<ShownUses>,
     /// How to test the changes, if the project has tests.
     pub tests: Option<ReviewTests>,
+    /// The merge that some of the files are waiting for.
+    pub merge: Option<ReviewMerge>,
     /// Shown while there are no files, such as `No changes`.
     pub empty_hint: String,
     /// What the user should know about the list, such as a limit it reached.
@@ -523,6 +572,15 @@ pub enum ReviewEvent {
     },
     /// Undo every change of the file. Asks first when that loses work.
     Discard(String),
+    /// Decide a file that a merge could not decide: make it what one side has,
+    /// which may be no file at all.
+    Settle {
+        /// The file.
+        file: String,
+        /// Whether that is the side that is merged, not the one that is checked
+        /// out.
+        theirs: bool,
+    },
     /// Show the file in a tab of its own.
     OpenTab(String),
 }
@@ -661,6 +719,7 @@ mod tests {
             uses: None,
             measured: None,
             tried: None,
+            merged: None,
         })
     }
 
@@ -758,6 +817,7 @@ fn parse(text: &str) -> Option<u32> {
                 text: text.into(),
                 changes: known.to_vec(),
             })),
+            merged: None,
         };
         assert_eq!(
             file.tried_changes(text, &changes),
