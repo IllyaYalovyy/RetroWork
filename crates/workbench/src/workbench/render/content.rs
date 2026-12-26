@@ -72,7 +72,9 @@ impl Workbench {
                     }
                 }
             }
-            ViewContent::EditPreview(files) => self.render_edit_preview(&prefix, target, files, cx),
+            ViewContent::EditPreview(files) => {
+                self.render_edit_preview(&prefix, target, files, window, cx)
+            }
             ViewContent::Tree(model) => self.render_tree(prefix, target, model, window, cx),
             ViewContent::TreeForm(tree, form) => {
                 self.render_tree_form(prefix, target, (tree, form), window, cx)

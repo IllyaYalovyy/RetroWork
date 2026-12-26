@@ -1222,8 +1222,9 @@ type.
 
 Rename Symbol (`F2`) asks for the new name in the *Assistance* view. Edits to
 several files or any closed file show
-a line-by-line preview in *Assistance*. **Apply** makes the changes and
-**Cancel** discards the preview. Open files change in their editors and still
+a line-by-line preview in *Assistance*, which has the keyboard then. **Apply** or
+`Enter` makes the changes, **Cancel** or `Escape` discards them, and the arrow keys
+and `Page Down` scroll. Open files change in their editors and still
 need saving. Closed files change on disk. Actions can create, move and
 delete files inside the workspace. A code action that creates one source file,
 such as creating a missing module, opens that file. The preview shows where moved files end up

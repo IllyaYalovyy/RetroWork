@@ -3,11 +3,11 @@
 use super::*;
 use gpui::component::{
     button::{Button, ButtonVariants as _},
-    diff::{Diff, DiffEvent, DiffFile, DiffMode, DiffState},
+    diff::{Diff, DiffEvent, DiffFile, DiffMode, DiffParseError, DiffState},
 };
 use retrowork_platform::workspace_edit::{PreviewDecision, PreviewFile};
 use similar::TextDiff;
-use std::{fmt::Write as _, path::Path, time::Instant};
+use std::{collections::HashSet, fmt::Write as _, path::Path, time::Instant};
 
 pub(super) struct EditPreview {
     files: Vec<PreviewFile>,
@@ -16,101 +16,148 @@ pub(super) struct EditPreview {
 }
 
 impl Workbench {
+    /// The diff of `files`, which is made anew for others than before.
+    fn edit_diff(
+        &mut self,
+        files: Vec<PreviewFile>,
+        cx: &mut Context<Self>,
+    ) -> Result<Entity<DiffState>, DiffParseError> {
+        if let Some(shown) = &self.edit_preview
+            && shown.files == files
+        {
+            return Ok(shown.state.clone());
+        }
+        let state = workspace_diff(&files, cx)?;
+        let events = cx.subscribe(&state, |this, _, event, cx| {
+            let (kind, file) = match event {
+                DiffEvent::FileCollapsed(file) => ("diff.file-collapsed", file),
+                DiffEvent::FileExpanded(file) => ("diff.file-expanded", file),
+                _ => return,
+            };
+            this.platform
+                .shell_mut()
+                .trace_mut()
+                .record(kind, file.as_ref());
+            cx.notify();
+        });
+        self.edit_preview = Some(EditPreview {
+            files,
+            state: state.clone(),
+            _events: events,
+        });
+        Ok(state)
+    }
+
+    /// Gives the keyboard to the changes to `files`, also when they are about to be
+    /// drawn for the first time.
+    pub(super) fn enter_edit_preview(
+        &mut self,
+        files: Vec<PreviewFile>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Ok(state) = self.edit_diff(files, cx) {
+            state.focus_handle(cx).focus(window, cx);
+        }
+    }
+
+    fn decide_edit(
+        &mut self,
+        target: &ViewTarget,
+        decision: PreviewDecision,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.view_event(target, decision.into(), window, cx) {
+            self.edit_preview = None;
+        }
+    }
+
     pub(super) fn render_edit_preview(
         &mut self,
         prefix: &str,
         target: ViewTarget,
         files: Vec<PreviewFile>,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if !self
-            .edit_preview
-            .as_ref()
-            .is_some_and(|shown| shown.files == files)
-        {
-            let state = match workspace_diff(&files, cx) {
-                Ok(state) => state,
-                Err(error) => {
-                    return self.hint(prefix, &format!("Cannot display the changes: {error}"));
-                }
-            };
-            let events = cx.subscribe(&state, |this, _, event, cx| {
-                let (kind, file) = match event {
-                    DiffEvent::FileCollapsed(file) => ("diff.file-collapsed", file),
-                    DiffEvent::FileExpanded(file) => ("diff.file-expanded", file),
-                    _ => return,
-                };
-                this.platform
-                    .shell_mut()
-                    .trace_mut()
-                    .record(kind, file.as_ref());
-                cx.notify();
-            });
-            self.edit_preview = Some(EditPreview {
-                files,
-                state,
-                _events: events,
-            });
-        }
-        let state = &self
-            .edit_preview
-            .as_ref()
-            .expect("a preview was built")
-            .state;
+        let state = match self.edit_diff(files, cx) {
+            Ok(state) => state,
+            Err(error) => {
+                return self.hint(prefix, &format!("Cannot display the changes: {error}"));
+            }
+        };
+        let keyboard = state.focus_handle(cx);
         let frame = Rc::clone(&self.frame);
         let file_prefix = format!("{prefix}.preview.file");
-        let header_state = state.clone();
-        let diff = Diff::new(state)
+        // The diff cannot be read while it draws the header that stays in view.
+        let shown = state.read(cx);
+        let collapsed: HashSet<_> = (shown.files().iter())
+            .map(|file| file.path().clone())
+            .filter(|path| shown.is_file_collapsed(path))
+            .collect();
+        let diff = Diff::new(&state)
             .syntax_highlight(false)
-            .render_header_suffix(move |file, _, cx| {
+            .render_header_suffix(move |file, _, _| {
                 Probe::new(
                     format!("{file_prefix}.{}", file.path()),
                     Role::Text,
                     file.path().to_string(),
                 )
-                .selected(header_state.read(cx).is_file_collapsed(file.path()))
+                .selected(collapsed.contains(file.path()))
                 .value(format!("+{} -{}", file.additions(), file.deletions()))
+                .covering()
                 .element(&frame)
             });
-        let buttons = [
+        let mut buttons = div().flex().gap_2();
+        for (id, label, event) in [
             ("cancel", "Cancel", PreviewDecision::Cancel),
             ("apply", "Apply", PreviewDecision::Apply),
-        ]
-        .into_iter()
-        .map(|(id, label, event)| {
+        ] {
             let control = format!("{prefix}.preview.{id}");
-            let target = target.clone();
             let button = Button::new(eid(control.clone()))
                 .label(label)
                 .small()
-                .when(id == "apply", |button| button.primary());
-            div()
-                .relative()
-                .child(button.on_click(cx.listener({
-                    let control = control.clone();
+                .when(id == "apply", |button| button.primary())
+                .on_click(cx.listener({
+                    let (control, target) = (control.clone(), target.clone());
                     move |this, _: &ClickEvent, window, cx| {
                         this.activated(&control);
-                        if this.view_event(&target, event.into(), window, cx) {
-                            this.edit_preview = None;
-                        }
+                        this.decide_edit(&target, event, window, cx);
                     }
-                })))
-                .child(Probe::new(control, Role::Button, label).element(&self.frame))
-        });
+                }));
+            let probe = Probe::new(control, Role::Button, label).element(&self.frame);
+            buttons = buttons.child(div().relative().child(button).child(probe));
+        }
+        let title = match keyboard.is_focused(window) {
+            true => "Review changes: Enter applies them, Escape discards them",
+            false => "Review changes",
+        };
         div()
             .size_full()
             .flex()
             .flex_col()
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                let decision = match event.keystroke.key.as_str() {
+                    "enter" => PreviewDecision::Apply,
+                    "escape" => PreviewDecision::Cancel,
+                    _ => return,
+                };
+                if keyboard.is_focused(window) && !event.keystroke.modifiers.modified() {
+                    cx.stop_propagation();
+                    this.decide_edit(&target, decision, window, cx);
+                }
+            }))
             .child(
                 div()
                     .flex()
                     .flex_none()
                     .items_center()
-                    .justify_between()
+                    .gap_2()
                     .px_2()
                     .py_1()
-                    .child("Review changes")
-                    .child(div().flex().gap_2().children(buttons)),
+                    .child(div().flex_1().min_w_0().truncate().child(title))
+                    .child(buttons),
             )
             .child(div().flex_1().min_h_0().child(diff.size_full()))
             .into_any_element()
@@ -121,7 +168,7 @@ impl Workbench {
 pub fn workspace_diff(
     files: &[PreviewFile],
     app: &mut App,
-) -> Result<Entity<DiffState>, gpui::component::diff::DiffParseError> {
+) -> Result<Entity<DiffState>, DiffParseError> {
     let deadline = Instant::now() + Duration::from_millis(100);
     let base = common_parent(files);
     let diffs = files
@@ -148,7 +195,7 @@ fn diff_file(
     file: &PreviewFile,
     base: &Path,
     deadline: Instant,
-) -> Result<DiffFile, gpui::component::diff::DiffParseError> {
+) -> Result<DiffFile, DiffParseError> {
     let mut display = file
         .path
         .strip_prefix(base)

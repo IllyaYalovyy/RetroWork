@@ -285,6 +285,7 @@ pub struct Control {
     pub(crate) selected: bool,
     pub(crate) disabled_reason: Option<String>,
     pub(crate) focused: bool,
+    pub(crate) covers: bool,
 }
 
 impl Control {
@@ -298,6 +299,7 @@ impl Control {
             selected: false,
             disabled_reason: None,
             focused: false,
+            covers: false,
         }
     }
 
@@ -325,6 +327,13 @@ impl Control {
         self
     }
 
+    /// Records only the last of several controls with this id. For one that stays in
+    /// view above a list while its own row scrolls away under it.
+    pub(crate) fn covering(mut self) -> Self {
+        self.covers = true;
+        self
+    }
+
     /// An invisible child that fills its parent and records the parent's
     /// laid-out bounds, clipped by the active content mask, into `frame`.
     pub(crate) fn element(self, frame: &SharedFrame) -> impl IntoElement + use<> {
@@ -348,7 +357,11 @@ impl Control {
         let clipped = bounds.intersect(&clip);
         let visible = (clipped.size.width > Pixels::ZERO && clipped.size.height > Pixels::ZERO)
             .then(|| Rect::from_bounds(clipped));
-        frame.borrow_mut().nodes.push(UiNode {
+        let nodes = &mut frame.borrow_mut().nodes;
+        if self.covers {
+            nodes.retain(|node| node.id != self.id);
+        }
+        nodes.push(UiNode {
             id: self.id,
             role: self.role,
             label: self.label,

@@ -876,8 +876,12 @@ impl Assist {
 
     fn show(&self, shown: Shown, shell: &mut Shell) {
         shell.set_status(&shown.summary);
+        let view = ViewId::literal(VIEW_ASSIST);
+        shell.show_view(view.clone());
+        if shown.preview.is_some() {
+            shell.request_focus(FocusTarget::ViewText(view));
+        }
         *self.shown.borrow_mut() = shown;
-        shell.show_view(ViewId::literal(VIEW_ASSIST));
     }
 
     /// The proposed actions to show.

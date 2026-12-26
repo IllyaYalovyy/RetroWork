@@ -356,7 +356,7 @@ pub enum FocusTarget {
     ViewInput(ViewId),
     /// The tree of a docked view.
     ViewTree(ViewId),
-    /// The lines of text of a docked view.
+    /// The lines of text of a docked view, or the changes that it shows.
     ViewText(ViewId),
     /// The editor of the active source document, with its cursor unchanged.
     DocumentEditor,

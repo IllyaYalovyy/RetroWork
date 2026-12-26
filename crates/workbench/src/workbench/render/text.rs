@@ -598,8 +598,9 @@ impl Workbench {
         }
     }
 
-    /// Gives the keyboard to the text of a docked view if there is any, also
-    /// when that is about to be drawn for the first time.
+    /// Gives the keyboard to the text of a docked view if there is any, or to the
+    /// changes that it shows, also when that is about to be drawn for the first
+    /// time.
     pub(in crate::workbench) fn enter_text(
         &mut self,
         view: ViewId,
@@ -609,6 +610,9 @@ impl Workbench {
         let has_text = match self.platform.view_content(&view) {
             Some(ViewContent::Text(model) | ViewContent::InputText(model, _)) => {
                 !model.lines.is_empty() || !model.unfinished.is_empty()
+            }
+            Some(ViewContent::EditPreview(files)) => {
+                return self.enter_edit_preview(files, window, cx);
             }
             _ => false,
         };

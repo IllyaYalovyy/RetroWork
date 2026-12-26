@@ -1349,8 +1349,8 @@ cross-package renames, late changes, and create, rename and delete operations.
 Rust integration tests use rust-analyzer for cross-package renames with both
 sessions open and with a mix of open and closed files. They also cover a write
 failure with rollback and extracting an inline module into a new file.
-The headless test `workspace_edit_preview_uses_the_real_apply_control`
-applies a previewed rename with the preview's Apply control.
+The headless test `a_preview_of_changes_has_the_keyboard` scrolls the preview of a
+rename and applies it with keys.
 
 ### rust-analyzer diagnostics and navigation
 

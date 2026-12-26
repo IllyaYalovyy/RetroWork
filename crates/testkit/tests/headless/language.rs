@@ -387,7 +387,7 @@ fn a_change_made_by_hand_is_repeated_elsewhere(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn workspace_edit_preview_uses_the_real_apply_control(cx: &mut TestAppContext) {
+fn a_preview_of_changes_has_the_keyboard(cx: &mut TestAppContext) {
     cx.background_executor.allow_parking();
     let folder = tempfile::tempdir().unwrap();
     let folder = fs::canonicalize(folder.path()).unwrap();
@@ -416,8 +416,22 @@ fn workspace_edit_preview_uses_the_real_apply_control(cx: &mut TestAppContext) {
     ui.expect_text_contains("doc.source", "greeter::greeting")
         .unwrap();
     assert_eq!(fs::read_to_string(&path).unwrap(), original);
-    ui.click("view.language-server.assist.preview.apply")
+    // The name of a file stays in view while its lines go away under it.
+    let place = |snapshot: &UiSnapshot, file: &str| {
+        let id = format!("view.language-server.assist.preview.file.{file}");
+        Some(snapshot.find(&id)?.visible?.y)
+    };
+    let (first, next) = ("app/src/main.rs", "greeter/src/lib.rs");
+    let before = ui
+        .wait_for("both files", |s| place(s, next).is_some())
         .unwrap();
+    let top = place(&before, first).unwrap();
+    ui.press_repeatedly("down", 3).unwrap();
+    ui.wait_for("the lines to scroll under the name", |snapshot| {
+        place(snapshot, next) < place(&before, next) && place(snapshot, first) == Some(top)
+    })
+    .unwrap();
+    ui.press("enter").unwrap();
     pause.recv_timeout(Duration::from_secs(10)).unwrap();
     ui.expect_text("status.message", "Applying language edit…")
         .unwrap();
