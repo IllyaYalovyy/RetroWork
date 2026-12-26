@@ -64,11 +64,13 @@ pub(crate) fn contribute(
     cx: &mut ActivationContext<'_>,
     servers: Rc<LanguageServers>,
 ) -> Result<(), ActivationError> {
-    let order = Rc::new(cx.setting(SettingDefinition::new(
+    let orders = Order::ALL.map(|order| (order, order.label()));
+    let order = SettingDefinition::new(
         ORDER_SETTING,
         Order::default(),
-        "Order of the symbols in Outline: \"source\", \"name\" or \"kind\".",
-    ))?);
+        "The order of the symbols in Outline.",
+    );
+    let order = Rc::new(cx.setting(order.one_of(orders))?);
     contribute_order(cx, order.clone())?;
     let outline = Rc::new(Outline {
         servers,

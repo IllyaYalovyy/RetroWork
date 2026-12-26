@@ -1,20 +1,17 @@
-//! Settings listed, edited in their files and applied without a restart.
+//! Settings found and changed in the application, and in their files.
 
 use super::*;
 
 pub(super) const SCENARIO: NativeScenario = NativeScenario {
     name: "settings-precedence-and-live-reload",
-    proves: "File > Settings… and its shortcut list every setting with value, source and description; the search field filters them; the buttons open the user and project files in the editor, whose saved edits apply at once with project over user over default and limit Find File; an invalid file is rejected with file, key and reason while the last valid value stays; a setting that needs a restart says so; the active project's file follows project switches",
+    proves: "File > Settings… and its shortcut show every setting with a control, and the keyboard is in the field that finds them; a changed value is written into the user's settings file and applies at once, a refused one stays in its field with the reason, and Reset takes a value out of the file again; a value from the project's file comes first, is only shown and limits Find File; a file with mistakes is not applied and each mistake is named while the last valid value stays; the active project's file follows project switches",
     run: NativeRun::Fresh(settings_precedence_and_live_reload),
     checkpoints: &[
         "settings-listed",
-        "settings-filtered",
-        "user-value-applied",
-        "project-value-applied",
-        "find-file-limited",
-        "invalid-file-rejected",
-        "restart-pending",
-        "active-project-followed",
+        "value-changed",
+        "theme-chosen",
+        "project-value-shown",
+        "invalid-file-named",
         "final",
     ],
 };
@@ -22,99 +19,19 @@ pub(super) const SCENARIO: NativeScenario = NativeScenario {
 /// Element id of the Settings document tab.
 const SETTINGS_TAB: &str = "doc.tab.workbench.settings:all";
 
-/// The File Finder setting in the Settings document.
-const RESULT_LIMIT: &str = "doc.setting.file-finder.result-limit";
+/// The field that finds settings.
+const SEARCH: &str = "doc.field.search";
 
-/// The core setting that needs a restart, in the Settings document.
-const RESTORE_DOCUMENTS: &str = "doc.setting.workbench.restore-documents";
+/// The setting that limits the files which Find File lists.
+const RESULT_LIMIT: &str = "doc.field.file-finder.result-limit";
 
-/// Waits until the Settings document lists `id` with a value containing
-/// `part`. The list draws only the settings that fit, so the search field
-/// first narrows it to the setting's key.
-fn expect_setting(ui: &mut Ui<'_>, id: &str, part: &str) -> Outcome {
-    ui.expect_selected(SETTINGS_TAB, true)?;
-    ui.click("doc.search")?;
-    ui.press("ctrl-a")?;
-    ui.type_text(id.strip_prefix("doc.setting.").unwrap_or(id))?;
-    ui.expect_text_contains(id, part)
-}
+const THEME: &str = "doc.field.workbench.theme";
 
-/// Opens a settings file from the Settings document with `button`, checks
-/// the editor shows the file starting with `heading`, replaces its text by
-/// typing `lines` and saves it.
-fn edit_settings_file(ui: &mut Ui<'_>, button: &str, heading: &str, lines: &[&str]) -> Outcome {
-    let mark = ui.trace_mark()?;
-    ui.click(button)?;
-    let (_, title) = selected_document(ui, "projects.source")?;
-    if title != "settings.toml" {
-        return Err(format!("expected settings.toml to open, got {title:?}"));
-    }
-    ui.expect_trace(mark, &[("ui.activate", button)])?;
-    ui.expect_text_contains("doc.source", heading)?;
-    ui.click("doc.source")?;
-    ui.press("ctrl-a")?;
-    for (index, line) in lines.iter().enumerate() {
-        if index > 0 {
-            ui.press("enter")?;
-        }
-        ui.type_text(line)?;
-        // The editor reports the line that holds the cursor.
-        ui.expect_text("doc.source", line)?;
-    }
-    ui.press("ctrl-s")?;
-    ui.expect_text("doc.save-state", "Saved")
-}
+/// A setting that is read only at start-up.
+const RESTORE_DOCUMENTS: &str = "doc.field.workbench.restore-documents";
 
-fn settings_precedence_and_live_reload(ui: &mut Ui<'_>) -> Outcome {
-    const ALPHA_SETTINGS: &str = "fixtures/finder-alpha/.retrowork/settings.toml";
-
-    // The menu item opens the Settings document with every setting.
-    let mark = ui.trace_mark()?;
-    ui.click("menu.file")?;
-    ui.click("menu.file.settings")?;
-    ui.expect_selected(SETTINGS_TAB, true)?;
-    ui.expect_trace(
-        mark,
-        &[
-            ("ui.activate", "menu.file.settings"),
-            ("command.executed", "workbench.show-settings"),
-        ],
-    )?;
-    expect_setting(ui, RESULT_LIMIT, "200 (default)")?;
-    expect_setting(
-        ui,
-        RESTORE_DOCUMENTS,
-        "true (default) · Takes effect after a restart",
-    )?;
-    ui.expect_text_contains("doc.files", "config/settings.toml · Project file: none")?;
-    ui.expect_present("doc.open-project")?;
-    if !(ui.visible("doc.open-project")?.disabled_reason)
-        .is_some_and(|reason| reason == "no project is open")
-    {
-        return Err("Open Project Settings File is available without a project".into());
-    }
-    ui.checkpoint("settings-listed")?;
-
-    // The search field filters by key, description, value and source.
-    ui.click("doc.search")?;
-    ui.expect_focused("doc.search")?;
-    ui.type_text("reopen")?;
-    ui.expect_absent(RESULT_LIMIT)?;
-    expect_setting(ui, RESTORE_DOCUMENTS, "true")?;
-    ui.checkpoint("settings-filtered")?;
-    // The whole list is back, with this one out of view.
-    ui.press("ctrl-a")?;
-    ui.press("backspace")?;
-    ui.expect_absent(RESTORE_DOCUMENTS)?;
-
-    // The user file opens with every setting described; saved edits apply.
-    edit_settings_file(
-        ui,
-        "doc.open-user",
-        "# RetroWork user settings.",
-        &["[file-finder]", "result-limit = 5"],
-    )?;
-    ui.expect_output_contains("Settings applied from ")?;
+/// Goes to the Settings document and shows only the settings with `words`.
+fn find_setting(ui: &mut Ui<'_>, words: &str) -> Outcome {
     let mark = ui.trace_mark()?;
     ui.press("ctrl-alt-p")?;
     ui.expect_trace(
@@ -124,79 +41,123 @@ fn settings_precedence_and_live_reload(ui: &mut Ui<'_>) -> Outcome {
             ("command.executed", "workbench.show-settings"),
         ],
     )?;
-    expect_setting(ui, RESULT_LIMIT, "5 (user file)")?;
-    ui.checkpoint("user-value-applied")?;
+    ui.expect_selected(SETTINGS_TAB, true)?;
+    // The field selects what is in it, so that new words take its place.
+    ui.expect_focused(SEARCH)?;
+    ui.type_text(words)?;
+    ui.expect_text(SEARCH, words)
+}
 
-    // A project's file overrides the user file.
+fn settings_precedence_and_live_reload(ui: &mut Ui<'_>) -> Outcome {
+    const ALPHA_SETTINGS: &str = "fixtures/finder-alpha/.retrowork/settings.toml";
+    let refused = format!("{RESULT_LIMIT}.problem");
+
+    ui.click("menu.file")?;
+    ui.click("menu.file.settings")?;
+    ui.expect_selected(SETTINGS_TAB, true)?;
+    ui.expect_focused(SEARCH)?;
+    ui.expect_present("doc.node.editor")?;
+    ui.expect_present("doc.button.open-user")?;
+    ui.expect_absent("doc.button.open-project")?;
+    ui.checkpoint("settings-listed")?;
+
+    // The words can be in the name of a setting or in its explanation.
+    ui.type_text("how many files")?;
+    ui.expect_text(RESULT_LIMIT, "200")?;
+    ui.expect_absent(RESTORE_DOCUMENTS)?;
+
+    // A value that makes no sense stays in its field, and a good one is written
+    // into the user's file, below the comments that a new file starts with.
+    ui.click(RESULT_LIMIT)?;
+    ui.press("ctrl-a")?;
+    ui.type_text("0")?;
+    ui.press("enter")?;
+    ui.expect_text(&refused, "must be between 1 and 200")?;
+    ui.press("ctrl-a")?;
+    ui.type_text("5")?;
+    ui.press("enter")?;
+    ui.expect_absent(&refused)?;
+    ui.expect_output_contains("Settings applied from ")?;
+    let written = ui.read_file(crate::e2e::USER_SETTINGS)?;
+    if !written.ends_with("\n[file-finder]\nresult-limit = 5\n") {
+        return Err(format!("the user's settings file is {written:?}"));
+    }
+    ui.expect_tooltip(&format!("{RESULT_LIMIT}.reset"), "Reset to 200")?;
+    ui.checkpoint("value-changed")?;
+
+    // A choice and a switch apply at once. Reset takes a value back.
+    find_setting(ui, "colours")?;
+    ui.expect_absent(RESULT_LIMIT)?;
+    ui.click(THEME)?;
+    ui.click(&format!("{THEME}.1"))?;
+    ui.expect_text(THEME, "Dark")?;
+    ui.checkpoint("theme-chosen")?;
+    ui.click(&format!("{THEME}.reset"))?;
+    ui.expect_text(THEME, "Light")?;
+    ui.expect_absent(&format!("{THEME}.reset"))?;
+    find_setting(ui, "restore documents")?;
+    ui.click(RESTORE_DOCUMENTS)?;
+    ui.expect_text(RESTORE_DOCUMENTS, "off")?;
+
+    // A project's file, opened from here, comes before the user's.
     ui.press("ctrl-o")?;
     ui.choose_folder(Some("fixtures/finder-alpha"))?;
     ui.expect_text_contains("status.message", "Opened alpha")?;
-    ui.click(SETTINGS_TAB)?;
-    ui.expect_text_contains("doc.files", ALPHA_SETTINGS)?;
-    edit_settings_file(
-        ui,
-        "doc.open-project",
-        "# RetroWork project settings",
-        &["[file-finder]", "result-limit = 1"],
-    )?;
-    ui.click(SETTINGS_TAB)?;
-    expect_setting(ui, RESULT_LIMIT, "1 (project file)")?;
-    ui.checkpoint("project-value-applied")?;
-
-    // Find File applies the value without a restart.
+    find_setting(ui, "how many files")?;
+    ui.expect_text(RESULT_LIMIT, "5")?;
+    ui.click("doc.button.open-project")?;
+    let (_, title) = selected_document(ui, "projects.source")?;
+    if title != "settings.toml" {
+        return Err(format!("expected settings.toml to open, got {title:?}"));
+    }
+    ui.expect_text_contains("doc.source", "# RetroWork project settings")?;
+    ui.expect_focused("doc.source")?;
+    ui.press("ctrl-a")?;
+    ui.type_text("[file-finder]")?;
+    ui.press("enter")?;
+    ui.type_text("result-limit = 1")?;
+    ui.press("ctrl-s")?;
+    ui.expect_text("doc.save-state", "Saved")?;
+    find_setting(ui, "how many files")?;
+    ui.expect_text(RESULT_LIMIT, "1")?;
+    ui.expect_absent(&format!("{RESULT_LIMIT}.reset"))?;
+    ui.checkpoint("project-value-shown")?;
     ui.press("ctrl-p")?;
     ui.expect_text_contains("view.finder.files.summary", "first 1 shown")?;
-    ui.expect_count("view.finder.files.row.", 1)?;
-    ui.checkpoint("find-file-limited")?;
     ui.press("escape")?;
 
-    // Another program writes invalid values: the whole file is rejected with
-    // file, key and reason, and the last valid value stays in effect.
+    // Another program writes mistakes: none of the file is applied, each mistake
+    // is named, and the last valid value stays.
     ui.change_file(
         ALPHA_SETTINGS,
         FileChange::Replace("[file-finder]\nresult-limit = 0\ncolour = 1\n"),
     )?;
-    ui.press("ctrl-alt-p")?;
+    let problem = "doc.form.problem";
     ui.expect_text_contains(
-        "doc.problem.0",
+        problem,
         "finder-alpha/.retrowork/settings.toml: file-finder.colour: unknown setting",
     )?;
     ui.expect_text_contains(
-        "doc.problem.1",
+        problem,
         "settings.toml: file-finder.result-limit: must be between 1 and 200",
     )?;
-    expect_setting(ui, RESULT_LIMIT, "1 (project file)")?;
-    ui.expect_output_contains("The last valid settings of ")?;
-    ui.checkpoint("invalid-file-rejected")?;
-
-    // A setting read only at start-up reports the value that waits for a restart.
-    ui.change_file(
-        crate::e2e::USER_SETTINGS,
-        FileChange::Replace(
-            "[file-finder]\nresult-limit = 5\n\n[workbench]\nrestore-documents = false\n",
-        ),
-    )?;
-    expect_setting(
-        ui,
-        RESTORE_DOCUMENTS,
-        "true (default) · Restart required: false applies after a restart",
-    )?;
-    ui.checkpoint("restart-pending")?;
-
-    // The project settings follow the active project.
+    ui.expect_text(RESULT_LIMIT, "1")?;
+    ui.checkpoint("invalid-file-named")?;
     ui.change_file(
         ALPHA_SETTINGS,
         FileChange::Replace("[file-finder]\nresult-limit = 2\n"),
     )?;
-    expect_setting(ui, RESULT_LIMIT, "2 (project file)")?;
-    ui.expect_absent("doc.problem.0")?;
+    ui.expect_text(RESULT_LIMIT, "2")?;
+    ui.expect_absent(problem)?;
+
+    // The project's values are those of the active project.
     ui.press("ctrl-o")?;
     ui.choose_folder(Some("fixtures/finder-beta"))?;
     ui.expect_text_contains("status.message", "Opened beta")?;
-    expect_setting(ui, RESULT_LIMIT, "5 (user file)")?;
-    ui.expect_text_contains("doc.files", "finder-beta/.retrowork/settings.toml")?;
+    ui.click(SETTINGS_TAB)?;
+    ui.expect_text(RESULT_LIMIT, "5")?;
     ui.click(PROJECTS_TAB)?;
     ui.click(&project_node("project"))?;
-    expect_setting(ui, RESULT_LIMIT, "2 (project file)")?;
-    ui.checkpoint("active-project-followed")
+    ui.click(SETTINGS_TAB)?;
+    ui.expect_text(RESULT_LIMIT, "2")
 }

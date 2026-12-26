@@ -424,8 +424,8 @@ to closed files, but the marks of such a file are right when it is opened.
   and the active project's `.retrowork/settings.toml`; the project file
   overrides the user file, which overrides the default. Saved changes apply
   while running; an invalid file is rejected whole with file, key and reason,
-  and its last valid values stay. File > Settings… (Ctrl+Alt+P) lists every
-  setting with value, source and description, filters them, and opens either
+  and its last valid values stay. File > Settings… (Ctrl+,) finds settings by
+  words, changes them with a control of their kind, and opens either
   file in the editor. See [Settings](#settings).
 - View > Source Text zooms, wraps long lines and shows whitespace and indent
   guides; View > Code Folds folds and unfolds blocks; Edit > Add Caret adds a
@@ -896,7 +896,7 @@ to closed files, but the marks of such a file are right when it is opened.
   regular file (such as a FIFO, which never blocks start-up) or a read error
   is not applied at all. The last valid
   values of that file stay in effect; each problem is reported once with file,
-  key and reason in the Output and the Settings document. Start-up continues
+  key and reason in the Output and on the Settings page. Start-up continues
   with defaults.
 - **Live changes.** A `notify` watch on the folders of both files, or on their
   nearest existing ancestors while they are missing, rereads them after each
@@ -904,16 +904,22 @@ to closed files, but the marks of such a file are right when it is opened.
   recreated while running. Opening and reading are ignored, so a read causes no
   further reads; bursts are coalesced into one read on the UI thread, and a
   change made while the inbox is full is read once it drains. A setting that
-  needs a restart keeps its start-up value, shows "Restart required: VALUE
-  applies after a restart" and can be set only in the user file, because it is
-  read before any project opens.
-- **Settings document.** File > Settings… and Ctrl+Alt+P open it. It uses GPUI
-  Kit's settings layout with one group per module and its search field, which
-  matches key, description, value, source and module. Open User Settings File
-  and Open Project Settings File create a missing file with every applicable
-  setting described in comments, then open it in the editor; Open Project
-  Settings File is disabled without a project. Values are changed only by
-  editing the files; nothing rewrites them.
+  needs a restart keeps its start-up value, says that the new value applies after
+  a restart, and can be set only in the user file, because it is read before any
+  project opens.
+- **Settings page.** File > Settings…, Ctrl+, and Ctrl+Alt+P open it with the
+  keyboard in the field that finds settings. All words must be in the key, the
+  explanation or the name of an option. The list below the field has the sections
+  that have such settings. A setting has a switch, a list of options or a field
+  for a text, a number or words, depending on its type. A value reaches the user's
+  file at once, and a refused one stays in its field with the reason. Reset takes
+  the value out of the file. A value from the project's file is only shown, and
+  so is a list with parts, such as the user's profiles, which commands change.
+- **Writing the file.** A changed or removed value leaves everything else in the
+  file as it is, comments included. A file that could not be applied afterwards,
+  because of a mistake elsewhere in it, is not written; the reason names the
+  mistake. Open Settings File and Open the Project's File create a missing file
+  with every applicable setting described in comments.
 - **What stays out.** Open documents, active configurations and machine
   values stay in the existing state files. The created files say not to store
   secrets; no setting holds one.
@@ -921,13 +927,15 @@ to closed files, but the marks of such a file are right when it is opened.
   precedence, every rejection, live reload through the watcher, that a read
   causes no further reads, folders created and recreated while running, a
   save while the inbox is full, restart values across two starts, a FIFO as
-  settings file, created files and `workbench.restore-documents`;
+  settings file, created files, written and removed values, and
+  `workbench.restore-documents`; unit tests of the workbench cover the controls of
+  the page and what they write;
   `plugins/file-finder` and `plugins/projects` tests cover the result limit
   and the active project's file. The native XTEST scenario
-  `settings-precedence-and-live-reload` opens the document by menu and
-  shortcut, filters it, edits both files in the editor and saves them, checks
-  Find File's limit, an externally written invalid file, a pending restart
-  value and the switch between two projects. The settings code is in the line-coverage scope of the
+  `settings-precedence-and-live-reload` opens the page by menu and shortcut, finds
+  settings, changes a number, a choice and a switch, edits the project's file in the
+  editor, and checks Find File's limit, an externally written invalid file and the
+  switch between two projects. The settings code is in the line-coverage scope of the
   platform. No performance run was made.
 
 ### Keyboard shortcuts

@@ -116,11 +116,14 @@ impl PaletteChoices {
                 )
                 .check(within(120, 2000)),
             )?,
-            position: cx.setting(SettingDefinition::new(
-                "palette.position",
-                Position::Top,
-                "Where the command palette opens: \"top\" or \"middle\".",
-            ))?,
+            position: cx.setting(
+                SettingDefinition::new(
+                    "palette.position",
+                    Position::Top,
+                    "Where the command palette opens in the window.",
+                )
+                .one_of([(Position::Top, "At the Top"), (Position::Middle, "In the Middle")]),
+            )?,
             recent: cx.setting(
                 SettingDefinition::new(
                     "palette.recent-commands",

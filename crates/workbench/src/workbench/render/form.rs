@@ -4,7 +4,8 @@
 //! A text reaches the view when Enter is pressed or the keyboard leaves its
 //! field, and in any case before anything else that the user does in the view.
 //! A text that the view refuses therefore holds up the rest until it is
-//! corrected, or taken back with Escape.
+//! corrected, or taken back with Escape. A key that runs a command sends the
+//! texts, too, but does not wait for a correction.
 //!
 //! The bar above a list has the same controls in a smaller size. Its texts reach
 //! the view with every change, and Enter and the down arrow go to the list.
@@ -12,7 +13,7 @@
 use super::*;
 use crate::workbench::menus::ChoiceRow;
 use gpui::{
-    Anchor, FontWeight,
+    Anchor, Bounds, FontWeight,
     component::{
         Selectable as _, Sizable as _,
         checkbox::Checkbox,
@@ -23,14 +24,15 @@ use gpui::{
         scroll::ScrollableElement as _,
         switch::Switch,
     },
-    rems,
+    point, rems,
 };
 use retrowork_platform::{
     BarModel, FieldInput, FieldValue, FormField, FormModel, FormSection, InputAction,
 };
 
-/// The room for the names of the fields.
+/// The room for the names of the fields, and the most that a text gets.
 const LABEL_WIDTH: f32 = 150.;
+const TEXT_WIDTH: f32 = 480.;
 /// The least room for a text and for the summary in a bar.
 const BAR_TEXT_WIDTH: f32 = 180.;
 /// The width that a tree beside a form has at first, the least and the most.
@@ -42,10 +44,12 @@ const TREE_WIDTHS: (f32, f32) = (160., 420.);
 pub(in crate::workbench) struct Forms {
     /// The text fields, by element id.
     texts: BTreeMap<String, FormText>,
-    /// Why a view refused a value, by the element id of its field.
-    refused: BTreeMap<String, String>,
+    /// Which view refused a value, and why, by the element id of its field.
+    refused: BTreeMap<String, (ViewTarget, String)>,
     /// Why a view refused what the button pressed last is for.
     refusal: Option<(ViewTarget, String)>,
+    /// The element id of the field that had the keyboard last.
+    entered: String,
 }
 
 /// A text field of a form.
@@ -108,7 +112,7 @@ impl Workbench {
             .map(|field| self.bar_field(prefix, target, field, window, cx))
             .collect();
         let buttons = self.form_buttons(prefix, target, &bar.actions, cx);
-        self.enter_awaited_tree(prefix, bar.busy, window, cx);
+        self.enter_awaited_tree(prefix, target, bar.busy, window, cx);
         let line = |id, text: String, color| {
             let probe = Probe::new(format!("{prefix}.{id}"), Role::Text, text.clone());
             div()
@@ -122,8 +126,9 @@ impl Workbench {
                 .child(probe.element(&self.frame))
         };
         let summary = match bar.problem {
-            Some(problem) => line("problem", problem, tone(Tone::Error)),
-            None => line("summary", bar.summary, text_muted()),
+            Some(problem) => Some(line("problem", problem, tone(Tone::Error))),
+            None if bar.summary.is_empty() => None,
+            None => Some(line("summary", bar.summary, text_muted())),
         };
         div()
             .flex_none()
@@ -138,7 +143,7 @@ impl Workbench {
             .border_color(border_light())
             .children(fields)
             .children(buttons)
-            .child(summary)
+            .children(summary)
     }
 
     /// A field of a bar: a text has its name in it as long as it is empty, and a
@@ -159,9 +164,9 @@ impl Workbench {
                 let input = self.form_text(&place, text, (hint, secret), sent, window, cx);
                 let probe = self.text_probe(&place, label, &input, secret, window, cx);
                 let icon = icon.map(|icon| Icon::new(icon).text_color(text_muted()));
-                let list = prefix.to_owned();
+                let (list, view) = (prefix.to_owned(), target.clone());
                 let to_list = cx.listener(move |this, _: &MoveDown, window, cx| {
-                    this.enter_tree(&list, window, cx);
+                    this.enter_tree(&list, &view, window, cx);
                 });
                 let list = prefix.to_owned();
                 div()
@@ -214,6 +219,7 @@ impl Workbench {
                     .flex_none()
             }
             FieldValue::AnyOf(options) => self.form_checks(&place, options, cx).flex_none(),
+            FieldValue::Fixed(text) => self.fixed_value(&place, label, text).flex_none(),
         }
         .relative()
     }
@@ -253,6 +259,9 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let name = format!("{prefix}.form");
+        let part = eid(format!("{name}.{subject}"));
+        let scroll = window.use_keyed_state(part.clone(), cx, |_, _| ScrollHandle::new());
+        let scroll = scroll.read(cx).clone();
         let refusal = self.forms.refusal.as_ref();
         let refusal = refusal.filter(|(view, _)| view == target);
         let refused = refusal.map(|(_, reason)| reason.clone()).or(form.problem);
@@ -272,10 +281,12 @@ impl Workbench {
             .flex_wrap()
             .items_center()
             .gap_2()
+            .pt_1()
+            .pr_3()
             .child(title)
             .children(self.form_buttons(prefix, target, &form.actions, cx));
         let sections: Vec<_> = (form.sections.into_iter())
-            .map(|section| self.form_section(prefix, target, section, window, cx))
+            .map(|section| self.form_section(prefix, target, section, &scroll, window, cx))
             .collect();
         let sections = div()
             .flex()
@@ -296,10 +307,12 @@ impl Workbench {
             .child(
                 div().flex_1().min_h_0().child(
                     div()
-                        .id(eid(format!("{name}.{subject}")))
+                        .id(part)
                         .size_full()
+                        .overflow_y_scroll()
+                        .track_scroll(&scroll)
                         .child(sections)
-                        .overflow_y_scrollbar(),
+                        .vertical_scrollbar(&scroll),
                 ),
             )
             .into_any_element()
@@ -344,6 +357,7 @@ impl Workbench {
         prefix: &str,
         target: &ViewTarget,
         section: FormSection,
+        scroll: &ScrollHandle,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -356,7 +370,7 @@ impl Workbench {
                 .child(title)
         });
         let fields: Vec<_> = (section.fields.into_iter())
-            .map(|field| self.form_field(prefix, target, field, window, cx))
+            .map(|field| self.form_field(prefix, target, field, scroll, window, cx))
             .collect();
         let fields = Form::horizontal()
             .small()
@@ -374,13 +388,19 @@ impl Workbench {
         prefix: &str,
         target: &ViewTarget,
         field: FormField,
+        scroll: &ScrollHandle,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Field {
         let label = field.label.clone();
         let place = Place::new(prefix, target, &field.id);
+        let keyboard = eid(format!("{}.keyboard", place.id));
+        let keyboard = window.use_keyed_state(keyboard, cx, |_, cx| cx.focus_handle());
+        let keyboard = keyboard.read(cx).clone();
+        let reveal = self.is_entered(&place, &keyboard, window, cx);
         // The check boxes may need more than one line.
         let several = matches!(field.value, FieldValue::AnyOf(_));
+        let is_text = matches!(field.value, FieldValue::Text { .. });
         let control = match field.value {
             FieldValue::Text { text, hint, secret } => {
                 let input =
@@ -398,8 +418,32 @@ impl Workbench {
                 self.form_choice(&place, &label, shown, (options, chosen), cx)
             }
             FieldValue::AnyOf(options) => self.form_checks(&place, options, cx),
+            FieldValue::Fixed(text) => self.fixed_value(&place, label, text),
         };
-        let refused = self.forms.refused.get(&place.id).cloned();
+        let control = match field.reset {
+            Some(name) => {
+                let (id, place) = (format!("{}.reset", place.id), place.clone());
+                let reset =
+                    self.icon_button(id, IconName::Undo2, name, cx, move |this, window, cx| {
+                        this.change_field(&place, FieldInput::Default, window, cx);
+                    });
+                let control = div()
+                    .min_w_0()
+                    .when(is_text, |it| it.flex_1().max_w(px(TEXT_WIDTH)))
+                    .child(control.relative());
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(control)
+                    .child(reset)
+            }
+            None => control,
+        };
+        let refused = self.forms.refused.get(&place.id);
+        let refused = refused.filter(|(view, _)| view == target);
+        let refused = refused.map(|(_, reason)| reason.clone());
         let (detail, frame) = (field.detail, Rc::clone(&self.frame));
         let below = move |_: &mut Window, _: &mut App| {
             let refused = refused.clone();
@@ -408,12 +452,42 @@ impl Workbench {
                 .children(detail.clone().map(muted))
                 .children(refused.map(|reason| problem(&place.id, reason, &frame)))
         };
+        let reveal = reveal.then(|| {
+            let (scroll, form) = (scroll.clone(), cx.weak_entity());
+            let place = move |bounds, window: &mut Window, cx: &mut App| {
+                if scroll_into_view(&scroll, bounds) {
+                    // The form has its new place in the next frame.
+                    window.defer(cx, move |_, cx| {
+                        let _ = form.update(cx, |_, cx| cx.notify());
+                    });
+                }
+            };
+            canvas(place, |_, _, _, _| {}).absolute().inset_0()
+        });
+        let control = control.relative().track_focus(&keyboard).children(reveal);
         Field::new()
             .label(field.label)
-            .child(control.relative())
+            .child(control)
             .description_fn(below)
             .when(several, Field::items_start)
     }
+}
+
+/// Scrolls a form as far as needed to show an element with these bounds, and a
+/// little more of what is beside it. Returns whether that moves the form.
+fn scroll_into_view(scroll: &ScrollHandle, element: Bounds<Pixels>) -> bool {
+    let (shown, margin) = (scroll.bounds(), px(ROW_HEIGHT));
+    let above = shown.top() - (element.top() - margin);
+    let below = (element.bottom() + margin) - shown.bottom();
+    let by = if above > px(0.) {
+        above
+    } else {
+        -below.max(px(0.))
+    };
+    let from = scroll.offset();
+    let to = (from.y + by).clamp(-scroll.max_offset().y, px(0.));
+    scroll.set_offset(point(from.x, to));
+    to != from.y
 }
 
 /// Text that explains, less marked than what it explains.
@@ -474,6 +548,7 @@ impl Workbench {
         });
         div()
             .w_full()
+            .max_w(px(TEXT_WIDTH))
             // The field handles the key itself. Without this, it would press
             // the button of a dialog, too.
             .on_action(|_: &Enter, _, _| {})
@@ -500,6 +575,11 @@ impl Workbench {
                 .child(switch)
                 .child(probe.element(&self.frame)),
         )
+    }
+
+    fn fixed_value(&self, place: &Place, label: String, text: String) -> Div {
+        let probe = Probe::new(&place.id, Role::Property, label).value(text.clone());
+        div().child(text).child(probe.element(&self.frame))
     }
 
     /// A button with the text `shown`, which opens a list of the options.
@@ -590,7 +670,9 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<InputState> {
-        if let Some(known) = self.forms.texts.get_mut(&place.id) {
+        let known = self.forms.texts.get_mut(&place.id);
+        // A closed document may have had such a field, too.
+        if let Some(known) = known.filter(|known| known.target == place.target) {
             let input = known.input.clone();
             if known.given == text {
                 return input;
@@ -625,6 +707,31 @@ impl Workbench {
         };
         self.forms.texts.insert(place.id.clone(), made);
         input
+    }
+
+    /// Whether a key just brought the keyboard to the field at `place`, whose
+    /// controls are within `controls`. A click is on something that is in view.
+    fn is_entered(
+        &mut self,
+        place: &Place,
+        controls: &FocusHandle,
+        window: &Window,
+        cx: &App,
+    ) -> bool {
+        let entered = &mut self.forms.entered;
+        let was_there = *entered == place.id;
+        match controls.contains_focused(window, cx) {
+            true if !was_there => {
+                entered.clone_from(&place.id);
+                window.last_input_was_keyboard()
+            }
+            has_keyboard => {
+                if was_there && !has_keyboard {
+                    entered.clear();
+                }
+                false
+            }
+        }
     }
 
     /// Sends an event to the view of a form and returns why it was refused.
@@ -690,7 +797,8 @@ impl Workbench {
         let changed = ViewEvent::FieldChanged(place.field.clone(), input);
         match self.tell_view(&place.id, &place.target, changed, window, cx) {
             Some(reason) => {
-                self.forms.refused.insert(place.id.clone(), reason);
+                let refused = (place.target.clone(), reason);
+                self.forms.refused.insert(place.id.clone(), refused);
                 false
             }
             None => {
@@ -745,6 +853,22 @@ impl Workbench {
         false
     }
 
+    /// Sends all texts that the user changed in any form, before a command runs
+    /// that may close the form or use its values.
+    pub(in crate::workbench) fn send_all_texts(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let changed: Vec<String> = (self.forms.texts.iter())
+            .filter(|(_, text)| text.draft(cx).is_some())
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in changed {
+            self.send_text(&id, window, cx);
+        }
+    }
+
     /// Puts the value of the view back into the text field `id`. Returns `false`
     /// if the field shows that already.
     fn take_back(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -769,33 +893,36 @@ impl Workbench {
         self.forms.refusal = None;
     }
 
-    /// Gives the keyboard to the text field `field` of the form in `view`, or of
+    /// Gives the keyboard to the text field `field` of the form in `target`, or of
     /// the bar above its list, and selects its text.
     pub(in crate::workbench) fn enter_form_field(
         &mut self,
-        view: ViewId,
+        target: ViewTarget,
         field: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (fields, sent) = match self.platform.view_content(&view) {
-            Some(ViewContent::TreeForm(_, form)) => {
-                let sections = form.sections.into_iter();
-                let fields: Vec<_> = sections.flat_map(|section| section.fields).collect();
-                (fields, Sent::WhenDone)
-            }
-            Some(ViewContent::Tree(TreeModel { bar: Some(bar), .. })) => {
-                (bar.fields, Sent::WithEveryChange)
-            }
+        let (prefix, content) = match &target {
+            ViewTarget::View(view) => (format!("view.{view}"), self.platform.view_content(view)),
+            ViewTarget::Document(document) => (
+                self.focused_prefix().to_owned(),
+                self.platform.document_content(*document),
+            ),
+        };
+        let (bar, sections) = match content {
+            Some(ViewContent::TreeForm(tree, form)) => (tree.bar, form.sections),
+            Some(ViewContent::Tree(tree)) => (tree.bar, Vec::new()),
             _ => return,
         };
-        let Some(FieldValue::Text { text, hint, secret }) =
-            (fields.into_iter().find(|it| it.id == field)).map(|field| field.value)
-        else {
+        let above = (bar.into_iter().flat_map(|bar| bar.fields))
+            .map(|field| (field.id, field.value, Sent::WithEveryChange));
+        let beside = (sections.into_iter().flat_map(|section| section.fields))
+            .map(|field| (field.id, field.value, Sent::WhenDone));
+        let found = above.chain(beside).find(|(id, ..)| *id == field);
+        let Some((_, FieldValue::Text { text, hint, secret }, sent)) = found else {
             return;
         };
-        let prefix = format!("view.{view}");
-        let place = Place::new(&prefix, &ViewTarget::View(view), &field);
+        let place = Place::new(&prefix, &target, &field);
         let input = self.form_text(&place, text, (hint, secret), sent, window, cx);
         // The view may be drawn for the first time only after this.
         self.focus_requested_frame = Some(self.frame.borrow().frame);

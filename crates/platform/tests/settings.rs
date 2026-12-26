@@ -76,11 +76,9 @@ fn sample() -> (TestModule, Rc<RefCell<Handles>>) {
                 }
             }),
         )?;
-        let mode = cx.setting(SettingDefinition::new(
-            "sample.mode",
-            Mode::Fast,
-            "How hard to look.",
-        ))?;
+        let mode = SettingDefinition::new("sample.mode", Mode::Fast, "How hard to look.");
+        let modes = [(Mode::Fast, "Quickly"), (Mode::Thorough, "With Care")];
+        let mode = cx.setting(mode.one_of(modes))?;
         let program = cx.setting(
             SettingDefinition::new("tools.program", "tool".to_owned(), "Program to start.")
                 .restart_required(),
@@ -187,25 +185,24 @@ fn defaults_apply_without_files_and_are_documented() {
     assert_eq!(
         keys,
         [
+            SETTING_RESTORE_DOCUMENTS,
+            "workbench.profiles",
+            "workbench.toolbar-groups",
             "sample.limit",
             "sample.mode",
-            "tools.editor",
             "tools.program",
-            "workbench.profiles",
-            SETTING_RESTORE_DOCUMENTS,
-            "workbench.toolbar-groups"
+            "tools.editor",
         ]
     );
     let limit = fixture.entry("sample.limit");
     assert_eq!(limit.owner.as_str(), "sample");
     assert_eq!(limit.description, "Most results shown.");
-    assert_eq!(
-        (limit.value.as_str(), limit.default.as_str()),
-        ("200", "200")
-    );
+    assert_eq!((limit.value, limit.default), (200.into(), 200.into()));
     assert_eq!(limit.source, SettingSource::Default);
     assert!(!limit.restart_required && limit.pending.is_none());
-    assert_eq!(fixture.entry("sample.mode").value, "\"fast\"");
+    let mode = fixture.entry("sample.mode");
+    assert_eq!(mode.value, "fast".into());
+    assert_eq!(mode.options[1], ("thorough".into(), "With Care".into()));
     let program = fixture.entry("tools.program");
     assert!(program.restart_required && program.user_only);
     let editor = fixture.entry("tools.editor");
@@ -240,8 +237,8 @@ fn project_file_overrides_user_file_which_overrides_defaults() {
     assert_eq!(fixture.limit(), 7);
     let limit = fixture.entry("sample.limit");
     assert_eq!(
-        (limit.value.as_str(), limit.source),
-        ("7", SettingSource::Project)
+        (limit.value, limit.source),
+        (7.into(), SettingSource::Project)
     );
     // A value the project leaves alone still comes from the user file.
     assert_eq!(fixture.entry("sample.mode").source, SettingSource::User);
@@ -449,9 +446,9 @@ fn settings_that_need_a_restart_keep_their_start_up_value() {
     let program = || fixture.handles.borrow().program.as_ref().unwrap().get();
     assert_eq!(program(), "first");
     let entry = fixture.entry("tools.program");
-    assert_eq!(entry.value, "\"first\"");
+    assert_eq!(entry.value, "first".into());
     assert_eq!(entry.source, SettingSource::User);
-    assert_eq!(entry.pending.as_deref(), Some("\"second\""));
+    assert_eq!(entry.pending, Some("second".into()));
 }
 
 #[test]
@@ -476,8 +473,8 @@ fn create_file_writes_a_documented_template_once() {
     assert!(text.starts_with("# RetroWork user settings."), "{text}");
     for part in [
         "# [sample]\n# Most results shown.\n# limit = 200\n",
-        "# How hard to look.\n# mode = \"fast\"\n",
-        "# [tools]\n# Editor to start.\n# editor = \"vi\"\n# Program to start.\n# Takes effect after a restart.\n# program = \"tool\"\n",
+        "# How hard to look.\n# One of \"fast\", \"thorough\".\n# mode = \"fast\"\n",
+        "# [tools]\n# Program to start.\n# Takes effect after a restart.\n# program = \"tool\"\n# Editor to start.\n# editor = \"vi\"\n",
         "# Do not put passwords, tokens or other secrets here.",
     ] {
         assert!(text.contains(part), "{part:?} in\n{text}");
@@ -535,20 +532,51 @@ fn a_value_written_by_the_application_applies_and_keeps_the_rest_of_the_file() {
         fs::read_to_string(fixture.user_file()).unwrap(),
         "# Mine.\n[sample] # half\nlimit = 3\nmode = \"thorough\"\n\n[tools]\neditor = \"emacs\"\n"
     );
-    assert_eq!(fixture.entry("sample.mode").value, "\"thorough\"");
+    assert_eq!(fixture.entry("sample.mode").value, "thorough".into());
     assert_eq!(fixture.entry("tools.editor").source, SettingSource::User);
 
     // A file with a mistake is not touched.
-    fs::write(fixture.user_file(), "[sample\n").unwrap();
-    let settings = fixture.platform.settings();
-    let error = settings
-        .set_user("sample.mode", &"fast", fixture.platform.shell_mut())
-        .unwrap_err();
-    assert!(error.starts_with("cannot change"), "{error}");
-    assert_eq!(
-        fs::read_to_string(fixture.user_file()).unwrap(),
-        "[sample\n"
-    );
+    for (text, reason) in [
+        ("[sample\n", "cannot change"),
+        ("[sample]\nspeed = 1\n", "sample.speed: unknown setting"),
+    ] {
+        fs::write(fixture.user_file(), text).unwrap();
+        let settings = fixture.platform.settings();
+        let error = settings
+            .set_user("sample.mode", &"fast", fixture.platform.shell_mut())
+            .unwrap_err();
+        assert!(error.contains(reason), "{error}");
+        assert_eq!(fs::read_to_string(fixture.user_file()).unwrap(), text);
+    }
+}
+
+#[test]
+fn a_value_is_replaced_and_removed_where_it_stands() {
+    for (text, changed, removed) in [
+        (
+            "# Mine.\n\n# About it.\n[sample]\n# Few.\nlimit = 3 # really\nmode = \"fast\"\n",
+            "# Mine.\n\n# About it.\n[sample]\n# Few.\nlimit = 7 # really\nmode = \"fast\"\n",
+            "# Mine.\n\n# About it.\n[sample]\n# Few.\nmode = \"fast\"\n",
+        ),
+        ("sample.limit = 3", "sample.limit = 7", ""),
+        (
+            "sample = { limit = 3, mode = \"fast\" }\n",
+            "sample = { limit = 7, mode = \"fast\" }\n",
+            "sample = { mode = \"fast\" }\n",
+        ),
+    ] {
+        let mut fixture = Fixture::start(Some(text));
+        assert!(fixture.entry("sample.limit").set_by_user);
+        let settings = fixture.platform.settings();
+        (settings.set_user("sample.limit", &7, fixture.platform.shell_mut())).unwrap();
+        assert_eq!(fs::read_to_string(fixture.user_file()).unwrap(), changed);
+        assert_eq!(fixture.limit(), 7);
+        let settings = fixture.platform.settings();
+        (settings.reset_user("sample.limit", fixture.platform.shell_mut())).unwrap();
+        assert_eq!(fs::read_to_string(fixture.user_file()).unwrap(), removed);
+        assert_eq!(fixture.limit(), 200);
+        assert!(!fixture.entry("sample.limit").set_by_user);
+    }
 }
 
 #[test]
@@ -677,7 +705,7 @@ fn restore_documents_off_opens_no_saved_documents() {
         (platform.settings().entries().into_iter())
             .find(|entry| entry.key == SETTING_RESTORE_DOCUMENTS)
             .map(|entry| (entry.value, entry.source)),
-        Some(("false".to_owned(), SettingSource::User))
+        Some((false.into(), SettingSource::User))
     );
 }
 
@@ -809,10 +837,7 @@ fn settings_that_need_a_restart_take_effect_at_the_next_start_and_not_from_proje
     fs::write(first.user_file(), "[tools]\nprogram = \"second\"\n").unwrap();
     first.platform.settings().reload(first.platform.shell_mut());
     assert_eq!(program(&first), "tool");
-    assert_eq!(
-        first.entry("tools.program").pending.as_deref(),
-        Some("\"second\"")
-    );
+    assert_eq!(first.entry("tools.program").pending, Some("second".into()));
 
     let Fixture {
         folder, platform, ..

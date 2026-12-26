@@ -406,7 +406,8 @@ Register a `CommandDefinition` through `ActivationContext::register_command`, ad
 Register a setting with `ActivationContext::setting` and a
 `SettingDefinition`: a `section.name` key in lowercase letters, digits and
 hyphens, a typed default and a description. The type is anything `serde` can
-read from and write to TOML. `check` refuses values that have the right type
+read from and write to TOML. `one_of` lists the values to choose from with their
+names, and `check` refuses values that have the right type
 but are not acceptable, with the reason; `restart_required` marks a setting
 that is read only at start-up, which also keeps it out of project files
 because start-up comes before any project opens; `user_only` keeps it out of
@@ -418,12 +419,17 @@ active. Registration is staged like other contributions and is removed when
 the module stops. Do not register secrets or machine-local state as settings;
 keep them in the application's state folder.
 
-People write `name = value` inside the `[section]` table of the user file or of
-the active project's `.retrowork/settings.toml`. The project file overrides the
-user file, which overrides the default. A file with any unknown key, wrong
+People write `name = value` inside the `[section]` table of the user file or
+of the active project's `.retrowork/settings.toml`. The project file overrides
+the user file, which overrides the default. A file with any unknown key, wrong
 type, refused value or syntax error is not applied at all; its last valid
 values stay in effect and the Output names the file, key and reason. File >
-Settings… lists every setting with its value, source and description.
+Settings… shows the setting in the section of its key, with a control that
+follows from its type, so there is nothing else to register. Its name there is
+the second part of the key: `format-on-save` becomes "Format on Save".
+Settings stand there in the order in which they were registered, so begin with
+the one that people look for most. Write the description for people who read
+it on that page.
 
 ## Logical projects and source documents
 

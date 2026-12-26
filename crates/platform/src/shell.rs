@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    CommandContext, CommandError, NativeValue,
+    CommandContext, CommandError, NativeValue, ViewTarget,
     contribution::{ViewLocation, ViewSpec},
     document_file::FileIdentity,
     groups::{EditorGroups, GroupId, SplitAxis},
@@ -534,7 +534,7 @@ pub struct Shell {
     trace: Trace,
     quit_requested: bool,
     focus_request: Option<FocusTarget>,
-    field_request: Option<(ViewId, String)>,
+    field_request: Option<(ViewTarget, String)>,
     line_command: Option<LineCommand>,
     review_command: Option<ReviewCommand>,
     /// Documents whose editor has text selected, as the front end reports.
@@ -2241,12 +2241,12 @@ impl Shell {
     /// Asks the front end to give the keyboard to a text field of the form in
     /// `view`, with its text selected. Unlike other requests, this one does not
     /// wait until a dialog closes, because the form may be in it.
-    pub fn request_field(&mut self, view: ViewId, field: impl Into<String>) {
-        self.field_request = Some((view, field.into()));
+    pub fn request_field(&mut self, view: impl Into<ViewTarget>, field: impl Into<String>) {
+        self.field_request = Some((view.into(), field.into()));
     }
 
     /// Returns and clears the request for a field. Called by the front end.
-    pub fn take_field_request(&mut self) -> Option<(ViewId, String)> {
+    pub fn take_field_request(&mut self) -> Option<(ViewTarget, String)> {
         self.field_request.take()
     }
 

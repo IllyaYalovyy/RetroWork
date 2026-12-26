@@ -147,12 +147,12 @@ impl Module for AssistantModule {
             SettingDefinition::new(
                 PROVIDER,
                 Provider::None,
-                "Who answers questions about your code: \"none\", or \"claude\" for Claude \
-                 through its program and your login there. That sends code to this service: \
-                 what you ask about and, for that, other files of the project; also the structs \
-                 that you pause in and the functions that you change while the Suggestions pane \
-                 is open.",
+                "Who answers questions about your code. Claude does through its program and \
+                 your login there. That sends code to this service: what you ask about and, \
+                 for that, other files of the project; also the structs that you pause in and \
+                 the functions that you change while the Suggestions pane is open.",
             )
+            .one_of([(Provider::None, "Nobody"), (Provider::Claude, "Claude")])
             .user_only(),
         )?;
         let capable = cx.setting(

@@ -89,7 +89,7 @@ impl Module for FileFinderModule {
             SettingDefinition::new(
                 SETTING_RESULT_LIMIT,
                 finder::RESULT_LIMIT,
-                "Most matching files Find File lists.",
+                "How many files Find File lists at most.",
             )
             .check(|limit| {
                 if (1..=finder::RESULT_LIMIT).contains(limit) {

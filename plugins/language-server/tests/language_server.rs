@@ -495,7 +495,7 @@ fn format_on_save_preserves_the_write_across_failure_timeout_and_retry() {
             .settings()
             .entries()
             .iter()
-            .any(|row| row.key == "editor.format-on-save" && row.value == "true")
+            .any(|row| row.key == "editor.format-on-save" && row.value.as_bool() == Some(true))
     });
     reply(json!({ "error": "rustfmt could not parse the file" }));
     edit(&mut platform, id, "bad");

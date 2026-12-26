@@ -1,45 +1,20 @@
-//! The Settings document: every registered setting with its value in effect,
-//! where that value came from and what the setting does.
+//! The Settings document: every setting, with a control that changes it.
 //!
-//! The list is drawn with the component library's settings layout, one group
-//! per module; its search field filters the settings by key, description,
-//! value, source and module. Two buttons open the user and the project
-//! settings file in the editor, creating a commented file first if needed.
-//! Values are changed by editing those files; the platform applies saved
-//! changes at once.
-//!
-//! | Id (under `doc.`) | Element |
-//! |---|---|
-//! | `open-user`, `open-project` | buttons that open a settings file |
-//! | `files` | the two file paths |
-//! | `search` | the search field; its typed text is not reported |
-//! | `setting.<key>` | a listed setting; value is `VALUE (SOURCE)` and any restart note |
-//! | `problem.<n>` | why a settings file is not applied |
+//! A list beside the settings has their sections, which are the tables of the
+//! settings files. The field above it finds settings by their words. A changed
+//! value is written into the user's settings file, and applies at once like any
+//! other edit of that file. A value from the project's settings file comes
+//! before it and is only shown.
 
-use std::{path::PathBuf, rc::Rc};
+use std::{cell::RefCell, rc::Rc};
 
-use gpui::{
-    AnyElement, ClickEvent, InteractiveElement, IntoElement, ParentElement, SharedString, Styled,
-    component::{
-        Disableable as _,
-        button::Button,
-        setting::{
-            SettingField, SettingGroup, SettingItem, SettingPage, Settings as SettingsLayout,
-        },
-    },
-    div, px,
-};
 use retrowork_platform::{
-    ActivationContext, ActivationError, CommandContext, CommandError, CommandId, DocumentFactory,
-    DocumentKind, MenuId, ModuleDirectory, NativeModel, NativeProvider, OpenedDocument,
-    SettingEntry, SettingSource, Settings, Shell, core::MENU_FILE,
+    ActivationContext, ActivationError, BarModel, CommandContext, CommandError, CommandId,
+    DocumentFactory, DocumentKind, FieldInput, FieldValue, FocusTarget, FormField, FormModel,
+    FormSection, InputAction, MenuId, OpenedDocument, SettingEntry, SettingSource, Settings, Shell,
+    TreeModel, TreeNode, ViewContent, ViewEvent, ViewProvider, ViewTarget, core::MENU_FILE,
 };
-
-use crate::{
-    semantics::{Control, Role},
-    theme::{text, text_muted, tone},
-    views::{Observer, ViewContext, ViewRenderer, ViewRenderers},
-};
+use toml::Value;
 
 /// Document kind of the Settings document.
 pub const DOCUMENT_SETTINGS: &str = "workbench.settings";
@@ -49,59 +24,29 @@ pub const SETTINGS_RESOURCE: &str = "all";
 pub const COMMAND_SHOW_SETTINGS: &str = "workbench.show-settings";
 /// The Editor module's document kind for a file; settings files open as one.
 const SOURCE_DOCUMENT: &str = "projects.source";
-/// Width of the settings sidebar, which holds the search field at its top.
-const SIDEBAR_WIDTH: f32 = 220.;
-/// Height of the sidebar header around the search field.
-const SEARCH_HEIGHT: f32 = 56.;
+/// The field that finds settings, and the event that asks for the keyboard there.
+const SEARCH: &str = "search";
+/// The row that stands for all sections.
+const ALL: &str = "all";
+/// The buttons that open a settings file.
+const OPEN_USER: &str = "open-user";
+const OPEN_PROJECT: &str = "open-project";
+/// Words that start with a small letter within a name.
+const SMALL_WORDS: [&str; 6] = ["at", "by", "in", "of", "on", "to"];
 
-/// The settings of one module.
-#[derive(Clone, Debug, PartialEq)]
-pub struct SettingsGroup {
-    /// The module's name.
-    pub title: String,
-    /// The module's settings, in display order.
-    pub entries: Vec<SettingEntry>,
-}
-
-/// What the Settings document shows.
-#[derive(Clone, Debug, PartialEq)]
-pub struct SettingsModel {
-    /// One group per module that declares settings.
-    pub groups: Vec<SettingsGroup>,
-    /// Why settings files are not applied, one line each.
-    pub problems: Vec<String>,
-    /// The user settings file; `None` when there is none.
-    pub user_file: Option<PathBuf>,
-    /// The open project's settings file; `None` when no project supplies one.
-    pub project_file: Option<PathBuf>,
-}
-
-/// What the Settings document's controls ask for.
-#[derive(Clone, Debug, PartialEq)]
-pub enum SettingsEvent {
-    /// Opens the settings file of the user or the project in the editor.
-    OpenFile(SettingSource),
-}
-
-impl NativeModel for SettingsModel {
-    type Event = SettingsEvent;
-}
-
-/// Registers the Settings document, its command, menu item, shortcut and
-/// renderer.
-pub(crate) fn contribute(
-    cx: &mut ActivationContext<'_>,
-    renderers: &ViewRenderers,
-) -> Result<(), ActivationError> {
-    let document = Rc::new(SettingsDocument {
-        settings: cx.require_service::<Settings>()?,
-        modules: cx.require_service::<ModuleDirectory>()?,
-    });
-    cx.document_factory(DocumentKind::literal(DOCUMENT_SETTINGS), document)?;
+/// Registers the Settings document, its command, menu item and shortcuts.
+pub(crate) fn contribute(cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+    let settings = cx.require_service::<Settings>()?;
+    let kind = DocumentKind::literal(DOCUMENT_SETTINGS);
+    cx.document_factory(kind, Rc::new(SettingsDocument(settings)))?;
     let command = CommandId::literal(COMMAND_SHOW_SETTINGS);
     cx.command(command.clone(), "Settings", |cx| {
-        cx.shell
-            .open_document(DocumentKind::literal(DOCUMENT_SETTINGS), SETTINGS_RESOURCE);
+        let kind = DocumentKind::literal(DOCUMENT_SETTINGS);
+        let search = ViewEvent::InputAction {
+            action: SEARCH.into(),
+            text: String::new(),
+        };
+        (cx.shell).open_document_with_event(kind, SETTINGS_RESOURCE, search);
         Ok(())
     })?;
     cx.menu_item(
@@ -114,30 +59,12 @@ pub(crate) fn contribute(
     )?;
     // The first shortcut of a command is the one that menus show.
     cx.key_binding("ctrl-,", command.clone(), None)?;
-    cx.key_binding("ctrl-alt-p", command, None)?;
-    cx.command_keywords(
-        &CommandId::literal(COMMAND_SHOW_SETTINGS),
-        &["preferences", "options"],
-    )?;
-    renderers.register(cx, SettingsRenderer)
+    cx.key_binding("ctrl-alt-p", command.clone(), None)?;
+    cx.command_keywords(&command, &["preferences", "options"])
 }
 
-/// Provides the Settings document from the platform's settings.
-struct SettingsDocument {
-    settings: Rc<Settings>,
-    modules: Rc<ModuleDirectory>,
-}
-
-impl SettingsDocument {
-    fn module_name(&self, entry: &SettingEntry) -> String {
-        (self.modules.reports().iter())
-            .find(|report| report.manifest.id == entry.owner)
-            .map_or_else(
-                || entry.owner.to_string(),
-                |report| report.manifest.name.clone(),
-            )
-    }
-}
+/// Opens the Settings document.
+struct SettingsDocument(Rc<Settings>);
 
 impl DocumentFactory for SettingsDocument {
     fn open(
@@ -152,253 +79,447 @@ impl DocumentFactory for SettingsDocument {
         }
         Ok(OpenedDocument {
             title: "Settings".into(),
-            provider: Rc::new(SettingsDocument {
-                settings: Rc::clone(&self.settings),
-                modules: Rc::clone(&self.modules),
-            }),
+            provider: Rc::new(SettingsPage::new(Rc::clone(&self.0))),
         })
     }
 }
 
-impl NativeProvider for SettingsDocument {
-    type Model = SettingsModel;
+/// The settings that the user looks at.
+struct SettingsPage {
+    settings: Rc<Settings>,
+    /// The section that is shown, or all of them.
+    section: RefCell<Option<String>>,
+    /// Words that the shown settings have.
+    query: RefCell<String>,
+}
 
-    fn model(&self, _: &Shell) -> SettingsModel {
-        let mut groups: Vec<SettingsGroup> = Vec::new();
-        for entry in self.settings.entries() {
-            let title = self.module_name(&entry);
-            match groups.iter_mut().find(|group| group.title == title) {
-                Some(group) => group.entries.push(entry),
-                None => groups.push(SettingsGroup {
-                    title,
-                    entries: vec![entry],
-                }),
-            }
-        }
-        SettingsModel {
-            groups,
-            problems: (self.settings.problems().iter())
-                .map(ToString::to_string)
-                .collect(),
-            user_file: self.settings.file(SettingSource::User),
-            project_file: self.settings.file(SettingSource::Project),
+impl SettingsPage {
+    fn new(settings: Rc<Settings>) -> Self {
+        Self {
+            settings,
+            section: RefCell::default(),
+            query: RefCell::default(),
         }
     }
 
-    fn handle_native(
-        &self,
-        event: &SettingsEvent,
-        cx: &mut CommandContext<'_>,
-    ) -> Result<(), CommandError> {
-        let SettingsEvent::OpenFile(source) = event;
-        let file = self
-            .settings
-            .create_file(*source, cx.shell)
-            .map_err(CommandError::failed)?;
-        cx.shell.open_document(
-            DocumentKind::literal(SOURCE_DOCUMENT),
-            file.display().to_string(),
-        );
+    /// The settings with the words that the user typed, by section.
+    fn found(&self) -> Vec<(String, Vec<SettingEntry>)> {
+        let query = self.query.borrow().to_lowercase();
+        let mut sections: Vec<(String, Vec<SettingEntry>)> = Vec::new();
+        for entry in self.settings.entries() {
+            if !has_words(&entry, &query) {
+                continue;
+            }
+            let section = entry.key.split('.').next().unwrap_or_default().to_owned();
+            match sections.last_mut() {
+                Some((last, entries)) if *last == section => entries.push(entry),
+                _ => sections.push((section, vec![entry])),
+            }
+        }
+        sections
+    }
+
+    /// The control of a setting. It shows the value that the settings files have,
+    /// also when that applies only after a restart.
+    fn field(&self, entry: &SettingEntry) -> FormField {
+        let value = entry.pending.as_ref().unwrap_or(&entry.value);
+        let mut detail = entry.description.clone();
+        let mut add = |note: &str| detail = format!("{detail} {note}");
+        if entry.pending.is_some() {
+            add("The new value applies after a restart.");
+        } else if entry.restart_required {
+            add("A change applies after a restart.");
+        }
+        let by_project = entry.source == SettingSource::Project;
+        if by_project {
+            add("The settings file of this project sets it.");
+        }
+        let shown = match value {
+            _ if by_project => FieldValue::Fixed(in_words(entry, value)),
+            _ if !entry.options.is_empty() => FieldValue::OneOf {
+                options: (entry.options.iter())
+                    .map(|(_, name)| name.clone())
+                    .collect(),
+                chosen: (entry.options.iter()).position(|(option, _)| option == value),
+                otherwise: value.to_string(),
+            },
+            Value::Boolean(on) => FieldValue::Switch(*on),
+            Value::Array(items) if !self.takes_words(entry) => {
+                FieldValue::Fixed(match items.len() {
+                    0 => "None".into(),
+                    1 => "1 entry".into(),
+                    count => format!("{count} entries"),
+                })
+            }
+            value => FieldValue::text(in_words(entry, value), ""),
+        };
+        let name = entry.key.split_once('.').map_or("", |(_, name)| name);
+        let field = FormField::new(&entry.key, title(name), shown).with_detail(detail);
+        // What cannot be changed here cannot be lost here either.
+        if !entry.set_by_user || matches!(field.value, FieldValue::Fixed(_)) {
+            return field;
+        }
+        field.with_reset(match in_words(entry, &entry.default) {
+            default if default.is_empty() => "Reset".to_owned(),
+            default => format!("Reset to {default}"),
+        })
+    }
+
+    /// Whether the setting is a list of words, and not of anything that has parts.
+    fn takes_words(&self, entry: &SettingEntry) -> bool {
+        let words = Value::Array(vec!["word".into()]);
+        self.settings.check(&entry.key, &words).is_ok()
+    }
+
+    /// Writes what the user made of the control of the setting `key`.
+    fn change(&self, key: &str, input: FieldInput, shell: &mut Shell) -> Result<(), String> {
+        let entries = self.settings.entries();
+        let entry = (entries.into_iter()).find(|entry| entry.key == key);
+        let entry = entry.ok_or("this setting does not exist any more")?;
+        let value = match input {
+            FieldInput::Default => return self.settings.reset_user(key, shell),
+            FieldInput::Switch(on) => Value::Boolean(on),
+            FieldInput::Option(index) => {
+                let option = entry.options.into_iter().nth(index);
+                option.ok_or("this value cannot be chosen any more")?.0
+            }
+            FieldInput::Text(text) => typed(&entry.default, &text)?,
+        };
+        self.settings.set_user(key, &value, shell)
+    }
+
+    fn open_file(&self, source: SettingSource, shell: &mut Shell) -> Result<(), String> {
+        let file = self.settings.create_file(source, shell)?;
+        let kind = DocumentKind::literal(SOURCE_DOCUMENT);
+        shell.open_document(kind, file.display().to_string());
+        shell.request_focus(FocusTarget::DocumentEditor);
         Ok(())
     }
 }
 
-/// Draws the Settings document.
-struct SettingsRenderer;
-
-impl ViewRenderer for SettingsRenderer {
-    type Model = SettingsModel;
-
-    fn controls(&self) -> &'static [&'static str] {
-        &["open-user", "open-project", "files", "search"]
-    }
-
-    fn render(
-        &self,
-        model: &SettingsModel,
-        context: &mut ViewContext<'_, SettingsEvent>,
-    ) -> AnyElement {
-        let user = open_button(
-            context,
-            "open-user",
-            "Open User Settings File",
-            SettingSource::User,
-            model.user_file.is_some(),
-            "no user settings file is configured",
-        );
-        let project = open_button(
-            context,
-            "open-project",
-            "Open Project Settings File",
-            SettingSource::Project,
-            model.project_file.is_some(),
-            "no project is open",
-        );
-        let shown = |file: &Option<PathBuf>| {
-            file.as_ref()
-                .map_or_else(|| "none".to_owned(), |file| file.display().to_string())
+impl ViewProvider for SettingsPage {
+    fn content(&self, _: &Shell) -> ViewContent {
+        let sections = self.found();
+        let is_searching = !self.query.borrow().trim().is_empty();
+        let chosen = (self.section.borrow().clone())
+            .filter(|chosen| sections.iter().any(|(section, _)| section == chosen));
+        let row = |id: &str, label: String, count: usize| {
+            let row = TreeNode::leaf(id, label);
+            if is_searching {
+                row.with_detail(count.to_string())
+            } else {
+                row
+            }
         };
-        let user_file = format!("User file: {}", shown(&model.user_file));
-        let project_file = format!("Project file: {}", shown(&model.project_file));
-        let files = format!("{user_file} · {project_file}");
-        let observer = context.observer();
-        let body = context.focus_handle("body");
-        let searching = body.contains_focused(context.window, context.app);
-        let page = SettingPage::new("All Settings")
-            .resettable(false)
-            .groups(model.groups.iter().map(|group| group_of(group, &observer)));
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .text_color(text())
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .p_2()
-                    .child(user)
-                    .child(project)
-                    .child(
-                        div()
-                            .relative()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .text_color(text_muted())
-                            .child(user_file)
-                            .child(project_file)
-                            .child(context.observe(Control::new("files", Role::Text, files))),
-                    ),
-            )
-            .children(model.problems.iter().enumerate().map(|(index, problem)| {
-                div()
-                    .relative()
-                    .flex_none()
-                    .px_2()
-                    .text_color(tone(retrowork_platform::Tone::Warning))
-                    .child(problem.clone())
-                    .child(context.observe(Control::new(
-                        format!("problem.{index}"),
-                        Role::Text,
-                        problem.clone(),
-                    )))
-            }))
-            .child(
-                div()
-                    .id("settings-body")
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .track_focus(&body)
-                    .child(
-                        SettingsLayout::new("settings")
-                            .sidebar_width(px(SIDEBAR_WIDTH))
-                            .page(page),
-                    )
-                    // The search field belongs to the layout, which gives no
-                    // access to it, so this records the sidebar header around it.
-                    .child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .left_0()
-                            .w(px(SIDEBAR_WIDTH))
-                            .h(px(SEARCH_HEIGHT))
-                            .child(
-                                context.observe(
-                                    Control::new("search", Role::TextField, "Search settings")
-                                        .focused(searching),
-                                ),
-                            ),
-                    ),
-            )
-            .into_any_element()
-    }
-}
-
-/// A button that asks for one settings file, disabled with `reason` when
-/// there is no such file.
-fn open_button(
-    context: &mut ViewContext<'_, SettingsEvent>,
-    id: &'static str,
-    label: &'static str,
-    source: SettingSource,
-    available: bool,
-    reason: &str,
-) -> impl IntoElement + use<> {
-    let focus = context.focus_handle(id);
-    let control = Control::new(id, Role::Button, label)
-        .disabled_reason((!available).then(|| reason.to_owned()));
-    div()
-        .relative()
-        .track_focus(&focus)
-        .child(Button::new(id).label(label).disabled(!available).on_click(
-            context.listener(id, move |_: &ClickEvent| {
-                Some(SettingsEvent::OpenFile(source))
+        let count = sections.iter().map(|(_, entries)| entries.len()).sum();
+        let rows = std::iter::once(row(ALL, "All Settings".into(), count))
+            .chain((sections.iter()).map(|(id, entries)| row(id, title(id), entries.len())));
+        let search = FieldValue::text(self.query.borrow().clone(), "Find a setting");
+        let tree = TreeModel {
+            roots: rows.filter(|_| !sections.is_empty()).collect(),
+            selected: Some(chosen.clone().unwrap_or_else(|| ALL.into())),
+            bar: Some(BarModel {
+                fields: vec![FormField::new(SEARCH, "Find a setting", search).with_icon("search")],
+                ..BarModel::default()
             }),
-        ))
-        .child(context.observe(control))
-}
-
-/// The component group of one module's settings.
-fn group_of(group: &SettingsGroup, observer: &Observer) -> SettingGroup {
-    SettingGroup::new()
-        .title(group.title.clone())
-        .items(group.entries.iter().map(|entry| item_of(entry, observer)))
-}
-
-/// One setting: its key as the title, its description, and its value with
-/// the source as the field. The search also matches the value, the source
-/// and the module.
-fn item_of(entry: &SettingEntry, observer: &Observer) -> SettingItem {
-    let mut description = entry.description.clone();
-    if entry.user_only {
-        description.push_str(" Set it in the user settings file.");
+            empty_hint: "No setting has these words.".into(),
+            ..TreeModel::default()
+        };
+        let problems = self.settings.problems();
+        let problems: Vec<_> = problems.iter().map(ToString::to_string).collect();
+        let button = |id, label: &str| InputAction {
+            id,
+            label: label.into(),
+            enabled: true,
+        };
+        let mut actions = Vec::new();
+        let user = self.settings.file(SettingSource::User);
+        if user.is_some() {
+            actions.push(button(OPEN_USER, "Open Settings File"));
+        }
+        if self.settings.file(SettingSource::Project).is_some() {
+            actions.push(button(OPEN_PROJECT, "Open the Project's File"));
+        }
+        let form = FormModel {
+            title: chosen.as_deref().map_or("All Settings".into(), title),
+            detail: user.map(|file| format!("Your values are kept in {}.", file.display())),
+            problem: (!problems.is_empty()).then(|| problems.join("\n")),
+            sections: (sections.iter())
+                .filter(|(id, _)| chosen.as_ref().is_none_or(|chosen| chosen == id))
+                .map(|(id, entries)| FormSection {
+                    title: chosen.is_none().then(|| title(id)),
+                    fields: entries.iter().map(|entry| self.field(entry)).collect(),
+                })
+                .collect(),
+            actions,
+        };
+        ViewContent::TreeForm(tree, form)
     }
-    let mut value = format!("{} ({})", entry.value, entry.source.label());
-    let note = match &entry.pending {
-        Some(pending) => Some(format!(
-            "Restart required: {pending} applies after a restart"
-        )),
-        None if entry.restart_required => Some("Takes effect after a restart".to_owned()),
-        None => None,
+
+    fn handle(&self, event: ViewEvent, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
+        match event {
+            ViewEvent::FieldChanged(field, FieldInput::Text(text)) if field == SEARCH => {
+                self.query.replace(text);
+                self.section.replace(None);
+                Ok(())
+            }
+            ViewEvent::FieldChanged(key, input) => self.change(&key, input, cx.shell),
+            ViewEvent::TreeSelect(row) | ViewEvent::TreeActivate(row) => {
+                self.section.replace((row != ALL).then_some(row));
+                Ok(())
+            }
+            ViewEvent::InputAction { action, .. } => match action.as_str() {
+                OPEN_USER => self.open_file(SettingSource::User, cx.shell),
+                OPEN_PROJECT => self.open_file(SettingSource::Project, cx.shell),
+                _ => {
+                    if let Some(page) = cx.shell.active_document().map(|document| document.id) {
+                        (cx.shell).request_field(ViewTarget::Document(page), SEARCH);
+                    }
+                    Ok(())
+                }
+            },
+            _ => Ok(()),
+        }
+        .map_err(CommandError::Failed)
+    }
+}
+
+/// Whether `entry` has all words of `query`, which is in lowercase.
+fn has_words(entry: &SettingEntry, query: &str) -> bool {
+    let mut text = format!("{} {}", entry.key, entry.description);
+    for (_, name) in &entry.options {
+        text = format!("{text} {name}");
+    }
+    let text = text.to_lowercase();
+    query.split_whitespace().all(|word| text.contains(word))
+}
+
+/// The part `id` of a key as a title: `format-on-save` is `Format on Save`.
+fn title(id: &str) -> String {
+    let words = id.split('-').enumerate().map(|(index, word)| {
+        let mut letters = word.chars();
+        match letters.next() {
+            Some(first) if index == 0 || !SMALL_WORDS.contains(&word) => {
+                first.to_uppercase().chain(letters).collect()
+            }
+            _ => word.to_owned(),
+        }
+    });
+    words.collect::<Vec<_>>().join(" ")
+}
+
+/// A value of `entry` as the user reads and types it.
+fn in_words(entry: &SettingEntry, value: &Value) -> String {
+    let option = entry.options.iter().find(|(option, _)| option == value);
+    match value {
+        _ if option.is_some() => option.map(|(_, name)| name.clone()).unwrap_or_default(),
+        Value::Boolean(true) => "On".into(),
+        Value::Boolean(false) => "Off".into(),
+        Value::String(text) => text.clone(),
+        Value::Float(number) => number.to_string(),
+        Value::Array(items) => {
+            shlex::try_join(items.iter().filter_map(Value::as_str)).unwrap_or_default()
+        }
+        value => value.to_string(),
+    }
+}
+
+/// What the user typed as a value of the same type as `like`.
+fn typed(like: &Value, text: &str) -> Result<Value, String> {
+    let trimmed = text.trim();
+    match like {
+        Value::Integer(_) => (trimmed.parse().map(Value::Integer))
+            .map_err(|_| "Type a whole number, such as 12.".into()),
+        Value::Float(_) => (trimmed.parse().map(Value::Float))
+            .map_err(|_| "Type a number, such as 12 or 12.5.".into()),
+        Value::Array(_) => {
+            let words = shlex::split(text).ok_or("A quotation mark has no other one.")?;
+            Ok(Value::Array(words.into_iter().map(Value::String).collect()))
+        }
+        _ => Ok(Value::String(text.to_owned())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs, path::PathBuf};
+
+    use retrowork_platform::{
+        Module, ModuleManifest, PLATFORM_API_VERSION, Platform, SettingDefinition,
     };
-    if let Some(note) = &note {
-        value.push_str(&format!(" · {note}"));
+
+    use super::*;
+
+    /// Registers the page and a setting of each kind.
+    struct Sample;
+
+    impl Module for Sample {
+        fn manifest(&self) -> ModuleManifest {
+            ModuleManifest::bundled("sample", "Sample", PLATFORM_API_VERSION)
+        }
+
+        fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+            contribute(cx)?;
+            let positive = |size: &f64| (*size > 0.).then_some(()).ok_or("too small".into());
+            cx.setting(SettingDefinition::new("text.size", 13., "Pixels.").check(positive))?;
+            cx.setting(SettingDefinition::new(
+                "text.wrap-at-end",
+                true,
+                "Long lines.",
+            ))?;
+            let order = SettingDefinition::new("text.order", "a".to_owned(), "Of the list.");
+            cx.setting(order.one_of([("a".into(), "By Name"), ("b".into(), "By Size")]))?;
+            let count = SettingDefinition::new("tool.count", 4, "How many.");
+            cx.setting(count.restart_required())?;
+            let words = Vec::<String>::new();
+            cx.setting(SettingDefinition::new("tool.words", words, "To say."))?;
+            let parts = Vec::<toml::Table>::new();
+            cx.setting(SettingDefinition::new("tool.parts", parts, "Its parts."))?;
+            Ok(())
+        }
     }
-    let keywords: Vec<SharedString> = vec![
-        entry.value.clone().into(),
-        entry.source.label().into(),
-        entry.owner.to_string().into(),
-    ];
-    let (key, shown, source) = (entry.key.clone(), entry.value.clone(), entry.source);
-    let observer = observer.clone();
-    SettingItem::new(
-        entry.key.clone(),
-        SettingField::render(move |_, _, _| {
-            div()
-                .relative()
-                .flex()
-                .flex_col()
-                .items_end()
-                .child(div().font_family("monospace").child(shown.clone()))
-                .child(div().text_color(text_muted()).child(source.label()))
-                .children(note.clone().map(|note| {
-                    div()
-                        .text_color(tone(retrowork_platform::Tone::Warning))
-                        .child(note)
-                }))
-                .child(
-                    observer.observe(
-                        Control::new(format!("setting.{key}"), Role::Property, key.clone())
-                            .value(value.clone()),
-                    ),
-                )
-        }),
-    )
-    .description(description)
-    .keywords(keywords)
+
+    /// The page of an application whose user has the settings file `text`.
+    struct Fixture {
+        folder: tempfile::TempDir,
+        platform: Platform,
+    }
+
+    impl Fixture {
+        fn new(text: &str) -> Self {
+            let folder = tempfile::tempdir().unwrap();
+            let file = folder.path().join("settings.toml");
+            fs::write(&file, text).unwrap();
+            let builder = Platform::builder().user_settings(&file).module(Sample);
+            let mut platform = builder.build();
+            platform
+                .execute(&CommandId::literal(COMMAND_SHOW_SETTINGS), None)
+                .unwrap();
+            Self { folder, platform }
+        }
+
+        fn file(&self) -> PathBuf {
+            self.folder.path().join("settings.toml")
+        }
+
+        fn page(&self) -> ViewTarget {
+            ViewTarget::Document(self.platform.shell().active_document().unwrap().id)
+        }
+
+        /// The labels of the rows, the title of the form, and its fields with
+        /// their values and resets.
+        fn shown(&self) -> (Vec<String>, String, Vec<String>) {
+            let ViewTarget::Document(page) = self.page() else {
+                unreachable!("the page is a document");
+            };
+            let Some(ViewContent::TreeForm(tree, form)) = self.platform.document_content(page)
+            else {
+                panic!("not a form");
+            };
+            let rows = (tree.roots.iter()).map(|row| match &row.detail {
+                Some(count) => format!("{} {count}", row.label),
+                None => row.label.clone(),
+            });
+            let fields = (form.sections.iter().flat_map(|section| &section.fields))
+                .filter(|field| !field.id.starts_with("workbench."));
+            let fields = fields.map(|field| {
+                let value = match &field.value {
+                    FieldValue::Text { text, .. } => text.clone(),
+                    FieldValue::OneOf {
+                        options, chosen, ..
+                    } => format!("{} of {options:?}", options[chosen.unwrap()]),
+                    FieldValue::Switch(on) => on.to_string(),
+                    FieldValue::Fixed(text) => format!("fixed {text}"),
+                    FieldValue::AnyOf(_) => unreachable!("no setting has check boxes"),
+                };
+                let reset = field.reset.as_deref().map(|name| format!(" ({name})"));
+                format!("{}: {value}{}", field.label, reset.unwrap_or_default())
+            });
+            (rows.collect(), form.title.clone(), fields.collect())
+        }
+
+        fn change(&mut self, field: &str, input: FieldInput) -> Result<(), String> {
+            let page = self.page();
+            (self.platform)
+                .form_event(&page, ViewEvent::FieldChanged(field.into(), input))
+                .map_err(|error| error.to_string())
+        }
+    }
+
+    #[test]
+    fn every_kind_of_setting_has_its_control() {
+        let fixture = Fixture::new(
+            "[text]\nsize = 14.5\norder = \"b\"\n[tool]\nwords = [\"a b\", \"c\"]\nparts = [{ x = 1 }]\n",
+        );
+        let (rows, title, fields) = fixture.shown();
+        assert_eq!(rows, ["All Settings", "Workbench", "Text", "Tool"]);
+        assert_eq!(title, "All Settings");
+        assert_eq!(
+            fields,
+            [
+                "Size: 14.5 (Reset to 13)",
+                "Wrap at End: true",
+                "Order: By Size of [\"By Name\", \"By Size\"] (Reset to By Name)",
+                "Count: 4",
+                "Words: 'a b' c (Reset)",
+                "Parts: fixed 1 entry",
+            ]
+        );
+    }
+
+    #[test]
+    fn words_and_sections_choose_the_settings() {
+        let mut fixture = Fixture::new("");
+        let page = fixture.page();
+        (fixture.platform)
+            .view_event(&page, ViewEvent::TreeSelect("tool".into()))
+            .unwrap();
+        assert_eq!(fixture.shown().1, "Tool");
+        assert_eq!(fixture.shown().2.len(), 3);
+        // New words look everywhere, also in the names of the options.
+        let words = FieldInput::Text("by name".into());
+        fixture.change(SEARCH, words).unwrap();
+        let (rows, title, fields) = fixture.shown();
+        assert_eq!(rows, ["All Settings 1", "Text 1"]);
+        assert_eq!(title, "All Settings");
+        assert_eq!(fields.len(), 1);
+        fixture
+            .change(SEARCH, FieldInput::Text("no such words".into()))
+            .unwrap();
+        assert_eq!(fixture.shown().0, Vec::<String>::new());
+    }
+
+    #[test]
+    fn changes_are_written_into_the_users_file() {
+        let mut fixture = Fixture::new("# Mine.\n[text]\n# Big.\nsize = 14 # px\n");
+        let text = |text: &str| FieldInput::Text(text.into());
+        fixture.change("text.size", text(" 15.5 ")).unwrap();
+        fixture.change("text.order", FieldInput::Option(1)).unwrap();
+        fixture
+            .change("text.wrap-at-end", FieldInput::Switch(false))
+            .unwrap();
+        fixture.change("tool.count", text("5")).unwrap();
+        fixture.change("tool.words", text("x 'y z'")).unwrap();
+        assert_eq!(
+            fs::read_to_string(fixture.file()).unwrap(),
+            "# Mine.\n[text]\n# Big.\nsize = 15.5 # px\norder = \"b\"\nwrap-at-end = false\n\n\
+             [tool]\ncount = 5\nwords = [\"x\", \"y z\"]\n"
+        );
+        // This one waits for a restart, and the control shows it already.
+        assert_eq!(fixture.shown().2[3], "Count: 5 (Reset to 4)");
+
+        for (field, input, reason) in [
+            ("text.size", "big", "Type a number"),
+            ("text.size", "0", "too small"),
+            ("tool.count", "1.5", "Type a whole number"),
+            ("tool.words", "'x", "quotation mark"),
+        ] {
+            let refused = fixture.change(field, text(input)).unwrap_err();
+            assert!(refused.contains(reason), "{field}: {refused}");
+        }
+        fixture.change("text.size", FieldInput::Default).unwrap();
+        assert_eq!(fixture.shown().2[0], "Size: 13");
+        let kept = fs::read_to_string(fixture.file()).unwrap();
+        assert!(kept.starts_with("# Mine.\n[text]\n# Big.\norder"), "{kept}");
+    }
 }

@@ -667,19 +667,16 @@ pub(super) fn contribute(
         SettingDefinition::new(
             "rust.debug-adapter",
             "gdb".to_owned(),
-            "Local Rust debug adapter: gdb or codelldb.",
+            "The program that debugs Rust programs.",
         )
-        .user_only()
-        .check(|name| match name.as_str() {
-            "gdb" | "codelldb" => Ok(()),
-            _ => Err("choose gdb or codelldb".into()),
-        }),
+        .one_of([("gdb".into(), "GDB"), ("codelldb".into(), "CodeLLDB")])
+        .user_only(),
     )?;
     let executable = cx.setting(
         SettingDefinition::new(
             "rust.debug-executable",
             String::new(),
-            "Adapter executable override. Empty uses rust-gdb or codelldb from PATH.",
+            "The debugger by its path or its name in PATH. Leave empty for rust-gdb or codelldb.",
         )
         .user_only(),
     )?;

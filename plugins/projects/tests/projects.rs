@@ -3445,7 +3445,7 @@ fn the_dialog_creates_duplicates_renames_edits_and_deletes_configurations() {
     assert_eq!(configurations(&platform).1.title, "New configuration");
     assert_eq!(
         platform.shell_mut().take_field_request(),
-        Some((ViewId::literal(VIEW_CONFIGURATIONS), "name".to_owned()))
+        Some((view(VIEW_CONFIGURATIONS), "name".to_owned()))
     );
     type_into(&mut platform, "b/New configuration/name", "Quick").unwrap();
     assert_eq!(configurations(&platform).1.title, "Quick");

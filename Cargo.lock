@@ -7806,7 +7806,9 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "shlex",
  "similar",
+ "tempfile",
  "toml 0.8.23",
  "url",
 ]

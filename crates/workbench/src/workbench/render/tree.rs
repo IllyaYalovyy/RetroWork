@@ -533,14 +533,15 @@ impl Workbench {
 
     /// Gives the keyboard to the tree named `prefix`, with its first row selected
     /// if none is. A tree without rows does not take it.
-    pub(super) fn enter_tree(&mut self, prefix: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn enter_tree(
+        &mut self,
+        prefix: &str,
+        target: &ViewTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         cx.stop_propagation();
-        let Some(view) = (prefix.strip_prefix("view.")).and_then(|view| ViewId::new(view).ok())
-        else {
-            return;
-        };
-        let target = ViewTarget::View(view);
-        let Some(model) = self.tree_model(&target) else {
+        let Some(model) = self.tree_model(target) else {
             return;
         };
         let (chosen, rows) = (model.selected.clone(), model.into_visible());
@@ -553,7 +554,7 @@ impl Workbench {
         drawn.want(chosen.clone().unwrap_or_else(|| first.clone()));
         if chosen.is_none() {
             self.tree_keeps_keyboard = true;
-            self.view_event(&target, ViewEvent::TreeSelect(first), window, cx);
+            self.view_event(target, ViewEvent::TreeSelect(first), window, cx);
         }
         cx.notify();
     }
@@ -577,6 +578,7 @@ impl Workbench {
     pub(super) fn enter_awaited_tree(
         &mut self,
         prefix: &str,
+        target: &ViewTarget,
         busy: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -588,9 +590,11 @@ impl Workbench {
         if field.is_none_or(|field| !field.is_focused(window)) {
             return;
         }
-        let (workbench, prefix) = (cx.weak_entity(), prefix.to_owned());
+        let (workbench, prefix, target) = (cx.weak_entity(), prefix.to_owned(), target.clone());
         window.defer(cx, move |window, cx| {
-            let _ = workbench.update(cx, |this, cx| this.enter_tree(&prefix, window, cx));
+            let _ = workbench.update(cx, |this, cx| {
+                this.enter_tree(&prefix, &target, window, cx);
+            });
         });
     }
 

@@ -223,6 +223,7 @@ the headless driver advances its clock by the tooltip delay. Ids:
 | `view.<view>.node.<node>` | tree node; value `expanded`, `collapsed` or `leaf` |
 | `view.<view>.field.<field>`, `….problem` | field of a form or above a list, valued with its text, choice, or `on` or `off`; a covered text is `hidden`; why its last value was refused |
 | `view.<view>.field.<field>.<n>` | option of such a field: a row of its open list, or a check box |
+| `view.<view>.field.<field>.reset` | button that gives a field its default |
 | `view.<view>.form.title`, `….form.problem` | what a form is about, and what went wrong with it |
 | `view.<view>.summary`, `….problem` | text behind the fields above a list: what it shows, or why the fields make no sense |
 | `view.<view>.button.<action>` | button beside the title of a form, behind the fields above a list or below a tree |

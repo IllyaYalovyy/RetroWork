@@ -53,6 +53,18 @@ pub enum ViewTarget {
     Document(DocumentId),
 }
 
+impl From<ViewId> for ViewTarget {
+    fn from(view: ViewId) -> Self {
+        Self::View(view)
+    }
+}
+
+impl From<DocumentId> for ViewTarget {
+    fn from(document: DocumentId) -> Self {
+        Self::Document(document)
+    }
+}
+
 /// Collects modules and the state store, then builds a [`Platform`].
 #[derive(Default)]
 pub struct PlatformBuilder {

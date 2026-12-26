@@ -38,6 +38,7 @@ use std::{
     fmt,
     fs::{self, OpenOptions},
     io::{self, Read as _, Write as _},
+    ops::Range,
     os::unix::fs::OpenOptionsExt as _,
     path::{Component, Path, PathBuf},
     rc::Rc,
@@ -94,6 +95,7 @@ pub struct SettingDefinition<T> {
     key: String,
     default: T,
     description: String,
+    options: Vec<(T, &'static str)>,
     restart_required: bool,
     user_only: bool,
     check: Option<Check<T>>,
@@ -110,10 +112,18 @@ impl<T> SettingDefinition<T> {
             key: key.to_owned(),
             default,
             description: description.to_owned(),
+            options: Vec::new(),
             restart_required: false,
             user_only: false,
             check: None,
         }
+    }
+
+    /// Lets the user choose among these values, each with a name for people.
+    /// Any other value is refused.
+    pub fn one_of(mut self, options: impl IntoIterator<Item = (T, &'static str)>) -> Self {
+        self.options = options.into_iter().collect();
+        self
     }
 
     /// The setting is read only at start-up, so a change takes effect after
@@ -164,26 +174,31 @@ impl<T: Clone + DeserializeOwned> Setting<T> {
 }
 
 /// One registered setting as people see it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SettingEntry {
     /// The setting's name, as written in the settings files.
     pub key: String,
     /// The module that registered it.
     pub owner: ModuleId,
-    /// What the setting does, for the settings view.
+    /// What the setting does.
     pub description: String,
-    /// The default, as it would be written in TOML.
-    pub default: String,
-    /// The value in effect, as it would be written in TOML.
-    pub value: String,
+    /// The values to choose from with their names. Without any, every value of the
+    /// right type may do.
+    pub options: Vec<(toml::Value, String)>,
+    /// The value without a settings file.
+    pub default: toml::Value,
+    /// The value in effect.
+    pub value: toml::Value,
     /// Which file the value in effect came from.
     pub source: SettingSource,
+    /// Whether the user's settings file has a value.
+    pub set_by_user: bool,
     /// Whether a change takes effect only after a restart.
     pub restart_required: bool,
     /// Whether only the user's settings file may set it, not a project's.
     pub user_only: bool,
     /// A value read after start-up that takes effect after a restart.
-    pub pending: Option<String>,
+    pub pending: Option<toml::Value>,
 }
 
 /// Why a settings file was not applied.
@@ -211,7 +226,10 @@ type Validate = Rc<dyn Fn(&toml::Value) -> Result<(), String>>;
 /// What the platform keeps of a registered setting.
 struct Definition {
     owner: ModuleId,
+    /// Counts the registrations.
+    place: usize,
     description: String,
+    options: Vec<(toml::Value, String)>,
     default: toml::Value,
     restart_required: bool,
     user_only: bool,
@@ -229,6 +247,8 @@ struct Layer {
 #[derive(Default)]
 struct Inner {
     definitions: BTreeMap<String, Definition>,
+    /// How many settings were registered so far.
+    registered: usize,
     user: Layer,
     project: Layer,
     /// Set at start-up: the values of settings that need a restart.
@@ -251,6 +271,23 @@ impl Inner {
             SettingSource::User => Some(&mut self.user),
             SettingSource::Project => Some(&mut self.project),
         }
+    }
+
+    /// The settings in the order in which the modules registered them, those of a
+    /// section together.
+    fn in_order(&self) -> Vec<(&String, &Definition)> {
+        let section = |key: &String| key.split('.').next().unwrap_or_default().to_owned();
+        let mut settings: Vec<_> = self.definitions.iter().collect();
+        settings.sort_by_key(|(_, definition)| definition.place);
+        let mut sections = Vec::new();
+        for (key, _) in &settings {
+            let section = section(key);
+            if !sections.contains(&section) {
+                sections.push(section);
+            }
+        }
+        settings.sort_by_key(|(key, _)| sections.iter().position(|it| *it == section(key)));
+        settings
     }
 
     /// The newest valid value of `key` and its source, ignoring restarts.
@@ -371,6 +408,7 @@ impl Settings {
             key,
             default,
             description,
+            options,
             restart_required,
             user_only,
             check,
@@ -382,20 +420,32 @@ impl Settings {
         if description.trim().is_empty() {
             return Err(format!("setting `{key}` has no description"));
         }
-        let default_value = toml::Value::try_from(&default)
-            .map_err(|error| format!("default of setting `{key}` is not a TOML value: {error}"))?;
+        let in_toml = |what: &str, value: &T| {
+            toml::Value::try_from(value)
+                .map_err(|error| format!("{what} of setting `{key}` is not a TOML value: {error}"))
+        };
+        let default_value = in_toml("default", &default)?;
+        let options = (options.iter())
+            .map(|(value, name)| Ok((in_toml("an option", value)?, (*name).to_owned())))
+            .collect::<Result<Vec<_>, String>>()?;
+        let offered = options.clone();
         let validate: Validate = Rc::new(move |value: &toml::Value| {
             let typed: T = value
                 .clone()
                 .try_into()
                 .map_err(|error: toml::de::Error| error.message().to_owned())?;
+            if !offered.is_empty() && offered.iter().all(|(option, _)| option != value) {
+                return Err(format!("must be one of {}", listed(&offered)));
+            }
             check.as_ref().map_or(Ok(()), |check| check(&typed))
         });
         validate(&default_value)
             .map_err(|reason| format!("default of setting `{key}` is refused: {reason}"))?;
-        let stored = Definition {
+        let mut stored = Definition {
             owner: owner.clone(),
+            place: 0,
             description,
+            options,
             default: default_value,
             restart_required,
             // Values are fixed at start-up, before a project file is read.
@@ -405,11 +455,10 @@ impl Settings {
         let settings = Rc::clone(self);
         let staged_key = key.clone();
         let commit = move || {
-            settings
-                .inner
-                .borrow_mut()
-                .definitions
-                .insert(staged_key, stored);
+            let mut inner = settings.inner.borrow_mut();
+            stored.place = inner.registered;
+            inner.registered += 1;
+            inner.definitions.insert(staged_key, stored);
         };
         let handle = Setting {
             key: key.as_str().into(),
@@ -503,12 +552,11 @@ impl Settings {
         self.inner.borrow().revision
     }
 
-    /// Every registered setting in key order, with its value in effect.
+    /// Every setting with its value in effect. Sections, and the settings in each,
+    /// come in the order in which modules registered them.
     pub fn entries(&self) -> Vec<SettingEntry> {
         let inner = self.inner.borrow();
-        inner
-            .definitions
-            .iter()
+        (inner.in_order().into_iter())
             .map(|(key, definition)| {
                 let (value, source) = inner
                     .effective(key)
@@ -516,15 +564,16 @@ impl Settings {
                 let pending = inner
                     .current(key)
                     .map(|(current, _)| current)
-                    .filter(|current| *current != value)
-                    .map(|current| current.to_string());
+                    .filter(|current| *current != value);
                 SettingEntry {
                     key: key.clone(),
                     owner: definition.owner.clone(),
                     description: definition.description.clone(),
-                    default: definition.default.to_string(),
-                    value: value.to_string(),
+                    options: definition.options.clone(),
+                    default: definition.default.clone(),
+                    value,
                     source,
+                    set_by_user: inner.user.values.contains_key(key),
                     restart_required: definition.restart_required,
                     user_only: definition.user_only,
                     pending,
@@ -566,6 +615,14 @@ impl Settings {
         Ok(file)
     }
 
+    /// Says why `value` cannot be the value of `key`, if it cannot.
+    pub fn check(&self, key: &str, value: &toml::Value) -> Result<(), String> {
+        let validate = (self.inner.borrow().definitions.get(key))
+            .map(|definition| Rc::clone(&definition.validate))
+            .ok_or_else(|| format!("unknown setting `{key}`"))?;
+        validate(value)
+    }
+
     /// Writes `value` for `key` into the user settings file, which then
     /// applies as after any other edit of the file. The rest of the file,
     /// comments included, stays as it is. Fails with the reason when the value
@@ -578,40 +635,39 @@ impl Settings {
         shell: &mut Shell,
     ) -> Result<(), String> {
         let written = toml::Value::try_from(value).map_err(|error| error.to_string())?;
-        let validate = (self.inner.borrow().definitions.get(key))
-            .map(|definition| Rc::clone(&definition.validate))
-            .ok_or_else(|| format!("unknown setting `{key}`"))?;
-        validate(&written)?;
+        self.check(key, &written)?;
+        self.rewrite_user(shell, |text| with_value(text, key, &written))
+    }
+
+    /// Takes the value of `key` out of the user settings file, so that the
+    /// setting has its default again. The rest of the file stays as it is.
+    pub fn reset_user(&self, key: &str, shell: &mut Shell) -> Result<(), String> {
+        self.rewrite_user(shell, |text| without_value(text, key))
+    }
+
+    /// Changes the text of the user settings file and applies it. Refuses to
+    /// write a file that could not be applied.
+    fn rewrite_user(
+        &self,
+        shell: &mut Shell,
+        change: impl FnOnce(&str) -> Result<String, String>,
+    ) -> Result<(), String> {
         let path = self.create_file(SettingSource::User, shell)?;
         let describe =
             |reason: &dyn fmt::Display| format!("cannot change {}: {reason}", path.display());
         let mut file =
             DocumentFile::open(&path, MAX_SETTINGS_BYTES).map_err(|error| describe(&error))?;
-        let mut document: toml_edit::DocumentMut = (file.text().parse())
-            .map_err(|error: toml_edit::TomlError| describe(&error.message()))?;
-        let (section, name) = key.split_once('.').expect("keys are checked");
-        let changed = match document.get_mut(section) {
-            Some(table) => {
-                let value: toml_edit::Value = (written.to_string().parse())
-                    .map_err(|error: toml_edit::TomlError| describe(&error.message()))?;
-                (table.as_table_like_mut())
-                    .ok_or_else(|| describe(&format!("`{section}` is not a section")))?
-                    .insert(name, toml_edit::Item::Value(value));
-                document.to_string()
-            }
-            // Below the comments that a new file starts with.
-            None => {
-                let text = file.text();
-                format!(
-                    "{}
-
-[{section}]
-{name} = {written}
-",
-                    text.trim_end()
-                )
-            }
-        };
+        let changed = change(&file.text()).map_err(|reason| describe(&reason))?;
+        let table = toml::from_str(&changed)
+            .map_err(|error: toml::de::Error| describe(&error.message()))?;
+        let checked = (self.inner.borrow()).validate(&path, SettingSource::User, table);
+        if let Err(problems) = checked {
+            let first = problems.first().map(ToString::to_string);
+            return Err(format!(
+                "Correct the settings file first: {}",
+                first.unwrap_or_default()
+            ));
+        }
         file.save(changed.into())
             .map_err(|error| describe(&error))?;
         self.reload(shell);
@@ -636,7 +692,7 @@ impl Settings {
         );
         let inner = self.inner.borrow();
         let mut section = "";
-        for (key, definition) in &inner.definitions {
+        for (key, definition) in inner.in_order() {
             if definition.user_only && source == SettingSource::Project {
                 continue;
             }
@@ -647,6 +703,9 @@ impl Settings {
             }
             for line in definition.description.lines() {
                 text.push_str(&format!("# {line}\n"));
+            }
+            if !definition.options.is_empty() {
+                text.push_str(&format!("# One of {}.\n", listed(&definition.options)));
             }
             if definition.restart_required {
                 text.push_str("# Takes effect after a restart.\n");
@@ -754,6 +813,66 @@ impl Settings {
             );
         }
     }
+}
+
+/// The values of `options` as they are written in a settings file.
+fn listed(options: &[(toml::Value, String)]) -> String {
+    let values: Vec<_> = options.iter().map(|(value, _)| value.to_string()).collect();
+    values.join(", ")
+}
+
+/// The place of a value in a settings file, and of its name before it. There is
+/// none for a value that is a table of its own.
+fn place_of(
+    document: &toml_edit::Document<&str>,
+    (section, name): (&str, &str),
+) -> Option<(Range<usize>, Range<usize>)> {
+    let (name, value) = (document.get(section)?.as_table_like()?).get_key_value(name)?;
+    Some((name.span()?, value.as_value()?.span()?))
+}
+
+/// The settings file `text` with `value` for `key`, and everything else as it is.
+fn with_value(text: &str, key: &str, value: &toml::Value) -> Result<String, String> {
+    let message = |error: toml_edit::TomlError| error.message().to_owned();
+    let (section, name) = key.split_once('.').expect("keys are checked");
+    let document = toml_edit::Document::parse(text).map_err(message)?;
+    if let Some((_, place)) = place_of(&document, (section, name)) {
+        let (before, after) = (&text[..place.start], &text[place.end..]);
+        return Ok(format!("{before}{value}{after}"));
+    }
+    let mut document = document.into_mut();
+    let Some(table) = document.get_mut(section) else {
+        // Below the comments that a new file starts with.
+        let text = text.trim_end();
+        return Ok(format!("{text}\n\n[{section}]\n{name} = {value}\n"));
+    };
+    let value: toml_edit::Value = value.to_string().parse().map_err(message)?;
+    (table.as_table_like_mut())
+        .ok_or_else(|| format!("`{section}` is not a section"))?
+        .insert(name, toml_edit::Item::Value(value));
+    Ok(document.to_string())
+}
+
+/// The settings file `text` without a value for `key`. Of comments, only one in
+/// the same line goes with it.
+fn without_value(text: &str, key: &str) -> Result<String, String> {
+    let (section, name) = key.split_once('.').expect("keys are checked");
+    let document = toml_edit::Document::parse(text)
+        .map_err(|error: toml_edit::TomlError| error.message().to_owned())?;
+    if let Some((named, value)) = place_of(&document, (section, name)) {
+        let start = text[..named.start].rfind('\n').map_or(0, |at| at + 1);
+        let end = (text[value.end..].find('\n')).map_or(text.len(), |at| value.end + at + 1);
+        let before = text[start..named.start].trim();
+        // Anything else before it is another value of a table in one line.
+        if before.is_empty() || before == format!("{section}.") {
+            return Ok(format!("{}{}", &text[..start], &text[end..]));
+        }
+    }
+    let mut document = document.into_mut();
+    if let Some(table) = (document.get_mut(section)).and_then(|table| table.as_table_like_mut()) {
+        table.remove(name);
+    }
+    Ok(document.to_string())
 }
 
 impl ModuleResource for Settings {

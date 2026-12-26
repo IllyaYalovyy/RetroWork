@@ -565,7 +565,8 @@ impl Workbench {
         self.run_or_explain(&action.command, action.args.as_ref(), window, cx);
     }
 
-    /// Runs `command`, or says in the status bar why it cannot run now. A key
+    /// Runs `command`, or says in the status bar why it cannot run now. What the
+    /// user typed in a form reaches its view first. A key
     /// or button is easily used at the wrong moment. That deserves a word about
     /// the reason, but not an error in Output.
     fn run_or_explain(
@@ -575,6 +576,7 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.send_all_texts(window, cx);
         // Nothing can run while the application shuts down, but Exit can end
         // the wait for that.
         if self.shutdown.is_none()
@@ -782,7 +784,12 @@ impl Workbench {
     pub(crate) fn after_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.apply_theme(Some(window), cx);
         self.keymap.reload(&self.platform, cx);
-        if let Some((view, field)) = self.platform.shell_mut().take_field_request() {
+        // The keyboard goes to a document that comes to the front, and to a field of
+        // that only then.
+        let mut entered = self.platform.shell_mut().take_field_request();
+        if let Some((view, field)) =
+            entered.take_if(|(view, _)| matches!(view, ViewTarget::View(_)))
+        {
             self.enter_form_field(view, field, window, cx);
         }
         if self.dialog_open {
@@ -942,6 +949,9 @@ impl Workbench {
                 }
             }
             None => {}
+        }
+        if let Some((document, field)) = entered {
+            self.enter_form_field(document, field, window, cx);
         }
         if let Some(confirmation) = self.platform.shell_mut().take_confirmation() {
             self.ask(confirmation, window, cx);

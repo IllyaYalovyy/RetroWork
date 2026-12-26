@@ -83,11 +83,13 @@ impl ThemeChoice {
 /// Registers [`THEME_SETTING`], provides the handle that reads it, and adds
 /// View > Theme, which changes it.
 pub(crate) fn contribute(cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
-    let setting = Rc::new(cx.setting(SettingDefinition::new(
+    let themes = ThemeChoice::ALL.map(|theme| (theme, theme.label()));
+    let theme = SettingDefinition::new(
         THEME_SETTING,
         ThemeChoice::default(),
-        "Colour theme: \"light\", \"dark\", or \"system\" to follow the desktop.",
-    ))?);
+        "The colours of the window: light, dark, or those of the desktop.",
+    );
+    let setting = Rc::new(cx.setting(theme.one_of(themes))?);
     let settings = cx.require_service::<Settings>()?;
     let current = Rc::clone(&setting);
     let command = CommandId::literal(COMMAND_THEME);

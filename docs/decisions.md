@@ -682,12 +682,16 @@ defaults, and the Settings document shows them.
   is deserialized into the setting's Rust type with `toml::Value::try_into`, so
   type errors carry `serde`'s reason. No schema library was added: the Rust
   type and an optional check closure are the schema.
-- **Writing: none, so no `toml_edit`.** Values are changed by editing the
-  file in the editor, which keeps whatever people wrote. The only write is
-  creating a missing file once, with `create_new`, containing comments that
-  describe every setting; an existing file is never rewritten. If a later
-  feature writes values, it must use `toml_edit` 0.25, as the configurations
-  dialog does.
+- **Writing: `toml_edit` 0.25 for the places.** The Settings page and commands
+  change one value of the user's file. `toml_edit` tells where the value stands,
+  and only these bytes change, so comments and layout stay. The project's file is
+  shared, and is changed only in the editor. A missing file is created with
+  comments that describe every setting.
+- **The page: the form of the workbench.** The component library has a settings
+  layout, whose search field and values cannot be reached from outside. Its
+  controls are the same as those of the form that build and run configurations use,
+  which also reports refused values, so the page is an ordinary view with that
+  form.
 - **Live reload: `notify` 8.2.** Already used by the Editor and File Finder;
   the platform now depends on it too. The folders holding the files are
   watched non-recursively, which also sees atomic replacement. Events are

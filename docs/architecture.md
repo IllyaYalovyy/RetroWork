@@ -2226,18 +2226,16 @@ Settings that need a restart keep the value they had when the files were first
 read; a later value is reported as pending.
 
 The Settings document (`workbench.settings`, File > Settings…, Ctrl+,)
-belongs to the workbench module. It draws GPUI Kit's `setting::Settings`
-layout with one group per module; the layout's own search field filters by
-key, description, value, source and module. Its buttons create a missing file
-with every applicable setting described in comments (a new file only, never a
-rewrite) and open it as an Editor `projects.source` document, so values are
-changed by editing the file. `Settings::set_user` is the one other way: it
-writes one value, for a command such as View > Theme, keeps the rest of the file
-with its comments, refuses a file with a mistake, and applies the file as after
-any other edit.
-The layout does not expose its search field, so the automation probe for it
-covers the sidebar header that holds the field; the field's text is not
-reported.
+belongs to the workbench module. It is a provider like any other: a
+`ViewContent::TreeForm` whose list has the sections of the settings files, with a
+field above it that finds settings. `Settings::entries` tells it the type, the
+options and the state of each setting, and from these it chooses the control. A
+changed value goes to `Settings::set_user`, Reset to `Settings::reset_user`.
+Both change only the place of that value in the user's file, by the spans that
+`toml_edit` reports, check the new text like a file that is read, write it, and
+apply it as after any other edit. Commands such as View > Theme use the same way.
+The buttons of the page create a missing file with every applicable setting
+described in comments and open it as an Editor `projects.source` document.
 
 ## Command keymap
 

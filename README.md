@@ -195,8 +195,8 @@ macros, mutable bindings, lifetimes and unsafe operations in both themes. What a
 format string inserts, such as `{name}`, stands out from the text around it, so a
 placeholder that is not recognized is easy to see. Tree-sitter supplies syntax
 colors while analysis is pending or unavailable.
-In **File > Settings**, open the user or project settings file and set
-`editor.semantic-highlighting = false` to use syntax colors alone. The editor
+Switch off **Semantic Highlighting** in **File > Settings** to use syntax colors
+alone. The editor
 status line reports when semantic highlighting reaches its file or token limit.
 
 The other files of a project have syntax colors too: TOML (also `Cargo.lock`),
@@ -863,19 +863,25 @@ outside closes a menu without running anything. Run keeps running the target
 of the active run configuration when one is chosen. Log tables have no context
 menu.
 
-File > Settings… (`Ctrl+Alt+P`) lists every setting with its value in effect,
-where it came from (default, user file or project file) and what it does; type
-in its search field to filter. *Open User Settings File* and *Open Project
-Settings File* open the files in the editor, creating them with every setting
+**File > Settings…** (`Ctrl+,`) shows every setting with a control that changes
+it. Type words into the field at the top left to find a setting by its name or
+its explanation, or choose a section below it. A choice applies at once; a text
+applies when you press Enter or leave its field, and Escape takes back what you
+typed. The button behind a value that you changed gives the setting its default
+again.
+
+The values are kept in a settings file, which you can also edit by hand:
+*Open Settings File* opens it in the editor, and creates it with every setting
 described in comments. Settings are TOML: `result-limit = 50` inside
-`[file-finder]` sets `file-finder.result-limit`. The project's
-`.retrowork/settings.toml` overrides the user file
-(`$XDG_CONFIG_HOME/retrowork-demo/settings.toml`, or the file given with
-`--settings`), which overrides the defaults; with several projects open, the
-active one's file applies. Saved changes apply at once. A file with an unknown
-key or an invalid value is not applied; the Output and the Settings document
+`[file-finder]` sets `file-finder.result-limit`. A project can have a settings
+file, too, `.retrowork/settings.toml`, for everyone who works on it. Its values
+come before yours, and the page only shows them. With several projects open, the
+active one's file applies. Your own file is
+`$XDG_CONFIG_HOME/retrowork-demo/settings.toml`, or the one given with
+`--settings`. Saved changes apply at once. A file with an unknown
+key or an invalid value is not applied; the Output and the Settings page
 name the file, key and reason, and the last valid values stay. Settings that
-are read only at start-up say so and can be set only in the user file, because
+are read only at start-up say so and can be set only in your own file, because
 they are read before any project opens. Settings files are shared configuration:
 keep secrets and machine-local values out of them.
 

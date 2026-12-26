@@ -70,8 +70,8 @@ impl EditorSettings {
         let spaces = SettingDefinition::new(
             "editor.insert-spaces",
             true,
-            "Indent with spaces; false indents with tab characters. An \
-             .editorconfig or rustfmt.toml value for the file takes precedence.",
+            "Indent with spaces, not with tab characters. An .editorconfig or \
+             rustfmt.toml value for the file takes precedence.",
         );
         let wrap = SettingDefinition::new(
             "editor.soft-wrap",

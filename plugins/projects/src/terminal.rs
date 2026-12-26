@@ -26,7 +26,8 @@ pub(super) fn contribute(
         SettingDefinition::new(
             "terminal.executable",
             String::new(),
-            "External terminal executable. Leave empty to discover a launcher.",
+            "The program that Open in External Terminal starts. Leave empty for the first \
+             one that is installed.",
         )
         .user_only(),
     )?;
@@ -34,7 +35,8 @@ pub(super) fn contribute(
         SettingDefinition::new(
             "terminal.arguments",
             Vec::<String>::new(),
-            "Launcher arguments before the shell command. Use {directory} as a separate argument for the directory.",
+            "The arguments of that program, before the command of the shell. The argument \
+             {directory} stands for the folder.",
         )
         .user_only(),
     )?;

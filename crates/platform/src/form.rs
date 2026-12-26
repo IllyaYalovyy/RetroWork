@@ -74,6 +74,9 @@ pub struct FormField {
     pub detail: Option<String>,
     /// The value and the way it is changed.
     pub value: FieldValue,
+    /// Names a button behind the control that gives the field its default, such as
+    /// `Reset to 4`. A field that has its default needs none.
+    pub reset: Option<String>,
 }
 
 impl FormField {
@@ -85,12 +88,19 @@ impl FormField {
             icon: None,
             detail: None,
             value,
+            reset: None,
         }
     }
 
     /// Shows the icon `name` where there is no room for the label.
     pub fn with_icon(mut self, name: &'static str) -> Self {
         self.icon = Some(name);
+        self
+    }
+
+    /// Offers to give the field its default with a button of this name.
+    pub fn with_reset(mut self, name: impl Into<String>) -> Self {
+        self.reset = Some(name.into());
         self
     }
 
@@ -127,6 +137,8 @@ pub enum FieldValue {
     AnyOf(Vec<(String, bool)>),
     /// On or off.
     Switch(bool),
+    /// A text that cannot be changed here.
+    Fixed(String),
 }
 
 impl FieldValue {
@@ -150,4 +162,6 @@ pub enum FieldInput {
     Option(usize),
     /// On or off.
     Switch(bool),
+    /// The default of the field.
+    Default,
 }
