@@ -406,9 +406,9 @@ click on the icon or View > Comments (Ctrl+Alt+Shift+C) opens too.
 | Go to the lines of a comment | Its first line |
 | Settle a comment, or open it again | Ctrl+Alt+Enter on its lines, or the button of its card |
 | See the comments on all files, or the settled ones | The controls above the list |
-| Ask Claude, and get the answer as a reply | Ctrl+Shift+Enter instead of Ctrl+Enter, or the buttons of the card |
-| Have Claude comment on your changes | Review with Claude above the list, while a review is in front |
-| Have Claude comment on code that you choose | Review with Claude… above the list, or Have Assistant Review Code… in the Tools menu, the editor's context menu or that of the project trees |
+| Ask the assistant, and get the answer as a reply | Ctrl+Shift+Enter instead of Ctrl+Enter, or the buttons of the card, such as Ask Claude |
+| Have the assistant comment on your changes | Review with Claude above the list, while a review is in front |
+| Have the assistant comment on code that you choose | Review with Claude… above the list, or Have Assistant Review Code… in the Tools menu, the editor's context menu or that of the project trees |
 | Take the listed comments along as Markdown | Copy Listed Comments in the command palette |
 
 The text of a comment is Markdown. A link such as `[the loop](src/main.rs:12)`
@@ -427,21 +427,71 @@ the folder `comments` of the state directory, one file for each comment, and
 other programs can read them, add some and reply.
 [Format of the comment files](docs/plugins.md#comment-files)
 
-Claude is off until you choose it, in the Suggestions pane or with
-`assistant.provider = "claude"` in the settings. It then answers when you ask. It
-gets the code around the comment, the changes in the review or the code that you
-choose, with the comments on these files. It may read the other files of the
-repository, and cannot change or run anything.
-While it works, the pane tells how far it is, and Stop ends it. The status bar
-tells what an answer is worth at the prices of Anthropic's API. A subscription
-counts it towards your limits instead.
-`assistant.model` chooses the model. Claude is told which comments you resolved or
-answered, so that it does not make them again.
+[The assistant](#choose-an-assistant) answers when you ask. It gets the code around
+the comment, the changes in the review or the code that you choose, with the
+comments on these files. It may read the other files of the repository, and cannot
+change or run anything. While it works, the pane tells how far it is, and Stop
+ends it. It is told which comments you resolved or answered, so that it does not
+make them again.
 
-Hidden files stay closed to Claude, because some, such as `.env`, hold secrets.
-These are all files and folders whose names start with a dot. They are neither read
-nor sent, also when they are among the changes of a review. If Claude needs one,
-list its path from the folder of the project in the settings:
+**Review code, not a change.** The list that opens has the selected lines, the
+file, its module, the folders around it and the whole project. Type to find any
+other file or folder. Each entry tells how much text it has, or about what its
+review is worth with Claude. The assistant gets the files in parts of about 100 KB,
+three at the same time, and makes up to five remarks for each part, or fewer if
+there are many parts. After a failure, such as a used up limit, Ask Again goes on
+with the parts that are left. The result stays above the list until you dismiss it.
+The assistant gets only files with code: not what Git ignores, hidden and generated
+files, dependencies, and files of more than 300 KB. A file without code is reviewed
+if you choose it itself.
+
+Remarks on critical mistakes, which destroy data, open a security hole or make the
+program crash in ordinary use, are red in the editor. In All Files they come
+first. With Code > Let Assistant Comment on Critical Mistakes, the assistant also
+makes such remarks unasked on the functions that you change.
+
+## Choose an assistant
+
+RetroWork works without a language model, and sends nothing anywhere until you
+choose one. An assistant can answer [comments](#comments-on-code), review changes
+and code, propose fields and values, tell what you may have overlooked in a
+function, and write tests. It never changes your files.
+
+Choose one with a click in the Suggestions pane (`Ctrl+Alt+I`), or in **File >
+Settings…**:
+
+| `provider` in `[assistant]` | Who answers | What that needs |
+| --- | --- | --- |
+| `claude` | Claude of Anthropic | The program `claude`, with your login |
+| `codex` | The models of OpenAI | The program `codex`, with your login |
+| `server` | Any model with OpenAI's interface for chats, on your machine or elsewhere | The program `curl`, and the address in `server` |
+
+Claude and Codex use the subscription that you logged in with, so your questions
+count towards its limits. For Claude the panes also tell what the answers are worth
+at the prices of its API.
+
+A server on your machine keeps your code there. The address is that of Ollama
+unless you set another one, such as `http://localhost:1234/v1` for LM Studio. A
+question can have some thousand tokens, and a review many more, but Ollama gives
+its models room for only 4096 on most machines. Start it with a larger
+`OLLAMA_CONTEXT_LENGTH`, such as 32768. The panes say so when a model could not
+read everything. If a server wants a key, `server-key` names the environment
+variable that has it. The key itself does not belong in the settings.
+
+`model` names the model for comments, reviews, tests and functions, `quick-model`
+the one for fields and values. Without them RetroWork takes one that is right for
+most, or the only one of a server. Each can be of another provider:
+
+```toml
+[assistant]
+provider = "claude"
+quick-model = "server:qwen3.5:4b"
+```
+
+**Hidden files stay closed** to every assistant, because some, such as `.env`,
+hold secrets. These are all files and folders whose names start with a dot. They
+are neither read nor sent, also when they are among the changes of a review. If the
+assistant needs one, list its path from the folder of the project:
 
 ```toml
 [assistant]
@@ -449,21 +499,6 @@ hidden-files = [".cargo/config.toml", ".github"]
 ```
 
 A folder stands for the files in it, but not for hidden ones in there.
-
-**Review code, not a change.** The list that opens has the selected lines, the
-file, its module, the folders around it and the whole project. Type to find any
-other file or folder. Each entry tells about what its review is worth. Claude gets
-the files in parts of about 100 KB, three at the same time, and makes up to five
-remarks for each part, or fewer if there are many parts. After a failure, such as
-a used up limit, Ask Again goes on with the parts that are left. The result stays
-above the list until you dismiss it. Claude gets only files with code: not what Git
-ignores, hidden and generated files, dependencies, and files of more than 300 KB. A
-file without code is reviewed if you choose it itself.
-
-Remarks on critical mistakes, which destroy data, open a security hole or make the
-program crash in ordinary use, are red in the editor. In All Files they come
-first. With Code > Let Assistant Comment on Critical Mistakes, Claude also makes
-such remarks unasked on the functions that you change.
 
 ## Switch branches and sync with remotes
 
@@ -1188,11 +1223,10 @@ All this comes from rust-analyzer. `Ctrl+Alt+I` adds the selected entry and
 selects the next one in the list. A new value is selected in the text, so typing
 replaces it. A double click on an entry or Enter does the same.
 
-Claude can do more. It is off until you choose **Use Claude** in the pane, which
-sets `assistant.provider`. RetroWork then runs the program `claude`, which must be
-installed and logged in.
+A model can do more, once you [choose an assistant](#choose-an-assistant) in the
+pane:
 
-- When you leave a Rust function that you changed, Claude reads it and tells what
+- When you leave a Rust function that you changed, it reads that and tells what
   you may have overlooked: a case that is not handled, an error that gets lost, a
   mistake in the logic. A remark is one or two sentences without code. Click its
   place to go there, choose **Make it a comment** to keep it with the lines, or
@@ -1201,21 +1235,20 @@ installed and logged in.
 - It proposes fields for a new struct from its name, its documentation and the
   code around it, and values that fit this code.
 
-Each question sends the function or the struct to Anthropic, with the code around
-it up to 12 KB. One about a function is worth about 2 cents at the public prices,
-one about a struct a tenth of a cent.
-The pane shows how many questions there were and what they are worth.
-`assistant.model` chooses the model for functions, `assistant.quick-model` the one
-for structs.
+Each question sends the function or the struct to the assistant, with the code
+around it up to 12 KB. With Claude, one about a function is worth about 2 cents at
+the public prices, and one about a struct a tenth of a cent. The pane shows how
+many questions there were and what they are worth.
 
-Before Claude calls a mistake critical, it has to try to refute that in a second
+Before the model calls a mistake critical, it has to try to refute that in a second
 look, for which it may read the project. With Code > Let Assistant Comment on
 Critical Mistakes, what still holds then becomes a comment without being asked,
 also while the pane is closed. Everything else stays in the pane. This is off until
 you turn it on.
 
-**Write Tests** (`Ctrl+Alt+W`, or the context menu) has Claude write tests for
-the function at the caret. The *New Tests* panel lists them after they ran: what
+**Write Tests** (`Ctrl+Alt+W`, or the context menu) has
+[the assistant](#choose-an-assistant) write tests for the function at the caret.
+The *New Tests* panel lists them after they ran: what
 each one checks, and whether it passes. Beside the list is its code and, for a
 test that fails, what it printed. Such a test expects something wrong, or it has
 found a mistake in the function. Enter or a double click puts a test into the

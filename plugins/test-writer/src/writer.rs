@@ -377,7 +377,7 @@ impl DocumentObserver for Writer {
     fn documents_changed(&self, shell: &Shell) {
         let is_unasked = |work: &Work| matches!(work.step, Step::Unasked);
         let waits = self.state.borrow().work.as_ref().is_some_and(is_unasked);
-        if waits && self.assistant.name().is_some() {
+        if waits && self.assistant.name(ask::MODEL).is_some() {
             self.ask();
         }
         let rows = match &mut self.state.borrow_mut().work {

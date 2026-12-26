@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use retrowork_assistant::{Assistant, Provider};
+use retrowork_assistant::Assistant;
 use retrowork_comments::Comments;
 use retrowork_platform::{
     CommandContext, CommandError, FocusTarget, MarkdownModel, Shell, TableColumn, TableModel,
@@ -13,13 +13,13 @@ use crate::{
     VIEW_SUGGESTIONS,
     code::Kind,
     needs::{self, Needs, Proposals},
+    overlooked,
     remarks::{self, Open, Outcome, Remarks},
 };
 
 /// What the links of the pane begin with. The others are those of a model, to
 /// files and pages.
 const LINK: &str = "suggestions:";
-const USE_CLAUDE: &str = "use-claude";
 const ASK_AGAIN: &str = "ask-again";
 const CHECK: &str = "check";
 const GO_ON: &str = "go-on";
@@ -35,11 +35,11 @@ const RULE: &str = "\n---\n";
 const LACKS: &str = "\
 This pane tells what the code at the caret still lacks: the fields of a value, the arms of a \
 `match`, and the items of an `impl`.";
-const ABOUT_CLAUDE: &str = "\
-Claude can also tell what you may have overlooked in a function that you changed, and propose \
-fields and values for structs. When you leave such a function while this pane is open, or pause \
-in such a struct, the program `claude` sends it to Anthropic, with the code around it up to \
-12 KB. Before Claude calls a mistake critical, it may read other files of the project.";
+const ABOUT_MODELS: &str = "\
+A model can also tell what you may have overlooked in a function that you changed, and propose \
+fields and values for structs. It gets such a function when you leave it while this pane is open, \
+and such a struct when you pause in it, each with the code around it up to 12 KB. Before it calls \
+a mistake critical, it may read other files of the project.";
 
 /// Shows the suggestions and the remarks, and carries out what the user asks for
 /// there.
@@ -138,11 +138,11 @@ impl Pane {
         let is_listed = needs.is_some_and(|needs| !needs.listed.is_empty());
         let proposals = needs.and_then(|needs| needs.proposals.as_ref());
         if remarks.by.is_none() {
-            let use_claude = link("Use Claude", USE_CLAUDE);
+            let offer = Assistant::offer();
             return match needs {
-                None => format!("{LACKS}\n\n{ABOUT_CLAUDE}\n\n{use_claude}\n"),
+                None => format!("{LACKS}\n\n{ABOUT_MODELS}\n\n{offer}\n"),
                 Some(needs) if matches!(needs.code.kind, Kind::Definition { .. }) => {
-                    format!("\n{ABOUT_CLAUDE}\n\n{use_claude}\n")
+                    format!("\n{ABOUT_MODELS}\n\n{offer}\n")
                 }
                 Some(_) => String::new(),
             };
@@ -164,7 +164,7 @@ impl Pane {
 
     /// What the model does by itself.
     fn explanation(&self, remarks: &remarks::Shown) -> String {
-        let name = self.assistant.name().unwrap_or_default();
+        let name = self.assistant.name(overlooked::MODEL).unwrap_or_default();
         let critical = if remarks.comments {
             let stop = link("Stop that", CRITICAL);
             format!(
@@ -198,8 +198,9 @@ impl Pane {
         let questions = fields.0 + functions.0;
         if questions > 0 {
             let spent = fields.1 + functions.1;
+            let worth = (spent > 0.).then(|| format!(", worth ${spent:.3}"));
             let questions = counted(questions, "question");
-            parts.push(format!("{questions} so far, worth ${spent:.3}"));
+            parts.push(format!("{questions} so far{}", worth.unwrap_or_default()));
         }
         if parts.is_empty() {
             return String::new();
@@ -209,6 +210,9 @@ impl Pane {
 
     /// Does what a link of the pane stands for.
     fn follow(&self, link: &str, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
+        if let Some(chosen) = self.assistant.follow(link, cx.shell) {
+            return chosen.map_err(CommandError::failed);
+        }
         let Some(action) = link.strip_prefix(LINK) else {
             return self.comments.follow_link(link, cx.shell);
         };
@@ -223,7 +227,6 @@ impl Pane {
             Ok(())
         } else {
             match action {
-                USE_CLAUDE => self.assistant.choose(Provider::Claude, cx.shell),
                 CRITICAL => self.remarks.switch_critical(cx.shell),
                 CHECK => self.remarks.check_here(cx.shell),
                 ASK_AGAIN => {

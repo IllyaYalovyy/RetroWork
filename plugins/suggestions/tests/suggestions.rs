@@ -84,7 +84,7 @@ impl Fixture {
         let start = format!("cd {}\n{PROPOSE}", folder.path().display());
         write_script(&path("claude"), &start);
         let settings = format!(
-            "[assistant]\nprogram = {:?}\nprovider = {provider:?}\n",
+            "[assistant]\nclaude-program = {:?}\nprovider = {provider:?}\n",
             path("claude")
         );
         fs::write(path("settings.toml"), settings).unwrap();
@@ -478,7 +478,7 @@ pub fn first(count: u32) -> Order {
     fixture.answer(&[("note", "")]);
     fixture.caret("::new(), count");
     fixture
-        .event(ViewEvent::OpenLink("suggestions:use-claude".into()))
+        .event(ViewEvent::OpenLink("assistant:claude".into()))
         .unwrap();
     fixture.settle("the model answers", |fixture| {
         fixture.pane().2.contains("note: default()")

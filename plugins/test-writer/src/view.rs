@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use retrowork_assistant::Provider;
+use retrowork_assistant::Assistant;
 use retrowork_platform::{
     CommandContext, CommandError, MarkdownModel, Shell, TableColumn, TableModel, TableRow,
     TextLine, Tone, ViewContent, ViewEvent, ViewProvider, markdown_text,
@@ -17,7 +17,6 @@ use crate::{
 const MAX_OUTPUT: usize = 8 * 1024;
 
 /// The links in the text of the view.
-const USE_CLAUDE: &str = "test-writer:use-claude";
 const STOP: &str = "test-writer:stop";
 const AGAIN: &str = "test-writer:again";
 const INSERT: &str = "test-writer:insert";
@@ -45,7 +44,7 @@ impl Work {
     /// What can be done now, as links.
     fn links(&self) -> String {
         match self.step {
-            Step::Unasked => format!("[Use Claude]({USE_CLAUDE})"),
+            Step::Unasked => Assistant::offer(),
             Step::Asked { .. } | Step::Running { .. } => format!("[Stop]({STOP})"),
             Step::Failed(_) => format!("[Try again]({AGAIN})"),
             Step::Done => {
@@ -119,10 +118,10 @@ impl ViewProvider for TestsView {
         let Some(test) = work.tests.get(work.selected) else {
             let text = match &work.step {
                 Step::Unasked => format!(
-                    "Claude can write tests for this function. The program `claude` sends the \
-                     function to Anthropic, with other code of the project that Claude reads to \
-                     see how it is used. The tests run before you see them, where they can \
-                     change nothing. You choose which ones get into your file.\n\n{links}"
+                    "A model can write tests for this function. It gets the function and other \
+                     code of the project that it reads to see how it is used. The tests run \
+                     before you see them, where they can change nothing. You choose which ones \
+                     get into your file.\n\n{links}"
                 ),
                 Step::Failed(problem) => format!("{}\n\n{links}", markdown_text(problem)),
                 _ => links,
@@ -167,7 +166,6 @@ impl ViewProvider for TestsView {
             }
             ViewEvent::RowActivate(row) => writer.insert(&[row], cx.shell),
             ViewEvent::OpenLink(link) => match link.as_str() {
-                USE_CLAUDE => writer.assistant.choose(Provider::Claude, cx.shell),
                 INSERT => writer.insert(&of_work(&|work| vec![work.selected]), cx.shell),
                 INSERT_PASSING => writer.insert(&of_work(&Work::passing), cx.shell),
                 STOP => {
@@ -178,7 +176,7 @@ impl ViewProvider for TestsView {
                     writer.ask();
                     Ok(())
                 }
-                _ => Ok(()),
+                link => writer.assistant.follow(link, cx.shell).unwrap_or(Ok(())),
             },
             _ => Ok(()),
         };

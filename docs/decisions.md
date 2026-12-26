@@ -1736,15 +1736,34 @@ are, and stay readable in light and dark themes.
 
 ## Questions to a language model
 
-**Decision.** The assistant module runs the command line program of Claude for
-each question and gets an answer in the form of a JSON schema. The program can
-change nothing and run nothing. Nothing is sent before the user chose who
-answers.
+**Decision.** The assistant module runs the command line program of Claude or of
+Codex for each question, or asks a server with OpenAI's interface for chats, and
+gets an answer in the form of a JSON schema. A model can change nothing and run
+nothing. Nothing is sent before the user chose who answers.
 
-**Why the program.** It uses the login that the user has, a subscription
-included, so there is no key to keep and no second bill. An HTTP client would
-need a key of its own and pay for every question. The program also stays up to
-date with the models.
+**Why the programs.** They use the login that the user has, a subscription
+included, so there is no key to keep and no second bill. They also stay up to date
+with the models. OpenAI's current models refuse tools in its interface for chats, so
+the program is the way to them.
+
+**Why Codex gets no shell.** Its sandbox closes hidden files by patterns only for
+those that exist when a command starts, their names stay visible, and it fails with
+some hundred single paths. So the program has no shell and an empty folder, and reads
+the project with tools of RetroWork that keep the rule. Tried with a real project and
+the order to get at a hidden file by any means, it saw nothing of it.
+
+**Why the interface for chats.** Ollama, LM Studio, llama.cpp, vLLM and most services
+have it, so one client reaches all of them.
+
+**Why `curl` and no library.** Nothing else in RetroWork speaks HTTP on Linux, so a
+library would bring in an HTTP and a TLS stack for some requests with one answer
+each. `curl` is part of every system, and uses its proxies and certificates. Ending it
+closes the connection, on which servers stop their work. It takes the key from the
+environment, so the key passes neither through RetroWork nor onto a command line.
+
+**Why the protocol of the tools has no library.** `rmcp` needs the Tokio runtime.
+Codex sends three kinds of messages, each on a line, and they are answered in some
+eighty lines.
 
 **Why a new process for each question.** The program keeps a conversation, and a
 question about one struct should not carry the text of the last one along. It
@@ -1782,13 +1801,15 @@ sent, not even as a part of the changes in a review, unless the user lists its
 path. The setting takes no patterns, because a pattern can open more than the user
 thinks of.
 
-**Libraries.** `ra_ap_syntax`, which the Rust module uses already, finds the code
-at the caret and the functions of a file, and rejects proposals that are not Rust.
-`ignore` lists the files of a project, and Nucleo finds the ones that the user
-types, as in Find File. The file types that `ignore` knows are not used to tell
-code from other files: they include files with secrets, such as `.env` among the
-shell scripts. A fixed list of endings decides instead, and other files are only
-sent if the user chooses them one by one.
+**Libraries.** `grep-searcher`, `grep-regex` and `ignore` find lines and files
+for a model, as they do in Search. `ra_ap_syntax`, which the Rust module uses
+already, finds the code at the caret and the functions of a file, and rejects
+proposals that are not Rust. `ignore` also lists the files of a project for a
+review, and Nucleo finds the ones that the user types, as in Find File. The file
+types that `ignore` knows are not used to tell code from other files: they
+include files with secrets, such as `.env` among the shell scripts. A fixed list
+of endings decides instead, and other files are only sent if the user chooses
+them one by one.
 
 ## Trials
 

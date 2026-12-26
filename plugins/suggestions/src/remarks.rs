@@ -32,6 +32,7 @@ use crate::{
     code::lines_around,
     edited,
     functions::{Function, Key, functions},
+    needs::{LATE, LIMIT},
     overlooked::{self, Claimed, MODEL, Remark},
 };
 
@@ -42,9 +43,6 @@ const LEFT: Duration = Duration::from_secs(2);
 /// How long a file stays as it was saved before its functions count as done,
 /// although the caret is still there.
 const DONE: Duration = Duration::from_secs(5);
-/// How long an answer may take, and one for which a model reads files.
-const LIMIT: Duration = Duration::from_secs(60);
-const CHECK_LIMIT: Duration = Duration::from_secs(180);
 /// How long no function is asked about after a question had no answer, unless
 /// the user wants it.
 const PAUSE: Duration = Duration::from_secs(300);
@@ -411,19 +409,12 @@ impl State {
 
     /// Stops waiting for answers that take too long.
     fn give_up(&mut self) {
-        let is_late = |asked: &mut Asked| {
-            let limit = if asked.claim.is_some() {
-                CHECK_LIMIT
-            } else {
-                LIMIT
-            };
-            asked.since.elapsed() >= limit
-        };
+        let is_late = |asked: &mut Asked| asked.since.elapsed() >= LIMIT;
         let late: Vec<_> = self.asked.extract_if(.., is_late).collect();
         for Asked { reading, claim, .. } in late {
             match claim {
                 Some(claim) => self.add(0, &reading, unchecked(claim)),
-                None => self.fail(&reading, "There was no answer in a minute".into()),
+                None => self.fail(&reading, LATE.into()),
             }
         }
     }
@@ -470,7 +461,7 @@ impl Remarks {
 
     /// Why critical mistakes cannot be looked for.
     pub(crate) fn can_look(&self) -> Result<(), String> {
-        match self.assistant.name() {
+        match self.assistant.name(MODEL) {
             Some(_) => Ok(()),
             None => Err("Choose an assistant in the settings first".into()),
         }
@@ -572,7 +563,7 @@ impl Remarks {
 
     /// Whether changed functions are asked about.
     fn is_on(&self, shell: &Shell) -> bool {
-        self.assistant.name().is_some()
+        self.assistant.name(MODEL).is_some()
             && (shell.is_view_shown(VIEW_SUGGESTIONS) || self.comments_on_critical())
     }
 
@@ -760,8 +751,7 @@ impl Remarks {
                 remarks.answered(number, answer, cx.shell);
             }
         })?;
-        self.alarm
-            .set(if claim.is_some() { CHECK_LIMIT } else { LIMIT });
+        self.alarm.set(LIMIT);
         state.questions += 1;
         state.asked.push(Asked {
             number,
@@ -827,7 +817,7 @@ impl Remarks {
         let (start, row) = reading.rows(&remark.line);
         let row = row.unwrap_or(start);
         if self.comments_on_critical() && self.comment(path, row, &remark, shell).is_ok() {
-            let by = self.assistant.name().unwrap_or_default();
+            let by = self.assistant.name(MODEL).unwrap_or_default();
             let file = path.file_name().unwrap_or_default().to_string_lossy();
             let line = row + 1;
             shell.set_failure(format!(
@@ -844,7 +834,7 @@ impl DocumentObserver for Remarks {
     fn documents_changed(&self, shell: &Shell) {
         let mut state = self.state.borrow_mut();
         let state = &mut *state;
-        if self.assistant.name().is_none() {
+        if self.assistant.name(MODEL).is_none() {
             state.asked.clear();
         }
         state.give_up();

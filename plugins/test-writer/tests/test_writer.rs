@@ -164,7 +164,8 @@ impl Fixture {
             folder.path().display()
         );
         write_script(&program, &answer);
-        let settings = format!("[assistant]\nprogram = {program:?}\nprovider = {provider:?}\n");
+        let settings =
+            format!("[assistant]\nclaude-program = {program:?}\nprovider = {provider:?}\n");
         fs::write(folder.path().join("settings.toml"), settings).unwrap();
         let mut platform = Platform::builder()
             .user_settings(folder.path().join("settings.toml"))

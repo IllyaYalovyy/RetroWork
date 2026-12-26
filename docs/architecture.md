@@ -1490,23 +1490,43 @@ colour of errors until they are settled, and their files come first.
 
 A comment can have up to 500 lines, and its file up to 4 MiB.
 
-## Suggestions while writing
+## The assistant
 
 `plugins/assistant` is the only module that talks to a language model. Another
-module describes a kind of question as a `Topic`: what the model is to do and the
-JSON schema of the answer. `Assistant::listen` starts a model that waits for one
-question, and `Listener::ask` asks it. Dropping the listener withdraws the
-question. The answer arrives on the thread of the window, through the inbox of the
-module that asked, which can use its own services then. The settings of the
-module apply to the user only, so a project cannot choose who gets the code.
-A topic can name a folder that the model may read. The program then has its
-tools for reading and searching, limited to that folder, and no others.
+module describes a kind of question as a `Topic`: what the model is to do, the
+JSON schema of the answer, and whether a quick model or a capable one is wanted.
+`Assistant::listen` gets a model ready for one question, and `Listener::ask` asks
+it. Dropping the listener withdraws the question. The answer arrives on the thread
+of the window, through the inbox of the module that asked, which can use its own
+services then. The settings of the module apply to the user only, so a project
+cannot choose who gets the code.
 
-Nobody gets a hidden file unless the user lists its path in the settings, because
-files such as `.env` hold secrets. `hidden.rs` has this rule once, in two forms:
-as patterns that close the other hidden files to the tools of the program, whose
-searches would return them too, and as `Assistant::may_see`. A module asks that
-before it puts anything from a file into a question.
+A `Listener` has a thread and a `Line`, which runs the programs that reach the
+model, one at a time, and ends them when the question is withdrawn. There are three
+kinds:
+
+- `claude.rs` runs `claude`, which waits for the question.
+- `codex.rs` runs `codex` in an empty folder, without its shell, network or access
+  to files.
+- `server.rs` talks to a server with OpenAI's interface for chats, with one `curl`
+  for each request. Its model uses tools as long as it wants, and only the last
+  request asks for the form of the answer, because many servers refuse both at once.
+  A quick question asks the model not to think first. Some servers cut a question
+  that is too long without saying so. The number of tokens that they read shows it.
+
+**Files.** A topic can name a folder that the model may read. Claude has its own
+tools for reading and searching, limited to that folder. For the others, `files.rs`
+has such tools. The server gets their results as messages. Codex uses them through
+the Model Context Protocol: `serve.rs` answers it when RetroWork is started with
+`--serve-project-files`, which `main` looks for before anything else.
+
+**Hidden files.** Nobody gets one unless the user lists its path in the settings,
+because files such as `.env` hold secrets. `hidden.rs` has this rule once, in two
+forms: as `Assistant::may_see`, and as patterns that close the other hidden files to
+Claude's tools, whose searches would return them too. A module asks `may_see` before
+it puts anything from a file into a question.
+
+## Suggestions while writing
 
 `plugins/suggestions` has two parts with one pane.
 

@@ -5,12 +5,18 @@
 //! and which form its answer has. The user chooses in the settings who
 //! answers. Until then nothing is sent anywhere.
 //!
-//! Claude answers through its command line program, with the login that the
-//! user has there. The program changes nothing and runs nothing. It sees the
+//! Claude and the models of OpenAI answer through their command line programs,
+//! with the login that the user has there, and others through a server, which can
+//! run on the user's machine. They change nothing and run nothing. They see the
 //! question, and the files of a folder if the topic names one.
 
 mod claude;
+mod codex;
+mod files;
 mod hidden;
+mod listener;
+mod serve;
+mod server;
 
 use std::{
     path::{Path, PathBuf},
@@ -24,14 +30,18 @@ use retrowork_platform::{
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use server::Server;
 
-pub use claude::Listener;
+pub use listener::Listener;
+pub use serve::serve_files;
 
 /// Module id.
 pub const MODULE_ID: &str = "retrowork.assistant";
 
 /// Names who answers.
 const PROVIDER: &str = "assistant.provider";
+/// What the links begin with that choose who answers.
+const LINK: &str = "assistant:";
 /// Lists the hidden files that a model may see.
 const HIDDEN: &str = "assistant.hidden-files";
 
@@ -44,6 +54,35 @@ pub enum Provider {
     None,
     /// Claude, through the program `claude` and the login that it has.
     Claude,
+    /// The models of OpenAI, through the program `codex` and the login that it
+    /// has.
+    Codex,
+    /// A model on a server, which can be the user's machine.
+    Server,
+}
+
+impl Provider {
+    /// The provider that stands before the name of a model.
+    fn named(name: &str) -> Option<Self> {
+        match name {
+            "claude" => Some(Self::Claude),
+            "codex" => Some(Self::Codex),
+            "server" => Some(Self::Server),
+            _ => None,
+        }
+    }
+
+    /// What it calls the model that is right for most users. Nobody knows the
+    /// models of a server.
+    fn usual(self, model: Model) -> &'static str {
+        match (self, model) {
+            (Self::Claude, Model::Quick) => "haiku",
+            (Self::Claude, Model::Capable) => "sonnet",
+            (Self::Codex, Model::Quick) => "gpt-6-luna",
+            (Self::Codex, Model::Capable) => "gpt-6.2-sol",
+            (Self::None | Self::Server, _) => "",
+        }
+    }
 }
 
 /// Which of the models that the user chose answers.
@@ -53,6 +92,16 @@ pub enum Model {
     Quick,
     /// A capable one, for what the user asks.
     Capable,
+}
+
+impl Model {
+    /// The setting with its name.
+    fn setting(self) -> &'static str {
+        match self {
+            Self::Quick => "assistant.quick-model",
+            Self::Capable => "assistant.model",
+        }
+    }
 }
 
 /// What a kind of question has in common.
@@ -89,42 +138,93 @@ pub enum Heard {
     Answer(Result<Answer, String>),
 }
 
+impl Heard {
+    /// What a model does, by what it tells a tool.
+    fn from_tool(arguments: &Value) -> Option<Self> {
+        let text = |name: &str| {
+            (arguments[name].as_str().filter(|text| !text.is_empty())).map(str::to_owned)
+        };
+        (text("pattern").map(Self::Searches))
+            .or_else(|| text("file_path").or_else(|| text("path")).map(Self::Reads))
+    }
+}
+
 /// Finds a model for the questions of other modules.
 pub struct Assistant {
     provider: Setting<Provider>,
     quick: Setting<String>,
     capable: Setting<String>,
-    program: Setting<String>,
+    claude: Setting<String>,
+    codex: Setting<String>,
+    server: Setting<String>,
+    key: Setting<String>,
     /// The hidden files that a model may see.
     opened: Setting<Vec<String>>,
     settings: Rc<Settings>,
 }
 
 impl Assistant {
-    /// Who answers, or `None` if nobody does.
-    pub fn name(&self) -> Option<&'static str> {
-        match self.provider.get() {
+    /// Who answers with this model and what they call it, as the settings say.
+    fn choice(&self, model: Model) -> (Provider, String) {
+        let provider = self.provider.get();
+        let name = match model {
+            Model::Quick => self.quick.get(),
+            Model::Capable => self.capable.get(),
+        };
+        // The names of some models have a colon, too.
+        let other = (name.split_once(':'))
+            .and_then(|(provider, name)| Some((Provider::named(provider)?, name)));
+        let (provider, name) = match other {
+            Some(other) if provider != Provider::None => other,
+            _ => (provider, &*name),
+        };
+        let name = if name.is_empty() {
+            provider.usual(model)
+        } else {
+            name
+        };
+        (provider, name.to_owned())
+    }
+
+    /// Who answers with this model, or `None` if nobody does.
+    pub fn name(&self, model: Model) -> Option<String> {
+        match self.choice(model).0 {
             Provider::None => None,
-            Provider::Claude => Some("Claude"),
+            Provider::Claude => Some("Claude".into()),
+            Provider::Codex => Some("Codex".into()),
+            Provider::Server => Some(server::name(&self.server.get())),
         }
     }
 
     /// Who answers with this model, as shown beside the answers, such as
     /// `Claude (haiku)`.
     pub fn signature(&self, model: Model) -> Option<String> {
-        Some(format!("{} ({})", self.name()?, self.model(model)))
+        let name = self.name(model)?;
+        Some(match self.choice(model).1 {
+            model if model.is_empty() => name,
+            model => format!("{name} ({model})"),
+        })
     }
 
-    fn model(&self, model: Model) -> String {
-        match model {
-            Model::Quick => self.quick.get(),
-            Model::Capable => self.capable.get(),
-        }
+    /// Offers the user everybody who can answer, as Markdown with links that
+    /// [`Self::follow`] understands.
+    pub fn offer() -> String {
+        let link = |provider: &str, title: &str| format!("[{title}]({LINK}{provider})");
+        format!(
+            "{} · {} · {}\n\nClaude and Codex answer through the programs `claude` and `codex` with \
+             your login there, and your code goes to Anthropic or OpenAI. A local model runs on \
+             your machine, for example with Ollama, and your code stays there.",
+            link("claude", "Use Claude"),
+            link("codex", "Use Codex"),
+            link("server", "Use a Local Model"),
+        )
     }
 
-    /// Lets `provider` answer from now on, as the user asked.
-    pub fn choose(&self, provider: Provider, shell: &mut Shell) -> Result<(), String> {
-        self.settings.set_user(PROVIDER, &provider, shell)
+    /// Lets the provider answer from now on that the user chose with a link of
+    /// [`Self::offer`]. Other links are not followed.
+    pub fn follow(&self, link: &str, shell: &mut Shell) -> Option<Result<(), String>> {
+        let provider = Provider::named(link.strip_prefix(LINK)?)?;
+        Some(self.settings.set_user(PROVIDER, &provider, shell))
     }
 
     /// Whether a question may tell what is in the file at `path`, or why not:
@@ -136,7 +236,8 @@ impl Assistant {
         if hidden::is_open(&self.opened.get(), path) {
             return Ok(());
         }
-        let name = self.name().unwrap_or("The assistant");
+        let name = self.name(Model::Capable);
+        let name = name.unwrap_or_else(|| "The assistant".into());
         let path = match path.is_absolute() {
             true => return Err(format!("{name} gets no hidden files outside of projects")),
             false => path.display(),
@@ -151,17 +252,19 @@ impl Assistant {
     /// heard comes through `inbox`, the one of the module that asks, so that it
     /// can use its services then.
     pub fn listen(&self, topic: &Topic, inbox: Inbox) -> Result<Listener, String> {
-        match self.provider.get() {
+        let (provider, name) = self.choice(topic.model);
+        let opened = self.opened.get();
+        match provider {
             Provider::None => Err("No assistant is chosen in the settings".into()),
-            Provider::Claude => {
-                let model = self.model(topic.model);
-                Listener::start(
-                    &self.program.get(),
-                    &model,
-                    topic,
-                    &self.opened.get(),
-                    inbox,
-                )
+            Provider::Claude => claude::listen(&self.claude.get(), &name, topic, &opened, inbox),
+            Provider::Codex => codex::listen(&self.codex.get(), &name, topic, &opened, inbox),
+            Provider::Server => {
+                let server = Server {
+                    url: self.server.get(),
+                    key: self.key.get(),
+                    model: name,
+                };
+                server::listen(server, topic, opened, inbox)
             }
         }
     }
@@ -180,40 +283,64 @@ impl Module for AssistantModule {
             SettingDefinition::new(
                 PROVIDER,
                 Provider::None,
-                "Who answers questions about your code. Claude does through its program and \
-                 your login there. That sends code to this service: what you ask about and, \
-                 for that, other files of the project; also the structs that you pause in and \
-                 the functions that you change while the Suggestions pane is open.",
+                "Who answers questions about your code. That sends code there: what you ask about \
+                 and, for that, other files of the project; also the structs that you pause in and \
+                 the functions that you change while the Suggestions pane is open. Claude and \
+                 Codex answer through their programs and your login there. A server can be a \
+                 program on your machine, such as Ollama; then the code stays there.",
             )
-            .one_of([(Provider::None, "Nobody"), (Provider::Claude, "Claude")])
+            .one_of([
+                (Provider::None, "Nobody"),
+                (Provider::Claude, "Claude"),
+                (Provider::Codex, "Codex"),
+                (Provider::Server, "Server"),
+            ])
             .user_only(),
         )?;
-        let capable = cx.setting(
-            SettingDefinition::new(
-                "assistant.model",
-                "sonnet".to_owned(),
-                "The model that answers what you ask and reads the functions that you change, \
-                 by the name the program has for it, such as \"sonnet\" or \"opus\".",
+        let text = |key: &'static str, default: &str, description: &'static str| {
+            SettingDefinition::new(key, default.to_owned(), description).user_only()
+        };
+        let capable = cx.setting(text(
+            Model::Capable.setting(),
+            "",
+            "The model that answers what you ask and reads the functions that you change. Empty \
+             stands for sonnet of Claude, gpt-6.2-sol of Codex, or the only model of the server. \
+             A model of another provider has that in front, such as codex:gpt-6.3-astra.",
+        ))?;
+        let quick = cx.setting(text(
+            Model::Quick.setting(),
+            "",
+            "The model that proposes fields and values for structs, where a quick answer counts. \
+             Empty stands for haiku of Claude, gpt-6-luna of Codex, or the only model of the \
+             server. A model of another provider has that in front, such as server:qwen3.5:9b.",
+        ))?;
+        let claude = cx.setting(text(
+            "assistant.claude-program",
+            "claude",
+            "The command line program of Claude: its name, or its path when it is not in PATH.",
+        ))?;
+        let codex = cx.setting(text(
+            "assistant.codex-program",
+            "codex",
+            "The command line program of Codex: its name, or its path when it is not in PATH.",
+        ))?;
+        let server = cx.setting(
+            text(
+                "assistant.server",
+                "http://localhost:11434/v1",
+                "The address of a server with OpenAI's interface for chats. The usual one is that \
+                 of Ollama on this machine. LM Studio has http://localhost:1234/v1.",
             )
-            .user_only(),
+            .check(|url: &String| server::check_url(url)),
         )?;
-        let quick = cx.setting(
-            SettingDefinition::new(
-                "assistant.quick-model",
-                "haiku".to_owned(),
-                "The model that proposes fields and values for structs, where a quick answer \
-                 counts.",
+        let key = cx.setting(
+            text(
+                "assistant.server-key",
+                "",
+                "The environment variable with the key for the server, such as SERVER_KEY. Programs \
+                 on your machine want none.",
             )
-            .user_only(),
-        )?;
-        let program = cx.setting(
-            SettingDefinition::new(
-                "assistant.program",
-                "claude".to_owned(),
-                "The command line program of Claude: its name, or its path when it is not in \
-                 PATH.",
-            )
-            .user_only(),
+            .check(|name: &String| server::check_key(name)),
         )?;
         let opened = cx.setting(
             SettingDefinition::new(
@@ -231,7 +358,10 @@ impl Module for AssistantModule {
             provider,
             quick,
             capable,
-            program,
+            claude,
+            codex,
+            server,
+            key,
             opened,
             settings: cx.require_service()?,
         }))

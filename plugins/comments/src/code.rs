@@ -35,8 +35,10 @@ const MAX_FILE: u64 = 300 * 1024;
 const MAX_REMARKS: (usize, usize) = (100, 5);
 /// The length of a line, in bytes, to tell the price of some lines.
 const LINE: u64 = 40;
-/// What a question costs with the model `sonnet`, as measured with files of 4 to
-/// 115 KB: a part that is always the same, and one for each kilobyte of text.
+/// The model whose price is known.
+pub(crate) const PRICED: &str = "Claude (sonnet)";
+/// What a question costs with it, as measured with files of 4 to 115 KB: a part
+/// that is always the same, and one for each kilobyte of text.
 const PRICE: (f64, f64) = (0.05, 0.0023);
 
 /// Files with these endings are code. Others can hold secrets, so they are only
@@ -140,10 +142,17 @@ pub(crate) struct Parts {
 }
 
 impl Parts {
-    /// About what the answers are worth, in US dollars.
-    fn price(&self) -> f64 {
-        let (question, kilobyte) = PRICE;
-        question * self.questions.len() as f64 + kilobyte * self.size as f64 / 1024.
+    /// About what the answers are worth in US dollars if that is known, or how
+    /// much text there is.
+    fn price(&self, is_priced: bool) -> String {
+        let kilobytes = self.size as f64 / 1024.;
+        if is_priced {
+            let (question, kilobyte) = PRICE;
+            let price = question * self.questions.len() as f64 + kilobyte * kilobytes;
+            format!("about {}", dollars(price))
+        } else {
+            format!("{} KB", kilobytes.ceil())
+        }
     }
 }
 
@@ -316,7 +325,13 @@ impl Listing {
 
     /// How a list shows `subject`, with the `letters` of its path that match. The
     /// `project` has this name.
-    pub(crate) fn row(&self, subject: &Subject, letters: &[usize], project: &str) -> ChooserRow {
+    pub(crate) fn row(
+        &self,
+        subject: &Subject,
+        letters: &[usize],
+        project: &str,
+        is_priced: bool,
+    ) -> ChooserRow {
         let path = subject.as_ref();
         let (folder, name) = path.rsplit_once('/').unwrap_or(("", path));
         let start = path.chars().count() - name.chars().count();
@@ -342,8 +357,8 @@ impl Listing {
         let count = parts.questions.iter().map(Vec::len).sum();
         let detail = match count {
             0 => "too large".to_owned(),
-            1 => format!("about {}", dollars(parts.price())),
-            count => format!("{count} files, about {}", dollars(parts.price())),
+            1 => parts.price(is_priced),
+            count => format!("{count} files, {}", parts.price(is_priced)),
         };
         ChooserRow {
             label,
@@ -359,17 +374,18 @@ impl Listing {
     }
 
     /// What there is to choose from, in words.
-    pub(crate) fn summary(&self) -> String {
+    pub(crate) fn summary(&self, is_priced: bool) -> String {
         let more = if self.is_cut {
             ", and there are more"
         } else {
             ""
         };
-        format!(
-            "{} files with code{more}. API prices for sonnet; a subscription uses up its limits \
-             instead.",
-            self.files.len()
-        )
+        let prices = if is_priced {
+            " API prices for sonnet; a subscription uses up its limits instead."
+        } else {
+            ""
+        };
+        format!("{} files with code{more}.{prices}", self.files.len())
     }
 }
 
@@ -571,7 +587,7 @@ mod tests {
         let listing = listing(&files, "src/git.rs");
         let parts = listing.parts(&folder("src/git"));
         assert_eq!(parts.questions, [["src/git.rs", "src/git/marks.rs"]]);
-        let kind = |path: &str| listing.row(&folder(path), &[], "app").kind;
+        let kind = |path: &str| listing.row(&folder(path), &[], "app", true).kind;
         assert_eq!(kind("src/git"), Some(RowKind::Module));
         assert_eq!(kind("src"), Some(RowKind::Folder));
     }
@@ -593,7 +609,7 @@ mod tests {
         let questions: Vec<_> = parts.questions.iter().map(|part| part.join(" ")).collect();
         assert_eq!(questions, ["a.rs b.rs", "c.rs", "e.rs", "f.rs g.rs"]);
         assert_eq!(parts.left_out, 1);
-        let detail = |subject: &Subject| listing.row(subject, &[], "app").detail;
+        let detail = |subject: &Subject| listing.row(subject, &[], "app", true).detail;
         assert_eq!(detail(&folder("")), "6 files, about $0.89");
         assert_eq!(detail(&file("c.rs")), "about $0.05");
         assert_eq!(detail(&file("d.rs")), "too large");
@@ -613,7 +629,7 @@ mod tests {
         let subjects: Vec<_> = found.iter().map(|(subject, _)| subject.as_ref()).collect();
         assert_eq!(subjects, ["src/git", "src/git.rs", "src/git/marks.rs"]);
         let (subject, letters) = &found[0];
-        let row = listing.row(subject, letters, "app");
+        let row = listing.row(subject, letters, "app", false);
         assert_eq!((&*row.label, &*row.note), ("git", "src"));
         assert_eq!((row.letters, row.note_letters), (vec![0, 1, 2], vec![0]));
         assert!(listing.matching("nothing").is_empty());

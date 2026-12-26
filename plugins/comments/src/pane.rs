@@ -36,7 +36,7 @@ pub struct PaneModel {
     /// it.
     pub add: Option<String>,
     /// Who can be asked in a comment, if anybody.
-    pub assistant: Option<&'static str>,
+    pub assistant: Option<Rc<str>>,
     /// What the assistant can review from here.
     pub reviews: Option<Reviewed>,
     /// How far a review is, or how it ended, until the user has read that.

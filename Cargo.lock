@@ -7443,6 +7443,8 @@ dependencies = [
 name = "retrowork-assistant"
 version = "0.8.7"
 dependencies = [
+ "grep-regex",
+ "grep-searcher",
  "ignore",
  "retrowork-platform",
  "semver",

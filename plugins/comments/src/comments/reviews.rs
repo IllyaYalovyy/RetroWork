@@ -152,6 +152,8 @@ pub(super) struct Choice {
     rows: Option<Range<usize>>,
     /// The name of the project, if the user works in one.
     project: Option<String>,
+    /// Whether it is known what a review is worth.
+    is_priced: bool,
     typed: String,
     /// The code of the project, once that was looked through.
     listing: Option<Listing>,
@@ -175,8 +177,9 @@ impl Choice {
         let folder = listing.home.root.file_name().unwrap_or_default();
         let folder = folder.to_string_lossy();
         let project = self.project.as_deref().unwrap_or(&folder);
-        let row =
-            |(subject, letters): &(Subject, Vec<usize>)| listing.row(subject, letters, project);
+        let row = |(subject, letters): &(Subject, Vec<usize>)| {
+            listing.row(subject, letters, project, self.is_priced)
+        };
         self.shown = Rc::new(found.iter().map(row).collect());
         self.subjects = found.into_iter().map(|(subject, _)| subject).collect();
     }
@@ -195,7 +198,7 @@ impl Comments {
 
     /// Why no review can start now.
     fn can_start(&self) -> Result<(), String> {
-        if self.assistant.name().is_none() {
+        if self.assistant.name(ask::MODEL).is_none() {
             return Err(NO_ASSISTANT.into());
         }
         match self.state.borrow().review.as_ref().map(Review::state) {
@@ -447,6 +450,8 @@ impl Comments {
                     number,
                     rows,
                     project: project.as_ref().map(|project| project.name.clone()),
+                    is_priced: self.assistant.signature(ask::MODEL).as_deref()
+                        == Some(code::PRICED),
                     ..Choice::default()
                 };
                 let not_own = |project: &OpenProject| {
@@ -471,7 +476,10 @@ impl Comments {
         let choice = &self.state.borrow().choice;
         let (empty_hint, summary) = match &choice.listing {
             None => ("Looking for code…".to_owned(), String::new()),
-            Some(listing) => ("No file with code matches".to_owned(), listing.summary()),
+            Some(listing) => (
+                "No file with code matches".to_owned(),
+                listing.summary(choice.is_priced),
+            ),
         };
         ChooserModel {
             placeholder: "Part of the name of a file or a folder".into(),

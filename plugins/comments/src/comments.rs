@@ -757,7 +757,7 @@ impl Comments {
 
     /// The thread at the caret if the assistant can answer it, or why not.
     pub(crate) fn can_ask(&self, shell: &Shell) -> Result<ThreadId, String> {
-        if self.assistant.name().is_none() {
+        if self.assistant.name(ask::MODEL).is_none() {
             return Err(NO_ASSISTANT.into());
         }
         let id = self.current(shell)?;
@@ -1113,7 +1113,7 @@ impl Comments {
             hidden,
             target: target.map(|target| lines(&target.rows)),
             add,
-            assistant: self.assistant.name(),
+            assistant: self.assistant.name(ask::MODEL).map(Rc::from),
             reviews: self.reviewed(shell),
             review: state.review.as_ref().map(Review::state),
             files,

@@ -213,7 +213,7 @@ fn comments_are_managed_with_the_pointer(cx: &mut TestAppContext) {
 pub(super) fn answer_with(folder: &Path, script: &str) {
     let program = folder.join("claude");
     write_script(&program, script);
-    let settings = format!("[assistant]\nprovider = \"claude\"\nprogram = {program:?}\n");
+    let settings = format!("[assistant]\nprovider = \"claude\"\nclaude-program = {program:?}\n");
     fs::write(folder.join("settings.toml"), settings).unwrap();
 }
 

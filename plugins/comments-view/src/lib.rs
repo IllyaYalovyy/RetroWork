@@ -307,7 +307,7 @@ impl ViewRenderer for CommentsRenderer {
             wanted: Rc::clone(&drawn.wanted),
             active: model.active.clone(),
             target: model.target.clone(),
-            assistant: model.assistant,
+            assistant: model.assistant.clone(),
             observer: observer.clone(),
             ask,
         };
@@ -420,7 +420,7 @@ struct Cards {
     wanted: Wanted,
     active: Option<ThreadId>,
     target: Result<String, String>,
-    assistant: Option<&'static str>,
+    assistant: Option<Rc<str>>,
     observer: Observer,
     ask: Ask,
 }
@@ -466,7 +466,7 @@ impl Cards {
             .disabled(reason.is_some());
         let control = Control::new(ADD, Role::Button, label).disabled_reason(reason);
         let add = self.observed(add, control, PaneEvent::Add);
-        let offered = (model.assistant.zip(model.reviews))
+        let offered = (model.assistant.as_deref().zip(model.reviews))
             .filter(|_| matches!(model.review, None | Some(Asked::Done(_))));
         let review = offered.map(|(assistant, reviewed)| {
             let (label, tooltip) = match reviewed {
@@ -683,7 +683,7 @@ impl Cards {
             )
         });
         let question = card.is_open_question() && card.asked.is_none() && card.draft.is_none();
-        let ask = (self.assistant.filter(|_| question)).map(|assistant| {
+        let ask = (self.assistant.as_deref().filter(|_| question)).map(|assistant| {
             self.icon(
                 id("ask"),
                 IconName::MessageCircleQuestionMark,
@@ -870,7 +870,7 @@ impl Cards {
             });
         // The answer goes to the last remark, not to one that is changed.
         let is_new = (card.draft.as_ref()).is_some_and(|draft| draft.rewrites.is_none());
-        let question = (self.assistant.filter(|_| is_new)).map(|assistant| {
+        let question = (self.assistant.as_deref().filter(|_| is_new)).map(|assistant| {
             let label = format!("Ask {assistant}");
             let button = Button::new(SharedString::from(id("submit-ask")))
                 .label(label.clone())

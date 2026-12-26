@@ -141,11 +141,17 @@ to closed files, but the marks of such a file are right when it is opened.
   text after other programs changed the file. Other programs can write them
   too. See [Comments on code](architecture.md#comments-on-code). They are not
   sent to a code host.
-- If the user chose Claude in the settings, it can answer in a comment, and
-  comment on the changes in a review or on code that the user chooses: lines, a
-  file, a module, a folder or the whole project. It reads the project for that
-  and changes nothing. It gets no hidden files such as `.env`, apart from those
-  that the user lists in the settings. Comments on critical mistakes are red and
+- The user can choose an assistant: Claude or the models of OpenAI, with the
+  login that the programs `claude` and `codex` have, or a model on a server, which
+  can be the user's own machine. Quick and thorough questions can go to different
+  ones. Until then nothing is sent. No assistant gets hidden files such as `.env`,
+  apart from those that the user lists in the settings. OpenAI's own interface is
+  no such server for questions on a project: its current models use no tools there.
+  See [The assistant](architecture.md#the-assistant).
+- The assistant can answer in a comment, and comment on the changes in a review or
+  on code that the user chooses: lines, a file, a module, a folder or the whole
+  project. It reads the project for that and changes nothing. What a review of code
+  is worth is told before only for Claude. Comments on critical mistakes are red and
   come first. A review of code goes on after a failure, but not after a restart.
   Its remarks stay.
 - Suggestions (Ctrl+Alt+I) opens a pane that tells what the code at the caret
@@ -154,14 +160,15 @@ to closed files, but the marks of such a file are right when it is opened.
   use although the struct does not define them. The same key adds one after the
   other. The pane is on screen only when the user opened it and never takes the
   keyboard. It knows Rust only, and has nothing to say in the rules of a macro.
-- If the user chose Claude, the pane also proposes fields and values, and tells
-  what the user may have overlooked in a function that they changed and left. It
-  sends these structs and functions unasked, but only while it is on screen. The
-  user can also let Claude comment on critical mistakes by itself, and then
-  changed functions are sent with the pane closed too. Claude can miss a mistake,
-  and a remark can be wrong. See
+- With an assistant, the pane also proposes fields and values, and tells what the
+  user may have overlooked in a function that they changed and left. It sends these
+  structs and functions unasked, but only while it is on screen. The user can also
+  let the assistant comment on critical mistakes by itself, and then changed
+  functions are sent with the pane closed too. A model can miss a mistake, and a
+  remark can be wrong. On a machine without a fast graphics card, a local model
+  needs minutes for a function. See
   [Suggestions while writing](architecture.md#suggestions-while-writing).
-- Write Tests (Ctrl+Alt+W) has Claude write tests for the function at the caret.
+- Write Tests (Ctrl+Alt+W) has the assistant write tests for the function at the caret.
   They run before they are listed, on Linux only, where they cannot change the
   project or other files and have no network. The user puts single ones or all
   that pass into the test module of the file. It does not know what other tests

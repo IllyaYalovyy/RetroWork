@@ -82,7 +82,7 @@ impl Fixture {
     fn open_to_claude(&self, hidden: &[&str]) {
         let program = self.state.join("claude");
         let settings = format!(
-            "[assistant]\nprovider = \"claude\"\nprogram = {program:?}\nhidden-files = {hidden:?}\n"
+            "[assistant]\nprovider = \"claude\"\nclaude-program = {program:?}\nhidden-files = {hidden:?}\n"
         );
         fs::write(self.settings(), settings).unwrap();
     }
@@ -641,7 +641,7 @@ echo '{"type":"result","structured_output":{"answer":"It `prints`."},"total_cost
     );
     let mut platform = fixture.platform();
     let id = open(&mut platform, &fixture.main());
-    assert_eq!(pane(&platform).assistant, Some("Claude"));
+    assert_eq!(pane(&platform).assistant.as_deref(), Some("Claude"));
     comment(&mut platform, id, 7, "A note on the question");
     edit(&mut platform, id, |text| format!("// Not saved\n{text}"));
     session(&platform, id).set_cursor(TextPoint::new(4, 1));

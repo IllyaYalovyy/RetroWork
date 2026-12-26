@@ -7,15 +7,17 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+grep-regex = "0.1"
+grep-searcher = "0.1"
+ignore = "0.4.34"
 retrowork-platform = { workspace = true }
 semver = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+tempfile = { workspace = true }
 
 [dev-dependencies]
-ignore = "0.4.34"
 retrowork-platform = { workspace = true, features = ["test-support"] }
-tempfile = { workspace = true }
 
 [lints]
 workspace = true

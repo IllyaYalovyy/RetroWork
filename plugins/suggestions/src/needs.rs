@@ -32,8 +32,10 @@ use crate::{
 const REST: Duration = Duration::from_millis(150);
 /// How long the user pauses before a model is asked.
 const PAUSE: Duration = Duration::from_secs(1);
-/// How long an answer of a model may take.
-const LIMIT: Duration = Duration::from_secs(60);
+/// How long an answer of a model may take. One on the user's machine can be slow.
+pub(crate) const LIMIT: Duration = Duration::from_secs(180);
+/// What is said when it takes longer.
+pub(crate) const LATE: &str = "There was no answer in three minutes";
 /// When a language server is asked again that did not answer.
 const AGAIN: Duration = Duration::from_secs(1);
 /// The most structs whose answers are kept.
@@ -551,7 +553,7 @@ impl Needs {
     /// once the user pauses. The model gets ready before.
     fn ask(&self, rested: Duration, session: &DocumentSession, state: &mut State) {
         let may_see = || crate::may_see(&self.assistant, &self.workspace, &session.path());
-        if self.assistant.name().is_none() || may_see().is_err() {
+        if self.assistant.name(fields::MODEL).is_none() || may_see().is_err() {
             (state.ready, state.asked) = (None, None);
             return;
         }
@@ -566,7 +568,7 @@ impl Needs {
                 return self.alarm.set(left);
             }
             if let Some(Asked { key, .. }) = state.asked.take() {
-                state.remember(key, Err("There was no answer in a minute".into()));
+                state.remember(key, Err(LATE.into()));
             }
             return;
         }

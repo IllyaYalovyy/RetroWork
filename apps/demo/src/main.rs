@@ -8,6 +8,9 @@ use retrowork_platform::WindowSize;
 use retrowork_workbench::{automation, open_workbench};
 
 fn main() -> ExitCode {
+    if let Some(served) = retrowork_assistant::serve_files(std::env::args().skip(1)) {
+        return served;
+    }
     let mut options = match Options::parse(std::env::args().skip(1), &Environment::from_process()) {
         Ok(options) => options,
         Err(message) => {
