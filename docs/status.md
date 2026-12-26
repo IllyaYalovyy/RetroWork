@@ -332,9 +332,9 @@ to closed files, but the marks of such a file are right when it is opened.
   active project, the build scope or the worktree that Commit uses. Modules
   beyond a page limit of the module tree and files reached through symbolic
   links are not found in Projects.
-- A table too narrow for its columns, such as Problems or Navigation in the
-  right dock, stacks the cells of each row: the message or location on top, the
-  rest below, and all of them in the row's tooltip.
+- A table too narrow for its columns, such as Problems in the right dock, stacks
+  the cells of each row: the message on top, the rest below, and all of them in
+  the row's tooltip.
 - The docks are resized by dragging the divider between a dock and the
   documents, and the left panes by the divider between them. Each stays
   between a least size and the smaller of a most size and 60% of the window
@@ -353,8 +353,8 @@ to closed files, but the marks of such a file are right when it is opened.
   not fit scrolls sideways with the mouse wheel, and a selected tab is
   scrolled into view.
 - The bottom dock starts with Output, Problems, Test Results and Build Output.
-  Other views get a tab when something shows them: Navigation with the results
-  of a search for references, Assistance with an answer of the language server.
+  Other views get a tab when something shows them: Search, References with the
+  uses of a name, Assistance with an answer of the language server.
   A tab closes with its ×
   or a middle click, Window > Panel and the ⋯ button after the tabs list every
   view, and the arrow at the end hides the dock. The last tab does not close;
@@ -640,8 +640,8 @@ to closed files, but the marks of such a file are right when it is opened.
   calls. Ctrl+T opens a list over the window that finds functions, types
   and other items of the workspace by a part of their name. Go and Code
   actions use the server's advertised capabilities and give a disabled
-  reason in menus and the palette. Stale answers and outdated results are
-  refused. A successful save in a Cargo workspace with
+  reason in menus and the palette. References and calls are listed as lines of
+  code that follow later edits. A successful save in a Cargo workspace with
   **cargo check** or **cargo clippy** enabled schedules a saved-source check.
   Its diagnostics replace the preceding check and the last build in Problems. A
   newer save cancels the running check and replaces the one pending request. Saves in discovered workspace members outside the root
@@ -1200,48 +1200,41 @@ validated: Nucleo for matching, `ignore` for traversal and ignore rules, and
 
 ### Project text search
 
-**Edit > Find in Projects** (`Ctrl+Shift+F`) opens Search Results. Enter or
-**Search** runs a literal or line-based regular-expression search. Case and
-whole-word switches apply to both modes. Include and exclude accept
-comma-separated project-relative globs. The default scope is the active
-project. **All open projects** searches every open project. The query and
-each glob field are limited to 4,096 bytes. Oversized edits are rejected
-with a message alongside the live search status. The field keeps its
-previous value.
+**Edit > Find in Projects** (`Ctrl+Shift+F`) shows the Search pane. Its list
+follows what is typed: files with their matching lines, each with its number and
+the matches marked. A search is a literal or a line-based regular expression,
+with case and whole-word switches for both. One field limits it to names, folders
+and paths, and leaves out those with an exclamation mark. It covers the current
+project, the open files or all open projects, and starts again when these change
+while the pane is shown. The text that is selected in the editor is searched at
+once. The query and the switches are kept for the next start.
 
-File Finder's ignore rules apply. **Generated and dependencies** admits
-declared generated and library roots and conventional `vendor` and
-`node_modules` directories subject to those rules. It does not search external
-dependency caches. Build output under `target`, `.git` and `.retrowork` are
-always excluded. Open documents are read from their snapshots when Search
-starts. The summary counts skipped binary (NUL or invalid UTF-8), oversized
-(over 4 MiB) and unreadable files.
+File Finder's ignore rules apply. A switch admits declared generated files,
+library folders and conventional `vendor` and `node_modules` directories subject
+to those rules. It does not search external dependency caches. Build output under
+`target`, `.git` and `.retrowork` are always excluded. Open documents are searched
+as they are. The summary counts files that are too large (over 4 MiB) or could not
+be read; binary files are not mentioned.
 
-The native view streams file groups with line and column previews. A click
-opens the match and adds the location left to Go Back history. **Stop**
-keeps the results already received. Starting again replaces them, and a
-closed project loses its results even if the same folder is reopened.
-The status shows when the search reaches 1,000 matches or 2 MiB in result
-data, or refuses to start because open buffer snapshots would exceed
-32 MiB. Results are in memory for the current session.
+The list is the one that Find References uses. Its lines follow edits, also those
+made while it was hidden, and tell when a match was changed or its line deleted.
+Going through it shows each place in a preview tab without taking the keyboard,
+and Back returns to where that began. A longer search shows what it found so far
+and can be stopped. It ends at 1,000 lines.
 
-**Edit > Replace in Projects** (`Ctrl+Shift+H`) uses the same search scope
-and fields, plus a 4,096-byte replacement field. **Preview** shows the
-original and expanded text at each match with a diff of the selected
-changes. File and match checkboxes start included. **Cancel Preview**
-discards the preview and **Apply Replacement** confirms it. Regex
-replacements accept numbered and named captures. Changing an input cancels
-any replacement scan in progress and clears its preview.
+**Edit > Replace in Projects** (`Ctrl+Shift+H`) adds a field for the new text,
+with numbered and named groups of a regular expression. The list shows the old
+and the new text in each line, with check boxes for lines and files. **Replace**
+applies the checked ones as one transaction: open files remain unsaved, and closed
+files are written with workspace-edit recovery. Files that are read-only, were
+changed, opened or closed since the search are left out and named in Output. The
+list then shows the new lines. **Undo** there and **Edit > Undo Project
+Replacement** reverse the last replacement of this session if each path and buffer
+still matches; a conflict aborts the entire undo and reports its reason. The files
+of one replacement can have up to 32 MiB with their new texts.
 
-Confirmation reports and skips inaccessible, read-only or changed files and
-files opened or closed since their search snapshot. The remaining changes
-apply as one checked transaction. Open files remain unsaved, and closed
-files are written with workspace-edit recovery. **Edit > Undo Project
-Replacement** reverses the most recent successful replacement in this
-session if each affected path and buffer still matches. A conflict aborts
-the entire undo and reports its reason. A stopped or capped scan cannot be
-confirmed. Preview is limited to 128 files and uses the same 1,000-match and
-2-MiB result limits, including retained text and expanded replacements.
+Not there yet: choosing a folder in the project tree for a search, and searching
+in a selection.
 
 ### Rust formatting
 
@@ -1332,50 +1325,24 @@ applies a previewed rename with the preview's Apply control.
 
 ### rust-analyzer diagnostics and navigation
 
-The platform gained `TextPoint` (one-based line and character column),
-`Reveal`, `ViewEvent::Reveal` and `SourceModel::reveal` in place of the
-reveal line, `Severity` (moved from Projects, which re-exports it) and, on
-`DocumentSession`, the editor's cursor and a document's diagnostics. The
-Editor's `open_source` takes a `TextPoint`. The Language Servers module now
-depends on the Editor, negotiates UTF-32 or UTF-16 columns, asks for
-versioned diagnostics, definitions with links, references and nested
-symbols, and contributes those Go menu commands, their shortcuts and the
-Navigation view. The workbench reports the cursor and hands diagnostics to GPUI Kit's
-editor, which draws them; no custom drawing was added.
+The Language Servers module negotiates UTF-32 or UTF-16 columns, asks for
+versioned diagnostics, definitions with links, references and nested symbols, and
+contributes the Go commands, their shortcuts and the References view. The
+workbench reports the cursor and hands diagnostics to GPUI Kit's editor, which
+draws them; no custom drawing was added. Versioned diagnostics must match the
+version last sent, and servers that offer pulls are asked for current diagnostics
+after a dropped publication.
 
-Results in closed files keep the server's position and are placed in the
-loaded text, so UTF-16 columns after non-BMP characters land on the right
-character. The digest of a closed file's text, read on a worker before the
-results are shown, must match the loaded text, and a queued cursor move is
-checked again against the document's identity, path and revision. Versioned
-diagnostics must match the version last sent, and servers that offer pulls
-are asked for current diagnostics after a dropped publication. Empty answers
-replace listed results, and listed paths are relative to a shared folder.
-One bounded worker resolves result paths through links like the Editor
-does and reads their digests, off the UI thread; a new search stops it
-before its next file, and results are dropped when the asking document
-changed while it worked. The full gate ends with `retrowork-evidence`, which
-fails unless the native report shows the Rust scenario passed, every checkpoint the report names has its
-screenshot, snapshot and trace, the inspected checkpoints are all named, and
-the coverage summary exists; it copies those of the scenarios under review
-into `$KTASK_ARTIFACT_DIR` when set.
+One bounded worker resolves the paths of an answer through links like the Editor
+does and reads their files, off the UI thread, so each result is listed as its
+line of code with the name marked. A result in an open document is taken from the
+text that the server had. The lines then follow every edit, and a file that was
+changed by another program is searched for the line when it opens. An answer for a
+source that was changed meanwhile is refused.
 
-Tests: `plugins/language-server/tests/language_server.rs` adds eleven tests
-with new fake-server options (`--diagnose`, `--utf32`, `--answers`,
-`--defer-answers`, `--pull`, `fake/publish`); `plugins/projects/tests/projects.rs` checks
-document diagnostics after task problems in Problems and their navigation;
-`plugins/rust/tests/rust.rs` checks diagnostics and cross-package navigation
-with real rust-analyzer; the native
-`rust-analyzer-diagnostics-and-navigation` scenario uses XTEST input. The scenario's
-screenshots were reviewed: the underline sits under `mod missing;`, the
-Problems row names `app/src/main.rs:1:1` and rust-analyzer, and the
-Navigation rows and status messages match the semantic snapshots.
-
-The focused native run of the new scenario passed on 2026-11-20. Line
-coverage of platform, editor, projects, cargo, ninja, language-server, rust,
-logs and log-stats was 95.07% of lines (11,845 of 12,459), measured with
-`scripts/coverage.sh`; this does not measure the whole application.
-Performance tests remain suspended. No commits or pushes were made.
+`plugins/language-server/tests/language_server.rs` covers this with a scripted
+server, `plugins/rust/tests/rust.rs` with the real rust-analyzer, and the native
+`rust-analyzer-diagnostics-and-navigation` scenario with real keys and clicks.
 
 ### Text of tools
 
@@ -1432,7 +1399,7 @@ the pointer.
 ### Rust declarations, types, implementations, calls and workspace symbols
 
 Cursor navigation uses the active source's server and the existing Editor
-jumps and Navigation view. The workspace search asks the originating
+jumps and References view. The workspace search asks the originating
 server as the query changes, clears prior matches immediately and lists up
 to 1000 file locations. It requires a nonblank query and a source file
 served by the workspace to start. Call hierarchy lists direct peers for up

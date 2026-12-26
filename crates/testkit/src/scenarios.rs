@@ -66,7 +66,6 @@ pub use rust::*;
 pub use editable_git_change_review::{git_fixture, seed_git};
 pub use editor_groups::{arrange_groups, expect_arranged_groups};
 pub use external_terminal::seed_terminal;
-pub use project_text_search::{SEARCH_PAUSE, confirm_project_replacement};
 
 /// Passes the scenario modules, by tier, to the macro `$then` as
 /// `headless: a, b; native: c, d;`. Native scenarios are listed in the order
@@ -211,10 +210,6 @@ pub struct NativeScenario {
 pub enum NativeRun {
     /// Starts it once with a new state directory and performs the steps.
     Fresh(Steps),
-    /// Like `Fresh`, with project text searches held before they deliver
-    /// results while a file named [`SEARCH_PAUSE`] exists in the working
-    /// directory.
-    PausedSearch(Steps),
     /// Starts it once with the project that [`seed_git`] creates open from a
     /// saved session.
     GitProject(Steps),

@@ -23,6 +23,9 @@
 //! and 32 MiB of relative paths, and at most 200 matches are shown. When a bound
 //! is reached or changes may have been missed, the line below the list says so,
 //! and Refresh reads everything again.
+//!
+//! **Find in Projects** (Ctrl+Shift+F) and **Replace in Projects** (Ctrl+Shift+H)
+//! look for a text in the files; see [`project_search`].
 
 mod catalog;
 mod finder;
@@ -97,8 +100,8 @@ impl Module for FileFinderModule {
             }),
         )?;
         let workspace = cx.require_service::<ProjectWorkspace>()?;
-        project_search::contribute(cx, workspace.clone())?;
         let search = Search(Rc::new(Inner {
+            text_search: project_search::contribute(cx, workspace.clone())?,
             workspace,
             limit,
             state: RefCell::default(),
@@ -140,6 +143,10 @@ fn contribute_profile(cx: &mut ActivationContext<'_>) -> Result<(), ActivationEr
     cx.profile(
         ProfileSpec::new("search", "Search", 30)
             .view(files, ViewLocation::Left)
+            .view(
+                ViewId::literal(project_search::VIEW_SEARCH),
+                ViewLocation::Bottom,
+            )
             .buttons(BUTTONS_SEARCH),
     )
 }
@@ -168,6 +175,8 @@ struct State {
 
 struct Inner {
     workspace: Rc<ProjectWorkspace>,
+    /// What it searched for last is kept for the next start.
+    text_search: project_search::Search,
     /// How many matching files are listed; read on every draw, so a changed
     /// setting applies at once.
     limit: Setting<usize>,
@@ -466,10 +475,12 @@ impl DocumentObserver for Search {
 
 impl SessionState for Search {
     fn save(&self) -> Value {
-        json!({ "recent": self.0.state.borrow().recent })
+        let recent = &self.0.state.borrow().recent;
+        json!({ "recent": recent, "search": self.0.text_search.save() })
     }
 
     fn restore(&self, saved: &Value, _: bool, _: &mut CommandContext<'_>) {
+        self.0.text_search.restore(&saved["search"]);
         let saved = serde_json::from_value::<Vec<PathBuf>>(saved["recent"].clone());
         let mut state = self.0.state.borrow_mut();
         // The documents that were just reopened came to the front in no order

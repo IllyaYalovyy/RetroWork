@@ -256,7 +256,7 @@ fn decode(
     }
     let position = text::position(source, cursor, encoding);
     let offset = text::offset(source, position, encoding).ok();
-    let name = crate::found::file_name(&path);
+    let name = crate::servers::file_name(&path);
     let file = edits::FileEdit {
         path,
         version: None,

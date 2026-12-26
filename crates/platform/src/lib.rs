@@ -104,7 +104,7 @@ pub use contribution::{
     MenuContext, MenuItem, MenuSpec, OpenedDocument, SessionState, StatusAction, StatusLabel,
     StatusPart, StatusProgress, ToolbarGroup, ToolbarItem, ViewAction, ViewLocation, ViewSpec,
 };
-pub use form::{FieldInput, FieldValue, FormField, FormModel, FormSection};
+pub use form::{BarModel, FieldInput, FieldValue, FormField, FormModel, FormSection};
 pub use groups::{EditorGroup, EditorGroups, GroupId, SplitAxis};
 pub use gutter::{
     GutterClick, GutterMark, GutterShape, MAX_GUTTER_MARKS, MAX_GUTTER_SNAPSHOT_MARKS,
@@ -116,11 +116,12 @@ pub use line_edit::{
     FoldCommand, LineCommand, LineEdit, NewCaret, TextChange, places_like, word_at,
 };
 pub use model::{
-    ChooserCommand, ChooserModel, ChooserRow, CloseError, FilterModel, Followed, Indentation,
-    IndentationOrigin, InputAction, InputModel, MarkdownModel, NameKind, PropertyModel, Reveal,
-    RowAction, RowKind, RowMark, Severity, SourceChoice, SourceChoiceEvent, SourceChoices,
-    SourceModel, SourceStyle, TableColumn, TableModel, TableRow, TextModel, TextPoint, Tone,
-    TreeModel, TreeNode, ViewContent, ViewEvent, ViewProvider, nodes_to, typed_letters,
+    ChooserCommand, ChooserModel, ChooserRow, CloseError, CodeLine, CodeMark, FilterModel,
+    Followed, Indentation, IndentationOrigin, InputAction, InputModel, MarkdownModel, NameKind,
+    PropertyModel, Reveal, RowAction, RowKind, RowMark, Severity, SourceChoice,
+    SourceChoiceEvent, SourceChoices, SourceModel, SourceStyle, TableColumn, TableModel, TableRow,
+    TextModel, TextPoint, Tone, TreeModel, TreeNode, ViewContent, ViewEvent, ViewProvider,
+    nodes_to, typed_letters,
 };
 pub use module::{
     ActivationError, Dependency, Extension, Module, ModuleDirectory, ModuleKind, ModuleManifest,

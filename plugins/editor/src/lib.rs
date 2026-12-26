@@ -64,6 +64,7 @@
 mod commands;
 mod document;
 mod formatting;
+pub mod found;
 mod history;
 mod indentation;
 mod languages;
@@ -195,6 +196,20 @@ pub fn open_search_match(shell: &mut Shell, path: &Path, point: TextPoint) {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SearchJump(TextPoint);
 
+/// Shows `point` of `path` for a look: in the document in front when that shows
+/// the file, and else in a tab that the next file shown like this takes over. The
+/// keyboard stays where it is. The place where the user was before they looked at
+/// one or more places like this is added to the navigation history.
+pub fn look_at_source(shell: &mut Shell, path: &Path, point: TextPoint) {
+    shell.set_status("");
+    let path = path.display().to_string();
+    shell.look_at_document(source_kind(), path, native(Look(point)));
+}
+
+/// Carries the place of a look to the editor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Look(TextPoint);
+
 /// Navigates to `path` like [`open_source`] when the place in it is not known
 /// yet: the cursor stays, and [`reveal_source`] moves it later.
 pub fn go_to_source_file(shell: &mut Shell, path: &Path) {
@@ -321,6 +336,7 @@ impl Module for EditorModule {
             cx.register_command(definition)?;
         }
         register_history(cx, history)?;
+        found::contribute(cx)?;
         register_search(cx)?;
         // The first shortcut of a command is the one that menus show.
         cx.key_binding("ctrl-/", CommandId::literal(COMMAND_TOGGLE_COMMENT), None)?;

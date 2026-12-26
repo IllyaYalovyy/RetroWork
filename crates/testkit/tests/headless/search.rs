@@ -1,10 +1,9 @@
-//! Find File, the navigation history and the preview of project
-//! replacements.
+//! Find File, the navigation history and replacing in projects.
 
 use super::*;
 
 #[gpui::test]
-fn project_replacement_preview_operates_the_checklist_and_diff(cx: &mut TestAppContext) {
+fn matches_are_replaced_in_the_checked_lines_and_taken_back(cx: &mut TestAppContext) {
     cx.background_executor.allow_parking();
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path().canonicalize().unwrap();
@@ -16,7 +15,7 @@ fn project_replacement_preview_operates_the_checklist_and_diff(cx: &mut TestAppC
     .create(&root)
     .unwrap();
     let path = root.join("first.txt");
-    fs::write(&path, "needle needle\n").unwrap();
+    fs::write(&path, "a needle, a needle\n").unwrap();
     fs::write(root.join("second.txt"), "needle\n").unwrap();
     let mut driver = Headless::launch(cx, demo_platform(Path::new("packages"), None));
     driver.files = Some(root);
@@ -25,56 +24,37 @@ fn project_replacement_preview_operates_the_checklist_and_diff(cx: &mut TestAppC
     ui.choose_folder(Some(".")).unwrap();
     ui.expect_text_contains("status.message", "Opened").unwrap();
 
+    let id = |part: &str| format!("view.finder.search.{part}");
+    let (query, summary) = (id("field.query"), id("summary"));
     ui.press("ctrl-shift-h").unwrap();
-    ui.expect_focused("doc.project-search.query").unwrap();
+    ui.expect_focused(&query).unwrap();
+    // Enter waits for the lines of what was typed, and shows the first one.
     ui.type_text("needle").unwrap();
-    ui.click("doc.project-replace.text").unwrap();
+    ui.press("enter").unwrap();
+    ui.expect_focused(&id("node.first.txt:1")).unwrap();
+    ui.expect_text_contains("doc.position", "Ln 1, Col 3")
+        .unwrap();
+    ui.expect_text(&summary, "3 matches in 2 files").unwrap();
+
+    ui.click(&id("field.replacement")).unwrap();
     ui.type_text("thread").unwrap();
-    ui.click("doc.project-replace.preview").unwrap();
-    ui.expect_text_contains("doc.project-replace.match.1", "needle\" → \"thread")
+    ui.click(&id("node.second.txt.check")).unwrap();
+    ui.expect_text(&id("node.second.txt:1.check"), "off")
         .unwrap();
-    ui.click("doc.project-search.include").unwrap();
-    ui.type_text("first.txt").unwrap();
-    ui.expect_absent("doc.project-replace.apply").unwrap();
-    ui.press("enter").unwrap();
-    ui.expect_text_contains("doc.project-search.summary", "2 matches in 1 file")
+    ui.click(&id("button.replace")).unwrap();
+    ui.expect_text(&summary, "Replaced 2 matches in 1 file")
         .unwrap();
-    ui.expect_absent("doc.project-replace.file.3").unwrap();
-    ui.click("doc.project-search.include").unwrap();
-    ui.press("ctrl-a").unwrap();
-    ui.press("backspace").unwrap();
-    ui.expect_absent("doc.project-replace.apply").unwrap();
-    ui.click("doc.project-replace.preview").unwrap();
-    let diff = "doc.project-replace.diff.first.txt";
-    for collapsed in [true, false] {
-        let header = ui.visible(diff).unwrap().bounds;
-        ui.click_at(header.x - 15., header.center().1).unwrap();
-        ui.expect_selected(diff, collapsed).unwrap();
-    }
-    assert_eq!(fs::read_to_string(&path).unwrap(), "needle needle\n");
-    ui.click("doc.project-replace.cancel").unwrap();
-    ui.expect_absent("doc.project-replace.apply").unwrap();
-    ui.expect_focused("doc.project-replace.text").unwrap();
-    let mark = ui.trace_mark().unwrap();
-    ui.press("ctrl-shift-h").unwrap();
-    ui.expect_trace(mark, &[("ui.activate", "key.ctrl-shift-h")])
+    ui.expect_absent(&id("node.second.txt")).unwrap();
+    // The file is open, so the new text is not saved yet.
+    ui.expect_text_contains("doc.source", "a thread, a thread")
         .unwrap();
-    ui.press("enter").unwrap();
-    ui.click("doc.project-replace.match.2").unwrap();
-    ui.expect_selected("doc.project-replace.match.2", false)
+    assert_eq!(fs::read_to_string(&path).unwrap(), "a needle, a needle\n");
+    ui.click(&id("button.undo")).unwrap();
+    ui.expect_text("status.message", "Took the replacement back in 1 file")
         .unwrap();
-    ui.click("doc.project-replace.file.3").unwrap();
-    ui.expect_selected("doc.project-replace.match.4", false)
+    ui.expect_text(&summary, "3 matches in 2 files").unwrap();
+    ui.expect_text_contains("doc.source", "a needle, a needle")
         .unwrap();
-    scenarios::confirm_project_replacement(&mut ui).unwrap();
-    ui.expect_text("status.message", "Applied project replacement in 1 file")
-        .unwrap();
-    assert_eq!(fs::read_to_string(&path).unwrap(), "thread needle\n");
-    ui.click("menu.edit").unwrap();
-    ui.click("menu.edit.undo-project-replacement").unwrap();
-    ui.expect_text("status.message", "Undid project replacement in 1 file")
-        .unwrap();
-    assert_eq!(fs::read_to_string(path).unwrap(), "needle needle\n");
 }
 
 /// A window with the finder fixture projects `alpha` and `beta` already open,

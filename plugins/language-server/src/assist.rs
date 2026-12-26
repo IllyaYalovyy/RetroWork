@@ -42,9 +42,8 @@ use crate::{
     LanguageServers, RequestError, RequestHandle, VIEW_ASSIST, answers,
     answers::{Choice, Choices},
     edits::{DiskSnapshot, EditError, FileEdit, Known, Operation},
-    found::file_name,
     navigation::{active_session, available},
-    servers::OrganizeImports,
+    servers::{OrganizeImports, file_name},
     text::{self, Encoding},
 };
 

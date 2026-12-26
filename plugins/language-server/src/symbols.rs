@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use lsp_types::{
-    DocumentSymbol, DocumentSymbolParams, DocumentSymbolResponse, Position, Range, SymbolKind,
+    DocumentSymbol, DocumentSymbolParams, DocumentSymbolResponse, Range, SymbolKind,
     TextDocumentIdentifier,
     request::{DocumentSymbolRequest, Request as _},
 };
@@ -34,7 +34,7 @@ pub(crate) struct Symbol {
     pub(crate) path: PathBuf,
     pub(crate) depth: usize,
     pub(crate) range: Range,
-    pub(crate) selection: Position,
+    pub(crate) selection: Range,
 }
 
 /// A parameter list that is written over several lines, as if it was on one.
@@ -56,7 +56,7 @@ pub(crate) fn decode(value: Value, origin: &Path) -> serde_json::Result<Vec<Symb
                 path: origin.to_owned(),
                 depth,
                 range: symbol.range,
-                selection: symbol.selection_range.start,
+                selection: symbol.selection_range,
             });
         }
         return Ok(result);
@@ -75,7 +75,7 @@ pub(crate) fn decode(value: Value, origin: &Path) -> serde_json::Result<Vec<Symb
                         path: path_of(&location.uri)?,
                         depth: 0,
                         range: location.range,
-                        selection: location.range.start,
+                        selection: location.range,
                     })
                 })
                 .take(MAX_RESULTS)
@@ -115,7 +115,7 @@ fn flatten(symbols: Vec<DocumentSymbol>, depth: usize, path: &Path, result: &mut
             path: path.to_owned(),
             depth,
             range: symbol.range,
-            selection: symbol.selection_range.start,
+            selection: symbol.selection_range,
         });
         if let Some(children) = symbol.children {
             flatten(children, depth + 1, path, result);

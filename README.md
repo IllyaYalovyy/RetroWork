@@ -767,50 +767,48 @@ the expressions. Editing a source file clears its session-local breakpoint
 options. The underlying source breakpoints are saved per project.
 
 
-**Edit > Find in Projects** (`Ctrl+Shift+F`) opens Search Results. Type text
-and press Enter or click **Search**. Search starts in the active project.
-Turn on **All open projects** to search every open project. **Regex** uses
-line-based regular expressions. **Match case** and **Whole word** also work
-with literal text. Include and exclude globs are relative to each project
-root and accept comma-separated patterns. Each of the three fields accepts
-up to 4,096 bytes. If an edit exceeds the limit, the form shows a message
-and keeps the previous value.
+**Edit > Find in Projects** (`Ctrl+Shift+F`) shows the **Search** pane with the
+keyboard in its text field. A text that is selected in the editor is already in
+it. The list below follows what you type: under each file are its lines with a
+match, with their numbers and the match marked. The buttons beside the field
+match the case, match whole words only, or take the text as a regular
+expression, which is applied to each line.
 
-Search uses the same ignore files as Find File. Enable **Generated and
-dependencies** to include declared generated and library roots and the
-`vendor` and `node_modules` directories allowed by the ignore rules.
-`.git`, `.retrowork` and `target` stay excluded. Open editor buffers supply
-their current text when you start the search. Click a match to jump to its
-line and column. **Stop** keeps the results received so far, a new search
-replaces them, and closing a project removes its results. The summary counts
-skipped binary, over-4-MiB and unreadable files and reports the 1,000-match,
-2-MiB result or 32-MiB open-buffer limit if reached. Search scans local
-project files on demand. In the log sample, **Clear Filter** uses
-`Ctrl+Alt+F`.
+Enter or the down arrow goes to the list. The arrow keys then show each place in
+a preview tab while the keyboard stays in the list, Enter opens the place, and
+Escape goes back to the editor. **Go > Next Result** and **Previous Result**
+(`Ctrl+Alt+Down`, `Ctrl+Alt+Up`) step through the list from anywhere, and **Go >
+Back** returns to where you were before you looked at it. The lines follow your
+edits: a line that moved leads to its new place, and one that no longer has the
+match says **changed** or **deleted**.
 
-**Edit > Replace in Projects** (`Ctrl+Shift+H`) keeps the search fields and
-adds **Replace with**. **Preview** scans with those settings and shows each
-match and its replacement alongside the file diff. Clear a file or match
-checkbox to exclude it, then choose **Apply Replacement**. An empty
-replacement deletes the match. In Regex mode, use `$1` or `${name}` for
-captures and `$$` for a literal dollar sign.
+The second field limits the search to some files: names, folders or paths with
+commas between them, such as `*.rs, src/bin, !tests`. An exclamation mark leaves
+files out, and a slash at the start stands for the folder of the project. The
+list beside it chooses the current project, the open files or all open projects.
+Text that is not saved is searched as it is on the screen. The same files are
+left out as in Find File; the last button includes generated files, `vendor`,
+`node_modules` and the folders of libraries. The list ends at 1,000 lines. Files
+over 4 MiB are not searched, and the line behind the fields says so.
 
-Changing a search setting or the replacement text discards the preview.
-Choose **Preview** again to review the new results.
+**Edit > Replace in Projects** (`Ctrl+Shift+H`) adds a field for the new text.
+Each line in the list then shows the old text struck through with the new one
+behind it. Clear the check box of a line or a file to leave it out, and press
+**Replace**. An empty text deletes the matches. With a regular expression, `$1`
+and `${name}` stand for its groups and `$$` for a dollar sign.
 
-Confirmation reports and skips read-only or stale files before applying the
-rest together. Open files change in the editor and stay unsaved. **Edit >
-Undo Project Replacement** reverses the last successful replacement in this
-session. If a changed file or buffer prevents undo, the app reports the
-conflict and leaves the entire replacement in place. A preview that hits the
-128-file, 1,000-match or 2-MiB result limit must be narrowed before applying.
+Open files change in the editor and stay unsaved, the others are written to the
+disk. A file that cannot be written or that changed since the search is left out,
+and Output says why. **Undo** beside the fields, or **Edit > Undo Project
+Replacement**, takes the last replacement back as a whole. If one of its files
+changed since, nothing is taken back and the status bar says which one.
 
 After a jump, Go > Back (`Alt+Left`) returns to where you were and
 Go > Forward (`Alt+Right`) goes there again. A jump is a definition,
 reference, symbol, problem, test result, Find File or Projects selection that
 opens another file, or one of these or Go to Line moving more than ten lines
-within a file. A Search Results jump records even a nearby location. A
-closed file is opened again; a file that no longer exists is
+within a file. Looking through the lines of a search is one jump, however many
+places you look at. A closed file is opened again; a file that no longer exists is
 skipped with a message; a place past the end of a shortened line or file lands
 at that end. Each direction remembers 50 places until you quit. Places are
 line and column numbers, so they do not move with later edits, and moving the
@@ -1056,9 +1054,11 @@ separate diagnostics from the formatter process.
 The Go menu offers Go to Definition (`F12`), Go to Declaration, Go to Type
 Definition, Go to Implementations, Show Call Hierarchy, Find References
 (`Shift+F12`) and Document Symbols (`Ctrl+Shift+O`). A single definition,
-declaration, type or implementation opens at once. Other results appear in
-*Navigation*, where clicking a row jumps to its source. The call hierarchy
-lists direct callers and callees.
+declaration, type or implementation opens at once. Other results are listed in
+the **References** pane, which gets the keyboard: each file with its lines, the
+name marked in them. The keys are the same as in the Search pane, and the lines
+follow your edits. The call hierarchy lists the lines that call the function and
+the functions that it calls.
 
 **View > Outline** (`Ctrl+Alt+U`) hides or shows Outline, below Projects.
 It follows the active file and refreshes after unsaved edits while leaving
@@ -1076,7 +1076,7 @@ first, each with what contains it and its place. `module::name` narrows the
 list to a module. Enter or a click opens a symbol, Escape closes the list. It
 needs an open Rust source, whose language server is asked. Go and Code commands
 that require a server are disabled with a reason when the server does not
-advertise their method. If a result has gone outdated, run the search again.
+advertise their method.
 
 rust-analyzer analyses with the features, target triple and environment
 of the workspace project's active build configuration or Cargo defaults for
@@ -1489,7 +1489,7 @@ UI test; [docs/quality.md](docs/quality.md) explains the gates and budgets.
 | `plugins/terminal` | Bundled module: shells in the window, their screens and the links in their text. |
 | `plugins/terminal-view` | The Terminal view, drawn with GPUI. |
 | `plugins/test-writer` | Bundled module: tests for the function at the caret that a language model writes, and that ran before they are shown. |
-| `plugins/language-server` | Bundled module: language server processes, document synchronization, diagnostics, the code commands of the Go menu and the Navigation view. |
+| `plugins/language-server` | Bundled module: language server processes, document synchronization, diagnostics, the code commands of the Go menu and the References view. |
 | `plugins/rust` | Bundled module: the rust-analyzer adapter for Cargo workspaces and standalone packages. |
 | `plugins/cargo` | Bundled module: the Cargo provider (`cargo metadata`, JSON compiler messages). |
 | `plugins/ninja` | Bundled module: Ninja discovery, shared actions and a custom Clean action. |

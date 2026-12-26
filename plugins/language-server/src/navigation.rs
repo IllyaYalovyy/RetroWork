@@ -1,29 +1,26 @@
-//! Cursor navigation with its Navigation view, and the search for symbols.
+//! Cursor navigation with its list of references, and the search for symbols.
 //!
 //! One search runs at a time; a new one withdraws the one still waiting. An
 //! answer for text that changed meanwhile is refused by
-//! [`LanguageServers::request`], and a listed result that no longer means
-//! what the server meant is marked outdated and refused (see [`crate::found`]).
-//! A result in a closed file is opened first; the cursor is placed once the
-//! Editor has loaded its text, and only if that text is the one the server
-//! read and the document has not changed in between. Once such a file is
-//! loaded, its other results are checked against that text at once.
+//! [`LanguageServers::request`]. The worker reads the lines that the answer
+//! names, from the text that the server had: the one of an open document when it
+//! was asked, or else the file. From then on the list follows the edits (see
+//! [`retrowork_editor::found`]), so every result leads to its line.
 
 mod symbol_search;
 
 use std::{
     cell::{Cell, RefCell},
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     path::{Path, PathBuf},
     rc::Rc,
-    sync::Arc,
 };
 
 use lsp_types::{
     CallHierarchyIncomingCall, CallHierarchyIncomingCallsParams, CallHierarchyItem,
     CallHierarchyOutgoingCall, CallHierarchyOutgoingCallsParams, CallHierarchyPrepareParams,
-    GotoDefinitionParams, GotoDefinitionResponse, Location, OneOf, Position, ReferenceContext,
-    ReferenceParams, TextDocumentIdentifier, TextDocumentPositionParams, Uri,
+    GotoDefinitionParams, GotoDefinitionResponse, Location, OneOf, Position, Range,
+    ReferenceContext, ReferenceParams, TextDocumentIdentifier, TextDocumentPositionParams, Uri,
     WorkspaceSymbolParams, WorkspaceSymbolResponse,
     request::{
         CallHierarchyIncomingCalls, CallHierarchyOutgoingCalls, CallHierarchyPrepare,
@@ -31,19 +28,20 @@ use lsp_types::{
         Request as _, WorkspaceSymbolRequest,
     },
 };
+use retrowork_editor::found::{FoundFile, FoundLine, FoundList, FoundLists, SeenText};
 use retrowork_platform::{
-    CommandContext, CommandError, DocumentId, DocumentObserver, FocusTarget, Inbox, Reveal, Shell,
-    TableColumn, TableModel, TableRow, TextPoint, Tone, ViewContent, ViewEvent, ViewId,
-    ViewProvider, document_session::DocumentSession,
+    BarModel, CodeMark, CommandContext, CommandError, DocumentId, DocumentObserver as _,
+    FocusTarget, Followed, NameKind, RowKind, Shell, TextPoint, Tone, TreeModel, ViewContent,
+    ViewEvent, ViewId, ViewProvider, document_session::DocumentSession,
 };
+use ropey::{LineType, Rope};
 use serde_json::Value;
 
 use crate::{
     LanguageServers, RequestError, RequestHandle, VIEW_LOCATIONS,
-    files::{FileWorker, Looks},
-    found::{self, Found, FoundSymbol, Loaded, Seen, file_name},
+    files::{FileWorker, Looked},
     outline::name_kind,
-    servers::path_of,
+    servers::{file_name, path_of},
     symbols,
     text::{self, Encoding},
 };
@@ -137,127 +135,58 @@ impl Query {
             Self::Declaration => ("declaration", "declarations", "of"),
             Self::TypeDefinition => ("type definition", "type definitions", "of"),
             Self::Implementations => ("implementation", "implementations", "of"),
-            Self::CallHierarchy => ("call", "calls", "for"),
+            Self::CallHierarchy => ("call", "calls", "to or from"),
             Self::WorkspaceSymbols => ("symbol", "symbols", "matching"),
             Self::References => ("reference", "references", "to"),
             Self::Symbols => ("symbol", "symbols", "in"),
         };
+        let about = if subject.is_empty() {
+            String::new()
+        } else {
+            format!(" {relation} `{subject}`")
+        };
         match count {
-            0 => format!("No {many} {relation} `{subject}` found"),
-            1 => format!("1 {one} {relation} `{subject}`"),
-            count => format!("{count} {many} {relation} `{subject}`"),
+            0 if about.is_empty() => format!("No {many} found at the caret"),
+            0 => format!("No {many}{about} found"),
+            1 => format!("1 {one}{about}"),
+            MAX_RESULTS => format!("The first {count} {many}{about}"),
+            count => format!("{count} {many}{about}"),
         }
     }
-}
-
-/// The latest results, shown in the Navigation view.
-#[derive(Default)]
-struct Results {
-    /// The search that found them; `None` before the first.
-    query: Option<Query>,
-    summary: String,
-    found: Vec<Found>,
-    /// The folder listed paths are relative to.
-    base: PathBuf,
-    selected: Option<usize>,
-    /// Calls also depend on their originating search.
-    source: Option<Arc<Answer>>,
-}
-
-/// A jump waiting for its target file to load, with the search to recheck.
-struct PendingJump {
-    sequence: u64,
-    document: Option<DocumentId>,
-    previous_reveal: Option<Reveal>,
-    found: Found,
-    refusal: String,
-    source: Option<Arc<Answer>>,
-    focus_editor: bool,
 }
 
 /// The searches of the application and their latest results.
 pub struct Navigation {
     servers: Rc<LanguageServers>,
-    inbox: Inbox,
     pending: RefCell<Option<RequestHandle>>,
     /// Numbers searches, so the answer of a superseded one is not shown.
     serial: Cell<u64>,
-    results: RefCell<Results>,
+    /// What was found last.
+    list: FoundList,
+    /// What the list is about; empty before the first search.
+    summary: RefCell<String>,
+    lists: Rc<FoundLists>,
     symbols: RefCell<Option<SymbolSearch>>,
-    /// Looks at the files of the latest answer.
+    /// Reads the lines of the latest answer.
     files: FileWorker,
-    opening: RefCell<Option<PendingJump>>,
-    /// Invalidates cursor moves that were already queued before a new action.
-    jump_sequence: Cell<u64>,
 }
 
 impl Navigation {
-    /// Searches through `servers`, whose answers' files `files` looks at.
-    pub(crate) fn new(servers: Rc<LanguageServers>, inbox: Inbox, files: FileWorker) -> Self {
+    /// Searches through `servers`. `files` reads the lines of the answers.
+    pub(crate) fn new(
+        servers: Rc<LanguageServers>,
+        lists: Rc<FoundLists>,
+        files: FileWorker,
+    ) -> Self {
         Self {
             servers,
-            inbox,
             pending: RefCell::default(),
             serial: Cell::new(0),
-            results: RefCell::default(),
+            list: lists.list(),
+            summary: RefCell::default(),
+            lists,
             symbols: RefCell::default(),
             files,
-            opening: RefCell::default(),
-            jump_sequence: Cell::new(0),
-        }
-    }
-
-    /// Withdraws any pending or queued jump before a new search or selection.
-    fn cancel_jump(&self) {
-        self.opening.take();
-        self.jump_sequence.set(self.jump_sequence.get() + 1);
-    }
-
-    /// Opens the place of a current result. A file that was closed when the
-    /// answer arrived and has not loaded since is opened first; its cursor
-    /// moves once its text has loaded and is found to be the text the server
-    /// read. When it has loaded already, the jump names its place at once, so
-    /// that a place left in the same file is remembered. The caller has
-    /// already withdrawn the previous jump.
-    fn open(
-        &self,
-        found: &Found,
-        refusal: String,
-        source: Option<Arc<Answer>>,
-        definition: bool,
-        shell: &mut Shell,
-    ) {
-        if let Some(answer) = &source {
-            shell.use_dependency_workspace(&found.file, &answer.root);
-        }
-        let open = |shell: &mut Shell, point| {
-            if definition {
-                retrowork_editor::open_search_match(shell, &found.file, point);
-                shell.request_focus(FocusTarget::DocumentEditor);
-            } else {
-                retrowork_editor::open_source(shell, &found.file, point);
-            }
-        };
-        let loaded = Loaded::find(shell, &found.file);
-        match (&found.seen, found.point(shell), loaded) {
-            (Seen::Open(..), Some(point), _) => open(shell, point),
-            (Seen::Closed(_), _, Some(loaded)) if found.matches(&loaded.text) => {
-                let point = found.point_in(&loaded.text);
-                open(shell, point);
-            }
-            (Seen::Closed(_), _, Some(_)) => shell.set_status(refusal),
-            _ => {
-                *self.opening.borrow_mut() = Some(PendingJump {
-                    sequence: self.jump_sequence.get(),
-                    document: source_document(shell, &found.file).map(|doc| doc.id),
-                    previous_reveal: source_reveal(shell, &found.file),
-                    found: found.clone(),
-                    refusal,
-                    source,
-                    focus_editor: definition,
-                });
-                retrowork_editor::go_to_source_file(shell, &found.file);
-            }
         }
     }
 
@@ -274,7 +203,6 @@ impl Navigation {
         if let Some(previous) = self.pending.take() {
             self.servers.cancel(&previous);
         }
-        self.cancel_jump();
         let serial = self.serial.get() + 1;
         self.serial.set(serial);
         self.files.cancel();
@@ -337,6 +265,7 @@ impl Navigation {
             query,
             subject,
             document,
+            row: point.line - 1,
             origin,
             revision: session.revision(),
             generation: self.servers.generation(document),
@@ -453,7 +382,8 @@ impl Navigation {
         cx.shell.set_status(message);
     }
 
-    /// Checks the files on the worker before showing the results.
+    /// Has the worker read the lines of the results, and then shows them. The
+    /// list of symbols needs no lines.
     fn read_results(
         &self,
         answer: Answer,
@@ -461,100 +391,173 @@ impl Navigation {
         places: Result<Vec<Place>, String>,
         cx: &mut CommandContext<'_>,
     ) {
-        let query = answer.query;
-        let places = match places {
-            Ok(places) => places,
-            Err(error) => {
-                self.report(query, &error, cx);
-                return;
+        match places {
+            Err(error) => self.report(answer.query, &error, cx),
+            Ok(places) if answer.query == Query::WorkspaceSymbols => {
+                self.show_symbols(answer, open, places, cx);
             }
-        };
-        let mut paths: Vec<PathBuf> = places.iter().map(|place| place.path.clone()).collect();
-        paths.sort();
-        paths.dedup();
-        let inbox = cx.services.inbox();
-        let submitted = self.files.submit(paths, move |looks| {
-            let _ = inbox.post_blocking(Box::new(move |cx| {
-                if let Some(navigation) = cx.services.get::<Navigation>() {
-                    navigation.show(answer, places, &looks, &open, cx);
-                }
-            }));
-        });
-        if let Err(error) = submitted {
-            self.report(
-                query,
-                &format!("cannot read the files of the results: {error}"),
-                cx,
-            );
+            Ok(places) => self.read_lines(answer, open, places, cx),
         }
     }
 
-    /// Opens a single current jump target or replaces the Navigation results.
-    /// Nothing is shown if the document asked about was edited, saved under
-    /// another name or closed while the results' files were read.
-    fn show(
+    fn read_lines(
         &self,
         answer: Answer,
+        open: OpenDocuments,
         places: Vec<Place>,
-        looks: &Looks,
-        open: &OpenDocuments,
         cx: &mut CommandContext<'_>,
     ) {
+        let query = answer.query;
+        let (encoding, inbox) = (answer.encoding, cx.services.inbox());
+        let submitted = self.files.submit(
+            by_file(places),
+            move |places, looked| read_file(places, looked, &open, encoding),
+            move |mut files| {
+                answer.arrange(&mut files);
+                let _ = inbox.post_blocking(Box::new(move |cx| {
+                    if let Some(navigation) = cx.services.get::<Navigation>() {
+                        navigation.show(&answer, files, cx);
+                    }
+                }));
+            },
+        );
+        if let Err(error) = submitted {
+            let error = format!("cannot read the files of the results: {error}");
+            self.report(query, &error, cx);
+        }
+    }
+
+    /// Goes to a single definition, or lists what was found. Nothing is shown if
+    /// the document asked about was edited, saved under another name or closed
+    /// while the lines were read.
+    fn show(&self, answer: &Answer, mut files: Vec<FoundFile>, cx: &mut CommandContext<'_>) {
         if answer.serial != self.serial.get() {
             return;
         }
         let query = answer.query;
-        if !answer.is_current(&self.servers, cx.shell) {
+        let is_symbol = query == Query::WorkspaceSymbols;
+        if !is_symbol && !answer.is_current(&self.servers, cx.shell) {
             self.report(query, &RequestError::Outdated.to_string(), cx);
             return;
         }
-        let mut found = answer.found(places, looks, open);
-        if query == Query::WorkspaceSymbols {
-            self.show_symbols(answer, found, cx);
-            return;
-        }
-        if query == Query::Definition {
-            let mut destinations = HashSet::new();
-            found.retain(|item| destinations.insert((item.file.clone(), item.position)));
-        }
-        if matches!(
+        let is_jump = matches!(
             query,
             Query::Definition | Query::Declaration | Query::TypeDefinition | Query::Implementations
-        ) && let [destination] = found.as_slice()
+        );
+        if (is_symbol || is_jump)
+            && let [file] = files.as_slice()
+            && file.lines.len() == 1
         {
-            let refusal = outdated(destination, query);
-            if destination.is_current(cx.shell) {
-                self.cancel_jump();
-                self.open(
-                    destination,
-                    refusal,
-                    None,
-                    query == Query::Definition,
-                    cx.shell,
-                );
-                return;
-            }
-            if query == Query::Definition {
-                cx.shell.set_status(refusal);
-                return;
-            }
+            cx.shell.set_status("");
+            self.lists.jump(files.remove(0), cx.shell);
+            return;
         }
-        let summary = query.summary(found.len(), &answer.subject);
+        let lines = files.iter().flat_map(|file| &file.lines);
+        let count = lines.map(|line| line.marks().len().max(1)).sum();
+        let summary = query.summary(count, &answer.subject);
         cx.shell.set_status(&summary);
-        let listed = !found.is_empty();
-        let base = found::common_folder(&answer.root, &found);
-        *self.results.borrow_mut() = Results {
-            query: Some(query),
-            summary,
-            base,
-            found,
-            selected: None,
-            source: (query == Query::CallHierarchy).then(|| Arc::new(answer)),
+        let in_files = match files.len() {
+            0 | 1 => summary,
+            count => format!("{summary} in {count} files"),
         };
-        if listed {
-            cx.shell.show_view(ViewId::literal(VIEW_LOCATIONS));
+        *self.summary.borrow_mut() = in_files;
+        let is_listed = !files.is_empty();
+        self.list.show(files, cx.shell);
+        if is_listed {
+            self.list.select_line(&answer.origin, answer.row);
+            let view = ViewId::literal(VIEW_LOCATIONS);
+            cx.shell.show_view(view.clone());
+            cx.shell.request_focus(FocusTarget::ViewTree(view));
         }
     }
+}
+
+/// The places of each file, in the order in which the files were named first.
+fn by_file(places: Vec<Place>) -> Vec<(PathBuf, Vec<Place>)> {
+    let mut files: Vec<(PathBuf, Vec<Place>)> = Vec::new();
+    let mut known = HashMap::new();
+    for place in places {
+        let file = *known
+            .entry((place.group, place.path.clone()))
+            .or_insert_with(|| {
+                files.push((place.path.clone(), Vec::new()));
+                files.len() - 1
+            });
+        files[file].1.push(place);
+    }
+    files
+}
+
+/// Reads the lines of `places`, which are in the file that was looked at, from
+/// the text that the server had of it.
+fn read_file(
+    places: Vec<Place>,
+    looked: Looked,
+    open: &OpenDocuments,
+    encoding: Encoding,
+) -> FoundFile {
+    let seen = open.get(&looked.identity).cloned();
+    let text = match &seen {
+        Some(seen) => seen.text.clone(),
+        None => Rope::from_str(&looked.text.unwrap_or_default()),
+    };
+    let group = places.first().map_or("", |place| place.group);
+    let count = text.len_lines(LineType::LF_CR);
+    let mut lines: BTreeMap<usize, (Vec<CodeMark>, Option<String>)> = BTreeMap::new();
+    for place in places {
+        let row = place.range.start.line as usize;
+        let (marks, detail) = lines.entry(row).or_default();
+        *detail = detail.take().or(place.detail);
+        if row < count {
+            let start = text.line_to_byte_idx(row, LineType::LF_CR);
+            let end = text::line_content(&text, row).len();
+            let byte = |position| {
+                text::offset(&text, position, encoding)
+                    .map_or(end, |offset| (offset - start).min(end))
+            };
+            marks.push(CodeMark {
+                range: byte(place.range.start)..byte(place.range.end),
+                replacement: None,
+            });
+        }
+    }
+    let lines = lines.into_iter().map(|(row, (mut marks, detail))| {
+        marks.sort_by_key(|mark| mark.range.start);
+        let mut end = 0;
+        marks.retain(|mark| {
+            let is_apart = mark.range.start >= end;
+            end = end.max(mark.range.end);
+            is_apart
+        });
+        let line = if row < count {
+            text::line_content(&text, row).to_string()
+        } else {
+            String::new()
+        };
+        let line = FoundLine::new(row, &line, marks);
+        match detail {
+            Some(detail) => line.with_detail(detail),
+            None => line,
+        }
+    });
+    FoundFile {
+        path: looked.identity,
+        name: String::new(),
+        group: group.to_owned(),
+        kind: RowKind::File,
+        lines: lines.collect(),
+        seen,
+        workspace: None,
+    }
+}
+
+/// The folder in which listed paths start: `root`, or the one above it when a
+/// file is in a folder beside it. Any other file is listed with its whole path.
+fn listed_from<'a>(root: &'a Path, mut files: impl Iterator<Item = &'a Path>) -> &'a Path {
+    let above = root.parent().filter(|above| above.parent().is_some());
+    let is_beside =
+        |above: &&Path| files.any(|file| file.starts_with(above) && !file.starts_with(root));
+    above.filter(is_beside).unwrap_or(root)
 }
 
 fn invalid(error: serde_json::Error) -> String {
@@ -569,15 +572,15 @@ pub(crate) fn decode_list<T: serde::de::DeserializeOwned>(value: Value) -> Resul
 
 /// The places in the answer to a search for definitions, declarations or
 /// implementations.
-pub(crate) fn decode_targets(value: Value) -> Result<Vec<(Uri, Position)>, String> {
-    let at = |location: Location| (location.uri, location.range.start);
+pub(crate) fn decode_targets(value: Value) -> Result<Vec<(Uri, Range)>, String> {
+    let at = |location: Location| (location.uri, location.range);
     let answer: Option<GotoDefinitionResponse> = serde_json::from_value(value).map_err(invalid)?;
     Ok(match answer {
         None => Vec::new(),
         Some(GotoDefinitionResponse::Scalar(location)) => vec![at(location)],
         Some(GotoDefinitionResponse::Array(locations)) => locations.into_iter().map(at).collect(),
         Some(GotoDefinitionResponse::Link(links)) => (links.into_iter())
-            .map(|link| (link.target_uri, link.target_selection_range.start))
+            .map(|link| (link.target_uri, link.target_selection_range))
             .collect(),
     })
 }
@@ -637,28 +640,32 @@ impl Direction {
         result: Result<crate::servers::Answered, RequestError>,
         limit: usize,
     ) -> Result<Vec<Place>, String> {
-        fn place(item: CallHierarchyItem, kind: &str) -> Option<Place> {
-            Some(Place {
-                name: item.name,
-                kind: kind.into(),
-                symbol: None,
-                path: path_of(&item.uri)?,
-                start: item.selection_range.start,
-            })
-        }
-
-        Ok(match self {
+        let places: Vec<_> = match self {
+            // The lines with the calls in the function that has them.
             Self::Incoming => decode_reply(result, decode_list::<CallHierarchyIncomingCall>)?
                 .into_iter()
-                .filter_map(|call| place(call.from, "incoming call"))
+                .filter_map(|call| Some((path_of(&call.from.uri)?, call)))
+                .flat_map(|(path, call)| {
+                    (call.from_ranges.into_iter()).map(move |range| Place {
+                        group: "Called from",
+                        detail: Some(format!("in {}", call.from.name)),
+                        ..Place::new(path.clone(), range)
+                    })
+                })
                 .take(limit)
                 .collect(),
             Self::Outgoing => decode_reply(result, decode_list::<CallHierarchyOutgoingCall>)?
                 .into_iter()
-                .filter_map(|call| place(call.to, "outgoing call"))
+                .filter_map(|call| {
+                    Some(Place {
+                        group: "Calls to",
+                        ..Place::new(path_of(&call.to.uri)?, call.to.selection_range)
+                    })
+                })
                 .take(limit)
                 .collect(),
-        })
+        };
+        Ok(places)
     }
 }
 
@@ -710,32 +717,66 @@ impl CallSearch {
 }
 
 /// What is needed to understand an answer.
+#[derive(Clone)]
 struct Answer {
     /// The search it answers.
     serial: u64,
     query: Query,
     /// The word searched for, or the file name of the document.
     subject: String,
-    /// The document asked about, its path and its revision then.
+    /// The document asked about, its path and its revision then, and the row of
+    /// the place in it.
     document: DocumentId,
     origin: PathBuf,
     revision: u64,
+    row: usize,
     generation: Option<u64>,
-    /// The folder the server analyses, where listed paths start at most.
+    /// The folder the server analyses, in which listed paths start.
     root: PathBuf,
     encoding: Encoding,
 }
 
-/// The text of open documents when the request was sent, by path.
-type OpenDocuments = HashMap<PathBuf, Seen>;
+/// The texts that the server had of open documents when it was asked, by path.
+/// It read every other file from the disk.
+type OpenDocuments = HashMap<PathBuf, SeenText>;
+
+/// What the server tells about a symbol of the workspace.
+#[derive(Clone, Debug)]
+struct FoundSymbol {
+    name: String,
+    kind: NameKind,
+    /// The module or type that has it, or nothing if the server does not say.
+    container: String,
+}
 
 /// A place as the server names it, with the path of its file URI.
+#[derive(Clone, Debug)]
 struct Place {
-    name: String,
-    kind: String,
-    symbol: Option<FoundSymbol>,
     path: PathBuf,
-    start: Position,
+    range: Range,
+    /// Set in an answer of the symbol search.
+    symbol: Option<FoundSymbol>,
+    /// The row above the files that belong together.
+    group: &'static str,
+    /// What to say behind its line.
+    detail: Option<String>,
+}
+
+impl Place {
+    fn new(path: PathBuf, range: Range) -> Self {
+        Self {
+            path,
+            range,
+            symbol: None,
+            group: "",
+            detail: None,
+        }
+    }
+
+    /// The name of a result of the symbol search.
+    fn symbol_name(&self) -> &str {
+        self.symbol.as_ref().map_or("", |symbol| &symbol.name)
+    }
 }
 
 impl Answer {
@@ -749,85 +790,70 @@ impl Answer {
                 })
     }
 
+    /// Names the files and puts them in order: the one asked about, then the
+    /// others by their path.
+    fn arrange(&self, files: &mut [FoundFile]) {
+        let base = listed_from(&self.root, files.iter().map(|file| file.path.as_path()));
+        let base = base.to_owned();
+        for file in files.iter_mut() {
+            let name = file.path.strip_prefix(&base).unwrap_or(&file.path);
+            file.name = name.display().to_string();
+            file.workspace = Some(self.root.clone());
+        }
+        let groups: Vec<_> = files.iter().map(|file| file.group.clone()).collect();
+        files.sort_by_cached_key(|file| {
+            let group = groups.iter().position(|group| *group == file.group);
+            (group, file.path != self.origin, file.path.clone())
+        });
+    }
+
     /// The places in a server's answer, in the server's order, at most
     /// [`MAX_RESULTS`]. Places outside files are left out.
     fn places(&self, value: Value) -> Result<Vec<Place>, String> {
-        let at = |name: &str, kind: &str, uri: &Uri, start: Position| {
-            Some(Place {
-                name: name.to_owned(),
-                kind: kind.to_owned(),
-                symbol: None,
-                path: path_of(uri)?,
-                start,
-            })
-        };
-        let subject = self.subject.as_str();
         let places = match self.query {
             Query::Definition
             | Query::Declaration
             | Query::TypeDefinition
-            | Query::Implementations => {
-                let kind = match self.query {
-                    Query::Declaration => "declaration",
-                    Query::TypeDefinition => "type definition",
-                    Query::Implementations => "implementation",
-                    _ => "definition",
-                };
-                (decode_targets(value)?.iter())
-                    .filter_map(|(uri, start)| at(subject, kind, uri, *start))
-                    .take(MAX_RESULTS)
-                    .collect()
-            }
-            Query::References => serde_json::from_value::<Option<Vec<Location>>>(value)
-                .map_err(invalid)?
-                .unwrap_or_default()
-                .iter()
-                .filter_map(|location| {
-                    at(subject, "reference", &location.uri, location.range.start)
-                })
+            | Query::Implementations => (decode_targets(value)?.into_iter())
+                .filter_map(|(uri, range)| Some(Place::new(path_of(&uri)?, range)))
+                .take(MAX_RESULTS)
+                .collect(),
+            Query::References => (decode_list::<Location>(value)?.into_iter())
+                .filter_map(|location| Some(Place::new(path_of(&location.uri)?, location.range)))
                 .take(MAX_RESULTS)
                 .collect(),
             Query::Symbols => symbols::decode(value, &self.origin)
                 .map_err(invalid)?
                 .into_iter()
-                .map(|symbol| Place {
-                    name: format!("{}{}", "  ".repeat(symbol.depth), symbol.name),
-                    kind: format!("{:?}", symbol.kind),
-                    symbol: None,
-                    path: symbol.path,
-                    start: symbol.selection,
-                })
+                .map(|symbol| Place::new(symbol.path, symbol.selection))
                 .collect(),
             Query::WorkspaceSymbols => {
-                let symbol = |name: &str, kind, container: Option<&String>, location: &Location| {
+                let symbol = |name: String, kind, container: Option<String>, location: Location| {
                     Some(Place {
                         symbol: Some(FoundSymbol {
+                            name,
                             kind: name_kind(kind),
-                            container: container.cloned().unwrap_or_default(),
+                            container: container.unwrap_or_default(),
                         }),
-                        ..at(name, "", &location.uri, location.range.start)?
+                        ..Place::new(path_of(&location.uri)?, location.range)
                     })
                 };
-                match serde_json::from_value::<Option<WorkspaceSymbolResponse>>(value)
-                    .map_err(invalid)?
-                {
+                let answer: Option<WorkspaceSymbolResponse> =
+                    serde_json::from_value(value).map_err(invalid)?;
+                match answer {
                     None => Vec::new(),
-                    Some(WorkspaceSymbolResponse::Flat(symbols)) => symbols
-                        .iter()
+                    Some(WorkspaceSymbolResponse::Flat(symbols)) => (symbols.into_iter())
                         .filter_map(|found| {
-                            let container = found.container_name.as_ref();
-                            symbol(&found.name, found.kind, container, &found.location)
+                            symbol(found.name, found.kind, found.container_name, found.location)
                         })
                         .take(MAX_RESULTS)
                         .collect(),
-                    Some(WorkspaceSymbolResponse::Nested(symbols)) => symbols
-                        .iter()
+                    Some(WorkspaceSymbolResponse::Nested(symbols)) => (symbols.into_iter())
                         .filter_map(|found| {
-                            let OneOf::Left(location) = &found.location else {
+                            let OneOf::Left(location) = found.location else {
                                 return None;
                             };
-                            let container = found.container_name.as_ref();
-                            symbol(&found.name, found.kind, container, location)
+                            symbol(found.name, found.kind, found.container_name, location)
                         })
                         .take(MAX_RESULTS)
                         .collect(),
@@ -838,47 +864,17 @@ impl Answer {
         Ok(places)
     }
 
-    /// What every open document with an editing session is, by its path:
-    /// its revision, if the answering server had that text or the document
-    /// has no unsaved edits, and otherwise unknown to the server.
+    /// The texts that the server has of open documents, or that are the ones of
+    /// their files.
     fn open_documents(&self, servers: &LanguageServers, shell: &Shell) -> OpenDocuments {
-        (shell.documents().iter())
-            .filter_map(|document| {
-                let session = document.provider.analysis_session()?;
-                let path = session.backing_path()?;
-                let revision = session.revision();
-                let seen = if servers.has_text(self.document, document.id, revision)
-                    || !session.status().dirty
-                {
-                    Seen::Open(document.id, revision)
-                } else {
-                    Seen::Unknown
-                };
-                Some((path, seen))
-            })
-            .collect()
-    }
-
-    /// Associates each place with the worker's file identity and the known
-    /// text, either a recorded open revision or the digest read from disk.
-    fn found(&self, places: Vec<Place>, looks: &Looks, open: &OpenDocuments) -> Vec<Found> {
-        (places.into_iter())
-            .filter_map(|place| {
-                let looked = looks.get(&place.path)?;
-                let file = looked.identity.clone();
-                let seen = (open.get(&file).cloned())
-                    .unwrap_or_else(|| Seen::Closed(looked.digest.clone()));
-                Some(Found {
-                    name: place.name,
-                    kind: place.kind,
-                    symbol: place.symbol,
-                    position: place.start,
-                    encoding: self.encoding,
-                    seen,
-                    file,
-                })
-            })
-            .collect()
+        let mut open = SeenText::of_open_documents(shell);
+        open.retain(|_, seen| {
+            let session = (shell.document(seen.document))
+                .and_then(|document| document.provider.analysis_session());
+            servers.has_text(self.document, seen.document, seen.revision)
+                || session.is_some_and(|session| !session.status().dirty)
+        });
+        open
     }
 }
 
@@ -902,341 +898,57 @@ pub(crate) fn available(
         .map_err(|error| error.to_string())
 }
 
-impl DocumentObserver for Navigation {
-    /// Places the cursor of a file opened for a result once its text has
-    /// loaded, or says why it does not.
-    fn documents_changed(&self, shell: &Shell) {
-        let Some(mut jump) = self.opening.take() else {
-            return;
-        };
-        let Some(document) = source_document(shell, &jump.found.file) else {
-            return;
-        };
-        let id = document.id;
-        if jump.document.is_some_and(|original| original != id)
-            || !is_active(shell, id)
-            || source_reveal(shell, &jump.found.file) != jump.previous_reveal
-        {
-            return;
-        }
-        jump.document = Some(id);
-        let Some(loaded) = Loaded::find(shell, &jump.found.file) else {
-            self.opening.replace(Some(jump));
-            return;
-        };
-        let point = jump
-            .found
-            .matches(&loaded.text)
-            .then(|| jump.found.point_in(&loaded.text));
-        let (file, refusal) = (jump.found.file.clone(), jump.refusal.clone());
-        let sequence = jump.sequence;
-        let previous_reveal = jump.previous_reveal;
-        let source = jump.source.clone();
-        let focus_editor = jump.focus_editor;
-        // The observer cannot move the cursor. Recheck the pending jump,
-        // its origin if tracked, and the target when the inbox delivers it.
-        let posted = self.inbox.try_post(Box::new(move |cx| {
-            let Some(navigation) = cx.services.get::<Navigation>() else {
-                return;
-            };
-            if sequence != navigation.jump_sequence.get()
-                || !is_active(cx.shell, id)
-                || source_reveal(cx.shell, &file) != previous_reveal
-            {
-                return;
-            }
-            if let Some(source) = source
-                && !source.is_current(&navigation.servers, cx.shell)
-            {
-                cx.shell.set_status(outdated_search(source.query));
-                return;
-            }
-            if reveal(cx.shell, &loaded, &file, point, &refusal) && focus_editor {
-                cx.shell.request_focus(FocusTarget::DocumentEditor);
-            }
-        }));
-        // A full inbox leaves the result waiting for a later turn.
-        if posted.is_err() {
-            *self.opening.borrow_mut() = Some(jump);
-        }
-    }
-}
-
-fn is_active(shell: &Shell, id: DocumentId) -> bool {
-    shell
-        .active_document()
-        .is_some_and(|document| document.id == id)
-}
-
-fn source_document<'a>(shell: &'a Shell, file: &Path) -> Option<&'a retrowork_platform::Document> {
-    shell.documents().iter().find(|document| {
-        document.kind.as_str() == retrowork_editor::DOCUMENT_SOURCE
-            && document.backing_file() == Some(file)
-    })
-}
-
-/// The editor's most recent navigation request for this file, also during loading.
-fn source_reveal(shell: &Shell, file: &Path) -> Option<Reveal> {
-    let document = source_document(shell, file)?;
-    match document.provider.content(shell) {
-        ViewContent::Source(source) => source.reveal,
-        _ => None,
-    }
-}
-
-/// Moves the cursor to `point` in the document that loaded `file`, if that
-/// document still shows the text `point` was counted in; otherwise shows
-/// `refusal`. Never opens `file` again.
-fn reveal(
-    shell: &mut Shell,
-    loaded: &Loaded,
-    file: &Path,
-    point: Option<TextPoint>,
-    refusal: &str,
-) -> bool {
-    match point {
-        Some(point) if loaded.is_current(shell, file) => {
-            retrowork_editor::reveal_source(shell, file, point);
-            true
-        }
-        _ => {
-            shell.set_status(refusal);
-            false
-        }
-    }
-}
-
-/// Why a result does not open.
-fn outdated(found: &Found, query: Query) -> String {
-    format!(
-        "This result does not reflect the current text of {}; run {} again",
-        file_name(&found.file),
-        query.title()
-    )
-}
-
-/// Why the source search must be run again before opening its results.
-fn outdated_search(query: Query) -> String {
-    format!("The search is outdated. Run {} again.", query.title())
-}
-
-/// Lists the latest results; selecting one opens its place.
+/// Lists what was found last; selecting a row shows its place.
 pub(crate) struct LocationsView(pub(crate) Rc<Navigation>);
 
 impl ViewProvider for LocationsView {
-    fn content(&self, shell: &Shell) -> ViewContent {
-        let results = self.0.results.borrow();
-        let current = results
-            .source
-            .as_ref()
-            .is_none_or(|answer| answer.is_current(&self.0.servers, shell));
-        let rows: Vec<TableRow> = (results.found.iter())
-            .map(|found| {
-                let mut location = found.location(shell, &results.base);
-                let tone = if current && found.is_current(shell) {
-                    Tone::Normal
-                } else {
-                    location.push_str(" (outdated)");
-                    Tone::Muted
-                };
-                TableRow {
-                    kind: None,
-                    cells: vec![found.name.clone(), found.kind.clone(), location],
-                    tone,
-                }
-            })
-            .collect();
-        ViewContent::Table(TableModel {
-            columns: vec![
-                TableColumn::new("Symbol", Some(220.)),
-                TableColumn::new("Kind", Some(110.)),
-                TableColumn::new("Location", None).keeping_end(),
-            ],
-            rows: Rc::new(rows),
-            selected: results.selected,
-            filter: None,
-            summary: if results.query.is_none() {
-                "Use Go to Definition, Find References or Document Symbols on a source file.".into()
-            } else {
-                results.summary.clone()
-            },
+    fn content(&self, _: &Shell) -> ViewContent {
+        let summary = self.0.summary.borrow().clone();
+        let roots = self.0.list.rows();
+        let empty_hint = if summary.is_empty() {
+            "Find References lists the uses of the name at the caret here".to_owned()
+        } else {
+            summary.clone()
+        };
+        ViewContent::Tree(TreeModel {
+            bar: (!roots.is_empty()).then(|| BarModel {
+                summary,
+                ..BarModel::default()
+            }),
+            roots,
+            selected: self.0.list.selected(),
+            follows: Some(Followed::Nothing),
+            empty_hint,
+            ..TreeModel::default()
         })
     }
 
     fn handle(&self, event: ViewEvent, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
-        let ViewEvent::RowSelect(row) = event else {
-            return Ok(());
-        };
-        let mut results = self.0.results.borrow_mut();
-        let Some(found) = results.found.get(row).cloned() else {
-            return Ok(());
-        };
-        self.0.cancel_jump();
-        results.selected = Some(row);
-        let query = results.query.unwrap_or(Query::References);
-        let source = results.source.clone();
-        drop(results);
-        if source
-            .as_ref()
-            .is_some_and(|answer| !answer.is_current(&self.0.servers, cx.shell))
-        {
-            return Err(CommandError::failed(outdated_search(query)));
-        }
-        if !found.is_current(cx.shell) {
-            return Err(CommandError::failed(outdated(&found, query)));
-        }
-        self.0.open(
-            &found,
-            outdated(&found, query),
-            source,
-            query == Query::Definition,
-            cx.shell,
-        );
+        self.0.list.handle(&event, cx.shell);
         Ok(())
     }
 }
-
 #[cfg(test)]
 mod tests {
-    use std::{fs, time::Instant};
+    use std::{
+        fs,
+        sync::Arc,
+        time::{Duration, Instant},
+    };
 
-    use retrowork_editor::{COMMAND_SAVE_AS, DOCUMENT_SOURCE, EditorModule};
-    use retrowork_platform::document_file;
+    use retrowork_editor::{COMMAND_BACK, COMMAND_SAVE, COMMAND_SAVE_AS, DOCUMENT_SOURCE};
     use retrowork_platform::{
         CommandId, DocumentKind, Platform, ViewTarget, document_session::SourceEvent,
     };
-    use ropey::Rope;
     use serde_json::json;
 
     use super::*;
     use crate::{
-        files::{Look, Looked, tests::Controlled},
-        found::open_session,
+        files::{Look, tests::Controlled},
+        servers::open_session,
     };
 
-    const REFUSAL: &str = "refused";
-
-    fn settle(platform: &mut Platform, what: &str, done: impl Fn(&Platform) -> bool) {
-        let deadline = Instant::now() + std::time::Duration::from_secs(20);
-        while !done(platform) {
-            assert!(Instant::now() < deadline, "timed out waiting until {what}");
-            platform.wait(std::time::Duration::from_millis(20));
-            platform.pump();
-        }
-    }
-
-    /// A platform with `lib.rs` open and loaded, and the file.
-    fn loaded_file() -> (tempfile::TempDir, PathBuf, Platform, Loaded) {
-        let directory = tempfile::tempdir().unwrap();
-        let file = fs::canonicalize(directory.path()).unwrap().join("lib.rs");
-        fs::write(&file, "pub fn greet() {}\n").unwrap();
-        let mut platform = Platform::builder().module(EditorModule).build();
-        platform.shell_mut().open_document(
-            DocumentKind::literal(DOCUMENT_SOURCE),
-            file.display().to_string(),
-        );
-        platform.flush_requests().unwrap();
-        settle(&mut platform, "the file loads", |platform| {
-            Loaded::find(platform.shell(), &file).is_some()
-        });
-        let loaded = Loaded::find(platform.shell(), &file).unwrap();
-        (directory, file, platform, loaded)
-    }
-
-    /// Where the open document of `file` was last asked to move its cursor.
-    fn revealed(platform: &Platform) -> Option<TextPoint> {
-        let document = platform.shell().active_document()?;
-        match document.provider.content(platform.shell()) {
-            ViewContent::Source(source) => source.reveal.map(|reveal| reveal.point),
-            _ => None,
-        }
-    }
-
-    /// Delivers a queued cursor move the way the next turn does, and
-    /// returns the status it left.
-    fn deliver(platform: &mut Platform, loaded: &Loaded, file: &Path) -> String {
-        let point = Some(TextPoint::new(1, 8));
-        reveal(platform.shell_mut(), loaded, file, point, REFUSAL);
-        let status = platform.shell().status().to_owned();
-        // Requests the move made take effect after the turn.
-        platform.flush_requests().unwrap();
-        status
-    }
-
-    /// The origin `main.rs` open in a window with the Language Servers
-    /// module, and a closed `lib.rs` beside it.
-    fn origin_and_target() -> (tempfile::TempDir, Platform, DocumentId, PathBuf, PathBuf) {
-        let directory = tempfile::tempdir().unwrap();
-        let folder = fs::canonicalize(directory.path()).unwrap();
-        let (main, lib) = (folder.join("main.rs"), folder.join("lib.rs"));
-        fs::write(&main, "fn main() { greet(); }\n").unwrap();
-        fs::write(&lib, "pub fn greet() {}\n").unwrap();
-        let mut platform = Platform::builder()
-            .module(EditorModule)
-            .module(crate::LanguageServerModule)
-            .build();
-        platform.shell_mut().open_document(
-            DocumentKind::literal(DOCUMENT_SOURCE),
-            main.display().to_string(),
-        );
-        platform.flush_requests().unwrap();
-        settle(&mut platform, "the origin loads", |platform| {
-            open_session(platform.shell(), &main).is_some()
-        });
-        let id = platform.shell().active_document().unwrap().id;
-        (directory, platform, id, main, lib)
-    }
-
-    /// Delivers an answer the way the digest worker does once it has read
-    /// the closed `lib.rs`.
-    fn deliver_answer(
-        platform: &mut Platform,
-        query: Query,
-        id: DocumentId,
-        main: &Path,
-        lib: &Path,
-        revision: u64,
-    ) {
-        let navigation = platform.services().get::<Navigation>().unwrap();
-        let serial = navigation.serial.get() + 1;
-        navigation.serial.set(serial);
-        let answer = Answer {
-            serial,
-            query,
-            subject: "greet".into(),
-            document: id,
-            origin: main.to_path_buf(),
-            revision,
-            generation: None,
-            root: main.parent().unwrap().to_path_buf(),
-            encoding: Encoding::Utf16,
-        };
-        let text = Rope::from_str(&fs::read_to_string(lib).unwrap());
-        let places = vec![Place {
-            name: "greet".into(),
-            kind: "definition".into(),
-            symbol: None,
-            path: lib.to_path_buf(),
-            start: Position::new(0, 7),
-        }];
-        let looked = Looked {
-            identity: lib.to_path_buf(),
-            digest: Some(document_file::digest(&text)),
-        };
-        let looks = Looks::from([(lib.to_path_buf(), looked)]);
-        platform
-            .services()
-            .inbox()
-            .try_post(Box::new(move |cx| {
-                let navigation = cx.services.get::<Navigation>().unwrap();
-                navigation.show(answer, places, &looks, &OpenDocuments::new(), cx);
-            }))
-            .unwrap();
-        platform.pump();
-    }
-
-    /// The Language Servers module with a controlled way of looking at
-    /// result files.
+    /// The module with a controlled way of looking at the files of results.
     struct ControlledFiles(Look);
 
     impl retrowork_platform::Module for ControlledFiles {
@@ -1252,69 +964,167 @@ mod tests {
         }
     }
 
-    /// `main.rs` open with a controlled file worker, and its revision.
-    fn controlled_origin(folder: &Path) -> (Platform, Controlled, DocumentId, u64) {
-        let main = folder.join("main.rs");
-        fs::write(&main, "fn main() { greet(); }\n").unwrap();
-        let (controlled, look) = Controlled::new();
-        let mut platform = Platform::builder()
-            .module(EditorModule)
-            .module(ControlledFiles(look))
-            .build();
-        assert!(platform.modules().iter().all(|module| module.is_active()));
-        platform.shell_mut().open_document(
-            DocumentKind::literal(DOCUMENT_SOURCE),
-            main.display().to_string(),
-        );
+    const PATIENCE: Duration = Duration::from_secs(20);
+
+    /// Opens `file` and waits for its text.
+    fn open(platform: &mut Platform, file: &Path) -> DocumentId {
+        let resource = file.display().to_string();
+        let kind = DocumentKind::literal(DOCUMENT_SOURCE);
+        platform.shell_mut().open_document(kind, resource);
         platform.flush_requests().unwrap();
-        settle(&mut platform, "the origin loads", |platform| {
-            open_session(platform.shell(), &main).is_some()
-        });
-        let (id, session) = open_session(platform.shell(), &main).unwrap();
-        (platform, controlled, id, session.revision())
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            if let Some((document, _)) = open_session(platform.shell(), file) {
+                return document;
+            }
+            assert!(Instant::now() < deadline, "{file:?} did not load");
+            platform.wait(Duration::from_millis(20));
+            platform.pump();
+        }
     }
 
-    /// Starts a search for `query` in `main.rs` and hands its answer
-    /// `value` to the module, as the server's reply does.
-    fn answer_with(
-        platform: &mut Platform,
-        query: Query,
-        id: DocumentId,
-        revision: u64,
-        value: Value,
-    ) {
-        let navigation = platform.services().get::<Navigation>().unwrap();
-        let session = platform.shell().document(id).unwrap().provider.session();
-        let origin = session.unwrap().path();
-        let answer = Answer {
-            serial: navigation.begin_search(),
-            query,
-            subject: "greet".into(),
-            document: id,
-            root: origin.parent().unwrap().to_path_buf(),
-            origin,
-            revision,
-            generation: None,
-            encoding: Encoding::Utf16,
-        };
-        platform
-            .services()
-            .inbox()
-            .try_post(Box::new(move |cx| {
+    /// `main.rs` open in a platform whose searches wait until the test lets the
+    /// worker look at each file.
+    struct Asked {
+        _directory: tempfile::TempDir,
+        folder: PathBuf,
+        platform: Platform,
+        files: Controlled,
+        main: DocumentId,
+    }
+
+    impl Asked {
+        fn new() -> Self {
+            let directory = tempfile::tempdir().unwrap();
+            let folder = fs::canonicalize(directory.path()).unwrap();
+            fs::write(folder.join("main.rs"), "fn main() { greet(); }\n").unwrap();
+            let (files, look) = Controlled::new();
+            let mut platform = Platform::builder()
+                .module(retrowork_editor::EditorModule)
+                .module(ControlledFiles(look))
+                .build();
+            assert!(platform.modules().iter().all(|module| module.is_active()));
+            let main = open(&mut platform, &folder.join("main.rs"));
+            let mut asked = Self {
+                _directory: directory,
+                platform,
+                files,
+                main,
+                folder,
+            };
+            asked.caret(main, TextPoint::default());
+            asked
+        }
+
+        fn file(&self, name: &str) -> PathBuf {
+            self.folder.join(name)
+        }
+
+        /// The front end reports each caret that it is asked to show.
+        fn caret(&mut self, document: DocumentId, point: TextPoint) {
+            self.platform.shell_mut().set_cursor(document, point);
+            self.platform.pump();
+        }
+
+        fn until(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
+            let deadline = Instant::now() + PATIENCE;
+            while !done(self) {
+                assert!(Instant::now() < deadline, "timed out waiting until {what}");
+                self.platform.wait(Duration::from_millis(20));
+                self.platform.pump();
+            }
+        }
+
+        fn edit(&mut self, name: &str, text: &str) {
+            let (document, _) = open_session(self.platform.shell(), &self.file(name)).unwrap();
+            self.event(
+                ViewTarget::Document(document),
+                SourceEvent::Edited(text.into()).into(),
+            );
+        }
+
+        fn event(&mut self, target: ViewTarget, event: ViewEvent) {
+            self.platform.view_event(&target, event).unwrap();
+            self.platform.pump();
+        }
+
+        fn select(&mut self, row: &str) {
+            let view = ViewTarget::View(ViewId::literal(VIEW_LOCATIONS));
+            self.event(view, ViewEvent::TreeSelect(row.into()));
+        }
+
+        /// Hands the answer `value` to a search for `query` in `main.rs`, as the
+        /// reply of a server does. The search looks at `looks` files.
+        fn answer(&mut self, query: Query, value: Value, looks: usize) {
+            let before = self.files.looks().len();
+            let main = self.main;
+            let navigation = self.platform.services().get::<Navigation>().unwrap();
+            let session = self.platform.shell().document(main).unwrap();
+            let session = session.provider.session().unwrap();
+            let answer = Answer {
+                serial: navigation.begin_search(),
+                query,
+                subject: "greet".into(),
+                document: main,
+                origin: session.path(),
+                revision: session.revision(),
+                row: 0,
+                generation: None,
+                root: self.folder.clone(),
+                encoding: Encoding::Utf16,
+            };
+            let reply = move |cx: &mut CommandContext<'_>| {
                 let navigation = cx.services.get::<Navigation>().unwrap();
                 let open = answer.open_documents(&navigation.servers, cx.shell);
-                navigation.answer(
-                    answer,
-                    open,
-                    Ok(crate::servers::Answered {
-                        value,
-                        loading: None,
-                    }),
-                    cx,
-                );
-            }))
-            .unwrap();
-        platform.pump();
+                let loading = None;
+                let answered = crate::servers::Answered { value, loading };
+                navigation.answer(answer, open, Ok(answered), cx);
+            };
+            let inbox = self.platform.services().inbox();
+            inbox.try_post(Box::new(reply)).unwrap();
+            self.platform.pump();
+            for look in 1..=looks {
+                self.files.wait_for_looks(before + look);
+                self.files.release();
+            }
+        }
+
+        fn tree(&self) -> TreeModel {
+            match self.platform.view_content(&ViewId::literal(VIEW_LOCATIONS)) {
+                Some(ViewContent::Tree(tree)) => tree,
+                other => panic!("not a tree: {other:?}"),
+            }
+        }
+
+        /// The rows as a user reads them, without the files.
+        fn rows(&self) -> Vec<String> {
+            let rows = self.tree().into_visible();
+            (rows.iter().filter(|(_, row)| !row.is_folder))
+                .map(|(_, row)| row.display_label())
+                .collect()
+        }
+
+        /// The active file and where it was last asked to show its caret.
+        fn shown(&self) -> (String, Option<TextPoint>) {
+            let document = self.platform.shell().active_document().unwrap();
+            let name = file_name(Path::new(&document.resource));
+            match document.provider.content(self.platform.shell()) {
+                ViewContent::Source(source) => (name, source.reveal.map(|reveal| reveal.point)),
+                other => panic!("not a source: {other:?}"),
+            }
+        }
+
+        fn until_shown(&mut self, name: &str, line: usize, column: usize) {
+            let place = (name.to_owned(), Some(TextPoint::new(line, column)));
+            self.until(&format!("{place:?} is shown"), |asked| {
+                asked.shown() == place && {
+                    let document = asked.platform.shell().active_document().unwrap();
+                    document.provider.loaded() == Some(Ok(()))
+                }
+            });
+            let id = self.platform.shell().active_document().unwrap().id;
+            self.caret(id, TextPoint::new(line, column));
+        }
     }
 
     fn location(file: &Path, line: u32, character: u32) -> Value {
@@ -1322,231 +1132,155 @@ mod tests {
             "uri": format!("file://{}", file.display()),
             "range": {
                 "start": { "line": line, "character": character },
-                "end": { "line": line, "character": character + 1 },
+                "end": { "line": line, "character": character + 5 },
             },
         })
     }
 
     #[test]
     fn a_slow_look_at_a_linked_file_keeps_the_ui_responsive_and_ends_at_its_place() {
-        let directory = tempfile::tempdir().unwrap();
-        let folder = fs::canonicalize(directory.path()).unwrap();
-        let (mut platform, controlled, id, revision) = controlled_origin(&folder);
-        let lib = folder.join("lib.rs");
+        let mut asked = Asked::new();
+        let (lib, link) = (asked.file("lib.rs"), asked.file("link.rs"));
         let line = "pub const ROCKET: &str = \"🚀\"; pub fn greet() {}";
         fs::write(&lib, format!("{line}\n")).unwrap();
-        let link = folder.join("link.rs");
         std::os::unix::fs::symlink(&lib, &link).unwrap();
         let before = &line[..line.find("greet").unwrap()];
         let units = before.encode_utf16().count() as u32;
-        // The front end reports where the user is.
-        let left = TextPoint::new(1, 1);
-        platform.shell_mut().set_cursor(id, left);
 
-        answer_with(
-            &mut platform,
-            Query::Definition,
-            id,
-            revision,
-            location(&link, 0, units),
-        );
-        controlled.wait_for_looks(1);
+        asked.answer(Query::Definition, location(&link, 0, units), 0);
+        asked.files.wait_for_looks(1);
         // The UI goes on while the worker looks at the link.
-        platform
-            .shell()
-            .output()
-            .append("Before clearing", Tone::Normal);
-        platform
-            .execute(
-                &CommandId::literal(retrowork_platform::core::COMMAND_CLEAR_OUTPUT),
-                None,
-            )
-            .unwrap();
-        assert_eq!(platform.shell().status(), "Output cleared");
-        assert_eq!(platform.shell().documents().len(), 1, "nothing opened yet");
-
-        controlled.release();
-        let place = TextPoint::new(1, before.chars().count() + 1);
-        settle(&mut platform, "the linked file is revealed", |platform| {
-            open_session(platform.shell(), &lib).is_some() && revealed(platform) == Some(place)
-        });
-        let active = platform.shell().active_document().unwrap();
-        assert_eq!(active.resource, lib.display().to_string());
-        assert_eq!(controlled.looks(), [link]);
-
-        // The file was opened first and revealed later: one jump, one way back.
-        let back = CommandId::literal(retrowork_editor::COMMAND_BACK);
-        platform.execute(&back, None).unwrap();
-        assert_eq!(platform.shell().active_document().unwrap().id, id);
-        assert!(platform.command_disabled_reason(&back, None).is_some());
-    }
-
-    #[test]
-    fn each_result_selected_in_one_closed_file_can_be_returned_to() {
-        let directory = tempfile::tempdir().unwrap();
-        let folder = fs::canonicalize(directory.path()).unwrap();
-        let (mut platform, controlled, id, revision) = controlled_origin(&folder);
-        let lib = folder.join("lib.rs");
-        fs::write(&lib, "greet();\n".repeat(40)).unwrap();
-        platform.shell_mut().set_cursor(id, TextPoint::default());
-        let references = json!([location(&lib, 1, 0), location(&lib, 29, 0)]);
-        answer_with(&mut platform, Query::References, id, revision, references);
-        controlled.wait_for_looks(1);
-        controlled.release();
-        settle(&mut platform, "the references are listed", |platform| {
-            rows(platform) == 2
-        });
-        let select = |platform: &mut Platform, row| {
-            let view = ViewTarget::View(ViewId::literal(VIEW_LOCATIONS));
-            platform
-                .view_event(&view, ViewEvent::RowSelect(row))
-                .unwrap();
-        };
-        let (first, second) = (TextPoint::new(2, 1), TextPoint::new(30, 1));
-
-        // The front end reports each cursor it is asked to show.
-        select(&mut platform, 0);
-        settle(
-            &mut platform,
-            "the first reference is revealed",
-            |platform| revealed(platform) == Some(first),
-        );
-        let target = platform.shell().active_document().unwrap().id;
-        platform.shell_mut().set_cursor(target, first);
-        select(&mut platform, 1);
-        settle(
-            &mut platform,
-            "the second reference is revealed",
-            |platform| revealed(platform) == Some(second),
-        );
-        platform.shell_mut().set_cursor(target, second);
-
-        let back = CommandId::literal(retrowork_editor::COMMAND_BACK);
-        platform.execute(&back, None).unwrap();
-        assert_eq!(platform.shell().active_document().unwrap().id, target);
-        assert_eq!(revealed(&platform), Some(first));
-        platform.shell_mut().set_cursor(target, first);
-        platform.execute(&back, None).unwrap();
-        assert_eq!(platform.shell().active_document().unwrap().id, id);
-        assert!(platform.command_disabled_reason(&back, None).is_some());
-
-        // Saved with other text, the file no longer matches the results.
-        platform.activate_document(target);
-        platform
-            .view_event(
-                &ViewTarget::Document(target),
-                SourceEvent::Edited("// changed\n".into()).into(),
-            )
-            .unwrap();
-        platform
-            .execute(&CommandId::literal(retrowork_editor::COMMAND_SAVE), None)
-            .unwrap();
-        settle(&mut platform, "the target is saved", |platform| {
-            let status = open_session(platform.shell(), &lib).unwrap().1.status();
-            !status.dirty && !status.saving
-        });
-        platform.activate_document(id);
-        select(&mut platform, 1);
+        asked.platform.shell().output().append("Row", Tone::Normal);
+        let clear = CommandId::literal(retrowork_platform::core::COMMAND_CLEAR_OUTPUT);
+        asked.platform.execute(&clear, None).unwrap();
+        assert_eq!(asked.platform.shell().status(), "Output cleared");
         assert_eq!(
-            platform.shell().status(),
-            "This result does not reflect the current text of lib.rs; run Find References again"
+            asked.platform.shell().documents().len(),
+            1,
+            "nothing opened"
         );
-        assert_eq!(platform.shell().active_document().unwrap().id, id);
-        platform.activate_document(target);
-        assert_eq!(revealed(&platform), Some(first), "the cursor did not move");
-        assert!(platform.command_disabled_reason(&back, None).is_some());
+
+        asked.files.release();
+        asked.until_shown("lib.rs", 1, before.chars().count() + 1);
+        assert_eq!(asked.files.looks(), [link]);
+        let back = CommandId::literal(COMMAND_BACK);
+        asked.platform.execute(&back, None).unwrap();
+        assert_eq!(asked.shown().0, "main.rs");
+        assert!(
+            asked
+                .platform
+                .command_disabled_reason(&back, None)
+                .is_some()
+        );
     }
 
     #[test]
-    fn an_open_target_edited_and_saved_while_its_path_resolves_is_not_revealed() {
-        let directory = tempfile::tempdir().unwrap();
-        let folder = fs::canonicalize(directory.path()).unwrap();
-        let (mut platform, controlled, id, revision) = controlled_origin(&folder);
-        let lib = folder.join("lib.rs");
+    fn references_lead_to_their_lines_after_edits_and_back_leads_to_the_search() {
+        let mut asked = Asked::new();
+        let (lib, main) = (asked.file("lib.rs"), asked.file("main.rs"));
+        fs::write(&lib, "pub fn greet() {}\n\nfn a() { greet(); greet() }\n").unwrap();
+        let references = json!([
+            location(&lib, 2, 18),
+            location(&lib, 2, 9),
+            location(&lib, 0, 7),
+            location(&main, 0, 12),
+        ]);
+        asked.answer(Query::References, references, 2);
+        asked.until("the references are listed", |asked| {
+            !asked.rows().is_empty()
+        });
+        assert_eq!(
+            asked.rows(),
+            [
+                "1: fn main() { greet(); }",
+                "1: pub fn greet() {}",
+                "3: fn a() { greet(); greet() }"
+            ]
+        );
+        let tree = asked.tree();
+        assert_eq!(
+            tree.bar.unwrap().summary,
+            "4 references to `greet` in 2 files"
+        );
+        assert_eq!(
+            tree.selected.as_deref(),
+            Some("main.rs:1"),
+            "where it began"
+        );
+        let marks = &tree.roots[1].children[1].code.as_ref().unwrap().marks;
+        let marks: Vec<_> = marks.iter().map(|mark| mark.range.clone()).collect();
+        assert_eq!(marks, [9..14, 18..23]);
+
+        asked.select("lib.rs:3");
+        asked.until_shown("lib.rs", 3, 10);
+        asked.edit(
+            "lib.rs",
+            "pub fn greet() {}\n\n// Runs.\nfn a() { hello(); greet() }\n",
+        );
+        let renamed = "pub fn hello() {}\n\n// Runs.\nfn a() { hello(); greet() }\n";
+        asked.edit("lib.rs", renamed);
+        assert_eq!(
+            asked.rows()[1..],
+            [
+                "1: pub fn hello() {} [changed]",
+                "4: fn a() { hello(); greet() }"
+            ]
+        );
+        asked.select("lib.rs:1");
+        asked.until_shown("lib.rs", 1, 1);
+        asked.select("lib.rs:3");
+        asked.until_shown("lib.rs", 4, 19);
+        assert_eq!(asked.platform.shell().documents().len(), 2);
+
+        // However many results were looked at, one step leads back.
+        let back = CommandId::literal(COMMAND_BACK);
+        asked.platform.execute(&back, None).unwrap();
+        assert_eq!(asked.shown().0, "main.rs");
+    }
+
+    #[test]
+    fn a_definition_is_found_after_its_file_changed_since_the_server_read_it() {
+        let mut asked = Asked::new();
+        let lib = asked.file("lib.rs");
         fs::write(&lib, "pub fn greet() {}\n").unwrap();
-        platform.shell_mut().open_document(
-            DocumentKind::literal(DOCUMENT_SOURCE),
-            lib.display().to_string(),
-        );
-        platform.flush_requests().unwrap();
-        settle(&mut platform, "the target loads", |platform| {
-            open_session(platform.shell(), &lib).is_some()
-        });
-        let (target, _) = open_session(platform.shell(), &lib).unwrap();
-        let reveal = |platform: &Platform| match platform.document_content(target) {
-            Some(ViewContent::Source(source)) => source.reveal,
-            _ => None,
-        };
-
-        // Unchanged, the open target is revealed at the definition.
-        platform.activate_document(id);
-        answer_with(
-            &mut platform,
-            Query::Definition,
-            id,
-            revision,
-            location(&lib, 0, 7),
-        );
-        controlled.wait_for_looks(1);
-        controlled.release();
-        settle(&mut platform, "the definition is revealed", |platform| {
-            reveal(platform).is_some()
-        });
-        assert_eq!(platform.shell().active_document().unwrap().id, target);
-        assert_eq!(reveal(&platform).unwrap().point, TextPoint::new(1, 8));
-        let shown = reveal(&platform);
-
-        // A line is inserted above the definition and saved while the
-        // worker resolves the path; the answer still names line 1.
-        platform.activate_document(id);
-        answer_with(
-            &mut platform,
-            Query::Definition,
-            id,
-            revision,
-            location(&lib, 0, 7),
-        );
-        controlled.wait_for_looks(2);
-        platform.activate_document(target);
-        platform
-            .view_event(
-                &ViewTarget::Document(target),
-                SourceEvent::Edited("// moved down\npub fn greet() {}\n".into()).into(),
-            )
-            .unwrap();
-        platform
-            .execute(&CommandId::literal(retrowork_editor::COMMAND_SAVE), None)
-            .unwrap();
-        settle(&mut platform, "the target is saved", |platform| {
-            let status = open_session(platform.shell(), &lib).unwrap().1.status();
+        // The open target gets a line while the worker resolves its path.
+        open(&mut asked.platform, &lib);
+        asked.platform.activate_document(asked.main);
+        asked.answer(Query::Definition, location(&lib, 0, 7), 0);
+        asked.files.wait_for_looks(1);
+        asked.edit("lib.rs", "// Moved down.\npub fn greet() {}\n");
+        let save = CommandId::literal(COMMAND_SAVE);
+        let (document, session) = open_session(asked.platform.shell(), &lib).unwrap();
+        asked.platform.activate_document(document);
+        asked.platform.execute(&save, None).unwrap();
+        asked.until("the target is saved", |_| {
+            let status = session.status();
             !status.dirty && !status.saving
         });
-        platform.activate_document(id);
-        controlled.release();
-        settle(
-            &mut platform,
-            "the stale definition is refused",
-            |platform| {
-                platform.shell().status()
-                    == "This result does not reflect the current text of lib.rs; run Go to Definition again"
-            },
-        );
-        assert_eq!(rows(&platform), 0);
-        assert_eq!(reveal(&platform), shown, "the cursor did not move");
-        assert_eq!(platform.shell().active_document().unwrap().id, id);
+        asked.platform.activate_document(asked.main);
+        asked.files.release();
+        asked.until_shown("lib.rs", 2, 8);
+
+        // The closed target changed after the worker read it.
+        let other = asked.file("other.rs");
+        fs::write(&other, "pub fn greet() {}\n").unwrap();
+        let references = json!([location(&other, 0, 7), location(&lib, 1, 7)]);
+        asked.answer(Query::References, references, 2);
+        asked.until("the references are listed", |asked| asked.rows().len() == 2);
+        fs::write(&other, "// One.\n// Two.\npub fn greet() {}\n").unwrap();
+        asked.select("other.rs:1");
+        asked.until_shown("other.rs", 3, 8);
     }
 
     #[test]
     fn a_new_search_stops_looking_at_the_files_of_the_previous_one() {
-        let directory = tempfile::tempdir().unwrap();
-        let folder = fs::canonicalize(directory.path()).unwrap();
-        let (mut platform, controlled, id, revision) = controlled_origin(&folder);
-        let (first, second) = (folder.join("a.rs"), folder.join("b.rs"));
+        let mut asked = Asked::new();
+        let (first, second) = (asked.file("a.rs"), asked.file("b.rs"));
         fs::write(&first, "fn a() { greet(); }\n").unwrap();
         fs::write(&second, "fn b() { greet(); }\n").unwrap();
         let references = json!([location(&first, 0, 9), location(&second, 0, 9)]);
-        answer_with(&mut platform, Query::References, id, revision, references);
-        controlled.wait_for_looks(1);
+        asked.answer(Query::References, references, 0);
+        asked.files.wait_for_looks(1);
 
         // Document symbols of the open file name only that file.
         let symbols = json!([{
@@ -1555,154 +1289,86 @@ mod tests {
             "range": location(&first, 0, 0)["range"],
             "selectionRange": location(&first, 0, 3)["range"],
         }]);
-        answer_with(&mut platform, Query::Symbols, id, revision, symbols);
-        controlled.release();
-        controlled.wait_for_looks(2);
-        controlled.release();
-        settle(&mut platform, "the symbols are listed", |platform| {
-            rows(platform) == 1
-        });
-        let main = folder.join("main.rs");
-        assert_eq!(
-            controlled.looks(),
-            [first, main],
-            "the second reference was never read"
-        );
-        // Nothing of the references search arrives later.
-        for _ in 0..10 {
-            platform.wait(std::time::Duration::from_millis(10));
-            platform.pump();
-        }
-        match platform.view_content(&ViewId::literal(VIEW_LOCATIONS)) {
-            Some(ViewContent::Table(table)) => {
-                assert_eq!(table.summary, "1 symbol in `greet`");
-                assert_eq!(table.rows[0].cells[0], "main");
-            }
-            other => panic!("not a table: {other:?}"),
-        }
-    }
-
-    fn rows(platform: &Platform) -> usize {
-        match platform.view_content(&ViewId::literal(VIEW_LOCATIONS)) {
-            Some(ViewContent::Table(table)) => table.rows.len(),
-            other => panic!("not a table: {other:?}"),
-        }
+        asked.answer(Query::Symbols, symbols, 0);
+        asked.files.release();
+        asked.files.wait_for_looks(2);
+        asked.files.release();
+        asked.until("the symbols are listed", |asked| asked.rows().len() == 1);
+        let looks = [first, asked.file("main.rs")];
+        assert_eq!(asked.files.looks(), looks, "the second was never read");
+        assert_eq!(asked.rows(), ["1: fn main() { greet(); }"]);
+        assert_eq!(asked.tree().bar.unwrap().summary, "1 symbol in `greet`");
     }
 
     #[test]
     fn results_read_while_the_origin_changed_are_not_shown() {
         let refused = "the document changed before the language server answered";
-        let (_directory, mut platform, id, main, lib) = origin_and_target();
-        let revision = open_session(platform.shell(), &main).unwrap().1.revision();
-        deliver_answer(&mut platform, Query::Definition, id, &main, &lib, revision);
-        settle(&mut platform, "the definition is revealed", |platform| {
-            open_session(platform.shell(), &lib).is_some()
-                && revealed(platform) == Some(TextPoint::new(1, 8))
-        });
-
-        // Edited while the worker read `lib.rs`.
-        let (_directory, mut platform, id, main, lib) = origin_and_target();
-        let revision = open_session(platform.shell(), &main).unwrap().1.revision();
-        platform
-            .view_event(
-                &ViewTarget::Document(id),
-                SourceEvent::Edited("fn main() {}\n".into()).into(),
-            )
-            .unwrap();
-        deliver_answer(&mut platform, Query::Definition, id, &main, &lib, revision);
-        deliver_answer(&mut platform, Query::References, id, &main, &lib, revision);
-        assert!(
-            platform.shell().status().ends_with(refused),
-            "{}",
-            platform.shell().status()
-        );
-        assert_eq!(platform.shell().documents().len(), 1, "no target opens");
-        assert_eq!(rows(&platform), 0, "no obsolete rows");
-
-        // Saved under another name.
-        let (_directory, mut platform, id, main, lib) = origin_and_target();
-        let revision = open_session(platform.shell(), &main).unwrap().1.revision();
-        let renamed = main.with_file_name("renamed.rs");
-        platform
-            .execute(
-                &CommandId::literal(COMMAND_SAVE_AS),
-                Some(&json!({ "path": renamed })),
-            )
-            .unwrap();
-        settle(&mut platform, "the origin is renamed", |platform| {
-            open_session(platform.shell(), &renamed).is_some()
-        });
-        deliver_answer(&mut platform, Query::Definition, id, &main, &lib, revision);
-        assert!(platform.shell().status().ends_with(refused));
-        assert_eq!(platform.shell().documents().len(), 1, "no target opens");
-
-        // Closed.
-        let (_directory, mut platform, id, main, lib) = origin_and_target();
-        let revision = open_session(platform.shell(), &main).unwrap().1.revision();
-        platform.close_document(id);
-        deliver_answer(&mut platform, Query::Definition, id, &main, &lib, revision);
-        assert!(platform.shell().status().ends_with(refused));
-        assert!(platform.shell().documents().is_empty(), "no target opens");
-    }
-
-    #[test]
-    fn a_queued_cursor_move_reaches_only_the_unchanged_document() {
-        let (_directory, file, mut platform, loaded) = loaded_file();
-        assert_ne!(deliver(&mut platform, &loaded, &file), REFUSAL);
-        assert_eq!(revealed(&platform), Some(TextPoint::new(1, 8)));
-
-        let (_directory, file, mut platform, loaded) = loaded_file();
-        let id = platform.shell().active_document().unwrap().id;
-        platform
-            .view_event(
-                &ViewTarget::Document(id),
-                SourceEvent::Edited("pub fn moved() {}\n".into()).into(),
-            )
-            .unwrap();
-        assert_eq!(deliver(&mut platform, &loaded, &file), REFUSAL, "edited");
-        assert_eq!(revealed(&platform), None);
-
-        let (_directory, file, mut platform, loaded) = loaded_file();
-        let id = platform.shell().active_document().unwrap().id;
-        platform.close_document(id);
-        assert_eq!(deliver(&mut platform, &loaded, &file), REFUSAL, "closed");
-        assert!(
-            platform.shell().documents().is_empty(),
-            "the file stays closed"
-        );
-
-        let (_directory, file, mut platform, loaded) = loaded_file();
-        let renamed = file.with_file_name("renamed.rs");
-        platform
-            .execute(
-                &CommandId::literal(COMMAND_SAVE_AS),
-                Some(&json!({ "path": renamed })),
-            )
-            .unwrap();
-        settle(
-            &mut platform,
-            "the file is saved under the new name",
-            |platform| open_session(platform.shell(), &renamed).is_some(),
-        );
-        assert_eq!(deliver(&mut platform, &loaded, &file), REFUSAL, "renamed");
-        assert_eq!(
-            platform.shell().documents().len(),
-            1,
-            "the old name stays closed"
-        );
-        assert_eq!(revealed(&platform), None);
+        let edited = |asked: &mut Asked| asked.edit("main.rs", "fn main() {}\n");
+        let renamed = |asked: &mut Asked| {
+            let renamed = asked.file("renamed.rs");
+            let save_as = CommandId::literal(COMMAND_SAVE_AS);
+            let path = json!({ "path": renamed });
+            asked.platform.execute(&save_as, Some(&path)).unwrap();
+            asked.until("the origin is renamed", |asked| {
+                open_session(asked.platform.shell(), &renamed).is_some()
+            });
+        };
+        let closed = |asked: &mut Asked| {
+            asked.platform.close_document(asked.main);
+        };
+        let changes: [&dyn Fn(&mut Asked); 3] = [&edited, &renamed, &closed];
+        for change in changes {
+            let mut asked = Asked::new();
+            let lib = asked.file("lib.rs");
+            fs::write(&lib, "pub fn greet() {}\n").unwrap();
+            asked.answer(Query::Definition, location(&lib, 0, 7), 0);
+            asked.files.wait_for_looks(1);
+            change(&mut asked);
+            asked.files.release();
+            asked.until("the answer is refused", |asked| {
+                asked.platform.shell().status().ends_with(refused)
+            });
+            let documents = asked.platform.shell().documents();
+            assert!(documents.iter().all(|document| document.id == asked.main));
+        }
     }
 
     #[test]
     fn summaries_name_the_subject_and_the_count() {
+        for (query, count, subject, summary) in [
+            (Query::References, 0, "x", "No references to `x` found"),
+            (Query::Definition, 1, "x", "1 definition of `x`"),
+            (Query::Symbols, 3, "main.rs", "3 symbols in `main.rs`"),
+            (Query::References, 2, "", "2 references"),
+            (
+                Query::Definition,
+                0,
+                "",
+                "No definitions found at the caret",
+            ),
+            (
+                Query::References,
+                MAX_RESULTS,
+                "new",
+                "The first 1000 references to `new`",
+            ),
+        ] {
+            assert_eq!(query.summary(count, subject), summary);
+        }
+    }
+
+    #[test]
+    fn names_start_at_the_project_unless_a_file_is_beside_it() {
+        let root = Path::new("/home/work/app");
+        let from = |files: &[&str]| listed_from(root, files.iter().map(Path::new)).to_owned();
         assert_eq!(
-            Query::References.summary(0, "x"),
-            "No references to `x` found"
+            from(&["/home/work/app/src/main.rs", "/usr/lib/std.rs"]),
+            root
         );
-        assert_eq!(Query::Definition.summary(1, "x"), "1 definition of `x`");
-        assert_eq!(
-            Query::Symbols.summary(3, "main.rs"),
-            "3 symbols in `main.rs`"
-        );
+        let beside = [
+            "/home/work/app/src/main.rs",
+            "/home/work/greeter/src/lib.rs",
+        ];
+        assert_eq!(from(&beside), Path::new("/home/work"));
     }
 }

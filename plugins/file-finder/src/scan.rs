@@ -1,9 +1,7 @@
-//! Bounded content scans over the File Finder's project walks.
+//! Searches the files of projects and the texts of open documents. A search ends
+//! at fixed limits.
 
-use crate::{
-    catalog,
-    project_search::{FIELD_BYTES, FIELD_LIMIT_MESSAGE, SearchOptions},
-};
+use crate::catalog;
 use grep_matcher::{Captures, LineTerminator, Match, Matcher};
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkFinish, SinkMatch};
@@ -11,15 +9,18 @@ use ignore::{
     DirEntry, WalkState,
     overrides::{Override, OverrideBuilder},
 };
-use retrowork_editor::MAX_SOURCE_BYTES;
+use retrowork_editor::{
+    MAX_SOURCE_BYTES,
+    found::{FoundLine, SeenText},
+};
 use retrowork_platform::{
-    RowKind, TextPoint,
+    CodeMark, RowKind,
     document_file::{DocumentFile, FileError, SearchFileVersion},
     text_search::expand_captures,
     workspace_edit::ScannedFile,
 };
 use retrowork_projects::OpenProject;
-use ropey::Rope;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     io::{self, Read},
@@ -32,34 +33,68 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(super) const MATCH_LIMIT: usize = 1_000;
-pub(super) const RESULT_BYTES: usize = 2 * 1024 * 1024;
-pub(super) const BUFFER_BYTES: usize = 32 * 1024 * 1024;
-const PREVIEW_CHARS: usize = 160;
+/// Most lines that are listed.
+pub(crate) const LINE_LIMIT: usize = 1_000;
+/// Most matches that are marked in one line.
+const MARK_LIMIT: usize = 1_000;
+/// Most bytes of files and new texts that wait for a replacement.
+const REPLACED_BYTES: usize = 32 * 1024 * 1024;
+/// Most bytes in each of the texts that the user types.
+pub(crate) const FIELD_BYTES: usize = 4_096;
+/// How often a search that goes on shows what it found. Shorter ones show it at
+/// their end.
+const PROGRESS: Duration = Duration::from_millis(250);
 const THREADS: usize = 4;
 
-/// One match location and a bounded excerpt around it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Hit {
-    /// Where the match starts.
-    pub point: TextPoint,
-    /// The matching line, trimmed to a bounded length.
-    pub preview: String,
-    pub(crate) replacement: Option<Replacement>,
+/// Where to search.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum Scope {
+    /// In the current project.
+    #[default]
+    Project,
+    /// In every open project.
+    Projects,
+    /// In the open documents.
+    OpenFiles,
 }
 
-/// One exact substitution in the scanned UTF-8 text.
+/// What to search for, and where.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct SearchOptions {
+    /// The text or pattern to find.
+    pub query: String,
+    /// Whether `query` is a regular expression.
+    pub regex: bool,
+    /// Whether letter case must match.
+    pub case_sensitive: bool,
+    /// Whether a match must be a whole word.
+    pub whole_word: bool,
+    /// Which files to search, such as `*.rs, !tests`; empty for all.
+    pub files: String,
+    pub scope: Scope,
+    /// Whether generated files and the libraries inside of a project are
+    /// searched, too.
+    pub include_generated: bool,
+}
+
+/// One part of a text and what replaces it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Replacement {
+pub(crate) struct Part {
+    /// The number of its line, counted from 0.
+    pub row: usize,
     pub range: Range<usize>,
     pub text: String,
 }
 
-/// Search input retained only while reviewing a replacement.
+/// What a replacement in a file needs.
 #[derive(Clone, Debug)]
-pub(crate) struct ReplaceFile {
+pub(crate) struct Replaced {
+    /// The text that was searched.
     pub before: Arc<str>,
     pub source: ReplacementSource,
+    /// The parts to replace, in their order.
+    pub parts: Vec<Part>,
 }
 
 #[derive(Clone, Debug)]
@@ -68,37 +103,27 @@ pub(crate) enum ReplacementSource {
     Closed(Arc<ScannedFile>),
 }
 
-impl PartialEq for ReplaceFile {
-    fn eq(&self, other: &Self) -> bool {
-        // Each scan publishes immutable results. Equal text from a later scan
-        // has a different baseline even if the display would be identical.
-        Arc::ptr_eq(&self.before, &other.before)
-    }
-}
-
-impl Eq for ReplaceFile {}
-
-/// Matches in one file, in source order.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FileHits {
-    /// The root folder of the project's tree the file belongs to.
+/// The lines of a file that match.
+#[derive(Clone, Debug)]
+pub(crate) struct FileHits {
+    /// The folder of the project that has the file.
     pub root: PathBuf,
-    /// Name of the project that owns the file.
-    pub project: String,
-    /// The file's path.
     pub path: PathBuf,
-    /// How the project classifies this file.
+    /// How the project classifies the file.
     pub kind: RowKind,
-    /// The matches, in source order.
-    pub hits: Vec<Hit>,
-    pub(crate) replacement: Option<ReplaceFile>,
+    pub lines: Vec<FoundLine>,
+    pub matches: usize,
+    /// The text of the open document that was searched in place of the file.
+    pub seen: Option<SeenText>,
+    pub replaced: Option<Replaced>,
 }
 
-/// Project policy and a cancellation flag for when its session closes.
-pub(super) struct ProjectScan {
+/// A project to search.
+#[derive(Clone)]
+pub(crate) struct ProjectScan {
     pub project: OpenProject,
+    /// Folders in the project with the sources of libraries.
     pub libraries: Vec<PathBuf>,
-    pub closed: Arc<AtomicBool>,
 }
 
 impl ProjectScan {
@@ -113,54 +138,105 @@ impl ProjectScan {
     }
 }
 
-/// Input captured when Search was pressed. Ropes share storage with the editor.
-pub(super) struct Job {
+/// A search with everything it needs from the user's session.
+pub(crate) struct Job {
     pub options: SearchOptions,
     pub projects: Vec<ProjectScan>,
-    pub buffers: HashMap<PathBuf, Option<Rope>>,
+    /// The texts of open documents, which are searched in place of their files.
+    pub open: HashMap<PathBuf, SeenText>,
     pub cancelled: Arc<AtomicBool>,
+    /// The text to replace every match with.
     pub replacement: Option<String>,
 }
 
+/// Why a search ended before it was through.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Limit {
-    Matches,
+pub(crate) enum Limit {
+    /// There are more lines with matches than are listed.
+    Lines,
+    /// The files with matches are too large to replace all of them at once.
     Memory,
+    /// A match starts or ends within a character.
     Utf8,
-    Files,
 }
 
+/// How many files were not searched, and why. Binary files are not counted.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct Counts {
-    pub binary: usize,
+pub(crate) struct Skipped {
     pub oversized: usize,
     pub unreadable: usize,
 }
 
-pub(super) enum Update {
-    Results(Vec<Arc<FileHits>>, Counts),
-    Done(Option<Limit>),
+pub(crate) enum Update {
+    /// More files with matches, in no order. There may be none in the first one of
+    /// a search that takes longer.
+    Files(Vec<FileHits>),
+    Done(Option<Limit>, Skipped),
+    /// What is wrong with the texts that the user typed.
     Error(String),
 }
 
 struct Pattern {
     matcher: RegexMatcher,
-    include: Override,
-    exclude: Override,
+    files: Override,
     extra: bool,
     expand: bool,
 }
 
+/// Which files to search. A name or path stands for every file and folder that
+/// ends with it, unless it starts with a slash, and a folder for all it holds.
+/// Those with an exclamation mark are left out.
+fn file_globs(text: &str) -> Result<Override, String> {
+    let mut depth = 0;
+    let is_between = |c| {
+        match c {
+            '{' => depth += 1,
+            '}' => depth -= 1,
+            _ => {}
+        }
+        c == ',' && depth == 0
+    };
+    let parts = text.split(is_between).map(str::trim);
+    let (excluded, included): (Vec<_>, Vec<_>) = parts.partition(|part| part.starts_with('!'));
+    let refused = |error: ignore::Error| {
+        let error = error.to_string();
+        // What comes before the reason is the pattern, but not as it was typed.
+        let reason = error
+            .split_once("': ")
+            .map_or(&*error, |(_, reason)| reason);
+        format!("Files to search: {reason}")
+    };
+    let mut builder = OverrideBuilder::new(".");
+    // The last pattern that a path matches decides.
+    for part in included.into_iter().chain(excluded) {
+        let (sign, path) = match part.strip_prefix('!') {
+            Some(path) => ("!", path.trim_start()),
+            None => ("", part),
+        };
+        let path = path
+            .strip_prefix('.')
+            .filter(|rest| rest.starts_with('/'))
+            .unwrap_or(path);
+        let path = path.trim_end_matches('/');
+        if path.is_empty() {
+            continue;
+        }
+        let anywhere = if path.starts_with('/') { "" } else { "**/" };
+        for below in ["", "/**"] {
+            let glob = format!("{sign}{anywhere}{path}{below}");
+            builder.add(&glob).map_err(refused)?;
+        }
+    }
+    builder.build().map_err(refused)
+}
+
 impl Pattern {
     fn new(options: &SearchOptions) -> Result<Self, String> {
-        if options.query.is_empty() {
-            return Err("Enter text to search for".into());
-        }
-        if [&options.query, &options.include, &options.exclude]
+        if [&options.query, &options.files]
             .iter()
             .any(|text| text.len() > FIELD_BYTES)
         {
-            return Err(FIELD_LIMIT_MESSAGE.into());
+            return Err("The text is too long to search for".into());
         }
         let matcher = RegexMatcherBuilder::new()
             .fixed_strings(!options.regex)
@@ -170,47 +246,41 @@ impl Pattern {
             .size_limit(2 * 1024 * 1024)
             .dfa_size_limit(1024 * 1024)
             .build(&options.query)
-            .map_err(|error| format!("Search pattern: {error}"))?;
-        let globs = |text: &str| -> Result<Override, String> {
-            let mut builder = OverrideBuilder::new(".");
-            for glob in text
-                .split([',', '\n'])
-                .map(str::trim)
-                .filter(|glob| !glob.is_empty())
-            {
-                if glob.starts_with('!') {
-                    return Err("Put exclusion patterns in Exclude files".into());
-                }
-                builder
-                    .add(glob)
-                    .map_err(|error| format!("File glob: {error}"))?;
-            }
-            builder
-                .build()
-                .map_err(|error| format!("File globs: {error}"))
-        };
+            .map_err(|error| {
+                // The lines before the reason repeat the pattern.
+                let error = error.to_string();
+                let last = error.lines().next_back().unwrap_or_default().trim();
+                let reason = last.strip_prefix("error: ").unwrap_or(last);
+                format!("Regular expression: {reason}")
+            })?;
         Ok(Self {
             matcher,
-            include: globs(&options.include)?,
-            exclude: globs(&options.exclude)?,
+            files: file_globs(&options.files)?,
             extra: options.include_generated,
             expand: options.regex,
         })
     }
 
     fn includes(&self, path: &Path) -> bool {
-        !self.include.matched(path, false).is_ignore()
-            && !self.exclude.matched(path, false).is_whitelist()
+        !self.files.matched(path, false).is_ignore()
     }
 }
 
+/// What became of a file.
 enum FileResult {
-    Hits(Vec<Hit>, Option<ReplaceFile>),
-    Binary,
+    Hits(Hits),
+    /// It is no text, or the search was cancelled.
+    Nothing,
     Oversized,
     Unreadable,
-    Cancelled,
-    ReplacementLimit(Limit),
+    Limit(Limit),
+}
+
+#[derive(Default)]
+struct Hits {
+    lines: Vec<FoundLine>,
+    matches: usize,
+    replaced: Option<Replaced>,
 }
 
 fn searcher() -> Searcher {
@@ -227,7 +297,7 @@ fn scan_file(
     searcher: &mut Searcher,
     pattern: &Pattern,
     path: &Path,
-    buffer: Option<&Rope>,
+    open: Option<&SeenText>,
     cancelled: &dyn Fn() -> bool,
     replacement: Option<&str>,
 ) -> FileResult {
@@ -235,20 +305,15 @@ fn scan_file(
         // The editor's document keys require UTF-8 path names.
         return FileResult::Unreadable;
     }
-    let snapshot;
-    let disk_text;
-    let source;
-    let text = if let Some(text) = buffer {
-        if text.len() > MAX_SOURCE_BYTES as usize {
+    let (text, source): (Arc<str>, _) = if let Some(open) = open {
+        if open.text.len() > MAX_SOURCE_BYTES as usize {
             return FileResult::Oversized;
         }
-        source = replacement.map(|_| {
-            ReplacementSource::Open(Arc::new(
-                SearchFileVersion::capture(path).map_err(|error| error.to_string()),
-            ))
+        let source = replacement.map(|_| {
+            let version = SearchFileVersion::capture(path).map_err(|error| error.to_string());
+            ReplacementSource::Open(Arc::new(version))
         });
-        snapshot = text.to_string();
-        snapshot.as_str()
+        (open.text.to_string().into(), source)
     } else {
         let opened = if replacement.is_some() {
             ScannedFile::read(path, MAX_SOURCE_BYTES)
@@ -262,24 +327,21 @@ fn scan_file(
                 }
             })
         };
-        (disk_text, source) = match opened {
-            Ok(snapshot) => snapshot,
+        match opened {
+            Ok(opened) => opened,
             Err(FileError::TooLarge(_)) => return FileResult::Oversized,
-            Err(FileError::InvalidUtf8) => return FileResult::Binary,
+            Err(FileError::InvalidUtf8) => return FileResult::Nothing,
             _ => return FileResult::Unreadable,
-        };
-        disk_text.as_ref()
+        }
     };
-    if cancelled() {
-        return FileResult::Cancelled;
-    }
-    let mut lines = Matches {
+    let mut matches = Matches {
         pattern,
-        hits: Vec::new(),
+        hits: Hits::default(),
+        parts: Vec::new(),
         binary: false,
         cancelled,
         replacement,
-        remaining: RESULT_BYTES.saturating_sub(text.len()),
+        remaining: REPLACED_BYTES.saturating_sub(text.len()),
         limit: None,
     };
     // The buffered reader detects NUL throughout the file, including after its last match.
@@ -287,26 +349,21 @@ fn scan_file(
         bytes: text.as_bytes(),
         cancelled,
     };
-    let searched = searcher.search_reader(&pattern.matcher, reader, &mut lines);
-    if cancelled() {
-        FileResult::Cancelled
+    let searched = searcher.search_reader(&pattern.matcher, reader, &mut matches);
+    if cancelled() || matches.binary {
+        FileResult::Nothing
     } else if searched.is_err() {
         FileResult::Unreadable
-    } else if lines.binary {
-        FileResult::Binary
-    } else if let Some(limit) = lines.limit {
-        FileResult::ReplacementLimit(limit)
+    } else if let Some(limit) = matches.limit {
+        FileResult::Limit(limit)
     } else {
-        let input = source
-            .filter(|_| !lines.hits.is_empty())
-            .map(|source| ReplaceFile {
-                before: match &source {
-                    ReplacementSource::Open(_) => Arc::from(text),
-                    ReplacementSource::Closed(file) => file.text(),
-                },
-                source,
-            });
-        FileResult::Hits(lines.hits, input)
+        let mut hits = matches.hits;
+        hits.replaced = source.map(|source| Replaced {
+            before: text,
+            source,
+            parts: matches.parts,
+        });
+        FileResult::Hits(hits)
     }
 }
 
@@ -328,7 +385,8 @@ impl Read for SearchRead<'_> {
 
 struct Matches<'a> {
     pattern: &'a Pattern,
-    hits: Vec<Hit>,
+    hits: Hits,
+    parts: Vec<Part>,
     binary: bool,
     cancelled: &'a dyn Fn() -> bool,
     replacement: Option<&'a str>,
@@ -343,7 +401,8 @@ impl Sink for Matches<'_> {
         if (self.cancelled)() {
             return Ok(false);
         }
-        if self.hits.len() > MATCH_LIMIT || self.limit.is_some() {
+        // One line more tells that there are too many.
+        if self.hits.lines.len() > LINE_LIMIT || self.limit.is_some() {
             return Ok(true);
         }
         let text = std::str::from_utf8(line.bytes()).map_err(io::Error::other)?;
@@ -351,48 +410,45 @@ impl Sink for Matches<'_> {
             .strip_suffix('\n')
             .map_or(text, |line| line.strip_suffix('\r').unwrap_or(line));
         let offset = line.absolute_byte_offset() as usize;
-        let number = line.line_number().expect("line numbering is enabled") as usize;
-        let mut previous = 0;
-        let mut column = 1;
+        let row = line.line_number().expect("line numbering is enabled") as usize - 1;
+        let mut marks: Vec<CodeMark> = Vec::new();
         let matcher = &self.pattern.matcher;
-        let mut record = |matched: Match, change: Result<Option<Replacement>, Limit>| {
-            let replacement = match change {
-                Ok(change) => change,
-                Err(limit) => {
-                    self.limit = Some(limit);
-                    return false;
-                }
-            };
-            // An editor cursor can only land at the start of a character.
-            let start = text.floor_char_boundary(matched.start());
-            column += text[previous..start].chars().count();
-            previous = start;
-            self.hits.push(Hit {
-                point: TextPoint::new(number, column),
-                preview: preview(text, start),
-                replacement,
-            });
-            self.hits.len() <= MATCH_LIMIT
+        let mut record = |matched: Match, replacement: Option<String>| {
+            self.hits.matches += 1;
+            if let Some(text) = &replacement {
+                self.parts.push(Part {
+                    row,
+                    range: offset + matched.start()..offset + matched.end(),
+                    text: text.clone(),
+                });
+            }
+            // A pattern can match a part of a character.
+            let range =
+                text.floor_char_boundary(matched.start())..text.ceil_char_boundary(matched.end());
+            let is_apart = (marks.last()).is_none_or(|last| last.range.end <= range.start);
+            if is_apart && marks.len() < MARK_LIMIT {
+                marks.push(CodeMark { range, replacement });
+            }
         };
         if let Some(template) = self.replacement {
             let mut captures = matcher.new_captures().map_err(io::Error::other)?;
+            let (expand, remaining, limit) =
+                (self.pattern.expand, &mut self.remaining, &mut self.limit);
             matcher.captures_iter(text.as_bytes(), &mut captures, |captures| {
-                let matched = captures.as_match();
-                let change = replacement(
-                    matcher,
-                    captures,
-                    self.pattern.expand,
-                    text,
-                    template,
-                    offset,
-                    &mut self.remaining,
-                );
-                record(matched, change.map(Some))
+                match expanded(matcher, captures, expand, text, template, remaining) {
+                    Ok(new) => record(captures.as_match(), Some(new)),
+                    Err(reached) => *limit = Some(reached),
+                }
+                limit.is_none()
             })
         } else {
-            matcher.find_iter(text.as_bytes(), |matched| record(matched, Ok(None)))
+            matcher.find_iter(text.as_bytes(), |matched| {
+                record(matched, None);
+                true
+            })
         }
         .map_err(io::Error::other)?;
+        self.hits.lines.push(FoundLine::new(row, text, marks));
         Ok(true)
     }
 
@@ -402,19 +458,18 @@ impl Sink for Matches<'_> {
     }
 }
 
-fn replacement(
+/// What replaces a match in `line`: `template`, with the captured groups that it
+/// names if `expand` is set. It takes its length from `remaining`.
+fn expanded(
     matcher: &RegexMatcher,
     captures: &impl Captures,
     expand: bool,
     line: &str,
     template: &str,
-    offset: usize,
     remaining: &mut usize,
-) -> Result<Replacement, Limit> {
+) -> Result<String, Limit> {
     let matched = captures.as_match();
-    let start = matched.start();
-    let end = matched.end();
-    if !line.is_char_boundary(start) || !line.is_char_boundary(end) {
+    if !line.is_char_boundary(matched.start()) || !line.is_char_boundary(matched.end()) {
         return Err(Limit::Utf8);
     }
     let text = if expand {
@@ -442,74 +497,66 @@ fn replacement(
         }
         template.to_owned()
     };
-    *remaining -= text.len();
-    Ok(Replacement {
-        range: offset + start..offset + end,
-        text,
-    })
+    // Many short parts take room, too.
+    *remaining = remaining.saturating_sub(text.len() + size_of::<Part>());
+    Ok(text)
 }
 
-fn preview(line: &str, start: usize) -> String {
-    let from = line[..start]
-        .char_indices()
-        .nth_back(40)
-        .map_or(0, |(index, _)| index);
-    let mut chars = line[from..].chars();
-    let mut preview = String::new();
-    if from != 0 {
-        preview.push('…');
-    }
-    preview.extend(
-        chars
-            .by_ref()
-            .take(PREVIEW_CHARS)
-            .map(|c| if c.is_control() { ' ' } else { c }),
-    );
-    if chars.next().is_some() {
-        preview.push('…');
-    }
-    preview
-}
-
+/// Collects the files with matches until a limit is reached.
 struct Output<F> {
     publish: F,
-    pending: Vec<Arc<FileHits>>,
-    counts: Counts,
-    matches: usize,
+    pending: Vec<FileHits>,
+    skipped: Skipped,
+    lines: usize,
     bytes: usize,
     limit: Option<Limit>,
-    files: usize,
-    last: Option<Instant>,
+    /// Whether anything was shown.
+    has_shown: bool,
+    last: Instant,
 }
 
 impl<F: FnMut(Update)> Output<F> {
-    fn flush(&mut self) {
-        (self.publish)(Update::Results(
-            std::mem::take(&mut self.pending),
-            self.counts,
-        ));
-        self.last = Some(Instant::now());
+    fn new(publish: F) -> Self {
+        Self {
+            publish,
+            pending: Vec::new(),
+            skipped: Skipped::default(),
+            lines: 0,
+            bytes: 0,
+            limit: None,
+            has_shown: false,
+            last: Instant::now(),
+        }
     }
 
-    fn file(&mut self, project: &OpenProject, path: &Path, result: FileResult) -> bool {
+    fn show(&mut self) {
+        (self.publish)(Update::Files(std::mem::take(&mut self.pending)));
+        self.has_shown = true;
+        self.last = Instant::now();
+    }
+
+    /// Takes what became of the file at `path`, and says whether a limit is
+    /// reached.
+    fn file(
+        &mut self,
+        project: &OpenProject,
+        path: &Path,
+        seen: Option<&SeenText>,
+        result: FileResult,
+    ) -> bool {
         match result {
-            FileResult::Hits(hits, replacement) if !hits.is_empty() => {
-                self.push(project, path, hits, replacement)
+            FileResult::Hits(hits) if !hits.lines.is_empty() => {
+                self.push(project, path, seen, hits);
             }
-            FileResult::Binary => self.counts.binary += 1,
-            FileResult::Oversized => self.counts.oversized += 1,
-            FileResult::Unreadable => self.counts.unreadable += 1,
-            FileResult::Hits(..) if self.pending.is_empty() => return self.limit.is_some(),
-            FileResult::Hits(..) => {}
-            FileResult::Cancelled => return self.limit.is_some(),
-            FileResult::ReplacementLimit(limit) => self.limit = Some(limit),
+            FileResult::Hits(_) | FileResult::Nothing => {}
+            FileResult::Oversized => self.skipped.oversized += 1,
+            FileResult::Unreadable => self.skipped.unreadable += 1,
+            FileResult::Limit(limit) => self.limit = Some(limit),
         }
-        if self.pending.len() >= 32
-            || self
-                .last
-                .is_none_or(|time| time.elapsed() >= Duration::from_millis(30))
-        {
-            self.flush();
+        // A search that takes longer says so also when it has found nothing.
+        let is_news = !self.pending.is_empty() || !self.has_shown;
+        if is_news && self.last.elapsed() >= PROGRESS {
+            self.show();
         }
         self.limit.is_some()
     }
@@ -518,66 +565,62 @@ impl<F: FnMut(Update)> Output<F> {
         &mut self,
         project: &OpenProject,
         path: &Path,
-        mut hits: Vec<Hit>,
-        replacement: Option<ReplaceFile>,
+        seen: Option<&SeenText>,
+        mut hits: Hits,
     ) {
-        if replacement.is_some() && self.files == 128 {
-            self.limit = Some(Limit::Files);
+        if self.limit.is_some() {
             return;
         }
-        let file_bytes = size_of::<FileHits>()
-            + project.root.as_os_str().len()
-            + project.name.len()
-            + path.as_os_str().len()
-            + replacement.as_ref().map_or(0, |input| input.before.len());
-        let mut bytes = self.bytes + file_bytes;
-        let mut kept = 0;
-        for hit in &hits {
-            if self.matches == MATCH_LIMIT {
-                self.limit = Some(Limit::Matches);
-                break;
-            }
-            let hit_bytes = size_of::<Hit>()
-                + hit.preview.capacity()
-                + hit
-                    .replacement
-                    .as_ref()
-                    .map_or(0, |change| change.text.capacity());
-            if bytes + hit_bytes > RESULT_BYTES {
+        if let Some(replaced) = &hits.replaced {
+            let texts: usize = replaced.parts.iter().map(|part| part.text.len()).sum();
+            self.bytes += replaced.before.len() + texts;
+            if self.bytes > REPLACED_BYTES {
                 self.limit = Some(Limit::Memory);
-                break;
+                return;
             }
-            bytes += hit_bytes;
-            kept += 1;
-            self.matches += 1;
         }
-        if kept > 0 {
-            self.files += 1;
-            self.bytes = bytes;
-            hits.truncate(kept);
-            hits.shrink_to_fit();
-            self.pending.push(Arc::new(FileHits {
-                root: project.root.clone(),
-                project: project.name.clone(),
-                path: path.to_owned(),
-                kind: if path
-                    .strip_prefix(&project.root)
-                    .is_ok_and(|path| project.is_generated(path))
-                {
-                    RowKind::GeneratedSource
-                } else {
-                    RowKind::File
-                },
-                hits,
-                replacement,
-            }));
+        let room = LINE_LIMIT - self.lines;
+        if hits.lines.len() > room {
+            self.limit = Some(Limit::Lines);
+            hits.keep(room);
+            if room == 0 {
+                return;
+            }
+        }
+        self.lines += hits.lines.len();
+        let relative = path.strip_prefix(&project.root);
+        let is_generated = relative.is_ok_and(|path| project.is_generated(path));
+        self.pending.push(FileHits {
+            root: project.root.clone(),
+            path: path.to_owned(),
+            kind: if is_generated {
+                RowKind::GeneratedSource
+            } else {
+                RowKind::File
+            },
+            lines: hits.lines,
+            matches: hits.matches,
+            seen: seen.cloned(),
+            replaced: hits.replaced,
+        });
+    }
+}
+
+impl Hits {
+    /// Leaves out what is behind the first `lines` lines.
+    fn keep(&mut self, lines: usize) {
+        self.lines.truncate(lines);
+        let last = self.lines.last().map(FoundLine::row);
+        if let Some(replaced) = &mut self.replaced {
+            replaced.parts.retain(|part| Some(part.row) <= last);
         }
     }
 }
 
 impl Job {
-    /// Scans each project once, publishing bounded batches and one terminal update.
-    pub(super) fn run(self, mut publish: impl FnMut(Update) + Send) {
+    /// Searches each project once, and tells `publish` what it found and how it
+    /// ended. A cancelled search says nothing more.
+    pub(crate) fn run(self, mut publish: impl FnMut(Update) + Send) {
         if self.cancelled.load(Relaxed) {
             return;
         }
@@ -586,18 +629,10 @@ impl Job {
             Err(error) => return publish(Update::Error(error)),
         };
         let limited = AtomicBool::new(false);
-        let mut output = Mutex::new(Output {
-            publish,
-            pending: Vec::new(),
-            counts: Counts::default(),
-            matches: 0,
-            bytes: 0,
-            limit: None,
-            last: None,
-            files: 0,
-        });
+        let mut output = Mutex::new(Output::new(publish));
+        let cancelled = || self.cancelled.load(Relaxed) || limited.load(Relaxed);
         for project in &self.projects {
-            if self.cancelled.load(Relaxed) || limited.load(Relaxed) {
+            if cancelled() {
                 break;
             }
             let root = &project.project.root;
@@ -608,109 +643,97 @@ impl Job {
                 .filter(|other| *other != root && other.starts_with(root))
                 .cloned()
                 .collect();
-            let allows = |path: &Path| {
-                !nested.iter().any(|other| path.starts_with(other))
-                    && path
-                        .strip_prefix(root)
-                        .is_ok_and(|relative| project.permits(relative, pattern.extra))
-            };
-            let cancelled = || {
-                self.cancelled.load(Relaxed)
-                    || limited.load(Relaxed)
-                    || project.closed.load(Relaxed)
-            };
-            let mut walker = catalog::walk_builder(root);
-            // The filter owns its data because the parallel walker runs scoped threads.
-            let nested_filter = nested.clone();
-            let root_filter = root.clone();
-            let policy = ProjectScan {
-                project: project.project.clone(),
-                libraries: project.libraries.clone(),
-                closed: project.closed.clone(),
-            };
-            let extra = pattern.extra;
-            walker.threads(THREADS).filter_entry(move |entry| {
-                entry.depth() == 0
-                    || (!nested_filter.iter().any(|other| entry.path() == other)
-                        && entry
-                            .path()
-                            .strip_prefix(&root_filter)
-                            .is_ok_and(|relative| policy.permits(relative, extra)))
-            });
-            let process = |entry: Result<DirEntry, ignore::Error>, searcher: &mut Searcher| {
-                if cancelled() {
-                    return WalkState::Quit;
-                }
-                let (path, result) = match entry {
-                    Ok(entry)
-                        if entry.file_type().is_some_and(|kind| kind.is_file())
-                            && !self.buffers.contains_key(entry.path())
+            if self.options.scope != Scope::OpenFiles {
+                let process = |entry: Result<DirEntry, ignore::Error>, searcher: &mut Searcher| {
+                    if cancelled() {
+                        return WalkState::Quit;
+                    }
+                    let (path, result) = match entry {
+                        Ok(entry)
+                            if entry.file_type().is_some_and(|kind| kind.is_file())
+                                && !self.open.contains_key(entry.path())
+                                && entry
+                                    .path()
+                                    .strip_prefix(root)
+                                    .is_ok_and(|path| pattern.includes(path)) =>
+                        {
+                            let replacement = self.replacement.as_deref();
+                            let result = scan_file(
+                                searcher,
+                                &pattern,
+                                entry.path(),
+                                None,
+                                &cancelled,
+                                replacement,
+                            );
+                            (entry.into_path(), result)
+                        }
+                        Err(_) => (root.clone(), FileResult::Unreadable),
+                        _ => return WalkState::Continue,
+                    };
+                    let mut output = output.lock().expect("search result collector");
+                    if !cancelled() && output.file(&project.project, &path, None, result) {
+                        limited.store(true, Relaxed);
+                    }
+                    WalkState::Continue
+                };
+                let mut walker = catalog::walk_builder(root);
+                // The filter owns its data because the parallel walker runs scoped threads.
+                let (policy, nested, extra) = (project.clone(), nested.clone(), pattern.extra);
+                walker.threads(THREADS).filter_entry(move |entry| {
+                    entry.depth() == 0
+                        || (!nested.iter().any(|other| entry.path() == other)
                             && entry
                                 .path()
-                                .strip_prefix(root)
-                                .is_ok_and(|path| pattern.includes(path)) =>
-                    {
-                        let result = scan_file(
-                            searcher,
-                            &pattern,
-                            entry.path(),
-                            None,
-                            &cancelled,
-                            self.replacement.as_deref(),
-                        );
-                        (entry.into_path(), result)
-                    }
-                    Err(_) => (root.clone(), FileResult::Unreadable),
-                    _ => return WalkState::Continue,
-                };
-                let mut output = output.lock().expect("search result collector");
-                if !cancelled() && output.file(&project.project, &path, result) {
-                    limited.store(true, Relaxed);
-                }
-                WalkState::Continue
-            };
-            if !cancelled() {
+                                .strip_prefix(&policy.project.root)
+                                .is_ok_and(|relative| policy.permits(relative, extra)))
+                });
                 walker.build_parallel().run(|| {
                     let mut searcher = searcher();
                     let process = &process;
                     Box::new(move |entry| process(entry, &mut searcher))
                 });
             }
-            // Search captured buffers once, even if a backing file disappeared
-            // during the walk. The walker never reads those paths from disk.
+            // Open documents are searched as they are, also when their file is gone.
+            let is_searched = |path: &Path| {
+                let Ok(relative) = path.strip_prefix(root) else {
+                    return false;
+                };
+                !nested.iter().any(|other| path.starts_with(other))
+                    && pattern.includes(relative)
+                    && (self.options.scope == Scope::OpenFiles
+                        || (project.permits(relative, pattern.extra)
+                            && !catalog::hidden(root, path, false)))
+            };
             let mut searcher = searcher();
-            for (path, buffer) in &self.buffers {
+            for (path, open) in &self.open {
                 if cancelled() {
                     break;
                 }
-                if allows(path)
-                    && pattern.includes(path.strip_prefix(root).expect("project file"))
-                    && !catalog::hidden(root, path, false)
-                {
-                    let result = buffer.as_ref().map_or(FileResult::Oversized, |buffer| {
-                        scan_file(
-                            &mut searcher,
-                            &pattern,
-                            path,
-                            Some(buffer),
-                            &cancelled,
-                            self.replacement.as_deref(),
-                        )
-                    });
-                    if output.get_mut().expect("search result collector").file(
-                        &project.project,
-                        path,
-                        result,
-                    ) {
-                        limited.store(true, Relaxed);
-                    }
+                if !is_searched(path) {
+                    continue;
+                }
+                let replacement = self.replacement.as_deref();
+                let result = scan_file(
+                    &mut searcher,
+                    &pattern,
+                    path,
+                    Some(open),
+                    &cancelled,
+                    replacement,
+                );
+                let output = output.get_mut().expect("search result collector");
+                if output.file(&project.project, path, Some(open), result) {
+                    limited.store(true, Relaxed);
                 }
             }
         }
         if !self.cancelled.load(Relaxed) {
             let output = output.get_mut().expect("search result collector");
-            output.flush();
-            (output.publish)(Update::Done(output.limit));
+            if !output.pending.is_empty() {
+                output.show();
+            }
+            (output.publish)(Update::Done(output.limit, output.skipped));
         }
     }
 }
@@ -731,31 +754,52 @@ mod tests {
                     generated: vec!["generated".into()],
                 },
                 libraries: vec!["custom-deps".into()],
-                closed: Arc::default(),
             }],
-            buffers: HashMap::new(),
+            open: HashMap::new(),
             cancelled: Arc::default(),
             replacement: None,
         }
     }
 
-    fn summaries(job: Job) -> (Vec<Arc<FileHits>>, Counts, Option<Limit>) {
-        let mut files = Vec::new();
-        let mut counts = Counts::default();
-        let mut done = None;
+    fn replacing(root: &Path, query: &str, replacement: String) -> Job {
+        let options = SearchOptions {
+            query: query.into(),
+            regex: true,
+            ..SearchOptions::default()
+        };
+        Job {
+            replacement: Some(replacement),
+            ..job(root, options)
+        }
+    }
+
+    /// What `job` finds, by path, and how it ends.
+    fn run(job: Job) -> (Vec<FileHits>, Option<Limit>, Skipped) {
+        let (mut files, mut done) = (Vec::new(), None);
         job.run(|update| match update {
-            Update::Results(batch, total) => {
-                files.extend(batch);
-                counts = total;
-            }
-            Update::Done(limit) => done = Some(limit),
+            Update::Files(more) => files.extend(more),
+            Update::Done(limit, skipped) => done = Some((limit, skipped)),
             Update::Error(error) => panic!("{error}"),
         });
-        (files, counts, done.expect("terminal result"))
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        let (limit, skipped) = done.expect("the search ends");
+        (files, limit, skipped)
+    }
+
+    /// The number and text of each line, and what is marked in it.
+    fn lines(file: &FileHits) -> Vec<(usize, &str, Vec<&str>)> {
+        let lines = file.lines.iter().map(|line| {
+            let marked = line
+                .marks()
+                .iter()
+                .map(|mark| &line.text()[mark.range.clone()]);
+            (line.row() + 1, line.text(), marked.collect())
+        });
+        lines.collect()
     }
 
     #[test]
-    fn parallel_walk_applies_ignore_globs_and_counts_skips() {
+    fn a_search_honours_ignore_rules_and_leaves_out_what_is_no_source() {
         let folder = tempfile::tempdir().unwrap();
         let root = folder.path();
         for (name, content) in [
@@ -763,7 +807,7 @@ mod tests {
             (".ignore", "ignored-too.rs\n"),
             (
                 "src/regular.rs",
-                "Name.name name.name name.namex\r\né name.name\n",
+                "Name.name name.name name.namex\r\n\n\t\u{e9} name.name\n",
             ),
             ("src/no.txt", "name.name\n"),
             ("src/exclude.rs", "name.name\n"),
@@ -783,282 +827,195 @@ mod tests {
         binary.push(0);
         fs::write(root.join("bin.rs"), binary).unwrap();
         fs::write(root.join("bad-encoding.rs"), [0xff]).unwrap();
-        fs::File::create(root.join("large.rs"))
-            .unwrap()
-            .set_len(MAX_SOURCE_BYTES + 1)
-            .unwrap();
+        let large = fs::File::create(root.join("large.rs")).unwrap();
+        large.set_len(MAX_SOURCE_BYTES + 1).unwrap();
 
         let options = SearchOptions {
             query: "name.name".into(),
-            include: "*.rs".into(),
-            exclude: "**/exclude.rs".into(),
+            files: "*.rs, !exclude.rs".into(),
             case_sensitive: true,
             whole_word: true,
             ..SearchOptions::default()
         };
-        let (files, counts, limit) = summaries(job(root, options.clone()));
-        assert_eq!(
-            counts,
-            Counts {
-                binary: 2,
-                oversized: 1,
-                unreadable: 0
-            }
-        );
-        assert_eq!(limit, None);
+        let (files, limit, skipped) = run(job(root, options.clone()));
+        assert_eq!((limit, skipped.oversized, skipped.unreadable), (None, 1, 0));
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].path, root.join("src/regular.rs"));
-        assert_eq!(files[0].kind, RowKind::File);
+        assert_eq!((files[0].kind, files[0].matches), (RowKind::File, 2));
         assert_eq!(
-            files[0]
-                .hits
-                .iter()
-                .map(|hit| hit.point)
-                .collect::<Vec<_>>(),
-            [TextPoint::new(1, 11), TextPoint::new(2, 3)]
-        );
-        assert_eq!(files[0].hits[1].preview, "é name.name");
-
-        let (files, _, _) = summaries(job(
-            root,
-            SearchOptions {
-                include_generated: true,
-                ..options
-            },
-        ));
-        let mut paths = files
-            .iter()
-            .map(|file| file.path.strip_prefix(root).unwrap().to_str().unwrap())
-            .collect::<Vec<_>>();
-        paths.sort_unstable();
-        assert_eq!(
-            paths,
+            lines(&files[0]),
             [
-                "custom-deps/library.rs",
-                "generated/schema.rs",
-                "src/regular.rs",
-                "vendor/library.rs"
+                (1, "Name.name name.name name.namex", vec!["name.name"]),
+                (3, "\u{e9} name.name", vec!["name.name"]),
             ]
         );
-        assert!(files.iter().any(|file| {
-            file.path.ends_with("generated/schema.rs") && file.kind == RowKind::GeneratedSource
-        }));
+
+        let options = SearchOptions {
+            include_generated: true,
+            ..options
+        };
+        let (files, ..) = run(job(root, options));
+        let found = files.iter().map(|file| {
+            let path = file.path.strip_prefix(root).unwrap();
+            (path.to_str().unwrap(), file.kind)
+        });
+        assert_eq!(
+            found.collect::<Vec<_>>(),
+            [
+                ("custom-deps/library.rs", RowKind::File),
+                ("generated/schema.rs", RowKind::GeneratedSource),
+                ("src/regular.rs", RowKind::File),
+                ("vendor/library.rs", RowKind::File),
+            ]
+        );
     }
 
     #[test]
-    fn byte_mode_matches_jump_to_the_containing_character() {
+    fn files_are_chosen_by_name_folder_and_path() {
+        let includes = |text: &str, path: &str| {
+            let globs = file_globs(text).unwrap();
+            !globs.matched(path, false).is_ignore()
+        };
+        for (text, path, expected) in [
+            ("", "a/b.rs", true),
+            (" , ", "a/b.rs", true),
+            ("*.rs", "a/b.rs", true),
+            ("*.rs", "a/b.md", false),
+            ("*.rs, *.md", "a/b.md", true),
+            ("b.rs", "a/b.rs", true),
+            ("src", "a/src/b/c.rs", true),
+            ("src/", "a/src/b/c.rs", true),
+            ("src", "a/other/c.rs", false),
+            ("a/src", "one/a/src/b.rs", true),
+            ("/src", "a/src/b.rs", false),
+            ("./src", "src/b.rs", true),
+            ("!tests", "a/tests/b.rs", false),
+            ("!tests", "a/src/b.rs", true),
+            ("! tests, *.rs", "tests/b.rs", false),
+            ("*.{rs,md}, !c.md", "a/b.md", true),
+        ] {
+            assert_eq!(includes(text, path), expected, "{text:?} for {path}");
+        }
+    }
+
+    #[test]
+    fn marks_cover_whole_characters() {
         let folder = tempfile::tempdir().unwrap();
-        fs::write(folder.path().join("utf8.txt"), "a éc é\n").unwrap();
+        fs::write(folder.path().join("utf8.txt"), "a \u{e9}c \u{e9}\n").unwrap();
         let options = SearchOptions {
             query: r"(?-u:\xA9)|c".into(),
             regex: true,
             ..SearchOptions::default()
         };
-        let (files, counts, _) = summaries(job(folder.path(), options));
-        assert_eq!(counts, Counts::default());
+        let (files, ..) = run(job(folder.path(), options));
+        assert_eq!(files[0].matches, 3);
         assert_eq!(
-            files[0]
-                .hits
-                .iter()
-                .map(|hit| hit.point)
-                .collect::<Vec<_>>(),
+            lines(&files[0]),
+            [(1, "a \u{e9}c \u{e9}", vec!["\u{e9}", "c", "\u{e9}"])]
+        );
+    }
+
+    #[test]
+    fn a_replacement_expands_the_groups_of_every_match() {
+        let folder = tempfile::tempdir().unwrap();
+        let source = "\u{c9}10 outside\u{c9}12\r\n\u{e9}20 \u{c9}30\r\n";
+        fs::write(folder.path().join("source"), source).unwrap();
+        let query = "(?<letter>\u{e9})([0-9]+)";
+        let mut job = replacing(folder.path(), query, "$2-${letter}".into());
+        job.options.whole_word = true;
+        let (files, limit, _) = run(job);
+        assert_eq!((limit, files[0].matches), (None, 3));
+        let replaced = files[0].replaced.as_ref().unwrap();
+        assert_eq!(&*replaced.before, source);
+        let parts = replaced.parts.iter();
+        let parts: Vec<_> = parts
+            .map(|part| (part.row, &source[part.range.clone()], &*part.text))
+            .collect();
+        assert_eq!(
+            parts,
             [
-                TextPoint::new(1, 3),
-                TextPoint::new(1, 4),
-                TextPoint::new(1, 6)
+                (0, "\u{c9}10", "10-\u{c9}"),
+                (1, "\u{e9}20", "20-\u{e9}"),
+                (1, "\u{c9}30", "30-\u{c9}"),
             ]
         );
-        assert!(files[0].hits.iter().all(|hit| hit.preview == "a éc é"));
+        let marks = files[0].lines[1].marks();
+        assert_eq!(marks[1].replacement.as_deref(), Some("30-\u{c9}"));
     }
 
     #[test]
-    fn replacement_preserves_crlf_and_expands_the_same_matches_as_find() {
+    fn a_replacement_refuses_parts_of_characters_and_too_much_text() {
         let folder = tempfile::tempdir().unwrap();
-        let root = folder.path();
-        fs::write(root.join("source"), "É10 outsideÉ12\r\né20 É30\r\n").unwrap();
-        let options = SearchOptions {
-            query: r"(?<letter>é)([0-9]+)".into(),
+        let path = folder.path().join("source");
+        fs::write(&path, "\u{e9}").unwrap();
+        let (files, limit, _) = run(replacing(folder.path(), r"(?-u:\xA9)", "x".into()));
+        assert_eq!((files.len(), limit), (0, Some(Limit::Utf8)));
+
+        fs::write(path, "x".repeat(64 * 1024)).unwrap();
+        let (files, limit, _) = run(replacing(folder.path(), "(.+)", "$1".repeat(1_024)));
+        assert_eq!((files.len(), limit), (0, Some(Limit::Memory)));
+    }
+
+    #[test]
+    fn a_search_ends_at_the_line_that_is_one_too_many() {
+        let folder = tempfile::tempdir().unwrap();
+        fs::write(folder.path().join("lines"), "a a\n".repeat(LINE_LIMIT + 2)).unwrap();
+        let (files, limit, _) = run(replacing(folder.path(), "a", "b".into()));
+        assert_eq!(limit, Some(Limit::Lines));
+        assert_eq!(files[0].lines.len(), LINE_LIMIT);
+        let replaced = files[0].replaced.as_ref().unwrap();
+        assert_eq!(replaced.parts.len(), 2 * LINE_LIMIT);
+    }
+
+    #[test]
+    fn a_longer_search_shows_its_progress() {
+        let project = job(Path::new("/project"), SearchOptions::default())
+            .projects
+            .remove(0)
+            .project;
+        let mut shown = Vec::new();
+        let mut output = Output::new(|update| {
+            if let Update::Files(files) = update {
+                shown.push(files.len());
+            }
+        });
+        let path = Path::new("/project/file");
+        for with_match in [false, false, true, false] {
+            let line = FoundLine::new(0, "text", Vec::new());
+            let hits = Hits {
+                lines: Vec::from_iter(with_match.then_some(line)),
+                ..Hits::default()
+            };
+            output.last = Instant::now() - PROGRESS;
+            assert!(!output.file(&project, path, None, FileResult::Hits(hits)));
+        }
+        assert_eq!(shown, [0, 1]);
+    }
+
+    #[test]
+    fn cancelled_searches_are_silent_and_wrong_patterns_say_why() {
+        let folder = tempfile::tempdir().unwrap();
+        let options = |query: &str, files: &str| SearchOptions {
+            query: query.into(),
+            files: files.into(),
             regex: true,
-            whole_word: true,
             ..SearchOptions::default()
         };
-        let (found, _, _) = summaries(job(root, options.clone()));
-        let mut replace = job(root, options);
-        replace.replacement = Some(concat!("$2-$", "{letter}").into());
-        let (preview, _, limit) = summaries(replace);
-        assert_eq!(limit, None);
-        let file = &preview[0];
-        let points = |file: &FileHits| file.hits.iter().map(|hit| hit.point).collect::<Vec<_>>();
-        assert_eq!(points(file), points(&found[0]));
-        assert_eq!(file.substitution(0), Some(("É10", "10-É")));
-        assert_eq!(file.substitution(1), Some(("é20", "20-é")));
-        let diff = crate::project_search::Review::default().diff(file).unwrap();
-        assert_eq!(
-            diff.after.as_deref(),
-            Some("10-É outsideÉ12\r\n20-é 30-É\r\n")
-        );
-    }
-
-    #[test]
-    fn replacement_limits_refuse_partial_utf8_and_excessive_expansion() {
-        let folder = tempfile::tempdir().unwrap();
-        let root = folder.path();
-        let path = root.join("source");
-        fs::write(&path, "é").unwrap();
-        let mut replace = job(
-            root,
-            SearchOptions {
-                query: r"(?-u:\xA9)".into(),
-                regex: true,
-                ..SearchOptions::default()
-            },
-        );
-        replace.replacement = Some("x".into());
-        let (files, _, limit) = summaries(replace);
-        assert!(files.is_empty());
-        assert_eq!(limit, Some(Limit::Utf8));
-
-        fs::write(path, "x".repeat(8_192)).unwrap();
-        let mut replace = job(
-            root,
-            SearchOptions {
-                query: r"(.+)".into(),
-                regex: true,
-                ..SearchOptions::default()
-            },
-        );
-        replace.replacement = Some("$1".repeat(512));
-        let (files, _, limit) = summaries(replace);
-        assert!(files.is_empty());
-        assert_eq!(limit, Some(Limit::Memory));
-    }
-
-    #[test]
-    fn caps_matches_and_result_bytes() {
-        let folder = tempfile::tempdir().unwrap();
-        let root = folder.path();
-        fs::write(root.join("matches"), "a\n".repeat(MATCH_LIMIT + 2)).unwrap();
-        let options = SearchOptions {
-            query: "a".into(),
-            ..SearchOptions::default()
-        };
-        let (files, _, limit) = summaries(job(root, options));
-        assert_eq!(limit, Some(Limit::Matches));
-        assert_eq!(files[0].hits.len(), MATCH_LIMIT);
-
-        let mut output = Output {
-            publish: |_| {},
-            pending: Vec::new(),
-            counts: Counts::default(),
-            matches: 0,
-            bytes: RESULT_BYTES - 1,
-            limit: None,
-            last: None,
-            files: 0,
-        };
-        let project = OpenProject {
-            dependencies: Vec::new(),
-            name: "project".into(),
-            root: root.into(),
-            generated: vec![],
-        };
-        assert!(output.file(
-            &project,
-            &root.join("matches"),
-            FileResult::Hits(
-                vec![Hit {
-                    point: TextPoint::default(),
-                    preview: "a".into(),
-                    replacement: None,
-                }],
-                None
-            )
-        ));
-        assert_eq!(output.limit, Some(Limit::Memory));
-        assert!(output.pending.is_empty());
-    }
-
-    #[test]
-    fn pending_matches_stream_during_a_run_of_nonmatching_files() {
-        let root = PathBuf::from("/project");
-        let project = OpenProject {
-            dependencies: Vec::new(),
-            name: "project".into(),
-            root: root.clone(),
-            generated: vec![],
-        };
-        let mut batches = Vec::new();
-        let mut output = Output {
-            publish: |update| {
-                if let Update::Results(batch, _) = update {
-                    batches.push(batch);
-                }
-            },
-            pending: Vec::new(),
-            counts: Counts::default(),
-            matches: 0,
-            bytes: 0,
-            limit: None,
-            last: Some(Instant::now()),
-            files: 0,
-        };
-        output.push(
-            &project,
-            &root.join("matched"),
-            vec![Hit {
-                point: TextPoint::default(),
-                preview: "match".into(),
-                replacement: None,
-            }],
-            None,
-        );
-        output.last = Some(Instant::now() - Duration::from_millis(31));
-        assert!(!output.file(
-            &project,
-            &root.join("empty"),
-            FileResult::Hits(Vec::new(), None)
-        ));
-        assert!(output.pending.is_empty());
-        assert_eq!(batches[0][0].path, root.join("matched"));
-    }
-
-    #[test]
-    fn cancellation_and_invalid_patterns_do_not_emit_results() {
-        let folder = tempfile::tempdir().unwrap();
-        let root = folder.path();
-        fs::write(root.join("exists"), "match").unwrap();
-        let cancelled = job(
-            root,
-            SearchOptions {
-                query: "match".into(),
-                ..SearchOptions::default()
-            },
-        );
+        let cancelled = job(folder.path(), options("match", ""));
         cancelled.cancelled.store(true, Relaxed);
-        cancelled.run(|_| panic!("a cancelled job must not publish"));
-        for options in [
-            SearchOptions::default(),
-            SearchOptions {
-                query: "[".into(),
-                regex: true,
-                ..SearchOptions::default()
-            },
-            SearchOptions {
-                query: "a".into(),
-                exclude: "!x".into(),
-                ..SearchOptions::default()
-            },
-            SearchOptions {
-                query: "a".repeat(FIELD_BYTES + 1),
-                ..SearchOptions::default()
-            },
+        cancelled.run(|_| panic!("a cancelled search says nothing"));
+        for (query, files, expected) in [
+            ("(a", "", "Regular expression: unclosed group"),
+            ("a", "*.{rs", "Files to search: unclosed alternate group"),
+            (&*"a".repeat(FIELD_BYTES + 1), "", "The text is too long"),
         ] {
-            let mut message = None;
-            job(root, options).run(|update| match update {
-                Update::Error(error) => message = Some(error),
-                _ => panic!("invalid inputs must produce an error only"),
+            let mut messages = Vec::new();
+            job(folder.path(), options(query, files)).run(|update| match update {
+                Update::Error(error) => messages.push(error),
+                _ => panic!("nothing is searched"),
             });
-            assert!(message.is_some());
+            assert!(messages[0].starts_with(expected), "{messages:?}");
+            assert!(!messages[0].contains('\n'));
         }
     }
 }

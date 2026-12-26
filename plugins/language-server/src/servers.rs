@@ -3031,6 +3031,22 @@ pub(crate) fn file_session(document: &Document) -> Option<DocumentSession> {
         .filter(|session| !session.removed_by_edit())
 }
 
+/// The open document whose editing session shows `file`.
+pub(crate) fn open_session(shell: &Shell, file: &Path) -> Option<(DocumentId, DocumentSession)> {
+    shell.documents().iter().find_map(|document| {
+        let session = document.provider.analysis_session()?;
+        (session.backing_path().as_deref() == Some(file)).then_some((document.id, session))
+    })
+}
+
+/// The last part of `path`, for messages.
+pub(crate) fn file_name(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    )
+}
+
 /// The path of a `file:` URI.
 pub fn path_of(uri: &Uri) -> Option<PathBuf> {
     url::Url::parse(uri.as_str()).ok()?.to_file_path().ok()

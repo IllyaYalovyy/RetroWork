@@ -34,9 +34,7 @@ use crate::{
     resolve::resolve,
     services::Services,
     settings::{Setting, Settings},
-    shell::{
-        DETACHED_RESOURCE_PREFIX, Document, DocumentId, NameRequest, Shell, ShellRequest, Showing,
-    },
+    shell::{DETACHED_RESOURCE_PREFIX, Document, DocumentId, NameRequest, Shell, ShellRequest},
     state::{
         LoadOutcome, PersistedDocument, PersistedSplit, PersistedState, STATE_SCHEMA_VERSION,
         StateStore,
@@ -735,24 +733,30 @@ impl Platform {
                     expected_path,
                     showing,
                 } => {
-                    let opening = match showing {
-                        Showing::InPlace => Opening::ForAPlace,
-                        Showing::Tab | Showing::Preview => Opening::AsLeft,
+                    let opening = if showing.is_in_place() {
+                        Opening::ForAPlace
+                    } else {
+                        Opening::AsLeft
                     };
                     let index =
                         self.load_document(&kind, &resource, opening, expected_path.as_deref())?;
                     let id = self.shell.documents()[index].id;
-                    if showing == Showing::Preview {
-                        self.shell.show_preview(index);
-                    } else {
+                    if !showing.is_look() {
                         self.shell.keep_document(id);
-                        if showing == Showing::Tab || !self.shell.activate_in_front(id) {
+                    }
+                    if !(showing.is_in_place() && self.shell.activate_in_front(id)) {
+                        if showing.is_look() {
+                            self.shell.show_preview(index);
+                        } else {
                             self.shell.activate_document(index);
                         }
                     }
-                    if let Some(event) = event {
-                        let provider = Rc::clone(&self.shell.documents()[index].provider);
-                        let owner = self.shell.documents()[index].owner.clone();
+                    // A preview closes the one before it, which moves the others.
+                    if let Some(event) = event
+                        && let Some(document) = self.shell.document(id)
+                    {
+                        let provider = Rc::clone(&document.provider);
+                        let owner = document.owner.clone();
                         provider.handle(
                             event,
                             &mut CommandContext {

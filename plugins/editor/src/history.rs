@@ -12,8 +12,8 @@ use std::{
 };
 
 use retrowork_platform::{
-    CommandContext, CommandError, DocumentId, DocumentKind, DocumentObserver, Shell, TextPoint,
-    Tone, ViewEvent, document_file,
+    CommandContext, CommandError, Document, DocumentId, DocumentKind, DocumentObserver, Shell,
+    TextPoint, Tone, ViewEvent, document_file,
 };
 
 use crate::{DOCUMENT_SOURCE, document};
@@ -60,6 +60,8 @@ pub(crate) struct History {
     last_host: Cell<Option<DocumentId>>,
     back: RefCell<VecDeque<Location>>,
     forward: RefCell<VecDeque<Location>>,
+    /// The file and the place that the user looked at last.
+    looked_at: RefCell<Option<(String, TextPoint)>>,
 }
 
 impl History {
@@ -125,13 +127,7 @@ impl History {
     /// is the last source document seen at the end of an earlier turn. A jump
     /// within the same file counts when it goes far or an explicit result requests it.
     pub(crate) fn jumped(&self, shell: &Shell, target: Option<TextPoint>, exact: bool) {
-        let Some(left) = (self.last_source.get())
-            .and_then(|id| shell.document(id))
-            .filter(|document| document.provider.loaded() == Some(Ok(())))
-        else {
-            return;
-        };
-        let Some(point) = shell.cursor(left.id) else {
+        let Some((left, point)) = self.left(shell) else {
             return;
         };
         let same_file = shell.active_document().is_some_and(|to| to.id == left.id);
@@ -152,6 +148,28 @@ impl History {
                 },
             );
         }
+    }
+
+    /// Where the user was at the end of an earlier turn.
+    fn left<'a>(&self, shell: &'a Shell) -> Option<(&'a Document, TextPoint)> {
+        let left = shell.document(self.last_source.get()?)?;
+        let is_loaded = left.provider.loaded() == Some(Ok(()));
+        Some((left, shell.cursor(left.id).filter(|_| is_loaded)?))
+    }
+
+    /// Records the place that a look at `target` leaves, unless the user only
+    /// looked at that one, too. So Back returns to where they came from, however
+    /// many places they looked at. The active document has the target.
+    pub(crate) fn looked(&self, shell: &Shell, target: TextPoint) {
+        let was_a_look = self.left(shell).is_none_or(|(left, point)| {
+            let looked_at = self.looked_at.borrow();
+            (looked_at.as_ref()).is_some_and(|(file, at)| *file == left.resource && *at == point)
+        });
+        if !was_a_look {
+            self.jumped(shell, Some(target), true);
+        }
+        let shown = shell.active_document().map(|to| to.resource.clone());
+        self.looked_at.replace(shown.map(|file| (file, target)));
     }
 
     /// Why Back or Forward cannot run now, for command availability.

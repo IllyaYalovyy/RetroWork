@@ -463,9 +463,13 @@ provide buffered binary detection, line numbering and match offsets
 for scanning project files while also accepting editor snapshots.
 Reuse the File Finder's `ignore` 0.4.34 configuration and its parallel
 walker for project traversal and use its override matcher for the user
-globs. The native form uses the existing GPUI components and renderer
-registry. Scan on demand and defer an index until measurements justify
+globs. Scan on demand and defer an index until measurements justify
 its storage and update costs. No new external tool is required.
+
+The search is a pane and not a document. As a document it was hidden behind each
+result that it opened, so going through the results meant going back to it every
+time. Its list is the one of Find References, drawn by the workbench like every
+other tree, which replaced a native renderer of the demo application.
 
 ### Replace in Projects
 
@@ -478,10 +482,10 @@ its storage and update costs. No new external tool is required.
   `regex::Captures::expand` directly. The regex crate uses the same expansion
   routine, but its public capture type would require matching again. The
   shared routine can also enforce the memory limit before copying a capture.
-- The preview uses the existing `gpui-component` diff and the
-  unified-patch adapter shared with the language-edit preview. Component
-  checkboxes supply per-match and per-file selection. There are no new
-  dependencies or external tools.
+- The list of matches is the preview: each line shows its old and its new text.
+  A diff of each file beside it said the same again and took the room of the
+  list. The check boxes are those of every tree. There are no new dependencies
+  or external tools.
 
 ## UI stack: GPUI through GPUI Kit 0.13.0
 
@@ -527,7 +531,7 @@ table and docks are drawn by the workbench with plain GPUI elements, because
 each needs a stable semantic id and a NetBeans-like look. Replacing them
 with kit components later is possible.
 
-Projects, Git Changes, Search Results and Find File use the pinned
+Projects, Git Changes, Search and Find File use the pinned
 `gpui-component` `Icon` component. The existing kit's Lucide catalog
 has dedicated package, target, module and generated-source glyphs beyond
 the default component bundle. Registering the full kit catalog also
@@ -1511,7 +1515,7 @@ and outline. No upstream API change, new library or external tool is needed.
 
 ## Use the docked tree and existing language client for Outline
 
-Outline shares the document-symbol decoder with Navigation and uses the
+Outline shares the document-symbol decoder with Document Symbols and uses the
 language client's synchronization, cancellation and position conversion.
 The docked tree already renders indentation and selection. Its symbol
 branches stay expanded so users can jump from a parent row with the same

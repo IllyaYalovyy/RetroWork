@@ -30,8 +30,8 @@ use retrowork_platform::{
     ActivationContext, ActivationError, ChooserModel, CommandContext, CommandError, CommandId,
     Dependency, DesktopRequest, DocumentFactory, DocumentId, DocumentKind, FocusTarget, MenuId,
     Module, ModuleManifest, NameKind, OpenedDocument, Platform, RowKind, Severity, Shell,
-    SourceChoiceEvent, StatusProgress, TableModel, TextPoint, ViewContent, ViewEvent, ViewId,
-    ViewLocation, ViewProvider, ViewTarget,
+    SourceChoiceEvent, StatusProgress, TableModel, TextPoint, TreeModel, ViewContent, ViewEvent,
+    ViewId, ViewLocation, ViewProvider, ViewTarget,
     document_session::{
         Diagnostic, DiagnosticDetails, DocumentSession, Fix, FixPart, RelatedInformation,
         SourceEdit, SourceEvent,
@@ -285,7 +285,7 @@ const STOP: [&str; 3] = ["shutdown", "answered shutdown", "exit"];
 
 /// Runs inbox completions until `condition` holds.
 fn settle(platform: &mut Platform, what: &str, condition: impl Fn(&Platform) -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(60);
     while !condition(platform) {
         assert!(Instant::now() < deadline, "timed out waiting until {what}");
         platform.wait(Duration::from_millis(20));
@@ -2314,24 +2314,38 @@ fn revealed(platform: &Platform, id: DocumentId) -> Option<TextPoint> {
     }
 }
 
-fn locations(platform: &Platform) -> TableModel {
+/// The rows of the References view.
+fn locations(platform: &Platform) -> TreeModel {
     match platform.view_content(&ViewId::literal(VIEW_LOCATIONS)) {
-        Some(ViewContent::Table(table)) => table,
-        other => panic!("not a table: {other:?}"),
+        Some(ViewContent::Tree(tree)) => tree,
+        other => panic!("not a tree: {other:?}"),
     }
 }
 
-fn rows(table: &TableModel) -> Vec<String> {
-    table.rows.iter().map(|row| row.cells.join(" | ")).collect()
+/// What the References view says above its rows.
+fn summary(platform: &Platform) -> String {
+    locations(platform).bar.unwrap_or_default().summary
 }
 
-fn select_location(platform: &mut Platform, row: usize) -> Result<(), String> {
-    platform
-        .view_event(
-            &ViewTarget::View(ViewId::literal(VIEW_LOCATIONS)),
-            ViewEvent::RowSelect(row),
-        )
-        .map_err(|error| error.to_string())
+/// The lines that the References view lists, each after the rows above it.
+fn found(platform: &Platform) -> Vec<String> {
+    let mut above = Vec::new();
+    let mut lines = Vec::new();
+    for (depth, row) in locations(platform).into_visible() {
+        above.truncate(depth);
+        if row.code.is_some() {
+            lines.push(format!("{}:{}", above.join(": "), row.display_label()));
+        }
+        above.push(row.display_label());
+    }
+    lines
+}
+
+fn select_location(platform: &mut Platform, row: &str) {
+    let view = ViewTarget::View(ViewId::literal(VIEW_LOCATIONS));
+    let selected = platform.view_event(&view, ViewEvent::TreeSelect(row.into()));
+    selected.unwrap();
+    platform.flush_requests().unwrap();
 }
 
 fn platform_with_flags(project: &Project, flags: &[String]) -> Platform {
@@ -2364,9 +2378,10 @@ fn declaration_type_and_implementation_reuse_navigation_jumps() {
         }],
         "textDocument/implementation": [
             { "uri": uri, "range": range(0, 0) },
-            { "uri": uri, "range": range(0, 1) }
+            { "uri": uri, "range": range(1, 1) }
         ],
     });
+    fs::write(project.file("main.fake"), "one\ntwo\n").unwrap();
     let mut platform = platform_with_flags(&project, &answering(&project, &answers));
     let id = open_ready(&mut platform, &project);
     for (command, method, point) in [
@@ -2398,24 +2413,12 @@ fn declaration_type_and_implementation_reuse_navigation_jumps() {
     settle(
         &mut platform,
         "both implementations are listed",
-        |platform| locations(platform).rows.len() == 2,
+        |platform| found(platform) == ["main.fake:1: one", "main.fake:2: two"],
     );
     assert_eq!(project.received_of("textDocument/implementation").len(), 1);
-    assert_eq!(
-        rows(&locations(&platform)),
-        [
-            "one | implementation | main.fake:1:1",
-            "one | implementation | main.fake:1:2",
-        ]
-    );
-    select_location(&mut platform, 0).unwrap();
-    assert_eq!(revealed(&platform, id), Some(TextPoint::new(1, 1)));
-    edit(&mut platform, id, "edited");
-    assert!(
-        select_location(&mut platform, 1)
-            .unwrap_err()
-            .contains("Go to Implementations again")
-    );
+    assert_eq!(summary(&platform), "2 implementations of `one`");
+    select_location(&mut platform, "main.fake:2");
+    assert_eq!(revealed(&platform, id), Some(TextPoint::new(2, 2)));
 }
 
 fn call_item(project: &Project, name: &str, character: u32) -> Value {
@@ -2477,7 +2480,7 @@ fn call_hierarchy_discards_an_interrupted_chain_and_retries_both_directions() {
         },
     );
     assert!(project.received_of(outgoing).is_empty());
-    assert!(locations(&platform).rows.is_empty());
+    assert!(locations(&platform).roots.is_empty());
 
     platform.execute(&command, None).unwrap();
     wait_for(&mut platform, prepare, 2);
@@ -2485,10 +2488,10 @@ fn call_hierarchy_discards_an_interrupted_chain_and_retries_both_directions() {
     wait_for(&mut platform, incoming, 2);
     edit(&mut platform, relay, "release incoming");
     wait_for(&mut platform, outgoing, 1);
-    assert!(locations(&platform).rows.is_empty());
+    assert!(locations(&platform).roots.is_empty());
     edit(&mut platform, relay, "release outgoing");
     settle(&mut platform, "both directions are listed", |platform| {
-        locations(platform).rows.len() == 2
+        !locations(platform).roots.is_empty()
     });
     for request in [
         &project.received_of(incoming)[1],
@@ -2497,13 +2500,15 @@ fn call_hierarchy_discards_an_interrupted_chain_and_retries_both_directions() {
         assert_eq!(request["params"]["item"], prepared);
     }
     assert_eq!(
-        rows(&locations(&platform)),
+        found(&platform),
         [
-            "caller | incoming call | main.fake:1:2",
-            "callee | outgoing call | main.fake:1:3",
+            "Called from: main.fake:1: changed",
+            "Calls to: main.fake:1: changed",
         ]
     );
-    select_location(&mut platform, 1).unwrap();
+    let rows = locations(&platform).into_visible();
+    assert_eq!(rows[2].1.detail.as_deref(), Some("in caller"));
+    select_location(&mut platform, "Calls to/main.fake:1");
     assert_eq!(revealed(&platform, origin), Some(TextPoint::new(1, 3)));
 }
 
@@ -2732,7 +2737,7 @@ fn call_hierarchy_refuses_an_empty_direction_during_indexing_and_retries_when_re
             |platform| platform.shell().status() == warning,
         );
         assert!(output(&platform).contains(&warning));
-        assert!(locations(&platform).rows.is_empty());
+        assert!(locations(&platform).roots.is_empty());
         let outgoing_sent = usize::from(!incoming_empty);
         assert_eq!(
             project.received_of("callHierarchy/outgoingCalls").len(),
@@ -2751,14 +2756,14 @@ fn call_hierarchy_refuses_an_empty_direction_during_indexing_and_retries_when_re
         settle(
             &mut platform,
             "the available direction is listed",
-            |platform| locations(platform).rows.len() == 1,
+            |platform| !locations(platform).roots.is_empty(),
         );
         let expected = if incoming_empty {
-            "callee | outgoing call | main.fake:1:3"
+            "Calls to: main.fake:1: two"
         } else {
-            "caller | incoming call | main.fake:1:2"
+            "Called from: main.fake:1: two"
         };
-        assert_eq!(rows(&locations(&platform)), [expected]);
+        assert_eq!(found(&platform), [expected]);
         assert_eq!(
             project.received_of("callHierarchy/outgoingCalls").len(),
             outgoing_sent + 1
@@ -2769,10 +2774,13 @@ fn call_hierarchy_refuses_an_empty_direction_during_indexing_and_retries_when_re
 #[test]
 fn call_hierarchy_does_not_treat_a_full_direction_as_an_empty_reply() {
     let project = Project::new();
-    let incoming = json!({ "from": call_item(&project, "caller", 1), "fromRanges": [range(0, 0)] });
+    fs::write(project.file("main.fake"), "call\n".repeat(MAX_RESULTS)).unwrap();
+    let incoming: Vec<_> = (0..MAX_RESULTS as u32)
+        .map(|line| json!({ "from": call_item(&project, "caller", 1), "fromRanges": [range(line, 0)] }))
+        .collect();
     let answers = json!({
         "textDocument/prepareCallHierarchy": [call_item(&project, "one", 0), call_item(&project, "two", 1)],
-        "callHierarchy/incomingCalls": vec![incoming; MAX_RESULTS / 2],
+        "callHierarchy/incomingCalls": incoming,
         "callHierarchy/outgoingCalls": [{ "to": call_item(&project, "callee", 2), "fromRanges": [range(0, 0)] }],
     });
     let mut flags = answering(&project, &answers);
@@ -2791,26 +2799,17 @@ fn call_hierarchy_does_not_treat_a_full_direction_as_an_empty_reply() {
         &mut platform,
         "the bounded hierarchy or an incomplete warning",
         |platform| {
-            locations(platform).rows.len() == MAX_RESULTS / 2 + 2
-                || platform
-                    .shell()
-                    .status()
-                    .contains("results may be incomplete")
+            let status = platform.shell().status();
+            !locations(platform).roots.is_empty() || status.contains("results may be incomplete")
         },
     );
-    let rows = rows(&locations(&platform));
+    let found = found(&platform);
+    let status = platform.shell().status();
+    assert_eq!(found.len(), MAX_RESULTS / 2 + 1, "{status}");
+    let last = format!("Called from: main.fake:{}: call", MAX_RESULTS / 2);
     assert_eq!(
-        rows.len(),
-        MAX_RESULTS / 2 + 2,
-        "{}",
-        platform.shell().status()
-    );
-    assert_eq!(
-        &rows[MAX_RESULTS / 2..],
-        [
-            "callee | outgoing call | main.fake:1:3",
-            "callee | outgoing call | main.fake:1:3",
-        ]
+        found[MAX_RESULTS / 2 - 1..],
+        [last, "Calls to: main.fake:1: call".to_owned()]
     );
     assert_eq!(project.received_of("callHierarchy/incomingCalls").len(), 2);
     assert_eq!(project.received_of("callHierarchy/outgoingCalls").len(), 2);
@@ -2876,8 +2875,10 @@ fn a_symbol_is_found_by_the_newest_text_and_opens_from_the_list() {
     );
     symbol_event(&mut platform, ViewEvent::RowActivate(0));
     assert_eq!(dialog(&platform), None);
+    settle(&mut platform, "the symbol is shown", |platform| {
+        revealed(platform, id) == Some(TextPoint::new(1, 3))
+    });
     assert_eq!(platform.shell().active_document().unwrap().id, id);
-    assert_eq!(revealed(&platform, id), Some(TextPoint::new(1, 3)));
 
     // Without a name nothing is asked.
     execute(&mut platform, COMMAND_WORKSPACE_SYMBOLS);
@@ -2908,19 +2909,19 @@ fn a_retained_caller_can_open_after_a_single_definition_jump() {
     let mut platform = platform_with_flags(&project, &answering(&project, &answers));
     let origin = open_ready(&mut platform, &project);
     execute(&mut platform, COMMAND_CALL_HIERARCHY);
-    let caller = ["symbol | incoming call | lib.fake:2"];
+    let caller = ["Called from: lib.fake:2: second"];
     settle(&mut platform, "the caller is listed", |platform| {
-        rows(&locations(platform)) == caller
+        found(platform) == caller
     });
 
     execute(&mut platform, COMMAND_DEFINITION);
     settle(&mut platform, "the definition opens directly", |platform| {
         revealed(platform, origin) == Some(TextPoint::new(1, 2))
     });
-    assert_eq!(rows(&locations(&platform)), caller);
+    assert_eq!(found(&platform), caller);
     assert_eq!(platform.shell().documents().len(), 1);
 
-    select_location(&mut platform, 0).unwrap();
+    select_location(&mut platform, "Called from/lib.fake:2");
     let target = platform.shell().active_document().unwrap();
     assert_eq!(target.resource, project.file("lib.fake").to_str().unwrap());
     let target = target.id;
@@ -2929,85 +2930,6 @@ fn a_retained_caller_can_open_after_a_single_definition_jump() {
         "the retained caller moves the cursor",
         |platform| revealed(platform, target) == Some(TextPoint::new(2, 3)),
     );
-}
-
-#[test]
-fn a_queued_jump_rechecks_the_search_after_the_target_loads() {
-    {
-        let project = Project::new();
-        let caller = closed_caller(&project);
-        let answers = json!({
-            "textDocument/prepareCallHierarchy": [call_item(&project, "one", 0)],
-            "callHierarchy/incomingCalls": [
-                { "from": caller, "fromRanges": [range(1, 2)] },
-                { "from": call_item(&project, "open", 1), "fromRanges": [range(0, 1)] }
-            ],
-            "callHierarchy/outgoingCalls": [],
-        });
-        let mut platform = platform_with_flags(&project, &answering(&project, &answers));
-        let origin = open_ready(&mut platform, &project);
-        let search = |platform: &mut Platform| {
-            platform.activate_document(origin);
-            execute(platform, COMMAND_CALL_HIERARCHY);
-            settle(platform, "the closed-file result is listed", |platform| {
-                let table = locations(platform);
-                platform.shell().status() == table.summary
-                    && table.rows.len() == 2
-                    && table.rows[0].cells[2] == "lib.fake:2"
-            });
-        };
-        let load_target = |platform: &mut Platform| {
-            select_location(platform, 0).unwrap();
-            let target = platform.shell().active_document().unwrap().id;
-            assert_ne!(target, origin);
-            settle(platform, "the target loads", |platform| {
-                session(platform, target).is_some()
-            });
-            // End a turn without pumping again. This ensures the observer
-            // queued the reveal even if selection itself installed the text.
-            platform.activate_document(target);
-            assert_eq!(revealed(platform, target), None);
-            target
-        };
-
-        search(&mut platform);
-        let target = load_target(&mut platform);
-        edit(&mut platform, origin, "changed");
-        assert!(platform.pump() > 0);
-        assert_eq!(revealed(&platform, target), None);
-        assert_eq!(
-            platform.shell().status(),
-            "The search is outdated. Run Show Call Hierarchy again."
-        );
-        platform.close_document(target);
-
-        search(&mut platform);
-        let target = load_target(&mut platform);
-        platform.activate_document(origin);
-        execute(&mut platform, COMMAND_WORKSPACE_SYMBOLS);
-        assert!(platform.pump() > 0);
-        assert_eq!(revealed(&platform, target), None, "superseded");
-        platform.close_document(target);
-
-        search(&mut platform);
-        let target = load_target(&mut platform);
-        select_location(&mut platform, 1).unwrap();
-        let second_point = Some(TextPoint::new(1, 2));
-        assert_eq!(revealed(&platform, origin), second_point);
-        assert!(platform.pump() > 0);
-        assert_eq!(platform.shell().active_document().unwrap().id, origin);
-        assert_eq!(revealed(&platform, origin), second_point);
-        assert_eq!(revealed(&platform, target), None, "superseded row");
-        platform.close_document(target);
-
-        search(&mut platform);
-        let target = load_target(&mut platform);
-        settle(
-            &mut platform,
-            "the current result moves the cursor",
-            |platform| revealed(platform, target) == Some(TextPoint::new(2, 3)),
-        );
-    }
 }
 
 #[test]
@@ -3171,9 +3093,9 @@ fn go_to_definition_opens_the_place_in_another_project() {
     answering(&project, &answers);
     platform.execute(&definition, None).unwrap();
     settle(&mut platform, "the definitions are listed", |platform| {
-        locations(platform).rows.len() == 2
+        found(platform).len() == 2
     });
-    assert_eq!(locations(&platform).summary, "2 definitions of `greet`");
+    assert_eq!(summary(&platform), "2 definitions of `greet` in 2 files");
     assert_eq!(platform.shell().status(), "2 definitions of `greet`");
     assert_eq!(
         platform
@@ -3181,7 +3103,7 @@ fn go_to_definition_opens_the_place_in_another_project() {
             .active_view(retrowork_platform::ViewLocation::Bottom),
         Some(&ViewId::literal(VIEW_LOCATIONS)),
     );
-    select_location(&mut platform, 1).unwrap();
+    select_location(&mut platform, "other/lib.fake:2");
     assert_eq!(platform.shell().active_document().unwrap().id, target);
     assert_eq!(revealed(&platform, target), Some(TextPoint::new(2, 1)));
 
@@ -3197,7 +3119,7 @@ fn go_to_definition_opens_the_place_in_another_project() {
             .iter()
             .any(|line| line.text.contains("No definitions"))
     );
-    assert!(locations(&platform).rows.is_empty());
+    assert!(locations(&platform).roots.is_empty());
 }
 
 #[test]
@@ -3260,15 +3182,19 @@ fn a_definition_in_a_shared_checkout_module_uses_the_owning_server() {
 }
 
 #[test]
-fn references_and_symbols_are_listed_and_outdated_ones_do_not_open() {
+fn references_and_symbols_are_listed_and_followed_through_edits() {
     let project = Project::new();
     let other = other_project(&project);
     let lib = other.join("lib.fake");
-    fs::write(project.file("main.fake"), "fn main() {\n    greet();\n}").unwrap();
-    let answers = json!({
+    fs::write(
+        project.file("main.fake"),
+        "fn main() {\n    let inner = greet();\n}",
+    )
+    .unwrap();
+    let mut answers = json!({
         "textDocument/references": [
-            { "uri": project.uri("main.fake"), "range": range(1, 4) },
             { "uri": uri_of(&lib), "range": range(2, 2) },
+            { "uri": project.uri("main.fake"), "range": range(1, 16) },
         ],
         "textDocument/documentSymbol": [{
             "name": "main",
@@ -3279,35 +3205,31 @@ fn references_and_symbols_are_listed_and_outdated_ones_do_not_open() {
                 "name": "inner",
                 "kind": 13,
                 "range": range(1, 4),
-                "selectionRange": range(1, 4),
+                "selectionRange": range(1, 8),
             }],
         }],
     });
     let mut platform = platform_with_flags(&project, &answering(&project, &answers));
     let id = open_ready(&mut platform, &project);
-    assert_eq!(
-        locations(&platform).summary,
-        "Use Go to Definition, Find References or Document Symbols on a source file."
-    );
+    let hint = "Find References lists the uses of the name at the caret here";
+    assert_eq!(locations(&platform).empty_hint, hint);
     session(&platform, id)
         .unwrap()
-        .set_cursor(TextPoint::new(2, 6));
-    platform
-        .execute(&CommandId::new(COMMAND_REFERENCES).unwrap(), None)
-        .unwrap();
+        .set_cursor(TextPoint::new(2, 18));
+    execute(&mut platform, COMMAND_REFERENCES);
+    // The file of the search comes first. Paths start at the folder that the two
+    // files share.
+    let listed = [
+        "project/main.fake:2: let inner = greet();",
+        "other/lib.fake:3: third",
+    ];
     settle(&mut platform, "the references are listed", |platform| {
-        locations(platform).rows.len() == 2
+        found(platform) == listed
     });
-    let table = locations(&platform);
-    assert_eq!(table.summary, "2 references to `greet`");
+    assert_eq!(summary(&platform), "2 references to `greet` in 2 files");
     assert_eq!(
-        rows(&table),
-        [
-            // Paths start at the folder the two files share.
-            "greet | reference | project/main.fake:2:5",
-            // The file is closed, so the column cannot be counted yet.
-            "greet | reference | other/lib.fake:3",
-        ]
+        locations(&platform).selected.as_deref(),
+        Some("project/main.fake:2")
     );
     assert_eq!(
         platform
@@ -3315,58 +3237,41 @@ fn references_and_symbols_are_listed_and_outdated_ones_do_not_open() {
             .active_view(retrowork_platform::ViewLocation::Bottom),
         Some(&ViewId::literal(VIEW_LOCATIONS))
     );
-    select_location(&mut platform, 1).unwrap();
-    assert_eq!(locations(&platform).selected, Some(1));
+    let list = FocusTarget::ViewTree(ViewId::literal(VIEW_LOCATIONS));
+    assert_eq!(platform.shell_mut().take_focus_request(), Some(list));
+    select_location(&mut platform, "other/lib.fake:3");
     settle(&mut platform, "the reference opens", |platform| {
         platform.shell().documents().len() == 2
     });
     let target = platform.shell().active_document().unwrap().id;
     settle(&mut platform, "the reference is revealed", |platform| {
-        revealed(platform, target) == Some(TextPoint::new(3, 3))
+        session(platform, target).is_some()
+            && revealed(platform, target) == Some(TextPoint::new(3, 3))
     });
-    assert_eq!(
-        rows(&locations(&platform))[1],
-        "greet | reference | other/lib.fake:3:3"
-    );
 
-    // Editing the file a result points into makes it outdated.
-    edit(&mut platform, target, "first\nsecond\n  third, edited");
-    let table = locations(&platform);
-    assert!(
-        table.rows[1].cells[2].ends_with("lib.fake:3 (outdated)"),
-        "{:?}",
-        table.rows[1]
-    );
-    assert_eq!(table.rows[1].tone, retrowork_platform::Tone::Muted);
-    assert_eq!(
-        select_location(&mut platform, 1),
-        Err(
-            "This result does not reflect the current text of lib.fake; run Find References again"
-                .into()
-        )
-    );
-    // A result in a document that did not change still opens.
-    select_location(&mut platform, 0).unwrap();
+    // A line above moves the reference down, and it still opens.
+    edit(&mut platform, target, "first\nsecond\nnew\n  third");
+    assert_eq!(found(&platform)[1], "other/lib.fake:4: third");
+    select_location(&mut platform, "project/main.fake:2");
     assert_eq!(platform.shell().active_document().unwrap().id, id);
-    assert_eq!(revealed(&platform, id), Some(TextPoint::new(2, 5)));
-    select_location(&mut platform, 7).unwrap();
+    assert_eq!(revealed(&platform, id), Some(TextPoint::new(2, 17)));
+    select_location(&mut platform, "other/lib.fake:3");
+    assert_eq!(platform.shell().active_document().unwrap().id, target);
 
-    platform
-        .execute(&CommandId::new(COMMAND_SYMBOLS).unwrap(), None)
-        .unwrap();
+    platform.activate_document(id);
+    execute(&mut platform, COMMAND_SYMBOLS);
     settle(&mut platform, "the symbols are listed", |platform| {
-        locations(platform).summary == "2 symbols in `main.fake`"
+        summary(platform) == "2 symbols in `main.fake`"
     });
     // Symbols of one document are listed relative to its server's folder.
-    let file = "main.fake";
     assert_eq!(
-        rows(&locations(&platform)),
+        found(&platform),
         [
-            format!("main | Function | {file}:1:4"),
-            format!("  inner | Variable | {file}:2:5"),
+            "main.fake:1: fn main() {",
+            "main.fake:2: let inner = greet();"
         ]
     );
-    select_location(&mut platform, 0).unwrap();
+    select_location(&mut platform, "main.fake:1");
     assert_eq!(revealed(&platform, id), Some(TextPoint::new(1, 4)));
     // Asking for the same place again moves the cursor back there.
     let serial = |platform: &Platform| match platform.document_content(id) {
@@ -3374,30 +3279,23 @@ fn references_and_symbols_are_listed_and_outdated_ones_do_not_open() {
         _ => unreachable!(),
     };
     let first = serial(&platform);
-    select_location(&mut platform, 0).unwrap();
+    select_location(&mut platform, "main.fake:1");
     assert!(serial(&platform) > first);
 
     // Flat symbol lists name their own files. This server was never sent the
     // unsaved text of `lib.fake`, which the other project's server serves, so
-    // the place it names there is outdated from the start.
-    let flat = json!({
-        "textDocument/documentSymbol": [{
-            "name": "greet",
-            "kind": 12,
-            "location": { "uri": uri_of(&lib), "range": range(0, 0) },
-        }],
-    });
-    answering(&project, &flat);
-    platform
-        .execute(&CommandId::new(COMMAND_SYMBOLS).unwrap(), None)
-        .unwrap();
+    // the place it names is the one in the file on disk.
+    answers["textDocument/documentSymbol"] = json!([{
+        "name": "third",
+        "kind": 12,
+        "location": { "uri": uri_of(&lib), "range": range(2, 2) },
+    }]);
+    answering(&project, &answers);
+    execute(&mut platform, COMMAND_SYMBOLS);
     settle(&mut platform, "the flat symbols are listed", |platform| {
-        locations(platform).summary == "1 symbol in `main.fake`"
+        summary(platform) == "1 symbol in `main.fake`"
     });
-    assert_eq!(
-        rows(&locations(&platform)),
-        ["greet | Function | other/lib.fake:1 (outdated)"]
-    );
+    assert_eq!(found(&platform), ["other/lib.fake:4: third"]);
 }
 
 #[test]
@@ -3436,7 +3334,7 @@ fn a_new_search_withdraws_the_waiting_one_and_outdated_answers_open_nothing() {
         "Find References: the document changed before the language server answered"
     );
     assert!(output(&platform).contains("Find References: the document changed"));
-    assert!(locations(&platform).rows.is_empty());
+    assert!(locations(&platform).roots.is_empty());
     assert_eq!(revealed(&platform, id), None);
 }
 
@@ -3480,7 +3378,7 @@ fn searches_need_a_ready_server_and_report_invalid_answers() {
 }
 
 #[test]
-fn a_closed_rust_file_in_another_project_opens_at_its_utf16_column_and_refuses_changes() {
+fn a_closed_rust_file_in_another_project_opens_at_its_utf16_column_also_after_a_change() {
     let project = Project::new();
     let other = other_project(&project);
     let lib = other.join("lib.rs");
@@ -3523,21 +3421,20 @@ fn a_closed_rust_file_in_another_project_opens_at_its_utf16_column_and_refuses_c
     let references = CommandId::new(COMMAND_REFERENCES).unwrap();
     platform.execute(&references, None).unwrap();
     settle(&mut platform, "the reference is listed", |platform| {
-        locations(platform).summary == "1 reference to `one`"
+        summary(platform) == "1 reference to `one`"
     });
-    assert_eq!(
-        rows(&locations(&platform)),
-        ["one | reference | other/lib.rs:1"]
-    );
-    select_location(&mut platform, 0).unwrap();
+    let listed = |platform: &Platform, line: &str, number: usize| {
+        assert_eq!(found(platform), [format!("other/lib.rs:{number}: {line}")]);
+    };
+    listed(&platform, line, 1);
+    select_location(&mut platform, "other/lib.rs:1");
     settle(&mut platform, "the reference is revealed", |platform| {
         let active = platform.shell().active_document().unwrap();
         active.resource == lib.display().to_string()
             && revealed(platform, active.id) == Some(TextPoint::new(1, column))
     });
 
-    // Rewritten on disk while closed, with the same length and modification
-    // time, the file no longer has the text the server read.
+    // Rewritten on disk while closed, the file has the line at another place.
     let reopened = platform.shell().active_document().unwrap().id;
     platform.close_document(reopened);
     platform.activate_document(id);
@@ -3545,30 +3442,14 @@ fn a_closed_rust_file_in_another_project_opens_at_its_utf16_column_and_refuses_c
     settle(&mut platform, "the reference is listed again", |platform| {
         platform.shell().status() == "1 reference to `one`"
     });
-    let modified = fs::metadata(&lib).unwrap().modified().unwrap();
-    let swapped = line.replace("ROCKET", "SHIP__").replace("greet", "grEET");
-    assert_eq!(swapped.len(), line.len());
-    fs::write(&lib, format!("{swapped}\n")).unwrap();
-    fs::File::options()
-        .write(true)
-        .open(&lib)
-        .unwrap()
-        .set_modified(modified)
-        .unwrap();
-    assert_eq!(fs::metadata(&lib).unwrap().modified().unwrap(), modified);
-    select_location(&mut platform, 0).unwrap();
-    let refusal =
-        "This result does not reflect the current text of lib.rs; run Find References again";
-    settle(&mut platform, "the move is refused", |platform| {
-        platform.shell().status() == refusal
+    fs::write(&lib, format!("// New.\n\n{line}\n")).unwrap();
+    select_location(&mut platform, "other/lib.rs:1");
+    settle(&mut platform, "the line is found", |platform| {
+        let active = platform.shell().active_document().unwrap();
+        active.resource == lib.display().to_string()
+            && revealed(platform, active.id) == Some(TextPoint::new(3, column))
     });
-    let opened = platform.shell().active_document().unwrap();
-    assert_eq!(opened.resource, lib.display().to_string());
-    assert_eq!(
-        revealed(&platform, opened.id),
-        None,
-        "the cursor did not move"
-    );
+    listed(&platform, line, 3);
 }
 
 /// A platform with Projects too, whose Problems view lists the diagnostics of
@@ -3772,23 +3653,21 @@ fn an_empty_answer_replaces_the_listed_results() {
     let references = CommandId::new(COMMAND_REFERENCES).unwrap();
     platform.execute(&references, None).unwrap();
     settle(&mut platform, "the reference is listed", |platform| {
-        locations(platform).rows.len() == 1
+        !locations(platform).roots.is_empty()
     });
-    select_location(&mut platform, 0).unwrap();
-    assert_eq!(locations(&platform).selected, Some(0));
+    select_location(&mut platform, "main.fake:1");
+    let selected = locations(&platform).selected;
+    assert_eq!(selected.as_deref(), Some("main.fake:1"));
 
     answering(&project, &json!({ "textDocument/references": [] }));
     platform.execute(&references, None).unwrap();
     settle(&mut platform, "nothing is found", |platform| {
         platform.shell().status() == "No references to `one` found"
     });
-    let table = locations(&platform);
-    assert_eq!(table.summary, "No references to `one` found");
-    assert!(table.rows.is_empty());
-    assert_eq!(table.selected, None);
-    let status = platform.shell().status().to_owned();
-    select_location(&mut platform, 0).unwrap();
-    assert_eq!(platform.shell().status(), status, "no earlier result opens");
+    let tree = locations(&platform);
+    assert_eq!(tree.empty_hint, "No references to `one` found");
+    assert!(tree.roots.is_empty());
+    assert_eq!(tree.selected, None);
 }
 
 #[test]

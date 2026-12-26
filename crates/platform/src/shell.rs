@@ -158,6 +158,22 @@ pub(crate) enum Showing {
     InPlace,
     /// In a tab that the next document opened like this takes over.
     Preview,
+    /// As a part of the document in front if that shows the file, or else like
+    /// [`Self::Preview`].
+    Look,
+}
+
+impl Showing {
+    /// Whether the user only looks at the document, whose tab gives way to the
+    /// next one.
+    pub(crate) fn is_look(self) -> bool {
+        matches!(self, Self::Preview | Self::Look)
+    }
+
+    /// Whether the document can be shown as a part of the one in front.
+    pub(crate) fn is_in_place(self) -> bool {
+        matches!(self, Self::InPlace | Self::Look)
+    }
 }
 
 /// Something a handler asks the platform to do once the handler has returned.
@@ -1824,6 +1840,24 @@ impl Shell {
             event: Some(event),
             expected_path: None,
             showing: Showing::InPlace,
+        });
+    }
+
+    /// Delivers `event`, a jump to a place, like [`Self::go_to_document`], but
+    /// only for a look: a tab opened for it gives way to the next one, as with
+    /// [`Self::preview_document`].
+    pub fn look_at_document(
+        &mut self,
+        kind: DocumentKind,
+        path: impl Into<String>,
+        event: ViewEvent,
+    ) {
+        self.requests.push_back(ShellRequest::OpenDocument {
+            kind,
+            resource: path.into(),
+            event: Some(event),
+            expected_path: None,
+            showing: Showing::Look,
         });
     }
 

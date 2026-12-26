@@ -177,19 +177,13 @@ impl UseSearch {
             },
             cx,
             |this, question, symbol, cx| match symbol.into_iter().next() {
-                Some(Symbol {
-                    name,
-                    selection: position,
-                    ..
-                }) => {
-                    this.find(
-                        Question {
-                            name,
-                            position,
-                            ..question
-                        },
-                        cx,
-                    );
+                Some(symbol) => {
+                    let question = Question {
+                        name: symbol.name,
+                        position: symbol.selection.start,
+                        ..question
+                    };
+                    this.find(question, cx);
                 }
                 None => cx
                     .shell
@@ -307,9 +301,9 @@ impl UseSearch {
                 decode_targets,
                 cx,
                 |this, question, targets, cx| {
-                    let declared = targets.into_iter().next().and_then(|(uri, start)| {
-                        let place = file_line(&uri, start)?;
-                        (place != calls.definition).then_some((place.file, uri, start))
+                    let declared = targets.into_iter().next().and_then(|(uri, range)| {
+                        let place = file_line(&uri, range.start)?;
+                        (place != calls.definition).then_some((place.file, uri, range.start))
                     });
                     match declared {
                         None => calls.steps.push(Step::Implementations),
@@ -333,7 +327,7 @@ impl UseSearch {
                 cx,
                 move |this, question, targets, cx| {
                     let places = (targets.iter())
-                        .filter_map(|(uri, start)| file_line(uri, *start))
+                        .filter_map(|(uri, range)| file_line(uri, range.start))
                         .filter(|place| *place != calls.definition)
                         .map(|place| ReviewUse {
                             place,

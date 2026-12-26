@@ -449,3 +449,18 @@ known only after the file has loaded, call `open_source_file` first and
 `reveal_source` then. The Editor module owns that document kind and File → Save, Save As…,
 Save All and Reload from Disk. It needs no other module, so an application
 that edits files does not have to bundle Projects.
+
+## Forms and lists of found lines
+
+A view whose user changes values returns `ViewContent::TreeForm(tree, form)`, or a
+tree with a `bar` when the values decide what the tree lists. Describe each value
+as a `FormField` with a `FieldValue`; the workbench has the controls and sends
+`ViewEvent::FieldChanged(id, input)`. Return an error to refuse a value: its
+reason is shown at the field and what was typed stays there. `Shell::request_field`
+puts the keyboard into a field.
+
+A module that finds lines in files, as a search does, gets a list for them from the
+service `retrowork_editor::found::FoundLists`. Fill it with `FoundList::show`,
+return its `rows()` in the tree of the view, and hand the view's events to
+`handle`. The lines then follow the edits of open documents, are looked at in a
+preview tab, and Next Result and Previous Result walk through them.

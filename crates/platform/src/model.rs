@@ -16,7 +16,7 @@ use crate::{
     changes::Staged,
     command::{CommandContext, CommandError},
     document_session::DocumentSession,
-    form::{FieldInput, FormModel},
+    form::{BarModel, FieldInput, FormModel},
     id::CommandId,
     shell::Shell,
     text_log::{TextLine, TextLog},
@@ -240,6 +240,25 @@ pub struct RowAction {
     pub title: &'static str,
 }
 
+/// What a row that shows a line of a file has besides the text of the line, its
+/// label.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CodeLine {
+    /// The number of the line, counted from 1.
+    pub number: usize,
+    /// The parts of the label that the row is about, in their order.
+    pub marks: Vec<CodeMark>,
+}
+
+/// A part of a line of code that stands out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodeMark {
+    /// Its bytes in the text of the row.
+    pub range: Range<usize>,
+    /// The text that is to take its place, which is shown behind it.
+    pub replacement: Option<String>,
+}
+
 /// A node of a [`TreeModel`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TreeNode {
@@ -253,6 +272,8 @@ pub struct TreeNode {
     /// The name of the item in full, for tooltips and accessibility, when
     /// the label is only a part of it.
     pub title: Option<String>,
+    /// Set for a row that shows a line of a file, in the font of the editor.
+    pub code: Option<CodeLine>,
     /// The state of the item, which stays visible when the label is shortened.
     pub mark: Option<RowMark>,
     /// The most severe diagnostic of the item and of the rows below it.
@@ -334,10 +355,13 @@ impl TreeNode {
 
     /// The full row text for tooltips and accessibility.
     pub fn display_label(&self) -> String {
-        let name = self.title.as_ref().unwrap_or(&self.label);
+        let mut name = self.title.as_ref().unwrap_or(&self.label).clone();
+        if let Some(code) = &self.code {
+            name = format!("{}: {name}", code.number);
+        }
         let state = self.state();
         if state.is_empty() {
-            name.clone()
+            name
         } else {
             format!("{name} {state}")
         }
@@ -351,6 +375,8 @@ pub enum Followed {
     Caret(TextPoint),
     /// The active document, at this count of [`Shell::document_activations`].
     Document(u64),
+    /// Nothing in the editor: only another selected node is brought into view.
+    Nothing,
 }
 
 /// Content of a tree view: folders and leaves.
@@ -372,6 +398,8 @@ pub struct TreeModel {
     pub moves_files: bool,
     /// Shown instead of an empty tree.
     pub empty_hint: String,
+    /// Controls above the tree that decide what it lists.
+    pub bar: Option<BarModel>,
     /// A single-line field above the tree. Pressing Enter in it reports
     /// [`ViewEvent::InputSubmitted`]. Only shown in docked and dialog views.
     pub input: Option<InputModel>,

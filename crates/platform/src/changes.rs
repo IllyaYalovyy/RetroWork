@@ -8,7 +8,8 @@
 //! and [`undo_changes`] tells the edit that undoes some. [`Reviewed`] tells
 //! which changes the user has seen, although the texts went on changing, and
 //! [`without_older`] tells what is left of a change that was made long ago.
-//! [`moves`] finds the code that changes only took to another place.
+//! [`moves`] finds the code that changes only took to another place, and
+//! [`MovedRows`] tells where the rows of a text are after it changed.
 //!
 //! Lines are counted from zero, as an editor shows them: a text that ends with
 //! a line break has an empty last line.
@@ -17,6 +18,7 @@ mod moved;
 mod older;
 mod repeated;
 mod reviewed;
+mod rows;
 
 use std::ops::Range;
 
@@ -26,6 +28,7 @@ pub use moved::{ChangedText, Move, MovedLine, edited_words, moves};
 pub use older::without_older;
 pub use repeated::{Edit, edits};
 pub use reviewed::Reviewed;
+pub use rows::{MovedRows, rows_text};
 
 /// Unchanged lines that stay visible on each side of a change.
 pub const CONTEXT_LINES: usize = 3;

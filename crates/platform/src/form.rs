@@ -29,6 +29,27 @@ pub struct FormModel {
     pub actions: Vec<InputAction>,
 }
 
+/// Values above the rows of a list that decide what it lists, such as the text
+/// to search for. They take as little room as they can. Unlike in a form, a text
+/// reaches the view with every change.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BarModel {
+    /// The values in display order.
+    pub fields: Vec<FormField>,
+    /// Buttons behind them. They send [`ViewEvent::InputAction`] without a text.
+    ///
+    /// [`ViewEvent::InputAction`]: crate::ViewEvent::InputAction
+    pub actions: Vec<InputAction>,
+    /// What the list shows, such as how many rows there are.
+    pub summary: String,
+    /// Why the values make no sense, in place of the summary. The list then has
+    /// the rows of the last ones that did.
+    pub problem: Option<String>,
+    /// Whether the list still has the rows for the values before. Enter in a text
+    /// then waits for the new ones.
+    pub busy: bool,
+}
+
 /// Fields that belong together.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FormSection {
@@ -46,6 +67,9 @@ pub struct FormField {
     pub id: String,
     /// Names the value, beside its control.
     pub label: String,
+    /// The file name, without extension, of an icon in the front end's icon
+    /// catalog that stands for the name in a [`BarModel`].
+    pub icon: Option<&'static str>,
     /// What the value is for, below its control.
     pub detail: Option<String>,
     /// The value and the way it is changed.
@@ -58,9 +82,16 @@ impl FormField {
         Self {
             id: id.into(),
             label: label.into(),
+            icon: None,
             detail: None,
             value,
         }
+    }
+
+    /// Shows the icon `name` where there is no room for the label.
+    pub fn with_icon(mut self, name: &'static str) -> Self {
+        self.icon = Some(name);
+        self
     }
 
     /// Says what the value is for.

@@ -18,8 +18,7 @@ use retrowork_platform::{
 use ropey::Rope;
 
 use crate::{
-    found::{file_name, open_session},
-    servers::path_of,
+    servers::{file_name, open_session, path_of},
     text::{self, Encoding, Misplaced},
 };
 

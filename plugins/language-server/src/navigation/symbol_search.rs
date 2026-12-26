@@ -1,6 +1,6 @@
 //! The list of Go to Symbol, which typing a part of a name narrows.
 
-use std::{cmp::Reverse, collections::HashSet, path::PathBuf, rc::Rc, sync::Arc};
+use std::{cmp::Reverse, collections::HashSet, path::PathBuf, rc::Rc};
 
 use nucleo::{
     Config, Matcher, Utf32Str,
@@ -11,11 +11,8 @@ use retrowork_platform::{
     ViewContent, ViewEvent, ViewId, ViewProvider, document_session::DocumentSession,
 };
 
-use super::{Answer, Navigation, Query, active_session, outdated, outdated_search};
-use crate::{
-    LanguageServers, VIEW_SYMBOLS,
-    found::{self, Found},
-};
+use super::{Answer, Navigation, OpenDocuments, Place, Query, active_session, listed_from};
+use crate::{LanguageServers, VIEW_SYMBOLS};
 
 /// The list, with the source and the server that it was opened for.
 pub(super) struct SymbolSearch {
@@ -23,10 +20,10 @@ pub(super) struct SymbolSearch {
     path: PathBuf,
     generation: Option<u64>,
     text: String,
-    /// What was found last, with its rows.
-    found: Vec<Found>,
+    /// What was found last, with its rows and what its places are about.
+    found: Vec<Place>,
     rows: Rc<Vec<ChooserRow>>,
-    source: Option<Arc<Answer>>,
+    source: Option<(Answer, OpenDocuments)>,
     /// Whether the answer for the typed name is still to come.
     busy: bool,
     /// Whether the first result opens when it comes.
@@ -136,7 +133,7 @@ impl Navigation {
         let query = Query::WorkspaceSymbols;
         let asked = match session {
             Some(session) => self.ask(query, document, session, TextPoint::default(), name, cx),
-            None => Err(CommandError::failed(outdated_search(query))),
+            None => Err(CommandError::failed("Open the list again")),
         };
         if let Err(error) = asked
             && let Some(search) = self.symbols.borrow_mut().as_mut()
@@ -149,7 +146,8 @@ impl Navigation {
     pub(super) fn show_symbols(
         &self,
         answer: Answer,
-        found: Vec<Found>,
+        open: OpenDocuments,
+        found: Vec<Place>,
         cx: &mut CommandContext<'_>,
     ) {
         let open_first = {
@@ -157,19 +155,20 @@ impl Navigation {
             let Some(search) = symbols.as_mut() else {
                 return;
             };
-            let base = found::common_folder(&answer.root, &found);
+            let base = listed_from(&answer.root, found.iter().map(|found| found.path.as_path()));
+            let base = base.to_owned();
             let (found, rows) = ranked(&answer.subject, found)
                 .into_iter()
-                .map(|(found, letters)| {
-                    let row = row(&found, letters, &base);
-                    (found, row)
+                .filter_map(|(found, letters)| {
+                    let row = row(&found, letters, &base)?;
+                    Some((found, row))
                 })
                 .unzip();
             search.found = found;
             search.rows = Rc::new(rows);
             search.busy = false;
             search.summary = answer.query.summary(search.found.len(), &answer.subject);
-            search.source = Some(Arc::new(answer));
+            search.source = Some((answer, open));
             std::mem::take(&mut search.open_first) && !search.found.is_empty()
         };
         if open_first && let Err(error) = self.open_symbol(0, cx) {
@@ -179,7 +178,6 @@ impl Navigation {
 
     /// Closes the list and opens one of its results.
     fn open_symbol(&self, index: usize, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
-        let query = Query::WorkspaceSymbols;
         let chosen = {
             let symbols = self.symbols.borrow();
             (symbols.as_ref()).and_then(|search| {
@@ -187,26 +185,19 @@ impl Navigation {
                 Some((found, search.source.clone()?))
             })
         };
-        let Some((found, source)) = chosen else {
+        let Some((found, (mut answer, open))) = chosen else {
             return Ok(());
         };
         cx.shell.close_dialog();
-        self.cancel_jump();
-        if !source.is_current(&self.servers, cx.shell) {
-            return Err(CommandError::failed(outdated_search(query)));
-        }
-        let refusal = outdated(&found, query);
-        if !found.is_current(cx.shell) {
-            return Err(CommandError::failed(refusal));
-        }
-        self.open(&found, refusal, Some(source), true, cx.shell);
+        answer.serial = self.begin_search();
+        self.read_lines(answer, open, vec![found], cx);
         Ok(())
     }
 }
 
 /// Orders what matches `text` by how well its name does, with the positions
 /// of the letters that match. A server can name the same place twice.
-fn ranked(text: &str, found: Vec<Found>) -> Vec<(Found, Vec<usize>)> {
+fn ranked(text: &str, found: Vec<Place>) -> Vec<(Place, Vec<usize>)> {
     // The server also understands a path, and signs that widen the search.
     let name = (text.rsplit("::").next().unwrap_or(text)).trim_end_matches(['#', '*', '!']);
     let atom = Atom::new(
@@ -220,10 +211,10 @@ fn ranked(text: &str, found: Vec<Found>) -> Vec<(Found, Vec<usize>)> {
     let mut places = HashSet::new();
     let mut ranked: Vec<_> = found
         .into_iter()
-        .filter(|found| places.insert((found.file.clone(), found.position)))
+        .filter(|found| places.insert((found.path.clone(), found.range.start)))
         .map(|found| {
             let (mut letters, mut buffer) = (Vec::new(), Vec::new());
-            let label = Utf32Str::new(&found.name, &mut buffer);
+            let label = Utf32Str::new(found.symbol_name(), &mut buffer);
             let score = atom.indices(label, &mut matcher, &mut letters);
             letters.sort_unstable();
             letters.dedup();
@@ -232,25 +223,25 @@ fn ranked(text: &str, found: Vec<Found>) -> Vec<(Found, Vec<usize>)> {
         })
         .collect();
     ranked.sort_by_cached_key(|(score, found, _)| {
-        let is_same_case = found.name.starts_with(name);
-        (Reverse(*score), found.name.len(), !is_same_case)
+        let found = found.symbol_name();
+        (Reverse(*score), found.len(), !found.starts_with(name))
     });
     (ranked.into_iter())
         .map(|(_, found, letters)| (found, letters))
         .collect()
 }
 
-fn row(found: &Found, letters: Vec<usize>, base: &std::path::Path) -> ChooserRow {
-    let file = found.file.strip_prefix(base).unwrap_or(&found.file);
-    let symbol = found.symbol.clone();
-    ChooserRow {
-        label: found.name.clone(),
+fn row(found: &Place, letters: Vec<usize>, base: &std::path::Path) -> Option<ChooserRow> {
+    let file = found.path.strip_prefix(base).unwrap_or(&found.path);
+    let symbol = found.symbol.clone()?;
+    Some(ChooserRow {
+        label: symbol.name,
         letters,
-        note: (symbol.as_ref()).map_or_else(String::new, |symbol| symbol.container.clone()),
-        detail: format!("{}:{}", file.display(), found.position.line + 1),
-        kind: symbol.map(|symbol| RowKind::Name(symbol.kind)),
+        note: symbol.container,
+        detail: format!("{}:{}", file.display(), found.range.start.line + 1),
+        kind: Some(RowKind::Name(symbol.kind)),
         ..ChooserRow::default()
-    }
+    })
 }
 
 /// Shows the list over the window.
@@ -305,21 +296,24 @@ impl ViewProvider for SymbolsView {
 
 #[cfg(test)]
 mod tests {
-    use lsp_types::Position;
+    use lsp_types::{Position, Range};
+    use retrowork_platform::NameKind;
 
     use super::*;
-    use crate::{found::Seen, text::Encoding};
+    use crate::navigation::FoundSymbol;
 
     #[test]
     fn better_matches_come_first_and_each_place_once() {
-        let found = |name: &str, line| Found {
-            name: name.into(),
-            kind: String::new(),
-            symbol: None,
-            file: "/work/src/lib.rs".into(),
-            position: Position::new(line, 0),
-            encoding: Encoding::Utf16,
-            seen: Seen::Unknown,
+        let found = |name: &str, line| {
+            let start = Position::new(line, 0);
+            Place {
+                symbol: Some(FoundSymbol {
+                    name: name.into(),
+                    kind: NameKind::Other,
+                    container: String::new(),
+                }),
+                ..Place::new("/work/src/lib.rs".into(), Range::new(start, start))
+            }
         };
         let names = [
             ("reshelled", 1),
@@ -334,7 +328,10 @@ mod tests {
             .collect();
         for text in ["shell", "model::shell", "shell#"] {
             let ranked = ranked(text, found.clone());
-            let names: Vec<_> = ranked.iter().map(|(found, _)| &*found.name).collect();
+            let names: Vec<_> = ranked
+                .iter()
+                .map(|(found, _)| found.symbol_name())
+                .collect();
             assert_eq!(
                 names,
                 ["shell", "Shell", "ShellRequest", "reshelled", "SomeHelper"],

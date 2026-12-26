@@ -11,12 +11,12 @@
 use super::carry::{Carried, CarriedRow};
 use super::*;
 use gpui::{
-    Bounds, ListAlignment, ListState,
+    Bounds, HighlightStyle, ListAlignment, ListState, StrikethroughStyle, StyledText,
     component::{checkbox::Checkbox, scroll::ScrollableElement as _},
     list,
 };
 use retrowork_platform::{
-    MenuContext, RowAction, RowKind, TreeNode, changes::Staged, nodes_to, typed_letters,
+    CodeLine, MenuContext, RowAction, RowKind, TreeNode, changes::Staged, nodes_to, typed_letters,
 };
 
 /// Height of a row whose label does not wrap.
@@ -30,6 +30,10 @@ const WRAPPED_LABEL_WIDTH: f32 = 120.;
 const MEASURED_BEYOND: f32 = 200.;
 /// How many frames may scroll to a row until it is in view.
 const MOST_LOOKS: u8 = 8;
+/// The room for the number of a line of code.
+const LINE_NUMBER_WIDTH: f32 = 38.;
+/// How much of its colour is behind a marked part of a line of code.
+const MARK_OPACITY: f32 = 0.25;
 
 /// The rows of a tree as one frame draws them, and what they share.
 struct Tree {
@@ -93,6 +97,9 @@ pub(in crate::workbench) struct DrawnTree {
     row: Option<usize>,
     /// The node clicked last, until the editor moves.
     clicked: Option<String>,
+    /// Enter was pressed in this field above the tree, whose rows were not there
+    /// yet. The tree gets the keyboard with them if the field still has it.
+    awaited_in: Option<FocusHandle>,
 }
 
 impl DrawnTree {
@@ -110,6 +117,7 @@ impl DrawnTree {
             followed: None,
             row: None,
             clicked: None,
+            awaited_in: None,
         }
     }
 
@@ -316,15 +324,60 @@ fn file_icon(name: &str) -> (IconName, Tone) {
     }
 }
 
+/// A line of code with its marks: what was found has a coloured ground. With a
+/// text to replace it, it is struck out and that text follows it.
+fn marked_code(line: &str, code: &CodeLine) -> StyledText {
+    let ground = |color: Tone| HighlightStyle {
+        background_color: Some(gpui::Hsla::from(tone(color)).opacity(MARK_OPACITY)),
+        ..HighlightStyle::default()
+    };
+    let struck = HighlightStyle {
+        strikethrough: Some(StrikethroughStyle {
+            thickness: px(1.),
+            color: None,
+        }),
+        ..ground(Tone::Error)
+    };
+    let (mut shown, mut styles, mut copied) = (String::new(), Vec::new(), 0);
+    for mark in &code.marks {
+        let Some(found) = line
+            .get(mark.range.clone())
+            .filter(|_| mark.range.start >= copied)
+        else {
+            continue;
+        };
+        shown.push_str(&line[copied..mark.range.start]);
+        copied = mark.range.end;
+        let style = match mark.replacement {
+            Some(_) => struck,
+            None => ground(Tone::Warning),
+        };
+        for (text, style) in [
+            (Some(found), style),
+            (mark.replacement.as_deref(), ground(Tone::Success)),
+        ] {
+            let start = shown.len();
+            shown.push_str(text.unwrap_or_default());
+            if shown.len() > start {
+                styles.push((start..shown.len(), style));
+            }
+        }
+    }
+    shown.push_str(&line[copied..]);
+    StyledText::new(shown).with_highlights(styles)
+}
+
 impl Workbench {
     pub(super) fn render_tree(
         &mut self,
         prefix: String,
         target: ViewTarget,
-        model: TreeModel,
+        mut model: TreeModel,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let bar =
+            (model.bar.take()).map(|bar| self.render_list_bar(&prefix, &target, bar, window, cx));
         let input = self.render_view_input(&prefix, &target, model.input.as_ref(), window, cx);
         let buttons = self.form_buttons(&prefix, &target, &model.actions, cx);
         let body = if model.roots.is_empty() {
@@ -336,6 +389,7 @@ impl Workbench {
             .size_full()
             .flex()
             .flex_col()
+            .children(bar)
             .children(input)
             .child(div().flex_1().min_h_0().child(body))
             .when(!buttons.is_empty(), |tree| {
@@ -475,6 +529,69 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> &mut DrawnTree {
         (self.trees.entry(prefix.to_owned())).or_insert_with(|| DrawnTree::new(cx.focus_handle()))
+    }
+
+    /// Gives the keyboard to the tree named `prefix`, with its first row selected
+    /// if none is. A tree without rows does not take it.
+    pub(super) fn enter_tree(&mut self, prefix: &str, window: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        let Some(view) = (prefix.strip_prefix("view.")).and_then(|view| ViewId::new(view).ok())
+        else {
+            return;
+        };
+        let target = ViewTarget::View(view);
+        let Some(model) = self.tree_model(&target) else {
+            return;
+        };
+        let (chosen, rows) = (model.selected.clone(), model.into_visible());
+        let Some(first) = rows.iter().find(|(_, node)| !node.is_folder) else {
+            return;
+        };
+        let first = first.1.id.clone();
+        let drawn = self.drawn_tree(prefix, cx);
+        drawn.focus.clone().focus(window, cx);
+        drawn.want(chosen.clone().unwrap_or_else(|| first.clone()));
+        if chosen.is_none() {
+            self.tree_keeps_keyboard = true;
+            self.view_event(&target, ViewEvent::TreeSelect(first), window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Gives the keyboard to the tree named `prefix` as soon as it has the rows
+    /// that the bar above it asks for.
+    pub(super) fn enter_tree_when_ready(
+        &mut self,
+        prefix: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.stop_propagation();
+        let focused = window.focused(cx);
+        self.drawn_tree(prefix, cx).awaited_in = focused;
+        cx.notify();
+    }
+
+    /// Does what [`Self::enter_tree_when_ready`] was asked for, unless the bar is
+    /// `busy` or the user went elsewhere.
+    pub(super) fn enter_awaited_tree(
+        &mut self,
+        prefix: &str,
+        busy: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let drawn = self.drawn_tree(prefix, cx);
+        let field = drawn
+            .awaited_in
+            .take_if(|field| !busy || !field.is_focused(window));
+        if field.is_none_or(|field| !field.is_focused(window)) {
+            return;
+        }
+        let (workbench, prefix) = (cx.weak_entity(), prefix.to_owned());
+        window.defer(cx, move |window, cx| {
+            let _ = workbench.update(cx, |this, cx| this.enter_tree(&prefix, window, cx));
+        });
     }
 
     /// The table or tree that has the keyboard and keeps it when a document
@@ -737,7 +854,8 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let letters = typed_letters(&node.label, &tree.typed).unwrap_or_default();
-        let name = super::super::palette::marked(&node.label, &letters.collect::<Vec<_>>());
+        let letters: Vec<_> = letters.collect();
+        let name = super::super::palette::marked(&node.label, &letters);
         if wraps(node) {
             return div()
                 .flex_1()
@@ -758,6 +876,38 @@ impl Workbench {
             Some(RowKind::Value) => (Some(Tone::Info), color.unwrap_or(Tone::Normal)),
             _ => (color, Tone::Muted),
         };
+        if let Some(code) = &node.code {
+            let text = if letters.is_empty() {
+                marked_code(&node.label, code)
+            } else {
+                name
+            };
+            let number = div()
+                .flex_none()
+                .min_w(px(LINE_NUMBER_WIDTH))
+                .text_right()
+                .text_color(text_muted());
+            let detail = node.detail.clone().map(|detail| {
+                let detail = div().flex_none().max_w_1_2().truncate().child(detail);
+                detail.text_color(tone(detail_color))
+            });
+            return div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .gap_3()
+                .font_family(cx.theme().mono_font_family.clone())
+                .child(number.child(code.number.to_string()))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .when_some(color, |label, color| label.text_color(tone(color)))
+                        .child(text),
+                )
+                .children(detail)
+                .into_any_element();
+        }
         let heading = depth == 0
             && matches!(
                 node.kind,

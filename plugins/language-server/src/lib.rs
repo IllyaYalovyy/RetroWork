@@ -51,7 +51,6 @@ mod documentation;
 mod edits;
 mod files;
 mod formatting;
-mod found;
 mod navigation;
 mod outline;
 mod progress;
@@ -73,6 +72,7 @@ use std::{
 use assist::{Action, Assist, AssistView};
 use files::FileWorker;
 use navigation::{LocationsView, Query};
+use retrowork_editor::found::FoundLists;
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, CommandDefinition, CommandError, CommandId,
     Dependency, MenuContext, MenuId, Module, ModuleManifest, Shell, SourceDefinition, StatusAction,
@@ -112,7 +112,8 @@ pub const VIEW_LOG: &str = "language-server.log";
 /// Id of the Language Servers view in the bottom dock.
 pub const VIEW_SERVERS: &str = "language-server.servers";
 
-/// Id of the Navigation view in the bottom dock, which lists search results.
+/// Id of the References view in the bottom dock, which lists what a search for
+/// references, definitions or calls found.
 pub const VIEW_LOCATIONS: &str = "language-server.locations";
 /// View id of the list that finds a symbol by its name.
 pub const VIEW_SYMBOLS: &str = "language-server.symbols";
@@ -405,9 +406,9 @@ fn activate(cx: &mut ActivationContext<'_>, files: FileWorker) -> Result<(), Act
         None,
         0,
     )?;
-    let navigation = Rc::new(Navigation::new(Rc::clone(&servers), cx.inbox(), files));
+    let lists = cx.require_service::<FoundLists>()?;
+    let navigation = Rc::new(Navigation::new(Rc::clone(&servers), lists, files));
     cx.provide(Rc::clone(&navigation))?;
-    cx.observe_documents(navigation.clone());
     activate_navigation(cx, navigation)?;
     uses::contribute(cx, Rc::clone(&servers))?;
     let assist = Rc::new(Assist::new(Rc::clone(&servers)));
@@ -433,7 +434,7 @@ const CONTEXT_GO_ORDER: i32 = 100;
 /// Where the Code menu's commands start in the editor's context menu.
 const CONTEXT_CODE_ORDER: i32 = 200;
 
-/// Registers the Navigation view and the Go commands and shortcuts.
+/// Registers the References view and the Go commands and shortcuts.
 fn activate_navigation(
     cx: &mut ActivationContext<'_>,
     navigation: Rc<Navigation>,
@@ -443,7 +444,7 @@ fn activate_navigation(
     ))))?;
     cx.view(
         ViewId::literal(VIEW_LOCATIONS),
-        "Navigation",
+        "References",
         ViewLocation::Bottom,
         45,
         Rc::new(LocationsView(Rc::clone(&navigation))),

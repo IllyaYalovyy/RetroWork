@@ -588,12 +588,13 @@ fn search(
     }
 }
 
+/// The ids of the listed rows: files, and their lines as `<file>:<line>`.
 fn locations(platform: &Platform) -> Vec<String> {
     match platform.view_content(&ViewId::literal(VIEW_LOCATIONS)) {
-        Some(ViewContent::Table(table)) => {
-            table.rows.iter().map(|row| row.cells.join(" | ")).collect()
-        }
-        other => panic!("not a table: {other:?}"),
+        Some(ViewContent::Tree(tree)) => (tree.into_visible().into_iter())
+            .map(|(_, row)| row.id)
+            .collect(),
+        other => panic!("not a tree: {other:?}"),
     }
 }
 
@@ -661,17 +662,11 @@ fn rust_analyzer_diagnostics_and_navigation_cross_packages() {
     assert!(rust_analyzers_in(&root.join("greeter")).is_empty());
 
     // Listed paths start at the workspace, which holds both packages.
-    let (lib_place, call_place) = ("greeter/src/lib.rs:1:8", "app/src/main.rs:4:29");
     search(&mut platform, id, COMMAND_REFERENCES, call, |platform| {
         let rows = locations(platform);
-        rows.iter().any(|row| row.ends_with(lib_place))
-            && rows.iter().any(|row| row.ends_with(call_place))
+        let has = |place: &str| rows.iter().any(|row| row == place);
+        has("greeter/src/lib.rs:1") && has("app/src/main.rs:4")
     });
-    assert!(
-        locations(&platform)
-            .iter()
-            .all(|row| row.starts_with("greeting | reference | "))
-    );
 
     search(
         &mut platform,
@@ -681,7 +676,7 @@ fn rust_analyzer_diagnostics_and_navigation_cross_packages() {
         |platform| {
             locations(platform)
                 .iter()
-                .any(|row| row.starts_with("main | Function | "))
+                .any(|row| row == "app/src/main.rs:3")
         },
     );
 

@@ -1216,6 +1216,11 @@ impl ViewProvider for SourceDocument {
                 self.reveal_at(*point);
                 return Ok(());
             }
+            if let Some(crate::Look(point)) = event.get::<crate::Look>() {
+                self.history.looked(cx.shell, *point);
+                self.reveal_at(*point);
+                return Ok(());
+            }
             if event.get::<crate::OpenFile>().is_some() {
                 self.history.jumped(cx.shell, None, false);
                 self.reveal_at(self.cursor().unwrap_or_default());

@@ -347,17 +347,16 @@ fn run_scenario(
     let directory = artifacts.join(scenario.name);
     let mut evidence = Vec::new();
     let outcome = match scenario.run {
-        NativeRun::Fresh(steps)
-        | NativeRun::PausedSearch(steps)
-        | NativeRun::GitProject(steps)
-        | NativeRun::DebugProject(steps) => run_once(
-            server,
-            setup,
-            &directory,
-            &scenario.run,
-            steps,
-            &mut evidence,
-        ),
+        NativeRun::Fresh(steps) | NativeRun::GitProject(steps) | NativeRun::DebugProject(steps) => {
+            run_once(
+                server,
+                setup,
+                &directory,
+                &scenario.run,
+                steps,
+                &mut evidence,
+            )
+        }
         NativeRun::Restarts(steps) => {
             let mut run = Restarts {
                 server,
@@ -429,14 +428,6 @@ fn launch_once<'a>(
 ) -> Outcome<App<'a>> {
     let state = directory.join("state");
     let (workspace, open) = match run {
-        NativeRun::PausedSearch(_) => {
-            return App::launch_configured(server, setup, &state, directory, "app", |command| {
-                command.env(
-                    "RETROWORK_TEST_PAUSE_SEARCH",
-                    directory.join(scenarios::SEARCH_PAUSE),
-                );
-            });
-        }
         NativeRun::GitProject(_) => {
             let workspace = directory.join("git-project");
             scenarios::seed_git(&workspace)?;

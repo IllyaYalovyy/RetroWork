@@ -35,10 +35,11 @@
 //! | `dock.<bottom\|right>.more`, `.hide` | list of all views that can be in the dock, and the button that hides it |
 //! | `view.<view>.action.<command>` (`.<choice>`) | button of the view, beside the tabs of its dock, and an item of the list it opens |
 //! | `view.<view>.input` (`.caption`, `.<action>`) | text field above a view's content, what it is for, and its buttons |
-//! | `view.<view>.field.<field>` (`.problem`) | field of a form, valued with its text, choice, or `on` or `off`; a covered text is `hidden`; why its last value was refused |
+//! | `view.<view>.field.<field>` (`.problem`) | field of a form or above a list, valued with its text, choice, or `on` or `off`; a covered text is `hidden`; why its last value was refused |
 //! | `view.<view>.field.<field>.<n>` | option of such a field: a row of its open list, or a check box |
 //! | `view.<view>.form.title`, `.form.problem` | what a form is about, and what went wrong with it |
-//! | `view.<view>.button.<action>` | button beside the title of a form or below a tree |
+//! | `view.<view>.button.<action>` | button beside the title of a form, behind the fields above a list or below a tree |
+//! | `view.<view>.summary`, `.problem` | text behind the fields above a list: what it shows, or why the fields make no sense |
 //! | `view.<view>.node.<node>` | tree node |
 //! | `view.<view>.typed` | what the user typed to find a node, labelled with the number of nodes found |
 //! | `view.<view>.node.<node>.check`, `.disclosure`, `.severity`, `.<command>` | check box of a tree node, valued `on`, `partly` or `off`; the button that opens a build target; the mark of its worst problem; a button that runs a command for it |

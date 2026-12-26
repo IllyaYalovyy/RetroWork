@@ -1,7 +1,6 @@
-//! The one worker thread that looks at the files search results point into:
-//! it resolves each path to the document identity the Editor uses and reads
-//! the digest of the file's text, so the UI thread never touches the file
-//! system for an answer.
+//! The one worker thread that reads the files search results point into: it
+//! resolves each path to the document identity the Editor uses and reads the
+//! text, so the UI thread never touches the file system for an answer.
 //!
 //! At most one job runs and one waits. A new job replaces the waiting one,
 //! and [`FileWorker::cancel`], called when a new search starts, drops both,
@@ -9,7 +8,6 @@
 //! file whether it is still wanted and stops without delivering if not.
 
 use std::{
-    collections::HashMap,
     io,
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
@@ -18,31 +16,27 @@ use std::{
 
 use retrowork_editor::MAX_SOURCE_BYTES;
 use retrowork_platform::document_file::{self, DocumentFile};
-use ropey::Rope;
 
 /// What the worker found about one path.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Looked {
     /// The path as the Editor identifies its document.
     pub(crate) identity: PathBuf,
-    /// The digest of the file's text; `None` if it cannot be read.
-    pub(crate) digest: Option<String>,
+    /// The text of the file; `None` if it cannot be read.
+    pub(crate) text: Option<Arc<str>>,
 }
 
 /// Looks at one path.
 pub(crate) type Look = Arc<dyn Fn(&Path) -> Looked + Send + Sync>;
 
-/// What a finished job found, by the path it was given.
-pub(crate) type Looks = HashMap<PathBuf, Looked>;
-
-/// Receives what a finished job found, on the worker thread.
-type Deliver = Box<dyn FnOnce(Looks) + Send>;
+/// Goes through the files of a job as long as the second function says that it
+/// is wanted.
+type Run = Box<dyn FnOnce(&Look, &dyn Fn() -> bool) + Send>;
 
 struct Job {
-    paths: Vec<PathBuf>,
     /// The value of [`Queue::generation`] that keeps this job wanted.
     generation: u64,
-    deliver: Deliver,
+    run: Run,
 }
 
 #[derive(Default)]
@@ -80,14 +74,28 @@ impl FileWorker {
         Self::new(Arc::new(look_on_disk))
     }
 
-    /// Looks at each of `paths`, then calls `deliver` with what it found on
-    /// the worker thread. Replaces the waiting job and stops the running
-    /// one.
-    pub(crate) fn submit(
+    /// Looks at each of `files` and has `read` take what is needed from its text,
+    /// so that only one text is in memory. Then calls `deliver` with all of that.
+    /// Both run on the worker thread. Replaces the waiting job and stops the
+    /// running one.
+    pub(crate) fn submit<T: Send + 'static, R: 'static>(
         &self,
-        paths: Vec<PathBuf>,
-        deliver: impl FnOnce(Looks) + Send + 'static,
+        files: Vec<(PathBuf, T)>,
+        read: impl Fn(T, Looked) -> R + Send + 'static,
+        deliver: impl FnOnce(Vec<R>) + Send + 'static,
     ) -> io::Result<()> {
+        let run = move |look: &Look, is_wanted: &dyn Fn() -> bool| {
+            let mut found = Vec::new();
+            for (path, about) in files {
+                if !is_wanted() {
+                    return;
+                }
+                found.push(read(about, look(&path)));
+            }
+            if is_wanted() {
+                deliver(found);
+            }
+        };
         let mut queue = lock(&self.0.queue);
         if !queue.started {
             let shared = Arc::clone(&self.0);
@@ -98,9 +106,8 @@ impl FileWorker {
         }
         queue.generation += 1;
         queue.waiting = Some(Job {
-            paths,
             generation: queue.generation,
-            deliver: Box::new(deliver),
+            run: Box::new(run),
         });
         self.0.wake.notify_one();
         Ok(())
@@ -145,32 +152,18 @@ fn work(shared: &Shared) {
                     .unwrap_or_else(PoisonError::into_inner);
             }
         };
-        let wanted = || {
+        (job.run)(&shared.look, &|| {
             let queue = lock(&shared.queue);
             queue.generation == job.generation && !queue.closed
-        };
-        let mut found = Looks::new();
-        let finished = job.paths.iter().all(|path| {
-            if !wanted() {
-                return false;
-            }
-            if !found.contains_key(path) {
-                found.insert(path.clone(), (shared.look)(path));
-            }
-            true
         });
-        if finished && wanted() {
-            (job.deliver)(found);
-        }
     }
 }
 
 fn look_on_disk(path: &Path) -> Looked {
     let identity = document_file::identity(path);
-    let digest = DocumentFile::open(&identity, MAX_SOURCE_BYTES)
-        .ok()
-        .map(|file| document_file::digest(&Rope::from_str(&file.text())));
-    Looked { identity, digest }
+    let file = DocumentFile::open(&identity, MAX_SOURCE_BYTES).ok();
+    let text = file.map(|file| file.text());
+    Looked { identity, text }
 }
 
 #[cfg(test)]
@@ -244,24 +237,16 @@ pub(crate) mod tests {
         }
     }
 
-    type Delivered = mpsc::Receiver<(String, Vec<Option<String>>)>;
+    type Delivered = mpsc::Receiver<(String, Vec<Option<Arc<str>>>)>;
 
-    /// Submits `paths` as job `name`; its delivery reports the digests in
-    /// the order of `paths`.
+    /// Submits `paths` as job `name`; its delivery reports the texts.
     fn submitter(worker: &FileWorker) -> (impl Fn(&str, &[&Path]) + '_, Delivered) {
         let (delivered, deliveries) = mpsc::channel();
         let submit = move |name: &str, paths: &[&Path]| {
             let (delivered, name) = (delivered.clone(), name.to_owned());
-            let paths: Vec<PathBuf> = paths.iter().map(|path| path.to_path_buf()).collect();
-            let order = paths.clone();
-            worker
-                .submit(paths, move |found| {
-                    let digests = (order.iter())
-                        .map(|path| found[path].digest.clone())
-                        .collect();
-                    delivered.send((name, digests)).unwrap();
-                })
-                .unwrap();
+            let files = paths.iter().map(|path| (path.to_path_buf(), ())).collect();
+            let deliver = move |texts| delivered.send((name, texts)).unwrap();
+            (worker.submit(files, |(), looked| looked.text, deliver)).unwrap();
         };
         (submit, deliveries)
     }
@@ -280,8 +265,8 @@ pub(crate) mod tests {
         (directory, paths)
     }
 
-    fn digest_of(text: &str) -> Option<String> {
-        Some(document_file::digest(&Rope::from_str(text)))
+    fn text(text: &str) -> Option<Arc<str>> {
+        Some(text.into())
     }
 
     #[test]
@@ -297,18 +282,18 @@ pub(crate) mod tests {
         // Three newer jobs while the first file is looked at.
         submit("second", &[b]);
         submit("third", &[c]);
-        submit("newest", &[d1, d1, d2]);
+        submit("newest", &[d1, d2]);
         controlled.release();
         controlled.wait_for_looks(2);
         controlled.release();
         controlled.wait_for_looks(3);
         controlled.release();
 
-        let (name, digests) = deliveries.recv_timeout(Duration::from_secs(10)).unwrap();
+        let (name, texts) = deliveries.recv_timeout(Duration::from_secs(10)).unwrap();
         assert_eq!(name, "newest");
-        assert_eq!(digests, [digest_of("d1"), digest_of("d1"), digest_of("d2")]);
+        assert_eq!(texts, [text("d1"), text("d2")]);
         // The first job stopped after its first file; the replaced jobs
-        // never started; a file looked at once serves every result in it.
+        // never started.
         assert_eq!(controlled.looks(), [a1, d1, d2]);
         assert_eq!(
             controlled.most.load(Ordering::SeqCst),
@@ -347,10 +332,10 @@ pub(crate) mod tests {
             look_on_disk(&link),
             Looked {
                 identity: paths[0].clone(),
-                digest: digest_of("lib.rs"),
+                text: text("lib.rs"),
             }
         );
         let missing = directory.path().join("missing.rs");
-        assert_eq!(look_on_disk(&missing).digest, None);
+        assert_eq!(look_on_disk(&missing).text, None);
     }
 }

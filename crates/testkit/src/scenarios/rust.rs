@@ -62,11 +62,11 @@ fn expect_rust_analyzer_at(
     .map(drop)
 }
 
-/// Element id of the Navigation tab in the bottom dock.
-pub const NAVIGATION_TAB: &str = "dock.bottom.tab.language-server.locations";
+/// Element id of the References tab in the bottom dock.
+pub const REFERENCES_TAB: &str = "dock.bottom.tab.language-server.locations";
 
-/// Prefix of the rows of the Navigation view.
-pub(super) const NAVIGATION_ROW: &str = "view.language-server.locations.row.";
+/// Prefix of the rows of the References view.
+pub(super) const REFERENCES_ROW: &str = "view.language-server.locations.node.";
 
 /// Prefix of the rows of the Problems view.
 pub(super) const PROBLEM_ROW: &str = "view.projects.problems.row.";
@@ -424,8 +424,8 @@ pub(super) fn until_answered(
             return Ok(());
         }
         if std::time::Instant::now() >= deadline {
-            let rows: Vec<&str> = (snapshot.with_prefix(NAVIGATION_ROW).into_iter())
-                .filter_map(|row| row.value.as_deref())
+            let rows: Vec<&str> = (snapshot.with_prefix(REFERENCES_ROW).into_iter())
+                .map(|row| row.label.as_str())
                 .collect();
             return Err(format!(
                 "rust-analyzer did not give the expected answer: {:?}, results {rows:?}",

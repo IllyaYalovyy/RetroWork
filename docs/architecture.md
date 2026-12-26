@@ -666,11 +666,25 @@ matters only to one that reads rows when their folder opens: Files gives a copy
 of its rows to a worker that reads all folders, and takes over those on the way
 to a row when the user does something with it. The copy goes with the search.
 
+A provider describes values that the user changes with a `FormModel`: fields
+with a name, an explanation and a value, which is a text, a choice, several
+choices or a switch. The workbench draws them beside the rows of a tree
+(`ViewContent::TreeForm`), and sends `FieldChanged` when the user is done with
+one. A provider refuses a value by returning an error; what was typed then stays
+in the field with the reason. Values that decide what a list shows stand above
+its rows instead (`TreeModel::bar` with a `BarModel`). They take one line where
+there is room for it, a switch is a button with an icon, and a text reaches the
+provider with every change. Enter goes from there to the rows, and waits for them
+while the model says that they are still those of the values before.
+
+A `TreeNode` that is a line of a file has its number and the marked parts
+(`CodeLine`). The workbench draws it in the font of the editor, and a part that is
+to be replaced struck through with its new text behind it.
+
 Projects supplies a generic kind for rows without a recognized classification,
 and Rust supplies the module kind for the source trees it contributes. Find
-File supplies a kind for the first cell of its result rows, and project text
-search supplies a kind for each file header. The icon of a file in a tree
-follows its extension. With several projects a line at the left edge of the
+File supplies a kind for the first cell of its result rows. The icon of a file in
+a tree follows its extension. With several projects a line at the left edge of the
 active project row remains visible when another row is selected.
 
 Projects, Files and Changes highlight the active document's row. `Follow`
@@ -1228,7 +1242,10 @@ is the place a jump leaves even when a file search is in front. The front end
 reports each source's cursor with `Shell::set_cursor`. A jump to another file,
 or more than ten lines away in the same one, adds the place left and drops the
 places ahead. Back and Forward move with `ViewEvent::Reveal`, which records
-nothing, and keep the current place for the way back. Each direction holds 50
+nothing, and keep the current place for the way back. Looking at a place
+(`look_at_source`, `ViewEvent::Look`) shows it in the preview tab. A row of looks
+is one jump: the first one adds the place left, and Back returns there from the
+last. Each direction holds 50
 places. A place is a file path with a line and column: it does not follow
 edits, and the editor component clamps it to the end of the line or of the
 text. The file of a place is checked to be readable before it is shown; a
@@ -1263,53 +1280,67 @@ to the text and undo is the editor's. Replace All puts the new text in with
 lines from the first to the last that differ, the caret stays at its text and
 what is on the screen stays in its place.
 
-### Project content search
+### Lists of found lines
 
-The File Finder plugin contributes the Find in Projects command and the
-Search Results document. The demo registers a typed native renderer for its
-form and virtual result list. The provider captures the project scope and
-shares immutable editor-buffer snapshots with a dedicated worker. One
-pending request replaces any earlier pending request. The worker drives the
-shared ignore configuration with four walk threads, scans regular files
-through the editor's checked UTF-8 reader, and uses the captured buffers in
-place of reads for open paths. An overlapping path belongs to the deepest
-selected project root.
+Find References and Find in Projects list the same thing: files with the lines in
+which something was found. `plugins/editor/src/found.rs` has that list for every
+module. A module gets a `FoundList` from the service `FoundLists`, fills it with
+`FoundFile`s and shows its `rows()` in a tree of its own. The list answers the
+events of the rows.
 
-The worker posts bounded batches to the platform inbox. Only updates for
-the running request can change the results. Stopping or starting again
-invalidates queued deliveries. A project configuration notification cancels
-the closed root's part of the scan and drops its existing and queued results.
-The native renderer sends match locations through the editor's jump path,
-which records the previous cursor in navigation history.
+A `FoundLine` has the text of the line and the marked parts, so the list needs no
+file any more to be shown. For an open document it also has the text in which the
+line was found (`SeenText`). As a `DocumentObserver` the list compares that with
+the new text after each edit. `changes::MovedRows` tells for every line where it
+went, and the list looks for what was found in the lines that changed, the nearest
+first. The comments on code find their lines with the same type. A line whose
+match is gone stays in the list and says so. In a file that was not open, the line
+is looked for by its text when the file opens, and a place that was already shown
+is corrected. So a result always leads somewhere, and nothing has to be refused
+because a file changed.
 
-The scan uses case-insensitive literal matching by default, optional
-line-based regexes and whole words, and project-relative include and exclude
-globs. Generated and dependency paths are opt-in. The worker counts binary,
-over-4-MiB and unreadable inputs. It stops when the 1,000-match or 2-MiB result
-payload limit is exceeded, and the provider refuses snapshots over 32 MiB.
-The feature stores no index and scans again for each request.
+Selecting a row looks at its place, activating it goes there. Next and Previous
+Result walk through the list that was filled or used last. `FoundLists::jump` goes
+to a single place in the same way, for a definition in a file that has yet to be
+read.
 
-Replace in Projects adds a template to the same scan job. The matcher
-records byte ranges against the original line endings and expands captures
-from the same match. The provider retains matched text and the backing
-file's identity and metadata for both closed and open files. For an open
-document it also retains the session identity, revision and save baseline.
-Only a completed scan within the result limits can enter review. Editing
-any form input invalidates the scan and its preview.
-The native checklist and component diff use the same selected substitutions
-as confirmation.
+### Text search in projects
 
-On confirmation, the UI checks session ownership and revision. The
-`WorkspaceEdit` disk worker validates backing-file baselines, including
-for edits that only change buffers. It reports unavailable, read-only and
-changed files before publishing any eligible change. Later checks can
-still abort the edit. The worker rolls back published files if a write
-or the final buffer check fails. The
-recovery journal covers interrupted disk writes and the corresponding open
-buffers. Open sessions change in one UI turn after the worker finishes
-publishing files. Undo retains one successful transaction in memory and
-checks all affected paths and sessions before reversing it. After an apply
-failure, a new preview captures fresh baselines for a retry.
+`plugins/file-finder/src/project_search.rs` contributes the Search view: a tree
+with a bar and a `FoundList`. Every change of the bar starts a search. The job has
+the options, the projects, and the texts of the open documents, which are shared
+and not copied. A dedicated worker waits until nothing changed for 80 ms and then
+takes the latest job; an earlier one that still runs is cancelled. Updates name the
+number of their search, and only those of the latest are listed. The old lines stay
+until the first update comes: at the end of a short search, and every 250 ms in a
+longer one, which can then be stopped.
+
+`scan.rs` walks each project with the shared ignore configuration and four
+threads. It reads files through the editor's checked UTF-8 reader and takes the
+text of open documents in place of theirs. A path in several projects belongs to
+the deepest root. The names, folders and paths that limit a search become one
+`ignore` override per search. A search ends at 1,000 lines. No index is stored.
+
+The provider compares the projects that were searched with those that it would
+search now after every platform turn, and searches again when they differ and the
+view is shown. So a list never has lines of a closed project.
+
+For a replacement the worker also expands the template at every match, from the
+same captures, and keeps the text of the file, the parts to replace and the
+identity of the file on the disk. For an open document the provider remembers the
+document, its revision and its saved state. Each part is shown in its line, so the
+list is the preview, and the check boxes belong to the list.
+
+`replace.rs` makes a `WorkspaceEdit` of the checked lines. The UI checks who owns
+each document and its revision, and the disk worker the files, also those of open
+documents. Files that cannot be written or are not what was searched are left out
+before anything is published, and named in Output. Later checks can still end the
+edit: the worker then restores the files that it wrote. The recovery journal covers
+an interruption. Open documents change in one UI turn after the files. One
+successful replacement is kept in memory for Undo, which checks all of its files
+and documents first. The list then turns into the lines as they are now. After a
+failure, or when nothing was left to replace, the provider searches again, so the
+list is about the files as they are.
 
 ### Line commands and bracket matching
 
@@ -2014,7 +2045,7 @@ the same disabled reason. Capability registration is static.
 
 Outline is a tree contributed by Language Servers in the lower pane of the left
 dock. While visible, it requests `textDocument/documentSymbol` after a short debounce and shares
-the document-symbol decoder with Navigation. The plugin keeps one request
+the document-symbol decoder with Document Symbols. The plugin keeps one request
 or result, keyed by document, path, text revision and server analysis epoch.
 Changing that key or hiding the view withdraws the previous request. Replies
 and row selections are checked against the current key. A row uses the
@@ -2039,54 +2070,26 @@ opens the peer's selection range. An empty reply during indexing stops the
 search and asks the user to retry after analysis is ready. A new search
 withdraws the active stage.
 
-Every request uses the document revision and server connection. A numbered
-search accepts only its own reply, and the file worker carries the same
-origin revision, path and server generation through to publication. The
-result parser uses `lsp-types` locations, location links and symbols. A
-completed list replaces the previous rows and their selection.
+Every request uses the document revision and server connection. A numbered search
+accepts only its own reply. An answer for a source that was edited, saved under
+another name or closed meanwhile is refused with a message, because it may be
+about another name.
 
-A result (`found.rs`) keeps the server's position and the negotiated column
-encoding; columns are counted only in the text the server had. It remembers
-open targets by their revision when the request was sent and which
-revisions the server knew. For closed targets it uses a SHA-256 digest
-taken after the answer arrives. One worker thread (`files.rs`) looks at every
-distinct file an answer names before the results are shown: it resolves the
-path to its document identity with `document_file::identity`, as the Editor
-does, so a file reached through a link is matched with the document that
-shows it, and reads the file's digest within the Editor's size limit. The UI
-thread therefore never touches the file system for an answer. At most one
-job runs and one waits. A newer answer replaces the waiting job, and starting
-a new search cancels both, also when its own answer names no other file; the
-running job stops before its next file and delivers nothing. The search
-records each open target's path and revision when it queues the request,
-along with whether the server had that text, so an edit, save, rename or
-close while the request or worker runs can make that target outdated.
-Packages of one Cargo workspace share the same server, so analysis can use
-unsaved text from any open package. An open document served by another
-workspace can still contain edits unknown to the answering server.
+One worker thread (`files.rs`) looks at every distinct file that an answer names:
+it resolves the path to its document identity with `document_file::identity`, as
+the Editor does, and reads the text within the Editor's size limit. An open
+document is taken from the text that the server had when it was asked. The UI
+thread therefore never touches the file system for an answer. The positions are
+converted there from the negotiated column encoding, and each line is listed once
+with all its marks. At most one job runs and one waits. Starting a new search
+cancels both; the running job stops before its next file and delivers nothing.
 
-A result whose document changed, closed or never had the server's text is
-marked outdated and refused when selected. A result in a closed file is
-listed with its line only. Selecting it, or a single jump target there, opens
-the file through the Editor. The module, as a document observer, waits until
-the Editor has loaded the text, compares its digest with the one recorded,
-converts the position in that text, and queues the cursor move for the next
-turn, because an observer cannot change the shell. The queued move checks
-again that the same document still shows the file at the same revision, so a
-document edited, saved under another name or closed meanwhile is not moved
-and its old file is not reopened. A new search or a different selection
-cancels an earlier queued move. Workspace symbols and call hierarchy also
-recheck the origin of the selected result before moving the cursor. A
-changed file or outdated origin is refused with a message.
-
-Listed paths are relative to the deepest folder holding the server's folder
-and every result's file, so rows keep the parts that tell them apart. A
-single current definition, declaration, type or implementation opens at
-once. Other results are listed in the Navigation view. Places open through
-the Editor module's `open_source`, which reuses the document already showing
-a file and asks it to reveal a `TextPoint`. A serial lets the same place be
-revealed again after the cursor moved. The call also adds to the
-[navigation history](#navigation-history).
+The results are a [list of found lines](#lists-of-found-lines) in the References
+view, which gets the keyboard with the line of the search selected. The file of the
+search comes first, then the others by path. Paths are relative to the project, or
+to the folder above it when one of the files is beside the project. Calls are in
+two groups, one with the lines that call and one with the functions that are
+called. A single definition, declaration, type or implementation opens at once.
 
 ## Running tools
 

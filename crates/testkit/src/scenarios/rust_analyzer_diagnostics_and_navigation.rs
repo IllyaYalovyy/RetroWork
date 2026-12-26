@@ -1,10 +1,10 @@
-//! rust-analyzer's problems, definitions, references and symbols in the editor, Problems and Navigation.
+//! rust-analyzer's problems, definitions, references and symbols in the editor, Problems and References.
 
 use super::*;
 
 pub(super) const SCENARIO: NativeScenario = NativeScenario {
     name: "rust-analyzer-diagnostics-and-navigation",
-    proves: "rust-analyzer errors are underlined and listed in Problems, and definitions, references and symbols open the right file and place by keyboard, menu and pointer; Alt+Left and Alt+Right return from a definition and a listed result; outdated results are refused; Navigation and Problems chosen for the right dock by keyboard show each location and message and open it",
+    proves: "rust-analyzer errors are underlined and listed in Problems, and definitions, references and symbols open the right file and place by keyboard, menu and pointer; Alt+Left and Alt+Right return from a definition and a listed result; a listed result follows an edit above it, and Next Result goes on to the next; Problems chosen for the right dock by keyboard shows each message and opens its place",
     run: NativeRun::Fresh(rust_analyzer_diagnostics_and_navigation),
     checkpoints: &[
         "diagnostic-underlined",
@@ -13,9 +13,8 @@ pub(super) const SCENARIO: NativeScenario = NativeScenario {
         "definition-opened",
         "unsaved-reference-opened",
         "references-listed",
-        "outdated-result-refused",
+        "result-followed-an-edit",
         "symbol-opened",
-        "navigation-on-the-right",
         "problems-on-the-right",
         "final",
     ],
@@ -36,8 +35,9 @@ fn rust_analyzer_diagnostics_and_navigation(ui: &mut Ui<'_>) -> Outcome {
 ///   F12 and from the Go menu;
 /// - lists references to the unsaved call from the Go menu in the greeter
 ///   package, and with Shift+F12 in `main.rs`, opening both;
-/// - lists document symbols with Ctrl+Shift+O and from the Go menu and opens
-///   one, and sees a symbol refused after its file was edited.
+/// - types a line above a listed reference, opens it at its new place and goes
+///   on to the next with Ctrl+Alt+Down;
+/// - lists document symbols from the Go menu and opens one.
 pub fn diagnose_and_navigate_rust(ui: &mut Ui<'_>, main: &str) -> Outcome {
     let main_tab = format!("doc.tab.projects.source:{main}");
     open_panel(ui, LANGUAGE_SERVERS)?;
@@ -92,26 +92,30 @@ pub fn diagnose_and_navigate_rust(ui: &mut Ui<'_>, main: &str) -> Outcome {
     ui.wait_for("the greeter library again", in_greeter)?;
 
     // From the definition, find the call on its new, unsaved line.
-    let call = |cells: &str| {
-        cells.starts_with("greeting\treference\t") && cells.ends_with("app/src/main.rs:3:29")
-    };
+    let call = reference("app/src/main.rs:3");
     until_answered(
         ui,
         |ui| choose(ui, "go", "references"),
-        |snapshot| has_row(snapshot, NAVIGATION_ROW, call),
+        |snapshot| snapshot.find(&call).is_some(),
     )?;
-    ui.expect_selected(NAVIGATION_TAB, true)?;
-    let reference = row_where(ui, NAVIGATION_ROW, call)?;
-    ui.click(&reference)?;
+    ui.expect_selected(REFERENCES_TAB, true)?;
+    ui.click(&call)?;
     ui.expect_selected(&main_tab, true)?;
     ui.expect_text_contains("doc.position", "Ln 3, Col 29")?;
     ui.checkpoint("unsaved-reference-opened")?;
+    // A listed result is a jump too.
+    ui.press("alt-left")?;
+    ui.wait_for("the greeter library before the result", in_greeter)?;
+    ui.press("alt-right")?;
+    ui.expect_selected(&main_tab, true)?;
+    ui.expect_text_contains("doc.position", "Ln 3, Col 29")?;
 
     let mark = ui.trace_mark()?;
+    let declaration = reference("greeter/src/lib.rs:1");
     until_answered(
         ui,
         |ui| ui.press("shift-f12"),
-        |snapshot| has_row(snapshot, NAVIGATION_ROW, call),
+        |snapshot| snapshot.find(&declaration).is_some(),
     )?;
     ui.expect_trace(
         mark,
@@ -121,85 +125,67 @@ pub fn diagnose_and_navigate_rust(ui: &mut Ui<'_>, main: &str) -> Outcome {
         ],
     )?;
     ui.checkpoint("references-listed")?;
-    let declaration = row_where(ui, NAVIGATION_ROW, |cells| {
-        cells.ends_with("greeter/src/lib.rs:1:8")
+    // The list has the keyboard, at the place where the search began.
+    ui.expect_focused(&call)?;
+    ui.press("down")?;
+    ui.press("down")?;
+    ui.expect_focused(&declaration)?;
+    ui.wait_for("the greeter library at its declaration", in_greeter)?;
+
+    // The declaration moves down, and its row goes with it.
+    ui.click("doc.source")?;
+    ui.press("ctrl-home")?;
+    ui.type_text("// Moved.")?;
+    ui.press("enter")?;
+    ui.wait_for("the declaration on line 2", |snapshot| {
+        let row = snapshot.find(&declaration);
+        row.is_some_and(|row| row.label.starts_with("2: pub fn greeting"))
     })?;
     ui.click(&declaration)?;
-    ui.wait_for("the greeter library at its declaration", in_greeter)?;
-    let reference = row_where(ui, NAVIGATION_ROW, call)?;
-    ui.click(&reference)?;
-    ui.expect_selected(&main_tab, true)?;
-    ui.expect_text_contains("doc.position", "Ln 3, Col 29")?;
-    // A listed result is a jump too.
-    ui.press("alt-left")?;
-    ui.wait_for("the greeter library before the result", in_greeter)?;
-    ui.press("alt-right")?;
-    ui.expect_selected(&main_tab, true)?;
-    ui.expect_text_contains("doc.position", "Ln 3, Col 29")?;
-
-    until_answered(ui, |ui| choose(ui, "go", "definition"), in_greeter)?;
-
-    // Symbols of the greeter library, then those of `main.rs`.
-    let greeting = |cells: &str| cells.starts_with("greeting\tFunction\t");
-    until_answered(
-        ui,
-        |ui| ui.press("ctrl-shift-o"),
-        |snapshot| has_row(snapshot, NAVIGATION_ROW, greeting),
-    )?;
-    ui.click(PROBLEMS_TAB)?;
-    ui.expect_selected(NAVIGATION_TAB, false)?;
-    ui.click(NAVIGATION_TAB)?;
-    ui.expect_selected(NAVIGATION_TAB, true)?;
-    // An edit to the library makes its listed symbol outdated.
+    ui.expect_text_contains("doc.position", "Ln 2, Col 8")?;
+    ui.checkpoint("result-followed-an-edit")?;
     ui.click("doc.source")?;
-    ui.press("ctrl-end")?;
-    ui.type_text("// edited")?;
-    let outdated = row_where(ui, NAVIGATION_ROW, |cells| {
-        greeting(cells) && cells.ends_with("lib.rs:1 (outdated)")
-    })?;
-    ui.click(&outdated)?;
-    ui.expect_text_contains(
-        "status.message",
-        "This result does not reflect the current text of lib.rs; run Document Symbols again",
-    )?;
-    ui.checkpoint("outdated-result-refused")?;
-
-    ui.click(&main_tab)?;
+    ui.press("ctrl-alt-down")?;
+    ui.expect_text_contains("doc.position", "Ln 10, Col 27")?;
+    ui.expect_selected(&reference("greeter/src/lib.rs:9"), true)?;
+    ui.expect_text_contains("status.message", "Result 3 of 4")?;
+    ui.press("ctrl-alt-down")?;
+    ui.expect_selected(&reference("greeter/tests/greeting.rs:3"), true)?;
+    // After the last result comes the first one.
+    ui.press("ctrl-alt-down")?;
     ui.expect_selected(&main_tab, true)?;
-    let main_function = |cells: &str| cells == "main\tFunction\tapp/src/main.rs:2:4";
+    ui.expect_text_contains("doc.position", "Ln 3, Col 29")?;
+
+    let main_function = reference("app/src/main.rs:2");
     until_answered(
         ui,
         |ui| choose(ui, "go", "symbols"),
-        |snapshot| has_row(snapshot, NAVIGATION_ROW, main_function),
+        |snapshot| snapshot.find(&main_function).is_some(),
     )?;
-    row_where(ui, NAVIGATION_ROW, |cells| {
-        cells == "missing\tModule\tapp/src/main.rs:1:5"
-    })?;
-    let symbol = row_where(ui, NAVIGATION_ROW, main_function)?;
-    ui.click(&symbol)?;
+    ui.expect_present(&reference("app/src/main.rs:1"))?;
+    ui.click(&main_function)?;
     ui.expect_text_contains("doc.position", "Ln 2, Col 4")?;
     ui.checkpoint("symbol-opened")?;
-    read_results_in_the_right_dock(ui)
+    read_problems_in_the_right_dock(ui)
 }
 
-/// Puts Navigation and then Problems in the right dock, which has the width it
-/// starts with, and checks that each still shows what its rows are about and
-/// opens it. Then both go back to the bottom dock.
-fn read_results_in_the_right_dock(ui: &mut Ui<'_>) -> Outcome {
-    panes::show_on_right_by_keyboard(ui, "language-server.locations", "Navigation")?;
-    let symbol = expect_stacked(ui, NAVIGATION_ROW, "app/src/main.rs:1:5")?;
-    ui.checkpoint("navigation-on-the-right")?;
-    ui.click(&symbol)?;
-    ui.expect_text_contains("doc.position", "Ln 1, Col 5")?;
+/// The row of a line in References, such as `app/src/main.rs:3`, which had this
+/// number when it was found.
+fn reference(line: &str) -> String {
+    format!("{REFERENCES_ROW}{line}")
+}
+
+/// Puts Problems in the right dock, which has the width it starts with, and checks
+/// that it still shows what its rows are about and opens it.
+fn read_problems_in_the_right_dock(ui: &mut Ui<'_>) -> Outcome {
     panes::show_on_right_by_keyboard(ui, "projects.problems", "Problems")?;
     let problem = expect_stacked(ui, PROBLEM_ROW, "unresolved module")?;
     ui.checkpoint("problems-on-the-right")?;
     ui.click(&problem)?;
     ui.expect_text_contains("doc.position", "Ln 1, Col 1")?;
     panes::toggle_on_right(ui, "projects.problems")?;
-    panes::toggle_on_right(ui, "language-server.locations")?;
     ui.expect_absent("dock.right")?;
-    ui.expect_present(NAVIGATION_TAB)?;
+    ui.expect_present(REFERENCES_TAB)?;
     ui.expect_present(PROBLEMS_TAB)
 }
 

@@ -382,7 +382,7 @@ impl ViewProvider for Outline {
         if let Some(symbol) = symbols.get(index) {
             let point = text::point(
                 Some(&session.text()),
-                symbol.selection,
+                symbol.selection.start,
                 self.servers.encoding(source.document),
             );
             cx.shell
