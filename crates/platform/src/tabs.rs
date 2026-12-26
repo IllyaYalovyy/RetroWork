@@ -7,15 +7,15 @@ use serde_json::Value;
 use crate::{
     ActivationContext, ActivationError, CommandDefinition, CommandError, CommandId, Document,
     DocumentId, DocumentKind, FocusTarget, MenuContext, MenuId, Shell,
-    core::{MENU_FILE, MENU_VIEW},
+    core::{MENU_FILE, MENU_WINDOW},
 };
 
-/// Brings the tab on the right of the current one to the front (View > Next Tab,
+/// Brings the tab on the right of the current one to the front (Window > Next Tab,
 /// Ctrl+Page Down). After the last comes the first.
 pub const COMMAND_NEXT: &str = "view.next-tab";
-/// Brings the tab on the left to the front (View > Previous Tab, Ctrl+Page Up).
+/// Brings the tab on the left to the front (Window > Previous Tab, Ctrl+Page Up).
 pub const COMMAND_PREVIOUS: &str = "view.previous-tab";
-/// Brings the tab to the front that was used before the current one (View > Last
+/// Brings the tab to the front that was used before the current one (Window > Last
 /// Used Tab, Ctrl+Tab). Repeated while Ctrl is held, it goes on to the one used
 /// before that.
 pub const COMMAND_LAST_USED: &str = "view.last-used-tab";
@@ -193,7 +193,7 @@ fn contribute_steps(cx: &mut ActivationContext<'_>) -> Result<(), ActivationErro
         // The others are found by their shortcuts and in the command palette.
         if place < 3 {
             let item = id.trim_start_matches("view.");
-            let (menu, order) = (MenuId::literal(MENU_VIEW), 300 + place as i32);
+            let (menu, order) = (MenuId::literal(MENU_WINDOW), 300 + place as i32);
             cx.menu_item(menu, item, title, command.clone(), None, order)?;
         }
         cx.key_binding(chord, command, None)?;

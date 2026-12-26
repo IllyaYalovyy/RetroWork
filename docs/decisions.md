@@ -944,6 +944,9 @@ process-group cleanup. This change adds no dependencies or tools.
 - **Groups of menu items are the hundreds of their order.** Context menus had this
   rule already. Modules add items to menus of others without knowing them, and
   a shared number needs no new contract.
+- **View has what is shown, Window has where.** One menu with the panes, their
+  places, the tabs, the editor groups and the look of the text had thirty items,
+  more than fit in a window 780 px high.
 - **Tables in a narrow dock.** A table that leaves its main column, the one
   without a width of its own, less than 200 px stacks the cells of each row
   with that cell on top, over two lines if needed, and names every cell in a

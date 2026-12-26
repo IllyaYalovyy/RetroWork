@@ -312,7 +312,7 @@ pub fn pick_palette_rows(ui: &mut Ui<'_>) -> Outcome {
     expect_first_match(
         ui,
         "view.toggle-bottom-dock",
-        "View › Bottom Dock",
+        "Window › Bottom Dock",
         "Ctrl+J",
     )?;
     enter_in_palette(ui, "view.toggle-bottom-dock", "view.toggle-bottom-dock")?;

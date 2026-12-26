@@ -420,10 +420,10 @@ fn workspace_edit_preview_uses_the_real_apply_control(cx: &mut TestAppContext) {
     pause.recv_timeout(Duration::from_secs(10)).unwrap();
     ui.expect_text("status.message", "Applying language edit…")
         .unwrap();
-    ui.click("menu.view").unwrap();
-    ui.expect_present("menu.view.toggle-left-dock").unwrap();
+    ui.click("menu.window").unwrap();
+    ui.expect_present("menu.window.toggle-left-dock").unwrap();
     ui.press("escape").unwrap();
-    ui.expect_absent("menu.view.toggle-left-dock").unwrap();
+    ui.expect_absent("menu.window.toggle-left-dock").unwrap();
     resume.send(()).unwrap();
     ui.expect_text("status.message", "Renamed `greeting` in 3 files")
         .unwrap();

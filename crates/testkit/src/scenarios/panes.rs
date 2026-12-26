@@ -2,18 +2,18 @@
 
 use super::*;
 
-/// The View menu item whose submenu lists the views for the right dock.
-const SHOW_ON_RIGHT: &str = "menu.view.show-on-right";
+/// The Window menu item whose submenu lists the views for the right dock.
+const SHOW_ON_RIGHT: &str = "menu.window.show-on-right";
 
 /// Element id of the tab of `view` in the dock at `location`.
 pub(super) fn dock_tab(location: ViewLocation, view: &str) -> String {
     format!("dock.{}.tab.{view}", location.as_str())
 }
 
-/// Picks the view `view` in View > Show on the Right, which moves it there, or
+/// Picks the view `view` in Window > Show on the Right, which moves it there, or
 /// back if it is there.
 pub fn toggle_on_right(ui: &mut Ui<'_>, view: &str) -> Outcome {
-    ui.click("menu.view")?;
+    ui.click("menu.window")?;
     ui.click(SHOW_ON_RIGHT)?;
     let item = format!("{SHOW_ON_RIGHT}.{view}");
     let mark = ui.trace_mark()?;
@@ -38,7 +38,7 @@ pub(super) fn show_on_right_by_keyboard(ui: &mut Ui<'_>, view: &str, title: &str
     expect_first_match(
         ui,
         &entry,
-        &format!("View › Show on the Right: {title}"),
+        &format!("Window › Show on the Right: {title}"),
         "",
     )?;
     let mark = ui.trace_mark()?;

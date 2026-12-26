@@ -80,7 +80,7 @@ to closed files, but the marks of such a file are right when it is opened.
   buttons beside the tabs of the left dock do what is needed most, such as
   finding the file of the editor (Alt+F1) or closing all folders. Folders are
   created and deleted but not renamed yet.
-- Git > Git Changes (Ctrl+Alt+G) lists the changed files of each open worktree
+- Git > Changes (Ctrl+Alt+G) lists the changed files of each open worktree
   with a check box that says what the next commit holds. It is one list; a
   partly staged file has a dash. The active project's branch or detached commit
   appears in the status bar.
@@ -158,7 +158,7 @@ to closed files, but the marks of such a file are right when it is opened.
   requires an external clean filter. Files beneath collapsed sparse index
   directories omit gutter marks and show the reason.
   See the limits in [Architecture](architecture.md#git-status).
-- Git > Git Blame (Ctrl+Alt+H) opens a pane on the right with the author, the
+- Git > Blame (Ctrl+Alt+H) opens a pane on the right with the author, the
   date, the commit and the message for the line of the caret. It follows the
   caret and unsaved edits, and says when a line is not committed yet, a file is
   not tracked or a file is not in a worktree. A `.mailmap` gives the names.
@@ -263,12 +263,12 @@ to closed files, but the marks of such a file are right when it is opened.
   in a pane below them. View > Outline (Ctrl+Alt+U) hides or shows Outline
   alone. The right dock holds the Documentation and Blame panes, and is hidden
   while it has no tabs.
-- Every tab of a dock can be dragged to another place: in front of another tab,
-  into another dock, or to the edge of the documents where a hidden dock will
-  appear. The menu of the tab and View > Move Panel do the same for the panel in
-  front of the dock used last. View > Show on the Right moves any view to the
-  right dock and back to its place. Any view can be closed and is found again in
-  View > Panel.
+- Every tab of a dock can be dragged to another place: in front of another
+  tab, into another dock, or to the edge of the documents where a hidden dock
+  will appear. The menu of the tab and Window > Move Panel do the same for the
+  panel in front of the dock used last. Window > Show on the Right moves any
+  view to the right dock and back to its place. Any view can be closed and is
+  found again in Window > Panel.
 - A profile is an arrangement for one kind of work: the panels with their
   places, sizes and front tabs, and the groups of toolbar buttons. Editing,
   Debug, Git and Search are built in. The selector at the right end of the
@@ -299,7 +299,7 @@ to closed files, but the marks of such a file are right when it is opened.
   have unsaved edits or work under way. Reopen Closed Tab (Ctrl+Alt+Shift+T)
   opens the last closed one with its caret. The last 100 are remembered until
   the program ends, except previews that gave way to another file.
-- Split Right and Split Down, in the View menu, a document tab's context menu
+- Split Right and Split Down, in the Window menu, a document tab's context menu
   and their shortcuts, divide the document area into two editor groups. Every
   way of opening a file, including Files, Find File and Problems, opens it in
   the group with the focus, and commands act there. A file shown in both
@@ -317,25 +317,25 @@ to closed files, but the marks of such a file are right when it is opened.
 - The docks are resized by dragging the divider between a dock and the
   documents, and the left panes by the divider between them. Each stays
   between a least size and the smaller of a most size and 60% of the window
-  (side docks 140–640 px wide, bottom 70–480 px high, a left pane at least
-  70 px high). View > Left Dock (Ctrl+B), Bottom Dock (Ctrl+J), Right Dock
-  (Ctrl+Shift+B) and Reset Layout
-  (Ctrl+0) hide, show and reset them; showing a view of a hidden dock shows the
-  dock. Reset Layout also puts every tab back and brings the first one of
-  each dock to the front, as in a fresh launch. Sizes, visibility, the place and
-  order of the tabs, open and closed ones and the front view of each dock are saved in the
-  state folder and come back after a restart. A layout saved without the two newer panes keeps its
-  sizes. A saved layout of
-  another version, or one that cannot be read, is replaced by the default
-  layout with a message in Output and the status bar. The library's resizable
-  panels do the resizing; see the decisions for why its dock module is not
-  used. Tabs keep their width: a row of tabs that does not fit scrolls
-  sideways with the mouse wheel, and a selected tab is scrolled into view.
+  (side docks 140–640 px wide, bottom 70–480 px high, a left pane at least 70
+  px high). Window > Left Dock (Ctrl+B), Bottom Dock (Ctrl+J), Right Dock
+  (Ctrl+Shift+B) and Reset Layout (Ctrl+0) hide, show and reset them; showing
+  a view of a hidden dock shows the dock. Reset Layout also puts every tab
+  back and brings the first one of each dock to the front, as in a fresh
+  launch. Sizes, visibility, the place and order of the tabs, open and closed
+  ones and the front view of each dock are saved in the state folder and come
+  back after a restart. A layout saved without the two newer panes keeps its
+  sizes. A saved layout of another version, or one that cannot be read, is
+  replaced by the default layout with a message in Output and the status bar.
+  The library's resizable panels do the resizing; see the decisions for why
+  its dock module is not used. Tabs keep their width: a row of tabs that does
+  not fit scrolls sideways with the mouse wheel, and a selected tab is
+  scrolled into view.
 - The bottom dock starts with Output, Problems, Test Results and Build Output.
   Other views get a tab when something shows them: Navigation with the results
   of a search for references, Assistance with an answer of the language server.
   A tab closes with its ×
-  or a middle click, View > Panel and the ⋯ button after the tabs list every
+  or a middle click, Window > Panel and the ⋯ button after the tabs list every
   view, and the arrow at the end hides the dock. The last tab does not close;
   its × hides the dock.
 - The status bar has the branch, with the Git menu; the number of errors and
@@ -817,9 +817,9 @@ to closed files, but the marks of such a file are right when it is opened.
   (Ctrl+Alt+Shift+O) or from a command that opens a file there. Its front
   tab carries the accent colour.
 - **Sizes.** The divider changes the first group's share of the area, and
-  View > Grow Group and Shrink Group change the focused group's by 10%; each
-  group keeps at least 15%. The share, the direction, each group's tabs and front tab and the
-  focus are saved with the session.
+  Window > Grow Group and Shrink Group change the focused group's by 10%; each
+  group keeps at least 15%. The share, the direction, each group's tabs and
+  front tab and the focus are saved with the session.
 - **Closing.** Close Group (Ctrl+Alt+Shift+W) moves the group's tabs into the
   other group, after its own, and a document both show keeps one tab.
   Closing a tab of a document that the other group also shows closes only
@@ -1607,12 +1607,14 @@ queries match.
 ### Menus
 
 The menu bar works with the keyboard: Alt and the underlined letter of a title
-open its menu, the arrows go through items, submenus and the neighbouring menus,
-Enter runs an item, and Escape gives the keyboard back. Lines separate groups of
-items that belong together: the review commands are in the Git menu, starting and
-attaching the debugger in the Debug menu, and going to a line in the Go menu.
-Undo, Redo, Cut, Copy, Paste and Select All are in the Edit menu, with the keys
-that the editor component handles itself. Commands with choices, such as Recent
+open its menu, the arrows go through items, submenus and the neighbouring
+menus, Enter runs an item, and Escape gives the keyboard back. Lines separate
+groups of items that belong together: the review commands are in the Git menu,
+starting and attaching the debugger in the Debug menu, and going to a line in
+the Go menu. The View menu has the panes and how things look; docks, the
+places of panels, tabs and editor groups are in the Window menu. Undo, Redo,
+Cut, Copy, Paste and Select All are in the Edit menu, with the keys that the
+editor component handles itself. Commands with choices, such as Recent
 Projects, Profile and Build Configuration, open a submenu. The steps of the
 debugger, the commands of a review and what continues or aborts a merge are
 shown only while they apply. The headless tests of `headless/menus.rs` open

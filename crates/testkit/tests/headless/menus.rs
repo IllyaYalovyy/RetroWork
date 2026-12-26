@@ -50,9 +50,9 @@ fn the_menu_bar_works_from_the_keyboard(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn a_submenu_opens_beside_its_row(cx: &mut TestAppContext) {
-    const ITEM: &str = "menu.view.show-on-right";
-    const CHOICES: &str = "menu.view.show-on-right.";
-    const DOCK: &str = "menu.view.toggle-left-dock";
+    const ITEM: &str = "menu.window.show-on-right";
+    const CHOICES: &str = "menu.window.show-on-right.";
+    const DOCK: &str = "menu.window.toggle-left-dock";
     let packages = sample_packages();
     let platform = demo_platform(packages.path(), None);
     let inbox = platform.services().inbox().clone();
@@ -62,7 +62,7 @@ fn a_submenu_opens_beside_its_row(cx: &mut TestAppContext) {
     ui.press("ctrl-f").unwrap();
     ui.expect_focused("doc.filter").unwrap();
     let open = |ui: &mut Ui<'_>| {
-        ui.click("menu.view").unwrap();
+        ui.click("menu.window").unwrap();
         ui.click(ITEM).unwrap();
         ui.expect_present(&format!("{CHOICES}output")).unwrap();
     };

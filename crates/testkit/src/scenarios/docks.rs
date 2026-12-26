@@ -25,23 +25,10 @@ pub(super) fn open_panel(ui: &mut Ui<'_>, view: &str) -> Outcome {
     ui.expect_selected(&panes::dock_tab(ViewLocation::Bottom, view), true)
 }
 
-/// Brings the last tab of the dock `location` (`left` or `bottom`) into
-/// view with the mouse wheel over its row of tabs, and selects it with the
-/// pointer. Returns whether the tab lay partly or wholly outside the dock
-/// before the wheel turned.
-pub(super) fn reach_last_tab(ui: &mut Ui<'_>, location: &str) -> Outcome<bool> {
-    let prefix = format!("dock.{location}.tab.");
-    let snapshot = ui.wait_for("the tabs of the dock", |snapshot| {
-        !snapshot.with_prefix(&prefix).is_empty()
-    })?;
-    let last = snapshot
-        .with_prefix(&prefix)
-        .last()
-        .map(|tab| tab.id.clone());
-    let last = last.expect("the condition checked for tabs");
-    reach_dock_tab(ui, location, &last)
-}
-
+/// Brings the tab `tab` of the dock `location` (`left` or `bottom`) into view
+/// with the mouse wheel over its row of tabs, and selects it with the pointer.
+/// Returns whether it lay partly or wholly outside the dock before the wheel
+/// turned.
 pub(super) fn reach_dock_tab(ui: &mut Ui<'_>, location: &str, tab: &str) -> Outcome<bool> {
     let dock = ui.visible(&format!("dock.{location}"))?.bounds;
     let drawn = ui.wait_for(&format!("`{tab}` to be drawn"), |snapshot| {

@@ -30,6 +30,8 @@ pub const MENU_FILE: &str = "file";
 pub const MENU_VIEW: &str = "view";
 /// Id of the Tools menu.
 pub const MENU_TOOLS: &str = "tools";
+/// Id of the Window menu, which has the docks, panels, tabs and editor groups.
+pub const MENU_WINDOW: &str = "window";
 /// Id of the Help menu.
 pub const MENU_HELP: &str = "help";
 
@@ -46,45 +48,45 @@ pub const COMMAND_CLOSE_DOCUMENT: &str = "workbench.close-document";
 pub const COMMAND_SHOW_OUTPUT: &str = "output.show";
 /// Empties the Output view (View > Clear Output, Ctrl+L).
 pub const COMMAND_CLEAR_OUTPUT: &str = "output.clear";
-/// Shows or hides the left dock (View > Left Dock, Ctrl+B).
+/// Shows or hides the left dock (Window > Left Dock, Ctrl+B).
 pub const COMMAND_TOGGLE_LEFT_DOCK: &str = "view.toggle-left-dock";
-/// Shows or hides the bottom dock (View > Bottom Dock, Ctrl+J).
+/// Shows or hides the bottom dock (Window > Bottom Dock, Ctrl+J).
 pub const COMMAND_TOGGLE_BOTTOM_DOCK: &str = "view.toggle-bottom-dock";
-/// Shows or hides the right dock (View > Right Dock, Ctrl+Shift+B).
+/// Shows or hides the right dock (Window > Right Dock, Ctrl+Shift+B).
 pub const COMMAND_TOGGLE_RIGHT_DOCK: &str = "view.toggle-right-dock";
 /// Brings a view to the front of its dock, giving it a tab if it has none
-/// (View > Panel). Argument: `view`.
+/// (Window > Panel). Argument: `view`.
 pub const COMMAND_SHOW_PANEL: &str = "view.show-panel";
 /// Shows a view in the right dock, or takes it out of there when it is shown
-/// (View > Show on the Right). Argument: `view`.
+/// (Window > Show on the Right). Argument: `view`.
 pub const COMMAND_SHOW_ON_RIGHT: &str = "view.show-on-right";
 /// Puts the view in front of the dock that was used last into another dock
-/// (View > Move Panel and the menu of its tab). Argument: `to`, which is
+/// (Window > Move Panel and the menu of its tab). Argument: `to`, which is
 /// `left`, `left-lower`, `bottom` or `right`.
 pub const COMMAND_MOVE_PANEL: &str = "view.move-panel";
 /// Takes away the tab in front of the dock that was used last (the menu of the
 /// tab).
 pub const COMMAND_CLOSE_PANEL: &str = "view.close-panel";
 /// Restores what the profile in use had at first: the docks with their sizes and
-/// tabs, and the toolbar (View > Reset Layout, Ctrl+0).
+/// tabs, and the toolbar (Window > Reset Layout, Ctrl+0).
 pub const COMMAND_RESET_LAYOUT: &str = "view.reset-layout";
 /// Writes every module and its state to the Output (Help > List Modules).
 pub const COMMAND_LIST_MODULES: &str = "workbench.list-modules";
 /// Shows the active document also in a second editor group on the right
-/// (View > Split Right, Ctrl+Alt+Shift+V).
+/// (Window > Split Right, Ctrl+Alt+Shift+V).
 pub const COMMAND_SPLIT_RIGHT: &str = "view.split-right";
 /// Shows the active document also in a second editor group below
-/// (View > Split Down, Ctrl+Alt+Shift+D).
+/// (Window > Split Down, Ctrl+Alt+Shift+D).
 pub const COMMAND_SPLIT_DOWN: &str = "view.split-down";
-/// Gives the other editor group the focus (View > Focus Other Group,
+/// Gives the other editor group the focus (Window > Focus Other Group,
 /// Ctrl+Alt+Shift+O).
 pub const COMMAND_FOCUS_OTHER_GROUP: &str = "view.focus-other-group";
-/// Makes the focused editor group larger (View > Grow Group).
+/// Makes the focused editor group larger (Window > Grow Group).
 pub const COMMAND_GROW_GROUP: &str = "view.grow-group";
-/// Makes the focused editor group smaller (View > Shrink Group).
+/// Makes the focused editor group smaller (Window > Shrink Group).
 pub const COMMAND_SHRINK_GROUP: &str = "view.shrink-group";
 /// Closes the focused editor group and moves its tabs to the other
-/// (View > Close Group, Ctrl+Alt+Shift+W).
+/// (Window > Close Group, Ctrl+Alt+Shift+W).
 pub const COMMAND_CLOSE_GROUP: &str = "view.close-group";
 
 /// Whether the documents of the last session open again at start-up.
@@ -197,12 +199,12 @@ fn register_panel_commands(cx: &mut ActivationContext<'_>) -> Result<(), Activat
         }),
     )?;
     cx.menu_item(
-        MenuId::literal(MENU_VIEW),
+        MenuId::literal(MENU_WINDOW),
         "move-panel",
         "Move Panel",
         CommandId::literal(COMMAND_MOVE_PANEL),
         None,
-        112,
+        202,
     )?;
     for (order, (place, words)) in (10..).zip(PANEL_PLACES) {
         cx.context_menu_item(
@@ -290,6 +292,7 @@ impl Module for CoreModule {
         cx.menu(MenuId::literal(MENU_FILE), "File", 0)?;
         cx.menu(MenuId::literal(MENU_VIEW), "View", 100)?;
         cx.menu(MenuId::literal(MENU_TOOLS), "Tools", 200)?;
+        cx.menu(MenuId::literal(MENU_WINDOW), "Window", 800)?;
         cx.menu(MenuId::literal(MENU_HELP), "Help", 900)?;
 
         cx.view(
@@ -383,7 +386,7 @@ impl Module for CoreModule {
             "Output",
             CommandId::literal(COMMAND_SHOW_OUTPUT),
             None,
-            404,
+            104,
         )?;
         cx.key_binding("ctrl-4", CommandId::literal(COMMAND_SHOW_OUTPUT), None)?;
 
@@ -410,7 +413,7 @@ impl Module for CoreModule {
             "Clear Output",
             CommandId::literal(COMMAND_CLEAR_OUTPUT),
             None,
-            405,
+            105,
         )?;
         cx.key_binding("ctrl-l", CommandId::literal(COMMAND_CLEAR_OUTPUT), None)?;
 
@@ -459,7 +462,7 @@ impl Module for CoreModule {
                 }),
             )?;
             cx.menu_item(
-                MenuId::literal(MENU_VIEW),
+                MenuId::literal(MENU_WINDOW),
                 item,
                 name,
                 CommandId::literal(command),
@@ -475,12 +478,12 @@ impl Module for CoreModule {
                 .choices(|shell, _| panel_choices(shell)),
         )?;
         cx.menu_item(
-            MenuId::literal(MENU_VIEW),
+            MenuId::literal(MENU_WINDOW),
             "panel",
             "Panel",
             CommandId::literal(COMMAND_SHOW_PANEL),
             None,
-            110,
+            200,
         )?;
 
         cx.register_command(
@@ -493,12 +496,12 @@ impl Module for CoreModule {
             .choices(|shell, _| right_choices(shell)),
         )?;
         cx.menu_item(
-            MenuId::literal(MENU_VIEW),
+            MenuId::literal(MENU_WINDOW),
             "show-on-right",
             "Show on the Right",
             CommandId::literal(COMMAND_SHOW_ON_RIGHT),
             None,
-            111,
+            201,
         )?;
 
         let first = crate::profiles::contribute(cx)?;
@@ -514,12 +517,12 @@ impl Module for CoreModule {
             },
         )?;
         cx.menu_item(
-            MenuId::literal(MENU_VIEW),
+            MenuId::literal(MENU_WINDOW),
             "reset-layout",
             "Reset Layout",
             CommandId::literal(COMMAND_RESET_LAYOUT),
             None,
-            120,
+            210,
         )?;
         cx.key_binding("ctrl-0", CommandId::literal(COMMAND_RESET_LAYOUT), None)?;
 
@@ -637,9 +640,9 @@ fn two_groups(shell: &Shell) -> Result<(), String> {
 }
 
 /// Split Right, Split Down, Focus Other Group, Grow Group, Shrink Group and
-/// Close Group, in the View menu and the context menu of a document tab.
+/// Close Group, in the Window menu and the context menu of a document tab.
 fn register_group_commands(cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
-    let view = || MenuId::literal(MENU_VIEW);
+    let menu = || MenuId::literal(MENU_WINDOW);
     for (command, title, item, axis, chord, order) in [
         (
             COMMAND_SPLIT_RIGHT,
@@ -647,7 +650,7 @@ fn register_group_commands(cx: &mut ActivationContext<'_>) -> Result<(), Activat
             "split-right",
             SplitAxis::Right,
             "ctrl-alt-shift-v",
-            310,
+            400,
         ),
         (
             COMMAND_SPLIT_DOWN,
@@ -655,7 +658,7 @@ fn register_group_commands(cx: &mut ActivationContext<'_>) -> Result<(), Activat
             "split-down",
             SplitAxis::Down,
             "ctrl-alt-shift-d",
-            311,
+            401,
         ),
     ] {
         cx.register_command(
@@ -680,7 +683,7 @@ fn register_group_commands(cx: &mut ActivationContext<'_>) -> Result<(), Activat
             }),
         )?;
         cx.menu_item(
-            view(),
+            menu(),
             item,
             title,
             CommandId::literal(command),
@@ -718,12 +721,12 @@ fn register_group_commands(cx: &mut ActivationContext<'_>) -> Result<(), Activat
         .hide_when_unavailable(),
     )?;
     cx.menu_item(
-        view(),
+        menu(),
         "focus-other-group",
         "Focus Other Group",
         CommandId::literal(COMMAND_FOCUS_OTHER_GROUP),
         None,
-        312,
+        402,
     )?;
     cx.key_binding(
         "ctrl-alt-shift-o",
@@ -732,13 +735,13 @@ fn register_group_commands(cx: &mut ActivationContext<'_>) -> Result<(), Activat
     )?;
 
     for (command, title, item, grow, order) in [
-        (COMMAND_GROW_GROUP, "Grow Group", "grow-group", true, 313),
+        (COMMAND_GROW_GROUP, "Grow Group", "grow-group", true, 403),
         (
             COMMAND_SHRINK_GROUP,
             "Shrink Group",
             "shrink-group",
             false,
-            314,
+            404,
         ),
     ] {
         cx.register_command(
@@ -754,7 +757,7 @@ fn register_group_commands(cx: &mut ActivationContext<'_>) -> Result<(), Activat
             .hide_when_unavailable(),
         )?;
         cx.menu_item(
-            view(),
+            menu(),
             item,
             title,
             CommandId::literal(command),
@@ -782,12 +785,12 @@ fn register_group_commands(cx: &mut ActivationContext<'_>) -> Result<(), Activat
         .hide_when_unavailable(),
     )?;
     cx.menu_item(
-        view(),
+        menu(),
         "close-group",
         "Close Group",
         CommandId::literal(COMMAND_CLOSE_GROUP),
         None,
-        315,
+        405,
     )?;
     cx.context_menu_item(
         MenuContext::Tab,
@@ -795,7 +798,7 @@ fn register_group_commands(cx: &mut ActivationContext<'_>) -> Result<(), Activat
         "Close Group",
         CommandId::literal(COMMAND_CLOSE_GROUP),
         None,
-        315,
+        405,
     )?;
     cx.key_binding(
         "ctrl-alt-shift-w",

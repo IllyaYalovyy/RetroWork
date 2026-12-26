@@ -102,7 +102,7 @@ pub(crate) fn contribute(
         "Outline",
         CommandId::literal(COMMAND),
         None,
-        400,
+        100,
     )?;
     cx.key_binding("ctrl-alt-u", CommandId::literal(COMMAND), None)
 }

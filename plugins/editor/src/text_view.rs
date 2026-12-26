@@ -151,7 +151,7 @@ pub(crate) fn contribute(
         look,
         COMMAND_TEXT,
         &LOOKS,
-        (MENU_VIEW, "Source Text", 204),
+        (MENU_VIEW, "Source Text", 300),
         words,
     )?;
 
@@ -162,7 +162,7 @@ pub(crate) fn contribute(
     .available_when(|shell, _, _| commands::in_source(shell))
     .choices(|_, _| choices(&FOLDS, |_| false));
     let words = &["collapse", "expand"];
-    let item = (MENU_VIEW, "Code Folds", 205);
+    let item = (MENU_VIEW, "Code Folds", 301);
     register(cx, folds, COMMAND_FOLDS, &FOLDS, item, words)?;
 
     let carets = CommandDefinition::new(CommandId::literal(COMMAND_CARETS), "Add Caret", |cx| {

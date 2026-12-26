@@ -210,7 +210,7 @@ impl Operation {
         (Self::Switch, "switch-branch", "Switch Branch…", 300),
         (Self::New, "new-branch", "New Branch…", 301),
         (Self::Stash, "stash", "Stash", 400),
-        (Self::Pop, "pop", "Pop", 401),
+        (Self::Pop, "pop", "Pop Stash", 401),
         (Self::Continue, "continue", "Continue", 500),
         (Self::Abort, "abort", "Abort", 501),
         (Self::Cancel, "cancel", "Cancel Git Task", 502),
@@ -411,7 +411,8 @@ impl Git {
             } else {
                 command
             })?;
-            cx.menu_item(MenuId::literal(MENU_GIT), name, label, id, None, order)?;
+            let title = label.trim_start_matches("Git ");
+            cx.menu_item(MenuId::literal(MENU_GIT), name, title, id, None, order)?;
         }
         cx.key_binding("ctrl-alt-b", CommandId::literal("git.switch-branch"), None)?;
         self.contribute_commit(cx)?;

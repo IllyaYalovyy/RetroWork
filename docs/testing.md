@@ -279,7 +279,7 @@ and undoing in the other, and checks that the other view's caret and
 scrolling did not move. It covers each view with another tab and brings it
 back, and opens the file in the other group while its tab there is covered,
 checking that every view keeps its caret and scrolling. It drags the divider,
-uses Grow, Shrink and Focus Other Group from the View menu, and closes and
+uses Grow, Shrink and Focus Other Group from the Window menu, and closes and
 splits the groups with every shortcut, menu item and tab context menu item,
 ending with Reset Layout.
 

@@ -17,14 +17,16 @@ The left dock has two panes: Projects, Files and Changes are tabs of the upper
 one, and Outline is below them. The right dock is for what is read beside the
 text, such as the documentation of the code at the caret. Drag a tab to put it
 somewhere else: before another tab, into another dock, or to the edge where a
-hidden dock will appear. The menu of a tab, View > Move Panel and the command
-palette (Ctrl+Shift+P) move it without the mouse. Tabs close with a middle click,
-those of the bottom and the right dock also with their ×, and the ⋯ button after
-them lists every view. All panes resize by dragging their dividers. A table too wide for
-its dock stacks the cells of each row. View > Outline (Ctrl+Alt+U), Left Dock
-(Ctrl+B), Bottom Dock (Ctrl+J) and Right Dock (Ctrl+Shift+B) hide and show their
-panes, and Reset Layout (Ctrl+0) restores what the profile in use had at first. Sizes, visibility, front views and the places of the tabs come
-back after a restart. Tab rows that do not fit scroll with the mouse wheel.
+hidden dock will appear. The menu of a tab, Window > Move Panel and the
+command palette (Ctrl+Shift+P) move it without the mouse. Tabs close with a
+middle click, those of the bottom and the right dock also with their ×, and
+the ⋯ button after them lists every view. All panes resize by dragging their
+dividers. A table too wide for its dock stacks the cells of each row. View >
+Outline (Ctrl+Alt+U) and in the Window menu Left Dock (Ctrl+B), Bottom Dock
+(Ctrl+J) and Right Dock (Ctrl+Shift+B) hide and show their panes, and Reset
+Layout (Ctrl+0) restores what the profile in use had at first. Sizes,
+visibility, front views and the places of the tabs come back after a restart.
+Tab rows that do not fit scroll with the mouse wheel.
 
 The selector at the right end of the toolbar chooses a **profile**, the panels
 and buttons for one kind of work: *Editing*, *Debug*, *Git* or *Search*.
@@ -37,18 +39,18 @@ Button Group…** makes a named group of your own buttons. The profile in use
 shows it, and others when you choose it there. Drag its buttons to change their
 order, and right-click one to remove it or to rename or delete the group.
 
-Split Right (Ctrl+Alt+Shift+V) and Split Down (Ctrl+Alt+Shift+D), in the View
-menu and in a document tab's context menu, show the document in a second
-editor group beside or below the first. Files open in the group with the
-focus. Click a group or press Ctrl+Alt+Shift+O to move the focus; typing,
-commands and the left views follow it. Drag the divider or use View > Grow
+Split Right (Ctrl+Alt+Shift+V) and Split Down (Ctrl+Alt+Shift+D), in the
+Window menu and in a document tab's context menu, show the document in a
+second editor group beside or below the first. Files open in the group with
+the focus. Click a group or press Ctrl+Alt+Shift+O to move the focus; typing,
+commands and the left views follow it. Drag the divider or use Window > Grow
 Group and Shrink Group to resize the groups, and Close Group
-(Ctrl+Alt+Shift+W) to move a group's tabs into the other. A file shown in
-both groups has one text, save state and undo history, and each view keeps
-its own caret and scrolling. The groups come back after a restart; Reset
-Layout leaves one. Document tabs can be dragged too: along their row, into the
-other group, or to the right or lower edge of the text, which opens a second
-group with that document alone.
+(Ctrl+Alt+Shift+W) to move a group's tabs into the other. A file shown in both
+groups has one text, save state and undo history, and each view keeps its own
+caret and scrolling. The groups come back after a restart; Reset Layout leaves
+one. Document tabs can be dragged too: along their row, into the other group,
+or to the right or lower edge of the text, which opens a second group with
+that document alone.
 
 Ctrl+Tab goes back to the tab used before. Hold Ctrl and press Tab again to go
 further back; a list shows the tabs in the order of their use. Ctrl+Page Down and
@@ -217,7 +219,7 @@ Output shows failures and any missing-tool instructions.
 
 ## Git status and change review
 
-Git > Git Changes (Ctrl+Alt+G) lists the changed files of each worktree. A
+Git > Changes (Ctrl+Alt+G) lists the changed files of each worktree. A
 checked file goes into the next commit, and a dash means that only a part of
 it does. A click or Space changes that, for one file or for the whole
 worktree. A click on a file shows it in the review, and the arrow keys take
@@ -347,7 +349,7 @@ from the checked files with your configured identity, hooks and signing.
 Failures appear in Output and keep the message for another try. Amend adds the
 checked files to the last commit and replaces its message.
 
-Git > Git Blame (Ctrl+Alt+H) opens a pane on the right that tells who last
+Git > Blame (Ctrl+Alt+H) opens a pane on the right that tells who last
 changed the line of the caret, when, and in which commit, with its message.
 While it is open it follows the caret, also in unsaved text. The button beside
 its tab copies the id of the commit.

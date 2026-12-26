@@ -73,7 +73,7 @@ impl Module for SuggestionsModule {
         })?;
         cx.command_keywords(&show, &["assistant", "ai", "fields"])?;
         let menu = MenuId::literal(MENU_VIEW);
-        cx.menu_item(menu, "suggestions", "Suggestions", show, None, 402)?;
+        cx.menu_item(menu, "suggestions", "Suggestions", show, None, 102)?;
 
         let insert = CommandId::literal(COMMAND_INSERT);
         let known = Rc::clone(&suggestions);

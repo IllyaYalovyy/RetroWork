@@ -9,7 +9,7 @@ use retrowork_platform::{
     core::{
         COMMAND_CLOSE_PANEL, COMMAND_MOVE_PANEL, COMMAND_RESET_LAYOUT, COMMAND_SHOW_ON_RIGHT,
         COMMAND_SHOW_OUTPUT, COMMAND_SHOW_PANEL, COMMAND_TOGGLE_BOTTOM_DOCK,
-        COMMAND_TOGGLE_LEFT_DOCK, COMMAND_TOGGLE_RIGHT_DOCK, MENU_VIEW,
+        COMMAND_TOGGLE_LEFT_DOCK, COMMAND_TOGGLE_RIGHT_DOCK, MENU_WINDOW,
     },
 };
 use serde_json::{Value, json};
@@ -187,12 +187,12 @@ fn reset_restores_the_layout_and_tabs_of_a_fresh_launch() {
 }
 
 #[test]
-fn view_menu_and_shortcuts_reach_every_layout_command() {
+fn window_menu_and_shortcuts_reach_every_layout_command() {
     let platform = Platform::builder().module(Views).build();
     let contributions = platform.contributions();
-    let view_menu = retrowork_platform::MenuId::literal(MENU_VIEW);
+    let window_menu = retrowork_platform::MenuId::literal(MENU_WINDOW);
     let items: Vec<_> = contributions
-        .menu_items(&view_menu)
+        .menu_items(&window_menu)
         .into_iter()
         .map(|item| item.command.as_str().to_owned())
         .collect();
@@ -502,7 +502,7 @@ fn a_panel_moves_to_any_place_and_stays_there_after_a_restart() {
     assert_eq!(bottom(&platform), "[output] extra last");
 }
 
-/// Picks `view` in View > Panel.
+/// Picks `view` in Window > Panel.
 fn show_panel(platform: &mut Platform, view: &str) {
     let args = json!({"view": view});
     platform

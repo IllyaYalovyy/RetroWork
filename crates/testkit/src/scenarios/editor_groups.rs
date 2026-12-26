@@ -4,7 +4,7 @@ use super::*;
 
 pub(super) const SCENARIO: HeadlessScenario = HeadlessScenario {
     name: "editor-groups",
-    proves: "a tab's context menu, the View menu and their shortcuts split the editor area right and down; files open in the group with the focus from Files and Problems; a click or a shortcut moves the focus, and typing, Go to Line, Find, Files and diagnostics follow it; one unsaved file shown twice shares its text, save state and undo, while each view keeps its caret and scrolling, and the other view stays usable when one closes; the divider and Grow and Shrink Group resize the groups; Close Group, closing a group's last tab and Reset Layout leave one group with every document open",
+    proves: "a tab's context menu, the Window menu and their shortcuts split the editor area right and down; files open in the group with the focus from Files and Problems; a click or a shortcut moves the focus, and typing, Go to Line, Find, Files and diagnostics follow it; one unsaved file shown twice shares its text, save state and undo, while each view keeps its caret and scrolling, and the other view stays usable when one closes; the divider and Grow and Shrink Group resize the groups; Close Group, closing a group's last tab and Reset Layout leave one group with every document open",
     start: HeadlessStart::EditorGroups,
     steps: editor_groups,
 };
@@ -307,7 +307,7 @@ fn covered_tab_keeps_its_place(ui: &mut Ui<'_>) -> Outcome {
     ui.checkpoint("covered-tabs-keep-their-places")
 }
 
-/// The divider and the View menu size the groups; the keyboard, the View
+/// The divider and the Window menu size the groups; the keyboard, the Window
 /// menu and the tab's context menu close them and split again; Reset Layout
 /// leaves one group.
 fn arrange_groups_in_the_window(ui: &mut Ui<'_>) -> Outcome {
@@ -323,11 +323,11 @@ fn arrange_groups_in_the_window(ui: &mut Ui<'_>) -> Outcome {
     )?;
     click_tab(ui, FIRST, MAIN)?;
     expect_focus(ui, FIRST)?;
-    choose(ui, "view", "grow-group")?;
+    choose(ui, "window", "grow-group")?;
     ui.expect_extent("doc.group", false, wider.width + 0.1 * area)?;
-    choose(ui, "view", "shrink-group")?;
+    choose(ui, "window", "shrink-group")?;
     ui.expect_extent("doc.group", false, wider.width)?;
-    choose(ui, "view", "focus-other-group")?;
+    choose(ui, "window", "focus-other-group")?;
     expect_focus(ui, SECOND)?;
     ui.checkpoint("groups-resized")?;
 
@@ -363,7 +363,7 @@ fn arrange_groups_in_the_window(ui: &mut Ui<'_>) -> Outcome {
     expect_front(ui, SECOND, NOTES)?;
     expect_focus(ui, SECOND)?;
     ui.checkpoint("split-down")?;
-    choose(ui, "view", "close-group")?;
+    choose(ui, "window", "close-group")?;
     ui.expect_absent("doc2.group")?;
 
     ui.press("ctrl-alt-shift-v")?;
@@ -377,7 +377,7 @@ fn arrange_groups_in_the_window(ui: &mut Ui<'_>) -> Outcome {
     expect_axis(ui, false)?;
     expect_front(ui, SECOND, MAIN)?;
     // Splitting again turns the groups and gives the first one the focus.
-    choose(ui, "view", "split-right")?;
+    choose(ui, "window", "split-right")?;
     expect_axis(ui, true)?;
     expect_focus(ui, FIRST)?;
 
@@ -388,7 +388,7 @@ fn arrange_groups_in_the_window(ui: &mut Ui<'_>) -> Outcome {
     expect_front(ui, FIRST, MAIN)?;
     tab(ui, FIRST, NOTES)?;
 
-    choose(ui, "view", "split-down")?;
+    choose(ui, "window", "split-down")?;
     expect_axis(ui, false)?;
     ui.press("ctrl-0")?;
     ui.expect_absent("doc2.group")?;
@@ -403,13 +403,13 @@ fn second_api_tab() -> String {
 }
 
 /// Shows the API log below the authentication log, makes the lower group
-/// larger from the View menu and gives the upper group the focus with the
+/// larger from the Window menu and gives the upper group the focus with the
 /// authentication log in front.
 pub fn arrange_groups(ui: &mut Ui<'_>) -> Outcome {
     choose_for_tab(ui, TAB_API, "split-down", "view.split-down")?;
     ui.expect_selected(&second_api_tab(), true)?;
     expect_axis(ui, false)?;
-    choose(ui, "view", "grow-group")?;
+    choose(ui, "window", "grow-group")?;
     ui.click(TAB_AUTH)?;
     ui.expect_selected(TAB_AUTH, true)?;
     ui.expect_selected("doc.group", true)?;

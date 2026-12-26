@@ -141,7 +141,7 @@ fn contribute_commands(
     cx.command_keywords(&show, &["notes", "remarks"])?;
     cx.key_binding("ctrl-alt-shift-c", show.clone(), None)?;
     let view = MenuId::literal(MENU_VIEW);
-    cx.menu_item(view, "comments", "Comments", show, None, 401)?;
+    cx.menu_item(view, "comments", "Comments", show, None, 101)?;
     let add = CommandId::literal(COMMAND_ADD);
     let can_add = Rc::clone(comments);
     cx.register_command(

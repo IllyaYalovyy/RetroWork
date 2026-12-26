@@ -397,7 +397,7 @@ pub(super) fn contribute(
         "Problems",
         show,
         None,
-        403,
+        103,
     )?;
 
     type Run = fn(&ProjectWorkspace, &mut CommandContext<'_>);

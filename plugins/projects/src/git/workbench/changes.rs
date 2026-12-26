@@ -300,7 +300,7 @@ impl Git {
         cx.menu_item(
             MenuId::literal(MENU_GIT),
             "git-changes",
-            "Git Changes",
+            "Changes",
             command.clone(),
             None,
             3,

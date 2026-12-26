@@ -607,7 +607,7 @@ A front end:
   scroll position and its context there. A dock without tabs is not drawn. A view that is empty until the user asks for
   something is registered as shown on demand
   (`ActivationContext::view_on_demand`): it gets its tab when something shows it
-  and keeps it until the user or its module closes it. View > Panel lists every
+  and keeps it until the user or its module closes it. Window > Panel lists every
   view. A module adds
   buttons to the front view of a
   dock with `ActivationContext::view_action`; they stand beside its tabs, show

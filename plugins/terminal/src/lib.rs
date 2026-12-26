@@ -138,7 +138,7 @@ fn contribute_commands(
     cx.command(show.clone(), "Terminal", handler(Terminals::toggle))?;
     cx.command_keywords(&show, &["shell", "console", "command line"])?;
     cx.key_binding("ctrl-`", show.clone(), None)?;
-    cx.menu_item(menu(), "terminal", "Terminal", show, None, 406)?;
+    cx.menu_item(menu(), "terminal", "Terminal", show, None, 106)?;
 
     let new = CommandId::literal(COMMAND_NEW);
     cx.command(new.clone(), "New Terminal", handler(Terminals::open))?;

@@ -68,7 +68,7 @@ impl Git {
         cx.menu_item(
             MenuId::literal(MENU_GIT),
             "git-blame",
-            "Git Blame",
+            "Blame",
             show.clone(),
             None,
             4,
