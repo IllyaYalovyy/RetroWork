@@ -12,9 +12,11 @@ use retrowork_platform::{
 use crate::{
     VIEW_SUGGESTIONS,
     code::Kind,
+    known::Known,
     needs::{self, Needs, Proposals},
     overlooked,
     remarks::{self, Open, Outcome, Remarks},
+    reuse::{self, Function, Reuse},
 };
 
 /// What the links of the pane begin with. The others are those of a model, to
@@ -24,27 +26,34 @@ const ASK_AGAIN: &str = "ask-again";
 const CHECK: &str = "check";
 const GO_ON: &str = "go-on";
 const CRITICAL: &str = "critical";
+const WRITE_ANYWAY: &str = "write-anyway";
 /// These have the number of a remark behind them.
 const GO: &str = "go/";
 const COMMENT: &str = "comment/";
 const DISMISS: &str = "dismiss/";
+/// This one has the number of a function of the project behind it.
+const KNOWN: &str = "known/";
 
 /// Sets off a part of the text from what is above it.
 const RULE: &str = "\n---\n";
 
 const LACKS: &str = "\
 This pane tells what the code at the caret still lacks: the fields of a value, the arms of a \
-`match`, and the items of an `impl`.";
+`match`, and the items of an `impl`. While you begin a function, it lists similar ones of the \
+project.";
 const ABOUT_MODELS: &str = "\
-A model can also tell what you may have overlooked in a function that you changed, and propose \
-fields and values for structs. It gets such a function when you leave it while this pane is open, \
-and such a struct when you pause in it, each with the code around it up to 12 KB. Before it calls \
-a mistake critical, it may read other files of the project.";
+A model can also tell whether a function that you begin is there already, in the project or in \
+Rust, and what you may have overlooked in one that you changed. It proposes fields and values for \
+structs. For that it gets the signature of a new function with up to 20 similar ones, a function \
+that you changed when you leave it while this pane is open, and a struct when you pause in it, \
+with the code around it up to 12 KB. Before it calls a mistake critical, it may read other files \
+of the project.";
 
 /// Shows the suggestions and the remarks, and carries out what the user asks for
 /// there.
 pub(crate) struct Pane {
     pub(crate) needs: Rc<Needs>,
+    pub(crate) reuse: Rc<Reuse>,
     pub(crate) remarks: Rc<Remarks>,
     pub(crate) assistant: Rc<Assistant>,
     pub(crate) comments: Rc<Comments>,
@@ -92,6 +101,57 @@ fn state_of(shown: &remarks::Shown) -> Option<String> {
     }
 }
 
+/// The function with this `number` among those of the project that are shown,
+/// as Markdown.
+fn known(function: &Known, number: usize) -> String {
+    let Known { path, row, head } = function;
+    let title = code(&format!("{}{}", head.name, head.signature));
+    let file = path.file_name().unwrap_or_default().to_string_lossy();
+    let place = link(&title, &format!("{KNOWN}{number}"));
+    format!("{place} in {}:{}\n", markdown_text(&file), row + 1)
+}
+
+/// What there is already of a function that the user begins, as Markdown. The
+/// model `by` told what does the same.
+fn reuse(shown: &reuse::Shown, by: &str) -> String {
+    let mut text = String::new();
+    let mut number = 0;
+    let mut heading = "";
+    for same in &shown.same {
+        let (owner, function) = match &same.function {
+            Function::Project(function) => {
+                number += 1;
+                ("The project", known(function, number - 1))
+            }
+            Function::Rust(path) => {
+                let page = format!("https://doc.rust-lang.org/std/?search={path}");
+                ("Rust", format!("[{}]({page})\n", code(path)))
+            }
+        };
+        if heading != owner {
+            text += &format!("\n**{owner} has this already**, says {by}\n");
+            heading = owner;
+        }
+        text += &format!("\n{function}\n{}\n", markdown_text(same.how.trim()));
+    }
+    if !shown.same.is_empty() {
+        text += &format!("\n{}\n", link("Write it anyway", WRITE_ANYWAY));
+    }
+    if !shown.alike.is_empty() {
+        text += "\n**Similar in the project**\n";
+    }
+    for (number, function) in shown.alike.iter().enumerate() {
+        text += &format!("\n{}", known(function, number));
+        if !function.head.docs.is_empty() {
+            text += &format!("\n{}\n", markdown_text(&function.head.docs));
+        }
+    }
+    if let Some(problem) = &shown.problem {
+        text += &format!("\n{}\n", markdown_text(problem));
+    }
+    text
+}
+
 /// A remark with what can be done about it, as Markdown.
 fn remark(open: &Open) -> String {
     let (name, file, line) = open.place();
@@ -133,18 +193,22 @@ impl Pane {
         }
     }
 
-    /// What to say about the model and what it says, as Markdown.
-    fn about_model(&self, needs: Option<&needs::Shown>, remarks: &remarks::Shown) -> String {
-        let is_listed = needs.is_some_and(|needs| !needs.listed.is_empty());
+    /// What to say about the model and what it says, as Markdown. `is_begun` tells
+    /// whether there is something about a new function above it.
+    fn about_model(
+        &self,
+        needs: Option<&needs::Shown>,
+        is_begun: bool,
+        remarks: &remarks::Shown,
+    ) -> String {
+        let is_listed = is_begun || needs.is_some_and(|needs| !needs.listed.is_empty());
         let proposals = needs.and_then(|needs| needs.proposals.as_ref());
         if remarks.by.is_none() {
             let offer = Assistant::offer();
             return match needs {
-                None => format!("{LACKS}\n\n{ABOUT_MODELS}\n\n{offer}\n"),
-                Some(needs) if matches!(needs.code.kind, Kind::Definition { .. }) => {
-                    format!("\n{ABOUT_MODELS}\n\n{offer}\n")
-                }
-                Some(_) => String::new(),
+                None if !is_begun => format!("{LACKS}\n\n{ABOUT_MODELS}\n\n{offer}\n"),
+                Some(needs) if !matches!(needs.code.kind, Kind::Definition { .. }) => String::new(),
+                _ => format!("{RULE}\n{ABOUT_MODELS}\n\n{offer}\n"),
             };
         }
         let mut text = String::new();
@@ -194,10 +258,10 @@ impl Pane {
         if matches!(proposals, Some(Proposals::Known | Proposals::Failed(_))) {
             parts.push(link("Propose others", ASK_AGAIN));
         }
-        let (fields, functions) = (self.needs.spent(), self.remarks.spent());
-        let questions = fields.0 + functions.0;
+        let asked = [self.needs.spent(), self.reuse.spent(), self.remarks.spent()];
+        let questions = asked.iter().map(|(count, _)| count).sum::<usize>();
         if questions > 0 {
-            let spent = fields.1 + functions.1;
+            let spent: f64 = asked.iter().map(|(_, spent)| spent).sum();
             let worth = (spent > 0.).then(|| format!(", worth ${spent:.3}"));
             let questions = counted(questions, "question");
             parts.push(format!("{questions} so far{}", worth.unwrap_or_default()));
@@ -217,7 +281,10 @@ impl Pane {
             return self.comments.follow_link(link, cx.shell);
         };
         let number = |prefix| action.strip_prefix(prefix)?.parse::<u64>().ok();
-        let done = if let Some(number) = number(GO) {
+        let done = if let Some(number) = number(KNOWN) {
+            self.reuse.go_to(number as usize, cx.shell);
+            Ok(())
+        } else if let Some(number) = number(GO) {
             self.remarks.go_to(number, cx.shell);
             Ok(())
         } else if let Some(number) = number(COMMENT) {
@@ -229,6 +296,10 @@ impl Pane {
             match action {
                 CRITICAL => self.remarks.switch_critical(cx.shell),
                 CHECK => self.remarks.check_here(cx.shell),
+                WRITE_ANYWAY => {
+                    self.reuse.dismiss();
+                    Ok(())
+                }
                 ASK_AGAIN => {
                     self.needs.ask_again();
                     Ok(())
@@ -249,7 +320,9 @@ impl ViewProvider for Pane {
         let needs = self.needs.shown();
         let remarks = self.remarks.shown();
         let by = self.needs.signature();
-        let about = self.about_model(needs.as_ref(), &remarks);
+        let begun = reuse(&self.reuse.shown(), by.as_deref().unwrap_or_default());
+        let about = self.about_model(needs.as_ref(), !begun.is_empty(), &remarks);
+        let about = begun + &about;
         let summary = needs.as_ref().map(|needs| summary(needs, by.as_deref()));
         let listed = needs.filter(|needs| !needs.listed.is_empty());
         let Some((needs, summary)) = listed.zip(summary.clone()) else {

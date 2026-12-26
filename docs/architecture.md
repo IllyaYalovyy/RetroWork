@@ -1532,7 +1532,7 @@ it puts anything from a file into a question.
 
 ## Suggestions while writing
 
-`plugins/suggestions` has two parts with one pane.
+`plugins/suggestions` has three parts with one pane.
 
 **What is missing.** `needs.rs` follows the caret while the pane is on screen.
 When the caret rests, it parses the file and looks for the innermost code around
@@ -1552,6 +1552,18 @@ known by its file, name and documentation, and a value by its place. The answers
 are kept for the session. What is no Rust is dropped. A field goes into the text
 as one edit that Undo takes back, and `DocumentSession::replace_selecting` lets
 the editor select its value.
+
+**What is there already.** A function is new if it had no body when the user came to
+its file. While the caret is in one, `reuse.rs` has a thread look for functions of
+the project that are like it. `known.rs` reads the Rust files for that, without
+tests, hidden files and what Git ignores, and after the first time only those that
+changed. Open files count as they are in the editor. Two functions are alike if the
+same words are in their names, types and documentation, and a word counts the more
+the fewer functions have it. Without a model, up to three are shown that are much
+alike. A model gets the 20 best once the signature stays as it is for a second and
+the body is open, and picks those that do the same, or names one of the standard
+library. It is asked again when the signature changes, at most three times for a
+function. What the body calls already is not shown.
 
 **What was overlooked.** `remarks.rs` knows each function of the open Rust files by
 its path in the file and by a digest of its words and signs, so a comment or

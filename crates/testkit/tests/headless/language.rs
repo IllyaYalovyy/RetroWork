@@ -339,6 +339,43 @@ fn the_missing_fields_of_a_value_are_added_with_a_key(cx: &mut TestAppContext) {
     .unwrap();
 }
 
+/// While a function is begun, the pane lists one of the project that is much like
+/// it, and a click leads there.
+#[gpui::test]
+fn a_function_like_the_new_one_is_a_click_away(cx: &mut TestAppContext) {
+    const TEXT: &str = "view.suggestions.list.text";
+    cx.background_executor.allow_parking();
+    let folder = tempfile::tempdir().unwrap();
+    let workspace = copy_rust_workspace(&folder.path().canonicalize().unwrap());
+    let modules = rust_modules()
+        .module(retrowork_assistant::AssistantModule)
+        .module(retrowork_comments::CommentsModule::default())
+        .module(retrowork_suggestions::SuggestionsModule);
+    let (mut platform, _) = open_rust_main(&workspace, modules);
+    let open = CommandId::literal(retrowork_projects::COMMAND_OPEN);
+    (platform.execute(&open, Some(&serde_json::json!({ "directory": workspace })))).unwrap();
+    let mut driver = Headless::launch(cx, platform);
+    let mut ui = Ui::new(&mut driver);
+    ui.click("doc.source").unwrap();
+    ui.press("ctrl-alt-i").unwrap();
+    ui.press("ctrl-end").unwrap();
+    ui.type_text("fn polite_greeting(name: &str) -> String {")
+        .unwrap();
+    ui.allowing(Duration::from_secs(60), |ui| {
+        ui.expect_text_contains(TEXT, "Similar in the project")
+    })
+    .unwrap();
+    ui.expect_text_contains(TEXT, "greeting(name: &str) -> String")
+        .unwrap();
+    ui.expect_focused("doc.source").unwrap();
+
+    // The function is in the paragraph below the heading.
+    let text = ui.visible(TEXT).unwrap().bounds;
+    ui.click_at(text.x + 30., text.y + 45.).unwrap();
+    ui.expect_text_contains("doc.source", "pub fn greeting(name: &str)")
+        .unwrap();
+}
+
 /// One call is changed by hand. The rule that comes from it changes all others,
 /// once they were shown.
 #[gpui::test]

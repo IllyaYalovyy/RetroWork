@@ -22,6 +22,7 @@ use serde_json::Value;
 use crate::{
     VIEW_SUGGESTIONS,
     alarm::Alarm,
+    caret::{Caret, Place},
     code::{Addition, Code, Kind, Part, lines_around},
     edited,
     facts::{self, Missing},
@@ -40,14 +41,6 @@ pub(crate) const LATE: &str = "There was no answer in three minutes";
 const AGAIN: Duration = Duration::from_secs(1);
 /// The most structs whose answers are kept.
 const MAX_ANSWERS: usize = 100;
-
-/// Which text has the caret where.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Place {
-    document: DocumentId,
-    revision: u64,
-    offset: usize,
-}
 
 /// Code around the caret that can lack something.
 struct Subject {
@@ -97,8 +90,7 @@ struct Asked {
 
 #[derive(Default)]
 struct State {
-    /// Where the caret is, and since when.
-    place: Option<(Place, Instant)>,
+    caret: Caret,
     /// The place around which the code was looked at.
     seen: Option<Place>,
     /// What is around it, the innermost first.
@@ -645,21 +637,9 @@ impl DocumentObserver for Needs {
             };
             return;
         };
-        let Some(selection) = session.selection() else {
-            // The editor takes in a new text and then tells where the caret is.
-            state.place = None;
+        let Some((place, rested)) = state.caret.follow(document, &session) else {
             return;
         };
-        let place = Place {
-            document,
-            revision: session.revision(),
-            offset: selection.end,
-        };
-        let since = (state.place)
-            .filter(|(known, _)| *known == place)
-            .map_or_else(Instant::now, |(_, since)| since);
-        state.place = Some((place, since));
-        let rested = since.elapsed();
         if state.seen != Some(place) {
             if rested < REST {
                 return self.alarm.set(REST - rested);

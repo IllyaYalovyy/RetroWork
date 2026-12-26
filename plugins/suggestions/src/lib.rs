@@ -16,6 +16,12 @@
 //! values that fit the code for the fields of a value. It is asked once for
 //! each struct, when the user pauses.
 //!
+//! # What is there already
+//!
+//! While the user begins a function, the pane lists those of the project that
+//! are most like it. A model tells whether one of them does the same, or one of
+//! the standard library.
+//!
 //! # What was overlooked
 //!
 //! The model also reads each function that the user changed, once they have left
@@ -28,14 +34,17 @@
 //! why such a remark is wrong before anybody gets to see it.
 
 mod alarm;
+mod caret;
 mod code;
 mod facts;
 mod fields;
 mod functions;
+mod known;
 mod needs;
 mod overlooked;
 mod pane;
 mod remarks;
+mod reuse;
 
 use std::{path::Path, rc::Rc};
 
@@ -54,6 +63,7 @@ use semver::Version;
 use needs::Needs;
 use pane::Pane;
 use remarks::{Remarks, Services};
+use reuse::Reuse;
 
 /// Module id.
 pub const MODULE_ID: &str = "retrowork.suggestions";
@@ -112,6 +122,11 @@ impl Module for SuggestionsModule {
             servers,
             cx.inbox(),
         );
+        let reuse = Rc::new(Reuse::new(
+            Rc::clone(&assistant),
+            Rc::clone(&workspace),
+            cx.inbox(),
+        ));
         let services = Services {
             assistant: Rc::clone(&assistant),
             comments: Rc::clone(&comments),
@@ -120,11 +135,14 @@ impl Module for SuggestionsModule {
         };
         let remarks = Rc::new(Remarks::new(services, critical, cx.inbox()));
         cx.provide(Rc::clone(&needs))?;
+        cx.provide(Rc::clone(&reuse))?;
         cx.provide(Rc::clone(&remarks))?;
         cx.observe_documents(needs.clone());
+        cx.observe_documents(reuse.clone());
         cx.observe_documents(remarks.clone());
         let pane = Rc::new(Pane {
             needs,
+            reuse,
             remarks: Rc::clone(&remarks),
             assistant,
             comments,

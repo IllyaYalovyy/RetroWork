@@ -7703,6 +7703,8 @@ dependencies = [
 name = "retrowork-suggestions"
 version = "0.8.7"
 dependencies = [
+ "heck 0.5.0",
+ "ignore",
  "lsp-types",
  "ra_ap_syntax",
  "retrowork-assistant",

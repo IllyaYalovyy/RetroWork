@@ -1223,6 +1223,10 @@ All this comes from rust-analyzer. `Ctrl+Alt+I` adds the selected entry and
 selects the next one in the list. A new value is selected in the text, so typing
 replaces it. A double click on an entry or Enter does the same.
 
+While you begin a function, the pane also lists functions of the project whose
+names, types and documentation are much like those of the new one. Click one to go
+there.
+
 A model can do more, once you [choose an assistant](#choose-an-assistant) in the
 pane:
 
@@ -1232,13 +1236,17 @@ pane:
   place to go there, choose **Make it a comment** to keep it with the lines, or
   dismiss it. Most functions get none. This works while the pane is on screen, and
   only for what you typed. Code > Have Assistant Check Function asks at any time.
+- When you have written the signature of a new function, it tells whether the
+  project or the standard library has such a function already, and how that one
+  fits. **Write it anyway** puts the answer away.
 - It proposes fields for a new struct from its name, its documentation and the
   code around it, and values that fit this code.
 
 Each question sends the function or the struct to the assistant, with the code
-around it up to 12 KB. With Claude, one about a function is worth about 2 cents at
-the public prices, and one about a struct a tenth of a cent. The pane shows how
-many questions there were and what they are worth.
+around it up to 12 KB, or the signature of a new function with those of the 20
+functions that are most like it. With Claude, one about a function that you changed
+is worth about 2 cents at the public prices, and any other a tenth of a cent. The
+pane shows how many questions there were and what they are worth.
 
 Before the model calls a mistake critical, it has to try to refute that in a second
 look, for which it may read the project. With Code > Let Assistant Comment on

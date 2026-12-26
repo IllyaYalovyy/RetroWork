@@ -161,7 +161,10 @@ to closed files, but the marks of such a file are right when it is opened.
   use although the struct does not define them. The same key adds one after the
   other. The pane is on screen only when the user opened it and never takes the
   keyboard. It knows Rust only, and has nothing to say in the rules of a macro.
-- With an assistant, the pane also proposes fields and values, and tells what the
+- While a function is begun, the pane lists functions of the project that are much
+  like it. Only a model can tell whether one of them does the same.
+- With an assistant, the pane also proposes fields and values, tells whether the
+  project or the standard library has a new function already, and tells what the
   user may have overlooked in a function that they changed and left. It sends these
   structs and functions unasked, but only while it is on screen. The user can also
   let the assistant comment on critical mistakes by itself, and then changed

@@ -54,23 +54,35 @@ pub(crate) fn functions(text: &str) -> (Vec<Function>, bool) {
         .map(|error| error.range().start().into()..error.range().end().into())
         .collect();
     let mut functions = Vec::new();
+    each(&parse.tree(), |function, key, is_test| {
+        functions.extend(read(function, key, is_test, &errors));
+    });
+    (functions, errors.is_empty())
+}
+
+/// Calls `visit` with each function in `tree` that has a name, from the first to
+/// the last, and with whether it is or serves a test. Those inside of others are
+/// left out.
+pub(crate) fn each(tree: &SourceFile, mut visit: impl FnMut(&ast::Fn, Key, bool)) {
     let mut same: HashMap<String, usize> = HashMap::new();
     // What is around the node, with whether it is only for tests.
     let mut around: Vec<(String, bool)> = Vec::new();
-    let tree = parse.tree();
     let mut nodes = tree.syntax().preorder();
     while let Some(event) = nodes.next() {
         match event {
             WalkEvent::Enter(node) => {
                 if let Some(function) = ast::Fn::cast(node.clone()) {
                     nodes.skip_subtree();
+                    let Some(name) = function.name() else {
+                        continue;
+                    };
+                    let names = around.iter().map(|(name, _)| format!("{name}::"));
+                    let path = names.collect::<String>() + name.text();
+                    let count = same.entry(path.clone()).or_default();
+                    let key = Key(path, *count);
+                    *count += 1;
                     let in_tests = around.iter().any(|(_, is_test)| *is_test);
-                    if let Some(found) = read(&function, &around, &errors, in_tests) {
-                        let count = same.entry(found.key.0.clone()).or_default();
-                        let key = Key(found.key.0, *count);
-                        *count += 1;
-                        functions.push(Function { key, ..found });
-                    }
+                    visit(&function, key, in_tests || is_test(&function));
                 } else if let Some(name) = container(&node) {
                     around.push(name);
                 } else if ast::Item::can_cast(node.kind()) && !is_block(&node) {
@@ -84,7 +96,6 @@ pub(crate) fn functions(text: &str) -> (Vec<Function>, bool) {
             }
         }
     }
-    (functions, errors.is_empty())
 }
 
 /// The name of an item that has functions, and whether it is only for tests.
@@ -108,29 +119,22 @@ fn is_block(node: &SyntaxNode) -> bool {
     matches!(node.kind(), SyntaxKind::CONST | SyntaxKind::STATIC)
 }
 
-fn read(
-    function: &ast::Fn,
-    around: &[(String, bool)],
-    errors: &[Range<usize>],
-    in_tests: bool,
-) -> Option<Function> {
+fn read(function: &ast::Fn, key: Key, is_test: bool, errors: &[Range<usize>]) -> Option<Function> {
     let body = function.body()?;
     let name = function.name()?;
     let start = name.syntax().text_range().start().into();
     let name = name.text().to_string();
     let range = function.syntax().text_range();
     let range: Range<usize> = range.start().into()..range.end().into();
-    let mut path: Vec<&str> = around.iter().map(|(name, _)| name.as_str()).collect();
-    path.push(&name);
     let is_unfinished = errors
         .iter()
         .any(|error| error.start <= range.end && range.start <= error.end)
         || body.syntax().descendants().any(|node| is_todo(&node));
     Some(Function {
-        key: Key(path.join("::"), 0),
+        key,
         digest: digest(function.syntax()),
         size: words(body.syntax()).count(),
-        is_test: in_tests || is_test(function),
+        is_test,
         is_unfinished,
         name,
         range,

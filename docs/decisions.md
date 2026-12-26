@@ -1779,6 +1779,21 @@ from.
 documentation and usual values are facts that rust-analyzer has at hand within
 20 milliseconds. They come first and need no choice in the settings.
 
+**How a function that is there already is found.** By the words in names, types and
+documentation, weighted by how rare they are. This was tried with 72 functions of
+three public projects, for which a model wrote the signature that it would give them
+from a description alone. The right one was among the first three in three of four
+cases and among the first twenty in more than nine of ten. Synonyms and word stems
+did not make that better, and with names alone it was found half as often. No library
+was found that weighs names, types and documentation differently, and the reckoning
+takes some thirty lines.
+
+A score cannot tell a function that does the same from one that does something
+related, so the pane only calls them similar. The smallest model can: it named all of
+14 functions that the standard library has under another name, and none for ten that
+have no counterpart there. What it chose from the project did the same in nearly all
+cases. An answer costs less than a tenth of a cent and takes about four seconds.
+
 **Who reads the functions that the user changes.** The larger model. It named all
 of six made-up critical mistakes and 8 of 10 real mistakes that open-source
 projects had fixed, in 2 to 13 seconds and for up to three cents a function.
@@ -1801,15 +1816,15 @@ sent, not even as a part of the changes in a review, unless the user lists its
 path. The setting takes no patterns, because a pattern can open more than the user
 thinks of.
 
-**Libraries.** `grep-searcher`, `grep-regex` and `ignore` find lines and files
-for a model, as they do in Search. `ra_ap_syntax`, which the Rust module uses
-already, finds the code at the caret and the functions of a file, and rejects
-proposals that are not Rust. `ignore` also lists the files of a project for a
-review, and Nucleo finds the ones that the user types, as in Find File. The file
-types that `ignore` knows are not used to tell code from other files: they
-include files with secrets, such as `.env` among the shell scripts. A fixed list
-of endings decides instead, and other files are only sent if the user chooses
-them one by one.
+**Libraries.** `grep-searcher`, `grep-regex` and `ignore` find lines and files for
+a model, as they do in Search. `heck` takes names apart into words.
+`ra_ap_syntax`, which the Rust module uses already, finds the code at the caret
+and the functions of a file, and rejects proposals that are not Rust. `ignore`
+also lists the files of a project for a review, and Nucleo finds the ones that the
+user types, as in Find File. The file types that `ignore` knows are not used to
+tell code from other files: they include files with secrets, such as `.env` among
+the shell scripts. A fixed list of endings decides instead, and other files are
+only sent if the user chooses them one by one.
 
 ## Trials
 

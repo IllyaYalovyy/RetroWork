@@ -19,14 +19,15 @@ use retrowork_platform::{
     markdown_text,
     test_support::write_script,
 };
-use retrowork_projects::ProjectsModule;
+use retrowork_projects::{ProjectWorkspace, ProjectsModule};
 use retrowork_suggestions::{
     COMMAND_CHECK, COMMAND_CRITICAL, COMMAND_INSERT, COMMAND_SHOW, SuggestionsModule,
     VIEW_SUGGESTIONS,
 };
 
 /// Counts the programs and the questions, and answers with a file: `checked`
-/// about a claim, `remarks` about a function, and `answer` about a struct.
+/// about a claim, `remarks` about a function, `same` about a new one, and `answer`
+/// about a struct.
 const PROPOSE: &str = r#"
 echo >> started
 read -r question
@@ -34,6 +35,7 @@ echo "$question" >> questions
 case "$question" in
   *"The claim is about"*) cat checked ;;
   *"The function is"*) cat remarks ;;
+  *"The new function"*) cat same ;;
   *) cat answer ;;
 esac
 "#;
@@ -61,6 +63,27 @@ impl Fixture {
             .module(ProjectsModule::default())
             .module(LanguageServerModule);
         Self::with(plain, provider, text)
+    }
+
+    /// Opens a Rust file in a project.
+    fn in_project(provider: &str, text: &str) -> Self {
+        let modules = Platform::builder()
+            .module(EditorModule)
+            .module(ProjectsModule::default())
+            .module(retrowork_cargo::CargoModule)
+            .module(LanguageServerModule);
+        let mut fixture = Self::with(modules, provider, text);
+        let open = CommandId::literal(retrowork_projects::COMMAND_OPEN);
+        let folder = serde_json::json!({ "directory": fixture.folder.path() });
+        fixture.platform.execute(&open, Some(&folder)).unwrap();
+        fixture.settle("Cargo tells about the project", |fixture| {
+            let workspace = fixture.platform.services().get::<ProjectWorkspace>();
+            workspace
+                .unwrap()
+                .root_of(&fixture.path("order.rs"))
+                .is_some()
+        });
+        fixture
     }
 
     /// Opens a Rust file in a package that rust-analyzer reads.
@@ -117,12 +140,14 @@ impl Fixture {
             path.to_str().unwrap(),
         );
         self.platform.flush_requests().unwrap();
-        self.settle("the file is open", |fixture| {
-            let document = fixture.platform.shell().active_document();
-            document
-                .and_then(|document| document.provider.session())
-                .is_some_and(|session| session.path() == path)
-        });
+        self.settle("the file is open", |fixture| fixture.is_in_front(name));
+    }
+
+    /// Whether the file with this name is in front and was read.
+    fn is_in_front(&self, name: &str) -> bool {
+        let document = self.platform.shell().active_document();
+        (document.and_then(|document| document.provider.session()))
+            .is_some_and(|session| session.path() == self.path(name))
     }
 
     fn path(&self, name: &str) -> PathBuf {
@@ -164,6 +189,13 @@ impl Fixture {
         fs::write(self.path(file), format!("{outcome}\n")).unwrap();
     }
 
+    /// Adds `time.rs`, and other functions that make its words rare.
+    fn write_functions(&self) {
+        fs::write(self.path("time.rs"), TIME).unwrap();
+        let others: String = (0..20).map(|n| format!("fn f{n}() {{}}\n")).collect();
+        fs::write(self.path("others.rs"), others).unwrap();
+    }
+
     /// Types `new` in the place of the first `old`, with the caret behind it.
     fn retype(&mut self, old: &str, new: &str) {
         let text = self.text().replacen(old, new, 1);
@@ -203,6 +235,15 @@ impl Fixture {
         let start = text.find(&format!("[{title}](")).unwrap() + title.len() + 3;
         let link = text[start..].split(')').next().unwrap().to_owned();
         self.event(ViewEvent::OpenLink(link)).unwrap();
+    }
+
+    /// The place that the editor in front is told to show.
+    fn shown_place(&self) -> Option<TextPoint> {
+        let document = self.platform.shell().active_document().unwrap().id;
+        let Some(ViewContent::Source(model)) = self.platform.document_content(document) else {
+            panic!("a source is in front");
+        };
+        model.reveal.map(|reveal| reveal.point)
     }
 
     /// The comments on the file: the line, whether it is critical, and the text.
@@ -626,11 +667,7 @@ fn a_changed_function_is_read_once_the_caret_has_left_it() {
     });
     fixture.follow("`total` in order\\.rs:6");
     fixture.platform.flush_requests().unwrap();
-    let document = fixture.platform.shell().active_document().unwrap().id;
-    let Some(ViewContent::Source(model)) = fixture.platform.document_content(document) else {
-        panic!("a source")
-    };
-    assert_eq!(model.reveal.unwrap().point, TextPoint::new(6, 1));
+    assert_eq!(fixture.shown_place(), Some(TextPoint::new(6, 1)));
     let pane = ViewId::literal(VIEW_SUGGESTIONS);
     fixture.platform.shell_mut().close_view_tab(&pane);
     fixture.retype("let mut sum = 1;", "\n    let mut sum = 1;");
@@ -657,6 +694,166 @@ fn a_changed_function_is_read_once_the_caret_has_left_it() {
         question.ends_with("Do not repeat them:\n- It can `overflow`.\n"),
         "{question}"
     );
+}
+
+/// Functions of a module that others can call.
+const TIME: &str = "\
+pub struct Duration;
+
+/// Reads a [duration](assistant:claude) such as `1h30m`.
+pub fn read_duration(text: &str) -> Option<Duration> {
+    None
+}
+
+pub fn wait(duration: Duration) {}
+";
+
+/// A new function without its body.
+const BEGUN: &str = "fn parse_duration(text: &str) -> Option<Duration> {\n}\n";
+
+#[test]
+fn similar_functions_are_listed_while_a_new_one_is_begun() {
+    let mut fixture = Fixture::in_project("none", "fn main() {\n    run();\n}\n\n// Here.\n");
+    fixture.write_functions();
+    fixture.execute(COMMAND_SHOW).unwrap();
+    fixture.go("run();");
+    fixture.wait(Duration::from_millis(400));
+    assert!(!fixture.pane().2.contains("Similar"));
+
+    fixture.retype("// Here.\n", BEGUN);
+    fixture.go("fn parse_duration");
+    fixture.settle("the project was searched", |fixture| {
+        fixture.pane().2.contains("Similar in the project")
+    });
+    let (_, _, text) = fixture.pane();
+    let title = "`read_duration(text: &str) -> Option<Duration>`";
+    assert!(text.contains(&format!("[{title}](")), "{text}");
+    assert!(text.contains(" in time\\.rs:4\n"), "{text}");
+    // Nothing in the documentation can be a link of the pane.
+    let docs = markdown_text("Reads a [duration](assistant:claude) such as `1h30m`.");
+    assert!(text.contains(&docs), "{text}");
+    assert!(!text.contains("wait"), "{text}");
+    // A model could tell more.
+    assert!(text.contains("[Use Claude]("), "{text}");
+
+    // What the new function calls is no news.
+    fixture.retype(
+        "Option<Duration> {\n}",
+        "Option<Duration> {\n    read_duration(text)\n}",
+    );
+    fixture.settle("the call is seen", |fixture| {
+        !fixture.pane().2.contains("Similar")
+    });
+    fixture.retype("{\n    read_duration(text)\n}", "{\n}");
+    fixture.go("fn parse_duration");
+    fixture.settle("the call is gone", |fixture| {
+        fixture.pane().2.contains("Similar")
+    });
+    fixture.follow(title);
+    fixture.platform.flush_requests().unwrap();
+    fixture.settle("the function is open", |fixture| {
+        fixture.is_in_front("time.rs")
+    });
+    assert_eq!(fixture.shown_place(), Some(TextPoint::new(4, 1)));
+    assert_eq!(fixture.questions(), Vec::<String>::new());
+}
+
+#[test]
+fn a_model_tells_which_function_does_the_same() {
+    let mut fixture = Fixture::in_project("claude", "// Here.\n");
+    fixture.write_functions();
+    let say = |fixture: &Fixture, project: &[(usize, &str)], rust: &[(&str, &str)]| {
+        let project = project
+            .iter()
+            .map(|(number, how)| serde_json::json!({ "number": number, "how": how }));
+        let rust = rust
+            .iter()
+            .map(|(path, how)| serde_json::json!({ "path": path, "how": how }));
+        let answer = serde_json::json!({
+            "project": project.collect::<Vec<_>>(),
+            "standard_library": rust.collect::<Vec<_>>(),
+        });
+        fixture.say("same", answer);
+    };
+    say(&fixture, &[(1, "It *reads* the same.")], &[]);
+    fixture.execute(COMMAND_SHOW).unwrap();
+    // Without a body, the signature is not finished.
+    fixture.retype(
+        "// Here.\n",
+        "/// How long it takes.\nfn parse_duration(text: &str) -> Option<Duration>",
+    );
+    fixture.settle("the project was searched", |fixture| {
+        fixture.pane().2.contains("Similar in the project")
+    });
+    fixture.wait(Duration::from_millis(1300));
+    fixture.retype("Option<Duration>", "Option<Duration> {\n}");
+    fixture.settle("the model answers", |fixture| {
+        fixture.pane().2.contains("has this already")
+    });
+    let questions = fixture.questions();
+    let [question] = &questions[..] else {
+        panic!("{questions:?}");
+    };
+    assert!(
+        question.contains("```rust\n/// How long it takes.\nfn parse_duration(text: &str) -> Option<Duration>\n```"),
+        "{question}"
+    );
+    assert!(
+        question.contains("\n1. fn read_duration(text: &str) -> Option<Duration> // Reads a [duration](assistant:claude) such as `1h30m`.\n"),
+        "{question}"
+    );
+    let (_, _, text) = fixture.pane();
+    assert!(
+        text.contains("**The project has this already**, says Claude (haiku)\n\n[`read_duration("),
+        "{text}"
+    );
+    let how = markdown_text("It *reads* the same.");
+    assert!(text.contains(&format!("\n\n{how}\n")), "{text}");
+    assert!(!text.contains("Similar"), "{text}");
+    assert!(text.contains("1 question so far, worth $0.001"), "{text}");
+
+    // The answer stays while the body is written, until it is not wanted.
+    fixture.retype("Option<Duration> {\n}", "Option<Duration> {\n    None\n}");
+    fixture.wait(Duration::from_millis(1300));
+    assert!(fixture.pane().2.contains("has this already"));
+    fixture.follow("Write it anyway");
+    assert!(!fixture.pane().2.contains("has this already"));
+
+    say(
+        &fixture,
+        &[],
+        &[("str::split_once", "It splits at the first one.")],
+    );
+    fixture.retype(
+        "/// How long",
+        "fn cut(text: &str, at: char) -> Option<(&str, &str)> {}\n\n/// How long",
+    );
+    fixture.go("Option<(&str, &str)> {");
+    fixture.settle("the model knows Rust", |fixture| {
+        let link = "**Rust has this already**, says Claude (haiku)\n\n\
+                    [`str::split_once`](https://doc.rust-lang.org/std/?search=str::split_once)\n\n\
+                    It splits at the first one\\.\n";
+        fixture.pane().2.contains(link)
+    });
+    fixture.wait(Duration::from_millis(1300));
+    assert_eq!(fixture.questions().len(), 2);
+
+    // Another signature is another question, but not for ever.
+    say(&fixture, &[], &[]);
+    for (count, ty) in [(3, "u8"), (4, "u16"), (4, "u32")] {
+        let before = fixture.text();
+        let start = before.find("at: ").unwrap() + 4;
+        let end = start + before[start..].find(')').unwrap();
+        let text = [&before[..start], ty, &before[end..]].concat();
+        fixture.session().edit(text.as_str().into());
+        fixture.go("Option<(&str, &str)> {");
+        if fixture.questions().len() < count {
+            fixture.settle("the model is asked again", |fixture| {
+                fixture.questions().len() == count
+            });
+        }
+        fixture.wait(Duration::from_millis(1300));
+    }
 }
 
 #[test]

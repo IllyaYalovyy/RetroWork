@@ -8,6 +8,8 @@ publish.workspace = true
 rust-version = "1.98"
 
 [dependencies]
+heck = "0.5"
+ignore = "0.4.34"
 lsp-types = { workspace = true }
 ra_ap_syntax = { workspace = true }
 retrowork-assistant = { workspace = true }
