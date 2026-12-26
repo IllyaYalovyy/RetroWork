@@ -4671,6 +4671,7 @@ fn project_nodes_and_test_results_offer_their_actions_in_context_menus() {
             pair("copy-relative-path", "projects.copy-relative-path"),
             pair("open-containing-folder", "projects.open-containing-folder"),
             pair("open-in-terminal", "projects.open-in-terminal"),
+            pair("file-history", "git.show-file-history"),
             pair("build", COMMAND_BUILD),
             pair("run", COMMAND_RUN),
             pair("test", COMMAND_TEST),
@@ -4690,6 +4691,7 @@ fn project_nodes_and_test_results_offer_their_actions_in_context_menus() {
             pair("copy-relative-path", "projects.copy-relative-path"),
             pair("open-containing-folder", "projects.open-containing-folder"),
             pair("open-in-terminal", "projects.open-in-terminal"),
+            pair("file-history", "git.show-file-history"),
         ]
     );
     assert_eq!(

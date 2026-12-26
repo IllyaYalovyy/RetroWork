@@ -536,7 +536,8 @@ fn active(platform: &Platform) -> (DocumentId, Option<DocumentSession>) {
 }
 
 /// Runs `command` at `cursor` until `found` holds, since rust-analyzer
-/// answers with nothing or refuses while it is still loading the workspace.
+/// answers with nothing or refuses while it is still loading the workspace or
+/// has too much to do.
 fn search(
     platform: &mut Platform,
     id: DocumentId,
@@ -544,8 +545,8 @@ fn search(
     cursor: TextPoint,
     found: impl Fn(&Platform) -> bool,
 ) {
-    let loading = RequestError::Loading("rust-analyzer".into()).to_string();
-    let completion_loading = format!("Complete: {loading}");
+    let later = [RequestError::Loading, RequestError::Busy]
+        .map(|error| error("rust-analyzer".into()).to_string());
     let completing = command == COMMAND_COMPLETE;
     let command = CommandId::new(command).unwrap();
     let servers = platform.services().get::<LanguageServers>().unwrap();
@@ -569,7 +570,7 @@ fn search(
                 });
             }
             Err(CommandError::Failed(reason))
-                if reason == loading || (completing && reason == completion_loading) =>
+                if later.iter().any(|later| reason.ends_with(later)) =>
             {
                 platform.wait(Duration::from_millis(20));
                 platform.pump();
