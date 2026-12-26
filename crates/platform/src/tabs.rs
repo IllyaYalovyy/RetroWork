@@ -1,12 +1,14 @@
-//! Going from tab to tab, closing several at once and opening a closed one again.
+//! Going from tab to tab, keeping some, closing several at once and opening a
+//! closed one again.
 
-use std::collections::VecDeque;
+use std::{collections::VecDeque, ffi::OsStr, path::Path};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::{
-    ActivationContext, ActivationError, CommandDefinition, CommandError, CommandId, Document,
-    DocumentId, DocumentKind, FocusTarget, MenuContext, MenuId, Shell,
+    ActivationContext, ActivationError, Choice, CommandContext, CommandDefinition, CommandError,
+    CommandId, Document, DocumentId, DocumentKind, EditorGroup, FocusTarget, MenuContext, MenuId,
+    Shell,
     core::{MENU_FILE, MENU_WINDOW},
 };
 
@@ -22,13 +24,20 @@ pub const COMMAND_LAST_USED: &str = "view.last-used-tab";
 /// Goes through the tabs in the order of their use the other way round
 /// (Ctrl+Shift+Tab).
 pub const COMMAND_LONGEST_UNUSED: &str = "view.longest-unused-tab";
+/// Brings the tab of the document named by `kind` and `resource` arguments to
+/// the front (Window > Go to Tab).
+pub const COMMAND_GO_TO: &str = "view.go-to-tab";
+/// Pins the current tab or lets it go (Window > Pin Tab). Pinned tabs are the
+/// first ones, and the commands that close several leave them open.
+pub const COMMAND_PIN: &str = "view.pin-tab";
 /// Moves the current tab one place to the right (Ctrl+Shift+Page Down).
 pub const COMMAND_MOVE_RIGHT: &str = "view.move-tab-right";
 /// Moves the current tab one place to the left (Ctrl+Shift+Page Up).
 pub const COMMAND_MOVE_LEFT: &str = "view.move-tab-left";
-/// Closes the tabs beside the current one (File > Close Others).
+/// Closes the tabs beside the current one that are not pinned (File > Close
+/// Others).
 pub const COMMAND_CLOSE_OTHERS: &str = "workbench.close-other-documents";
-/// Closes every tab of the group (File > Close All).
+/// Closes every tab of the group that is not pinned (File > Close All).
 pub const COMMAND_CLOSE_ALL: &str = "workbench.close-all-documents";
 /// Opens the tab again that was closed last (File > Reopen Closed Tab,
 /// Ctrl+Alt+Shift+T).
@@ -87,7 +96,76 @@ impl ClosedDocuments {
     }
 }
 
+/// How the tab of a document is named.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TabName {
+    /// The document of the tab.
+    pub document: DocumentId,
+    /// The title of the document, with a mark while it has unsaved edits.
+    pub title: String,
+    /// The folders that tell its file apart from another one of this title.
+    pub folder: Option<String>,
+}
+
+/// For each tab, given its title and file, the fewest last folders of its file
+/// that no other tab of the same title shares, such as `app/src`. `None` for
+/// a tab whose title is unique or that has no file.
+fn distinguishing_folders(tabs: &[(&str, Option<&Path>)]) -> Vec<Option<String>> {
+    fn folders(path: Option<&Path>) -> Vec<&OsStr> {
+        (path.and_then(Path::parent))
+            .map(|folder| folder.iter().rev().collect())
+            .unwrap_or_default()
+    }
+    tabs.iter()
+        .enumerate()
+        .map(|(index, &(title, path))| {
+            let own = folders(Some(path?));
+            let others: Vec<_> = (tabs.iter().enumerate())
+                .filter(|&(other, &(name, _))| other != index && name == title)
+                .map(|(_, &(_, path))| folders(path))
+                .collect();
+            if others.is_empty() {
+                return None;
+            }
+            let depth = (1..=own.len()).find(|&depth| {
+                others
+                    .iter()
+                    .all(|other| other.get(..depth) != Some(&own[..depth]))
+            })?;
+            let shown: Vec<_> = own[..depth]
+                .iter()
+                .rev()
+                .map(|part| part.to_string_lossy())
+                .collect();
+            Some(shown.join("/"))
+        })
+        .collect()
+}
+
 impl Shell {
+    /// How the tabs of `group` are named, in their order.
+    pub fn tab_names(&self, group: &EditorGroup) -> Vec<TabName> {
+        let documents: Vec<_> = (group.tabs().iter())
+            .filter_map(|id| self.document(*id))
+            .collect();
+        let folders = distinguishing_folders(
+            &(documents.iter())
+                .map(|document| (document.title.as_str(), document.backing_file()))
+                .collect::<Vec<_>>(),
+        );
+        (documents.into_iter().zip(folders))
+            .map(|(document, folder)| TabName {
+                document: document.id,
+                title: if document.provider.can_close().is_err() {
+                    format!("{} *", document.title)
+                } else {
+                    document.title.clone()
+                },
+                folder,
+            })
+            .collect()
+    }
+
     fn has_tab(&self, kind: &DocumentKind, resource: &str) -> bool {
         (self.find_document(kind, resource))
             .is_some_and(|index| !self.has_no_tab(self.documents()[index].id))
@@ -106,15 +184,23 @@ impl Shell {
         false
     }
 
-    /// Closes the tabs of the focused group except `kept` and those that have
-    /// unsaved edits or are busy.
+    /// The tabs of the focused group that are closed together: all but `kept`
+    /// and the pinned ones.
+    fn loose_tabs(&self, kept: Option<DocumentId>) -> Vec<DocumentId> {
+        let group = self.editor_groups().focused();
+        (group.tabs()[group.pinned_tabs().len()..].iter().copied())
+            .filter(|tab| Some(*tab) != kept)
+            .collect()
+    }
+
+    /// Closes the tabs of the focused group except `kept`, the pinned ones and
+    /// those that have unsaved edits or are busy.
     fn close_tabs(&mut self, kept: Option<DocumentId>) {
         let group = self.editor_groups().focused();
         let (id, front) = (group.id(), group.active());
         // The one in front goes last, so that the others stay behind it.
-        let (last, mut tabs): (Vec<_>, Vec<_>) = (group.tabs().iter().copied())
-            .filter(|tab| Some(*tab) != kept)
-            .partition(|tab| Some(*tab) == front);
+        let (last, mut tabs): (Vec<_>, Vec<_>) =
+            (self.loose_tabs(kept).into_iter()).partition(|tab| Some(*tab) == front);
         tabs.extend(last);
         let all = tabs.len();
         let closed = (tabs.into_iter())
@@ -133,8 +219,11 @@ impl Shell {
 /// Registers the commands of this module with their menu items and shortcuts.
 pub(crate) fn contribute(cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
     contribute_steps(cx)?;
+    contribute_choice(cx)?;
     contribute_closing(cx)?;
     for (command, words) in [
+        (COMMAND_GO_TO, &["switch", "list", "document"] as &[_]),
+        (COMMAND_PIN, &["keep", "unpin", "document"] as &[_]),
         (COMMAND_NEXT, &["right", "document"] as &[_]),
         (COMMAND_PREVIOUS, &["left", "document"] as &[_]),
         (COMMAND_LAST_USED, &["recent", "switch", "document"] as &[_]),
@@ -201,6 +290,76 @@ fn contribute_steps(cx: &mut ActivationContext<'_>) -> Result<(), ActivationErro
     Ok(())
 }
 
+/// The tabs of the focused group, for the user to choose one.
+fn tab_choices(shell: &Shell) -> Vec<Choice> {
+    let group = shell.editor_groups().focused();
+    (shell.tab_names(group).into_iter())
+        .filter_map(|tab| {
+            let Document { kind, resource, .. } = shell.document(tab.document)?;
+            Some(Choice {
+                id: format!("{kind}:{resource}"),
+                label: match tab.folder {
+                    Some(folder) => format!("{} ({folder})", tab.title),
+                    None => tab.title,
+                },
+                args: json!({ "kind": kind, "resource": resource }),
+                selected: group.active() == Some(tab.document),
+                unavailable: None,
+            })
+        })
+        .collect()
+}
+
+/// Goes to the document that the arguments name.
+fn go_to_tab(cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
+    let text = |name| cx.args.and_then(|args| args.get(name)?.as_str());
+    let (Some(kind), Some(resource)) = (text("kind"), text("resource")) else {
+        return Err(CommandError::failed("Choose a tab"));
+    };
+    let kind = DocumentKind::new(kind).map_err(|error| CommandError::failed(error.to_string()))?;
+    let resource = resource.to_owned();
+    cx.shell.open_document(kind, resource);
+    cx.shell.request_focus(FocusTarget::DocumentEditor);
+    Ok(())
+}
+
+/// Registers the commands that go to a tab of the user's choice and pin one.
+fn contribute_choice(cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+    let go_to = CommandDefinition::new(CommandId::literal(COMMAND_GO_TO), "Go to Tab", go_to_tab)
+        .requires_arguments()
+        .choices(|shell, _| tab_choices(shell))
+        .available_when(|shell, _, _| several_tabs(shell))
+        .hide_when_unavailable();
+    let pin = CommandDefinition::new(CommandId::literal(COMMAND_PIN), "Pin Tab", |cx| {
+        let group = cx.shell.editor_groups().focused();
+        if let (id, Some(front)) = (group.id(), group.active()) {
+            let pinned = group.is_pinned(front);
+            cx.shell.pin_tab(id, front, !pinned);
+        }
+        Ok(())
+    })
+    .available_when(|shell, _, _| match shell.front_document() {
+        Some(_) => Ok(()),
+        None => Err("No document is open".to_owned()),
+    })
+    .checked_when(|shell| {
+        let group = shell.editor_groups().focused();
+        group.active().is_some_and(|front| group.is_pinned(front))
+    });
+    cx.register_command(go_to)?;
+    cx.register_command(pin)?;
+    let window = MenuId::literal(MENU_WINDOW);
+    for (order, item, title, command) in [
+        (303, "go-to-tab", "Go to Tab", COMMAND_GO_TO),
+        (304, "pin-tab", "Pin Tab", COMMAND_PIN),
+    ] {
+        let command = CommandId::literal(command);
+        cx.menu_item(window.clone(), item, title, command, None, order)?;
+    }
+    let pin = CommandId::literal(COMMAND_PIN);
+    cx.context_menu_item(MenuContext::Tab, "pin-tab", "Pin Tab", pin, None, 300)
+}
+
 /// Registers the commands that close several tabs and open a closed one again.
 fn contribute_closing(cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
     let others = CommandDefinition::new(
@@ -212,13 +371,16 @@ fn contribute_closing(cx: &mut ActivationContext<'_>) -> Result<(), ActivationEr
             Ok(())
         },
     )
-    .available_when(|shell, _, _| several_tabs(shell));
+    .available_when(|shell, _, _| {
+        several_tabs(shell)?;
+        loose_tabs(shell, shell.editor_groups().focused().active())
+    });
     let all = CommandDefinition::new(CommandId::literal(COMMAND_CLOSE_ALL), "Close All", |cx| {
         cx.shell.close_tabs(None);
         Ok(())
     })
     .available_when(|shell, _, _| match shell.front_document() {
-        Some(_) => Ok(()),
+        Some(_) => loose_tabs(shell, None),
         None => Err("No document to close".to_owned()),
     });
     let reopen = CommandDefinition::new(
@@ -265,4 +427,38 @@ fn contribute_closing(cx: &mut ActivationContext<'_>) -> Result<(), ActivationEr
 fn several_tabs(shell: &Shell) -> Result<(), String> {
     let several = shell.editor_groups().focused().tabs().len() > 1;
     (several.then_some(())).ok_or_else(|| "There is no other tab".to_owned())
+}
+
+fn loose_tabs(shell: &Shell, kept: Option<DocumentId>) -> Result<(), String> {
+    let some = !shell.loose_tabs(kept).is_empty();
+    (some.then_some(())).ok_or_else(|| "The tabs are pinned".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tabs_of_the_same_name_show_the_folders_that_differ() {
+        let alpha = Path::new("/work/alpha/src/main.rs");
+        let beta = Path::new("/work/beta/src/main.rs");
+        let tool = Path::new("/work/alpha/src/bin/main.rs");
+        let tabs = [
+            ("main.rs", Some(alpha)),
+            ("lib.rs", Some(Path::new("/work/alpha/src/lib.rs"))),
+            ("main.rs", Some(beta)),
+            ("main.rs", Some(tool)),
+            ("Settings", None),
+        ];
+        assert_eq!(
+            distinguishing_folders(&tabs),
+            [
+                Some("alpha/src".to_owned()),
+                None,
+                Some("beta/src".to_owned()),
+                Some("bin".to_owned()),
+                None,
+            ]
+        );
+    }
 }

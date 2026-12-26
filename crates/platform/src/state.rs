@@ -85,6 +85,9 @@ pub struct PersistedState {
     /// The front tab of the focused editor group.
     #[serde(default)]
     pub active_document: Option<usize>,
+    /// The pinned tabs of each editor group, by position in `documents`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned: Vec<Vec<usize>>,
     /// The editor groups, when the documents were shown in two.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub split: Option<PersistedSplit>,
@@ -379,6 +382,7 @@ mod tests {
                 active: [Some(0), Some(0)],
                 second_focused: true,
             }),
+            pinned: vec![vec![0]],
             active_views: BTreeMap::from([("bottom".into(), "output".into())]),
             layout: Some(serde_json::json!({ "version": 1 })),
             profiles: Some(crate::profiles::SavedProfiles {

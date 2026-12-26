@@ -1,6 +1,8 @@
 //! Tabs that the pointer carries to another place, and the profiles that keep
 //! where they are.
 
+use retrowork_workbench::semantics::Role;
+
 use super::{
     sidebar::{project_window, row},
     *,
@@ -23,7 +25,7 @@ fn carry(ui: &mut Ui<'_>, id: &str, to: (f32, f32)) {
 fn expect_tabs(ui: &mut Ui<'_>, prefix: &str, names: &[&str]) {
     let shown = |frame: &UiSnapshot| {
         let mut tabs: Vec<_> = (frame.with_prefix(prefix).into_iter())
-            .filter(|tab| !tab.id.ends_with(".close"))
+            .filter(|tab| tab.role == Role::Tab)
             .collect();
         tabs.sort_by(|a, b| a.bounds.x.total_cmp(&b.bounds.x));
         tabs.iter()
@@ -109,6 +111,38 @@ fn documents_go_where_their_tabs_are_let_go(cx: &mut TestAppContext) {
     carry(&mut ui, &moved, first);
     expect_tabs(&mut ui, "doc.tab.", &["a.txt", "b.txt *"]);
     ui.expect_absent("doc2.group").unwrap();
+}
+
+#[gpui::test]
+fn a_pinned_tab_stays_and_a_list_has_all_of_them(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().canonicalize().unwrap();
+    let mut driver = project_window(cx, &root);
+    let mut ui = Ui::new(&mut driver);
+    ui.click(&row("sub")).unwrap();
+    for name in ["a.txt", "b.txt", "sub/c.txt"] {
+        ui.double_click(&row(name)).unwrap();
+    }
+    let source = |name: &str| format!("projects.source:{}", root.join(name).display());
+
+    let c = format!("doc.tab.{}", source("sub/c.txt"));
+    ui.right_click(&c).unwrap();
+    ui.click("context.tab.pin-tab").unwrap();
+    expect_tabs(&mut ui, "doc.tab.", &["c.txt", "a.txt", "b.txt"]);
+
+    ui.click("doc.tabs").unwrap();
+    ui.click(&format!("doc.tabs.{}", source("a.txt"))).unwrap();
+    ui.expect_text("doc.source", "new text of a.txt").unwrap();
+    ui.type_text("My ").unwrap();
+    ui.press("ctrl-z").unwrap();
+    ui.press("ctrl-pagedown").unwrap();
+    ui.expect_text("doc.source", "new text of b.txt").unwrap();
+
+    ui.click("menu.file").unwrap();
+    ui.click("menu.file.close-others").unwrap();
+    expect_tabs(&mut ui, "doc.tab.", &["c.txt", "b.txt"]);
+    ui.click(&format!("{c}.unpin")).unwrap();
+    ui.expect_present(&format!("{c}.close")).unwrap();
 }
 
 #[gpui::test]

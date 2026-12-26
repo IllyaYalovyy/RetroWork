@@ -14,7 +14,7 @@ use retrowork_platform::{
         COMMAND_FOCUS_OTHER_GROUP, COMMAND_GROW_GROUP, COMMAND_LIST_MODULES, COMMAND_RESET_LAYOUT,
         COMMAND_SHRINK_GROUP, COMMAND_SPLIT_DOWN, COMMAND_SPLIT_RIGHT, MENU_TOOLS, VIEW_OUTPUT,
     },
-    tabs::COMMAND_REOPEN,
+    tabs::{COMMAND_CLOSE_ALL, COMMAND_MOVE_LEFT, COMMAND_PIN, COMMAND_REOPEN},
 };
 use semver::Version;
 use serde_json::{Value, json};
@@ -1132,6 +1132,32 @@ fn group_commands_split_the_documents_and_follow_the_focused_group() {
     platform.close_tab(first, platform.shell().documents()[0].id);
     assert_eq!(groups(&platform), [">b c*"], "the one used before");
     assert_eq!(platform.shell().documents().len(), 2);
+}
+
+#[test]
+fn pinned_tabs_stay_open_and_come_back_first() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("state.json");
+    let run = |platform: &mut Platform, name: &'static str| platform.execute(&command(name), None);
+    {
+        let mut platform = notes_platform(Some(StateStore::new(&path)));
+        for resource in ["a", "b", "c", "d"] {
+            open(&mut platform, resource).unwrap();
+        }
+        run(&mut platform, COMMAND_PIN).unwrap();
+        assert_eq!(platform.command_checked(&command(COMMAND_PIN)), Some(true));
+        assert_eq!(groups(&platform), [">d* a b c"]);
+        let c = platform.shell().documents()[2].id;
+        platform.activate_tab(platform.shell().editor_groups().focused().id(), c);
+        run(&mut platform, COMMAND_MOVE_LEFT).unwrap();
+        assert_eq!(groups(&platform), [">d a c* b"]);
+    }
+    let mut platform = notes_platform(Some(StateStore::new(&path)));
+    assert_eq!(groups(&platform), [">d a c* b"]);
+    run(&mut platform, COMMAND_CLOSE_ALL).unwrap();
+    assert_eq!(groups(&platform), [">d*"]);
+    let reason = platform.command_disabled_reason(&command(COMMAND_CLOSE_ALL), None);
+    assert_eq!(reason.as_deref(), Some("The tabs are pinned"));
 }
 
 #[test]

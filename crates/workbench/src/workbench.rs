@@ -118,11 +118,12 @@ fn open_test_workbench(
     (futures::FutureExt::now_or_never(opening).expect("the window opened")).unwrap()
 }
 
-/// Scroll position of one row of tabs and the tab last scrolled into view.
+/// Scroll position of one row of tabs, and the tab last scrolled into view with
+/// its position.
 #[derive(Default)]
 struct TabStrip {
     scroll: ScrollHandle,
-    shown: Option<String>,
+    shown: Option<(usize, String)>,
 }
 
 /// An input field keeps its draft until the provider changes the revision.

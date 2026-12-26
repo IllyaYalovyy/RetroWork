@@ -1183,6 +1183,13 @@ impl Shell {
         }
     }
 
+    /// Pins the tab of `id` in `group` or lets it go. The pinned tabs are the
+    /// first ones, and stay open when several are closed together.
+    pub fn pin_tab(&mut self, group: GroupId, id: DocumentId, pinned: bool) {
+        self.keep_document(id);
+        self.groups.pin_tab(group, id, pinned);
+    }
+
     /// Whether [`Self::close_tab`] closes the tab without a question.
     pub(crate) fn can_close_tab(&self, group: GroupId, id: DocumentId) -> bool {
         self.groups.shown_elsewhere(group, id)

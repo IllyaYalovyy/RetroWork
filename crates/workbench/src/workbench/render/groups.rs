@@ -4,23 +4,28 @@
 
 use super::carry::{Carried, CarriedDocument};
 use super::*;
-use gpui::component::{h_resizable, resizable_panel, v_resizable};
-use retrowork_platform::{DocumentId, EditorGroup, GroupId, SplitAxis, groups::MIN_SHARE};
+use gpui::{
+    Anchor,
+    component::{h_resizable, resizable_panel, v_resizable},
+};
+use retrowork_platform::{
+    DocumentId, EditorGroup, GroupId, SplitAxis,
+    groups::MIN_SHARE,
+    tabs::{COMMAND_GO_TO, TabName},
+};
 
 use crate::workbench::sources::Place;
 
 /// The prefix of the ids of the controls in the first and in the second group.
 pub(in crate::workbench) const GROUP_PREFIXES: [&str; 2] = ["doc", "doc2"];
 
-/// A document's tab in a group: the id of its element, its title and the
-/// folder that tells it apart from a tab of the same title.
+/// A document's tab in a group.
 struct DocumentTab {
-    document: DocumentId,
+    name: TabName,
     element_id: String,
-    title: String,
     /// Whether the next file that is looked at takes the tab over.
     preview: bool,
-    folder: Option<String>,
+    pinned: bool,
 }
 
 /// One view of a document.
@@ -104,40 +109,39 @@ impl Workbench {
         let shell = self.platform.shell();
         let group_id = group.id();
         let active = group.active();
-        let documents: Vec<_> = (group.tabs().iter())
-            .filter_map(|id| shell.document(*id))
-            .collect();
-        let folders = distinguishing_folders(
-            &(documents.iter())
-                .map(|document| (document.title.as_str(), document.backing_file()))
-                .collect::<Vec<_>>(),
-        );
-        let documents: Vec<DocumentTab> = (documents.into_iter().zip(folders))
-            .map(|(document, folder)| DocumentTab {
-                document: document.id,
-                element_id: format!("{prefix}.tab.{}:{}", document.kind, document.resource),
-                title: if document.provider.can_close().is_err() {
-                    format!("{} *", document.title)
-                } else {
-                    document.title.clone()
-                },
-                folder,
-                preview: shell.is_preview(document.id),
+        let documents: Vec<DocumentTab> = (shell.tab_names(group).into_iter())
+            .filter_map(|name| {
+                let document = shell.document(name.document)?;
+                Some(DocumentTab {
+                    element_id: format!("{prefix}.tab.{}:{}", document.kind, document.resource),
+                    preview: shell.is_preview(document.id),
+                    pinned: group.is_pinned(document.id),
+                    name,
+                })
             })
             .collect();
         let selected = (documents.iter())
-            .position(|tab| Some(tab.document) == active)
+            .position(|tab| Some(tab.name.document) == active)
             .map(|position| (position, documents[position].element_id.as_str()));
         let strip = self.tab_strip(prefix, selected);
         let tabs: Vec<_> = (documents.into_iter())
             .map(|tab| {
-                let selected = Some(tab.document) == active;
+                let selected = Some(tab.name.document) == active;
                 self.document_tab(group_id, tab, selected, focused, cx)
             })
             .collect();
+        let list = (tabs.len() > 1).then(|| {
+            let (id, below) = (format!("{prefix}.tabs"), Anchor::TopLeft);
+            self.tab_list(id, "All tabs", COMMAND_GO_TO, below, cx)
+        });
         // A tab that is let go behind the others comes after the last one.
-        let rest = div().flex_1().h_full().min_w(px(24.));
-        let tabs = (strip.children(tabs)).child(Self::takes_documents(rest, group_id, None, cx));
+        let rest = Self::beside_tabs().flex_1().min_w(px(24.));
+        let tabs = div()
+            .flex_none()
+            .flex()
+            .child(strip.children(tabs).flex_initial().min_w_0())
+            .children(list)
+            .child(Self::takes_documents(rest, group_id, None, cx));
         let content = match active.and_then(|id| Some((id, self.platform.document_content(id)?))) {
             Some((document, content)) => {
                 let view = DocumentView {
@@ -180,9 +184,9 @@ impl Workbench {
             .into_any_element()
     }
 
-    /// The tab of a document in `group`, with its close button. The pointer can
-    /// carry it to another place. The front tab of the group with the focus is
-    /// `emphasized`.
+    /// The tab of a document in `group`, with the button that closes it or, if it
+    /// is pinned, lets it go. The pointer can carry it to another place. The
+    /// front tab of the group with the focus is `emphasized`.
     fn document_tab(
         &self,
         group: GroupId,
@@ -192,20 +196,31 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let DocumentTab {
-            document,
+            name,
             element_id,
+            preview,
+            pinned,
+        } = tab;
+        let TabName {
+            document,
             title,
             folder,
-            preview,
-        } = tab;
-        let close = self.tab_close_button(
-            format!("{element_id}.close"),
-            format!("Close {title}"),
-            cx,
-            move |this| {
-                this.platform.close_tab(group, document);
-            },
-        );
+        } = name;
+        let button = if pinned {
+            let (id, tip) = (format!("{element_id}.unpin"), format!("Unpin {title}"));
+            self.icon_button(id, IconName::Pin, tip, cx, move |this, _, _| {
+                (this.platform.shell_mut()).pin_tab(group, document, false);
+            })
+        } else {
+            self.tab_close_button(
+                format!("{element_id}.close"),
+                format!("Close {title}"),
+                cx,
+                move |this| {
+                    this.platform.close_tab(group, document);
+                },
+            )
+        };
         let element = self
             .tab(element_id, &title, folder, selected, emphasized)
             .when(preview, |tab| tab.italic());
@@ -238,7 +253,7 @@ impl Workbench {
                     }
                 }),
             )
-            .child(close)
+            .child(button)
     }
 
     /// The button that closes a tab with `close`. The press does not bring the

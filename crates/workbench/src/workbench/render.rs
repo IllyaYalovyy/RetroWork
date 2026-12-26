@@ -1,7 +1,5 @@
 //! Workbench layout and chrome.
 
-use std::{ffi::OsStr, path::Path};
-
 use super::*;
 use gpui::component::{
     ActiveTheme as _, Disableable as _, ElementExt as _, Size,
@@ -40,41 +38,6 @@ pub(super) use tree::DrawnTree;
 
 /// How strongly a button is drawn whose command cannot run now.
 pub(super) const DISABLED: f32 = 0.4;
-
-/// For each tab, given its title and file, the fewest last folders of its file
-/// that no other tab of the same title shares, such as `app/src`. `None` for
-/// a tab whose title is unique or that has no file.
-fn distinguishing_folders(tabs: &[(&str, Option<&Path>)]) -> Vec<Option<String>> {
-    fn folders(path: Option<&Path>) -> Vec<&OsStr> {
-        (path.and_then(Path::parent))
-            .map(|folder| folder.iter().rev().collect())
-            .unwrap_or_default()
-    }
-    tabs.iter()
-        .enumerate()
-        .map(|(index, &(title, path))| {
-            let own = folders(Some(path?));
-            let others: Vec<_> = (tabs.iter().enumerate())
-                .filter(|&(other, &(name, _))| other != index && name == title)
-                .map(|(_, &(_, path))| folders(path))
-                .collect();
-            if others.is_empty() {
-                return None;
-            }
-            let depth = (1..=own.len()).find(|&depth| {
-                others
-                    .iter()
-                    .all(|other| other.get(..depth) != Some(&own[..depth]))
-            })?;
-            let shown: Vec<_> = own[..depth]
-                .iter()
-                .rev()
-                .map(|part| part.to_string_lossy())
-                .collect();
-            Some(shown.join("/"))
-        })
-        .collect()
-}
 
 impl Workbench {
     /// A tab titled `title`. `detail`, such as the folder that tells two files
@@ -173,15 +136,17 @@ impl Workbench {
 
     /// The row of tabs named `key`. Tabs keep their width; what does not fit
     /// scrolls sideways with the mouse wheel. `selected` is the position and
-    /// element id of the selected tab, which is scrolled into view when it
-    /// changes, so that a restored or keyboard-selected tab can be seen.
+    /// element id of the selected tab, which is scrolled into view when one of
+    /// them changes, so that a restored, moved or keyboard-selected tab can be
+    /// seen.
     fn tab_strip(&mut self, key: &str, selected: Option<(usize, &str)>) -> Stateful<Div> {
         let strip = self.tab_strips.entry(key.to_owned()).or_default();
-        if let Some((position, id)) = selected
-            && strip.shown.as_deref() != Some(id)
+        let selected = selected.map(|(position, id)| (position, id.to_owned()));
+        if let Some((position, _)) = selected
+            && strip.shown != selected
         {
             strip.scroll.scroll_to_item(position);
-            strip.shown = Some(id.to_owned());
+            strip.shown = selected;
         }
         div()
             .id(eid(format!("tabs.{key}")))
@@ -437,30 +402,6 @@ impl Render for Workbench {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn tabs_of_the_same_name_show_the_folders_that_differ() {
-        let alpha = Path::new("/work/alpha/src/main.rs");
-        let beta = Path::new("/work/beta/src/main.rs");
-        let tool = Path::new("/work/alpha/src/bin/main.rs");
-        let tabs = [
-            ("main.rs", Some(alpha)),
-            ("lib.rs", Some(Path::new("/work/alpha/src/lib.rs"))),
-            ("main.rs", Some(beta)),
-            ("main.rs", Some(tool)),
-            ("Settings", None),
-        ];
-        assert_eq!(
-            distinguishing_folders(&tabs),
-            [
-                Some("alpha/src".to_owned()),
-                None,
-                Some("beta/src".to_owned()),
-                Some("bin".to_owned()),
-                None,
-            ]
-        );
-    }
 
     #[test]
     fn absolute_paths_are_shortened_to_their_last_part() {

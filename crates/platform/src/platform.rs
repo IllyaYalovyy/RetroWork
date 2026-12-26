@@ -20,7 +20,7 @@ use crate::{
     contribution::{Contributions, ViewLocation},
     core::CoreModule,
     document_file::DocumentFile,
-    groups::{GroupId, SplitAxis},
+    groups::{EditorGroup, GroupId, SplitAxis},
     id::{CommandId, DocumentKind, ViewId},
     layout::DockLayout,
     model::{Tone, ViewContent, ViewEvent},
@@ -1208,9 +1208,11 @@ impl Platform {
     pub fn persisted_state(&self) -> PersistedState {
         let mut positions = BTreeMap::new();
         let mut documents = Vec::new();
-        for document in self.shell.documents() {
-            // One without a tab is opened again by the document that shows it.
-            if !document.provider.reopen_with_session() || self.shell.has_no_tab(document.id) {
+        let groups = self.shell.editor_groups();
+        // One without a tab is opened again by the document that shows it.
+        let tabs = groups.groups().iter().flat_map(EditorGroup::tabs);
+        for document in tabs.filter_map(|id| self.shell.document(*id)) {
+            if !document.provider.reopen_with_session() || positions.contains_key(&document.id) {
                 continue;
             }
             positions.insert(document.id, documents.len());
@@ -1222,19 +1224,15 @@ impl Platform {
             });
         }
         let saved = |id: Option<DocumentId>| id.and_then(|id| positions.get(&id).copied());
-        let groups = self.shell.editor_groups();
+        let saved_tabs = |tabs: &[DocumentId]| -> Vec<usize> {
+            (tabs.iter()).filter_map(|&id| saved(Some(id))).collect()
+        };
         let split = groups.split().map(|(axis, share)| {
             let [first, second] = [0, 1].map(|index| &groups.groups()[index]);
             PersistedSplit {
                 axis,
                 share,
-                tabs: [first, second].map(|group| {
-                    group
-                        .tabs()
-                        .iter()
-                        .filter_map(|&id| saved(Some(id)))
-                        .collect()
-                }),
+                tabs: [first, second].map(|group| saved_tabs(group.tabs())),
                 active: [first, second].map(|group| saved(group.active())),
                 second_focused: groups.focused().id() == second.id(),
             }
@@ -1244,6 +1242,9 @@ impl Platform {
             schema: STATE_SCHEMA_VERSION,
             documents,
             active_document: saved(groups.focused().active()),
+            pinned: (groups.groups().iter())
+                .map(|group| saved_tabs(group.pinned_tabs()))
+                .collect(),
             split,
             active_views: (shown.front.iter())
                 .map(|(location, view)| (location.as_str().to_owned(), view.to_string()))
@@ -1896,8 +1897,8 @@ impl Platform {
         if let Some(index) = active {
             self.shell.activate_document(index);
         }
+        let reopened = |position: &usize| reopened.get(*position).copied().flatten();
         if let Some(split) = &state.split {
-            let reopened = |position: &usize| reopened.get(*position).copied().flatten();
             self.shell.restore_split(
                 split.axis,
                 split.share,
@@ -1907,6 +1908,14 @@ impl Platform {
                     .map(|active| active.as_ref().and_then(reopened)),
                 split.second_focused,
             );
+        }
+        let groups: Vec<_> = (self.shell.editor_groups().groups().iter())
+            .map(EditorGroup::id)
+            .collect();
+        for (group, pinned) in groups.into_iter().zip(&state.pinned) {
+            for document in pinned.iter().filter_map(reopened) {
+                self.shell.pin_tab(group, document, true);
+            }
         }
         self.shell.forget_tab_use();
         self.shell.trace_mut().record(

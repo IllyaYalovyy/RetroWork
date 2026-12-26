@@ -54,7 +54,8 @@
 //! | `source.choices`, `.row.<n>`, `.text`, `.empty` | list at the caret, a row valued with its type, what is known about the selected row, and what is said instead of rows |
 //! | `view.<view>.prop.<name>` | property row; value is the property value |
 //! | `view.<view>.empty` | hint shown for empty content |
-//! | `doc.tab.<kind>:<resource>` (`.close`) | document tab, valued with the folders that tell apart tabs of the same name, and its close button |
+//! | `doc.tab.<kind>:<resource>` (`.close`, `.unpin`) | document tab, valued with the folders that tell apart tabs of the same name, and the button that closes it or, on a pinned one, lets it go |
+//! | `doc.tabs` (`.<kind>:<resource>`) | button that lists the tabs of the group, and a tab in that list |
 //! | `tabs.used.<n>` | row of the list that appears while the user goes through the document tabs, the one used last first |
 //! | `doc.filter` | filter field of the active document; value is its text |
 //! | `doc.summary` | summary line of the active document |

@@ -3,7 +3,10 @@
 
 use super::carry::{Carried, CarriedView, Zone};
 use super::*;
-use gpui::component::{ResizablePanel, ResizableState, h_resizable, resizable_panel, v_resizable};
+use gpui::{
+    Anchor,
+    component::{ResizablePanel, ResizableState, h_resizable, resizable_panel, v_resizable},
+};
 use retrowork_platform::{
     DockLayout,
     core::{
@@ -36,6 +39,16 @@ impl DockPanel {
             least,
             most,
         }
+    }
+}
+
+/// The corner of a list that is at its button in the tabs of the dock at
+/// `location`: the list goes to where the window has room for it.
+fn list_side(location: ViewLocation) -> Anchor {
+    match location {
+        ViewLocation::Bottom => Anchor::BottomLeft,
+        ViewLocation::Right => Anchor::TopRight,
+        _ => Anchor::TopLeft,
     }
 }
 
@@ -184,22 +197,27 @@ impl Workbench {
             })
             .collect();
         let mut buttons =
-            (active.as_ref()).map_or_else(Vec::new, |view| self.view_actions(view, cx));
+            (active.as_ref()).map_or_else(Vec::new, |view| self.view_actions(view, location, cx));
         let more = match location {
             ViewLocation::Bottom => {
                 let toggle = COMMAND_TOGGLE_BOTTOM_DOCK;
                 let hide = self.hide_button(location, IconName::ChevronDown, toggle, cx);
                 buttons.push(hide.into_any_element());
-                Some(self.view_list(location, COMMAND_SHOW_PANEL, cx))
+                Some(COMMAND_SHOW_PANEL)
             }
             ViewLocation::Right => {
                 let toggle = COMMAND_TOGGLE_RIGHT_DOCK;
                 let hide = self.hide_button(location, IconName::ChevronRight, toggle, cx);
                 buttons.push(hide.into_any_element());
-                Some(self.view_list(location, COMMAND_SHOW_ON_RIGHT, cx))
+                Some(COMMAND_SHOW_ON_RIGHT)
             }
             _ => None,
         };
+        // Those that can be shown there; the ones with a tab are checked.
+        let more = more.map(|command| {
+            let id = format!("dock.{name}.more");
+            self.tab_list(id, "All panels", command, list_side(location), cx)
+        });
         let strip = strip.children(tabs);
         let content = active.and_then(|view| {
             let content = self.platform.view_content(&view)?;
@@ -230,18 +248,12 @@ impl Workbench {
                     // go to a second line, which is not shown. A tab that is
                     // let go here comes after the last one.
                     .child(Self::takes_views(
-                        div()
+                        Self::beside_tabs()
                             .flex_1()
                             .min_w_0()
-                            .h(px(TAB_STRIP_HEIGHT))
-                            .flex()
                             .flex_wrap()
-                            .items_center()
                             .justify_end()
                             .overflow_hidden()
-                            .bg(chrome())
-                            .border_b_1()
-                            .border_color(border())
                             .children(buttons),
                         location,
                         None,
@@ -318,31 +330,44 @@ impl Workbench {
         .children(button)
     }
 
-    /// The button after the tabs of the dock at `location`. It lists the views
-    /// that `command` can show there; those with a tab are checked.
-    fn view_list(
-        &self,
-        location: ViewLocation,
-        command: &'static str,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let id = format!("dock.{}.more", location.as_str());
-        let command = CommandId::literal(command);
-        let choices = self.platform.command_choices(&command).unwrap_or_default();
-        let (icon, title) = (IconName::Ellipsis, "All panels".to_owned());
+    /// A part of a row of tabs beside the tabs themselves.
+    pub(super) fn beside_tabs() -> Div {
         div()
-            .flex_none()
             .h(px(TAB_STRIP_HEIGHT))
             .flex()
             .items_center()
-            .px_1()
             .bg(chrome())
             .border_b_1()
             .border_color(border())
-            .child(self.choice_button(id, icon, title, command, choices, cx))
     }
 
-    /// A button in the row of tabs that lists the `choices` of `command`.
+    /// The button `id` after the tabs of a dock or an editor group, which lists
+    /// what `command` can bring to the front there.
+    pub(super) fn tab_list(
+        &self,
+        id: String,
+        title: &str,
+        command: &'static str,
+        side: Anchor,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let command = CommandId::literal(command);
+        let choices = self.platform.command_choices(&command).unwrap_or_default();
+        let button = self.choice_button(
+            id,
+            IconName::Ellipsis,
+            title.to_owned(),
+            command,
+            choices,
+            side,
+            cx,
+        );
+        Self::beside_tabs().flex_none().px_1().child(button)
+    }
+
+    /// A button in the row of tabs that lists the `choices` of `command`. `side` is
+    /// the corner of the list that is at the button.
+    #[allow(clippy::too_many_arguments)]
     fn choice_button(
         &self,
         id: String,
@@ -350,6 +375,7 @@ impl Workbench {
         title: String,
         command: CommandId,
         choices: Vec<Choice>,
+        side: Anchor,
         cx: &mut Context<Self>,
     ) -> Div {
         let items = self.choice_items(id.clone(), command, choices, Scope::Workbench, cx);
@@ -358,7 +384,7 @@ impl Workbench {
             .xsmall()
             .icon(Icon::new(icon))
             .tooltip(title.clone())
-            .dropdown_menu_with_anchor(gpui::Anchor::BottomLeft, move |menu, window, _| {
+            .dropdown_menu_with_anchor(side, move |menu, window, _| {
                 let height = window.viewport_size().height - px(CHROME_HEIGHT);
                 items(menu.scrollable(true).max_h(height))
             });
@@ -388,8 +414,13 @@ impl Workbench {
         })
     }
 
-    /// The buttons of `view`, for the end of the row of tabs.
-    fn view_actions(&self, view: &ViewId, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    /// The buttons of `view`, for the end of the row of tabs of its dock.
+    fn view_actions(
+        &self,
+        view: &ViewId,
+        location: ViewLocation,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
         let contributions = self.platform.contributions();
         (contributions.view_actions(view).into_iter())
             .filter_map(|action| {
@@ -397,8 +428,8 @@ impl Workbench {
                 let mut tip = contributions.command(&command)?.title.clone();
                 if let Some(choices) = self.platform.command_choices(&command) {
                     let icon = toolbar::icon_named(&action.icon)?;
-                    let button =
-                        self.choice_button(action.control(), icon, tip, command, choices, cx);
+                    let (id, side) = (action.control(), list_side(location));
+                    let button = self.choice_button(id, icon, tip, command, choices, side, cx);
                     return Some(button.into_any_element());
                 }
                 if let Some(chord) = self.keymap.chord(Scope::Workbench, &command, args.as_ref()) {

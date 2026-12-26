@@ -50,6 +50,8 @@ impl SplitAxis {
 pub struct EditorGroup {
     id: GroupId,
     tabs: Vec<DocumentId>,
+    /// How many of the first tabs are pinned.
+    pinned: usize,
     active: Option<DocumentId>,
     /// The tabs that were in front, the one used last first. While the user goes
     /// through them, the one in front is not the first yet.
@@ -61,6 +63,7 @@ impl EditorGroup {
         Self {
             id,
             tabs: Vec::new(),
+            pinned: 0,
             active: None,
             used: Vec::new(),
         }
@@ -74,6 +77,16 @@ impl EditorGroup {
     /// The documents this group shows, in tab order.
     pub fn tabs(&self) -> &[DocumentId] {
         &self.tabs
+    }
+
+    /// The first tabs, which stay open when the others are closed together.
+    pub fn pinned_tabs(&self) -> &[DocumentId] {
+        &self.tabs[..self.pinned]
+    }
+
+    /// Whether the tab of `document` is one of [`Self::pinned_tabs`].
+    pub fn is_pinned(&self, document: DocumentId) -> bool {
+        self.pinned_tabs().contains(&document)
     }
 
     /// The tab in front. `None` while the group is empty, or before any of its
@@ -121,14 +134,41 @@ impl EditorGroup {
         }
     }
 
+    /// Takes the tab of `document` out of the row. Returns where it was.
+    fn take(&mut self, document: DocumentId) -> Option<usize> {
+        let position = self.tabs.iter().position(|&tab| tab == document)?;
+        self.tabs.remove(position);
+        self.pinned -= usize::from(position < self.pinned);
+        Some(position)
+    }
+
+    /// Puts the tab of `document` into the row at `place`, or as near to it as
+    /// the pinned tabs stay before the others.
+    fn put(&mut self, document: DocumentId, place: usize, pinned: bool) {
+        let place = if pinned {
+            place.min(self.pinned)
+        } else {
+            place.clamp(self.pinned, self.tabs.len())
+        };
+        self.tabs.insert(place, document);
+        self.pinned += usize::from(pinned);
+    }
+
+    /// Pins the tab of `document`, behind those that are pinned already, or lets
+    /// it go, before those that are not.
+    fn pin(&mut self, document: DocumentId, pinned: bool) {
+        if self.is_pinned(document) != pinned && self.take(document).is_some() {
+            self.put(document, self.pinned, pinned);
+        }
+    }
+
     /// Removes the tab of `document`. When it was in front, the one used before
     /// it comes to the front, or a neighbour if none was. Returns whether the
     /// group showed the document.
     fn remove(&mut self, document: DocumentId) -> bool {
-        let Some(position) = self.tabs.iter().position(|&tab| tab == document) else {
+        let Some(position) = self.take(document) else {
             return false;
         };
-        self.tabs.remove(position);
         self.used.retain(|tab| *tab != document);
         if self.active == Some(document) {
             let neighbour = self.tabs.get(position).or(self.tabs.last());
@@ -266,11 +306,19 @@ impl EditorGroups {
         removed
     }
 
+    /// Pins the tab of `document` in `group`, behind those that are pinned
+    /// already, or lets it go, before those that are not.
+    pub(crate) fn pin_tab(&mut self, group: GroupId, document: DocumentId, pinned: bool) {
+        if let Some(position) = self.position(group) {
+            self.groups[position].pin(document, pinned);
+        }
+    }
+
     /// Moves the tab of `document` from the group `from` to the group `to`, into
     /// the place of the tab `at` or after the last one, where it comes to the
-    /// front and gets the focus. A document that `to` shows already keeps one
-    /// tab there. A group left without tabs closes. Returns whether there was
-    /// such a tab.
+    /// front and gets the focus. A pinned one stays pinned and among the pinned
+    /// tabs. A document that `to` shows already keeps one tab there. A group
+    /// left without tabs closes. Returns whether there was such a tab.
     pub(crate) fn move_tab(
         &mut self,
         from: GroupId,
@@ -284,14 +332,14 @@ impl EditorGroups {
         if !self.groups[source].shows(document) {
             return false;
         }
+        let pinned = self.groups[source].is_pinned(document);
         if source != target {
             self.groups[source].remove(document);
         }
         let group = &mut self.groups[target];
         let place = at.and_then(|at| group.tabs.iter().position(|tab| *tab == at));
-        group.tabs.retain(|tab| *tab != document);
-        let end = group.tabs.len();
-        (group.tabs).insert(place.unwrap_or(end).min(end), document);
+        group.take(document);
+        group.put(document, place.unwrap_or(usize::MAX), pinned);
         group.show(document);
         self.focused = target;
         self.close_empty();
@@ -334,6 +382,9 @@ impl EditorGroups {
         let remaining = &mut self.groups[0];
         for &document in &closed.tabs {
             remaining.add(document);
+            if closed.is_pinned(document) {
+                remaining.pin(document, true);
+            }
         }
         if self.focused == position
             && let Some(active) = closed.active
@@ -537,6 +588,35 @@ mod tests {
             !groups.move_tab(first, doc(1), second, None),
             "the group is closed"
         );
+    }
+
+    #[test]
+    fn pinned_tabs_stay_before_the_others() {
+        let mut groups = groups_with(&[1, 2, 3, 4]);
+        let first = groups.focused().id();
+        groups.pin_tab(first, doc(3), true);
+        groups.pin_tab(first, doc(2), true);
+        assert_eq!(tabs(&groups), [vec![3, 2, 1, 4]]);
+
+        // Neither kind goes among the other.
+        groups.move_tab(first, doc(4), first, Some(doc(3)));
+        assert_eq!(tabs(&groups), [vec![3, 2, 4, 1]]);
+        groups.move_tab(first, doc(3), first, None);
+        assert_eq!(tabs(&groups), [vec![2, 3, 4, 1]]);
+
+        // In another group a tab stays what it is.
+        groups.split_with(SplitAxis::Right, doc(4));
+        let second = groups.focused().id();
+        groups.move_tab(first, doc(3), second, None);
+        assert_eq!(tabs(&groups), [vec![2, 4, 1], vec![3, 4]]);
+        assert_eq!(groups.focused().pinned_tabs(), [doc(3)]);
+        groups.close_group(second);
+        assert_eq!(tabs(&groups), [vec![2, 3, 4, 1]]);
+
+        groups.pin_tab(first, doc(2), false);
+        assert_eq!(tabs(&groups), [vec![3, 2, 4, 1]]);
+        groups.remove_document(doc(3));
+        assert!(groups.focused().pinned_tabs().is_empty());
     }
 
     #[test]
