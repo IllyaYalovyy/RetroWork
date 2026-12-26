@@ -208,7 +208,18 @@ impl ProjectWorkspace {
     /// worker thread; its result arrives through the inbox.
     pub(super) fn open(&self, text: &str, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
         let directory = absolute_directory(text).map_err(CommandError::failed)?;
-        self.open_directory(directory, OpenMode::Folder, None, cx)
+        self.open_folder(directory, cx)
+    }
+
+    /// Opens the folder at an absolute path as a project. This fails while another
+    /// one is being opened.
+    pub fn open_folder(
+        &self,
+        folder: PathBuf,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<(), CommandError> {
+        files::show_tree(cx.shell);
+        self.open_directory(folder, OpenMode::Folder, None, cx)
     }
 
     /// Creates metadata for a newly generated project and opens it through

@@ -2212,6 +2212,20 @@ The map covers registered platform commands. GPUI widget actions and the
 context-menu opener actions keep their library and workbench bindings.
 There are two fixed scopes, one keystroke per binding and one user file.
 
+## Command line and later starts
+
+The names on the command line become absolute paths before the window opens; a
+name without a file or folder ends the start with an error. A module of the
+application opens them after the session is restored: files at once, folders
+one after the other, because only one project is discovered at a time.
+
+The process that shows the window holds a lock on `window.lock` in the state
+directory and listens on `window.sock` beside it. A start that does not get the
+lock sends its paths there as one line of JSON and waits until the window has
+taken them. When the other process ends in the meantime, it gets the lock and
+opens a window itself. Whoever has the lock replaces the socket, so one that a
+killed process left behind is harmless. `--no-state` uses neither.
+
 ## Persistence
 
 State (open documents with the state each keeps, such as a filter or a

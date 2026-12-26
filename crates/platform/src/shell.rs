@@ -275,6 +275,8 @@ pub enum DesktopRequest {
     Browse(String),
     /// Put text on the clipboard.
     Copy(String),
+    /// Bring the window to the front.
+    Raise,
 }
 
 /// Exclusive ownership of a destination until a background save succeeds or fails.

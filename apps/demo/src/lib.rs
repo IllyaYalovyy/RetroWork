@@ -5,6 +5,7 @@
 //! the window.
 
 mod about;
+mod arrivals;
 mod custom_view;
 mod gutter_sample;
 mod language_sample;
@@ -33,12 +34,18 @@ use retrowork_terminal_view::TerminalViewModule;
 use retrowork_test_writer::TestWriterModule;
 
 pub use about::BUILD_INFO;
+pub use arrivals::{Place, Start, Window, start};
 
 /// Help text printed for `--help` and after a command-line error.
 pub const USAGE: &str = "\
 RetroWork: a native project workbench built on the RetroWork platform.
 
-Usage: retrowork [OPTIONS]
+Usage: retrowork [OPTIONS] [PATH]...
+
+Arguments:
+  [PATH]...                   Folders to open as projects, and files to open, maybe at
+                              a line and a column, as in src/main.rs:12:5. They open
+                              in the window that is open already, if there is one.
 
 Options:
   --samples                  Enable the optional log, native-view, gutter and language demonstrations
@@ -67,6 +74,8 @@ Options:
 /// How the demo was asked to start, from the command line and environment.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Options {
+    /// Folders and files to open, after what the last session left open.
+    pub open: Vec<Place>,
     /// Whether the optional sample packages are enabled.
     pub samples: bool,
     /// Directory of packages to load; `None` loads none.
@@ -93,6 +102,7 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
+            open: Vec::new(),
             samples: false,
             packages: None,
             state_dir: None,
@@ -195,7 +205,15 @@ impl Options {
                         })?;
                     options.window_size = Some(size);
                 }
-                other => return Err(format!("unknown argument `{other}`")),
+                "--" => {
+                    for path in args.by_ref() {
+                        options.open.push(Place::read(&path)?);
+                    }
+                }
+                option if option.starts_with('-') => {
+                    return Err(format!("unknown argument `{option}`"));
+                }
+                path => options.open.push(Place::read(path)?),
             }
         }
         Ok(options)
@@ -224,6 +242,7 @@ pub fn build_platform(options: &Options) -> Platform {
     let mut builder = Platform::builder()
         .module(retrowork_workbench::views::WorkbenchModule)
         .module(about::AboutModule)
+        .module(arrivals::ArrivalsModule(options.open.clone()))
         .module(EditorModule)
         .module(ProjectsModule::with_local_state(
             (options.state_dir.as_ref()).map(|directory| directory.join("projects")),
@@ -473,6 +492,7 @@ mod tests {
         assert_eq!(
             options,
             Options {
+                open: Vec::new(),
                 samples: false,
                 packages: Some("p".into()),
                 state_dir: Some("s".into()),

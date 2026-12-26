@@ -1,14 +1,14 @@
 //! Restarting the application: the session it restores, Recent Projects,
 //! and a start without restoring.
 
-use std::fs;
+use std::{fs, process::Command};
 
 use super::*;
 use crate::e2e::{App, io, save_state};
 
 pub(super) const SCENARIO: NativeScenario = NativeScenario {
     name: "session-restore-across-restart",
-    proves: "after File > Exit the next start reopens the plain Cargo workspace and the configured project, the source tabs in their order, the active tab, each cursor, the active project and its selected target, and a comment is still at its line; a deleted project and a deleted file are skipped and named in Output; File > Recent Projects reopens a closed project and removes a deleted one; --no-restore starts with an empty window and keeps the recent projects; no project configuration is written",
+    proves: "after File > Exit the next start reopens the plain Cargo workspace and the configured project, the source tabs in their order, the active tab, each cursor, the active project and its selected target, and a comment is still at its line; a deleted project and a deleted file are skipped and named in Output; File > Recent Projects reopens a closed project and removes a deleted one; --no-restore starts with an empty window and keeps the recent projects; a later start opens its file in the window that is open; no project configuration is written",
     run: NativeRun::Restarts(restart_three_times),
     checkpoints: &[
         "before-exit",
@@ -234,6 +234,19 @@ fn restart_three_times(run: &mut Restarts<'_>) -> Outcome {
         reopen_recent(ui, "workspace", "Opened workspace (")?;
         ui.expect_present(&project_node("unit:app"))?;
         ui.checkpoint("recent-project-in-empty-start")?;
+        // A later start with the same state opens its file in this window.
+        let later = Command::new(&setup.demo)
+            .arg("--state-dir")
+            .arg(&state)
+            .arg(fixtures.join("workspace/app/src/main.rs:2:5"))
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .output();
+        let later = io(later, "cannot start the application again")?;
+        if !later.status.success() {
+            return Err(String::from_utf8_lossy(&later.stderr).into_owned());
+        }
+        ui.expect_text_contains("doc.position", "Ln 2, Col 5")?;
         ui.press("ctrl-q")
     })?;
     confirm_exit(&mut app, &KEY_EXIT)?;

@@ -811,7 +811,9 @@ to closed files, but the marks of such a file are right when it is opened.
   reports of the three instances as `session-restore-across-restart-*`.
 - **Limits.** While projects reopen, Open Folder reports that discovery is
   running and Recent Projects is disabled. Collapsed tree folders, editor
-  scroll positions and selections other than the cursor are not restored. Only one instance should use a state directory at a time.
+  scroll positions and selections other than the cursor are not restored. A
+  state directory has one window: a later start gives it the files and folders
+  of its command line and ends.
 
 ### Editor groups
 

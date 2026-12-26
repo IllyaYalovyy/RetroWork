@@ -3,7 +3,7 @@
 use std::process::ExitCode;
 
 use gpui::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
-use retrowork_demo::{BUILD_INFO, Environment, Options, USAGE, build_platform};
+use retrowork_demo::{BUILD_INFO, Environment, Options, Start, USAGE, build_platform, start};
 use retrowork_platform::WindowSize;
 use retrowork_workbench::{automation, open_workbench};
 
@@ -11,7 +11,7 @@ fn main() -> ExitCode {
     let mut options = match Options::parse(std::env::args().skip(1), &Environment::from_process()) {
         Ok(options) => options,
         Err(message) => {
-            eprintln!("retrowork: {message}\n\n{USAGE}");
+            eprintln!("retrowork: {message}\nTry `retrowork --help`.");
             return ExitCode::from(2);
         }
     };
@@ -27,10 +27,25 @@ fn main() -> ExitCode {
         options.find_installed_samples(&executable);
     }
 
+    let mut first = None;
+    if let Some(state) = &options.state_dir {
+        match start(state, &options.open) {
+            Ok(Start::First(window)) => first = Some(window),
+            Ok(Start::GivenAway) => return ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("retrowork: the window that is open does not answer: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
     let application = gpui::application().with_assets(gpui::assets::AllAssets);
     application.run(move |cx| {
         retrowork_workbench::init(cx);
         let mut platform = build_platform(&options);
+        if let Some(window) = first {
+            window.serve(&platform);
+        }
         if options.automation_socket.is_some()
             && let Some(marker) = std::env::var_os("RETROWORK_TEST_PAUSE_WORKSPACE_EDIT")
         {

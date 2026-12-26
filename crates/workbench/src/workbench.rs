@@ -819,6 +819,7 @@ impl Workbench {
             Some(DesktopRequest::Copy(text)) => {
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
             }
+            Some(DesktopRequest::Raise) => window.activate_window(),
             None => {}
         }
         if let Some(command) = self.platform.shell_mut().take_line_command() {

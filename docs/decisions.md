@@ -1034,6 +1034,17 @@ restored position moves by the width of the title bar at every start.
   team's settings behind a fresh project.
 
 
+## One window for each state directory
+
+- **A file lock and a socket in the state directory.**
+  `std::fs::File::try_lock` tells whether a window is open, also after a
+  crash, and a Unix socket takes the paths. A name on the D-Bus session bus
+  would be one for all state directories, while tests and `--state-dir` need
+  windows side by side, and it would fail without a session bus.
+- **The desktop entry names no file types.** It takes files and folders, but
+  as a program for `inode/directory` it could become the one that opens
+  folders on desktops without a choice of the user's.
+
 ## Session restore and recent projects
 
 - **No new library or tool.** The session is part of the existing

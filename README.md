@@ -429,6 +429,18 @@ Resolve and stage its files before choosing **Continue**, or choose **Abort**
 to ask Git to end it. Resolve conflicts in the ordinary editor.
 [Git synchronization limits](docs/architecture.md#branches-and-remotes)
 
+## Start with files or folders
+
+```sh
+retrowork .                  # opens the folder as a project
+retrowork src/main.rs:42:5   # opens the file at line 42, column 5
+```
+
+They open in the window that you have already, and otherwise beside what the
+last session left open. Drop files or folders on the desktop launcher for the
+same. There is one window for each state folder; `--state-dir DIR` starts
+another one with a session of its own. `retrowork --help` lists all options.
+
 ## Install on Linux
 
 From the source checkout, with the build requirements above, make

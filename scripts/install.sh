@@ -283,7 +283,7 @@ if [[ $action == install ]]; then
 Type=Application
 Name=RetroWork
 Comment=Develop Rust projects
-Exec="$exec_path"
+Exec="$exec_path" %F
 Icon=$icon_path
 Terminal=false
 Categories=Development;IDE;

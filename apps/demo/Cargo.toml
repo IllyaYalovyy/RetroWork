@@ -11,6 +11,7 @@ name = "retrowork"
 path = "src/main.rs"
 
 [dependencies]
+serde = { workspace = true }
 serde_json = { workspace = true }
 semver = { workspace = true }
 gpui = { workspace = true }
