@@ -267,7 +267,8 @@ impl Workbench {
         let selected = choices.iter().find(|choice| choice.selected);
         let current = selected.map_or_else(|| title.clone(), |choice| choice.label.clone());
         let unavailable = selected.and_then(|choice| choice.unavailable.clone());
-        let items = self.choice_items(element_id.clone(), item.command.clone(), choices, cx);
+        let (id, command) = (element_id.clone(), item.command.clone());
+        let items = self.choice_items(id, command, choices, Scope::Workbench, cx);
         let button = Button::new(eid(element_id.clone()))
             .xsmall()
             .outline()

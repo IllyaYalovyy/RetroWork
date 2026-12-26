@@ -589,6 +589,12 @@ pub struct SourceStyle {
     pub font_size: u32,
     /// Indentation the editor inserts.
     pub indentation: Indentation,
+    /// Whether a line that is too long goes on in the next row.
+    pub soft_wrap: bool,
+    /// Whether spaces and tabs have marks.
+    pub whitespace: bool,
+    /// Whether every level of indentation has a line.
+    pub indent_guides: bool,
 }
 
 impl Default for SourceStyle {
@@ -597,6 +603,9 @@ impl Default for SourceStyle {
             font_family: String::new(),
             font_size: 13,
             indentation: Indentation::default(),
+            soft_wrap: false,
+            whitespace: false,
+            indent_guides: true,
         }
     }
 }

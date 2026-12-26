@@ -343,6 +343,12 @@ pub(crate) fn can_copy(shell: &Shell) -> Result<LineCommand, String> {
     text_selected(shell).map(|()| LineCommand::Copy)
 }
 
+/// Folding and adding carets work in every loaded source, also a read-only one.
+pub(crate) fn in_source(shell: &Shell) -> Result<(), String> {
+    is_source_focused(shell)?;
+    active_source(shell).map(|_| ())
+}
+
 /// Select All works on the text of a view and on every loaded source.
 pub(crate) fn can_select_all(shell: &Shell) -> Result<LineCommand, String> {
     can_search(shell).map(|()| LineCommand::SelectAll)

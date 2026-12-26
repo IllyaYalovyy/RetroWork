@@ -1,9 +1,9 @@
 //! Commands on the text of a source: toggling comments, duplicating, moving
 //! and deleting lines, and what the editor component does itself.
 //!
-//! Undoing, selecting everything, indenting, outdenting and the clipboard are
-//! the component's own commands, so they are only named here. Each edit below
-//! is computed from the text and the selection and comes back as one
+//! Undoing, selecting everything, indenting, outdenting, the clipboard, folding
+//! and several carets are the component's own, so they are only named here. Each
+//! edit below is computed from the text and the selection and comes back as one
 //! replacement of a contiguous range, which the front end applies as a single
 //! undo step.
 //!
@@ -32,8 +32,39 @@ pub enum LineCommand {
     Copy,
     /// Replaces the selection with the clipboard's text.
     Paste,
+    /// Hides code behind the first line of its block, or shows it again.
+    Fold(FoldCommand),
+    /// Adds carets, so that typing goes to several places.
+    AddCaret(NewCaret),
     /// A command whose result [`LineEdit::apply`] computes.
     Edit(LineEdit),
+}
+
+/// What to fold in a source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FoldCommand {
+    /// The innermost block around the caret that is open.
+    Fold,
+    /// The folded block at the caret.
+    Unfold,
+    /// Every block.
+    FoldAll,
+    /// No block.
+    UnfoldAll,
+}
+
+/// Where a source gets another caret.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NewCaret {
+    /// One line above each caret.
+    Above,
+    /// One line below each caret.
+    Below,
+    /// At the next place with the selected text. With nothing selected, the
+    /// words at the carets are selected first.
+    NextMatch,
+    /// At every place with the selected text, or with the word at the caret.
+    AllMatches,
 }
 
 /// A command on the selected lines that [`LineEdit::apply`] computes.
@@ -50,6 +81,35 @@ pub enum LineEdit {
     MoveDown,
     /// Removes the lines.
     Delete,
+}
+
+fn is_in_word(letter: char) -> bool {
+    letter.is_alphanumeric() || letter == '_'
+}
+
+/// The word around the byte `at` of `text`, if there is one.
+pub fn word_at(text: &str, at: usize) -> Option<Range<usize>> {
+    let (before, after) = text.split_at(at);
+    let start = before.trim_end_matches(is_in_word).len();
+    let end = text.len() - after.trim_start_matches(is_in_word).len();
+    (start < end).then_some(start..end)
+}
+
+/// The places in `text` with what is written at `selection`. A selected word is
+/// only looked for as a word, not as a part of others.
+pub fn places_like(text: &str, selection: &Range<usize>) -> Vec<Range<usize>> {
+    let wanted = &text[selection.clone()];
+    if wanted.is_empty() {
+        return Vec::new();
+    }
+    let stands_alone = |place: &Range<usize>| {
+        !text[..place.start].ends_with(is_in_word) && !text[place.end..].starts_with(is_in_word)
+    };
+    let is_word = wanted.chars().all(is_in_word) && stands_alone(selection);
+    (text.match_indices(wanted))
+        .map(|(at, _)| at..at + wanted.len())
+        .filter(|place| !is_word || stands_alone(place))
+        .collect()
 }
 
 /// The replacement of one range of text and the selection to show afterwards.
@@ -453,6 +513,20 @@ mod tests {
     }
 
     const COMMENT: LineEdit = LineEdit::ToggleComment("//", "");
+
+    #[test]
+    fn a_word_is_found_again_only_as_a_word() {
+        let text = "let name = names.name; // naïve_name";
+        assert_eq!(word_at(text, 4), Some(4..8));
+        assert_eq!(word_at(text, 8), Some(4..8));
+        assert_eq!(word_at(text, 10), None);
+        assert_eq!(places_like(text, &(4..8)), [4..8, 17..21]);
+        // Part of a word is found in all of them.
+        assert_eq!(places_like(text, &(4..7)).len(), 4);
+        assert!(places_like(text, &(4..4)).is_empty());
+        let last = word_at(text, text.len()).unwrap();
+        assert_eq!(&text[last], "naïve_name");
+    }
 
     #[test]
     fn a_comment_with_an_end_surrounds_each_line() {

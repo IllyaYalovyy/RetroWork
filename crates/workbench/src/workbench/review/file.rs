@@ -738,6 +738,8 @@ pub(super) struct OldText {
     text: Arc<str>,
     language: Option<&'static str>,
     width: Option<usize>,
+    /// Whether spaces are marked and levels of indentation have lines.
+    marks: Option<(bool, bool)>,
     _redraws: Subscription,
 }
 
@@ -763,6 +765,7 @@ impl OldText {
             text: Arc::from(""),
             language: None,
             width: None,
+            marks: None,
             _redraws: redraws,
         }
     }
@@ -783,6 +786,13 @@ impl OldText {
                 hard_tabs: false,
             };
             (self.input).update(cx, |input, cx| input.set_tab_size(size, cx));
+        }
+        let marks = (style.whitespace, style.indent_guides);
+        if self.marks.replace(marks) != Some(marks) {
+            (self.input).update(cx, |input, cx| {
+                input.set_show_whitespaces(marks.0, window, cx);
+                input.set_indent_guides(marks.1, window, cx);
+            });
         }
         if self.language != language {
             self.language = language;

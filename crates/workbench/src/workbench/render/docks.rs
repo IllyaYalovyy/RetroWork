@@ -352,7 +352,7 @@ impl Workbench {
         choices: Vec<Choice>,
         cx: &mut Context<Self>,
     ) -> Div {
-        let items = self.choice_items(id.clone(), command, choices, cx);
+        let items = self.choice_items(id.clone(), command, choices, Scope::Workbench, cx);
         let button = Button::new(eid(id.clone()))
             .ghost()
             .xsmall()

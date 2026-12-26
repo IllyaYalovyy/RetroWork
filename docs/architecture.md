@@ -1092,9 +1092,13 @@ platform's `DocumentSession`, `DocumentFile` and recovery store, which the
 workbench editor shares.
 
 The editor registers `editor.font-family`, `editor.font-size`,
-`editor.tab-width` and `editor.insert-spaces`. Each source document reports
-them in `SourceModel::style`, a `SourceStyle` of font family, font size and an
-`Indentation` (width, tabs or spaces, and its `IndentationOrigin`). Reading
+`editor.tab-width`, `editor.insert-spaces`, `editor.soft-wrap`,
+`editor.show-whitespace` and `editor.indent-guides`. Each source document reports
+them in `SourceModel::style`, a `SourceStyle` of font family, font size, an
+`Indentation` (width, tabs or spaces, and its `IndentationOrigin`), wrapping and
+marks. Its commands Source Text, Code Folds and Add Caret each offer their
+variants as choices. The first writes the settings; the other two ask the front
+end with a `LineCommand`, because folds and carets live in the editor. Reading
 the settings on each request makes a saved settings file reach open documents
 without a restart. The indentation of a file is decided part by part
 (width, tabs) by the first of: `rustfmt.toml` or `.rustfmt.toml` found in the

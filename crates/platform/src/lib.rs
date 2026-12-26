@@ -109,7 +109,9 @@ pub use gutter::{
 };
 pub use id::{CommandId, DocumentKind, IdError, MenuId, ModuleId, ViewId};
 pub use layout::{DockLayout, DockState};
-pub use line_edit::{LineCommand, LineEdit, TextChange};
+pub use line_edit::{
+    FoldCommand, LineCommand, LineEdit, NewCaret, TextChange, places_like, word_at,
+};
 pub use model::{
     ChooserCommand, ChooserModel, ChooserRow, CloseError, FilterModel, Followed, Indentation,
     IndentationOrigin, InputAction, InputModel, MarkdownModel, NameKind, PropertyModel, Reveal,

@@ -13,8 +13,9 @@
 //! A review shows its files with the same editors. A file that also has a tab
 //! has one view in the review and one in the tab.
 
-use super::*;
+use super::{exchange::Screen, *};
 use gpui::{MouseUpEvent, Point, component::input::InputEdit};
+use retrowork_platform::SourceStyle;
 
 /// The most lines that stay above the caret when the editor scrolls to it.
 const LINES_ABOVE: f64 = 8.;
@@ -68,6 +69,30 @@ impl SourceEditor {
         (self.input).update(cx, |state, cx| scroll_to_caret(state, font_size, cx));
     }
 
+    /// Shows the text as `style` says. What was on the screen stays there when
+    /// the size of the letters changes. The lines of a review do not wrap,
+    /// because both sides have to stay level.
+    pub(super) fn show_look(&mut self, style: &SourceStyle, window: &mut Window, cx: &mut App) {
+        let look = Look {
+            font_size: style.font_size,
+            soft_wrap: style.soft_wrap && self.place.review.is_none(),
+            whitespace: style.whitespace,
+            indent_guides: style.indent_guides,
+        };
+        let old = self.look.replace(look);
+        if old == Some(look) {
+            return;
+        }
+        self.input.update(cx, |state, cx| {
+            state.set_soft_wrap(look.soft_wrap, window, cx);
+            state.set_show_whitespaces(look.whitespace, window, cx);
+            state.set_indent_guides(look.indent_guides, window, cx);
+            if old.is_some_and(|old| old.font_size != look.font_size) {
+                Screen::of(state).resize(state, row_height(look.font_size), cx);
+            }
+        });
+    }
+
     /// Shows `view` in this editor without giving it the keyboard. The scroll
     /// position is applied when the editor is next laid out, so the editor
     /// does not scroll to the caret instead.
@@ -78,6 +103,11 @@ impl SourceEditor {
         });
         self.pending_scroll = Some(view.scroll);
     }
+}
+
+/// The height of a row of the component's editor with letters of `font_size`.
+fn row_height(font_size: u32) -> f64 {
+    f64::from((font_size as f32 * 1.5).round())
 }
 
 /// The row that the line with the caret starts at.
@@ -105,8 +135,7 @@ pub(in crate::workbench) fn scroll_to_caret(
     font_size: u32,
     cx: &mut Context<EditorState>,
 ) {
-    let height =
-        f64::from((state.line_height()).map_or((font_size as f32 * 1.5).round(), f32::from));
+    let height = (state.line_height()).map_or(row_height(font_size), |height| height.into());
     let third =
         (state.text_bounds()).map(|text| f64::from(f32::from(text.size.height)) / height / 3.);
     let above = third.map_or(LINES_ABOVE, |third| third.min(LINES_ABOVE));

@@ -398,8 +398,15 @@ to closed files, but the marks of such a file are right when it is opened.
   and its last valid values stay. File > Settings… (Ctrl+Alt+P) lists every
   setting with value, source and description, filters them, and opens either
   file in the editor. See [Settings](#settings).
+- View > Source Text zooms, wraps long lines and shows whitespace and indent
+  guides; View > Code Folds folds and unfolds blocks; Edit > Add Caret adds a
+  caret above, below, at the next or at every occurrence of the selected text. An
+  edit at several carets is one change for undo, the language server and the
+  file. Folds come from the grammar of the file's language and are not kept
+  after a restart. The interface around the text has no zoom of its own yet.
 - Editor and appearance settings: `editor.font-family`, `editor.font-size`,
-  `editor.tab-width`, `editor.insert-spaces` and `workbench.theme` (`light`,
+  `editor.tab-width`, `editor.insert-spaces`, `editor.soft-wrap`,
+  `editor.show-whitespace`, `editor.indent-guides` and `workbench.theme` (`light`,
   `dark`, `system`) apply to the open editors and the whole workbench when the
   settings file is saved. Tab and automatic indent insert the indentation in
   effect; a `rustfmt.toml` (Rust files) and then an `.editorconfig` take
@@ -935,7 +942,9 @@ brings the default back.
 
 - **Settings.** `editor.font-family` (empty: the theme's monospace font),
   `editor.font-size` (6–72, default 13), `editor.tab-width` (1–16, default 4),
-  `editor.insert-spaces` (default true) and `workbench.theme` (default
+  `editor.insert-spaces` (default true), `editor.soft-wrap` (default false),
+  `editor.show-whitespace` (default false), `editor.indent-guides` (default
+  true) and `workbench.theme` (default
   `light`). Values come from the user and project settings files like every
   setting and apply to open editors at once; the project file may set them.
 - **Indentation.** The widget's own Tab key and automatic indent (Enter after

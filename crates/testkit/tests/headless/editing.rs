@@ -962,6 +962,65 @@ fn undoing_a_line_command_puts_the_caret_back(cx: &mut TestAppContext) {
     ui.expect_text("doc.source", "axlpha").unwrap();
 }
 
+/// The size of the letters, folding, wrapping and several carets, all by key.
+#[gpui::test]
+fn text_is_zoomed_folded_and_typed_in_several_places(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let directory = tempfile::tempdir().unwrap();
+    let settings = directory.path().join("settings.toml");
+    let path = directory.path().join("main.sh");
+    let text = "count\nmain() {\n    all=\"$count $count\"\n    discount\n}\n";
+    fs::write(&path, format!("{text}# {}\n# end\n", "long ".repeat(100))).unwrap();
+    let mut driver = Headless::launch(cx, editing_platform(&settings, &[&path]));
+    let mut ui = Ui::new(&mut driver);
+    ui.click("doc.source").unwrap();
+    ui.press("ctrl-home").unwrap();
+
+    ui.press("ctrl-alt-=").unwrap();
+    ui.expect_text_contains("doc.font", "14px").unwrap();
+    ui.press("ctrl-alt-0").unwrap();
+    ui.expect_text_contains("doc.font", "13px").unwrap();
+
+    // The word at the caret, then its two other places. Undo takes back what
+    // was typed at all three.
+    ui.press_repeatedly("ctrl-d", 3).unwrap();
+    ui.expect_text_contains("status.position", "3 carets")
+        .unwrap();
+    ui.press("ctrl-d").unwrap();
+    ui.expect_text_contains("status.message", "Every place")
+        .unwrap();
+    ui.type_text("sum").unwrap();
+    ui.expect_text("doc.source", "sum").unwrap();
+    ui.press("escape").unwrap();
+    ui.press_repeatedly("down", 2).unwrap();
+    ui.expect_text("doc.source", "    all=\"$sum $sum\"")
+        .unwrap();
+    ui.press_repeatedly("ctrl-z", 2).unwrap();
+    ui.press("ctrl-home").unwrap();
+    ui.expect_text("doc.source", "count").unwrap();
+
+    // Folding hides the body from the arrow keys too.
+    ui.press_repeatedly("down", 2).unwrap();
+    ui.press("ctrl--").unwrap();
+    ui.expect_text("doc.source", "main() {").unwrap();
+    ui.press("down").unwrap();
+    ui.expect_text("doc.source", "}").unwrap();
+    ui.press("ctrl-=").unwrap();
+    ui.press("up").unwrap();
+    ui.expect_text("doc.source", "    discount").unwrap();
+
+    // The next row of a wrapped line is the same line.
+    ui.press_repeatedly("down", 2).unwrap();
+    ui.press("alt-z").unwrap();
+    ui.press("down").unwrap();
+    ui.expect_text_contains("doc.position", "Ln 6,").unwrap();
+    ui.press("alt-z").unwrap();
+    ui.press("down").unwrap();
+    ui.expect_text("doc.source", "# end").unwrap();
+    let written = fs::read_to_string(&settings).unwrap();
+    assert!(written.contains("soft-wrap = false"), "{written}");
+}
+
 /// Offers names at the caret of the active document.
 struct Offers;
 

@@ -38,9 +38,13 @@
 //!   follow the file, and edited ones keep their text and show the conflict;
 //! - restoration of unsaved text that the platform recovered after an
 //!   interrupted session;
+//! - **Source Text** and **Code Folds** in the View menu and **Add Caret** in the
+//!   Edit menu: the size of the letters, soft wrapping, marks for spaces and
+//!   indentation, folding, and several carets;
 //! - the settings `editor.font-family`, `editor.font-size`,
-//!   `editor.tab-width` and `editor.insert-spaces`. The font and the
-//!   indentation of each source reach the front end in its
+//!   `editor.tab-width`, `editor.insert-spaces`, `editor.soft-wrap`,
+//!   `editor.show-whitespace` and `editor.indent-guides`. What they say about a
+//!   source reaches the front end in its
 //!   [`SourceStyle`](retrowork_platform::SourceStyle). A `rustfmt.toml` or
 //!   `.editorconfig` value for the file takes precedence over the indentation
 //!   settings. Those files are read when a document loads and when an
@@ -64,6 +68,7 @@ mod history;
 mod indentation;
 mod languages;
 mod settings;
+mod text_view;
 mod watch;
 
 use std::{path::Path, rc::Rc};
@@ -266,7 +271,8 @@ impl Module for EditorModule {
             languages.register(cx, language)?;
         }
         cx.provide(Rc::clone(&languages))?;
-        let style_of = settings::EditorSettings::register(cx)?.style_of();
+        let settings = Rc::new(settings::EditorSettings::register(cx)?);
+        let style_of = Rc::clone(&settings).style_of();
         cx.provide(Rc::new(DefaultStyle(style_of.clone())))?;
         let history = Rc::new(history::History::default());
         cx.observe_documents(history.clone());
@@ -319,6 +325,7 @@ impl Module for EditorModule {
         cx.key_binding("ctrl-/", CommandId::literal(COMMAND_TOGGLE_COMMENT), None)?;
         register_line_commands(cx, &languages)?;
         register_editing(cx)?;
+        text_view::contribute(cx, &settings)?;
         for (command, words) in [
             (COMMAND_NEW_FILE, &["create"] as &[_]),
             (COMMAND_RELOAD, &["revert", "refresh"] as &[_]),

@@ -501,7 +501,7 @@ impl Workbench {
         if let Some(id) = source.context_id() {
             (self.platform.shell_mut().trace_mut()).record("context_menu.opened", id);
         }
-        let items = self.popup_items(&source, &rows, window, cx);
+        let items = self.popup_items(&source, &rows, scope, window, cx);
         let action_context = previous.clone();
         let popup = PopupMenu::build(window, cx, move |menu, window, _| {
             let menu = fitted(menu, window).action_context(action_context);
@@ -563,7 +563,7 @@ impl Workbench {
             return;
         }
         let popup = shown.popup.clone();
-        let items = self.popup_items(&shown.source, &rows, window, cx);
+        let items = self.popup_items(&shown.source, &rows, shown.scope, window, cx);
         popup.update(cx, |popup, cx| {
             popup.rebuild(window, cx, |menu, _, _| with_lines(menu, items));
         });
@@ -611,12 +611,12 @@ impl Workbench {
                 Some(MenuRow {
                     id: format!("menu.{menu}.{}", item.id),
                     title: item.title.clone(),
-                    chord: self
-                        .keymap
-                        .chord(scope, &item.command, item.args.as_ref())
-                        .or_else(|| item.key.clone())
-                        .map(|chord| chord.display())
-                        .unwrap_or_default(),
+                    chord: self.shown_chord(
+                        scope,
+                        &item.command,
+                        item.args.as_ref(),
+                        item.key.as_ref(),
+                    ),
                     checked: self.platform.command_checked(&item.command) == Some(true),
                     command: item.command.clone(),
                     args: item.args.clone(),
@@ -627,6 +627,19 @@ impl Workbench {
                 })
             })
             .collect()
+    }
+
+    /// How the shortcut of `command` with `args` is written, or else the key
+    /// `known` for what it does. Empty without any.
+    fn shown_chord(
+        &self,
+        scope: Scope,
+        command: &CommandId,
+        args: Option<&Value>,
+        known: Option<&KeyChord>,
+    ) -> String {
+        let chord = self.keymap.chord(scope, command, args);
+        (chord.as_ref().or(known)).map_or_else(String::new, KeyChord::display)
     }
 
     /// Reports whether a menu action can run, including Exit during the shutdown wait.
@@ -682,12 +695,12 @@ impl Workbench {
                 vec![MenuRow {
                     id,
                     title: item.title.clone(),
-                    chord: self
-                        .keymap
-                        .chord(scope, &item.command, item.args.as_ref())
-                        .or_else(|| item.key.clone())
-                        .map(|chord| chord.display())
-                        .unwrap_or_default(),
+                    chord: self.shown_chord(
+                        scope,
+                        &item.command,
+                        item.args.as_ref(),
+                        item.key.as_ref(),
+                    ),
                     command: item.command.clone(),
                     choices: None,
                     disabled,
@@ -705,6 +718,7 @@ impl Workbench {
         &self,
         source: &MenuSource,
         rows: &[MenuRow],
+        scope: Scope,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<(i32, PopupMenuItem)> {
@@ -713,7 +727,7 @@ impl Workbench {
             .map(|row| {
                 let item = if let Some(choices) = &row.choices {
                     let (id, command) = (row.id.clone(), row.command.clone());
-                    let choices = self.choice_items(id, command, choices.clone(), cx);
+                    let choices = self.choice_items(id, command, choices.clone(), scope, cx);
                     let submenu = PopupMenu::build(window, cx, |menu, window, _| {
                         choices(fitted(menu, window))
                     });
@@ -731,12 +745,13 @@ impl Workbench {
     /// Adds the choices of `command` to a menu of the component library, and
     /// after a line the commands that change what there is to choose from.
     /// Picking a choice records `control` as operated and runs the command with
-    /// it.
+    /// it. The rows name the shortcuts of `scope`.
     pub(super) fn choice_items(
         &self,
         control: String,
         command: CommandId,
         choices: Vec<Choice>,
+        scope: Scope,
         cx: &mut Context<Self>,
     ) -> impl Fn(PopupMenu) -> PopupMenu + use<> {
         type Pick = (ChoiceRow, String, CommandId, Option<Value>);
@@ -745,6 +760,7 @@ impl Workbench {
                 let row = ChoiceRow {
                     id: format!("{control}.{id}"),
                     title: choice.label.clone(),
+                    chord: self.shown_chord(scope, &command, Some(&choice.args), None),
                     selected: choice.selected,
                     refused: choice.unavailable.clone(),
                     disabled: None,
@@ -763,6 +779,7 @@ impl Workbench {
                 let row = ChoiceRow {
                     id: id.clone(),
                     title: spec.title.clone(),
+                    chord: self.shown_chord(scope, &spec.id, None, None),
                     selected: false,
                     refused: None,
                     disabled: self.platform.command_disabled_reason(&spec.id, None),
@@ -1006,6 +1023,8 @@ fn with_lines(menu: PopupMenu, items: Vec<(i32, PopupMenuItem)>) -> PopupMenu {
 struct ChoiceRow {
     id: String,
     title: String,
+    /// The shortcut that picks it; empty for none.
+    chord: String,
     selected: bool,
     /// Why the choice would not work, which its row says. It can be picked
     /// nevertheless.
@@ -1018,28 +1037,30 @@ impl ChoiceRow {
     fn item(self, frame: SharedFrame) -> PopupMenuItem {
         let (selected, enabled) = (self.selected, self.disabled.is_none());
         PopupMenuItem::element(move |_, _| {
-            let title = || div().child(self.title.clone());
             let probe = Probe::new(self.id.clone(), Role::MenuItem, self.title.clone())
                 .selected(selected)
                 .disabled_reason(self.disabled.clone());
-            let row = div().relative();
-            match self.refused.clone() {
-                None => row.child(title()).child(probe.element(&frame)),
-                Some(reason) => {
-                    let warning = Icon::new(IconName::TriangleAlert).size(px(14.));
-                    let marked = div().flex().items_center().gap_1();
-                    row.flex()
-                        .flex_col()
-                        .child(marked.child(warning).child(title()))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(text_muted())
-                                .child(reason.clone()),
-                        )
-                        .child(probe.value(reason).element(&frame))
-                }
-            }
+            let probe = match self.refused.as_ref().unwrap_or(&self.chord) {
+                value if value.is_empty() => probe,
+                value => probe.value(value.clone()),
+            };
+            let warning =
+                (self.refused.is_some()).then(|| Icon::new(IconName::TriangleAlert).size(px(14.)));
+            let muted = |text: &String| div().text_color(text_muted()).child(text.clone());
+            div()
+                .relative()
+                .w_full()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .children(warning)
+                        .child(self.title.clone())
+                        .child(muted(&self.chord).ml_auto().pl_4()),
+                )
+                .children(self.refused.as_ref().map(|reason| muted(reason).text_xs()))
+                .child(probe.element(&frame))
         })
         .checked(selected)
         .disabled(!enabled)

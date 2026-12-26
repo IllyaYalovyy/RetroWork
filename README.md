@@ -831,9 +831,21 @@ Appearance and editing are settings too. `workbench.theme` is `"light"` (the
 default), `"dark"` or `"system"`, which follows the desktop's light or dark
 choice; the whole workbench, the editor and the syntax colours change when the
 file is saved. View > Theme changes it without opening the file. `editor.font-family` (empty uses the theme's monospace font),
-`editor.font-size` (6 to 72 pixels), `editor.tab-width` (1 to 16 columns) and
-`editor.insert-spaces` (`false` indents with tab characters) apply to every
-open editor at once. They decide what Tab and automatic indent after `{` insert.
+`editor.font-size` (6 to 72 pixels), `editor.tab-width` (1 to 16 columns),
+`editor.insert-spaces` (`false` indents with tab characters),
+`editor.soft-wrap`, `editor.show-whitespace` and `editor.indent-guides` apply to
+every open editor at once. **View > Source Text** changes the size, soft
+wrapping and the marks without opening the file:
+
+| Command | Shortcut |
+| --- | --- |
+| Zoom In / Zoom Out / Reset Zoom | Ctrl+Alt+= / Ctrl+Alt+- / Ctrl+Alt+0 |
+| Soft Wrap: a long line goes on in the next row | Alt+Z |
+| Whitespace: marks for spaces and tabs | |
+| Indent Guides: a line for each level | |
+
+The lines of a review never wrap, so that both sides stay level. The two
+indentation settings decide what Tab and automatic indent after `{` insert.
 For a file, a `rustfmt.toml` (Rust files only: `tab_spaces`, `hard_tabs`) and
 then an `.editorconfig` (`indent_style`, `indent_size`, `tab_width`) take
 precedence over these two indentation settings, part by part. The status line
@@ -1272,6 +1284,23 @@ line out). Each is one edit, so one **Ctrl+Z** reverts it:
 | Duplicate Line (the copy goes below and is selected) | Ctrl+Shift+Down |
 | Move Line Up / Move Line Down | Alt+Shift+Up / Alt+Shift+Down |
 | Delete Line | Ctrl+E |
+
+**Edit > Add Caret** puts more carets into the text, and typing goes to all of
+them. The status bar says how many there are, one **Ctrl+Z** takes back the edit
+in all places, and Escape returns to one caret. **View > Code Folds** hides the
+body of a block; the arrow beside its first line does the same with the mouse.
+Both also work in a read-only file:
+
+| Command | Shortcut |
+| --- | --- |
+| Add a caret above / below | Alt+Shift+[ / Alt+Shift+] |
+| Select the word, then also its next occurrence | Ctrl+D |
+| Select all occurrences | Ctrl+Shift+L |
+| Fold / unfold the block at the caret | Ctrl+- / Ctrl+= |
+| Fold / unfold all blocks | Ctrl+Shift+- / Ctrl+Shift+= |
+
+Alt with a click adds a caret with the mouse. A selected word is found again
+only as a whole word; any other selected text also inside of words.
 
 Toggle Comment puts `// ` at the shallowest indentation of the lines, or takes
 the marker out when every non-blank line has it; indentation is kept. The marker

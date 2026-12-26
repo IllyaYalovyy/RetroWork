@@ -111,6 +111,16 @@ impl Screen {
         }
     }
 
+    /// Scrolls `input` so that the line stays where it is when its rows get the
+    /// height `new`.
+    pub(super) fn resize(self, input: &mut EditorState, new: f64, cx: &mut Context<EditorState>) {
+        let Some(old) = input.line_height() else {
+            return;
+        };
+        let moved = self.row as f64 * (f64::from(f32::from(old)) - new);
+        input.set_scroll_y_f64((input.scroll_y_f64() + moved).min(0.), cx);
+    }
+
     /// Scrolls `input` as far as `changes` moved the line. A caret that was in
     /// view stays in view, wherever it went.
     pub(super) fn restore(

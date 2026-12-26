@@ -206,22 +206,13 @@ fn the_go_menu_starts_with_back_and_forward() {
             ("Forward".to_owned(), COMMAND_FORWARD.to_owned())
         ]
     );
-    let keys: Vec<_> = (contributions.key_bindings().iter())
-        .filter(|binding| binding.chord.as_str().starts_with("alt-"))
-        .filter(|binding| binding.chord.as_str().len() <= "alt-right".len())
-        .map(|binding| {
-            (
-                binding.chord.as_str().to_owned(),
-                binding.command.to_string(),
-            )
-        })
-        .collect();
+    let key = |command| {
+        let chord = contributions.chord_for(&CommandId::literal(command), None);
+        chord.expect("a shortcut").as_str()
+    };
     assert_eq!(
-        keys,
-        [
-            ("alt-left".to_owned(), COMMAND_BACK.to_owned()),
-            ("alt-right".to_owned(), COMMAND_FORWARD.to_owned())
-        ]
+        [key(COMMAND_BACK), key(COMMAND_FORWARD)],
+        ["alt-left", "alt-right"]
     );
 }
 

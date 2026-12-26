@@ -1,7 +1,8 @@
 //! Editing commands on the active source's editor: Undo, Redo, Select All, the
 //! clipboard commands Cut, Copy and Paste, and on lines Indent, Outdent, Toggle
 //! Comment, Duplicate Line, Move Line Up and Down, and Delete Line. Copy and
-//! Select All also work on the text of a view.
+//! Select All also work on the text of a view. Folding code and adding carets are
+//! here too.
 //!
 //! The editor component does all but the last five itself, so those commands
 //! ask it through its own actions. It changes the line of a selection's end
@@ -16,9 +17,15 @@
 use super::*;
 use gpui::{
     Action,
-    component::input::{Copy, Cut, EditorState, Indent, Outdent, Paste, Redo, SelectAll, Undo},
+    component::input::{
+        Copy, Cut, EditorState, FoldRange, Indent, Outdent, Paste, Position, Redo, RopeExt as _,
+        SelectAll, Undo,
+    },
 };
-use retrowork_platform::{LineCommand, LineEdit};
+use retrowork_platform::{FoldCommand, LineCommand, LineEdit, NewCaret, places_like, word_at};
+
+/// Most carets that one command makes. Each edit goes to every one of them.
+const MAX_CARETS: usize = 1000;
 
 impl Workbench {
     /// Carries out `command` in the text of the view that has the keyboard, or
@@ -37,6 +44,8 @@ impl Workbench {
         let Some(editor) = text.map(|text| text.input.clone()).or_else(source) else {
             return;
         };
+        let in_review = (self.source_editors.values())
+            .any(|source| source.input == editor && source.place.review.is_some());
         editor.update(cx, |editor, cx| editor.focus(window, cx));
         match command {
             LineCommand::Indent => shift_lines(&Indent, &editor, window, cx),
@@ -52,13 +61,140 @@ impl Workbench {
             LineCommand::Undo => dispatch(&Undo, &editor, window, cx),
             LineCommand::Redo => dispatch(&Redo, &editor, window, cx),
             LineCommand::SelectAll => dispatch(&SelectAll, &editor, window, cx),
-            LineCommand::Edit(edit) => {
-                if let Err(reason) = edit_lines(edit, &editor, window, cx) {
-                    self.platform.shell_mut().set_status(reason);
+            LineCommand::Fold(command) => {
+                let folded = if in_review {
+                    Err("A review hides unchanged lines itself")
+                } else {
+                    editor.update(cx, |editor, cx| fold(command, editor, cx))
+                };
+                self.tell_refusal(folded);
+            }
+            // The library does not export these two actions.
+            LineCommand::AddCaret(place @ (NewCaret::Above | NewCaret::Below)) => {
+                let name = if place == NewCaret::Above {
+                    "input::AddCursorAbove"
+                } else {
+                    "input::AddCursorBelow"
+                };
+                if let Ok(action) = cx.build_action(name, None) {
+                    dispatch(action.as_ref(), &editor, window, cx);
                 }
+            }
+            LineCommand::AddCaret(NewCaret::NextMatch) => {
+                let added = editor.update(cx, select_next_match);
+                self.tell_refusal(added);
+            }
+            LineCommand::AddCaret(NewCaret::AllMatches) => {
+                let added = editor.update(cx, select_all_matches);
+                self.tell_refusal(added);
+            }
+            LineCommand::Edit(edit) => {
+                let edited = edit_lines(edit, &editor, window, cx);
+                self.tell_refusal(edited);
             }
         }
     }
+
+    /// Says in the status bar why a command did nothing.
+    fn tell_refusal(&mut self, result: Result<(), &'static str>) {
+        if let Err(reason) = result {
+            self.platform.shell_mut().set_status(reason);
+        }
+    }
+}
+
+/// Folds blocks of `editor`, or opens them. A caret that would be in a line that
+/// is hidden goes to the line that stays.
+fn fold(
+    command: FoldCommand,
+    editor: &mut EditorState,
+    cx: &mut Context<EditorState>,
+) -> Result<(), &'static str> {
+    let line = editor.cursor_position().line as usize;
+    let folded = editor.display_map().folded_ranges().to_vec();
+    let is_around = |block: &&FoldRange| (block.start_line..=block.end_line).contains(&line);
+    match command {
+        FoldCommand::Fold => {
+            // The candidates are in the order of their first lines, so the last
+            // one around the caret is the innermost.
+            let hides = |block: &&FoldRange| block.start_line + 1 < block.end_line;
+            let block = (editor.fold_candidates().iter().rev())
+                .filter(is_around)
+                .find(|block| hides(block) && !folded.contains(block))
+                .ok_or("There is no block to fold here")?;
+            editor.set_folded(block.start_line, true, cx);
+        }
+        FoldCommand::Unfold => {
+            let block = (folded.iter().find(is_around)).ok_or("Nothing is folded here")?;
+            editor.set_folded(block.start_line, false, cx);
+        }
+        FoldCommand::FoldAll => editor.fold_all(cx),
+        FoldCommand::UnfoldAll => editor.unfold_all(cx),
+    }
+    let hidden_in = (editor.display_map().folded_ranges().iter())
+        .find(|block| block.start_line < line && line < block.end_line)
+        .map(|block| block.start_line);
+    let position = match hidden_in {
+        Some(first) => Position::new(first as u32, u32::MAX),
+        None => editor.cursor_position(),
+    };
+    let caret = editor.text().position_to_offset(&position);
+    editor.set_selected_range(caret..caret, cx);
+    sources::scroll_to_caret(editor, 0, cx);
+    Ok(())
+}
+
+/// Adds the next place of `editor` with the text that is selected last. With
+/// nothing selected, selects the words at the carets.
+fn select_next_match(
+    editor: &mut EditorState,
+    cx: &mut Context<EditorState>,
+) -> Result<(), &'static str> {
+    let text = editor.text().to_string();
+    let selected = editor.selected_range();
+    let known = editor.selections();
+    if selected.is_empty() {
+        let words: Vec<_> = (known.into_iter())
+            .filter_map(|(caret, _)| Some((word_at(&text, caret.end)?, false)))
+            .collect();
+        if words.is_empty() {
+            return Err("There is no word at the caret");
+        }
+        editor.set_selections(words, cx);
+        cx.notify();
+        return Ok(());
+    }
+    let places = places_like(&text, &selected);
+    let (before, after) =
+        places.split_at(places.partition_point(|place| place.start < selected.end));
+    let next = (after.iter().chain(before))
+        .find(|place| known.iter().all(|(range, _)| range != *place))
+        .ok_or("Every place with this text is selected")?;
+    editor.add_selection(next.clone(), cx);
+    Ok(())
+}
+
+/// Selects every place of `editor` with the text that is selected, or with the
+/// word at the caret. The page stays where it is.
+fn select_all_matches(
+    editor: &mut EditorState,
+    cx: &mut Context<EditorState>,
+) -> Result<(), &'static str> {
+    let text = editor.text().to_string();
+    let selected = match editor.selected_range() {
+        caret if caret.is_empty() => {
+            word_at(&text, caret.start).ok_or("There is no word at the caret")?
+        }
+        selected => selected,
+    };
+    let others = places_like(&text, &selected).into_iter();
+    let others = others.filter(|place| *place != selected).take(MAX_CARETS);
+    let all = std::iter::once(selected.clone()).chain(others);
+    let page = editor.scroll_offset();
+    editor.set_selections(all.map(|place| (place, false)).collect(), cx);
+    editor.set_scroll_offset(page, cx);
+    cx.notify();
+    Ok(())
 }
 
 /// Runs the editor component's `action` on `editor`.

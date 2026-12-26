@@ -79,6 +79,8 @@ pub(super) struct SourceEditor {
     reveal: Option<Reveal>,
     /// The indentation the editor was last given.
     indentation: Option<Indentation>,
+    /// The look that the editor was last given.
+    look: Option<Look>,
     /// How many session replacements the editor has shown.
     replacements: u64,
     /// The diagnostics in the editor, with the session revision and the
@@ -104,6 +106,15 @@ pub(super) struct SourceEditor {
     /// What the review adds while it shows this editor.
     pub(super) dressing: Option<Dressing>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// How an editor shows its text, besides the colours.
+#[derive(Clone, Copy, PartialEq)]
+struct Look {
+    font_size: u32,
+    soft_wrap: bool,
+    whitespace: bool,
+    indent_guides: bool,
 }
 
 /// What a view draws around its editor, once the editor is up to date.
@@ -236,6 +247,7 @@ impl Workbench {
             match_brackets: false,
             reveal: None,
             indentation: None,
+            look: None,
             replacements: 0,
             diagnostics: None,
             underlines: None,
@@ -447,6 +459,7 @@ impl Workbench {
             });
             editor.indentation = Some(model.style.indentation);
         }
+        editor.show_look(&model.style, window, cx);
         if editor.language != model.language {
             let rules = model
                 .language
@@ -747,6 +760,10 @@ impl Workbench {
         let state = editor.input.read(cx);
         let caret = text_point_at(state.text(), state.cursor());
         let mut place = format!("Ln {}, Col {}", caret.line, caret.column);
+        let carets = state.selections().len();
+        if carets > 1 {
+            place.push_str(&format!(", {carets} carets"));
+        }
         let selected = (state.selected_text().chars())
             .take(MOST_COUNTED + 1)
             .count();
