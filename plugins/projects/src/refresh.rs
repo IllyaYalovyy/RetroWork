@@ -1173,20 +1173,16 @@ impl ProjectWorkspace {
                 session.refresh.reload_pending = true;
                 return Ok(());
             }
-            (
-                id,
-                session
-                    .refresh
-                    .watch
-                    .as_ref()
-                    .map(|watch| Arc::clone(&watch.signals)),
-            )
+            let signals = session.refresh.watch.as_ref().map(|watch| {
+                // The watch starts what has to wait for another refresh.
+                watch.request(FULL | MANUAL);
+                Arc::clone(&watch.signals)
+            });
+            (id, signals)
         };
-        if let Some(signals) = signals {
-            signals.changes.fetch_or(FULL | MANUAL, Ordering::AcqRel);
-            self.start_refresh(id, &signals, cx);
-        } else {
-            self.run_refresh(id, FULL | MANUAL, cx);
+        match signals {
+            Some(signals) => self.start_refresh(id, &signals, cx),
+            None => self.run_refresh(id, FULL | MANUAL, cx),
         }
         Ok(())
     }

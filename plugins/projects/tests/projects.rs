@@ -383,9 +383,10 @@ fn command(id: &str) -> CommandId {
     CommandId::new(id).unwrap()
 }
 
-/// Runs inbox completions until `condition` holds.
+/// Runs inbox completions until `condition` holds. Some tools leave the
+/// processors to other programs, so they can need long on a busy machine.
 fn settle(platform: &mut Platform, what: &str, condition: impl Fn(&Platform) -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(60);
     while !condition(platform) {
         assert!(Instant::now() < deadline, "timed out waiting until {what}");
         platform.wait(Duration::from_millis(50));
@@ -5156,8 +5157,6 @@ fn unrelated_save_completion_does_not_advance_a_batch_and_late_edit_blocks_launc
 
 #[test]
 fn deferred_build_spawn_failure_can_retry_the_original_target() {
-    use std::os::unix::fs::PermissionsExt;
-
     let directory = project("echo built \"$1\"\n");
     let program = directory.path().join("missing-tool");
     let mut platform = asking_platform();
@@ -5215,8 +5214,7 @@ fn deferred_build_spawn_failure_can_retry_the_original_target() {
     );
 
     workspace(&platform).set_scope(Scope::Project).unwrap();
-    fs::write(&program, "#!/bin/sh\nexec /bin/sh \"$@\"\n").unwrap();
-    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+    std::os::unix::fs::symlink("/bin/sh", &program).unwrap();
     platform
         .view_event(
             &view(retrowork_projects::VIEW_HEALTH),
@@ -5284,6 +5282,30 @@ fn saving_a_workspace_file_elsewhere_does_not_admit_stale_source() {
 }
 
 #[test]
+fn a_reload_waits_for_the_one_that_is_under_way() {
+    let directory = project("echo ok");
+    let signs = tempfile::tempdir().unwrap();
+    let (reading, go) = (signs.path().join("reading"), signs.path().join("go"));
+    let mut platform = platform();
+    open(&mut platform, directory.path());
+    let script = format!(
+        "cat fake.project; touch '{}'; until [ -e '{}' ]; do sleep 0.01; done",
+        reading.display(),
+        go.display()
+    );
+    // The new file has the project read again.
+    fs::write(directory.path().join("discovery.sh"), script).unwrap();
+    settle(&mut platform, "the project is read", |_| reading.exists());
+    fs::write(directory.path().join("fake.project"), "lib added\n").unwrap();
+    execute(&mut platform, retrowork_projects::COMMAND_RELOAD).unwrap();
+    fs::write(&go, "").unwrap();
+    settle(&mut platform, "the new target is there", |platform| {
+        let project = workspace(platform).project().unwrap();
+        project.units[0].targets[0].id == "lib:added"
+    });
+}
+
+#[test]
 fn reload_keeps_a_running_session_and_recovers_after_an_invalid_model() {
     let directory = project(
         "echo 'W tool.src:1 retained diagnostic'; while [ ! -f release ]; do sleep 0.02; done\n",
@@ -5325,6 +5347,11 @@ target = "bin:obsolete"
     execute(&mut platform, COMMAND_BUILD).unwrap();
     settle(&mut platform, "the running build diagnostic", |_| {
         work.is_running() && work.problems().len() == 1
+    });
+    // Once its folder is watched, a project is read again.
+    settle(&mut platform, "the project is watched", |platform| {
+        let trace = platform.shell().trace().since(0);
+        trace.iter().any(|event| event.kind == "project.refreshed")
     });
     let original = work.project().unwrap();
     let failed = |platform: &Platform| {
