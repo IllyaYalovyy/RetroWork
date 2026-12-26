@@ -1,6 +1,6 @@
 //! Project tree and task output views.
 
-use retrowork_platform::FocusTarget;
+use retrowork_platform::{FocusTarget, typed_letters};
 
 use super::*;
 
@@ -90,14 +90,42 @@ pub(super) fn badge(row: &mut TreeNode, severity: Option<Severity>) {
     row.severity = row.severity.into_iter().chain(severity).min();
 }
 
+fn is_open(row: &TreeNode, session: &Session) -> bool {
+    let is_changed = session.collapsed.contains(&row.id);
+    row.is_folder
+        && if follow::starts_closed(&row.id) {
+            is_changed
+        } else {
+            row.expanded && !is_changed
+        }
+}
+
+/// The row of a file or folder with those below it that can be shown: the rows of
+/// open folders or, while the user looks for one, those that lead to a name with
+/// what they typed.
+fn shown(row: &TreeNode, session: &Session, typed: Option<&str>) -> TreeNode {
+    let below = || (row.children.iter()).map(|child| shown(child, session, typed));
+    let children = match typed {
+        Some(typed) => below()
+            .filter(|child| {
+                !child.children.is_empty() || typed_letters(&child.label, typed).is_some()
+            })
+            .collect(),
+        None if is_open(row, session) => below().collect(),
+        None => Vec::new(),
+    };
+    TreeNode {
+        kind: row.kind,
+        is_folder: row.is_folder,
+        expanded: row.expanded,
+        children,
+        ..TreeNode::leaf(row.id.clone(), row.label.clone())
+    }
+}
+
 fn qualify(node: &mut TreeNode, session: &Session) {
     node.kind.get_or_insert(RowKind::Unknown);
-    node.expanded = node.is_folder
-        && if follow::starts_closed(&node.id) {
-            session.collapsed.contains(&node.id)
-        } else {
-            !session.collapsed.contains(&node.id) && node.expanded
-        };
+    node.expanded = is_open(node, session);
     node.previews =
         !node.is_folder && (navigation::is_file_id(&node.id) || node.id.starts_with(git::DELETED));
     for child in &mut node.children {
@@ -119,6 +147,13 @@ impl ViewProvider for TreeView {
             .filter(|session| session.current.is_some())
             .collect();
         sessions.sort_by_key(|session| session.id);
+        let busy = state.search_in(self.files).is_some()
+            && sessions.iter().any(|session| {
+                let packages = session
+                    .project()
+                    .is_some_and(|open| open.workspace.is_some());
+                (self.files || !packages) && !session.navigation.is_listed()
+            });
         let mut roots: Vec<_> = sessions
             .into_iter()
             .map(|session| {
@@ -159,6 +194,7 @@ impl ViewProvider for TreeView {
             roots,
             selected,
             follows,
+            busy,
             empty_hint: state
                 .open_error
                 .clone()
@@ -179,8 +215,11 @@ impl TreeView {
     fn root(&self, session: &Session, state: &State, diagnostics: &TreeDiagnostics) -> TreeNode {
         let ProjectSession { project, provider } = session.current.as_ref().expect("open project");
         let active = session.id == state.active.id;
+        let typed = state.search_in(self.files);
+        let rows =
+            (session.navigation.rows(self.files).iter()).map(|row| shown(row, session, typed));
         let mut root = if self.files {
-            let mut root = session.navigation.files[0].clone();
+            let mut root = { rows }.next().expect("the project's folder");
             self.git.decorate(
                 &project.root,
                 &session.navigation.generated,
@@ -193,7 +232,7 @@ impl TreeView {
             let mut children = if package_tree {
                 Vec::new()
             } else {
-                session.navigation.roots.clone()
+                rows.collect()
             };
             if !package_tree {
                 self.git
@@ -275,8 +314,20 @@ impl TreeView {
         event: ViewEvent,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
+        if let ViewEvent::TreeSelect(node)
+        | ViewEvent::TreeActivate(node)
+        | ViewEvent::TreePreview(node)
+        | ViewEvent::TreeToggle(node) = &event
+        {
+            self.workspace.reach(node);
+        }
         match event {
             ViewEvent::InputSubmitted(text) => self.workspace.open(&text, cx),
+            ViewEvent::TreeSearch(typed) => {
+                let ignored = |project: &Path| self.git.ignored(project);
+                (self.workspace).search_rows(self.files, typed, ignored, cx);
+                Ok(())
+            }
             // Folders toggle on click; they are also what the user selects to
             // build a unit or the whole project.
             ViewEvent::TreeToggle(node) => {

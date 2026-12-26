@@ -363,6 +363,9 @@ pub struct TreeModel {
     /// node is scrolled into view whenever this or the selection changes, and
     /// when the editor returns from a place without a node.
     pub follows: Option<Followed>,
+    /// Whether nodes may be missing that are still being read, while the user
+    /// looks for one.
+    pub busy: bool,
     /// Shown instead of an empty tree.
     pub empty_hint: String,
     /// A single-line field above the tree. Pressing Enter in it reports
@@ -436,6 +439,60 @@ impl TreeModel {
         walk(self.roots, 0, &mut out);
         out
     }
+
+    /// Takes the nodes whose label has `typed` in it, in whatever case, and the
+    /// nodes that lead to them, out of the model with their depth. Closed folders
+    /// are searched, too. They come without the nodes below them, and are
+    /// expanded if some of those follow.
+    pub fn into_narrowed(self, typed: &str) -> Vec<(usize, TreeNode)> {
+        fn walk(nodes: Vec<TreeNode>, depth: usize, typed: &str, out: &mut Vec<(usize, TreeNode)>) {
+            for mut node in nodes {
+                let below = std::mem::take(&mut node.children);
+                let is_match = typed_letters(&node.label, typed).is_some();
+                let at = out.len();
+                out.push((depth, node));
+                walk(below, depth + 1, typed, out);
+                let leads_on = out.len() > at + 1;
+                if leads_on || is_match {
+                    out[at].1.expanded = leads_on;
+                } else {
+                    out.truncate(at);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(self.roots, 0, typed, &mut out);
+        out
+    }
+}
+
+/// The nodes that lead to the node `id` below `nodes`, outermost first, and then
+/// that node. Empty without such a node.
+pub fn nodes_to<'a>(nodes: &'a [TreeNode], id: &str) -> Vec<&'a TreeNode> {
+    fn walk<'a>(nodes: &'a [TreeNode], id: &str, route: &mut Vec<&'a TreeNode>) -> bool {
+        nodes.iter().any(|node| {
+            route.push(node);
+            let found = node.id == id || walk(&node.children, id, route);
+            if !found {
+                route.pop();
+            }
+            found
+        })
+    }
+    let mut route = Vec::new();
+    walk(nodes, id, &mut route);
+    route
+}
+
+/// The positions of the characters of `label` that read like `typed`, in
+/// whatever case, where that is first the case.
+pub fn typed_letters(label: &str, typed: &str) -> Option<Range<usize>> {
+    let same = |a: char, b: char| a == b || a.to_lowercase().eq(b.to_lowercase());
+    let start = label.char_indices().position(|(at, _)| {
+        let mut letters = label[at..].chars();
+        (typed.chars()).all(|typed| letters.next().is_some_and(|letter| same(letter, typed)))
+    })?;
+    Some(start..start + typed.chars().count())
 }
 
 /// A column of a [`TableModel`].
@@ -852,6 +909,10 @@ pub enum ViewEvent {
     TreeToggle(String),
     /// The checkbox of a tree row was pressed.
     TreeCheck(String),
+    /// What the user types to find a row of a tree changed; without any text they
+    /// stopped looking. Until then a provider that reads nodes only when their
+    /// folder opens has to offer those in closed folders, too.
+    TreeSearch(String),
     /// A link in formatted text was followed; this is its address.
     OpenLink(String),
     /// The user chose a place in a file that the lines of text name.
@@ -1036,6 +1097,57 @@ mod tests {
             .map(|(depth, node)| (*depth, node.id.as_str()))
             .collect();
         assert_eq!(taken, visible);
+    }
+
+    #[test]
+    fn a_typed_text_finds_nodes_in_closed_folders_and_what_leads_to_them() {
+        let model = TreeModel {
+            roots: vec![
+                folder(
+                    "src",
+                    true,
+                    vec![
+                        folder("Model", false, vec![leaf("tree.rs"), leaf("table.rs")]),
+                        leaf("lib.rs"),
+                    ],
+                ),
+                folder("models", true, vec![leaf("one")]),
+            ],
+            ..Default::default()
+        };
+        let found = |typed: &str| -> Vec<_> {
+            (model.clone().into_narrowed(typed).into_iter())
+                .map(|(depth, node)| (depth, node.id, node.expanded))
+                .collect()
+        };
+        let row = |depth, id: &str, expanded| (depth, id.to_owned(), expanded);
+        assert_eq!(
+            found("TREE"),
+            [
+                row(0, "src", true),
+                row(1, "Model", true),
+                row(2, "tree.rs", false)
+            ]
+        );
+        assert_eq!(
+            found("model"),
+            [
+                row(0, "src", true),
+                row(1, "Model", false),
+                row(0, "models", false)
+            ]
+        );
+        assert!(found("none").is_empty());
+
+        let route = |id: &str| -> Vec<_> {
+            let nodes = nodes_to(&model.roots, id).into_iter();
+            nodes.map(|node| node.id.clone()).collect()
+        };
+        assert_eq!(route("tree.rs"), ["src", "Model", "tree.rs"]);
+        assert_eq!(route("models"), ["models"]);
+        assert!(route("none").is_empty());
+        assert_eq!(typed_letters("Größe", "ÖSS"), None);
+        assert_eq!(typed_letters("Größe", "ÖßE"), Some(2..5));
     }
 
     #[test]

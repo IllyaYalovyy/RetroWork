@@ -36,6 +36,7 @@
 //! | `view.<view>.action.<command>` (`.<choice>`) | button of the view, beside the tabs of its dock, and an item of the list it opens |
 //! | `view.<view>.input` (`.caption`, `.<action>`) | text field above a view's content, what it is for, and its buttons |
 //! | `view.<view>.node.<node>` | tree node |
+//! | `view.<view>.typed` | what the user typed to find a node, labelled with the number of nodes found |
 //! | `view.<view>.node.<node>.check`, `.disclosure`, `.severity`, `.<command>` | check box of a tree node, valued `on`, `partly` or `off`; the button that opens a build target; the mark of its worst problem; a button that runs a command for it |
 //! | `view.<view>.row.<n>` | table row; value is its cells joined by tabs |
 //! | `view.<view>.stacked.<n>` | the top cell of a table row that stacks its cells; present only while the table is too narrow for its columns |

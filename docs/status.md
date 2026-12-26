@@ -75,6 +75,11 @@ to closed files, but the marks of such a file are right when it is opened.
   double-click, an edit or Enter keeps the tab. A tree with the keyboard
   answers to the arrow keys, Enter, Space, Escape, and the keys in its context
   menu.
+- Letters look for a row in every tree. Only the rows with these letters in their
+  name are left, with the rows that lead to them. Files reads the folders that
+  were never opened for that, up to 20,000 files and without those that Git
+  ignores, and Projects the modules of closed targets. Dependencies are found
+  only below a Dependencies row that is open.
 - Files can be created, renamed and moved to the trash of the desktop, their
   path copied and their folder opened, from the context menu or by key. The
   buttons beside the tabs of the left dock do what is needed most, such as

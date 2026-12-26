@@ -221,6 +221,7 @@ impl ViewProvider for Git {
             follows,
             input: self.commit_input(),
             empty_hint: self.no_worktree().into(),
+            ..TreeModel::default()
         })
     }
 

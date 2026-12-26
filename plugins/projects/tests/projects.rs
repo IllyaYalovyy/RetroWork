@@ -14,7 +14,7 @@ use retrowork_platform::{
     ActivationContext, ActivationError, CommandError, CommandId, Dependency, DesktopRequest,
     DocumentKind, MenuContext, Module, ModuleManifest, Platform, RowKind, SourceModel, TableModel,
     TextLine, TextLog, TextModel, TextPoint, Tone, TreeModel, ViewContent, ViewEvent, ViewId,
-    ViewLocation, ViewTarget, document_session,
+    ViewLocation, ViewTarget, document_session, nodes_to,
     review::{ReviewFile, Without},
     task::{Captured, OutputLine, ProcessSpec},
 };
@@ -1963,6 +1963,69 @@ fn logical_directories_load_lazily_and_files_open_as_documents() {
         |p| matches!(p.document_content(id), Some(ViewContent::Source(source)) if source.text.contains("example")),
     );
     assert_eq!(platform.shell().documents()[0].title, "lib.rs");
+}
+
+#[test]
+fn a_file_is_found_by_its_name_in_folders_that_were_never_opened() {
+    use retrowork_projects::VIEW_FILES;
+
+    let directory = project("echo ok");
+    for folder in ["src/deep/inner", "target"] {
+        let folder = directory.path().join(folder);
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("found.rs"), "").unwrap();
+    }
+    let mut platform = platform();
+    open(&mut platform, directory.path());
+    platform.shell_mut().show_view(ViewId::literal(VIEW_FILES));
+    platform.flush_requests().unwrap();
+    let files = |p: &Platform| match p.view_content(&ViewId::literal(VIEW_FILES)) {
+        Some(ViewContent::Tree(tree)) => tree,
+        _ => panic!("expected Files tree"),
+    };
+    let send = |p: &mut Platform, event| p.view_event(&view(VIEW_FILES), event).unwrap();
+    let found = "p1/files/file:src/deep/inner/found.rs";
+    let is_shown = |p: &Platform| files(p).visible().iter().any(|(_, row)| row.id == found);
+
+    // Looking for a name opens nothing, and leaves out what a build wrote.
+    send(&mut platform, ViewEvent::TreeSearch("fou".into()));
+    assert!(files(&platform).busy);
+    settle(&mut platform, "every folder is read", |p| !files(p).busy);
+    send(&mut platform, ViewEvent::TreeSearch("found".into()));
+    let tree = files(&platform);
+    let route: Vec<_> = (nodes_to(&tree.roots, found).iter())
+        .map(|row| (row.label.as_str(), row.expanded))
+        .collect();
+    let name = directory.path().file_name().unwrap().to_str().unwrap();
+    assert_eq!(
+        route,
+        [
+            (name, true),
+            ("src", false),
+            ("deep", false),
+            ("inner", false),
+            ("found.rs", false)
+        ]
+    );
+    assert!(nodes_to(&tree.roots, "p1/files/file:target/found.rs").is_empty());
+    assert!(nodes_to(&tree.roots, "p1/files/file:fake.project").is_empty());
+    assert!(!is_shown(&platform));
+
+    // The way there is known at once, also after the search.
+    for folder in ["src", "src/deep", "src/deep/inner"] {
+        let folder = format!("p1/files/file:{folder}");
+        send(&mut platform, ViewEvent::TreeToggle(folder));
+    }
+    send(&mut platform, ViewEvent::TreeSelect(found.into()));
+    send(&mut platform, ViewEvent::TreeSearch(String::new()));
+    assert!(is_shown(&platform));
+    assert_eq!(files(&platform).selected.as_deref(), Some(found));
+    let target = "p1/files/file:target";
+    send(&mut platform, ViewEvent::TreeToggle(target.into()));
+    settle(&mut platform, "another folder is read as usual", |p| {
+        let files = files(p);
+        nodes_to(&files.roots, &format!("{target}/found.rs")).len() == 3
+    });
 }
 
 #[test]

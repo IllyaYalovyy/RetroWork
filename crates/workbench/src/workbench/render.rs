@@ -324,6 +324,7 @@ impl Render for Workbench {
         self.report_focused_text(window, cx);
         self.follow_message(cx);
         self.refresh_menu(window, cx);
+        self.end_left_search(window, cx);
         {
             let mut frame = self.frame.borrow_mut();
             frame.frame += 1;

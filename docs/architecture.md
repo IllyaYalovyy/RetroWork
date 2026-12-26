@@ -652,6 +652,12 @@ the editor. `Shell::preview_document` opens a document in the preview tab. The
 next preview takes that tab over, unless the document was edited, opened again
 to work in it or kept by a double-click on the tab.
 
+The workbench narrows a tree to what the user types in it
+(`TreeModel::into_narrowed`). `TreeSearch` tells the provider about it, which
+matters only to one that reads rows when their folder opens: Files gives a copy
+of its rows to a worker that reads all folders, and takes over those on the way
+to a row when the user does something with it. The copy goes with the search.
+
 Projects supplies a generic kind for rows without a recognized classification,
 and Rust supplies the module kind for the source trees it contributes. Find
 File supplies a kind for the first cell of its result rows, and project text

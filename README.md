@@ -150,9 +150,15 @@ letter shows errors and warnings, also on the folders above.
 | Open a file to work in it | A double-click, or Enter |
 | Keep the tab of a file you look at | Edit it, or double-click its tab |
 | Move, open and close folders | The arrow keys, Page Up, Page Down, Home, End |
+| Find a row | Type a part of its name |
 | Rename, delete, or copy the path of a file | F2, Delete, Ctrl+C |
 | Go back to the editor | Escape |
 | Find the file of the editor in the tree | Alt+F1 |
+
+While you type a name, the tree shows only the rows that have it and those that
+lead there, also from closed folders. The arrow keys go from match to match.
+Enter opens the row, and Escape shows all rows again with that one selected.
+Files leaves out what Git ignores, unless you opened its folder.
 
 The buttons beside the tabs create a file or folder in the selected folder,
 find the file of the editor and close all folders. A new name can lead through

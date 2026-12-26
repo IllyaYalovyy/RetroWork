@@ -118,7 +118,7 @@ pub use model::{
     IndentationOrigin, InputAction, InputModel, MarkdownModel, NameKind, PropertyModel, Reveal,
     RowAction, RowKind, RowMark, Severity, SourceChoice, SourceChoiceEvent, SourceChoices,
     SourceModel, SourceStyle, TableColumn, TableModel, TableRow, TextModel, TextPoint, Tone,
-    TreeModel, TreeNode, ViewContent, ViewEvent, ViewProvider,
+    TreeModel, TreeNode, ViewContent, ViewEvent, ViewProvider, nodes_to, typed_letters,
 };
 pub use module::{
     ActivationError, Dependency, Extension, Module, ModuleDirectory, ModuleKind, ModuleManifest,

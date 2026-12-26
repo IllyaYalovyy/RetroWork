@@ -105,6 +105,53 @@ fn files_are_looked_through_in_one_tab(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_file_is_found_by_typing_in_the_tree(cx: &mut TestAppContext) {
+    const TYPED: &str = "view.projects.files.typed";
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().canonicalize().unwrap();
+    let mut driver = project_window(cx, &root);
+    let mut ui = Ui::new(&mut driver);
+    ui.click(&row("a.txt")).unwrap();
+    ui.expect_absent(&row("sub/c.txt")).unwrap();
+
+    // Files in closed folders are found, too. With Escape all rows are back,
+    // and the folder is open.
+    ui.type_text("C.t").unwrap();
+    ui.expect_text(TYPED, "C.t").unwrap();
+    ui.expect_focused(&row("sub/c.txt")).unwrap();
+    ui.expect_absent(&row("a.txt")).unwrap();
+    ui.press("escape").unwrap();
+    ui.expect_absent(TYPED).unwrap();
+    ui.visible(&row("a.txt")).unwrap();
+    ui.expect_focused(&row("sub/c.txt")).unwrap();
+
+    // The arrows go from match to match, and Enter opens a file.
+    ui.type_text(".txt").unwrap();
+    ui.press("home").unwrap();
+    ui.press("end").unwrap();
+    ui.expect_focused(&row("b.txt")).unwrap();
+    ui.press("up").unwrap();
+    ui.expect_focused(&row("a.txt")).unwrap();
+    ui.press("enter").unwrap();
+    expect_tabs(&mut ui, &["a.txt"]);
+    ui.expect_absent(TYPED).unwrap();
+    ui.type_text("My ").unwrap();
+    ui.expect_text("doc.source", "My new text of a.txt")
+        .unwrap();
+
+    // The keys of the menu are about the row that was found.
+    ui.click(&row("a.txt")).unwrap();
+    ui.type_text("b").unwrap();
+    ui.press("f2").unwrap();
+    ui.expect_text("dialog.rename-file.name", "b.txt").unwrap();
+    ui.press("escape").unwrap();
+    ui.expect_focused(&row("b.txt")).unwrap();
+    ui.press("backspace").unwrap();
+    ui.expect_absent(TYPED).unwrap();
+    ui.visible(&row("sub")).unwrap();
+}
+
+#[gpui::test]
 fn files_are_made_renamed_and_deleted_in_the_tree(cx: &mut TestAppContext) {
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path().canonicalize().unwrap();

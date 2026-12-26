@@ -86,6 +86,15 @@ pub(super) fn cargo_package_boundaries(
     packages
 }
 
+/// Where the builds of a project leave their files.
+pub(super) fn output_folders(project: &Project) -> BTreeSet<PathBuf> {
+    let packages = (project.units.iter()).filter_map(|unit| unit.manifest.parent());
+    std::iter::once(project.root.as_path())
+        .chain(packages)
+        .map(|root| root.join("target"))
+        .collect()
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct WatchPaths {
     roots: BTreeSet<PathBuf>,
@@ -120,19 +129,10 @@ impl WatchPaths {
                     .chain(provider.configuration_inputs(facts))
             }))
             .collect();
-        let output = std::iter::once(project.root.as_path())
-            .chain(
-                project
-                    .units
-                    .iter()
-                    .filter_map(|unit| unit.manifest.parent()),
-            )
-            .map(|root| root.join("target"))
-            .collect();
         Self {
             roots,
             files,
-            output,
+            output: output_folders(project),
         }
     }
 

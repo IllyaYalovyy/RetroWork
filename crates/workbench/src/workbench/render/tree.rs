@@ -5,15 +5,18 @@
 //! selection, Enter opens the selected row, Space presses its checkbox or
 //! shows its file without leaving the tree, and Escape goes back to the
 //! document. Other keys run the items of the tree's context menu that name
-//! them.
+//! them. Letters look for a row: the tree then shows only those that have them,
+//! with the rows that lead there, until Escape or until something is opened.
 
 use super::*;
 use gpui::{
-    ListAlignment, ListState,
+    Bounds, ListAlignment, ListState,
     component::{checkbox::Checkbox, scroll::ScrollableElement as _},
     list,
 };
-use retrowork_platform::{MenuContext, RowAction, RowKind, TreeNode, changes::Staged};
+use retrowork_platform::{
+    MenuContext, RowAction, RowKind, TreeNode, changes::Staged, nodes_to, typed_letters,
+};
 
 /// Height of a row whose label does not wrap.
 pub(super) const TREE_ROW_HEIGHT: f32 = 22.;
@@ -24,6 +27,8 @@ const INDENT: f32 = 14.;
 const WRAPPED_LABEL_WIDTH: f32 = 120.;
 /// How far beyond the view the heights of rows are known.
 const MEASURED_BEYOND: f32 = 200.;
+/// How many frames may scroll to a row until it is in view.
+const MOST_LOOKS: u8 = 8;
 
 /// The rows of a tree as one frame draws them, and what they share.
 struct Tree {
@@ -41,6 +46,17 @@ struct Tree {
     has_folders: bool,
     /// Whether several projects are listed, so that the active one is marked.
     several: bool,
+    /// What the user typed to find a row.
+    typed: String,
+    /// Whether rows may be missing that are still being read.
+    busy: bool,
+}
+
+impl Tree {
+    /// Whether the user looks for a row and `node` has what they typed.
+    fn is_match(&self, node: &TreeNode) -> bool {
+        !self.typed.is_empty() && typed_letters(&node.label, &self.typed).is_some()
+    }
 }
 
 /// What a tree keeps from one frame to the next.
@@ -50,10 +66,21 @@ pub(in crate::workbench) struct DrawnTree {
     /// What tells the rows apart: the node, and the text of one that is as high as
     /// its text needs.
     rows: Vec<(String, Option<String>)>,
-    /// A row that has to come into view and was not seen there yet.
-    wanted: Option<usize>,
+    /// The rows that the last frame had in view.
+    in_view: Range<usize>,
+    /// The width for which the list last took over heights for the rows that it
+    /// did not draw. `None` after rows came.
+    guessed_for: Option<Pixels>,
+    /// A node that has to come into view, and how many more frames may look for
+    /// it.
+    wanted: Option<(String, u8)>,
     /// Where the tree keeps the keyboard.
     pub(in crate::workbench) focus: FocusHandle,
+    /// What the user typed to find a row, as long as the tree has the keyboard.
+    typed: String,
+    /// The node found with that. It is shown as the selected one, and becomes it
+    /// as soon as the user does something with it.
+    found: Option<String>,
     /// The last frame that drew the tree.
     drawn: Option<u64>,
     /// The selected node, if any, and what it followed in the last frame of a
@@ -70,8 +97,12 @@ impl DrawnTree {
         Self {
             list: ListState::new(0, ListAlignment::Top, px(MEASURED_BEYOND)),
             rows: Vec::new(),
+            in_view: 0..0,
+            guessed_for: None,
             wanted: None,
             focus,
+            typed: String::new(),
+            found: None,
             drawn: None,
             followed: None,
             row: None,
@@ -98,36 +129,108 @@ impl DrawnTree {
         let old = before..self.rows.len() - after;
         let new = &rows[before..rows.len() - after];
         self.list.splice(old.clone(), new.len());
-        // Until a row is drawn, it counts as one that does not wrap.
-        self.list = (self.list.clone()).with_uniform_item_height(px(TREE_ROW_HEIGHT));
+        self.guessed_for = None;
         let new = new.iter().map(|(_, node)| (node.id.clone(), text(node)));
         self.rows.splice(old, new);
-        self.wanted = None;
     }
 
-    /// Whether any of the row was in view in the last frame.
-    fn shows(&self, row: usize) -> bool {
-        let place = self.list.bounds_for_item(row);
-        place.is_some_and(|place| place.intersects(&self.list.viewport_bounds()))
-    }
-
-    /// Scrolls to the row, as little as that takes.
-    fn reveal(&mut self, row: usize) {
-        self.list.scroll_to_reveal_item(row);
-        self.wanted = Some(row);
-    }
-
-    /// Scrolls again to a row that is not in view yet, because rows above it
-    /// turned out higher than they were taken for. Returns whether the next
-    /// frame has to look.
-    fn approach(&mut self) -> bool {
-        let has_room = self.list.viewport_bounds().size.height > px(0.);
-        let is_exact = self.rows.iter().all(|(_, text)| text.is_none());
-        let wanted = (self.wanted.take()).filter(|row| has_room && !is_exact && !self.shows(*row));
-        if let Some(row) = wanted {
-            self.reveal(row);
+    /// The rows to draw, and the node to show as selected. While the user looks
+    /// for a row, only those that have what they typed are left, with the rows
+    /// that lead to them. One that starts with it is found first.
+    fn rows_of(&mut self, mut model: TreeModel) -> (Vec<(usize, TreeNode)>, Option<String>) {
+        let selected = model.selected.take();
+        let before = self.found.take();
+        if self.typed.is_empty() {
+            return (model.into_visible(), selected);
         }
-        wanted.is_some()
+        let rows = model.into_narrowed(&self.typed);
+        let matches: Vec<_> = (rows.iter())
+            .filter_map(|(_, node)| {
+                let letters = typed_letters(&node.label, &self.typed)?;
+                Some((&node.id, letters.start == 0))
+            })
+            .collect();
+        let any_starts = matches.iter().any(|(_, starts)| *starts);
+        let best = || (matches.iter()).filter(|(_, starts)| *starts == any_starts);
+        let found = (matches.iter().find(|(id, _)| Some(*id) == before.as_ref()))
+            .or_else(|| best().find(|(id, _)| Some(*id) == selected.as_ref()))
+            .or_else(|| best().next())
+            .map(|(id, _)| (*id).clone());
+        if let Some(found) = found.as_ref().filter(|_| found != before) {
+            self.want(found.clone());
+        }
+        self.found.clone_from(&found);
+        (rows, found)
+    }
+
+    /// Adds `letter` to what the user typed, or takes the last one away.
+    fn type_letter(&mut self, letter: Option<&str>) {
+        match letter {
+            Some(letter) => self.typed.push_str(letter),
+            None => drop(self.typed.pop()),
+        }
+        if let Some(shown) = self.found.clone() {
+            self.want(shown);
+        }
+    }
+
+    /// Takes note that the user chose the row of `node` while they look for one.
+    fn choose(&mut self, node: &str) {
+        if !self.typed.is_empty() {
+            self.found = Some(node.to_owned());
+        }
+    }
+
+    /// Has the next frame bring the row of `node` into view.
+    fn want(&mut self, node: String) {
+        self.wanted = Some((node, MOST_LOOKS));
+    }
+
+    /// The row of `node` in the last frame, or in this one after [`Self::show`].
+    fn row_of(&self, node: &str) -> Option<usize> {
+        self.rows.iter().position(|(id, _)| id == node)
+    }
+
+    /// Scrolls to the wanted row, as little as that takes.
+    fn approach(&mut self) {
+        if let Some((wanted, _)) = &self.wanted
+            && let Some(row) = self.row_of(wanted)
+        {
+            self.guess_heights();
+            self.list.scroll_to_reveal_item(row);
+        }
+    }
+
+    /// Lets every row that was not drawn yet count as one that does not wrap. The
+    /// list forgets that when its width changes.
+    fn guess_heights(&mut self) {
+        let width = self.list.viewport_bounds().size.width;
+        if self.guessed_for.replace(width) != Some(width) {
+            self.list = (self.list.clone()).with_uniform_item_height(px(TREE_ROW_HEIGHT));
+        }
+    }
+
+    /// Takes note of what is in view after the list was laid out. Returns whether
+    /// another frame has to scroll to the wanted row: rows above it can turn out
+    /// higher than they were taken for, and the view can have got lower.
+    fn laid_out(&mut self) -> bool {
+        let view = self.list.viewport_bounds();
+        let first = self.list.logical_scroll_top().item_ix;
+        let place = |row| self.list.bounds_for_item(row);
+        let count = (first..self.rows.len())
+            .take_while(|row| place(*row).is_some_and(|place| place.top() < view.bottom()))
+            .count();
+        self.in_view = first..first + count;
+        self.wanted = self.wanted.take().and_then(|(wanted, looks)| {
+            let place = place(self.row_of(&wanted)?);
+            let is_there = place.is_some_and(|place| {
+                let whole = place.size.height.min(view.size.height);
+                place.intersect(&view).size.height > whole - px(1.)
+            });
+            (!is_there && looks > 0).then(|| (wanted, looks - 1))
+        });
+        self.guess_heights();
+        self.wanted.is_some()
     }
 }
 
@@ -137,6 +240,15 @@ fn wraps(node: &TreeNode) -> bool {
         node.kind,
         Some(RowKind::Message | RowKind::Retry | RowKind::Output)
     )
+}
+
+/// The character that `key` types into the search of a tree.
+fn typed_letter(key: &Keystroke) -> Option<&str> {
+    let held = &key.modifiers;
+    let types = !held.control && !held.alt && !held.platform;
+    (key.key_char.as_deref())
+        .filter(|letter| types && !letter.trim().is_empty())
+        .filter(|letter| !letter.chars().any(char::is_control))
 }
 
 /// What a press on the row does. A second press opens what the row stands
@@ -229,14 +341,15 @@ impl Workbench {
         &mut self,
         prefix: String,
         target: ViewTarget,
-        mut model: TreeModel,
+        model: TreeModel,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (selected, follows) = (model.selected.take(), model.follows);
-        let several = model.roots.len() > 1;
-        let rows = model.into_visible();
-        self.follow_editor(&prefix, selected.as_ref(), follows, &rows, window, cx);
+        let (several, follows, busy) = (model.roots.len() > 1, model.follows, model.busy);
+        let drawn = self.drawn_tree(&prefix, cx);
+        let (typed, (rows, selected)) = (drawn.typed.clone(), drawn.rows_of(model));
+        let follows = follows.filter(|_| typed.is_empty());
+        self.follow_editor(&prefix, selected.as_ref(), follows, &rows, cx);
         let drawn = self.drawn_tree(&prefix, cx);
         let (state, focus) = (drawn.list.clone(), drawn.focus.clone());
         let tree = Rc::new(Tree {
@@ -249,12 +362,28 @@ impl Workbench {
             focused: focus.is_focused(window),
             has_folders: rows.iter().any(|(_, node)| node.is_folder),
             several,
+            typed,
+            busy,
             prefix,
             rows,
+        });
+        let search = self.tree_search_strip(&tree);
+        let laid_out = cx.processor({
+            let prefix = tree.prefix.clone();
+            move |this, _: Bounds<Pixels>, window, cx| {
+                if this.drawn_tree(&prefix, cx).laid_out() {
+                    let workbench = cx.weak_entity();
+                    window.defer(cx, move |_, cx| {
+                        let _ = workbench.update(cx, |_, cx| cx.notify());
+                    });
+                }
+            }
         });
         div()
             .id(eid(format!("{}.tree", tree.prefix)))
             .size_full()
+            .flex()
+            .flex_col()
             .track_focus(&focus)
             .on_key_down(cx.listener({
                 let tree = tree.clone();
@@ -263,15 +392,69 @@ impl Workbench {
                 }
             }))
             .child(
-                list(
-                    state.clone(),
-                    cx.processor(move |this, row: usize, _, cx| this.tree_row(&tree, row, cx)),
-                )
-                .size_full()
-                .py_1(),
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .py_1()
+                    .child(
+                        list(
+                            state.clone(),
+                            cx.processor(move |this, row: usize, _, cx| {
+                                this.tree_row(&tree, row, cx)
+                            }),
+                        )
+                        .size_full(),
+                    )
+                    // After the rows and before the scroll bar.
+                    .child(canvas(laid_out, |_, (), _, _| {}).absolute().size_0())
+                    .vertical_scrollbar(&state),
             )
-            .vertical_scrollbar(&state)
+            .children(search)
             .into_any_element()
+    }
+
+    /// A line below the rows with what the user typed to find one, and how many
+    /// rows have it.
+    fn tree_search_strip(&self, tree: &Tree) -> Option<AnyElement> {
+        if tree.typed.is_empty() {
+            return None;
+        }
+        let count = tree.rows.iter().filter(|(_, node)| tree.is_match(node));
+        let (count, color) = match (count.count(), tree.busy) {
+            (0, true) => ("Reading…".to_owned(), Tone::Muted),
+            (0, false) => ("No rows".to_owned(), Tone::Warning),
+            (1, _) => ("1 row".to_owned(), Tone::Muted),
+            (count, _) => (format!("{count} rows"), Tone::Muted),
+        };
+        let id = format!("{}.typed", tree.prefix);
+        let probe = Probe::new(id, Role::Text, count.clone()).value(tree.typed.clone());
+        let strip = div()
+            .relative()
+            .flex_none()
+            .h(px(TREE_ROW_HEIGHT + 4.))
+            .px_2()
+            .flex()
+            .items_center()
+            .gap_1()
+            .border_t_1()
+            .border_color(border())
+            .bg(chrome())
+            .child(
+                Icon::new(IconName::Search)
+                    .size(px(14.))
+                    .text_color(text_muted()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(tree.typed.clone()),
+            )
+            .child(div().flex_none().text_color(tone(color)).child(count))
+            .child(probe.element(&self.frame));
+        Some(strip.into_any_element())
     }
 
     /// What the tree named `prefix` keeps.
@@ -341,7 +524,9 @@ impl Workbench {
                 let tree = tree.clone();
                 move |this, event: &ClickEvent, window, cx| {
                     let (_, node) = &tree.rows[row];
-                    this.drawn_tree(&tree.prefix, cx).clicked = Some(node.id.clone());
+                    let drawn = this.drawn_tree(&tree.prefix, cx);
+                    drawn.clicked = Some(node.id.clone());
+                    drawn.choose(&node.id);
                     let twice = event.click_count() > 1;
                     this.tree_event(&tree, pressed(node, twice), twice, window, cx);
                 }
@@ -351,8 +536,9 @@ impl Workbench {
                 row.on_mouse_down(
                     MouseButton::Right,
                     cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                        let focus = this.drawn_tree(&tree.prefix, cx).focus.clone();
-                        focus.focus(window, cx);
+                        let drawn = this.drawn_tree(&tree.prefix, cx);
+                        drawn.choose(&node);
+                        drawn.focus.clone().focus(window, cx);
                         let select = ViewEvent::TreeSelect(node.clone());
                         this.right_clicked(context.clone(), select, event.position, window, cx);
                     }),
@@ -382,7 +568,7 @@ impl Workbench {
                     .items_center()
                     .child(icon)
             }))
-            .child(self.tree_label(*depth, node, cx))
+            .child(self.tree_label(tree, *depth, node, cx))
             .children(node.severity.and_then(|severity| {
                 severity_mark(severity, format!("{id}.severity"), &self.frame)
             }))
@@ -514,8 +700,16 @@ impl Workbench {
     }
 
     /// The label in the colour of the row's state, and the detail in the space
-    /// that the label leaves.
-    fn tree_label(&self, depth: usize, node: &TreeNode, cx: &mut Context<Self>) -> AnyElement {
+    /// that the label leaves. What the user typed stands out in it.
+    fn tree_label(
+        &self,
+        tree: &Tree,
+        depth: usize,
+        node: &TreeNode,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let letters = typed_letters(&node.label, &tree.typed).unwrap_or_default();
+        let name = super::super::palette::marked(&node.label, &letters.collect::<Vec<_>>());
         if wraps(node) {
             return div()
                 .flex_1()
@@ -524,7 +718,7 @@ impl Workbench {
                 .when(node.kind == Some(RowKind::Output), |label| {
                     label.font_family(cx.theme().mono_font_family.clone())
                 })
-                .child(node.label.clone())
+                .child(name)
                 .into_any_element();
         }
         let color = match (node.severity, node.mark) {
@@ -552,7 +746,7 @@ impl Workbench {
                     .truncate()
                     .when(heading, |label| label.font_weight(gpui::FontWeight::BOLD))
                     .when_some(color, |label, color| label.text_color(tone(color)))
-                    .child(node.label.clone()),
+                    .child(name),
             )
             .children(node.detail.clone().map(|detail| {
                 // The end of a folder says most, and the start of code.
@@ -602,7 +796,8 @@ impl Workbench {
 
     /// Reports `event` to the provider of the tree and returns whether it was
     /// accepted. The keyboard stays in the tree, unless the event opens a
-    /// document and `hands_over` is set.
+    /// document and `hands_over` is set. Whatever is opened shows up among all
+    /// rows, which ends the search for one.
     fn tree_event(
         &mut self,
         tree: &Tree,
@@ -611,6 +806,13 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if let ViewEvent::TreeActivate(node) | ViewEvent::TreeToggle(node) = &event
+            && self.end_search(&tree.prefix, &tree.target, Some(node), window, cx)
+            && matches!(event, ViewEvent::TreeToggle(_))
+            && self.is_open(tree, node)
+        {
+            return true;
+        }
         let has_menu = (tree.context.as_ref()).filter(|context| {
             !(self.platform.contributions())
                 .context_menu_items(context)
@@ -637,6 +839,135 @@ impl Workbench {
         accepted
     }
 
+    /// What the provider of the tree has to show now.
+    fn tree_model(&self, target: &ViewTarget) -> Option<TreeModel> {
+        let content = match target {
+            ViewTarget::View(view) => self.platform.view_content(view),
+            ViewTarget::Document(document) => self.platform.document_content(*document),
+        };
+        match content? {
+            ViewContent::Tree(model) => Some(model),
+            _ => None,
+        }
+    }
+
+    /// Whether the rows below `node` are shown.
+    fn is_open(&self, tree: &Tree, node: &str) -> bool {
+        self.tree_model(&tree.target).is_some_and(|model| {
+            let rows = model.visible();
+            (rows.iter()).any(|(_, shown)| shown.id == node && shown.expanded)
+        })
+    }
+
+    /// Shows all rows of the tree named `prefix` again after the user looked for
+    /// one. `chosen`, or else the one they found, is selected then, and the
+    /// folders above it are open. Returns whether they looked for any.
+    fn end_search(
+        &mut self,
+        prefix: &str,
+        target: &ViewTarget,
+        chosen: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let model = self.tree_model(target).unwrap_or_default();
+        let drawn = self.drawn_tree(prefix, cx);
+        if std::mem::take(&mut drawn.typed).is_empty() {
+            return false;
+        }
+        let found = drawn.found.take();
+        if let Some(found) = chosen.map(str::to_owned).or(found) {
+            drawn.want(found.clone());
+            self.tree_keeps_keyboard = true;
+            let route = nodes_to(&model.roots, &found);
+            let above = &route[..route.len().saturating_sub(1)];
+            let closed = above.iter().filter(|node| !node.expanded);
+            let opened = closed.map(|node| ViewEvent::TreeToggle(node.id.clone()));
+            for event in opened.chain([ViewEvent::TreeSelect(found)]) {
+                self.view_event(target, event, window, cx);
+            }
+        } else if let Some(selected) = model.selected {
+            drawn.want(selected);
+        }
+        let ended = ViewEvent::TreeSearch(String::new());
+        self.view_event(target, ended, window, cx);
+        cx.notify();
+        true
+    }
+
+    /// Ends the search for a row in a tree that lost the keyboard. A menu or a
+    /// dialog gives that back.
+    pub(super) fn end_left_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.menu.is_some() || self.dialog_open {
+            return;
+        }
+        let Some((prefix, target)) = self.searched_tree() else {
+            return;
+        };
+        let drawn = self.drawn_tree(&prefix, cx);
+        if drawn.focus.is_focused(window) {
+            return;
+        }
+        drawn.typed.clear();
+        let workbench = cx.weak_entity();
+        window.defer(cx, move |window, cx| {
+            let _ = workbench.update(cx, |this, cx| {
+                let ended = ViewEvent::TreeSearch(String::new());
+                this.view_event(&target, ended, window, cx);
+            });
+        });
+    }
+
+    /// Adds `letter` to what the user typed to find a row, or takes the last one
+    /// away.
+    fn search_tree(
+        &mut self,
+        tree: &Tree,
+        letter: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let drawn = self.drawn_tree(&tree.prefix, cx);
+        drawn.type_letter(letter);
+        let changed = ViewEvent::TreeSearch(drawn.typed.clone());
+        self.view_event(&tree.target, changed, window, cx);
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    /// The docked tree in which the user looks for a row, with its name.
+    fn searched_tree(&self) -> Option<(String, ViewTarget)> {
+        let (prefix, _) = (self.trees.iter()).find(|(_, tree)| !tree.typed.is_empty())?;
+        let view = ViewId::new(prefix.strip_prefix("view.")?).ok()?;
+        Some((prefix.clone(), ViewTarget::View(view)))
+    }
+
+    /// Selects the row that the user found by typing, for a menu that is about
+    /// the selected one.
+    pub(in crate::workbench) fn select_found_row(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((prefix, target)) = self.searched_tree()
+            && let Some(found) = self.drawn_tree(&prefix, cx).found.clone()
+        {
+            self.view_event(&target, ViewEvent::TreeSelect(found), window, cx);
+        }
+    }
+
+    /// Selects the row that the user found by typing among all rows again, for a
+    /// command that acts on it.
+    pub(in crate::workbench) fn settle_on_found_row(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((prefix, target)) = self.searched_tree() {
+            self.end_search(&prefix, &target, None, window, cx);
+        }
+    }
+
     /// Handles a key of the tree that has the keyboard.
     fn tree_key(
         &mut self,
@@ -645,25 +976,38 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let content = match &tree.target {
-            ViewTarget::View(view) => self.platform.view_content(view),
-            ViewTarget::Document(document) => self.platform.document_content(*document),
-        };
-        let Some(ViewContent::Tree(model)) = content else {
+        let Some(model) = self.tree_model(&tree.target) else {
             return;
         };
-        let rows = model.visible();
-        let at = (model.selected.as_ref())
-            .and_then(|id| rows.iter().position(|(_, node)| &node.id == id));
-        let last = rows.len().saturating_sub(1);
-        let page = {
-            let view = self.drawn_tree(&tree.prefix, cx).list.viewport_bounds();
-            ((f32::from(view.size.height) / TREE_ROW_HEIGHT) as usize)
-                .saturating_sub(1)
-                .max(1)
-        };
-        let current = at.map(|at| rows[at]);
         let chord = chord_text(&event.keystroke);
+        let letter = typed_letter(&event.keystroke);
+        let drawn = self.drawn_tree(&tree.prefix, cx);
+        let is_search = !drawn.typed.is_empty();
+        if is_search && letter.is_some() {
+            self.search_tree(tree, letter, window, cx);
+            return;
+        }
+        if is_search && matches!(chord.as_str(), "escape" | "backspace") {
+            if chord == "backspace" && drawn.typed.chars().count() > 1 {
+                self.search_tree(tree, None, window, cx);
+            } else {
+                self.end_search(&tree.prefix, &tree.target, None, window, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
+        let (rows, selected) = drawn.rows_of(model);
+        let page = ((f32::from(drawn.list.viewport_bounds().size.height) / TREE_ROW_HEIGHT)
+            as usize)
+            .saturating_sub(1)
+            .max(1);
+        // While the user looks for a row, the keys go from match to match.
+        let rows: Vec<_> = (rows.iter())
+            .filter(|(_, node)| !is_search || typed_letters(&node.label, &drawn.typed).is_some())
+            .collect();
+        let at = selected.and_then(|id| rows.iter().position(|(_, node)| node.id == id));
+        let last = rows.len().saturating_sub(1);
+        let current = at.map(|at| rows[at]);
         let to = match chord.as_str() {
             "up" => at.map_or(last, |at| at.saturating_sub(1)),
             "down" => at.map_or(0, |at| (at + 1).min(last)),
@@ -677,7 +1021,7 @@ impl Workbench {
                 (at.unwrap_or(0) + 1).min(last)
             }
             "left" if current.is_some_and(|(_, node)| !(node.is_folder && node.expanded)) => {
-                let (at, depth) = (at.unwrap_or(0), current.map_or(0, |(depth, _)| depth));
+                let (at, depth) = (at.unwrap_or(0), current.map_or(0, |(depth, _)| *depth));
                 (rows[..at].iter().rposition(|(above, _)| *above < depth)).unwrap_or(at)
             }
             _ => {
@@ -706,6 +1050,8 @@ impl Workbench {
                             && self.tree_menu_key(context, &chord, window, cx)
                         {
                             cx.stop_propagation();
+                        } else if letter.is_some() {
+                            self.search_tree(tree, letter, window, cx);
                         }
                         return;
                     }
@@ -715,10 +1061,18 @@ impl Workbench {
                 return;
             }
         };
-        let node = rows[to].1.id.clone();
         cx.stop_propagation();
-        self.drawn_tree(&tree.prefix, cx).reveal(to);
-        self.tree_event(tree, ViewEvent::TreeSelect(node), false, window, cx);
+        let Some(node) = rows.get(to).map(|(_, node)| node.id.clone()) else {
+            return;
+        };
+        let drawn = self.drawn_tree(&tree.prefix, cx);
+        drawn.want(node.clone());
+        if is_search {
+            drawn.choose(&node);
+            cx.notify();
+        } else {
+            self.tree_event(tree, ViewEvent::TreeSelect(node), false, window, cx);
+        }
     }
 
     /// The context menu of the rows of the docked tree that has the keyboard.
@@ -748,6 +1102,7 @@ impl Workbench {
         let Some((command, args)) = item else {
             return false;
         };
+        self.settle_on_found_row(window, cx);
         self.execute(&command, args.as_ref(), window, cx);
         true
     }
@@ -762,47 +1117,39 @@ impl Workbench {
         selected: Option<&String>,
         follows: Option<Followed>,
         rows: &[(usize, TreeNode)],
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let frame = self.frame.borrow().frame;
         let tree = self.drawn_tree(prefix, cx);
-        let was_shown = tree.row.is_some_and(|row| tree.shows(row));
-        let clicked = (tree.clicked.as_ref())
-            .and_then(|clicked| tree.rows.iter().position(|(node, _)| node == clicked));
-        let clicked_shown = clicked.is_some_and(|row| tree.shows(row));
-        tree.show(rows);
-        let mut goes_on = tree.approach();
         if tree.drawn.replace(frame) != Some(frame - 1) {
             (tree.followed, tree.clicked) = (None, None);
-            // A scroll uses the area measured in the frame before it.
-            goes_on |= follows.is_some();
-        } else {
-            let followed = follows.map(|follows| (selected.cloned(), follows));
-            let selected = selected.filter(|_| follows.is_some());
-            let row = selected.and_then(|id| rows.iter().position(|(_, node)| node.id == *id));
-            if tree.followed != followed {
-                let clicked = tree.clicked.take();
-                if let Some(row) = row
-                    // Moving a row the user just clicked would put another row
-                    // under the second click of a double click. The click may be
-                    // an old one that left the caret in place, so look again.
-                    && !(clicked.as_ref() == selected && clicked_shown)
-                {
-                    tree.reveal(row);
-                }
-                tree.followed = followed;
-            } else if let Some(row) = row.filter(|row| was_shown && tree.row != Some(*row)) {
-                // A node in view stays there when rows above it come and go.
-                tree.reveal(row);
+        }
+        let was_shown = |row: Option<usize>| row.is_some_and(|row| tree.in_view.contains(&row));
+        let row_shown = was_shown(tree.row);
+        let clicked_shown = was_shown(tree.clicked.as_ref().and_then(|node| tree.row_of(node)));
+        tree.show(rows);
+        let followed = follows.map(|follows| (selected.cloned(), follows));
+        let selected = selected.filter(|_| follows.is_some());
+        let row = selected.and_then(|node| tree.row_of(node));
+        if tree.followed != followed {
+            let clicked = tree.clicked.take();
+            if let Some(selected) = selected
+                // Moving a row the user just clicked would put another row
+                // under the second click of a double click. The click may be
+                // an old one that left the caret in place, so look again.
+                && !(clicked.as_ref() == Some(selected) && clicked_shown)
+            {
+                tree.want(selected.clone());
             }
-            tree.row = row;
+            tree.followed = followed;
+        } else if let Some(selected) = selected
+            && row_shown
+            && tree.row != row
+        {
+            // A node in view stays there when rows above it come and go.
+            tree.want(selected.clone());
         }
-        if goes_on {
-            let workbench = cx.weak_entity();
-            window.defer(cx, move |_, cx| {
-                let _ = workbench.update(cx, |_, cx| cx.notify());
-            });
-        }
+        tree.row = row;
+        tree.approach();
     }
 }

@@ -277,6 +277,16 @@ impl Git {
     }
 
     /// Labels visible paths and lists tracked deletions after their disk rows disappear.
+    /// The files and folders of the project at `project` that Git ignores.
+    pub(crate) fn ignored(&self, project: &Path) -> BTreeSet<PathBuf> {
+        let repos = self.repositories.borrow();
+        let Some((root, status)) = repos.worktree_for_project(project) else {
+            return BTreeSet::new();
+        };
+        let ignored = status.files.iter().filter(|(_, file)| is_ignored(file));
+        ignored.map(|(path, _)| root.join(path)).collect()
+    }
+
     pub(crate) fn decorate(
         &self,
         project: &Path,

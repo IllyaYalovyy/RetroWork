@@ -58,9 +58,11 @@ impl ProjectWorkspace {
         self.source_trees.register(cx, provider, trees)
     }
 
-    /// Lists the targets whose module rows are expanded.
+    /// Lists the targets whose module rows are expanded, or all while the user
+    /// looks for a row in Projects.
     pub fn expanded_source_trees(&self, provider: &str) -> BTreeSet<(PathBuf, SourceTreeTarget)> {
         let state = self.state.borrow();
+        let all = state.search_in(false).is_some();
         std::iter::once(&state.active)
             .chain(state.others.values())
             .filter_map(|session| {
@@ -70,7 +72,7 @@ impl ProjectWorkspace {
             .flat_map(|(session, project)| {
                 targets(project)
                     .filter(|(unit, target, _)| {
-                        session.collapsed.contains(&target_node(&unit.id, target))
+                        all || session.collapsed.contains(&target_node(&unit.id, target))
                     })
                     .map(|(unit, target, source)| {
                         (
@@ -175,7 +177,8 @@ impl ProjectWorkspace {
             return;
         };
         row.is_folder = true;
-        let expanded = session.collapsed.contains(&row.id);
+        let expanded =
+            session.collapsed.contains(&row.id) || self.state.borrow().search_in(false).is_some();
         if !expanded && diagnostics.is_empty() {
             return;
         }

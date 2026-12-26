@@ -304,6 +304,7 @@ impl Workbench {
         if self.dialog_open || self.path_prompt.is_some() {
             return;
         }
+        self.select_found_row(window, cx);
         let place = if self.editor_focused(window, cx) {
             let prefix = self.active_prefix();
             let position = (self.drawn_position(&format!("{prefix}.caret")))
@@ -314,7 +315,8 @@ impl Workbench {
                 .or_else(|| self.drawn_position(&format!("{prefix}.lines")));
             position.map(|position| (MenuContext::Text, position))
         } else {
-            (self.menu_target.clone()).and_then(|context| {
+            let target = self.focused_tree_menu(window);
+            (target.or_else(|| self.menu_target.clone())).and_then(|context| {
                 let position = self.drawn_position(&self.selected_item(&context)?)?;
                 Some((context, position))
             })
@@ -497,6 +499,7 @@ impl Workbench {
             MenuSource::Context(..) => Scope::Workbench,
             _ => focused,
         };
+        self.select_found_row(window, cx);
         let rows = self.menu_rows(&source, scope);
         if rows.is_empty() {
             return;
@@ -1161,6 +1164,7 @@ impl MenuRow {
                         point,
                     );
                 }
+                this.settle_on_found_row(window, cx);
                 this.execute(&self.command, self.args.as_ref(), window, cx);
             });
         })

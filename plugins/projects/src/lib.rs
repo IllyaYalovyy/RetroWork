@@ -327,6 +327,7 @@ struct Session {
 struct State {
     active: Session,
     follow: follow::Follow,
+    search: Option<navigation::Search>,
     last_launch: Option<Rc<actions::LastLaunch>>,
     others: BTreeMap<u64, Session>,
     next_id: u64,
@@ -537,6 +538,7 @@ impl ProjectWorkspace {
                 last_launch: None,
                 active: Session::default(),
                 follow: follow::Follow::default(),
+                search: None,
                 others: BTreeMap::new(),
                 next_id: 0,
                 next_generation: 0,

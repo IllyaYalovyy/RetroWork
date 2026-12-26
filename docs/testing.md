@@ -221,6 +221,7 @@ the headless driver advances its clock by the tooltip delay. Ids:
 | `dock.<bottom\|right>.more`, `….more.<view>`, `….hide` | button that lists every view that can be in the dock, a view in that list, selected while it has a tab there, and the button that hides the dock |
 | `view.<view>.action.<command>`, `….<choice>` | button of a view beside the tabs of its dock, and an item of the list that it opens |
 | `view.<view>.node.<node>` | tree node; value `expanded`, `collapsed` or `leaf` |
+| `view.<view>.typed` | what the user typed to find a node, labelled with the number of nodes found |
 | `view.<view>.row.<n>` | table row; value is its cells joined by tabs |
 | `view.<view>.stacked.<n>` | top cell of a row that stacks its cells in a narrow dock |
 | `view.<view>.prop.<name>` | property row |

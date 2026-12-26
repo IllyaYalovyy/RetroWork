@@ -28,6 +28,7 @@ use retrowork_platform::{
     ModuleManifest, Platform, RowKind, Severity, SourceChoiceEvent, TextPoint, ViewContent,
     ViewEvent, ViewId, ViewTarget,
     document_session::{DocumentSession, SourceEvent},
+    nodes_to,
     task::{Captured, OutputLine, ProcessSpec},
 };
 use retrowork_projects::{
@@ -5911,6 +5912,19 @@ fn projects_follow_the_active_file_into_closed_modules_and_to_a_created_one() {
     };
     let nested = format!("{MODULES}/nested:1");
     let deeper = format!("{nested}/deeper:1");
+
+    // Who looks for a module finds it in closed targets, too.
+    let search = |platform: &mut Platform, typed: &str| {
+        let view = ViewTarget::View(ViewId::literal(retrowork_projects::VIEW_TREE));
+        let event = ViewEvent::TreeSearch(typed.into());
+        platform.view_event(&view, event).unwrap();
+    };
+    let is_offered = |p: &Platform| !nodes_to(&tree(p).roots, &deeper).is_empty();
+    assert!(!is_offered(&platform));
+    search(&mut platform, "deeper");
+    settle(&mut platform, "the module is offered", is_offered);
+    search(&mut platform, "");
+    assert!(!is_offered(&platform));
 
     let document = open(&mut platform, &root.join("src/nested/deeper.rs"));
     settle(&mut platform, "the module's row is revealed", |p| {
