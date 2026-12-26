@@ -2566,6 +2566,35 @@ fn show_source_rows(platform: &mut Platform, count: usize) {
     });
 }
 
+/// Other modules can ask what the user points at in a tree.
+#[test]
+fn a_tree_row_stands_for_a_file_or_a_folder() {
+    use retrowork_projects::VIEW_FILES;
+
+    let directory = project("echo ok");
+    let root = directory.path().canonicalize().unwrap();
+    fs::create_dir(root.join("sub")).unwrap();
+    let mut platform = platform();
+    open(&mut platform, &root);
+    for (tree, row, path) in [
+        (VIEW_TREE, "p1/project", ""),
+        (VIEW_TREE, "p1/unit:core", ""),
+        (VIEW_TREE, "p1/target:core:bin:tool", "tool.src"),
+        (VIEW_FILES, "p1/files/file:sub", "sub"),
+        (VIEW_FILES, "p1/files/file:tool.src", "tool.src"),
+    ] {
+        platform.shell_mut().show_view(ViewId::literal(tree));
+        platform.flush_requests().unwrap();
+        let select = ViewEvent::TreeSelect(row.into());
+        platform.view_event(&view(tree), select).unwrap();
+        assert_eq!(
+            workspace(&platform).highlighted_path(),
+            Some(root.join(path)),
+            "{row}"
+        );
+    }
+}
+
 #[test]
 fn both_trees_highlight_the_active_file_and_leave_the_build_scope_alone() {
     use retrowork_projects::VIEW_FILES;

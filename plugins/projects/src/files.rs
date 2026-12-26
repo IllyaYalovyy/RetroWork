@@ -116,6 +116,32 @@ impl ProjectWorkspace {
         })
     }
 
+    /// The file or folder that the highlighted row stands for: its own, the file
+    /// of a module or a build target, or the folder of a package or a project.
+    /// There is none for dependencies, whose code is not the user's.
+    pub fn highlighted_path(&self) -> Option<PathBuf> {
+        if let Ok(item) = self.item() {
+            return Some(item.path);
+        }
+        let state = self.state.borrow();
+        let (session, local) = state.highlighted_item()?;
+        let project = &session.current.as_ref()?.project;
+        if local == PROJECT_NODE {
+            return Some(project.root.clone());
+        }
+        if let Some(unit) = project
+            .units
+            .iter()
+            .find(|unit| unit_node(&unit.id) == local)
+        {
+            return unit.manifest.parent().map(Path::to_owned);
+        }
+        match packages::dependency(project, local) {
+            Some(_) => None,
+            None => self.row_file(session, local),
+        }
+    }
+
     /// The folder for a new file: the highlighted one, or the one with the
     /// highlighted file, or else the folder of the project.
     fn target_folder(&self) -> Result<PathBuf, String> {

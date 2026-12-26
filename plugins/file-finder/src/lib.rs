@@ -572,6 +572,7 @@ impl ViewProvider for Search {
                 command("Dependencies", COMMAND_DEPENDENCIES),
                 command("Refresh", COMMAND_REFRESH),
             ],
+            action: None,
         })
     }
 

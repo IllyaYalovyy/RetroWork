@@ -177,7 +177,7 @@ impl Workbench {
             .child(
                 (div().flex().flex_none().items_center().gap_1())
                     .child(Kbd::label(key_text("enter")))
-                    .child("Open"),
+                    .child(model.action.unwrap_or("Open")),
             )
     }
 

@@ -15,12 +15,12 @@ use std::{
 };
 
 use notify::{RecursiveMode, Watcher as _};
-use retrowork_editor::MAX_SOURCE_BYTES;
 use retrowork_platform::{DocumentId, ShutdownWorker};
 use ropey::Rope;
 
 use crate::{
     anchor::{Anchor, Source},
+    code::{self, Listing, Told},
     follow::Place,
     store::{self, Home},
     thread::{Change, Thread, ThreadId},
@@ -100,6 +100,23 @@ pub(crate) enum Job {
         root: PathBuf,
         wanted: BTreeMap<String, Vec<Wanted>>,
     },
+    /// Find the code of the project around a file or folder.
+    List {
+        number: u64,
+        at: PathBuf,
+        /// The open project around it, and what is not its own code.
+        project: Option<PathBuf>,
+        skipped: Vec<PathBuf>,
+        /// The roots of the open projects.
+        projects: Arc<[PathBuf]>,
+    },
+    /// Read files below a root for a question about them. Some have a text that
+    /// is not saved.
+    Read {
+        number: u64,
+        root: PathBuf,
+        files: Vec<(String, Option<Rope>)>,
+    },
     /// A document has another path now. Its comments go along if the old
     /// file is gone, as after a rename, and stay if it is still there.
     Renamed { from: PathBuf, to: PathBuf },
@@ -136,6 +153,10 @@ pub(crate) enum Reply {
         root: PathBuf,
         rows: BTreeMap<ThreadId, Range<usize>>,
     },
+    /// The code of a project, after the threads of its home were read.
+    Listed { number: u64, listing: Listing },
+    /// The files for a question, without those that cannot be read.
+    Read { number: u64, files: Vec<Told> },
     /// A file has another path now.
     Renamed { from: PathBuf, to: PathBuf },
     /// Something did not work, in words for the user.
@@ -285,6 +306,28 @@ impl Work {
                     let rows = survey(&root, &wanted);
                     self.reply(Reply::Surveyed { root, rows });
                 }
+                Job::List {
+                    number,
+                    at,
+                    project,
+                    skipped,
+                    projects,
+                } => {
+                    let at = at.canonicalize().unwrap_or(at);
+                    let folder = if at.is_dir() { Some(&*at) } else { at.parent() };
+                    let home = Home::find(folder.unwrap_or(&at), &projects);
+                    self.read_once(&home.name);
+                    let listing = Listing::new(home, &at, project.as_deref(), &skipped);
+                    self.reply(Reply::Listed { number, listing });
+                }
+                Job::Read {
+                    number,
+                    root,
+                    files,
+                } => {
+                    let files = code::read(&root, files);
+                    self.reply(Reply::Read { number, files });
+                }
                 Job::Renamed { from, to } => {
                     if !from.exists() {
                         self.reply(Reply::Renamed { from, to });
@@ -316,8 +359,13 @@ impl Work {
             home,
             inside,
         });
-        if self.read.insert(name.clone()) {
-            self.read(name);
+        self.read_once(&name);
+    }
+
+    /// Reads the threads of a home unless that was done.
+    fn read_once(&mut self, home: &str) {
+        if self.read.insert(home.to_owned()) {
+            self.read(home.to_owned());
         }
     }
 
@@ -336,9 +384,7 @@ impl Work {
 fn survey(root: &Path, wanted: &BTreeMap<String, Vec<Wanted>>) -> BTreeMap<ThreadId, Range<usize>> {
     let mut rows = BTreeMap::new();
     for (path, wanted) in wanted {
-        let file = root.join(path);
-        let small = fs::metadata(&file).is_ok_and(|file| file.len() <= MAX_SOURCE_BYTES);
-        let Some(text) = small.then(|| fs::read_to_string(&file).ok()).flatten() else {
+        let Some(text) = code::read_source(&root.join(path)) else {
             continue;
         };
         let source = Source::new(&text);

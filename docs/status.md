@@ -139,8 +139,11 @@ to closed files, but the marks of such a file are right when it is opened.
   too. See [Comments on code](architecture.md#comments-on-code). They are not
   sent to a code host.
 - If the user chose Claude in the settings, it can answer in a comment, and
-  comment on the changes in a review. It reads the project for that and changes
-  nothing, and nothing is sent unasked.
+  comment on the changes in a review or on code that the user chooses: lines, a
+  file, a module, a folder or the whole project. It reads the project for that
+  and changes nothing. Comments on critical mistakes are red and come first. A
+  review of code goes on after a failure, but not after a restart. Its remarks
+  stay.
 - Suggestions (Ctrl+Alt+I) opens a pane that tells which fields the struct at
   the caret needs: those that a value still lacks, with their types,
   documentation and usual values, and those that open files use although the

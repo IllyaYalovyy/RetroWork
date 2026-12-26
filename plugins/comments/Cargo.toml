@@ -9,7 +9,9 @@ publish.workspace = true
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["serde", "std"] }
 gix-discover = "0.57"
+ignore = "0.4.34"
 notify = { workspace = true }
+nucleo = { workspace = true }
 retrowork-assistant = { workspace = true }
 retrowork-editor = { workspace = true }
 retrowork-platform = { workspace = true }

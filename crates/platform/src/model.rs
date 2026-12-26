@@ -761,6 +761,8 @@ pub struct ChooserModel {
     pub summary: String,
     /// Offered below the list. Their shortcuts work while it is open.
     pub commands: Vec<ChooserCommand>,
+    /// What Enter does with a row, unless it opens it.
+    pub action: Option<&'static str>,
 }
 
 /// What a view or document shows.

@@ -126,7 +126,7 @@ impl Open {
             {
                 tints.push(LineTint {
                     lines: rows.clone(),
-                    tone: Tone::Warning,
+                    tone: tone(thread),
                     strong: active == Some(id),
                 });
                 starts.entry(rows.start).or_default().push(thread);
@@ -137,7 +137,11 @@ impl Open {
             revision: self.revision,
             tints,
             marks: (starts.into_iter())
-                .map(|(row, threads)| (mark(row, &threads), Tone::Warning))
+                .map(|(row, threads)| {
+                    let worst = threads.iter().find(|thread| thread.critical);
+                    let shown = worst.unwrap_or(&threads[0]);
+                    (mark(row, &threads), tone(shown))
+                })
                 .collect(),
         };
         if shown == self.shown || shown.tints.is_empty() && self.shown.tints.is_empty() {
@@ -145,6 +149,15 @@ impl Open {
         }
         self.shown = shown.clone();
         Some(shown)
+    }
+}
+
+/// The colour of the lines of a thread and of its mark.
+fn tone(thread: &Thread) -> Tone {
+    if thread.critical {
+        Tone::Error
+    } else {
+        Tone::Warning
     }
 }
 

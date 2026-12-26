@@ -275,6 +275,7 @@ impl ViewProvider for SymbolsView {
             },
             summary: search.summary.clone(),
             commands: Vec::new(),
+            action: None,
         })
     }
 

@@ -11,13 +11,14 @@ use std::{
 use retrowork_assistant::AssistantModule;
 use retrowork_comments::{
     COMMAND_ADD, COMMAND_ASK, COMMAND_COPY, COMMAND_NEXT, COMMAND_PREVIOUS, COMMAND_RESOLVE,
-    CommentsModule, ThreadId, VIEW_COMMENTS,
-    pane::{Asked, Card, Code, PaneEvent, PaneModel, Scope},
+    COMMAND_REVIEW_CODE, CommentsModule, ThreadId, VIEW_COMMENTS, VIEW_REVIEW,
+    pane::{Asked, Card, Code, PaneEvent, PaneModel, Reviewed, Scope},
 };
 use retrowork_editor::{COMMAND_SAVE, DOCUMENT_SOURCE, EditorModule};
 use retrowork_platform::{
-    CommandError, CommandId, DesktopRequest, DocumentId, DocumentKind, FocusTarget, GutterShape,
-    NativeValue, Platform, StateStore, TextPoint, ViewContent, ViewEvent, ViewId, ViewTarget,
+    ChooserModel, CommandError, CommandId, DesktopRequest, DocumentId, DocumentKind, FocusTarget,
+    GutterShape, NativeValue, Platform, StateStore, TextPoint, Tone, ViewContent, ViewEvent,
+    ViewId, ViewLocation, ViewTarget,
     document_session::{DocumentSession, LineTint, SourceEvent},
     test_support::write_script,
 };
@@ -729,4 +730,258 @@ fn a_question_without_an_answer_can_be_asked_again() {
         !process.exists()
     });
     assert_eq!(cards(&platform)[0].entries.len(), 1);
+}
+
+/// Remarks on the first line of the first file of each question. The files
+/// `question.N` have the questions, and `go` lets the answers through.
+const REVIEWER: &str = r##"
+read -r question
+echo "$question" > "question.$$"
+file=$(echo "$question" | grep -o '## [^\\]*' | head -1 | cut -c4-)
+until [ -e go ]; do sleep 0.05; done
+case "$file" in
+  "$(cat refused 2>/dev/null)") echo 'The limit is reached' >&2; exit 1;;
+esac
+critical=false
+[ "$file" = src/other.rs ] && critical=true
+echo '{"type":"result","structured_output":{"remarks":[{"file":"'"$file"'","first_line":2,
+"last_line":2,"text":"Wrong here.","critical":'$critical'}]},"total_cost_usd":0.05}' | tr -d '\n'
+echo
+"##;
+
+impl Fixture {
+    /// Adds a module with as much text as one question takes.
+    fn add_module(&self) {
+        fs::create_dir(self.root.join("src/git")).unwrap();
+        let text = "// A line of the module\n".repeat(4_266);
+        fs::write(self.root.join("src/git.rs"), text).unwrap();
+        fs::write(self.root.join("src/git/marks.rs"), "// One\n// Two\n").unwrap();
+    }
+
+    /// The questions that were put, with the files that they are about.
+    fn questions(&self) -> Vec<(Vec<String>, String)> {
+        let files = fs::read_dir(&self.state).unwrap().map(|file| file.unwrap());
+        let mut questions: Vec<_> = files
+            .filter(|file| file.file_name().to_string_lossy().starts_with("question."))
+            .filter_map(|file| {
+                let text = fs::read_to_string(file.path()).ok()?;
+                let question: serde_json::Value = serde_json::from_str(&text).ok()?;
+                let text = question["message"]["content"].as_str().unwrap().to_owned();
+                let about = text.lines().filter_map(|line| line.strip_prefix("## "));
+                Some((about.map(str::to_owned).collect(), text))
+            })
+            .collect();
+        questions.sort();
+        questions
+    }
+}
+
+fn dialog(platform: &Platform) -> Option<ChooserModel> {
+    let view = platform.shell().active_view(ViewLocation::Dialog)?;
+    assert_eq!(view.as_str(), VIEW_REVIEW);
+    match platform.view_content(view)? {
+        ViewContent::Chooser(model) => Some(model),
+        _ => panic!("a list to choose from"),
+    }
+}
+
+/// The entries of the dialog, once the project was looked through.
+fn choices(platform: &mut Platform) -> Vec<(String, String)> {
+    settle(platform, "the code is listed", |platform| {
+        dialog(platform).is_some_and(|model| !model.busy)
+    });
+    (dialog(platform).unwrap().rows.iter())
+        .map(|row| (row.label.clone(), row.note.clone()))
+        .collect()
+}
+
+fn in_dialog(platform: &mut Platform, event: ViewEvent) -> Result<(), CommandError> {
+    let dialog = ViewTarget::View(ViewId::literal(VIEW_REVIEW));
+    platform.view_event(&dialog, event)?;
+    platform.flush_requests()
+}
+
+fn open_dialog(platform: &mut Platform) {
+    send(platform, PaneEvent::Review(Reviewed::Code));
+    platform.flush_requests().unwrap();
+}
+
+#[test]
+fn the_assistant_reviews_the_code_that_the_user_chooses() {
+    let fixture = Fixture::new();
+    fixture.add_module();
+    let mut platform = fixture.platform();
+    let id = open(&mut platform, &fixture.main());
+    // Without an assistant there is nothing to choose.
+    assert_eq!(pane(&platform).assistant, None);
+    assert!(execute(&mut platform, COMMAND_REVIEW_CODE).is_err());
+    fixture.answer_with(REVIEWER);
+    settle(&mut platform, "the settings are read", |platform| {
+        pane(platform).assistant.is_some()
+    });
+    assert_eq!(pane(&platform).reviews, Some(Reviewed::Code));
+    comment(&mut platform, id, 3, "On purpose");
+    edit(&mut platform, id, |text| format!("// Not saved\n{text}"));
+
+    execute(&mut platform, COMMAND_REVIEW_CODE).unwrap();
+    platform.flush_requests().unwrap();
+    let entry = |label: &str, note: &str| (label.to_owned(), note.to_owned());
+    assert_eq!(
+        choices(&mut platform),
+        [
+            entry("main.rs", "src"),
+            entry("repository", "the whole project")
+        ]
+    );
+    in_dialog(&mut platform, ViewEvent::FilterChanged("srgit".into())).unwrap();
+    assert_eq!(
+        choices(&mut platform)[..2],
+        [entry("git", "src"), entry("git.rs", "src")]
+    );
+    in_dialog(&mut platform, ViewEvent::FilterChanged(String::new())).unwrap();
+    let everything = dialog(&platform).unwrap().rows[1].detail.clone();
+    assert_eq!(everything, "4 files, about $0.33");
+    in_dialog(&mut platform, ViewEvent::RowActivate(1)).unwrap();
+    assert_eq!(dialog(&platform), None);
+    assert!(platform.shell().is_view_shown(VIEW_COMMENTS));
+    settle(&mut platform, "both questions are put", |_| {
+        fixture.questions().len() == 2
+    });
+    let working = "Claude (sonnet) reviews the project: 0 of 2 parts are done…";
+    assert_eq!(pane(&platform).review, Some(Asked::Working(working.into())));
+    // One review at a time is enough.
+    assert!(execute(&mut platform, COMMAND_REVIEW_CODE).is_err());
+    fs::write(fixture.state.join("go"), "").unwrap();
+    let result = "Claude (sonnet) has 2 remarks on the project, worth $0.100";
+    settle(&mut platform, "the review is over", |platform| {
+        pane(platform).review == Some(Asked::Done(result.into()))
+    });
+    assert_eq!(platform.shell().status(), result);
+    // The result stays until the user has read it. Another review can start.
+    execute(&mut platform, COMMAND_REVIEW_CODE).unwrap();
+    send(&mut platform, PaneEvent::StopReview);
+    assert_eq!(pane(&platform).review, None);
+
+    let questions = fixture.questions();
+    let files: Vec<_> = questions.iter().map(|(files, _)| files.join(" ")).collect();
+    assert_eq!(
+        files,
+        ["src/git.rs src/git/marks.rs", "src/main.rs src/other.rs"]
+    );
+    for part in [
+        "## src/main.rs\n\nThe file has changes that are not saved yet",
+        "\n     1 // Not saved\n     2 fn first() {\n",
+        "\nsrc/main.rs:3 (open)\n\nThe programmer wrote:\nOn purpose\n",
+    ] {
+        assert!(
+            questions[1].1.contains(part),
+            "{part:?} in {}",
+            questions[1].1
+        );
+    }
+    assert_eq!(pane(&platform).scope, Scope::All);
+    let said: Vec<_> = (pane(&platform).files.iter())
+        .map(|file| (file.path.clone(), file.cards.len()))
+        .collect();
+    let said_on = |path: &str, count| (path.to_owned(), count);
+    assert_eq!(said, [said_on("src/git.rs", 1), said_on("src/main.rs", 2)]);
+}
+
+#[test]
+fn a_review_goes_on_after_a_failure() {
+    let fixture = Fixture::new();
+    fixture.add_module();
+    fixture.answer_with(REVIEWER);
+    fs::write(fixture.state.join("refused"), "src/main.rs").unwrap();
+    fs::write(fixture.state.join("go"), "").unwrap();
+    let mut platform = fixture.platform();
+    open(&mut platform, &fixture.other());
+    // Enter counts although nothing is listed yet.
+    open_dialog(&mut platform);
+    in_dialog(&mut platform, ViewEvent::FilterChanged("src".into())).unwrap();
+    in_dialog(&mut platform, ViewEvent::InputSubmitted("src".into())).unwrap();
+    let failed = "The limit is reached (1 of 2 parts are done)";
+    settle(&mut platform, "one part has failed", |platform| {
+        pane(platform).review == Some(Asked::Failed(failed.into()))
+    });
+    assert_eq!(cards(&platform).len(), 1);
+    fs::remove_file(fixture.state.join("refused")).unwrap();
+    send(&mut platform, PaneEvent::ReviewAgain);
+    let result = "Claude (sonnet) has 2 remarks on src/, worth $0.100";
+    settle(&mut platform, "the review is over", |platform| {
+        pane(platform).review == Some(Asked::Done(result.into()))
+    });
+    // What was reviewed is not reviewed again.
+    assert_eq!(fixture.questions().len(), 3);
+    assert_eq!(cards(&platform).len(), 2);
+
+    // A review that is stopped says nothing more.
+    fs::remove_file(fixture.state.join("go")).unwrap();
+    open_dialog(&mut platform);
+    choices(&mut platform);
+    in_dialog(&mut platform, ViewEvent::RowActivate(0)).unwrap();
+    settle(&mut platform, "the question is put", |_| {
+        fixture.questions().len() == 4
+    });
+    let working = "Claude (sonnet) reads the code…";
+    assert_eq!(pane(&platform).review, Some(Asked::Working(working.into())));
+    send(&mut platform, PaneEvent::StopReview);
+    assert_eq!(pane(&platform).review, None);
+    fs::write(fixture.state.join("go"), "").unwrap();
+    platform.wait(Duration::from_millis(200));
+    platform.pump();
+    assert_eq!(cards(&platform).len(), 2);
+}
+
+#[test]
+fn a_critical_remark_on_selected_lines_stands_out() {
+    let fixture = Fixture::new();
+    fixture.answer_with(REVIEWER);
+    fs::write(fixture.state.join("go"), "").unwrap();
+    let mut platform = fixture.platform();
+    let main = open(&mut platform, &fixture.main());
+    comment(&mut platform, main, 1, "Fine");
+    let id = open(&mut platform, &fixture.other());
+    session(&platform, id).set_selection(TextPoint::new(2, 23), 9..31);
+    open_dialog(&mut platform);
+    assert_eq!(
+        choices(&mut platform)[..2],
+        [
+            ("Line 2".to_owned(), "src/other.rs".to_owned()),
+            ("other.rs".to_owned(), "src".to_owned()),
+        ]
+    );
+    in_dialog(&mut platform, ViewEvent::RowActivate(0)).unwrap();
+    settle(&mut platform, "the remark is there", |platform| {
+        cards(platform).len() == 1
+    });
+    let [(_, question)] = &fixture.questions()[..] else {
+        panic!("one question")
+    };
+    assert!(
+        question.ends_with("## src/other.rs\n\n     2 fn third_function() {}\n"),
+        "{question}"
+    );
+    // It is on the file in front, so the others are not listed.
+    assert_eq!(pane(&platform).scope, Scope::File);
+    assert!(cards(&platform)[0].critical);
+    settle(&mut platform, "its line is found", |platform| {
+        let tints = session(platform, id).line_tints();
+        let tones = tints.iter().flat_map(|tints| tints.iter());
+        tones
+            .map(|tint| (tint.lines.clone(), tint.tone))
+            .eq([(1..2, Tone::Error)])
+    });
+    // Files with such remarks come first until they are settled.
+    let order = |platform: &Platform| {
+        (pane(platform).files.iter())
+            .map(|file| file.path.clone())
+            .collect::<Vec<_>>()
+    };
+    send(&mut platform, PaneEvent::Show(Scope::All));
+    assert_eq!(order(&platform), ["src/other.rs", "src/main.rs"]);
+    send(&mut platform, PaneEvent::ShowResolved(true));
+    let critical = cards(&platform)[0].id.clone();
+    send(&mut platform, PaneEvent::Resolve(critical, true));
+    assert_eq!(order(&platform), ["src/main.rs", "src/other.rs"]);
 }

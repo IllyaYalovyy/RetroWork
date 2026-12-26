@@ -60,6 +60,29 @@ pub struct Entry {
     pub text: String,
 }
 
+/// What a program says about some lines of a file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Remark {
+    /// The name of the program.
+    pub by: String,
+    /// The text, as Markdown.
+    pub text: String,
+    /// Whether the lines do great harm as they are.
+    pub critical: bool,
+}
+
+impl Remark {
+    /// The first entry of a thread, written `now`.
+    pub(crate) fn entry(self, now: DateTime<Utc>) -> Entry {
+        Entry {
+            author: Author::Assistant(self.by),
+            written: now,
+            edited: None,
+            text: self.text,
+        }
+    }
+}
+
 /// A comment on some lines of a file with the replies to it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Thread {
@@ -79,6 +102,10 @@ pub struct Thread {
     /// Whether the matter is settled.
     #[serde(default, skip_serializing_if = "is_false")]
     pub resolved: bool,
+    /// Whether the lines do great harm as they are, so that this comes before
+    /// other comments.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub critical: bool,
     /// The comment and the replies to it, the oldest first.
     pub entries: Vec<Entry>,
 }
@@ -97,6 +124,7 @@ impl Thread {
             original: None,
             deleted: false,
             resolved: false,
+            critical: false,
             entries: Vec::new(),
         }
     }

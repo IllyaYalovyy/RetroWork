@@ -281,7 +281,7 @@ impl ProjectWorkspace {
     }
 
     /// The file that a row of `session` stands for.
-    fn row_file(&self, session: &Session, local: &str) -> Option<PathBuf> {
+    pub(super) fn row_file(&self, session: &Session, local: &str) -> Option<PathBuf> {
         Self::row_source(session, local)
             .or_else(|| self.module_file(&session.current.as_ref()?.project, local))
     }

@@ -386,6 +386,7 @@ click on the icon or View > Comments (Ctrl+Alt+Shift+C) opens too.
 | See the comments on all files, or the settled ones | The controls above the list |
 | Ask Claude, and get the answer as a reply | Ctrl+Shift+Enter instead of Ctrl+Enter, or the buttons of the card |
 | Have Claude comment on your changes | Review with Claude above the list, while a review is in front |
+| Have Claude comment on code that you choose | Review with Claude… above the list, or Have Assistant Review Code… in the Tools menu, the editor's context menu or that of the project trees |
 | Take the listed comments along as Markdown | Copy Listed Comments in the command palette |
 
 The text of a comment is Markdown. A link such as `[the loop](src/main.rs:12)`
@@ -405,13 +406,28 @@ other programs can read them, add some and reply.
 [Format of the comment files](docs/plugins.md#comment-files)
 
 Claude is off until you choose it, in the Suggestions pane or with
-`assistant.provider = "claude"` in the settings. It then answers only when you
-ask. It gets the code around the comment, or the changes in the review, with the
-comments on these files, and may read the other files of the repository. It
-cannot change or run anything. While it works, the pane tells which file it
-reads, and Stop ends it. The status bar tells what an answer is worth.
-`assistant.model` chooses the model. Claude is told which comments you resolved
-or answered, so that it does not make them again.
+`assistant.provider = "claude"` in the settings. It then answers when you ask. It
+gets the code around the comment, the changes in the review or the code that you
+choose, with the comments on these files, and may read the other files of the
+repository. It cannot change or run anything. While it works, the pane tells how
+far it is, and Stop ends it. The status bar tells what an answer is worth at the
+prices of Anthropic's API. A subscription counts it towards your limits instead.
+`assistant.model` chooses the model. Claude is told which comments you resolved or
+answered, so that it does not make them again.
+
+**Review code, not a change.** The list that opens has the selected lines, the
+file, its module, the folders around it and the whole project. Type to find any
+other file or folder. Each entry tells about what its review is worth. Claude gets
+the files in parts of about 100 KB, three at the same time, and makes up to five
+remarks for each part, or fewer if there are many parts. After a failure, such as
+a used up limit, Ask Again goes on with the parts that are left. The result stays
+above the list until you dismiss it. Only code is sent: not what Git ignores,
+hidden and generated files, dependencies, and files of more than 300 KB. A file
+without code is sent if you choose it itself.
+
+Remarks on critical mistakes, which destroy data, open a security hole or make the
+program crash in ordinary use, are red in the editor. In All Files they come
+first.
 
 ## Switch branches and sync with remotes
 
@@ -1442,7 +1458,7 @@ UI test; [docs/quality.md](docs/quality.md) explains the gates and budgets.
 | `crates/workbench` | GPUI presentation: the workbench window, the Settings document, the semantic element registry and the opt-in automation channel. |
 | `plugins/editor` | Bundled module: editable source documents, Save, Save As, Save All, Reload from Disk, Find, Replace, Go to Line, the line commands, Back and Forward and `open_source`. |
 | `plugins/projects` | Bundled module: build-tool independent projects, Build/Run/Test/Stop, Build Output, Problems and the provider contract. |
-| `plugins/comments` | Bundled module: comments on lines of code, kept outside the code, and how they find their lines again. |
+| `plugins/comments` | Bundled module: comments on lines of code, kept outside the code, how they find their lines again, and reviews by the assistant. |
 | `plugins/comments-view` | The Comments view, drawn with GPUI. |
 | `plugins/assistant` | Bundled module: answers questions about code with a language model that the user chose. |
 | `plugins/suggestions` | Bundled module: the Suggestions pane with the fields that the struct at the caret needs. |

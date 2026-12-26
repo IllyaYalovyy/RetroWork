@@ -7473,7 +7473,9 @@ version = "0.8.7"
 dependencies = [
  "chrono",
  "gix-discover",
+ "ignore",
  "notify 8.2.2",
+ "nucleo",
  "retrowork-assistant",
  "retrowork-editor",
  "retrowork-platform",

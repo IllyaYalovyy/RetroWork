@@ -37,9 +37,9 @@ pub struct PaneModel {
     pub add: Option<String>,
     /// Who can be asked in a comment, if anybody.
     pub assistant: Option<&'static str>,
-    /// Whether there are changes in front that the assistant can review.
-    pub reviews: bool,
-    /// What the assistant does about them, or why it ended without a result.
+    /// What the assistant can review from here.
+    pub reviews: Option<Reviewed>,
+    /// How far a review is, or how it ended, until the user has read that.
     pub review: Option<Asked>,
     /// The comments by file, in the order of the files and their lines.
     pub files: Rc<[FileCards]>,
@@ -52,6 +52,15 @@ pub struct PaneModel {
     pub hint: String,
     /// What is wrong with files that keep comments.
     pub problems: Rc<[String]>,
+}
+
+/// What a review is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reviewed {
+    /// The changes in front.
+    Changes,
+    /// Code that the user chooses in a dialog.
+    Code,
 }
 
 /// The comments on one file.
@@ -91,6 +100,8 @@ pub struct Card {
     pub more: usize,
     /// Whether the matter is settled.
     pub resolved: bool,
+    /// Whether the lines do great harm as they are.
+    pub critical: bool,
     /// What was said, the oldest first.
     pub entries: Vec<Said>,
     /// A question to the assistant that has no answer.
@@ -99,13 +110,15 @@ pub struct Card {
     pub draft: Option<Draft>,
 }
 
-/// How a question to the assistant stands that has no answer.
+/// How far the assistant is with a question or a review.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Asked {
     /// The assistant works on it. The text says at what.
     Working(String),
     /// There will be no answer, for this reason.
     Failed(String),
+    /// The review is over. The text says what came of it.
+    Done(String),
 }
 
 /// One remark in a comment.
@@ -157,9 +170,12 @@ pub enum PaneEvent {
     Ask(ThreadId),
     /// Withdraw the question to the assistant.
     StopAsking(ThreadId),
-    /// Have the assistant comment on the changes in front.
-    Review,
-    /// End that.
+    /// Have the assistant review the changes in front, or let the user choose
+    /// code for a review.
+    Review(Reviewed),
+    /// Go on with a review that ended without a result.
+    ReviewAgain,
+    /// End the review, or put away what came of it.
     StopReview,
     /// Go back to the editor. Text in the field stays.
     Leave(ThreadId),
@@ -220,6 +236,7 @@ impl Card {
             code: code.iter().take(MAX_CODE_LINES).cloned().collect(),
             more: code.len().saturating_sub(MAX_CODE_LINES),
             resolved: thread.resolved,
+            critical: thread.critical,
             entries: (thread.entries.iter())
                 .map(|entry| Said {
                     written: entry.written,

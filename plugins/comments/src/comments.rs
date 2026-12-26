@@ -1,9 +1,10 @@
 //! The comments of the open repositories, and what can be done with them.
 
+mod reviews;
+
 use std::{
     cell::RefCell,
     collections::{BTreeMap, HashMap},
-    fs,
     ops::Range,
     path::{Path, PathBuf},
     rc::Rc,
@@ -15,10 +16,8 @@ use retrowork_assistant::{Answer, Assistant, Heard, Listener};
 use retrowork_editor::{go_to_source_file, open_source, reveal_source};
 use retrowork_platform::{
     CommandContext, CommandError, DesktopRequest, DocumentId, DocumentObserver, FocusTarget,
-    GutterClick, Inbox, ModuleResource, SessionState, Shell, ShutdownWorker, TextPoint, Tone,
-    ViewId,
-    changes::line_changes,
-    review::{ReviewFile, ReviewModel},
+    GutterClick, Inbox, ModuleResource, SessionState, Shell, ShutdownWorker, TextPoint, ViewId,
+    changes::line_changes, document_session::DocumentSession, review::ReviewFile,
 };
 use retrowork_projects::ProjectWorkspace;
 use serde::{Deserialize, Serialize};
@@ -27,14 +26,14 @@ use url::Url;
 
 use crate::{
     VIEW_COMMENTS,
-    anchor::Source,
+    anchor::{Anchor, Source},
     ask,
     documents::{File, Open},
     follow::Place,
     pane::{Asked, Card, Draft, FileCards, Lines, PaneModel, Scope, lines, name},
-    review::{self, Remark},
+    review,
     store::Home,
-    thread::{Author, Change, Entry, Thread, ThreadId},
+    thread::{Author, Change, Entry, Remark, Thread, ThreadId},
     worker::{Deliver, Job, Reply, Wanted, Worker},
 };
 
@@ -46,6 +45,8 @@ const NO_ASSISTANT: &str = "Choose an assistant in the settings first";
 const ASKED: &str = "The assistant works on that already";
 
 type Directories = HashMap<PathBuf, Option<(Rc<Home>, PathBuf)>>;
+
+use reviews::{Choice, Review};
 
 /// Service: the comments of the open repositories.
 pub struct Comments {
@@ -74,7 +75,9 @@ struct State {
     /// The questions to the assistant that have no answer, by thread.
     questions: BTreeMap<ThreadId, Question>,
     /// The review by the assistant, until it ends.
-    review: Option<Question>,
+    review: Option<Review>,
+    /// The dialog in which the user chooses code for a review.
+    choice: Choice,
     /// How many questions there were.
     asked: u64,
     /// Drafts of the last session whose threads were not read yet.
@@ -108,6 +111,24 @@ struct Question {
 }
 
 impl Question {
+    /// A question to `by`, who first reads the `code` or the `changes`, unless it
+    /// could not be put.
+    fn new(number: u64, by: String, put: Result<Listener, String>, reads: &str) -> Self {
+        let (state, listener) = match put {
+            Ok(listener) => {
+                let step = format!("{by} reads the {reads}…");
+                (Asked::Working(step), Some(listener))
+            }
+            Err(problem) => (Asked::Failed(problem), None),
+        };
+        Self {
+            number,
+            by,
+            state,
+            _listener: listener,
+        }
+    }
+
     /// Takes note of what the assistant does, and returns its answer.
     fn hear(&mut self, heard: Heard, root: &Path) -> Option<Result<Answer, String>> {
         let step = match heard {
@@ -377,6 +398,8 @@ impl Comments {
                     self.change(state, &id, Change::Move(to.path.clone()));
                 }
             }
+            Reply::Listed { number, listing } => self.listed(state, number, listing, cx.shell),
+            Reply::Read { number, files } => self.put_part(state, number, files, cx.shell),
             Reply::Failed(problem) => cx.shell.set_failure(problem),
         }
     }
@@ -535,22 +558,12 @@ impl Comments {
         if !state.kept.contains_key(&file.home.name) || open.revision != session.revision() {
             return Err(LOADING.into());
         }
-        let selection = session.selection().filter(|bytes| !bytes.is_empty());
-        let rows = match &selection {
-            Some(bytes) => {
-                let row = |byte| open.text.byte_to_line_idx(byte, ropey::LineType::LF);
-                let (first, last) = (row(bytes.start), row(bytes.end));
-                // A selection of whole lines ends before the first character
-                // of the next one.
-                let ends_before = last > first
-                    && open.text.line_to_byte_idx(last, ropey::LineType::LF) == bytes.end;
-                first..last + usize::from(!ends_before)
-            }
-            None => {
-                let row = session.cursor().line - 1;
-                row..row + 1
-            }
-        };
+        let selected = selected_rows(&session);
+        let is_selected = selected.is_some();
+        let rows = selected.unwrap_or_else(|| {
+            let row = session.cursor().line - 1;
+            row..row + 1
+        });
         if rows.len() > MAX_LINES {
             return Err(format!("Select at most {MAX_LINES} lines to comment on"));
         }
@@ -558,7 +571,7 @@ impl Comments {
             document: document.id,
             file,
             rows,
-            selected: selection.is_some(),
+            selected: is_selected,
         })
     }
 
@@ -594,6 +607,66 @@ impl Comments {
         state.write_in(&id, None);
         cx.shell.show_view(ViewId::literal(VIEW_COMMENTS));
         Ok(())
+    }
+
+    /// Comments on `rows` of the file at `path`, which has to be open, in the
+    /// name of a program. Fails while the comments of the file are still being
+    /// read.
+    pub fn add_remark(
+        &self,
+        path: &Path,
+        rows: Range<usize>,
+        remark: Remark,
+        shell: &Shell,
+    ) -> Result<(), String> {
+        self.follow_documents(shell);
+        let mut state = self.state.borrow_mut();
+        let State {
+            documents, kept, ..
+        } = &mut *state;
+        let open = (documents.values_mut())
+            .find(|open| open.path == path)
+            .ok_or("The file is closed")?;
+        let file = (open.file.clone())
+            .filter(|file| kept.contains_key(&file.home.name))
+            .ok_or(LOADING)?;
+        let lines = Source::new(&open.text.to_string()).anchor(rows.clone());
+        let id = ThreadId::unique();
+        open.places.insert(id.clone(), Place::At(rows));
+        self.begin(&mut state, &file.home, (id, file.path, lines), remark);
+        Ok(())
+    }
+
+    /// What programs commented on `rows` of the file at `path`, without the
+    /// replies. Nothing is known of a file that is not open.
+    pub fn remarks_on(&self, path: &Path, rows: &Range<usize>) -> Vec<String> {
+        let state = self.state.borrow();
+        let is_there = |place: &Place| {
+            (place.rows()).is_some_and(|at| at.start < rows.end && rows.start < at.end)
+        };
+        let open = state.documents.values().find(|open| open.path == path);
+        (open.into_iter().flat_map(|open| &open.places))
+            .filter(|(_, place)| is_there(place))
+            .filter_map(|(id, _)| state.thread(id)?.entries.first())
+            .filter(|entry| entry.author != Author::User)
+            .map(|entry| entry.text.clone())
+            .collect()
+    }
+
+    /// Starts a thread of a program: its name, the file as comments call it,
+    /// and the lines.
+    fn begin(
+        &self,
+        state: &mut State,
+        home: &Home,
+        (id, path, lines): (ThreadId, String, Anchor),
+        remark: Remark,
+    ) {
+        let mut thread = Thread::new(path, lines);
+        thread.critical = remark.critical;
+        let kept = state.kept.entry(home.name.clone()).or_default();
+        kept.threads.insert(id.clone(), thread);
+        self.change(state, &id, Change::Say(remark.entry(now())));
     }
 
     /// Opens a text field for a reply, or to change what was `written`.
@@ -716,19 +789,8 @@ impl Comments {
         state.asked += 1;
         state.revision += 1;
         let number = state.asked;
-        let (asked, listener) = match self.put_question(state, id, number, shell) {
-            Ok(listener) => (
-                Asked::Working(format!("{by} reads the code…")),
-                Some(listener),
-            ),
-            Err(problem) => (Asked::Failed(problem), None),
-        };
-        let question = Question {
-            number,
-            by,
-            state: asked,
-            _listener: listener,
-        };
+        let put = self.put_question(state, id, number, shell);
+        let question = Question::new(number, by, put, "code");
         state.questions.insert(id.clone(), question);
     }
 
@@ -819,198 +881,6 @@ impl Comments {
                 self.change(state, id, Change::Say(entry));
             }
         }
-    }
-
-    /// Why the assistant cannot review the changes in front.
-    pub(crate) fn can_review(&self, shell: &Shell) -> Result<(), String> {
-        if self.assistant.name().is_none() {
-            return Err(NO_ASSISTANT.into());
-        }
-        let (_, changes) =
-            review::in_front(shell).ok_or("Open the review of your changes first")?;
-        if !changes.files.iter().any(|file| review::is_changed(file)) {
-            return Err("There are no changes to review".into());
-        }
-        match self
-            .state
-            .borrow()
-            .review
-            .as_ref()
-            .map(|review| &review.state)
-        {
-            Some(Asked::Working(_)) => Err(ASKED.into()),
-            _ => Ok(()),
-        }
-    }
-
-    /// Has the assistant comment on the changes in front.
-    pub(crate) fn review(&self, shell: &mut Shell) -> Result<(), CommandError> {
-        self.can_review(shell).map_err(CommandError::failed)?;
-        let Some((root, changes)) = review::in_front(shell) else {
-            return Ok(());
-        };
-        let mut state = self.state.borrow_mut();
-        let state = &mut *state;
-        let by = (self.assistant.signature(ask::MODEL)).unwrap_or_default();
-        state.asked += 1;
-        state.revision += 1;
-        let (number, name) = (state.asked, by.clone());
-        let question = self.put_review(state, number, &root, &changes, shell);
-        state.review = Some(match question {
-            Ok(listener) => Question {
-                number,
-                state: Asked::Working(format!("{name} reads the changes…")),
-                by,
-                _listener: Some(listener),
-            },
-            Err(problem) => Question {
-                number,
-                state: Asked::Failed(problem),
-                by,
-                _listener: None,
-            },
-        });
-        shell.show_view(ViewId::literal(VIEW_COMMENTS));
-        Ok(())
-    }
-
-    /// Sends the changes to the assistant, with the remarks that were made on
-    /// their files before.
-    fn put_review(
-        &self,
-        state: &State,
-        number: u64,
-        root: &Path,
-        changes: &ReviewModel,
-        shell: &Shell,
-    ) -> Result<Listener, String> {
-        let files: Vec<_> = (changes.files.iter())
-            .map(|file| state.edited(file, shell))
-            .filter(|(file, _)| review::is_changed(file))
-            .collect();
-        // The user can be in another repository when the answer comes.
-        let home = match state.directories.get(root) {
-            Some(Some((home, _))) => Home::clone(home),
-            _ => return Err(LOADING.into()),
-        };
-        let kept = state.kept.get(&home.name).ok_or(LOADING)?;
-        let made = review::made_before(kept.threads.values(), &files);
-        let question = review::question(&files, &made)?;
-        let mut listener =
-            (self.assistant).listen(&review::topic(root.to_owned()), self.inbox.clone())?;
-        listener.ask(&question, move |heard, cx| {
-            let Some(comments) = cx.services.get::<Comments>() else {
-                return;
-            };
-            let mut state = comments.state.borrow_mut();
-            let state = &mut *state;
-            let Some(review) = (state.review.as_mut()).filter(|review| review.number == number)
-            else {
-                return;
-            };
-            state.revision += 1;
-            if let Some(answer) = review.hear(heard, &home.root) {
-                match comments.reviewed(state, &home, &files, answer, cx.shell) {
-                    Ok(summary) => {
-                        state.review = None;
-                        cx.shell.set_status(summary);
-                    }
-                    Err(problem) => {
-                        if let Some(review) = &mut state.review {
-                            review.state = Asked::Failed(problem);
-                        }
-                    }
-                }
-            }
-        })?;
-        Ok(listener)
-    }
-
-    /// Makes comments of what the assistant says about changes in `files`. What
-    /// is about files outside of the project goes to the output. Returns how
-    /// many remarks there are, in words.
-    fn reviewed(
-        &self,
-        state: &mut State,
-        home: &Home,
-        files: &[(ReviewFile, bool)],
-        answer: Result<Answer, String>,
-        shell: &Shell,
-    ) -> Result<String, String> {
-        let answer = answer?;
-        let price = answer
-            .price
-            .map_or(String::new(), |price| format!(", worth ${price:.3}"));
-        let remarks = review::remarks(answer)?;
-        let by = state
-            .review
-            .as_ref()
-            .map_or(String::new(), |review| review.by.clone());
-        let (mut count, mut outside) = (0, 0);
-        for remark in remarks {
-            if let Some(path) = remark.path_below(&home.root) {
-                self.place(state, home, files, &by, path, remark);
-                count += 1;
-            } else {
-                let line = format!("{by} on {}: {}", remark.file, remark.text);
-                shell.output().append(&line, Tone::Warning);
-                outside += 1;
-            }
-        }
-        if count > 0 {
-            state.scope = Scope::All;
-        }
-        let remarks = match count {
-            0 => format!("{by} has no remarks on the changes{price}"),
-            1 => format!("{by} has 1 remark on the changes{price}"),
-            count => format!("{by} has {count} remarks on the changes{price}"),
-        };
-        Ok(match outside {
-            0 => remarks,
-            1 => format!("{remarks}. The output has 1 on a file outside of the project"),
-            count => {
-                format!("{remarks}. The output has {count} on files outside of the project")
-            }
-        })
-    }
-
-    /// Starts a thread with a `remark` on lines of the file at `path`, which
-    /// may be one of the `files` that the assistant was told about.
-    fn place(
-        &self,
-        state: &mut State,
-        home: &Home,
-        files: &[(ReviewFile, bool)],
-        by: &str,
-        path: String,
-        remark: Remark,
-    ) {
-        // The lines of a file that is gone are those that it had. Without any
-        // text the remark still counts, and is listed with the name.
-        let told = files.iter().find(|(file, _)| file.path == path);
-        let text = told
-            .and_then(|(file, _)| file.working.clone().or_else(|| file.base.clone()))
-            .or_else(|| Some(fs::read_to_string(home.root.join(&path)).ok()?.into()))
-            .unwrap_or_default();
-        let source = Source::new(&text);
-        let lines = source.anchor(remark.rows(source.len()));
-        let id = ThreadId::unique();
-        let kept = state.kept.entry(home.name.clone()).or_default();
-        (kept.threads).insert(id.clone(), Thread::new(path, lines));
-        let entry = Entry {
-            author: Author::Assistant(by.to_owned()),
-            written: now(),
-            edited: None,
-            text: remark.text,
-        };
-        self.change(state, &id, Change::Say(entry));
-    }
-
-    /// Ends the review by the assistant, or puts away why it had no result.
-    pub(crate) fn stop_review(&self) {
-        let mut state = self.state.borrow_mut();
-        state.review = None;
-        state.revision += 1;
     }
 
     /// Withdraws the question in a thread, or puts away why it has no answer.
@@ -1109,7 +979,7 @@ impl Comments {
 
     /// Follows a link in a comment: to a file of the repository, perhaps with
     /// a line as in `src/main.rs:12`, or to a page in the browser.
-    pub(crate) fn follow_link(&self, link: &str, shell: &mut Shell) -> Result<(), CommandError> {
+    pub fn follow_link(&self, link: &str, shell: &mut Shell) -> Result<(), CommandError> {
         if let Ok(address) = Url::parse(link)
             && matches!(address.scheme(), "http" | "https")
         {
@@ -1244,11 +1114,8 @@ impl Comments {
             target: target.map(|target| lines(&target.rows)),
             add,
             assistant: self.assistant.name(),
-            reviews: self.assistant.name().is_some()
-                && review::in_front(shell).is_some_and(|(_, changes)| {
-                    changes.files.iter().any(|file| review::is_changed(file))
-                }),
-            review: state.review.as_ref().map(|review| review.state.clone()),
+            reviews: self.reviewed(shell),
+            review: state.review.as_ref().map(Review::state),
             files,
             active,
             focus: state.focus.clone(),
@@ -1393,7 +1260,7 @@ impl State {
             let card = Card::new(id, thread, &lines, (draft, asked), now);
             files.entry(&thread.path).or_default().push((order, card));
         }
-        let files: Rc<[FileCards]> = (files.into_iter())
+        let mut files: Vec<_> = (files.into_iter())
             .map(|(path, mut cards)| {
                 cards.sort_by_key(|(order, _)| *order);
                 FileCards {
@@ -1402,6 +1269,10 @@ impl State {
                 }
             })
             .collect();
+        // Files in which great harm is done come first.
+        let is_critical = |card: &Card| card.critical && !card.resolved;
+        files.sort_by_key(|file| !file.cards.iter().any(is_critical));
+        let files: Rc<[FileCards]> = files.into();
         *self.cards.borrow_mut() = Some((listed, Rc::clone(&files)));
         files
     }
@@ -1554,6 +1425,17 @@ impl ModuleResource for Comments {
     }
 }
 
+/// The rows of the text that is selected in an editor.
+fn selected_rows(session: &DocumentSession) -> Option<Range<usize>> {
+    let bytes = session.selection().filter(|bytes| !bytes.is_empty())?;
+    let text = session.text();
+    let row = |byte| text.byte_to_line_idx(byte, ropey::LineType::LF);
+    let (first, last) = (row(bytes.start), row(bytes.end));
+    // A selection of whole lines ends before the first character of the next one.
+    let ends_before = last > first && text.line_to_byte_idx(last, ropey::LineType::LF) == bytes.end;
+    Some(first..last + usize::from(!ends_before))
+}
+
 /// Whether the editor of a document has changes that are not on disk.
 fn is_unsaved(document: DocumentId, shell: &Shell) -> bool {
     (shell.document(document))
@@ -1665,6 +1547,7 @@ mod tests {
             code: vec!["/// ```".into(), "````text".into()],
             more: 1,
             resolved: true,
+            critical: false,
             entries: vec![Said {
                 written: now(),
                 author: "You".into(),

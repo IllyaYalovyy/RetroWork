@@ -1412,6 +1412,28 @@ changes, such as a caller that was forgotten, and about one that is gone or
 missing. One about a file outside the worktree goes to the output, and the status
 bar says so. Changes of more than 256 KB are refused.
 
+**Remarks on code.** The user can also have code reviewed that did not change.
+`code.rs` lists the files of the open project with code, on the thread that also
+reads the comments: only those with an ending from a fixed list, because others
+can hold secrets, and none that Git ignores, that are hidden or generated, or that
+belong to a dependency or to a repository inside of the project. The dialog
+offers what is around the user first. A folder and the file beside it that has its
+name, such as `git/` and `git.rs`, are one module.
+
+The files go to the assistant in the order of their paths, about 100 KB for each
+question and three questions at a time. A part is read when its turn comes, from
+the editors if they have changes that are not saved. The more parts there are, the
+fewer remarks each question asks for, so that a whole project gets about a hundred
+at most. When a question fails, no further ones are put. The parts that have no
+answer wait until the user asks again or stops the review. What was found so far
+stays. A review can take minutes, so its result stays above the list until the
+user puts it away.
+
+**Critical remarks.** A remark of the assistant can be marked as critical. The
+instructions reserve that for certain mistakes that destroy data, open a security
+hole or make the program crash or hang in ordinary use. Such comments have the
+colour of errors until they are settled, and their files come first.
+
 A comment can have up to 500 lines, and its file up to 4 MiB.
 
 ## Suggestions while writing

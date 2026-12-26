@@ -1732,8 +1732,19 @@ for about a tenth of a cent each. That is enough for a list to choose from.
 documentation and usual values are facts that rust-analyzer has at hand within
 20 milliseconds. They come first and need no choice in the settings.
 
+**How code is reviewed on request.** In parts of about 100 KB, not in one question
+for the project and not in one for each file. In eight files of open-source
+projects, up to 115 KB each, such questions found 8 of 9 known mistakes. On whole
+modules of 24 to 74 KB they made one to five remarks each, which all look right.
+Smaller parts would pay again and again for reading what is around them.
+
 **Libraries.** `ra_ap_syntax`, which the Rust module uses already, finds the
 struct at the caret and rejects proposals that are not Rust.
+`ignore` lists the files of a project, and Nucleo finds the ones that the user
+types, as in Find File. The file types that `ignore` knows are not used to tell
+code from other files: they include files with secrets, such as `.env` among the
+shell scripts. A fixed list of endings decides instead, and other files are only
+sent if the user chooses them one by one.
 
 ## Trials
 

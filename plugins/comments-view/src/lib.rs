@@ -25,7 +25,9 @@ use gpui::{
 };
 use retrowork_comments::{
     ThreadId,
-    pane::{Asked, Card, Code, Draft, FileCards, PaneEvent, PaneModel, Said, Scope, lines},
+    pane::{
+        Asked, Card, Code, Draft, FileCards, PaneEvent, PaneModel, Reviewed, Said, Scope, lines,
+    },
 };
 use retrowork_platform::{ActivationContext, ActivationError, Dependency, Module, ModuleManifest};
 use retrowork_workbench::{
@@ -42,6 +44,7 @@ const SCOPE_ALL: &str = "scope.all";
 const RESOLVED: &str = "resolved";
 const ADD: &str = "add";
 const REVIEW: &str = "review";
+const REPORT: &str = "report";
 
 /// Text, and what is less important than it.
 const TEXT: f32 = 13.;
@@ -162,7 +165,8 @@ impl Drawn {
     }
 
     /// Takes over what the pane shows now. Cards that stay the same keep
-    /// their place on the screen.
+    /// their place on the screen, unless the list is at its top. What comes
+    /// above them is seen then.
     fn update(&mut self, model: &PaneModel, ask: &Ask, window: &mut Window, cx: &mut App) {
         if !Rc::ptr_eq(&self.files, &model.files) || self.scope != model.scope {
             self.files = Rc::clone(&model.files);
@@ -189,7 +193,8 @@ impl Drawn {
             });
             let (top, same_cards) = (self.list.logical_scroll_top(), old.len() == new.len());
             self.list.splice_focusable(old, focus.collect::<Vec<_>>());
-            if same_cards {
+            let is_at_top = top.item_ix == 0 && top.offset_in_item <= px(0.);
+            if same_cards || is_at_top {
                 self.list.scroll_to(top);
             }
             self.rows = rows;
@@ -310,8 +315,12 @@ impl ViewRenderer for CommentsRenderer {
         let (muted, warning) = (theme.muted_foreground, theme.warning);
         let bar = cards.bar(model);
         let review = (model.review.as_ref()).map(|asked| {
-            let events = (PaneEvent::Review, PaneEvent::StopReview);
-            (div().px_2()).child(cards.asked(REVIEW, asked, events, context.app))
+            let events = (PaneEvent::ReviewAgain, PaneEvent::StopReview);
+            let id = match asked {
+                Asked::Done(_) => REPORT,
+                Asked::Working(_) | Asked::Failed(_) => REVIEW,
+            };
+            (div().px_2()).child(cards.asked(id, asked, events, context.app))
         });
         let problems = (model.problems.iter().enumerate()).map(|(index, problem)| {
             div()
@@ -457,19 +466,27 @@ impl Cards {
             .disabled(reason.is_some());
         let control = Control::new(ADD, Role::Button, label).disabled_reason(reason);
         let add = self.observed(add, control, PaneEvent::Add);
-        let offered = model
-            .assistant
-            .filter(|_| model.reviews && model.review.is_none());
-        let review = offered.map(|assistant| {
-            let label = format!("Review with {assistant}");
+        let offered = (model.assistant.zip(model.reviews))
+            .filter(|_| matches!(model.review, None | Some(Asked::Done(_))));
+        let review = offered.map(|(assistant, reviewed)| {
+            let (label, tooltip) = match reviewed {
+                Reviewed::Changes => (
+                    format!("Review with {assistant}"),
+                    format!("{assistant} comments on the changes in front"),
+                ),
+                Reviewed::Code => (
+                    format!("Review with {assistant}…"),
+                    format!("{assistant} comments on a file, a module, a folder or the project"),
+                ),
+            };
             let button = Button::new(REVIEW)
                 .icon(IconName::MessageSquareDiff)
                 .label(label.clone())
-                .tooltip(format!("{assistant} comments on the changes in front"));
+                .tooltip(tooltip);
             self.observed(
                 button,
                 Control::new(REVIEW, Role::Button, label),
-                PaneEvent::Review,
+                PaneEvent::Review(reviewed),
             )
         });
         div()
@@ -641,9 +658,10 @@ impl Cards {
             Code::Changed => Some(("code changed", theme.warning)),
             Code::Missing => Some(("not in the file", theme.danger)),
         };
+        let critical = (card.critical && !card.resolved).then_some(("critical", theme.danger));
         let resolved = card.resolved.then_some(("resolved", theme.success));
-        let tags =
-            (state.into_iter().chain(resolved)).map(|(text, color)| self.tag(index, text, color));
+        let tags = (critical.into_iter().chain(state).chain(resolved))
+            .map(|(text, color)| self.tag(index, text, color));
         let started = !card.entries.is_empty();
         let attach = (card.state != Code::Same)
             .then(|| self.target.clone().ok())
@@ -698,8 +716,8 @@ impl Cards {
             .children(resolve)
     }
 
-    /// What the assistant does about a question, or why it has no answer, with
-    /// buttons that ask `again` or `stop` it.
+    /// What the assistant does about a question, or how that ended, with buttons
+    /// that ask `again` or `stop` it.
     fn asked(
         &self,
         id: &str,
@@ -732,6 +750,10 @@ impl Cards {
                     button("dismiss", "Dismiss", stop),
                 ];
                 (problem, theme.danger, None, buttons)
+            }
+            Asked::Done(result) => {
+                let buttons = vec![button("dismiss", "Dismiss", stop)];
+                (result, theme.muted_foreground, None, buttons)
             }
         };
         let control = Control::new(id.to_owned(), Role::Text, text.clone());

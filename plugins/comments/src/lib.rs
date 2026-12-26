@@ -26,14 +26,18 @@
 //! # Questions
 //!
 //! If the user chose an assistant, it can be asked in a comment. Its answer
-//! becomes a reply there. It can also look through the changes in a review, and
-//! what it says becomes comments. It reads the project and changes nothing.
+//! becomes a reply there. It reads the project and changes nothing.
+//!
+//! It can also review the changes in front, or code that the user chooses: a
+//! file, a module, a folder or the whole project. What it finds becomes
+//! comments. Those on critical mistakes stand out.
 //!
 //! The view model of the pane is native. The module of the comments view draws
 //! it.
 
 mod anchor;
 mod ask;
+mod code;
 mod comments;
 mod documents;
 mod follow;
@@ -49,20 +53,24 @@ use retrowork_assistant::Assistant;
 use retrowork_editor::{MENU_EDIT, MENU_GO};
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, CommandDefinition, CommandError, CommandId,
-    Dependency, MenuContext, MenuId, Module, ModuleManifest, NativeProvider, Shell, ViewId,
-    ViewLocation, core::MENU_VIEW,
+    Dependency, MenuContext, MenuId, Module, ModuleManifest, NativeProvider, Shell, ViewContent,
+    ViewEvent, ViewId, ViewLocation, ViewProvider,
+    core::{MENU_TOOLS, MENU_VIEW},
 };
-use retrowork_projects::{MENU_GIT, ProjectWorkspace};
+use retrowork_projects::{MENU_GIT, ProjectWorkspace, VIEW_FILES, VIEW_TREE};
 use semver::Version;
+use serde_json::json;
 
 pub use comments::Comments;
-use pane::{PaneEvent, PaneModel};
-pub use thread::ThreadId;
+use pane::{PaneEvent, PaneModel, Reviewed};
+pub use thread::{Remark, ThreadId};
 
 /// Module id.
 pub const MODULE_ID: &str = "retrowork.comments";
 /// The view that lists comments.
 pub const VIEW_COMMENTS: &str = "comments.list";
+/// The dialog in which the user chooses code for a review.
+pub const VIEW_REVIEW: &str = "comments.review-code";
 /// Shows the comments.
 pub const COMMAND_SHOW: &str = "comments.show";
 /// Opens a text field for a comment on the selected lines or the caret's line.
@@ -77,6 +85,9 @@ pub const COMMAND_RESOLVE: &str = "comments.resolve";
 pub const COMMAND_ASK: &str = "comments.ask";
 /// Has the assistant comment on the changes of the review in front.
 pub const COMMAND_REVIEW: &str = "comments.review";
+/// Lets the user choose code that the assistant reviews. With `{"tree": true}`
+/// the highlighted row of a project tree is offered first.
+pub const COMMAND_REVIEW_CODE: &str = "comments.review-code";
 /// Puts the listed comments on the clipboard.
 pub const COMMAND_COPY: &str = "comments.copy";
 
@@ -114,7 +125,15 @@ impl Module for CommentsModule {
         let pane = Rc::new(Pane(Rc::clone(&comments)));
         cx.view(view.clone(), "Comments", ViewLocation::Right, 30, pane)?;
         cx.view_on_demand(&view)?;
-        contribute_commands(cx, &comments)
+        cx.view(
+            ViewId::literal(VIEW_REVIEW),
+            "Review Code",
+            ViewLocation::Dialog,
+            0,
+            Rc::new(Choices(Rc::clone(&comments))),
+        )?;
+        contribute_commands(cx, &comments)?;
+        contribute_reviews(cx, &comments)
     }
 }
 
@@ -230,26 +249,6 @@ fn contribute_commands(
         None,
         402,
     )?;
-    let review = CommandId::literal(COMMAND_REVIEW);
-    let can_review = Rc::clone(comments);
-    cx.register_command(
-        CommandDefinition::new(
-            review.clone(),
-            "Have Assistant Review Changes",
-            handler(|comments, cx| comments.review(cx.shell)),
-        )
-        .available_when(move |shell, _, _| can_review.can_review(shell))
-        .hide_when_unavailable(),
-    )?;
-    cx.command_keywords(&review, &["claude", "ai", "diff", "check"])?;
-    cx.menu_item(
-        MenuId::literal(MENU_GIT),
-        "review-with-assistant",
-        "Have Assistant Review Changes",
-        review,
-        None,
-        130,
-    )?;
     let copy = CommandId::literal(COMMAND_COPY);
     cx.command(
         copy.clone(),
@@ -257,6 +256,67 @@ fn contribute_commands(
         handler(|comments, cx| comments.copy(cx.shell)),
     )?;
     cx.command_keywords(&copy, &["export", "markdown"])
+}
+
+/// The commands that have the assistant review something.
+fn contribute_reviews(
+    cx: &mut ActivationContext<'_>,
+    comments: &Rc<Comments>,
+) -> Result<(), ActivationError> {
+    let changes = CommandId::literal(COMMAND_REVIEW);
+    let (known, asked) = (Rc::clone(comments), Rc::clone(comments));
+    let title = "Have Assistant Review Changes";
+    cx.register_command(
+        CommandDefinition::new(changes.clone(), title, move |cx| asked.review(cx.shell))
+            .available_when(move |shell, _, _| known.can_review(shell))
+            .hide_when_unavailable(),
+    )?;
+    cx.command_keywords(&changes, &["claude", "ai", "diff", "check"])?;
+    let menu = MenuId::literal(MENU_GIT);
+    cx.menu_item(menu, "review-with-assistant", title, changes, None, 130)?;
+
+    let code = CommandId::literal(COMMAND_REVIEW_CODE);
+    let (known, asked) = (Rc::clone(comments), Rc::clone(comments));
+    let in_tree = |args: Option<&serde_json::Value>| args.is_some_and(|args| args["tree"] == true);
+    let title = "Have Assistant Review Code…";
+    cx.register_command(
+        CommandDefinition::new(code.clone(), title, move |cx| {
+            asked.choose_code(in_tree(cx.args), cx.shell)
+        })
+        .available_when(move |shell, _, args| known.can_choose_code(in_tree(args), shell)),
+    )?;
+    let words = &[
+        "claude", "ai", "check", "audit", "file", "module", "folder", "project",
+    ];
+    cx.command_keywords(&code, words)?;
+    let menu = MenuId::literal(MENU_TOOLS);
+    cx.menu_item(menu, "review-code", title, code.clone(), None, 50)?;
+    for view in [VIEW_TREE, VIEW_FILES] {
+        let row = MenuContext::TreeNode(ViewId::literal(view));
+        let args = Some(json!({ "tree": true }));
+        cx.context_menu_item(row, "review-code", title, code.clone(), args, 400)?;
+    }
+    cx.context_menu_item(MenuContext::Editor, "review-code", title, code, None, 330)
+}
+
+/// Lets the user choose code for a review.
+struct Choices(Rc<Comments>);
+
+impl ViewProvider for Choices {
+    fn content(&self, _: &Shell) -> ViewContent {
+        ViewContent::Chooser(self.0.choices())
+    }
+
+    fn handle(&self, event: ViewEvent, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
+        match event {
+            ViewEvent::FilterChanged(typed) => self.0.narrow_choices(typed),
+            ViewEvent::RowActivate(index) => return self.0.choose(index, cx.shell),
+            // Nothing was listed when Enter was pressed.
+            ViewEvent::InputSubmitted(_) => return self.0.choose(0, cx.shell),
+            _ => {}
+        }
+        Ok(())
+    }
 }
 
 /// Shows the comments and carries out what the user asks for there.
@@ -290,7 +350,9 @@ impl NativeProvider for Pane {
             }
             PaneEvent::Ask(id) => comments.ask(id, cx.shell),
             PaneEvent::StopAsking(id) => comments.stop_asking(id),
-            PaneEvent::Review => return comments.review(cx.shell),
+            PaneEvent::Review(Reviewed::Changes) => return comments.review(cx.shell),
+            PaneEvent::Review(Reviewed::Code) => return comments.choose_code(false, cx.shell),
+            PaneEvent::ReviewAgain => return comments.review_again(cx.shell),
             PaneEvent::StopReview => comments.stop_review(),
             PaneEvent::Leave(id) => comments.leave(id, cx.shell),
             PaneEvent::Discard(id) => comments.discard(id),

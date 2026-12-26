@@ -189,6 +189,9 @@ with a digest of its path. Each comment is a JSON file in it:
 - `resolved` is true for a settled comment. `original` has the code that the
   comment was made on, if it reads differently now. `deleted` is true when
   the user deleted the lines.
+- `critical` is true if the lines do great harm as they are: they destroy data,
+  open a security hole or make the program crash in ordinary use. Such a comment
+  is red, and its file comes first. Use it rarely, or it means nothing.
 
 To reply, read the file, add an entry, write the result to a new file and
 rename it over the old one. The file name of a new comment is free, except

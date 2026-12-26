@@ -320,8 +320,8 @@ fn the_assistant_comments_on_the_changes_in_the_review(cx: &mut TestAppContext) 
     fs::write(&go, "").unwrap();
     ui.expect_text(
         "status.message",
-        "Claude (sonnet) has 3 remarks on the changes, worth $0.050. The output has 1 on a file \
-         outside of the project",
+        "Claude (sonnet) has 3 remarks on the changes, worth $0.050. The output has 1 remark on \
+         files outside of the project",
     )
     .unwrap();
     ui.expect_absent(&id("row.0")).unwrap();
@@ -343,6 +343,126 @@ fn the_assistant_comments_on_the_changes_in_the_review(cx: &mut TestAppContext) 
     ] {
         assert!(asked.contains(part), "{part:?} in {asked}");
     }
+}
+
+/// The user chooses code for a review: a folder in the tree, then selected lines
+/// in the editor. Remarks on critical mistakes come first.
+#[gpui::test]
+fn the_assistant_reviews_code_that_the_user_chooses(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let remark = |file: &str, line: usize, text: &str, critical: bool| serde_json::json!({ "file": file, "first_line": line, "last_line": line, "text": text, "critical": critical });
+    let remarks = [
+        remark("src/main.rs", 4, "`part` can be empty.", false),
+        remark("src/steps.rs", 148, "This one never ends.", true),
+    ];
+    let answer = serde_json::json!({
+        "type": "result",
+        "structured_output": { "remarks": remarks },
+        "total_cost_usd": 0.05,
+    });
+    let go = folder.path().join("go");
+    answer_with(
+        folder.path(),
+        &format!("read -r question\nuntil [ -e {go:?} ]; do sleep 0.05; done\necho '{answer}'\n"),
+    );
+    let mut platform = comments_platform(cx, folder.path());
+    let root = folder.path().join("repository").canonicalize().unwrap();
+    let test = root.join("tests/all.rs");
+    fs::create_dir(root.join("tests")).unwrap();
+    fs::write(&test, "fn all() {}\n").unwrap();
+    let open = CommandId::literal(retrowork_projects::COMMAND_OPEN);
+    let args = serde_json::json!({ "directory": root });
+    platform.execute(&open, Some(&args)).unwrap();
+    let platform = open_test_source(platform, &test);
+    let mut driver = Headless::launch_sized(cx, platform, (1600, 900));
+    let mut ui = Ui::new(&mut driver);
+    let entry = |row: usize| format!("view.comments.review-code.row.{row}");
+    ui.click("dock.left.tab.projects.files").unwrap();
+    ui.right_click(&super::sidebar::row("src")).unwrap();
+    ui.click("context.tree.projects.files.review-code").unwrap();
+    let src = "2 files, about $0.06";
+    ui.expect_text(&entry(0), src).unwrap();
+    ui.expect_text_contains(&entry(1), "the whole project 3 files")
+        .unwrap();
+    ui.type_text("all").unwrap();
+    ui.expect_text_contains(&entry(0), "tests about").unwrap();
+    ui.press_repeatedly("backspace", 3).unwrap();
+    ui.expect_text(&entry(0), src).unwrap();
+    ui.press("enter").unwrap();
+    ui.expect_absent(&entry(0)).unwrap();
+    ui.expect_text_contains(&id("review"), "reads the code")
+        .unwrap();
+    fs::write(&go, "").unwrap();
+    let result = "Claude (sonnet) has 2 remarks on src/, worth $0.050";
+    ui.expect_text(&id("report"), result).unwrap();
+    ui.expect_text("status.message", result).unwrap();
+    ui.click(&id("report.dismiss")).unwrap();
+    ui.expect_absent(&id("report")).unwrap();
+    ui.expect_text(&id("row.1.said.0"), "This one never ends.")
+        .unwrap();
+    ui.visible(&id("row.1.tag.critical")).unwrap();
+    ui.expect_text(&id("row.3.said.0"), "`part` can be empty.")
+        .unwrap();
+    ui.expect_absent(&id("row.3.tag.critical")).unwrap();
+    ui.click(&id("row.1.go")).unwrap();
+    ui.expect_text("status.position", "Ln 148, Col 1").unwrap();
+    ui.expect_text("doc.tints", "148 strong").unwrap();
+
+    fs::remove_file(&go).unwrap();
+    ui.expect_text(&id("review"), "Review with Claude…")
+        .unwrap();
+    ui.click(&id("review")).unwrap();
+    ui.expect_text_contains(&entry(0), "src about").unwrap();
+    ui.expect_text(&entry(1), src).unwrap();
+    ui.press("escape").unwrap();
+    ui.expect_absent(&entry(0)).unwrap();
+    ui.press_repeatedly("shift-down", 2).unwrap();
+    ui.press("shift-f10").unwrap();
+    ui.click("context.editor.review-code").unwrap();
+    ui.expect_text(&entry(0), "src/steps.rs about $0.05")
+        .unwrap();
+    ui.click(&entry(0)).unwrap();
+    ui.expect_text_contains(&id("review"), "reads the code")
+        .unwrap();
+    ui.click(&id("review.stop")).unwrap();
+    ui.expect_text(&id("review"), "Review with Claude…")
+        .unwrap();
+}
+
+/// A comment that another program makes above the first one is seen, as long as
+/// the user has not scrolled down.
+#[gpui::test]
+fn what_comes_first_is_seen_at_the_top(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let mut driver = comments_window(cx, folder.path());
+    let mut ui = Ui::new(&mut driver);
+    ui.expect_text_contains("doc.source", "fn main()").unwrap();
+    ui.click("doc.source").unwrap();
+    go_to_line(&mut ui, 9);
+    ui.press("ctrl-alt-c").unwrap();
+    ui.type_text("Mine").unwrap();
+    ui.press("ctrl-enter").unwrap();
+    ui.expect_text(&id("row.0.said.0"), "Mine").unwrap();
+    let kept = fs::read_dir(folder.path().join("state/comments")).unwrap();
+    let kept = kept.map(|entry| entry.unwrap().path()).next().unwrap();
+    let comment = |n: usize| {
+        let comment = serde_json::json!({
+            "schema": 1,
+            "path": "src/main.rs",
+            "lines": { "line": 5 * n - 1, "code": [format!("    let part = input.part({n});")] },
+            "entries": [{
+                "author": { "assistant": "Claude" },
+                "written": "2026-01-02T03:04:05Z",
+                "text": format!("On step {n}"),
+            }],
+        });
+        fs::write(kept.join(format!("{n}.json")), comment.to_string()).unwrap();
+    };
+    (3..=20).for_each(comment);
+    ui.expect_text(&id("row.1.said.0"), "On step 3").unwrap();
+    comment(1);
+    ui.expect_text(&id("row.0.said.0"), "On step 1").unwrap();
+    ui.visible(&id("row.0")).unwrap();
 }
 
 #[gpui::test]
