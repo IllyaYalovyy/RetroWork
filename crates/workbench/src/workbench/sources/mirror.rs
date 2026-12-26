@@ -78,13 +78,21 @@ impl SourceEditor {
 
     /// Shows the text as `style` says. What was on the screen stays there when
     /// the size of the letters changes. The lines of a review do not wrap,
-    /// because both sides have to stay level.
-    pub(super) fn show_look(&mut self, style: &SourceStyle, window: &mut Window, cx: &mut App) {
+    /// because both sides have to stay level, and of its files only the one that
+    /// `is_active` shows which line the caret is in.
+    pub(super) fn show_look(
+        &mut self,
+        style: &SourceStyle,
+        is_active: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
         let look = Look {
             font_size: style.font_size,
             soft_wrap: style.soft_wrap && self.place.review.is_none(),
             whitespace: style.whitespace,
             indent_guides: style.indent_guides,
+            quiet_caret: self.place.review.is_some() && !is_active,
         };
         let old = self.look.replace(look);
         if old == Some(look) {
@@ -94,6 +102,7 @@ impl SourceEditor {
             state.set_soft_wrap(look.soft_wrap, window, cx);
             state.set_show_whitespaces(look.whitespace, window, cx);
             state.set_indent_guides(look.indent_guides, window, cx);
+            state.set_active_line_only_when_focused(look.quiet_caret, window, cx);
             if old.is_some_and(|old| old.font_size != look.font_size) {
                 Screen::of(state).resize(state, row_height(look.font_size), cx);
             }

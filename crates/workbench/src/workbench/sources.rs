@@ -116,6 +116,8 @@ struct Look {
     soft_wrap: bool,
     whitespace: bool,
     indent_guides: bool,
+    /// Whether the line with the caret stands out only with the keyboard.
+    quiet_caret: bool,
 }
 
 /// What a view draws around its editor, once the editor is up to date.
@@ -426,6 +428,8 @@ impl Workbench {
     ) -> SyncedSource {
         let (place, id) = (view.place, view.document);
         let list_focus = self.list_with_keyboard(window, cx);
+        let is_active =
+            (self.platform.shell().active_document()).is_some_and(|active| active.id == id);
         let live = (self.source_editors.get(&id)).is_none_or(|editor| editor.place == place);
         let mut copied = None;
         if live && !self.source_editors.contains_key(&id) {
@@ -467,7 +471,7 @@ impl Workbench {
             });
             editor.indentation = Some(model.style.indentation);
         }
-        editor.show_look(&model.style, window, cx);
+        editor.show_look(&model.style, is_active, window, cx);
         if editor.language != model.language {
             let rules = model
                 .language
