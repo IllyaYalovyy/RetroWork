@@ -1437,6 +1437,10 @@ returns with the same lines.
 Opening a file never changes a thread. The code that a thread was started on
 is always kept, and the view shows it when the file has other code now.
 
+When RetroWork renames or moves a file or a folder, the threads on it get the new
+path, also those of closed files. If another program does that, they keep the old
+one until the user moves them.
+
 **What is not kept.** Text that was not submitted is in the session, with its
 thread if that has no remark yet. A thread is written with its first remark,
 and its file is deleted with the last one.

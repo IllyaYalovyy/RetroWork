@@ -10,6 +10,7 @@
 use std::{
     cell::RefCell,
     collections::{BTreeMap, HashMap},
+    mem,
     path::{Path, PathBuf},
     rc::Rc,
     time::{Duration, Instant},
@@ -19,7 +20,8 @@ use retrowork_assistant::{Answer, Assistant, Heard, Listener, Topic};
 use retrowork_comments::Comments;
 use retrowork_editor::open_source;
 use retrowork_platform::{
-    DocumentId, DocumentObserver, Inbox, Severity, Shell, TextPoint,
+    CommandContext, DocumentId, DocumentObserver, Inbox, Severity, Shell, TextPoint,
+    document_file::moved_path,
     document_session::DocumentSession,
     settings::{Setting, Settings},
 };
@@ -831,6 +833,26 @@ impl Remarks {
 }
 
 impl DocumentObserver for Remarks {
+    /// Remarks go along with their file.
+    fn files_moved(&self, source: &Path, destination: &Path, _: &mut CommandContext<'_>) {
+        let follow = |subject: &mut Subject| {
+            if let Some(path) = moved_path(&subject.path, source, destination) {
+                subject.path = path;
+            }
+        };
+        let mut state = self.state.borrow_mut();
+        let state = &mut *state;
+        (state.open.iter_mut()).for_each(|open| follow(&mut open.subject));
+        (state.asked.iter_mut()).for_each(|asked| follow(&mut asked.reading.subject));
+        let settled = mem::take(&mut state.settled).into_iter();
+        state.settled = settled
+            .map(|(mut subject, remarks)| {
+                follow(&mut subject);
+                (subject, remarks)
+            })
+            .collect();
+    }
+
     fn documents_changed(&self, shell: &Shell) {
         let mut state = self.state.borrow_mut();
         let state = &mut *state;

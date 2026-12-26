@@ -660,6 +660,25 @@ fn a_changed_function_is_read_once_the_caret_has_left_it() {
 }
 
 #[test]
+fn a_remark_goes_along_with_a_renamed_file() {
+    let mut fixture = Fixture::new("claude", FUNCTIONS);
+    fixture.remark(&[("        sum += price;", "It can `overflow`.", false)]);
+    fixture.execute(COMMAND_SHOW).unwrap();
+    fixture.go("let mut sum");
+    fixture.retype("let mut sum = 0;", "let mut sum = 1;");
+    fixture.go("let known");
+    fixture.settle("the remark is there", |fixture| {
+        fixture.pane().2.contains("order\\.rs:")
+    });
+    let (old, new) = (fixture.path("order.rs"), fixture.path("bill.rs"));
+    fs::rename(&old, &new).unwrap();
+    (fixture.platform.shell_mut()).files_moved(vec![(old, new)]);
+    fixture.settle("the remark names the new file", |fixture| {
+        fixture.pane().2.contains("bill\\.rs:")
+    });
+}
+
+#[test]
 fn only_what_the_user_types_is_read_by_itself() {
     let mut fixture = Fixture::new("claude", FUNCTIONS);
     fixture.remark(&[("known.unwrap_or_default().min(99)", "Why 99?", false)]);

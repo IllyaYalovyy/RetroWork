@@ -117,9 +117,16 @@ pub(crate) enum Job {
         root: PathBuf,
         files: Vec<(String, Option<Rope>)>,
     },
-    /// A document has another path now. Its comments go along if the old
-    /// file is gone, as after a rename, and stay if it is still there.
-    Renamed { from: PathBuf, to: PathBuf },
+    /// A file or folder has another path now, and its comments go along. A document
+    /// can also have been `saved` under another path. Then they stay if the old
+    /// file is still there.
+    Moved {
+        from: PathBuf,
+        to: PathBuf,
+        /// The roots of the open projects.
+        projects: Arc<[PathBuf]>,
+        saved: bool,
+    },
     /// Files of the folder with this name changed on disk.
     Changed(String),
     /// End after the jobs before this one.
@@ -157,8 +164,13 @@ pub(crate) enum Reply {
     Listed { number: u64, listing: Listing },
     /// The files for a question, without those that cannot be read.
     Read { number: u64, files: Vec<Told> },
-    /// A file has another path now.
-    Renamed { from: PathBuf, to: PathBuf },
+    /// The threads of this home on the file or folder `from`, and on the files in
+    /// it, belong to `to` now.
+    Moved {
+        home: String,
+        from: String,
+        to: String,
+    },
     /// Something did not work, in words for the user.
     Failed(String),
 }
@@ -328,9 +340,14 @@ impl Work {
                     let files = code::read(&root, files);
                     self.reply(Reply::Read { number, files });
                 }
-                Job::Renamed { from, to } => {
-                    if !from.exists() {
-                        self.reply(Reply::Renamed { from, to });
+                Job::Moved {
+                    from,
+                    to,
+                    projects,
+                    saved,
+                } => {
+                    if !(saved && from.exists()) {
+                        self.moved(&from, &to, &projects);
                     }
                 }
                 Job::Changed(home) => {
@@ -362,6 +379,21 @@ impl Work {
         self.read_once(&name);
     }
 
+    /// Tells which threads belong to another path, after those of their home were
+    /// read. Threads stay behind when a file goes to another home.
+    fn moved(&mut self, from: &Path, to: &Path, projects: &[PathBuf]) -> Option<()> {
+        let (from, to) = (real(from)?, real(to)?);
+        // By now the folder can have moved, too.
+        let folder = to.ancestors().skip(1).find(|folder| folder.is_dir())?;
+        let home = Home::find(folder, projects);
+        let from = code::path_in(&home.root, &from)?;
+        let to = code::path_in(&home.root, &to)?;
+        let home = home.name;
+        self.read_once(&home);
+        self.reply(Reply::Moved { home, from, to });
+        Some(())
+    }
+
     /// Reads the threads of a home unless that was done.
     fn read_once(&mut self, home: &str) {
         if self.read.insert(home.to_owned()) {
@@ -379,6 +411,16 @@ impl Work {
             written: self.written,
         });
     }
+}
+
+/// `path` without links in the folders around it, some of which can be gone.
+fn real(path: &Path) -> Option<PathBuf> {
+    let folder = path.parent()?;
+    let folder = folder.ancestors().find_map(|known| {
+        let rest = folder.strip_prefix(known).ok()?;
+        Some(known.canonicalize().ok()?.join(rest))
+    })?;
+    Some(folder.join(path.file_name()?))
 }
 
 fn survey(root: &Path, wanted: &BTreeMap<String, Vec<Wanted>>) -> BTreeMap<ThreadId, Range<usize>> {

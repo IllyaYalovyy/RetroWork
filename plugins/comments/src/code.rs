@@ -397,7 +397,7 @@ fn is_code(path: &Path) -> bool {
 
 /// The path from `root` with `/` between its parts. There is none outside of
 /// `root`, and none for names that are no text.
-fn path_in(root: &Path, path: &Path) -> Option<String> {
+pub(crate) fn path_in(root: &Path, path: &Path) -> Option<String> {
     let parts = path.strip_prefix(root).ok()?.iter().map(OsStr::to_str);
     Some(parts.collect::<Option<Vec<_>>>()?.join("/"))
 }

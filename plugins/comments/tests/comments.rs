@@ -628,6 +628,45 @@ fn a_comment_moves_to_other_lines_and_other_files() {
 }
 
 #[test]
+fn comments_go_along_with_closed_files_that_are_renamed() {
+    let fixture = Fixture::new();
+    let mut platform = fixture.platform();
+    for file in [fixture.other(), fixture.main()] {
+        let id = open(&mut platform, &file);
+        comment(&mut platform, id, 2, "Keep me");
+        platform.close_document(id);
+    }
+    // The file, then the folder with both.
+    for (from, to, expected) in [
+        ("src/other.rs", "src/one.rs", ["src/main.rs", "src/one.rs"]),
+        ("src", "source", ["source/main.rs", "source/one.rs"]),
+        (
+            "source/one.rs",
+            "source/main.rs.old",
+            ["source/main.rs", "source/main.rs.old"],
+        ),
+        (
+            "source/main.rs",
+            "first.rs",
+            ["first.rs", "source/main.rs.old"],
+        ),
+    ] {
+        let (from, to) = (fixture.root.join(from), fixture.root.join(to));
+        fs::rename(&from, &to).unwrap();
+        platform.shell_mut().files_moved(vec![(from, to)]);
+        platform.flush_requests().unwrap();
+        settle(&mut platform, "the comments have the new paths", |_| {
+            let mut paths: Vec<_> = (fixture.threads().iter())
+                .map(|(_, thread)| thread["path"].as_str().unwrap().to_owned())
+                .collect();
+            paths.sort();
+            paths == expected
+        });
+    }
+    end(platform);
+}
+
+#[test]
 fn the_assistant_answers_in_the_comment() {
     let fixture = Fixture::new();
     fixture.answer_with(

@@ -383,19 +383,17 @@ impl Comments {
                     state.survey.rows = Some(rows);
                 }
             }
-            Reply::Renamed { from, to } => {
-                let file = |path: &Path| file(&state.directories, path);
-                let (Some(from), Some(to)) = (file(&from), file(&to)) else {
-                    return;
-                };
-                let threads = (state.kept.get(&from.home.name).into_iter())
-                    .filter(|_| from.home == to.home)
-                    .flat_map(|kept| &kept.threads);
-                let moved: Vec<_> = (threads.filter(|(_, thread)| thread.path == from.path))
-                    .map(|(id, _)| id.clone())
+            Reply::Moved { home, from, to } => {
+                let threads = state.kept.get(&home).map(|kept| &kept.threads);
+                let moved: Vec<_> = (threads.into_iter().flatten())
+                    .filter_map(|(id, thread)| {
+                        let rest = thread.path.strip_prefix(&from)?;
+                        (rest.is_empty() || rest.starts_with('/'))
+                            .then(|| (id.clone(), format!("{to}{rest}")))
+                    })
                     .collect();
-                for id in moved {
-                    self.change(state, &id, Change::Move(to.path.clone()));
+                for (id, path) in moved {
+                    self.change(state, &id, Change::Move(path));
                 }
             }
             Reply::Listed { number, listing } => self.listed(state, number, listing, cx.shell),
@@ -436,12 +434,12 @@ impl Comments {
             let open =
                 (documents.entry(document.id)).or_insert_with(|| Open::new(path.clone(), &session));
             if open.path != path {
-                self.find_home(directories, projects, path.parent());
-                let from = std::mem::replace(&mut open.path, path.clone());
-                *open = Open::new(path.clone(), &session);
-                self.send(Job::Renamed {
+                let from = std::mem::replace(open, Open::new(path.clone(), &session)).path;
+                self.send(Job::Moved {
                     from,
                     to: path.clone(),
+                    projects: Arc::clone(projects),
+                    saved: true,
                 });
             }
             *revision += u64::from(open.follow(&session));
@@ -1311,6 +1309,16 @@ impl DocumentObserver for Comments {
     fn update_documents(&self, cx: &mut CommandContext<'_>) {
         self.follow_documents(cx.shell);
         self.tint(cx);
+    }
+
+    fn files_moved(&self, source: &Path, destination: &Path, _: &mut CommandContext<'_>) {
+        let projects = self.workspace.project_names();
+        self.send(Job::Moved {
+            from: source.to_owned(),
+            to: destination.to_owned(),
+            projects: projects.into_iter().map(|(root, _)| root).collect(),
+            saved: false,
+        });
     }
 
     /// Remembers the lines as they are in the file now.

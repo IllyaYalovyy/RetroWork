@@ -137,7 +137,8 @@ to closed files, but the marks of such a file are right when it is opened.
   the repository and shared by its worktrees. The editor tints the lines and
   has an icon beside them, and the Comments pane lists what was said on the
   file or in the repository.
-  Comments follow edits, undo and moved lines, and are found again by their
+  Comments follow edits, undo and moved lines, and go along when RetroWork
+  renames or moves the file or a folder around it. They are found again by their
   text after other programs changed the file. Other programs can write them
   too. See [Comments on code](architecture.md#comments-on-code). They are not
   sent to a code host.
