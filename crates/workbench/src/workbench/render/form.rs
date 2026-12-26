@@ -114,7 +114,9 @@ impl Workbench {
         let buttons = self.form_buttons(prefix, target, &bar.actions, cx);
         self.enter_awaited_tree(prefix, target, bar.busy, window, cx);
         let line = |id, text: String, color| {
-            let probe = Probe::new(format!("{prefix}.{id}"), Role::Text, text.clone());
+            // Old rows are told apart from those that answer the fields.
+            let state = if bar.busy { "busy" } else { &*text };
+            let probe = Probe::new(format!("{prefix}.{id}"), Role::Text, state);
             div()
                 .relative()
                 .flex_1()

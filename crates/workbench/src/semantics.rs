@@ -40,7 +40,7 @@
 //! | `view.<view>.field.<field>.reset` | button that gives a field its default |
 //! | `view.<view>.form.title`, `.form.problem` | what a form is about, and what went wrong with it |
 //! | `view.<view>.button.<action>` | button beside the title of a form, behind the fields above a list or below a tree |
-//! | `view.<view>.summary`, `.problem` | text behind the fields above a list: what it shows, or why the fields make no sense |
+//! | `view.<view>.summary`, `.problem` | text behind the fields above a list: what it shows, or why the fields make no sense (`busy` until the rows answer the fields) |
 //! | `view.<view>.node.<node>` | tree node |
 //! | `view.<view>.typed` | what the user typed to find a node, labelled with the number of nodes found |
 //! | `view.<view>.node.<node>.check`, `.disclosure`, `.severity`, `.<command>` | check box of a tree node, valued `on`, `partly` or `off`; the button that opens a build target; the mark of its worst problem; a button that runs a command for it |
