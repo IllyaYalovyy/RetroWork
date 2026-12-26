@@ -2791,12 +2791,14 @@ fn answer(
                 server.timeout = None;
                 server.record("Interactive requests are responding again");
             }
-            let result = result.map(|value| Answered {
-                value,
-                loading: (method != DocumentDiagnosticRequest::METHOD
-                    && (loading || server.progress.is_active()))
-                .then(|| server.spec.name.clone()),
-            });
+            let loading = (method != DocumentDiagnosticRequest::METHOD
+                && (loading || server.progress.is_active()))
+            .then(|| server.spec.name.clone());
+            let result = match (result, loading) {
+                // It may refuse only because it does not know the project yet.
+                (Err(RequestError::Server { .. }), Some(name)) => Err(RequestError::Loading(name)),
+                (result, loading) => result.map(|value| Answered { value, loading }),
+            };
             Some((reply, result))
         }
     }

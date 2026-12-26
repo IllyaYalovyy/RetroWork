@@ -1695,6 +1695,16 @@ fn server_errors_reach_the_reply_and_unsupported_server_requests_are_refused() {
             message: "unknown".into()
         })
     );
+    // While it reads the project, it may refuse what it can do later.
+    let work = |kind: &str| json!({ "kind": kind, "title": "Indexing" });
+    server_control(&mut platform, id, "fake/progress", work("begin"));
+    request(&platform, id, "fake/unknown", "too early", &replies).unwrap();
+    settle(&mut platform, "the answer to try again", |_| {
+        replies.borrow().len() == 2
+    });
+    let answer = replies.borrow()[1].1.clone();
+    assert_eq!(answer, Err(RequestError::Loading("fake".into())));
+    server_control(&mut platform, id, "fake/progress", work("end"));
     settle(&mut platform, "the server's message", |platform| {
         output(platform).contains("fake: fake trouble")
     });
