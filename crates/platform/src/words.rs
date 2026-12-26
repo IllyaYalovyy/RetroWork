@@ -1,11 +1,28 @@
-//! Ages in words.
+//! Amounts and ages in words.
+
+/// `count` with its noun, which is in the plural unless it is one, such as
+/// `1 file` or `1,204 matches`.
+pub fn counted(count: usize, noun: &str) -> String {
+    let mut number = count.to_string();
+    let digits = number.len();
+    for behind in (3..digits).step_by(3) {
+        number.insert(digits - behind, ',');
+    }
+    let plural = match noun {
+        _ if count == 1 => "",
+        noun if noun.ends_with("ch") => "es",
+        _ => "s",
+    };
+    format!("{number} {noun}{plural}")
+}
 
 /// How many `seconds` ago something was, in the largest unit that says it well,
 /// such as `3 days ago`.
 pub fn ago(seconds: i64) -> String {
-    const MINUTE: i64 = 60;
-    const HOUR: i64 = 60 * MINUTE;
-    const DAY: i64 = 24 * HOUR;
+    const MINUTE: usize = 60;
+    const HOUR: usize = 60 * MINUTE;
+    const DAY: usize = 24 * HOUR;
+    let seconds = usize::try_from(seconds).unwrap_or_default();
     let (count, unit) = match seconds {
         ..MINUTE => return "just now".into(),
         MINUTE..HOUR => (seconds / MINUTE, "minute"),
@@ -17,13 +34,22 @@ pub fn ago(seconds: i64) -> String {
             days => (days / 365, "year"),
         },
     };
-    let plural = if count == 1 { "" } else { "s" };
-    format!("{count} {unit}{plural} ago")
+    format!("{} ago", counted(count, unit))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn amounts_have_their_noun_in_the_plural_unless_it_is_one() {
+        let told = [(0, "file"), (1, "match"), (2, "match"), (1_204, "line")];
+        assert_eq!(
+            told.map(|(count, noun)| counted(count, noun)),
+            ["0 files", "1 match", "2 matches", "1,204 lines"]
+        );
+        assert_eq!(counted(1_234_567, "byte"), "1,234,567 bytes");
+    }
 
     #[test]
     fn times_are_told_in_the_unit_that_fits() {

@@ -3,7 +3,7 @@
 //! The files of a review since an older commit follow, each with a checkbox
 //! that tells whether the user reviewed it.
 
-use retrowork_platform::{CommandDefinition, FocusTarget, RowAction, review::FileChange};
+use retrowork_platform::{CommandDefinition, FocusTarget, RowAction, counted, review::FileChange};
 
 use super::{
     review::{Progress, open_document, save_exactly},
@@ -362,8 +362,7 @@ impl Git {
         );
         let summary = match count {
             0 => "no changes".to_owned(),
-            1 => "1 file".to_owned(),
-            count => format!("{count} files"),
+            count => counted(count, "file"),
         };
         TreeNode {
             detail: Some(format!("{} · {summary}", status.branch)),

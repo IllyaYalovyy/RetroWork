@@ -16,7 +16,8 @@ use gpui::{
     list,
 };
 use retrowork_platform::{
-    CodeLine, MenuContext, RowAction, RowKind, TreeNode, changes::Staged, nodes_to, typed_letters,
+    CodeLine, MenuContext, RowAction, RowKind, TreeNode, changes::Staged, counted, nodes_to,
+    typed_letters,
 };
 
 /// Height of a row whose label does not wrap.
@@ -489,8 +490,7 @@ impl Workbench {
         let (count, color) = match (count.count(), tree.busy) {
             (0, true) => ("Reading…".to_owned(), Tone::Muted),
             (0, false) => ("No rows".to_owned(), Tone::Warning),
-            (1, _) => ("1 row".to_owned(), Tone::Muted),
-            (count, _) => (format!("{count} rows"), Tone::Muted),
+            (count, _) => (counted(count, "row"), Tone::Muted),
         };
         let id = format!("{}.typed", tree.prefix);
         let probe = Probe::new(id, Role::Text, count.clone()).value(tree.typed.clone());

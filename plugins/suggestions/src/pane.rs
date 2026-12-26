@@ -6,7 +6,7 @@ use retrowork_assistant::{Assistant, Provider};
 use retrowork_comments::Comments;
 use retrowork_platform::{
     CommandContext, CommandError, FocusTarget, MarkdownModel, Shell, TableColumn, TableModel,
-    TableRow, TextLine, Tone, ViewContent, ViewEvent, ViewId, ViewProvider, markdown_text,
+    TableRow, TextLine, Tone, ViewContent, ViewEvent, ViewId, ViewProvider, counted, markdown_text,
 };
 
 use crate::{
@@ -57,13 +57,6 @@ fn link(title: &str, action: &str) -> String {
 /// A name in the code, as Markdown.
 fn code(name: &str) -> String {
     format!("`{}`", name.trim_matches('`'))
-}
-
-fn counted(count: usize, one: &str) -> String {
-    match count {
-        1 => format!("1 {one}"),
-        many => format!("{many} {one}s"),
-    }
 }
 
 /// One line about what is listed for the code at the caret.

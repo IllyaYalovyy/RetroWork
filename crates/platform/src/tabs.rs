@@ -206,13 +206,15 @@ impl Shell {
         let closed = (tabs.into_iter())
             .filter(|tab| self.can_close_tab(id, *tab) && self.close_tab(id, *tab))
             .count();
-        let documents = if closed == 1 { "document" } else { "documents" };
         let kept = match all - closed {
             0 => String::new(),
             1 => "; 1 is unsaved or busy and stays open".to_owned(),
             kept => format!("; {kept} are unsaved or busy and stay open"),
         };
-        self.set_status(format!("Closed {closed} {documents}{kept}"));
+        self.set_status(format!(
+            "Closed {}{kept}",
+            crate::counted(closed, "document")
+        ));
     }
 }
 

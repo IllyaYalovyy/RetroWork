@@ -8,6 +8,7 @@
 //! discovery worker, so the first frame never waits for them.
 
 use super::*;
+use retrowork_platform::counted;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
@@ -48,11 +49,6 @@ pub(super) struct Restoring {
     active: Option<PathBuf>,
     reopened: usize,
     skipped: usize,
-}
-
-/// `count` followed by `noun`, in the plural unless it is one.
-pub(crate) fn counted(count: usize, noun: &str) -> String {
-    format!("{count} {noun}{}", if count == 1 { "" } else { "s" })
 }
 
 impl SessionState for ProjectWorkspace {
@@ -339,17 +335,5 @@ impl ProjectWorkspace {
             None,
             11,
         )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn counts_name_their_noun_in_the_plural_unless_one() {
-        assert_eq!(counted(0, "project"), "0 projects");
-        assert_eq!(counted(1, "project"), "1 project");
-        assert_eq!(counted(2, "project"), "2 projects");
     }
 }

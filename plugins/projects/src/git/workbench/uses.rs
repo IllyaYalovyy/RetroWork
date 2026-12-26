@@ -8,12 +8,12 @@ use std::{
 };
 
 use retrowork_platform::{
-    Shell,
+    Shell, counted,
     review::{FileChange, FileUses, ReviewFile, ReviewUses, ShownUses},
 };
 
 use super::review::shown_text;
-use crate::{git::review::Text, navigation, session::counted};
+use crate::{git::review::Text, navigation};
 
 /// The lines of one file, counted from zero.
 struct Found {

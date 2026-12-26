@@ -272,7 +272,7 @@ fn answer_recovery(ui: &mut Ui<'_>, resource: &str, control: &str, restore: bool
     };
     ui.expect_trace(
         mark,
-        &[input, ("dialog.closed", closed), (answered, "1 documents")],
+        &[input, ("dialog.closed", closed), (answered, "1 document")],
     )
 }
 
@@ -302,7 +302,7 @@ pub fn restore_recovered_source(
 /// dialog's Discard button.
 pub fn discard_recovered_source(ui: &mut Ui<'_>, resource: &str) -> Outcome {
     answer_recovery(ui, resource, RECOVERY_DISCARD, false)?;
-    ui.expect_text("status.message", "Discarded unsaved changes to 1 documents")?;
+    ui.expect_text("status.message", "Discarded unsaved changes to 1 document")?;
     ui.checkpoint("recovery-discarded")
 }
 

@@ -355,7 +355,7 @@ fn a_restart_after_termination_offers_the_text_once_and_restores_identity() {
     platform.answer_recovery(true);
     assert_eq!(
         platform.shell().status(),
-        "Restoring unsaved changes to 1 documents"
+        "Restoring unsaved changes to 1 document"
     );
     let document = &platform.shell().documents()[0];
     assert_eq!(
@@ -397,7 +397,7 @@ fn discarding_deletes_the_text_and_leaves_the_file() {
     platform.answer_recovery(false);
     assert_eq!(
         platform.shell().status(),
-        "Discarded unsaved changes to 1 documents"
+        "Discarded unsaved changes to 1 document"
     );
     flush(&platform);
     assert!(fixture.stored().is_empty());

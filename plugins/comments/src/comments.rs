@@ -17,7 +17,7 @@ use retrowork_editor::{go_to_source_file, open_source, reveal_source};
 use retrowork_platform::{
     CommandContext, CommandError, DesktopRequest, DocumentId, DocumentObserver, FocusTarget,
     GutterClick, Inbox, ModuleResource, SessionState, Shell, ShutdownWorker, TextPoint, ViewId,
-    changes::line_changes, document_session::DocumentSession, review::ReviewFile,
+    changes::line_changes, counted, document_session::DocumentSession, review::ReviewFile,
 };
 use retrowork_projects::ProjectWorkspace;
 use serde::{Deserialize, Serialize};
@@ -1060,8 +1060,7 @@ impl Comments {
             return Err(CommandError::failed("No comments are listed"));
         }
         shell.ask_desktop(DesktopRequest::Copy(markdown(&model.files)));
-        let plural = if cards == 1 { "" } else { "s" };
-        shell.set_status(format!("Copied {cards} comment{plural}"));
+        shell.set_status(format!("Copied {}", counted(cards, "comment")));
         Ok(())
     }
 

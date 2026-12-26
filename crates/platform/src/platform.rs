@@ -1586,7 +1586,7 @@ impl Platform {
         if self.recovery.undecided {
             self.shell.trace_mut().record(
                 "recovery.found",
-                format!("{} documents", self.recovery.stored.len()),
+                crate::counted(self.recovery.stored.len(), "document"),
             );
         }
         let files = Arc::new(Mutex::new(Some(recovery::Files::new(
@@ -1684,26 +1684,27 @@ impl Platform {
         }
         self.recovery.undecided = false;
         let count = self.recovery.stored.len();
+        let documents = crate::counted(count, "document");
         if restore {
             self.shell
                 .trace_mut()
-                .record("recovery.restored", format!("{count} documents"));
+                .record("recovery.restored", &documents);
             for index in 0..count {
                 let document = Arc::clone(&self.recovery.stored[index].document);
                 let sent = document.recovered();
                 self.recovery.stored[index].progress = self.restore_document(&document, sent);
             }
             self.shell
-                .set_status(format!("Restoring unsaved changes to {count} documents"));
+                .set_status(format!("Restoring unsaved changes to {documents}"));
         } else {
             for stored in &mut self.recovery.stored {
                 stored.progress = Progress::Resolved;
             }
             self.shell
                 .trace_mut()
-                .record("recovery.discarded", format!("{count} documents"));
+                .record("recovery.discarded", &documents);
             self.shell
-                .set_status(format!("Discarded unsaved changes to {count} documents"));
+                .set_status(format!("Discarded unsaved changes to {documents}"));
         }
         self.save_if_changed();
     }
@@ -1974,7 +1975,7 @@ impl Platform {
         self.shell.forget_tab_use();
         self.shell.trace_mut().record(
             "state.restored",
-            format!("{} documents", self.restoring.restored),
+            crate::counted(self.restoring.restored, "document"),
         );
         self.show_restore_status();
         if let Some(saved) = state.profiles.take() {
@@ -2030,13 +2031,13 @@ impl Platform {
         let RestoredDocuments {
             restored, skipped, ..
         } = self.restoring;
+        let documents = crate::counted(restored, "document");
         if skipped > 0 {
             self.shell.set_status(format!(
-                "Restored {restored} documents; {skipped} could not be reopened (see Output)"
+                "Restored {documents}; {skipped} could not be reopened (see Output)"
             ));
         } else if restored > 0 {
-            self.shell
-                .set_status(format!("Restored {restored} documents"));
+            self.shell.set_status(format!("Restored {documents}"));
         }
     }
 

@@ -1289,7 +1289,7 @@ fn module_sessions_come_back_and_unreadable_documents_are_named() {
         );
         assert_eq!(
             platform.shell().status(),
-            "Restored 1 documents; 1 could not be reopened (see Output)"
+            "Restored 1 document; 1 could not be reopened (see Output)"
         );
         assert!(
             platform

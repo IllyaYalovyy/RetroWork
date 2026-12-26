@@ -18,6 +18,7 @@ use retrowork_editor::MENU_GO;
 use retrowork_platform::{
     DesktopRequest, DocumentId, FocusTarget, MarkdownModel, StatusAction, StatusLabel, StatusPart,
     core::MENU_VIEW,
+    counted,
     document_session::{self, DocumentSession, Fix},
     markdown_text,
 };
@@ -486,13 +487,13 @@ fn contribute_status(
     cx: &mut ActivationContext<'_>,
     workspace: &Rc<ProjectWorkspace>,
 ) -> Result<(), ActivationError> {
-    let counted = Rc::clone(workspace);
+    let projects = Rc::clone(workspace);
     cx.status_indicator(
         "status.problems",
         20,
         Some(StatusAction::Command(CommandId::literal(SHOW))),
         move |shell| {
-            let state = counted.state.borrow();
+            let state = projects.state.borrow();
             state.active.current.as_ref()?;
             let files = open_files(shell);
             let problems = listed(&state, &files);
@@ -501,13 +502,10 @@ fn contribute_status(
                 problems.filter(|item| item.severity == severity).count()
             };
             let (errors, warnings) = (count(Severity::Error), count(Severity::Warning));
-            let many = |number: usize, what: &str| {
-                format!("{number} {what}{}", if number == 1 { "" } else { "s" })
-            };
             let mut label = StatusLabel::new(format!(
                 "{}, {}",
-                many(errors, "error"),
-                many(warnings, "warning")
+                counted(errors, "error"),
+                counted(warnings, "warning")
             ));
             let part = |severity: Severity, number: usize| {
                 let tone = if number == 0 {

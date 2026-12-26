@@ -3,7 +3,9 @@
 
 use std::collections::VecDeque;
 
-use retrowork_platform::{ChooserModel, ChooserRow, Tone, ViewLocation, review::ReviewModel};
+use retrowork_platform::{
+    ChooserModel, ChooserRow, Tone, ViewLocation, counted, review::ReviewModel,
+};
 use retrowork_projects::OpenProject;
 
 use super::*;
@@ -109,22 +111,18 @@ struct Report {
 impl Report {
     /// Tells it in words.
     fn summary(&self) -> String {
-        let count = |count: usize, one: &str| match count {
-            1 => format!("1 {one}"),
-            count => format!("{count} {one}s"),
-        };
         let remarks = match self.remarks {
             0 => "no remarks".to_owned(),
-            remarks => count(remarks, "remark"),
+            remarks => counted(remarks, "remark"),
         };
         let price = (self.price).map_or(String::new(), |price| format!(", worth ${price:.3}"));
         let mut summary = format!("{} has {remarks} on {}{price}", self.by, self.subject);
         if self.outside > 0 {
-            let outside = count(self.outside, "remark");
+            let outside = counted(self.outside, "remark");
             summary += &format!(". The output has {outside} on files outside of the project");
         }
         if self.left_out > 0 {
-            let left_out = count(self.left_out, "file");
+            let left_out = counted(self.left_out, "file");
             summary += &format!(". It did not get {left_out}, too large or not readable");
         }
         summary

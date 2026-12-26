@@ -20,7 +20,7 @@ use gpui::component::{
     input::{EditorState, Escape, RopeExt as _},
 };
 use retrowork_platform::{
-    DocumentId,
+    DocumentId, counted,
     text_search::{
         MAX_MATCHES, MAX_REPLACED_BYTES, Pattern, SearchOptions, fits_after_replacing, locate,
     },
@@ -354,8 +354,7 @@ impl SearchBar {
         }
         self.message = match count {
             0 => "No matches to replace".into(),
-            1 => "Replaced 1 match".into(),
-            count => format!("Replaced {count} matches"),
+            count => format!("Replaced {}", counted(count, "match")),
         };
     }
 

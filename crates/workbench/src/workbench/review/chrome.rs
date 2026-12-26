@@ -14,6 +14,7 @@ use gpui::{
 };
 use retrowork_platform::{
     changes::{Block, Edit, Staged},
+    counted,
     review::{Boxes, FileChange, ReviewBase, ReviewCommand, ReviewTests, ShownUses, TriedChange},
 };
 
@@ -51,12 +52,6 @@ fn badge(change: FileChange) -> (&'static str, Tone) {
         FileChange::Conflicted => ("!", Tone::Error),
         FileChange::Unchanged => ("", Tone::Muted),
     }
-}
-
-/// `count` with its noun, such as `1 file` or `2 files`.
-fn counted(count: usize, noun: &str) -> String {
-    let plural = if count == 1 { "" } else { "s" };
-    format!("{count} {noun}{plural}")
 }
 
 /// What the row for hidden changes says, as text and as it is drawn: how often

@@ -77,7 +77,7 @@ use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, CommandDefinition, CommandError, CommandId,
     Dependency, MenuContext, MenuId, Module, ModuleManifest, Shell, SourceDefinition, StatusAction,
     TableColumn, TableModel, TableRow, Tone, ViewContent, ViewEvent, ViewId, ViewLocation,
-    ViewProvider, core::MENU_TOOLS,
+    ViewProvider, core::MENU_TOOLS, counted,
 };
 use semver::Version;
 use serde_json::Value;
@@ -779,8 +779,7 @@ impl ViewProvider for ServersView {
             ],
             summary: match rows.len() {
                 0 => "No language server is running. Open a source file to start one.".into(),
-                1 => "1 server".into(),
-                count => format!("{count} servers"),
+                count => counted(count, "server"),
             },
             rows: Rc::new(rows),
             selected: self.selected.row(&self.servers).map(|(row, _)| row),

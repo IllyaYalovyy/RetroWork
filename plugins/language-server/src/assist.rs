@@ -31,7 +31,7 @@ use lsp_types::{
 use retrowork_platform::{
     CommandContext, CommandError, DocumentId, DocumentObserver as _, FocusTarget, InputModel,
     ModuleResource, Severity, Shell, SourceChoice, SourceChoiceEvent, SourceChoices, TextPoint,
-    TreeModel, TreeNode, ViewContent, ViewEvent, ViewId, ViewProvider,
+    TreeModel, TreeNode, ViewContent, ViewEvent, ViewId, ViewProvider, counted,
     document_session::{Diagnostic, DocumentSession},
     task::Cancellation,
     workspace_edit::{self, DiskCompletion, PreviewDecision, PublishedFiles, WorkspaceEdit},
@@ -233,7 +233,7 @@ impl Shown {
     /// Asks the user whether to make `edit`.
     fn preview(edit: WorkspaceEdit, applied_summary: String) -> Self {
         Self {
-            summary: format!("Review changes to {}", files_text(edit.len())),
+            summary: format!("Review changes to {}", counted(edit.len(), "file")),
             preview: Some(Preview {
                 edit,
                 applied_summary,
@@ -713,7 +713,11 @@ impl Assist {
             let word = asked.word;
             let summary = match plan.len() {
                 0 => format!("Renaming `{word}` changed nothing"),
-                changed => format!("{} in {}", action.summary(0, &word), files_text(changed)),
+                changed => format!(
+                    "{} in {}",
+                    action.summary(0, &word),
+                    counted(changed, "file")
+                ),
             };
             // A rule can find more than the user thinks of.
             if action == Action::Replace {
@@ -1064,7 +1068,7 @@ impl Assist {
     }
 
     fn record_undone(&self, changed: usize, applied_summary: &str, shell: &mut Shell) {
-        let message = format!("Undid the language edit in {}", files_text(changed));
+        let message = format!("Undid the language edit in {}", counted(changed, "file"));
         let mut shown = self.shown.borrow_mut();
         if shown.summary == applied_summary {
             shown.summary.clone_from(&message);
@@ -1165,7 +1169,11 @@ impl Assist {
         let summary = if plan.is_empty() {
             format!("`{}` changed nothing", choice.label)
         } else {
-            format!("Applied `{}` in {}", choice.label, files_text(plan.len()))
+            format!(
+                "Applied `{}` in {}",
+                choice.label,
+                counted(plan.len(), "file")
+            )
         };
         let mut shown = self
             .offer(plan, summary, cx.shell)
@@ -1408,13 +1416,6 @@ fn report(shell: &mut Shell, action: Action, error: &dyn std::fmt::Display) {
         .output()
         .append(&message, retrowork_platform::Tone::Warning);
     shell.set_status(message);
-}
-
-fn files_text(count: usize) -> String {
-    match count {
-        1 => "1 file".into(),
-        count => format!("{count} files"),
-    }
 }
 
 /// What the compiler suggests for the problems on the lines of `spot`, as

@@ -2140,7 +2140,7 @@ fn a_restored_source_that_fails_to_load_is_closed_and_named() {
     }
     assert_eq!(
         platform.shell().status(),
-        "Restored 1 documents; 2 could not be reopened (see Output)"
+        "Restored 1 document; 2 could not be reopened (see Output)"
     );
     drop(platform);
     assert_eq!(saved_resources(&state), [main.to_str().unwrap()]);

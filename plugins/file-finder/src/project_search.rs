@@ -14,7 +14,7 @@ use retrowork_platform::{
     ActivationContext, ActivationError, BarModel, CommandContext, CommandDefinition, CommandError,
     CommandId, DocumentObserver, FieldInput, FieldValue, Followed, FormField, InputAction, MenuId,
     ModuleResource, Shell, Tone, TreeModel, ViewContent, ViewEvent, ViewId, ViewLocation,
-    ViewProvider,
+    ViewProvider, counted,
     workspace_edit::{DiskCompletion, EditError, WorkspaceEdit},
 };
 use retrowork_projects::{OpenProject, ProjectWorkspace};
@@ -281,8 +281,8 @@ impl State {
         let found = if files == 0 {
             "No matches".to_owned()
         } else {
-            let matches = counted(self.matches, "match", "matches");
-            format!("{matches} in {}", counted(files, "file", "files"))
+            let matches = counted(self.matches, "match");
+            format!("{matches} in {}", counted(files, "file"))
         };
         if let Some(pending) = &self.pending {
             return match pending.plan.forward {
@@ -301,8 +301,8 @@ impl State {
                     None => found,
                     Some(Limit::Lines) => format!(
                         "The first {} with matches, in {}",
-                        counted(lines, "line", "lines"),
-                        counted(files, "file", "files")
+                        counted(lines, "line"),
+                        counted(files, "file")
                     ),
                     Some(Limit::Memory) => format!("{found}, and more than fit in one replacement"),
                     Some(Limit::Utf8) => {
@@ -311,25 +311,16 @@ impl State {
                     }
                 }];
                 if skipped.oversized > 0 {
-                    let files = counted(skipped.oversized, "file is", "files are");
+                    let files = counted(skipped.oversized, "file");
                     parts.push(format!("{files} too large to search"));
                 }
                 if skipped.unreadable > 0 {
-                    let files = counted(skipped.unreadable, "file", "files");
+                    let files = counted(skipped.unreadable, "file");
                     parts.push(format!("{files} could not be read"));
                 }
                 parts.join(" · ")
             }
         }
-    }
-}
-
-/// `count` with the word for one or for several.
-fn counted(count: usize, one: &str, many: &str) -> String {
-    match count {
-        1 => format!("1 {one}"),
-        1_000.. => format!("{},{:03} {many}", count / 1_000, count % 1_000),
-        count => format!("{count} {many}"),
     }
 }
 
@@ -666,11 +657,11 @@ impl Search {
                 let matches = files.iter().filter_map(|file| plan.matches.get(file)).sum();
                 let mut message = format!(
                     "Replaced {} in {}",
-                    counted(matches, "match", "matches"),
-                    counted(files.len(), "file", "files")
+                    counted(matches, "match"),
+                    counted(files.len(), "file")
                 );
                 if !plan.skipped.is_empty() {
-                    let left_out = counted(plan.skipped.len(), "file", "files");
+                    let left_out = counted(plan.skipped.len(), "file");
                     message.push_str(&format!(", {left_out} left out"));
                 }
                 self.0.list.replace(|path| files.contains(path), shell);
@@ -685,14 +676,14 @@ impl Search {
                     [] => "Nothing was replaced".to_owned(),
                     [reason] => format!("Nothing was replaced: {reason}"),
                     [reason, more @ ..] => {
-                        let more = counted(more.len(), "more file", "more files");
+                        let more = counted(more.len(), "more file");
                         format!("Nothing was replaced: {reason}, and {more}")
                     }
                 }
             }
             Ok(count) => {
                 state.searched = None;
-                let files = counted(count, "file", "files");
+                let files = counted(count, "file");
                 format!("Took the replacement back in {files}")
             }
             Err(error) => {

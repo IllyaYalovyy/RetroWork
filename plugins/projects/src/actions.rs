@@ -2,8 +2,9 @@
 
 use std::time::Instant;
 
+use retrowork_platform::counted;
+
 use super::*;
-use crate::session::counted;
 
 /// How many units a label names before it only counts them.
 const MAX_NAMES: usize = 3;
@@ -1810,12 +1811,11 @@ pub(super) fn summary(result: &TaskResult, problems: &[Diagnostic]) -> String {
             .count()
     };
     let (errors, warnings) = (count(Severity::Error), count(Severity::Warning));
-    let plural = |n: usize, word: &str| format!("{n} {word}{}", if n == 1 { "" } else { "s" });
     if errors + warnings > 0 {
         text.push_str(&format!(
             "; {}, {}",
-            plural(errors, "error"),
-            plural(warnings, "warning")
+            counted(errors, "error"),
+            counted(warnings, "warning")
         ));
     }
     text

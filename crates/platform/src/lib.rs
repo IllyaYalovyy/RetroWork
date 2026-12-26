@@ -42,8 +42,6 @@
 //! [`Platform::view_event`] and [`Platform::pump`], and draws what
 //! [`Platform::contributions`] and [`Platform::shell`] describe.
 
-mod ago;
-pub use ago::ago;
 pub mod activation;
 pub mod brackets;
 pub mod buttons;
@@ -92,6 +90,8 @@ pub mod test_support;
 mod text_log;
 pub mod text_search;
 pub mod trial;
+mod words;
+pub use words::{ago, counted};
 pub mod workspace_edit;
 mod workspace_recovery;
 
