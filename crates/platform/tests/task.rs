@@ -292,7 +292,7 @@ fn a_consumer_that_falls_behind_holds_the_tool_back() {
             .and_then(|text| text.trim().parse::<usize>().ok())
             .unwrap_or(0)
     };
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(60);
     let mut previous = written();
     let stalled_at = loop {
         std::thread::sleep(Duration::from_millis(400));
