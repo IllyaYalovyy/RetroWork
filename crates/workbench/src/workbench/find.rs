@@ -11,13 +11,17 @@
 //! Replace All is one undo step.
 
 use super::{
+    render::probed_tooltip,
     sources::{caret_in_view, editor_position, exchange_all, scroll_to_caret},
     *,
 };
-use gpui::component::{
-    Disableable as _, Selectable as _,
-    button::{Button, ButtonVariants as _},
-    input::{EditorState, Escape, RopeExt as _},
+use gpui::{
+    assets::IconName,
+    component::{
+        Disableable as _, Selectable as _,
+        button::{Button, ButtonVariants as _},
+        input::{EditorState, Escape, RopeExt as _},
+    },
 };
 use retrowork_platform::{
     DocumentId, counted,
@@ -651,24 +655,41 @@ impl Workbench {
                         .element(frame),
                 )
         };
-        let button = |name: &str, label: &str, selected: bool, disabled: bool, on_click: Click| {
+        let probed = |part: &str, label: &str, selected: bool, disabled: bool, on_click: Click| {
+            let id = name(part);
+            let button = (Button::new(eid(&id)).xsmall().ghost())
+                .selected(selected)
+                .disabled(disabled)
+                .on_click(on_click);
+            let probe = Probe::new(&id, Role::Button, label)
+                .selected(selected)
+                .disabled_reason(disabled.then(|| "Nothing to do".to_owned()));
+            (button, probe.element(frame))
+        };
+        let button = |part: &str, label: &str, disabled: bool, on_click: Click| {
+            let (button, probe) = probed(part, label, false, disabled, on_click);
             div()
                 .relative()
-                .child(
-                    Button::new(eid(name))
-                        .label(label.to_owned())
-                        .xsmall()
-                        .ghost()
-                        .selected(selected)
-                        .disabled(disabled)
-                        .on_click(on_click),
-                )
-                .child(
-                    Probe::new(name, Role::Button, label)
-                        .selected(selected)
-                        .disabled_reason(disabled.then(|| "Nothing to do".to_owned()))
-                        .element(frame),
-                )
+                .flex_none()
+                .child(button.label(label.to_owned()))
+                .child(probe)
+        };
+        // A button that shows an icon, and its label only in a tooltip.
+        let icon = |part: &str,
+                    icon: IconName,
+                    label: &str,
+                    selected: bool,
+                    disabled: bool,
+                    on_click: Click| {
+            let (button, probe) = probed(part, label, selected, disabled, on_click);
+            let tooltip = format!("{}.tooltip", name(part));
+            div()
+                .id(eid(&tooltip))
+                .relative()
+                .flex_none()
+                .child(button.icon(Icon::new(icon)))
+                .child(probe)
+                .tooltip(probed_tooltip(label.to_owned(), tooltip, frame))
         };
         // A button that does `run` to what is searched.
         let click = |run: fn(&mut Self, &Searched, &mut Window, &mut Context<Self>)| -> Click {
@@ -684,75 +705,69 @@ impl Workbench {
                     .element(frame),
             )
         };
-        let close = |name: &str| {
-            div()
-                .relative()
-                .child(
-                    (Button::new(eid(name)).label("✕").xsmall().ghost())
-                        .on_click(click(Self::close_bar)),
-                )
-                .child(Probe::new(name, Role::Button, "Close").element(frame))
+        let close = |part: &str| {
+            let run = click(Self::close_bar);
+            icon(part, IconName::X, "Close (Escape)", false, false, run)
         };
         let found = count != "0/0";
         let row = div().flex().flex_row().items_center().gap_2();
         let first = match mode {
             BarMode::GoToLine => row
                 .child(field(&line, &name("goto.line"), "Line"))
-                .child(button(
-                    &name("goto.go"),
-                    "Go",
-                    false,
-                    false,
-                    click(Self::go_to_line),
-                ))
+                .child(button("goto.go", "Go", false, click(Self::go_to_line)))
                 .child(text(&name("goto.message"), "Go to Line message", &message))
-                .child(close(&name("goto.close"))),
+                .child(close("goto.close")),
             BarMode::Find | BarMode::Replace => row
                 .child(field(&query, &name("find.query"), "Find"))
-                .child(button(
-                    &name("find.case"),
-                    "Aa",
+                .child(icon(
+                    "find.case",
+                    IconName::CaseSensitive,
+                    "Match Case",
                     options.case_sensitive,
                     false,
                     click(|this, searched, _, cx| {
                         this.toggle_option(searched, |o| o.case_sensitive = !o.case_sensitive, cx)
                     }),
                 ))
-                .child(button(
-                    &name("find.word"),
-                    "W",
+                .child(icon(
+                    "find.word",
+                    IconName::WholeWord,
+                    "Whole Words",
                     options.whole_word,
                     false,
                     click(|this, searched, _, cx| {
                         this.toggle_option(searched, |o| o.whole_word = !o.whole_word, cx)
                     }),
                 ))
-                .child(button(
-                    &name("find.regex"),
-                    ".*",
+                .child(icon(
+                    "find.regex",
+                    IconName::Regex,
+                    "Regular Expression",
                     options.regex,
                     false,
                     click(|this, searched, _, cx| {
                         this.toggle_option(searched, |o| o.regex = !o.regex, cx)
                     }),
                 ))
-                .child(button(
-                    &name("find.previous"),
-                    "↑",
+                .child(icon(
+                    "find.previous",
+                    IconName::ArrowUp,
+                    "Previous Match (Shift+Enter)",
                     false,
                     !found,
                     click(|this, searched, _, cx| this.step_search(searched, false, cx)),
                 ))
-                .child(button(
-                    &name("find.next"),
-                    "↓",
+                .child(icon(
+                    "find.next",
+                    IconName::ArrowDown,
+                    "Next Match (Enter)",
                     false,
                     !found,
                     click(|this, searched, _, cx| this.step_search(searched, true, cx)),
                 ))
                 .child(text(&name("find.count"), "Matches", &count))
                 .child(text(&name("find.message"), "Find message", &message))
-                .child(close(&name("find.close"))),
+                .child(close("find.close")),
         };
         let replace_row = (mode == BarMode::Replace && editable).then(|| {
             div()
@@ -766,16 +781,14 @@ impl Workbench {
                     "Replace with",
                 ))
                 .child(button(
-                    &name("find.replace"),
+                    "find.replace",
                     "Replace",
-                    false,
                     !found,
                     click(Self::replace_match),
                 ))
                 .child(button(
-                    &name("find.replace-all"),
+                    "find.replace-all",
                     "Replace All",
-                    false,
                     !found,
                     click(Self::replace_all_matches),
                 ))
