@@ -932,6 +932,8 @@ impl Workbench {
                 }
             }
             Some(FocusTarget::ViewTree(view)) => {
+                // Whatever a document behind it does now leaves the keyboard here.
+                self.tree_keeps_keyboard = true;
                 let tree = self.drawn_tree(&format!("view.{view}"), cx);
                 tree.focus.clone().focus(window, cx);
             }

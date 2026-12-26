@@ -470,7 +470,8 @@ tree with a `bar` when the values decide what the tree lists. Describe each valu
 as a `FormField` with a `FieldValue`; the workbench has the controls and sends
 `ViewEvent::FieldChanged(id, input)`. Return an error to refuse a value: its
 reason is shown at the field and what was typed stays there. `Shell::request_field`
-puts the keyboard into a field.
+puts the keyboard into a field, and `Shell::request_focus(FocusTarget::ViewTree(view))`
+into a list. A command that shows a list can ask for that before the rows were read.
 
 A module that finds lines in files, as a search does, gets a list for them from the
 service `retrowork_editor::found::FoundLists`. Fill it with `FoundList::show`,

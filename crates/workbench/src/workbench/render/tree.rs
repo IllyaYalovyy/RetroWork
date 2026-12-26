@@ -381,11 +381,7 @@ impl Workbench {
             (model.bar.take()).map(|bar| self.render_list_bar(&prefix, &target, bar, window, cx));
         let input = self.render_view_input(&prefix, &target, model.input.as_ref(), window, cx);
         let buttons = self.form_buttons(&prefix, &target, &model.actions, cx);
-        let body = if model.roots.is_empty() {
-            self.hint(&prefix, &model.empty_hint)
-        } else {
-            self.render_tree_rows(prefix, target, model, window, cx)
-        };
+        let body = self.render_tree_rows(prefix, target, model, window, cx);
         div()
             .size_full()
             .flex()
@@ -400,14 +396,17 @@ impl Workbench {
             .into_any_element()
     }
 
+    /// The rows, or the reason why there are none. A tree can have the keyboard
+    /// before its rows are there.
     fn render_tree_rows(
         &mut self,
         prefix: String,
         target: ViewTarget,
-        model: TreeModel,
+        mut model: TreeModel,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let empty_hint = std::mem::take(&mut model.empty_hint);
         let (several, follows, busy) = (model.roots.len() > 1, model.follows, model.busy);
         let moves_files = model.moves_files;
         let drawn = self.drawn_tree(&prefix, cx);
@@ -416,7 +415,7 @@ impl Workbench {
         self.follow_editor(&prefix, selected.as_ref(), follows, &rows, cx);
         let drawn = self.drawn_tree(&prefix, cx);
         let (state, focus) = (drawn.list.clone(), drawn.focus.clone());
-        let focus = focus.tab_stop(self.dialog_view);
+        let focus = focus.tab_stop(self.dialog_view && !rows.is_empty());
         let tree = Rc::new(Tree {
             context: match &target {
                 ViewTarget::View(view) => Some(MenuContext::TreeNode(view.clone())),
@@ -434,6 +433,8 @@ impl Workbench {
             rows,
         });
         let search = self.tree_search_strip(&tree);
+        let is_empty = tree.rows.is_empty() && tree.typed.is_empty();
+        let hint = is_empty.then(|| self.hint(&tree.prefix, &empty_hint));
         let laid_out = cx.processor({
             let prefix = tree.prefix.clone();
             move |this, _: Bounds<Pixels>, window, cx| {
@@ -457,7 +458,7 @@ impl Workbench {
                     this.tree_key(&tree, event, window, cx);
                 }
             }))
-            .child(
+            .child(hint.unwrap_or_else(|| {
                 div()
                     .relative()
                     .flex_1()
@@ -474,8 +475,9 @@ impl Workbench {
                     )
                     // After the rows and before the scroll bar.
                     .child(canvas(laid_out, |_, (), _, _| {}).absolute().size_0())
-                    .vertical_scrollbar(&state),
-            )
+                    .vertical_scrollbar(&state)
+                    .into_any_element()
+            }))
             .children(search)
             .into_any_element()
     }
