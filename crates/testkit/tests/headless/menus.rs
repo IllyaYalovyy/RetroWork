@@ -81,12 +81,14 @@ fn a_submenu_opens_beside_its_row(cx: &mut TestAppContext) {
 
     // It stays open while a module hides a dock. The menu shows that after the
     // user has left the submenu.
+    let hide = |dock| {
+        let hide = Box::new(move |cx: &mut CommandContext<'_>| {
+            cx.shell.set_dock_visible(dock, false);
+        });
+        inbox.try_post(hide).unwrap();
+    };
     open(&mut ui);
-    inbox
-        .try_post(Box::new(|cx| {
-            cx.shell.set_dock_visible(ViewLocation::Left, false);
-        }))
-        .unwrap();
+    hide(ViewLocation::Left);
     ui.expect_absent("dock.left").unwrap();
     ui.expect_present(&format!("{CHOICES}output")).unwrap();
     ui.expect_selected(DOCK, true).unwrap();
@@ -94,6 +96,14 @@ fn a_submenu_opens_beside_its_row(cx: &mut TestAppContext) {
     ui.expect_selected(DOCK, false).unwrap();
     ui.expect_count(CHOICES, 0).unwrap();
     ui.press("escape").unwrap();
+
+    // Nor does such a change lose the row that an arrow key went to.
+    ui.press("alt-w").unwrap();
+    ui.press("down").unwrap();
+    hide(ViewLocation::Bottom);
+    ui.expect_absent("dock.bottom").unwrap();
+    ui.press("enter").unwrap();
+    ui.expect_present("dock.left").unwrap();
 
     // The arrow keys lead into it, to the first view.
     open(&mut ui);

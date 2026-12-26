@@ -341,6 +341,7 @@ impl Workbench {
                         .shell_mut()
                         .trace_mut()
                         .record("ui.key_down", chord_text(&event.keystroke));
+                    this.menu_key(&event.keystroke);
                     this.source_choice_key(&event.keystroke, window, cx);
                     this.palette_key(&event.keystroke, window, cx);
                     this.chooser_key(&event.keystroke, window, cx);

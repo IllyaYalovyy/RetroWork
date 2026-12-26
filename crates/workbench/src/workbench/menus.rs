@@ -58,6 +58,8 @@ pub(super) struct ShownMenu {
     subject: Option<String>,
     /// The rows that the popup shows.
     rows: Vec<MenuRow>,
+    /// Whether an arrow key moved through them.
+    walked: bool,
     /// Window position of the menu's corner.
     position: Point<Pixels>,
     /// Which shortcuts the rows name.
@@ -524,6 +526,7 @@ impl Workbench {
             source,
             subject,
             rows,
+            walked: false,
             position,
             scope,
             previous,
@@ -562,9 +565,10 @@ impl Workbench {
             self.leave_menus(window, cx);
             return;
         }
-        // The library closes a submenu when its menu changes, so the change
-        // waits until the user has left the submenu.
-        if rows == shown.rows || self.shows_choices(&shown.rows) {
+        // The library forgets the selected row when its menu changes, and closes
+        // the submenu of that. So the change waits until the user has left the
+        // submenu, or until the menu opens again.
+        if rows == shown.rows || shown.walked || self.is_at_choices(&shown.rows, window) {
             return;
         }
         let popup = shown.popup.clone();
@@ -585,15 +589,28 @@ impl Workbench {
         }
     }
 
-    /// Whether the last frame drew the submenu of one of `rows`.
-    fn shows_choices(&self, rows: &[MenuRow]) -> bool {
+    /// Notes that an arrow key moves through the open menu.
+    pub(super) fn menu_key(&mut self, key: &Keystroke) {
+        if let Some(shown) = &mut self.menu {
+            shown.walked |= matches!(key.key.as_str(), "up" | "down");
+        }
+    }
+
+    /// Whether the submenu of one of `rows` is open, or the pointer is on such a
+    /// row, which opens it in the next frame.
+    fn is_at_choices(&self, rows: &[MenuRow], window: &Window) -> bool {
+        let pointer = window.mouse_position();
         let frame = self.frame.borrow();
-        let is_below = |id: &str, row: &MenuRow| {
-            id.strip_prefix(&row.id)
-                .is_some_and(|rest| rest.starts_with('.'))
-        };
-        (rows.iter().filter(|row| row.choices.is_some()))
-            .any(|row| frame.nodes.iter().any(|node| is_below(&node.id, row)))
+        let mut rows = rows
+            .iter()
+            .filter(|row| row.choices.is_some() && row.disabled.is_none());
+        rows.any(|row| {
+            (frame.nodes.iter()).any(|node| match node.id.strip_prefix(&row.id) {
+                Some("") => node.bounds.contains(pointer),
+                Some(rest) => rest.starts_with('.'),
+                None => false,
+            })
+        })
     }
 
     fn menu_rows(&self, source: &MenuSource, scope: Scope) -> Vec<MenuRow> {

@@ -103,7 +103,7 @@
 
 use std::{cell::RefCell, rc::Rc};
 
-use gpui::{Bounds, IntoElement, Pixels, Styled, canvas};
+use gpui::{Bounds, IntoElement, Pixels, Point, Styled, canvas};
 use serde::{Deserialize, Serialize};
 
 /// A rectangle in window-relative logical pixels.
@@ -123,6 +123,12 @@ impl Rect {
     /// The centre point, where a pointer click aims.
     pub fn center(&self) -> (f32, f32) {
         (self.x + self.width / 2., self.y + self.height / 2.)
+    }
+
+    /// Whether a place in the window is in the rectangle.
+    pub(crate) fn contains(&self, place: Point<Pixels>) -> bool {
+        let (x, y) = (f32::from(place.x), f32::from(place.y));
+        (self.x..self.x + self.width).contains(&x) && (self.y..self.y + self.height).contains(&y)
     }
 
     fn from_bounds(bounds: Bounds<Pixels>) -> Self {
