@@ -3,26 +3,24 @@
 use std::{
     mem,
     path::{Path, PathBuf},
-    sync::{Arc, mpsc},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use retrowork_platform::{
     Severity,
-    task::{self, Cancellation, OutputLine, ProcessSpec, Stream, TaskEvent},
+    task::{self, Cancellation, OutputLine, ProcessSpec, Stream},
     trial::Trial,
 };
 use serde_json::Value;
 
 use crate::{
-    ActionId, BuildConfiguration, Diagnostic, Interpretation, Project, ProjectProvider,
-    ProjectWorkspace, Request, Scope, Session, TestEvent, TestOutcome, actions,
+    ActionId, BuildConfiguration, CoveringJob, Diagnostic, Interpretation, Project,
+    ProjectProvider, ProjectWorkspace, Request, Scope, Session, TestEvent, TestOutcome, actions,
 };
 
 /// The most that is kept of what one test wrote, in bytes.
 const MAX_OUTPUT: usize = 1 << 20;
-/// How long it takes at most until a run notices that it has to stop.
-const PAUSE: Duration = Duration::from_millis(50);
 
 /// What it takes to run tests of a project on any thread: its build tool and
 /// the build configuration that is chosen.
@@ -69,7 +67,7 @@ impl ProjectWorkspace {
 }
 
 impl TestSetup {
-    fn of(session: &Session) -> Result<Self, String> {
+    pub(crate) fn of(session: &Session) -> Result<Self, String> {
         let open = session.current.as_ref().ok_or("No project is open")?;
         let configured = &session.configured;
         let build = configured.active_build();
@@ -90,28 +88,51 @@ impl TestSetup {
     /// Runs the tests in `scope` with a name that contains one of `names`, or
     /// all of them.
     fn plan(self, scope: &Scope, names: &[String]) -> Result<TestPlan, String> {
-        let request = Request {
-            in_terminal: false,
-            action: &ActionId::TEST,
-            scope,
-            arguments: names,
-            build: self.build.as_ref(),
-            working_directory: None,
-            facts: &self.facts,
-        };
-        let mut spec = self.provider.plan(&self.project, &request)?;
+        let mut spec = self.spec(&self.request(&ActionId::TEST, scope, names))?;
         // What the tool says itself is not what a test wrote.
         spec.merge_output = false;
-        if let Some(build) = self.build {
-            // What the tool itself needs comes first.
-            let needed = mem::replace(&mut spec.env, build.environment);
-            spec.env.extend(needed);
-        }
         Ok(TestPlan {
             spec,
             provider: self.provider,
             project: self.project,
         })
+    }
+
+    /// Finds out which tests in `scope` run which lines of the unit of `file`.
+    pub(crate) fn covering_tests(&self, scope: &Scope, file: &Path) -> Result<CoveringJob, String> {
+        let action = ActionId::COVERAGE;
+        let request = self.request(&action, scope, &[]);
+        let spec = self.spec(&request)?;
+        (self.provider).covering_tests(&self.project, &request, spec, file)
+    }
+
+    fn request<'a>(
+        &'a self,
+        action: &'a ActionId,
+        scope: &'a Scope,
+        names: &'a [String],
+    ) -> Request<'a> {
+        Request {
+            in_terminal: false,
+            action,
+            scope,
+            arguments: names,
+            build: self.build.as_ref(),
+            working_directory: None,
+            facts: &self.facts,
+        }
+    }
+
+    /// Starts the tool for `request` with the variables of the build
+    /// configuration.
+    fn spec(&self, request: &Request<'_>) -> Result<ProcessSpec, String> {
+        let mut spec = self.provider.plan(&self.project, request)?;
+        if let Some(build) = &self.build {
+            // What the tool itself needs comes first.
+            let needed = mem::replace(&mut spec.env, build.environment.clone());
+            spec.env.extend(needed);
+        }
+        Ok(spec)
     }
 }
 
@@ -163,42 +184,24 @@ impl TestPlan {
         let spec = trial.run(self.spec.clone());
         let spec = spec.map_err(|error| error.to_string())?;
         let started = Instant::now();
-        let (sender, events) = mpsc::channel();
-        let limit = task::MAX_STDOUT_RECORD_BYTES;
-        let tool = task::spawn_with_stdout_limit(&spec, limit, move |event| {
-            let _ = sender.send(event);
-        })?;
         let mut reader = Reader {
             plan: self,
             run: TrialRun::default(),
             writer: None,
             begun: None,
         };
-        loop {
-            match events.recv_timeout(PAUSE) {
-                Ok(TaskEvent::Output(batch)) => {
-                    batch.lines.iter().for_each(|line| reader.read(line));
-                }
-                Ok(TaskEvent::Finished { outcome, .. }) => {
-                    reader.run.succeeded = outcome.succeeded();
-                    break;
-                }
-                Err(_) => {}
-            }
+        let outcome = task::follow(&spec, task::MAX_STDOUT_RECORD_BYTES, |line| {
+            line.into_iter().for_each(|line| reader.read(line));
             reader.run.hangs = match reader.begun {
                 Some(begun) => begun.elapsed() > limits.tests,
                 None => started.elapsed() > limits.build,
             };
-            if reader.run.hangs || stop.is_cancelled() {
-                drop(tool);
-                // The rest comes until nothing runs any more.
-                events.into_iter().for_each(drop);
-                break;
-            }
-        }
+            !reader.run.hangs && !stop.is_cancelled()
+        })?;
         if stop.is_cancelled() {
             return Err("The tests were stopped".into());
         }
+        reader.run.succeeded = outcome.succeeded();
         let Reader { mut run, begun, .. } = reader;
         if run.hangs && begun.is_none() {
             let minutes = limits.build.as_secs() / 60;

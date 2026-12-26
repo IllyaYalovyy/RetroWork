@@ -859,6 +859,7 @@ with the `ProjectRegistry` service:
 | `interpret(project, line)` → output lines and diagnostics | `compiler-message` JSON to located diagnostics, including Clippy lint names |
 | `produces_documentation(action)` and `documentation_index(project, scope, line)` | Doc opts into the runner's larger limit for stdout records and reads the local HTML index from a matching Cargo `compiler-artifact` record |
 | `prepare_coverage(project, request, spec)` | Gives the Cargo process a private JSON output path and supplies a worker-side reader for successful exits |
+| `covering_tests(project, request, spec, file)` → job | Builds the tests with coverage and runs each of them by itself, to tell which lines it runs in the package of `file` |
 
 #### Test coverage
 
@@ -1630,6 +1631,31 @@ the imports that they need.
 `trying.rs` runs them on a thread before the user sees any. This happens in a
 trial, with the text that the editors have. A test or an import with a compiler's
 error in its lines is left out, and the others run again.
+
+## Tests of a line
+
+`plugins/line-tests` tells which tests run the lines at the caret. A coverage report
+adds all tests up, so each test has to run by itself for that. Three parts share the
+work:
+
+- **Cargo** (`plugins/cargo/src/covering.rs`) builds the tests as for a coverage
+  report. Instead of the test programs, Cargo starts a line of shell that writes down
+  their folder, arguments and environment, because only Cargo knows these. Then half
+  of the cores run one test after the other, each with a profile of its own, and
+  LLVM's tools read which lines it ran. Tests that share modules with the open file
+  are first, so that the list has something to show soon. If a test starts a program
+  of the project, the lines of that are among them. The tests are built again if a
+  source changed during the build, so that the lines belong to a text that is known.
+- **Projects** (`covering.rs`) saves the files as before every launch, chooses the
+  packages, and hands the job to the module that asked. The job is no task: it runs
+  beside builds and other tests, and Build Output does not show it.
+- **The module** keeps for each test the lines that it ran, and the text that was
+  built. `line_changes` leads from the text in the editor to that one. A line that was
+  edited stands for the code that it replaced, and a new line for the lines around
+  it if a test ran both. So the list stays useful while the user writes, and tells
+  that it is about the former text.
+
+Nothing runs before the user asks for it, and a new search ends the one before.
 
 ## Trials
 

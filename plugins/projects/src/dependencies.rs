@@ -65,14 +65,7 @@ impl ProjectWorkspace {
         plan: impl Fn(&Unit, &serde_json::Value) -> Result<task::ProcessSpec, String> + 'static,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
-        let launch = Launch {
-            scope: Scope::Unit(package.unit.clone()),
-            arguments: Vec::new(),
-            base: Vec::new(),
-            run: None,
-            source: None,
-            selected_tests: None,
-        };
+        let launch = Launch::of(Scope::Unit(package.unit.clone()));
         let (files, action, spec) = self.dependency_plan(package, lockfile, definition, &plan)?;
         files.clean_documents(cx.shell)?;
         let typed = action.provider.typed(&spec);

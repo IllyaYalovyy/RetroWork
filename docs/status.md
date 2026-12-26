@@ -179,6 +179,14 @@ to closed files, but the marks of such a file are right when it is opened.
   cover, and a module that both a library and a program can have makes all tests
   of the package build. See
   [Tests that a model writes](architecture.md#tests-that-a-model-writes).
+- Tests of This Line (Alt+Shift+F5) lists the tests that run the line at the caret or
+  the selected lines. Each test runs by itself for that, once, when the user asks, for
+  at most two minutes. Ignored tests, documentation tests and targets with a test
+  harness of their own are left out. A test that needs others to run before it fails
+  here, and the list says so. The results are kept in memory, for the last eight
+  searches. It works for Cargo projects with cargo-llvm-cov, and not if the Cargo
+  configuration sets another target than the build configuration does. See
+  [Tests of a line](architecture.md#tests-of-a-line).
 - The editable source gutter marks added, modified and deleted lines relative to
   the Git index, including unsaved edits, with a thin bar beside the text and
   along the scroll bar; deleted lines are a short mark between two lines. The

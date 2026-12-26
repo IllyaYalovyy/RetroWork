@@ -287,6 +287,67 @@ fn written_tests_have_run_before_they_are_listed(cx: &mut TestAppContext) {
     assert!(saved().starts_with(code) && saved().contains(test));
 }
 
+/// Cargo runs the tests one by one. After that, the pane follows the caret, a
+/// double click opens a test, and a key runs those of the line.
+#[gpui::test]
+fn a_pane_lists_the_tests_that_run_the_line_at_the_caret(cx: &mut TestAppContext) {
+    const LIST: &str = "view.line-tests.tests";
+    cx.background_executor.allow_parking();
+    let folder = tempfile::tempdir().unwrap();
+    let folder = folder.path().canonicalize().unwrap();
+    let package = folder.join("app");
+    fs::create_dir_all(package.join("src")).unwrap();
+    let manifest = "[package]\nname = \"app\"\nedition = \"2024\"\n";
+    fs::write(package.join("Cargo.toml"), manifest).unwrap();
+    let code = "fn double(count: u32) -> u32 {\n    count * 2\n}\n\n\
+                fn main() {\n    println!(\"{}\", double(2));\n}\n\n\
+                #[test]\nfn two_becomes_four() {\n    assert_eq!(double(2), 4);\n}\n";
+    fs::write(package.join("src/main.rs"), code).unwrap();
+    let modules = rust_modules().module(retrowork_line_tests::LineTestsModule);
+    let (mut platform, _) = open_rust_main(&folder, modules);
+    let open = CommandId::literal(retrowork_projects::COMMAND_OPEN);
+    (platform.execute(&open, Some(&serde_json::json!({ "directory": package })))).unwrap();
+    let mut driver = Headless::launch(cx, platform);
+    let mut ui = Ui::new(&mut driver);
+    ui.allowing(Duration::from_secs(60), |ui| {
+        ui.wait_for("the project", |window| {
+            (window.find("toolbar.projects.test"))
+                .is_some_and(|test| test.disabled_reason.is_none())
+        })
+    })
+    .unwrap();
+    ui.click("doc.source").unwrap();
+    ui.press("ctrl-home").unwrap();
+    ui.press("down").unwrap();
+    ui.press("alt-shift-f5").unwrap();
+    ui.allowing(Duration::from_secs(120), |ui| {
+        ui.expect_text(&format!("{LIST}.summary"), "1 test runs line 2 of main.rs")
+    })
+    .unwrap();
+    ui.expect_text_contains(&format!("{LIST}.row.0"), "two_becomes_four")
+        .unwrap();
+    // The keyboard stays in the text.
+    ui.press_repeatedly("down", 4).unwrap();
+    ui.expect_text(
+        &format!("{LIST}.header"),
+        "No test of app runs line 6 of main.rs",
+    )
+    .unwrap();
+    ui.press_repeatedly("up", 4).unwrap();
+    ui.double_click(&format!("{LIST}.row.0")).unwrap();
+    ui.expect_text_contains("status.position", "Ln 10,")
+        .unwrap();
+    ui.expect_focused("doc.source").unwrap();
+    ui.press("ctrl-alt-v").unwrap();
+    ui.allowing(Duration::from_secs(120), |ui| {
+        ui.wait_for("the result of the test", |window| {
+            (window.find("view.projects.tests.node.run"))
+                .is_some_and(|run| run.label == "Test bin app: 1 passed [passed]")
+        })
+    })
+    .unwrap();
+}
+
 /// The pane lists what a value of a struct still lacks. A key adds one field
 /// after the other, and the value of the new one is ready to be typed over.
 #[gpui::test]

@@ -16,6 +16,7 @@
 //!   metadata before anything runs.
 
 mod coverage;
+mod covering;
 mod creation;
 mod dependencies;
 mod metadata;
@@ -106,6 +107,11 @@ const CHECK: &str = "cargo.check";
 const CLIPPY: &str = "cargo.clippy";
 const CLEAN: &str = "cargo.clean";
 const DOC: &str = "cargo.doc";
+
+/// `text` as a value in the configuration of Cargo.
+fn quoted(text: &str) -> String {
+    toml::Value::String(text.to_owned()).to_string()
+}
 
 /// Cargo's selector flag for one target of `kind`, if it has one.
 fn target_flag(kind: &TargetKind) -> Option<&'static str> {
@@ -466,10 +472,7 @@ impl CheckTool {
             .ok_or("check build directory is not valid UTF-8")?;
         spec.args.extend([
             format!("--target-dir={target}"),
-            format!(
-                "--config=build.build-dir={}",
-                toml::Value::String(target.to_owned())
-            ),
+            format!("--config=build.build-dir={}", quoted(target)),
         ]);
         match toolchain {
             Some(toolchain) => toolchain.pin(spec),
@@ -1035,7 +1038,6 @@ impl ProjectProvider for CargoProvider {
                 if settings.target.is_none() {
                     args.push(format!("--target={triple}"));
                 }
-                let quoted = |text: &str| toml::Value::String(text.to_owned()).to_string();
                 // Written without spaces, so the command line reads as typed.
                 let runner: Vec<String> = ["env", "-C", &directory.to_string_lossy()]
                     .map(quoted)
@@ -1118,6 +1120,17 @@ impl ProjectProvider for CargoProvider {
         spec: &mut ProcessSpec,
     ) -> Result<retrowork_projects::CoverageRead, String> {
         coverage::prepare(project, request, spec)
+    }
+
+    fn covering_tests(
+        &self,
+        project: &Arc<Project>,
+        request: &Request<'_>,
+        spec: ProcessSpec,
+        file: &Path,
+    ) -> Result<retrowork_projects::CoveringJob, String> {
+        let covering = covering::Covering::new(project, request, spec, file)?;
+        Ok(Box::new(move |stop, tell| covering.run(stop, tell)))
     }
 
     fn interpret(&self, project: &Project, line: &OutputLine) -> Vec<Interpretation> {

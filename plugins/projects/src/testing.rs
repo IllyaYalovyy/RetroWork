@@ -973,7 +973,10 @@ impl ProjectWorkspace {
         let place = (known
             .filter(|place| place.file.starts_with(&current.project.root))
             .cloned())
-        .or_else(|| self.declared_test(&current.project, suite, &case.name, shell))
+        .or_else(|| {
+            let scope = suite.debug_scope.as_ref()?;
+            self.declared_test(&current.project, scope, &case.name, shell)
+        })
         .or_else(|| known.cloned());
         let missing = format!("{} was not found in the sources", case.name);
         drop(state);
@@ -983,15 +986,15 @@ impl ProjectWorkspace {
         }
     }
 
-    /// Where the target of `suite` declares the test `name`.
-    fn declared_test(
+    /// Where the target `scope` declares the test `name`.
+    pub(crate) fn declared_test(
         &self,
         project: &Project,
-        suite: &Suite,
+        scope: &Scope,
         name: &str,
         shell: &Shell,
     ) -> Option<Location> {
-        let Some(Scope::Target { unit, target }) = &suite.debug_scope else {
+        let Scope::Target { unit, target } = scope else {
             return None;
         };
         let mut targets = project.unit(unit)?.targets.iter();
@@ -1068,19 +1071,8 @@ impl ViewProvider for TestResultsView {
 mod tests {
     use super::*;
 
-    fn launch(scope: Scope) -> Launch {
-        Launch {
-            scope,
-            arguments: Vec::new(),
-            base: Vec::new(),
-            run: None,
-            source: None,
-            selected_tests: None,
-        }
-    }
-
     fn run() -> TestRun {
-        TestRun::new(1, "Test app".into(), launch(Scope::Project))
+        TestRun::new(1, "Test app".into(), Launch::of(Scope::Project))
     }
 
     fn finish(run: &mut TestRun, outcome: TaskOutcome) {
@@ -1663,7 +1655,7 @@ mod tests {
         );
 
         // A suite scope outside the run's scope never widens it.
-        let core = launch(Scope::Unit("core".into()));
+        let core = Launch::of(Scope::Unit("core".into()));
         let mut narrow = TestRun::new(2, "Test core".into(), core);
         event(&mut narrow, suite_of("elsewhere", Some(target("first"))));
         event(&mut narrow, finished("alone", TestOutcome::Failed));
@@ -1728,7 +1720,7 @@ mod tests {
             unit: "app".into(),
             target: "lib:app".into(),
         };
-        let mut launch = launch(target.clone());
+        let mut launch = Launch::of(target.clone());
         launch.source = Some(SourceRunnable::Item("same_case".into()));
         let mut run = TestRun::new(1, "Test app".into(), launch);
         let other = Scope::Target {
@@ -1753,7 +1745,7 @@ mod tests {
         let source = Some(SourceRunnable::TestModule("tests".into()));
         let launch = Launch {
             source,
-            ..launch(Scope::Project)
+            ..Launch::of(Scope::Project)
         };
         let mut run = TestRun::new(1, "Test app".into(), launch);
         for (name, outcome) in [("a", TestOutcome::Passed), ("b", TestOutcome::Failed)] {
@@ -1830,7 +1822,7 @@ mod tests {
         assert_eq!(stopped[5], "  no result y: ");
         assert_eq!(run.shown(), None, "no test failed");
 
-        let mut empty = TestRun::new(2, "Test x".into(), launch(Scope::Project));
+        let mut empty = TestRun::new(2, "Test x".into(), Launch::of(Scope::Project));
         assert_eq!(rows(&empty), ["running Test x: building…"]);
         finish(&mut empty, TaskOutcome::Signalled(9));
         assert_eq!(rows(&empty), ["failed Test x: ended by signal 9 · 2.5 s"]);

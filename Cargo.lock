@@ -7459,6 +7459,7 @@ version = "0.8.7"
 dependencies = [
  "cargo_metadata",
  "glob",
+ "ignore",
  "retrowork-editor",
  "retrowork-platform",
  "retrowork-projects",
@@ -7517,6 +7518,7 @@ dependencies = [
  "retrowork-editor",
  "retrowork-file-finder",
  "retrowork-language-server",
+ "retrowork-line-tests",
  "retrowork-log-stats",
  "retrowork-logs",
  "retrowork-ninja",
@@ -7587,6 +7589,19 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "url",
+]
+
+[[package]]
+name = "retrowork-line-tests"
+version = "0.8.7"
+dependencies = [
+ "retrowork-editor",
+ "retrowork-platform",
+ "retrowork-projects",
+ "ropey",
+ "semver",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -7780,6 +7795,7 @@ dependencies = [
  "retrowork-editor",
  "retrowork-file-finder",
  "retrowork-language-server",
+ "retrowork-line-tests",
  "retrowork-log-stats",
  "retrowork-logs",
  "retrowork-platform",

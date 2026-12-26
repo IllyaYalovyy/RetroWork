@@ -5,6 +5,7 @@ use std::time::Instant;
 use retrowork_platform::counted;
 
 use super::*;
+use crate::covering::Covering;
 
 /// How many units a label names before it only counts them.
 const MAX_NAMES: usize = 3;
@@ -501,15 +502,7 @@ impl ProjectWorkspace {
             .as_deref()
             .filter(|_| !selected)
         else {
-            let launch = Launch {
-                scope: session.scope.clone(),
-                arguments: Vec::new(),
-                base: Vec::new(),
-                run: None,
-                source: None,
-                selected_tests: None,
-            };
-            return Ok((ActionId::RUN, launch));
+            return Ok((ActionId::RUN, Launch::of(session.scope.clone())));
         };
         let run = session.configured.set.run(name).ok_or_else(|| {
             format!("Run configuration `{name}` is missing. Choose a run configuration.")
@@ -732,6 +725,62 @@ impl ProjectWorkspace {
         self.save_before_launch(action, launch, requested, cx)
     }
 
+    /// Saves the files of the project at `root` and then goes on with `covering`,
+    /// for the tests in `scope`.
+    pub(super) fn launch_covering(
+        &self,
+        root: &Path,
+        scope: Scope,
+        covering: Covering,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<(), CommandError> {
+        let action = ActionId::COVERAGE;
+        let id = (self.source_session(root, &action, &scope)).map_err(CommandError::Failed)?;
+        self.state.borrow_mut().activate(id)?;
+        self.reload(cx);
+        (self.available_on(&action, &scope)).map_err(CommandError::Failed)?;
+        let launch = Launch::of(scope);
+        let mut requested = self.requested_action(&action, &launch)?;
+        requested.covering = Some(covering);
+        self.save_before_launch(action, launch, requested, cx)
+    }
+
+    /// Runs tests of the project at `root`, which are given with their targets.
+    pub fn run_target_tests(
+        &self,
+        root: &Path,
+        tests: &[(Scope, String)],
+        cx: &mut CommandContext<'_>,
+    ) -> Result<(), CommandError> {
+        let (target, _) =
+            (tests.first()).ok_or_else(|| CommandError::failed("There are no tests to run"))?;
+        let scope = if tests.iter().all(|(scope, _)| scope == target) {
+            target.clone()
+        } else {
+            let units = tests.iter().flat_map(|(scope, _)| scope.units());
+            let units: BTreeSet<_> = units.cloned().collect();
+            Scope::Units(units.into_iter().collect())
+        };
+        let names: BTreeSet<_> = tests.iter().map(|(_, name)| name.clone()).collect();
+        let names: Vec<_> = names.into_iter().collect();
+        let action = ActionId::TEST;
+        let id = (self.source_session(root, &action, &scope)).map_err(CommandError::Failed)?;
+        self.state.borrow_mut().activate(id)?;
+        let provider = (self.state.borrow().active.current.as_ref())
+            .and_then(|session| session.provider.clone())
+            .ok_or_else(|| CommandError::failed("this project has no build-tool provider"))?;
+        let arguments = provider.select_tests(&[], &scope, &names);
+        let launch = Launch {
+            arguments: arguments.map_err(CommandError::Failed)?,
+            selected_tests: Some(SelectedTests {
+                names,
+                batched: false,
+            }),
+            ..Launch::of(scope)
+        };
+        self.launch(&action, launch, cx)
+    }
+
     /// What reruns the last test run of the active project: its failed
     /// tests, the tests selected in Test Results, or all of it when nothing
     /// is selected there. Chosen tests run in the narrowest scope that holds
@@ -857,6 +906,7 @@ impl ProjectWorkspace {
             ),
             frozen: false,
             debug: None,
+            covering: None,
             in_terminal: *action == ActionId::RUN && run.is_some_and(|run| run.terminal),
             directory: run.and_then(|run| configured.working_directory(run, &current.project.root)),
             environment: run
@@ -875,6 +925,9 @@ impl ProjectWorkspace {
     ) -> Result<(), CommandError> {
         if requested.in_terminal {
             return self.start_in_terminal(launch, requested, cx);
+        }
+        if let Some(covering) = &requested.covering {
+            return self.start_covering(&launch.scope, covering, cx);
         }
         let planned = self.plan_or_record(action, launch, &requested)?;
         self.spawn_action(action, launch, requested, planned, cx)
@@ -1591,6 +1644,8 @@ pub(super) struct RequestedAction {
     local: BTreeSet<String>,
     pub(super) frozen: bool,
     debug: Option<DebugReady>,
+    /// Asks which tests run which lines instead of measuring the coverage of all.
+    covering: Option<Covering>,
     /// Whether the program runs in a terminal after it is built.
     in_terminal: bool,
 }
@@ -1616,6 +1671,7 @@ impl RequestedAction {
             local: BTreeSet::new(),
             frozen: false,
             debug: None,
+            covering: None,
             in_terminal: false,
         })
     }
@@ -1636,12 +1692,8 @@ fn exact_debug_test(scope: Scope, name: String) -> Result<Launch, String> {
         return Err("the selected test has an invalid harness name".into());
     }
     Ok(Launch {
-        scope,
-        base: Vec::new(),
         arguments: vec![name, "--exact".into(), "--include-ignored".into()],
-        run: None,
-        source: None,
-        selected_tests: None,
+        ..Launch::of(scope)
     })
 }
 
@@ -1717,6 +1769,18 @@ pub(super) struct SelectedTests {
 }
 
 impl Launch {
+    /// Runs `scope` without arguments and without a run configuration.
+    pub(crate) fn of(scope: Scope) -> Self {
+        Self {
+            scope,
+            arguments: Vec::new(),
+            base: Vec::new(),
+            run: None,
+            source: None,
+            selected_tests: None,
+        }
+    }
+
     /// Whether the run invokes exact, disjoint batches in a single target.
     pub(super) fn batches_exact_tests(&self) -> bool {
         matches!(self.source, Some(SourceRunnable::TestModule(_)))

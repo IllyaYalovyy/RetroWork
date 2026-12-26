@@ -120,7 +120,7 @@ impl Project {
     }
 
     /// The unit whose folder holds `file`. A unit can be inside of another one.
-    pub(crate) fn unit_of(&self, file: &Path) -> Option<&Unit> {
+    pub fn unit_of(&self, file: &Path) -> Option<&Unit> {
         (self.units.iter())
             .filter_map(|unit| Some((unit.manifest.parent()?, unit)))
             .filter(|(folder, _)| file.starts_with(folder))
@@ -726,6 +726,24 @@ pub trait ProjectProvider: Send + Sync {
         Err("the provider does not export coverage".into())
     }
 
+    /// Prepares to find out which tests in the scope of `request` run which lines
+    /// of the unit that `file` is in. Tests that probably run the file itself should
+    /// be the first. The request is for [`ActionId::COVERAGE`], and `spec` is what
+    /// [`Self::plan`] returned for it, with the environment of the build
+    /// configuration.
+    fn covering_tests(
+        &self,
+        _project: &Arc<Project>,
+        _request: &Request<'_>,
+        _spec: ProcessSpec,
+        _file: &Path,
+    ) -> Result<crate::CoveringJob, String> {
+        Err(format!(
+            "{} cannot tell which tests run a line",
+            self.name()
+        ))
+    }
+
     /// What one line of output from a planned invocation means. May return
     /// several items, e.g. a diagnostic and the lines that render it.
     fn interpret(&self, project: &Project, line: &OutputLine) -> Vec<Interpretation>;
@@ -886,6 +904,8 @@ pub trait ProjectProvider: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::covering::{TestsOf, units_with_tests};
+
     #[test]
     fn identities_are_unambiguous_and_actions_are_extensible() {
         let target = Target {
@@ -987,6 +1007,11 @@ mod tests {
         assert_eq!(tested("/work/checks/src/lib.rs"), "checks tool");
         assert_eq!(tested("/work/core/extra/lib.rs"), "core/extra");
         assert_eq!(tested("/work/README"), "");
+        let core = Path::new("/work/core/src/lib.rs");
+        let units = |of| units_with_tests(&project, core, of);
+        assert_eq!(units(TestsOf::OwnPackage), ["core".to_owned()].into());
+        let others = ["app", "checks"].map(ToOwned::to_owned);
+        assert_eq!(units(TestsOf::OtherPackages), others.into());
         assert_eq!(
             project.levels(),
             [("app".to_owned(), 1), ("tool".to_owned(), 1)].into()

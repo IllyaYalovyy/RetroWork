@@ -235,6 +235,17 @@ are about the text that was measured. **Run > Clear Coverage** removes the
 active project's report. Reports last for the open project session. Build
 Output shows failures and any missing-tool instructions.
 
+**Run > Tests of This Line** (Alt+Shift+F5) lists the tests that run the line at
+the caret, or the selected lines, in an editor and in a review. The first time it
+builds the tests of the package with coverage and then runs each of them by itself,
+which can take some minutes. The list grows meanwhile, and the tests in the modules
+of the open file run first. After that it follows the caret at once. Tests that run
+the least code stand at the top, because they tell most about the line. Enter or
+a double click opens a test, and **Run Tests of This Line** (Ctrl+Alt+V) runs them.
+A click on **Look in the packages that use it** adds the tests of other packages.
+While you edit, the list goes on telling which tests ran the code at that place.
+**Look again** brings it up to date. No test runs again without that.
+
 ## Git status and change review
 
 Git > Changes (Ctrl+Alt+G) lists the changed files of each worktree. A
@@ -261,6 +272,7 @@ tab, and Go to Definition stays in the review when the review shows the file.
 | Show who uses the function at the caret, or leave that | Ctrl+F12 |
 | Go from code that moved to where it was, or is now | The arrow beside it, or Ctrl+Alt+Shift+M |
 | Test what changed | The flask in the toolbar, or Alt+Shift+F6 |
+| List the tests that run the line at the caret, and run them | Alt+Shift+F5, Ctrl+Alt+V |
 | Find out which changes the tests run | The shield in the toolbar |
 | Go to the next or previous change that no test runs, or that none notices | Alt+Shift+F8, Alt+Shift+F7 |
 | Stage, open or discard a whole file | The buttons in its header |
@@ -1569,7 +1581,7 @@ has no single default set.
 | `cargo test --workspace` | Unit, integration, headless GPUI and source-rule tests. |
 | `cargo run -p retrowork-testkit --bin retrowork-e2e` | Real windows driven by XTEST: one scenario for each everyday Rust workflow. Add `-- --only installed-application` for the installed release application, which needs `cargo-about`. |
 | `cargo run --release -p retrowork-testkit --bin retrowork-perf` | Manual exclusive-host run; suspended from the default gate. Budgets remain in `perf/budgets.toml`. |
-| `bash scripts/coverage.sh` | At least 90% aggregate line coverage across the fifteen measured packages, with a separate 90% floor across platform, Projects, Cargo, Logs and Log Stats. See [line coverage](docs/quality.md#line-coverage) for both package lists. |
+| `bash scripts/coverage.sh` | At least 90% aggregate line coverage across the sixteen measured packages, with a separate 90% floor across platform, Projects, Cargo, Logs and Log Stats. See [line coverage](docs/quality.md#line-coverage) for both package lists. |
 
 Before running E2E directly, build its application and sample executable with
 `cargo build -p retrowork-demo -p retrowork-plugin-sample`. For an exclusive-host
@@ -1600,6 +1612,7 @@ UI test; [docs/quality.md](docs/quality.md) explains the gates and budgets.
 | `plugins/terminal` | Bundled module: shells in the window, their screens and the links in their text. |
 | `plugins/terminal-view` | The Terminal view, drawn with GPUI. |
 | `plugins/test-writer` | Bundled module: tests for the function at the caret that a language model writes, and that ran before they are shown. |
+| `plugins/line-tests` | Bundled module: the tests that run the line at the caret. |
 | `plugins/language-server` | Bundled module: language server processes, document synchronization, diagnostics, the code commands of the Go menu and the References view. |
 | `plugins/rust` | Bundled module: the rust-analyzer adapter for Cargo workspaces and standalone packages. |
 | `plugins/cargo` | Bundled module: the Cargo provider (`cargo metadata`, JSON compiler messages). |

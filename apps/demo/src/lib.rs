@@ -22,6 +22,7 @@ use retrowork_comments_view::CommentsViewModule;
 use retrowork_editor::EditorModule;
 use retrowork_file_finder::FileFinderModule;
 use retrowork_language_server::LanguageServerModule;
+use retrowork_line_tests::LineTestsModule;
 use retrowork_log_stats::LogStatsModule;
 use retrowork_logs::LogsModule;
 use retrowork_platform::{Platform, StateStore, Tone, load_packages};
@@ -256,6 +257,7 @@ pub fn build_platform(options: &Options) -> Platform {
         .module(TerminalModule)
         .module(TerminalViewModule)
         .module(TestWriterModule)
+        .module(LineTestsModule)
         .module(CargoModule)
         .module(retrowork_ninja::NinjaModule)
         .module(LanguageServerModule)

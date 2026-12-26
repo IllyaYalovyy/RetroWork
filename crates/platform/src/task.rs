@@ -1,10 +1,10 @@
 //! Running external tools such as compilers and test runners.
 //!
-//! [`spawn`] starts a process and streams its output; [`capture`] runs one to
-//! completion and returns what it printed. Both are for tools the user asked
-//! to run, not for plugins (see [`crate::external`]). [`Process`] starts a
-//! long-running tool, such as a language server, that a caller talks to over
-//! its standard input and output.
+//! [`spawn`] starts a process and streams its output, and [`follow`] does so on
+//! the thread that calls it. [`capture`] runs one to completion and returns what
+//! it printed. They are for tools the user asked to run, not for plugins (see
+//! [`crate::external`]). [`Process`] starts a long-running tool, such as a
+//! language server, that a caller talks to over its standard input and output.
 //!
 //! # What the runner guarantees
 //!
@@ -1038,6 +1038,39 @@ pub fn spawn_with_stdout_limit(
     Ok(TaskHandle { shared })
 }
 
+/// Longest that [`follow`] waits for a line before it asks whether to go on.
+const FOLLOW_PAUSE: Duration = Duration::from_millis(50);
+
+/// Runs a tool until it ends and hands each line to `read` on this thread as it
+/// comes. `read` also gets `None` now and then while there is no line. When it
+/// returns false, the tool is stopped with all that it started.
+///
+/// Returns how the tool ended, which is [`TaskOutcome::Cancelled`] if it was
+/// stopped. Fails if it cannot start.
+pub fn follow(
+    spec: &ProcessSpec,
+    stdout_limit: usize,
+    mut read: impl FnMut(Option<&OutputLine>) -> bool,
+) -> Result<TaskOutcome, String> {
+    let (sender, events) = mpsc::channel();
+    let tool = spawn_with_stdout_limit(spec, stdout_limit, move |event| {
+        let _ = sender.send(event);
+    })?;
+    loop {
+        let goes_on = match events.recv_timeout(FOLLOW_PAUSE) {
+            Ok(TaskEvent::Output(batch)) => batch.lines.iter().all(|line| read(Some(line))),
+            Ok(TaskEvent::Finished { outcome, .. }) => return Ok(outcome),
+            Err(_) => read(None),
+        };
+        if !goes_on {
+            drop(tool);
+            // The rest comes until nothing runs any more.
+            events.into_iter().for_each(drop);
+            return Ok(TaskOutcome::Cancelled);
+        }
+    }
+}
+
 fn start_reader(
     pipe: impl Read + Send + 'static,
     stream: Stream,
@@ -1547,27 +1580,32 @@ mod tests {
             limit + 1
         );
         let spec = ProcessSpec::new("sh", temp.path()).args(["-c", &script]);
-        let (sender, receiver) = mpsc::channel();
-        let _handle = spawn_with_stdout_limit(&spec, limit, move |event| {
-            sender.send(event).unwrap();
-        })
-        .unwrap();
         let mut lines = Vec::new();
-        loop {
-            match receiver.recv_timeout(Duration::from_secs(5)).unwrap() {
-                TaskEvent::Output(batch) => lines.extend(batch.lines.clone()),
-                TaskEvent::Finished { outcome, .. } => {
-                    assert!(outcome.succeeded());
-                    break;
-                }
-            }
-        }
+        let outcome = follow(&spec, limit, |line| {
+            lines.extend(line.cloned());
+            true
+        });
+        assert!(outcome.unwrap().succeeded());
         assert_eq!(lines.len(), 3);
         assert_eq!(lines[0].text.len(), limit);
         assert!(!lines[0].truncated);
         assert_eq!(lines[1].text.len(), limit);
         assert!(lines[1].truncated);
         assert_eq!(Some(&lines[2]), line("next").as_ref());
+    }
+
+    #[test]
+    fn a_followed_tool_stops_when_its_reader_has_enough() {
+        let temp = tempfile::tempdir().unwrap();
+        let spec = ProcessSpec::new("sh", temp.path()).args(["-c", "echo begun; sleep 60"]);
+        let (begun, mut lines) = (Instant::now(), Vec::new());
+        let outcome = follow(&spec, MAX_LINE_BYTES, |line| {
+            lines.extend(line.cloned());
+            line.is_some() || lines.is_empty()
+        });
+        assert_eq!(outcome, Ok(TaskOutcome::Cancelled));
+        assert_eq!(lines, [line("begun").unwrap()]);
+        assert!(begun.elapsed() < Duration::from_secs(30));
     }
 
     #[test]

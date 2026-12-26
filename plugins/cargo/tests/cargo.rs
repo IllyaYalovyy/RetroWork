@@ -3,10 +3,11 @@
 //! downloaded; Cargo runs offline.
 
 use std::{
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -17,15 +18,15 @@ use retrowork_platform::{
     ActivationContext, ActivationError, CommandId, Dependency, FieldInput, FieldValue, Module,
     ModuleManifest, Platform, TextModel, TextPoint, TreeModel, TreeNode, ViewContent, ViewEvent,
     ViewId, ViewTarget,
-    task::{Captured, OutputLine, ProcessSpec, capture},
+    task::{Cancellation, Captured, OutputLine, ProcessSpec, capture},
     trial::Trial,
 };
 use retrowork_projects::{
     ActionId, BuildConfiguration, COMMAND_BUILD, COMMAND_RERUN_FAILED, COMMAND_RERUN_TESTS,
     COMMAND_RUN, COMMAND_SELECT_BUILD, COMMAND_SELECT_RUN, COMMAND_STOP, COMMAND_TEST,
-    Interpretation, Project, ProjectProvider, ProjectRegistry, ProjectWorkspace, ProjectsModule,
-    Request, Scope, SettingField, Severity, TargetKind, TestOutcome, VIEW_CONFIGURATIONS,
-    VIEW_FILES, VIEW_OUTPUT, VIEW_TESTS, VIEW_TREE,
+    CoveringNews, Interpretation, Project, ProjectProvider, ProjectRegistry, ProjectWorkspace,
+    ProjectsModule, Request, Scope, SettingField, Severity, TargetKind, TestOutcome,
+    VIEW_CONFIGURATIONS, VIEW_FILES, VIEW_OUTPUT, VIEW_TESTS, VIEW_TREE,
     trial::{Limits, TestPlan},
 };
 use semver::Version;
@@ -43,7 +44,15 @@ const ISOLATED: &[&str] = &[
     "CARGO_BUILD_TARGET_DIR",
     "LLVM_PROFILE_FILE",
     "CARGO_LLVM_COV",
+    "CARGO_LLVM_COV_BUILD_DIR",
+    "CARGO_LLVM_COV_SHOW_ENV",
     "CARGO_LLVM_COV_TARGET_DIR",
+    "__CARGO_LLVM_COV_RUSTC_WRAPPER",
+    "__CARGO_LLVM_COV_RUSTC_WRAPPER_COVERAGE_TARGET",
+    "__CARGO_LLVM_COV_RUSTC_WRAPPER_CRATE_NAMES",
+    "__CARGO_LLVM_COV_RUSTC_WRAPPER_HOST",
+    "__CARGO_LLVM_COV_RUSTC_WRAPPER_PRE_EXISTING",
+    "__CARGO_LLVM_COV_RUSTC_WRAPPER_RUSTFLAGS",
 ];
 
 fn isolate(mut spec: ProcessSpec) -> ProcessSpec {
@@ -115,6 +124,190 @@ fn tests_run_with_another_text_than_the_file_has() {
     assert!(endless.hangs && !endless.succeeded, "{endless:?}");
     assert!(!root.join("target").exists());
     assert_eq!(fs::read_to_string(&file).unwrap(), code("a + b"));
+}
+
+/// The files of a package `shop`, whose program a test starts, and of `till`, which
+/// uses it.
+const SHOP: [(&str, &str); 7] = [
+    (
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"shop\", \"till\"]\nresolver = \"3\"\n",
+    ),
+    (
+        "shop/Cargo.toml",
+        "[package]\nname = \"shop\"\nedition = \"2024\"\n",
+    ),
+    (
+        "shop/src/lib.rs",
+        r#"pub fn price(count: u32) -> u32 {
+    if count > 9 {
+        return count * 9;
+    }
+    count * 10
+}
+
+pub fn greeting() -> &'static str {
+    "Hello"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::price;
+
+    #[test]
+    fn few() {
+        assert_eq!(price(2), 20);
+    }
+
+    #[test]
+    fn many() {
+        assert_eq!(price(10), 100);
+    }
+
+    #[test]
+    #[ignore]
+    fn nobody_runs_this() {}
+}
+"#,
+    ),
+    (
+        "shop/src/main.rs",
+        "fn main() {\n    println!(\"{}\", shop::greeting());\n}\n",
+    ),
+    (
+        "shop/tests/program.rs",
+        r#"#[test]
+fn greets() {
+    let mut program = std::process::Command::new(env!("CARGO_BIN_EXE_shop"));
+    assert_eq!(program.output().unwrap().stdout, b"Hello\n");
+}
+"#,
+    ),
+    (
+        "till/Cargo.toml",
+        "[package]\nname = \"till\"\nedition = \"2024\"\n\n[dependencies]\nshop = { path = \"../shop\" }\n",
+    ),
+    (
+        "till/src/lib.rs",
+        "#[test]\nfn sums() {\n    assert_eq!(shop::price(1) + shop::price(2), 30);\n}\n",
+    ),
+];
+
+/// Each test runs by itself and tells which lines it ran. Those that a program of
+/// the package ran for it are among them.
+#[test]
+fn each_test_tells_the_lines_that_it_runs() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().canonicalize().unwrap();
+    for (name, text) in SHOP {
+        fs::create_dir_all(root.join(name).parent().unwrap()).unwrap();
+        fs::write(root.join(name), text).unwrap();
+    }
+    let ask =
+        |spec: &ProcessSpec| capture(&isolate(spec.clone()), 10 << 20, Duration::from_secs(60));
+    let provider = CargoProvider;
+    let discovery = ask(&provider.discovery(&root)).unwrap();
+    let project = Arc::new(provider.parse_discovery(&root, &discovery).unwrap());
+    let facts = (provider.configuration_facts(&project, &mut |spec| ask(spec))).unwrap();
+    let unit = |name: &str| {
+        let unit = project.units.iter().find(|unit| unit.name == name);
+        unit.unwrap().id.clone()
+    };
+    let source = root.join("shop/src/lib.rs");
+    let covering = |package: &str, stop: &Cancellation| {
+        let scope = Scope::Units(vec![unit(package)]);
+        let request = Request {
+            action: &ActionId::COVERAGE,
+            scope: &scope,
+            arguments: &[],
+            build: None,
+            working_directory: None,
+            in_terminal: false,
+            facts: &facts,
+        };
+        let spec = isolate(provider.plan(&project, &request).unwrap());
+        let job = provider.covering_tests(&project, &request, spec, &source);
+        let news = Mutex::new(Vec::new());
+        let ended = job.unwrap()(stop, &|told| news.lock().unwrap().push(told));
+        (ended, news.into_inner().unwrap())
+    };
+    // Whether each test passed, and which lines of the library it ran without
+    // those of the tests. Lines are counted from zero.
+    let ran = |news: &[CoveringNews]| -> BTreeMap<String, (bool, Vec<usize>)> {
+        let tests = news.iter().filter_map(|news| match news {
+            CoveringNews::Ran(test) => Some(test),
+            _ => None,
+        });
+        tests
+            .map(|test| {
+                let files = test.lines.as_ref().unwrap().iter();
+                let runs = files
+                    .filter(|(path, _)| *path == source)
+                    .flat_map(|(_, runs)| runs);
+                let lines = runs
+                    .filter(|(_, ran)| *ran)
+                    .flat_map(|(lines, _)| lines.clone());
+                let lines = lines.filter(|line| *line < 10).collect();
+                (test.name.clone(), (test.passed, lines))
+            })
+            .collect()
+    };
+
+    let going_on = Cancellation::default();
+    let (ended, news) = covering("shop", &going_on);
+    ended.unwrap();
+    let building = |news: &CoveringNews| matches!(news, CoveringNews::Building(doing) if doing.contains("shop"));
+    assert!(news.iter().any(building), "{news:?}");
+    let built = news.iter().find_map(|news| match news {
+        CoveringNews::Built { tests, sources } => Some((*tests, sources)),
+        _ => None,
+    });
+    let (count, sources) = built.unwrap();
+    assert_eq!(count, 3);
+    let files: Vec<_> = sources.iter().map(|(path, _)| path.clone()).collect();
+    let expected = [
+        "shop/src/lib.rs",
+        "shop/src/main.rs",
+        "shop/tests/program.rs",
+    ];
+    assert_eq!(files, expected.map(|name| root.join(name)));
+    let tests = ran(&news);
+    let names: Vec<_> = tests.keys().map(String::as_str).collect();
+    assert_eq!(names, ["greets", "tests::few", "tests::many"]);
+    let (passed, few) = &tests["tests::few"];
+    assert!(*passed && few.contains(&1) && few.contains(&4), "{few:?}");
+    assert!(!few.contains(&2) && !few.contains(&8), "{few:?}");
+    let (passed, many) = &tests["tests::many"];
+    assert!(
+        !passed && many.contains(&2) && !many.contains(&4),
+        "{many:?}"
+    );
+    let (passed, greets) = &tests["greets"];
+    assert!(
+        *passed && greets.contains(&8) && !greets.contains(&1),
+        "{greets:?}"
+    );
+
+    // The tests of another package run the same code.
+    let (ended, news) = covering("till", &going_on);
+    ended.unwrap();
+    let tests = ran(&news);
+    assert_eq!(tests.len(), 1);
+    assert!(tests["sums"].0 && tests["sums"].1.contains(&4), "{tests:?}");
+
+    let stopped = Cancellation::default();
+    stopped.cancel();
+    let (ended, news) = covering("shop", &stopped);
+    assert_eq!(ended.unwrap_err(), "This was stopped");
+    assert!(ran(&news).is_empty());
+
+    let broken = fs::read_to_string(&source)
+        .unwrap()
+        .replace("count * 10", "all * 10");
+    fs::write(&source, broken).unwrap();
+    let error = covering("shop", &going_on).0.unwrap_err();
+    assert!(error.starts_with("The code does not compile: "), "{error}");
+    assert!(error.ends_with("(lib.rs:5)"), "{error}");
 }
 
 /// The real provider, with the test's environment isolation added.

@@ -27,6 +27,19 @@ crate answers the same question, but it needs `guppy` with a package graph of
 its own, and a second graph of the older commit. A walk over the known
 dependencies is enough to leave out the packages that cannot run a change.
 
+## Tests of a line
+
+- **cargo-llvm-cov builds, and LLVM's tools read the coverage of each test.** Both are
+  required for coverage reports already. cargo-llvm-cov can run single tests, but then
+  it starts Cargo and exports a report of the whole workspace for each of them.
+  `cargo-nextest` runs each test in a process of its own as well, but it is one more
+  tool to install and does not keep the profiles apart by test.
+- **Cargo tells through its runner setting how it starts a test program.** Its
+  messages name the programs, but not their folder and environment, such as the
+  variables of build scripts and the paths of shared libraries.
+- **The `ignore` crate finds the sources**, as in other modules, so that files that
+  Git ignores are left out.
+
 ## Terminal in the window
 
 - **`alacritty_terminal` 0.26 for the shell and its screen.** It is Alacritty

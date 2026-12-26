@@ -8,7 +8,7 @@ use std::{
 
 use retrowork_platform::{MAX_GUTTER_SNAPSHOT_MARKS, task::ProcessSpec};
 use retrowork_projects::{
-    CoverageCounts, CoverageFile, CoverageRead, CoverageReport, Project, Request,
+    CoverageCounts, CoverageFile, CoverageRead, CoverageReport, Project, Request, SourceLines,
 };
 use serde::Deserialize;
 
@@ -187,7 +187,21 @@ impl Segment {
     }
 }
 
-fn read(input: impl Read, root: &Path, features: String) -> Result<CoverageReport, String> {
+/// Reads what an export says about lines, which are counted from zero and joined
+/// to runs.
+pub(super) fn lines_run(export: &str) -> Result<Vec<SourceLines>, String> {
+    (parse(export.as_bytes())?.files.into_iter())
+        .map(|file| {
+            let measured = measured_lines(&file.segments, MAX_REPORT_LINES)?;
+            let runs = measured
+                .chunk_by(|above, below| (above.0 + 1, above.1) == *below)
+                .map(|run| (run[0].0 - 1..run[run.len() - 1].0, run[0].1));
+            Ok((file.filename, runs.collect()))
+        })
+        .collect()
+}
+
+fn parse(input: impl Read) -> Result<ExportData, String> {
     let export: Export = serde_json::from_reader(input)
         .map_err(|error| format!("Cannot read coverage JSON: {error}"))?;
     let supported_version =
@@ -205,6 +219,11 @@ fn read(input: impl Read, root: &Path, features: String) -> Result<CoverageRepor
     if data.files.len() > MAX_FILES {
         return Err("Coverage report exceeds 10,000 files".into());
     }
+    Ok(data)
+}
+
+fn read(input: impl Read, root: &Path, features: String) -> Result<CoverageReport, String> {
+    let data = parse(input)?;
     let mut files = Vec::with_capacity(data.files.len());
     let mut remaining = MAX_REPORT_LINES;
     for file in data.files {
@@ -289,7 +308,7 @@ mod tests {
     #[test]
     fn coverage_json_distinguishes_counted_regions_and_skipped_lines() {
         let root = Path::new("/example/workspace");
-        let export = br#"{
+        let export = r#"{
             "type":"llvm.coverage.json.export","version":"3.1.0","data":[{"files":[
                 {"filename":"src/lib.rs","summary":{"lines":{"count":7,"covered":4}},"segments":[
                     [2,1,1,true,true,false],
@@ -302,7 +321,7 @@ mod tests {
                 {"filename":"src/unused.rs","summary":{"lines":{"count":0,"covered":0}},"segments":[]}
             ],"totals":{"lines":{"count":8,"covered":5}}}]
         }"#;
-        let report = read(&export[..], root, "defaults".into()).unwrap();
+        let report = read(export.as_bytes(), root, "defaults".into()).unwrap();
         assert_eq!(report.features, "defaults");
         assert_eq!(report.files[0].path, root.join("src/lib.rs"));
         assert_eq!(
@@ -331,6 +350,10 @@ mod tests {
             ]
         );
         assert!(report.files[1].lines.is_empty());
+        let runs = [(1..3, true), (4..5, false), (5..6, true), (6..8, false)];
+        let lines = lines_run(export).unwrap();
+        assert_eq!(lines[0], ("src/lib.rs".into(), runs.into()));
+        assert_eq!(lines[1], ("src/unused.rs".into(), Vec::new()));
     }
 
     #[test]

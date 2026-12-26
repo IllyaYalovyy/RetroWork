@@ -1,0 +1,23 @@
+[package]
+name = "retrowork-line-tests"
+description = "Bundled RetroWork module: the tests that run the line at the caret."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version = "1.98"
+
+[dependencies]
+retrowork-platform = { workspace = true }
+retrowork-projects = { workspace = true }
+ropey = { workspace = true }
+semver = { workspace = true }
+
+[dev-dependencies]
+retrowork-editor = { workspace = true }
+retrowork-platform = { workspace = true, features = ["test-support"] }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

@@ -14,6 +14,7 @@ members = [
     "plugins/external-sample",
     "plugins/file-finder",
     "plugins/language-server",
+    "plugins/line-tests",
     "plugins/log-stats",
     "plugins/logs",
     "plugins/ninja",
@@ -42,6 +43,7 @@ retrowork-demo = { path = "apps/demo" }
 retrowork-editor = { path = "plugins/editor" }
 retrowork-file-finder = { path = "plugins/file-finder" }
 retrowork-language-server = { path = "plugins/language-server" }
+retrowork-line-tests = { path = "plugins/line-tests" }
 retrowork-log-stats = { path = "plugins/log-stats" }
 retrowork-logs = { path = "plugins/logs" }
 retrowork-ninja = { path = "plugins/ninja" }
