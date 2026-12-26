@@ -1161,8 +1161,9 @@ busy documents reject it. Accepted events run with their document owner's servic
 access. A reload captures the session revision before reading and installs the
 result on the UI thread, including for inactive tabs. The session rejects changed
 paths, newer edits, concurrent saves and read-only replacements. Failed reads keep
-the current text and undo history; a successful read updates the baseline and
-uses the editor library's reset operation to clear obsolete undo history.
+the current text and undo history; a successful read updates the baseline. The
+editor takes the new text as one edit, from the first line that differs to the
+last one, so that the caret, the scroll position and the undo history stay.
 
 ## Source editing
 

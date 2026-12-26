@@ -1834,8 +1834,9 @@ Coverage now includes `retrowork-editor`.
 File → Reload from Disk rereads an editable source using the existing bounded
 file worker. Dirty files require explicit discard consent; clean files reload
 directly. The tab and session identities remain stable. Successful reloads
-replace the saved baseline and reset editor selection, scrolling and undo using
-the component library's existing reset operation. No new dependency was added.
+replace the saved baseline. The new text goes into the editor as one edit that can
+be undone, and the caret and the lines on the screen stay where they are in the
+text. No new dependency was added.
 
 The reusable discard contract now supports provider events as well as closing.
 Its `DiscardRequest` remains bound to one document, revision and single-use
@@ -1849,9 +1850,9 @@ Reload is manual recovery; there is no conflict merge UI. Read-only viewers
 cannot reload manually, and a file becoming read-only is reported without
 replacing the editable buffer.
 
-Manual clarity review covers reuse of the modal, editor reset and file worker,
-single-use consent, provider-owned delivery, retained state on errors and stale
-read rejection. Screenshot review caught a stale cancellation status after a
+Manual clarity review covers reuse of the modal and the file worker, single-use
+consent, provider-owned delivery, retained state on errors and stale read
+rejection. Screenshot review caught a stale cancellation status after a
 successful reload; completion now reports the reloaded path or read error, and
 the integration and headless tests check the success message.
 

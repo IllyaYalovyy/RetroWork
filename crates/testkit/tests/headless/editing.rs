@@ -579,7 +579,7 @@ fn save_as_asks_before_replacing_and_only_its_button_agrees(cx: &mut TestAppCont
 }
 
 #[gpui::test]
-fn reload_uses_discard_controls_and_resets_the_editor_only_after_success(cx: &mut TestAppContext) {
+fn a_text_from_disk_replaces_the_shown_one_in_its_place(cx: &mut TestAppContext) {
     cx.background_executor.allow_parking();
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("source.rs");
@@ -612,19 +612,39 @@ fn reload_uses_discard_controls_and_resets_the_editor_only_after_success(cx: &mu
     ui.expect_text_contains("status.message", "Reloaded")
         .unwrap();
     ui.expect_selected(&tab, true).unwrap();
+    // What was discarded by mistake comes back.
     ui.click("doc.source").unwrap();
     ui.press("ctrl-z").unwrap();
+    ui.expect_text("doc.source", "mine").unwrap();
+    ui.expect_text("doc.save-state", "Modified").unwrap();
+    ui.press("ctrl-y").unwrap();
     ui.expect_text("doc.source", "external").unwrap();
+    ui.expect_text("doc.save-state", "Saved").unwrap();
     fs::remove_file(&path).unwrap();
     ui.click("menu.file").unwrap();
     ui.click("menu.file.reload").unwrap();
     ui.expect_text_contains("doc.save-state", "Cannot reload")
         .unwrap();
     ui.expect_text("doc.source", "external").unwrap();
-    fs::write(&path, "recovered").unwrap();
+
+    // The caret and the lines on the screen stay where they are in the text when
+    // a tool writes the file.
+    let lines = |first: usize| -> String {
+        let lines = (first..200).map(|line| format!("line {line}\n"));
+        lines.collect()
+    };
+    fs::write(&path, lines(20)).unwrap();
     ui.click("menu.file").unwrap();
     ui.click("menu.file.reload").unwrap();
-    ui.expect_text("doc.source", "recovered").unwrap();
+    ui.expect_text("doc.source", "line 20").unwrap();
+    ui.click("doc.source").unwrap();
+    ui.press("ctrl-end").unwrap();
+    ui.press_repeatedly("up", 50).unwrap();
+    ui.expect_text("doc.source", "line 150").unwrap();
+    ui.expect_text("status.position", "Ln 131, Col 1").unwrap();
+    fs::write(&path, lines(0)).unwrap();
+    ui.expect_text("status.position", "Ln 151, Col 1").unwrap();
+    ui.expect_text("doc.source", "line 150").unwrap();
     ui.expect_text("doc.save-state", "Saved").unwrap();
 }
 

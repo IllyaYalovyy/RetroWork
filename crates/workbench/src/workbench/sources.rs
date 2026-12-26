@@ -480,15 +480,19 @@ impl Workbench {
             editor.brackets.cursor = None;
         }
         if !Arc::ptr_eq(&editor.text, &model.text) {
-            editor.input.update(cx, |input, cx| {
-                let text = model.editing.as_ref().map_or_else(
-                    || model.text.to_string(),
-                    |session| session.text().to_string(),
-                );
-                input.set_value(text, window, cx);
-            });
+            let text = (model.editing.as_ref())
+                .map_or_else(|| Rope::from(&*model.text), |session| session.text());
+            if editor.input.read(cx).text().len() == 0 {
+                (editor.input).update(cx, |input, cx| {
+                    input.set_value(text.to_string(), window, cx)
+                });
+                editor.brackets.cursor = None;
+            } else if live {
+                // The file changed on disk. An undo brings the last text back, and
+                // the mirror follows this edit.
+                editor.show_text(&text, None, None, window, cx);
+            }
             editor.text = model.text.clone();
-            editor.brackets.cursor = None;
             editor.reveal = None;
             editor.replacements = model.editing.as_ref().map_or(0, |s| s.replacements());
         }

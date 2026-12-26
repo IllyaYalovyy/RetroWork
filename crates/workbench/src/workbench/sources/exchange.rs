@@ -160,29 +160,41 @@ impl SourceEditor {
             return;
         }
         self.replacements = count;
-        self.brackets.cursor = None;
-        let text = session.text();
         let cursor = session.replacement_cursor().map(editor_position);
         let selected = session.replacement_selection();
+        self.show_text(&session.text(), cursor, selected, window, cx);
+        if take_keyboard {
+            (self.input).update(cx, |input, cx| input.focus(window, cx));
+        }
+    }
+
+    /// Makes `text` that of the editor. The caret goes to `cursor`, or else stays
+    /// where it is in the text, unless `selected` is to be selected.
+    pub(super) fn show_text(
+        &mut self,
+        text: &Rope,
+        cursor: Option<Position>,
+        selected: Option<Range<usize>>,
+        window: &mut Window,
+        cx: &mut Context<Workbench>,
+    ) {
+        self.brackets.cursor = None;
         let state = self.input.read(cx);
-        let changes = differing_lines(state, &text);
-        let colors = self.semantic.after(&changes, state.text(), &text, cx);
+        let changes = differing_lines(state, text);
+        let colors = self.semantic.after(&changes, state.text(), text, cx);
         // A review scrolls the editors that it shows.
         let screen = (self.place.review.is_none()).then(|| Screen::of(self.input.read(cx)));
         let read_only = self.read_only;
         self.input.update(cx, |input, cx| {
             // The session also takes back an edit it had to refuse.
             input.set_readonly(false, cx);
-            exchange_lines(input, &text, &changes, cursor, window, cx);
+            exchange_lines(input, text, &changes, cursor, window, cx);
             if let Some(selected) = selected {
                 input.set_selected_range(selected, cx);
             }
             input.set_readonly(read_only, cx);
             if let Some(screen) = screen {
                 screen.restore(input, &changes, cx);
-            }
-            if take_keyboard {
-                input.focus(window, cx);
             }
         });
         self.semantic.place(colors, cx);

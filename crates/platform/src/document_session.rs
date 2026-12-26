@@ -282,7 +282,7 @@ struct State {
     revision: u64,
     /// Identifies replacements the editor has yet to apply.
     replacements: u64,
-    /// The text of the latest replacement until the next edit or reload: the
+    /// The text of the latest replacement or reload until the next edit: the
     /// editor reports it back as an edit, which is not one.
     echo: Option<Rope>,
     /// Where the latest replacement asked for the cursor to go, if it did.
@@ -683,9 +683,9 @@ impl DocumentSession {
             .checked_add(1)
             .expect("document revision exhausted");
         state.reload_text(text.clone());
+        state.echo = Some(text.clone());
         state.saved = text;
         state.selection = None;
-        state.echo = None;
         state.file_identity = file.file_identity();
         state.file = Some(file);
         state.error = None;
@@ -729,8 +729,8 @@ impl DocumentSession {
     }
 
     /// Accepts the editor's exact post-edit snapshot, including undo and redo.
-    /// The editor's report of the text that a [`Self::replace`] just put in
-    /// is not another edit and changes nothing.
+    /// The editor's report of the text that a [`Self::replace`] or a
+    /// [`Self::reload`] just put in is not another edit and changes nothing.
     pub fn edit(&self, text: Rope) {
         self.edit_text(text, &[]);
     }
