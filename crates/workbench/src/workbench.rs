@@ -207,6 +207,7 @@ pub struct Workbench {
     /// Inputs of docked views, including filters created on first focus.
     view_inputs: BTreeMap<ViewId, Entity<InputState>>,
     submitted_inputs: BTreeMap<ViewId, view_input::ViewInput>,
+    forms: render::Forms,
     component_tables: HashMap<String, render::ComponentTable>,
     _subscriptions: Vec<Subscription>,
     _pump: Task<()>,
@@ -438,6 +439,7 @@ impl Workbench {
             passing: None,
             view_inputs: BTreeMap::new(),
             submitted_inputs: BTreeMap::new(),
+            forms: render::Forms::default(),
             component_tables: HashMap::new(),
             _subscriptions: subscriptions,
             _pump: pump,
@@ -526,8 +528,9 @@ impl Workbench {
         self.shutdown.is_some() && !self.dialog_open && command.as_str() == COMMAND_EXIT
     }
 
-    /// Routes view input to its provider and refreshes the window. Returns
-    /// whether the provider accepted the event.
+    /// Routes view input to its provider and refreshes the window. What the user
+    /// typed into a form of the view goes first. Returns whether the provider
+    /// accepted the event.
     pub fn view_event(
         &mut self,
         target: &ViewTarget,
@@ -535,7 +538,7 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.shutdown.is_some() {
+        if self.shutdown.is_some() || !self.send_texts(target, window, cx) {
             return false;
         }
         let accepted = self.platform.view_event(target, event).is_ok();
@@ -778,6 +781,9 @@ impl Workbench {
     pub(crate) fn after_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.apply_theme(Some(window), cx);
         self.keymap.reload(&self.platform, cx);
+        if let Some((view, field)) = self.platform.shell_mut().take_field_request() {
+            self.enter_form_field(view, field, window, cx);
+        }
         if self.dialog_open {
             // A module can close its dialog at any time, for example when a
             // worker has finished.

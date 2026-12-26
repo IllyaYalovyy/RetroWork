@@ -12,9 +12,9 @@ use std::{
 
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandError, CommandId, Dependency, DesktopRequest,
-    DocumentKind, MenuContext, Module, ModuleManifest, Platform, RowKind, SourceModel, TableModel,
-    TextLine, TextLog, TextModel, TextPoint, Tone, TreeModel, ViewContent, ViewEvent, ViewId,
-    ViewLocation, ViewTarget, document_session, nodes_to,
+    DocumentKind, FieldInput, FieldValue, FormModel, MenuContext, Module, ModuleManifest, Platform,
+    RowKind, SourceModel, TableModel, TextLine, TextLog, TextModel, TextPoint, Tone, TreeModel,
+    ViewContent, ViewEvent, ViewId, ViewLocation, ViewTarget, document_session, nodes_to,
     review::{ReviewFile, Without},
     task::{Captured, OutputLine, ProcessSpec},
 };
@@ -132,6 +132,7 @@ impl ProjectProvider for FakeProvider {
             key: key.into(),
             label: key.to_uppercase(),
             kind,
+            hint: String::new(),
         };
         let speeds = serde_json::from_value(facts["speeds"].clone()).unwrap();
         vec![
@@ -3191,31 +3192,71 @@ fn dialog(platform: &mut Platform, event: ViewEvent) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
-fn activate(platform: &mut Platform, item: &str) -> Result<(), String> {
-    dialog(platform, ViewEvent::TreeActivate(item.into()))
+/// Selects a row of the configurations dialog and presses a button.
+fn press(platform: &mut Platform, row: &str, action: &str) -> Result<(), String> {
+    dialog(platform, ViewEvent::TreeSelect(row.into()))?;
+    let (action, text) = (action.into(), String::new());
+    dialog(platform, ViewEvent::InputAction { action, text })
+}
+
+/// Creates a configuration with the button `action` and names it.
+fn create(platform: &mut Platform, action: &str, name: &str) {
+    press(platform, "runs", action).unwrap();
+    let name = FieldInput::Text(name.into());
+    dialog(platform, ViewEvent::FieldChanged("name".into(), name)).unwrap();
+}
+
+/// The row and the field of `item`, such as `b/FAST/set/speed`.
+fn row_and_field(item: &str) -> (&str, &str) {
+    let (end, _) = item.match_indices('/').nth(1).unwrap();
+    (&item[..end], &item[end + 1..])
+}
+
+fn change(platform: &mut Platform, item: &str, input: FieldInput) -> Result<(), String> {
+    let (row, field) = row_and_field(item);
+    dialog(platform, ViewEvent::TreeSelect(row.into()))?;
+    dialog(platform, ViewEvent::FieldChanged(field.into(), input))
 }
 
 fn type_into(platform: &mut Platform, item: &str, text: &str) -> Result<(), String> {
-    dialog(platform, ViewEvent::TreeSelect(item.into()))?;
-    dialog(platform, ViewEvent::InputSubmitted(text.into()))
+    change(platform, item, FieldInput::Text(text.into()))
 }
 
-/// Every label of the configurations dialog, depth first.
-fn dialog_labels(platform: &Platform) -> Vec<String> {
-    fn walk(nodes: &[retrowork_platform::TreeNode], out: &mut Vec<String>) {
-        for node in nodes {
-            out.push(node.label.clone());
-            walk(&node.children, out);
-        }
-    }
-    let Some(ViewContent::Tree(tree)) =
-        platform.view_content(&ViewId::literal(VIEW_CONFIGURATIONS))
-    else {
-        panic!("the dialog is not a tree");
+fn choose(platform: &mut Platform, item: &str, option: usize) -> Result<(), String> {
+    change(platform, item, FieldInput::Option(option))
+}
+
+fn switch(platform: &mut Platform, item: &str, on: bool) {
+    change(platform, item, FieldInput::Switch(on)).unwrap();
+}
+
+/// The rows of the configurations dialog and the form beside them.
+fn configurations(platform: &Platform) -> (Vec<String>, FormModel) {
+    let content = platform.view_content(&ViewId::literal(VIEW_CONFIGURATIONS));
+    let Some(ViewContent::TreeForm(tree, form)) = content else {
+        panic!("the dialog has no form");
     };
-    let mut out = Vec::new();
-    walk(&tree.roots, &mut out);
-    out
+    let rows = tree.visible().into_iter();
+    (rows.map(|(_, row)| row.display_label()).collect(), form)
+}
+
+/// The value that the dialog shows for `item`.
+fn value(platform: &mut Platform, item: &str) -> FieldValue {
+    let (row, field) = row_and_field(item);
+    dialog(platform, ViewEvent::TreeSelect(row.into())).unwrap();
+    let sections = configurations(platform).1.sections.into_iter();
+    (sections.flat_map(|section| section.fields))
+        .find(|shown| shown.id == field)
+        .unwrap_or_else(|| panic!("no field {item}"))
+        .value
+}
+
+/// The text that the dialog shows for `item`.
+fn text(platform: &mut Platform, item: &str) -> String {
+    match value(platform, item) {
+        FieldValue::Text { text, .. } => text,
+        other => panic!("{item} is no text: {other:?}"),
+    }
 }
 
 fn shared_file(directory: &Path) -> String {
@@ -3326,22 +3367,54 @@ fn the_dialog_creates_duplicates_renames_edits_and_deletes_configurations() {
         platform.shell().active_view(ViewLocation::Dialog),
         Some(&ViewId::literal(VIEW_CONFIGURATIONS))
     );
-    let shown = dialog_labels(&platform);
-    for label in [
-        "[shared] values are stored in .retrowork/project.toml; [this machine] values and the active choices only on this computer.",
-        "FAST (active)",
-        "SPEED: fast  [shared]",
-        "(x) fast",
-        "( ) slow",
-        "TAGS: (none)  [shared]",
-        "[ ] VERBOSE  [shared]",
-        "LABEL: (none)  [shared]",
-        "FLAGS: (none)  [shared]",
-        "Environment: (none)  [shared]",
-        "Environment on this machine: (none)  [this machine]",
-    ] {
-        assert!(shown.contains(&label.to_owned()), "{label}: {shown:#?}");
-    }
+    let (rows, form) = configurations(&platform);
+    assert_eq!(
+        rows,
+        [
+            "Build Configurations",
+            "FAST [active]",
+            "SLOW",
+            "Run Configurations",
+            "Selected Target [active]",
+        ]
+    );
+    // What Run starts now is shown first.
+    assert_eq!(form.title, "Selected Target");
+    dialog(&mut platform, ViewEvent::TreeSelect("b/FAST".into())).unwrap();
+    let form = configurations(&platform).1;
+    assert_eq!(form.title, "FAST");
+    let fields: Vec<_> = (form.sections.iter())
+        .map(|section| {
+            let labels = section.fields.iter().map(|field| field.label.as_str());
+            (section.title.as_deref(), labels.collect::<Vec<_>>())
+        })
+        .collect();
+    let shared = [
+        "Name",
+        "SPEED",
+        "TAGS",
+        "VERBOSE",
+        "LABEL",
+        "FLAGS",
+        "Environment",
+    ];
+    assert_eq!(
+        fields,
+        [
+            (None, shared.to_vec()),
+            (Some("Only on This Computer"), vec!["Environment"]),
+        ]
+    );
+    let speed = FieldValue::OneOf {
+        options: vec!["fast".into(), "slow".into()],
+        chosen: Some(0),
+        otherwise: "fast".into(),
+    };
+    assert_eq!(value(&mut platform, "b/FAST/set/speed"), speed);
+    assert_eq!(
+        value(&mut platform, "b/FAST/set/verbose"),
+        FieldValue::Switch(false)
+    );
     // A comment in the shared file survives every write.
     let config = shared_file(directory.path());
     fs::write(
@@ -3350,21 +3423,28 @@ fn the_dialog_creates_duplicates_renames_edits_and_deletes_configurations() {
     )
     .unwrap();
 
-    activate(&mut platform, "b-new").unwrap();
+    press(&mut platform, "builds", "new-build").unwrap();
     assert_eq!(
         platform.shell().status(),
         "Created configuration New configuration"
     );
+    // The new configuration is shown, and its name asks for the keyboard.
+    assert_eq!(configurations(&platform).1.title, "New configuration");
+    assert_eq!(
+        platform.shell_mut().take_field_request(),
+        Some((ViewId::literal(VIEW_CONFIGURATIONS), "name".to_owned()))
+    );
     type_into(&mut platform, "b/New configuration/name", "Quick").unwrap();
-    activate(&mut platform, "b/Quick/set/speed/1").unwrap();
-    for tag in ["0", "1", "0"] {
-        activate(&mut platform, &format!("b/Quick/set/tags/{tag}")).unwrap();
+    assert_eq!(configurations(&platform).1.title, "Quick");
+    choose(&mut platform, "b/Quick/set/speed", 1).unwrap();
+    for tag in [0, 1, 0] {
+        choose(&mut platform, "b/Quick/set/tags", tag).unwrap();
     }
-    activate(&mut platform, "b/Quick/set/verbose").unwrap();
+    switch(&mut platform, "b/Quick/set/verbose", true);
     type_into(&mut platform, "b/Quick/set/label", "nightly").unwrap();
     type_into(&mut platform, "b/Quick/set/flags", "--a 'b c'").unwrap();
-    type_into(&mut platform, "b/Quick/env", "A=1 B='two words'").unwrap();
-    type_into(&mut platform, "b/Quick/local-env", "SECRET=hidden").unwrap();
+    type_into(&mut platform, "b/Quick/environment", "A=1 B='two words'").unwrap();
+    type_into(&mut platform, "b/Quick/local-environment", "SECRET=hidden").unwrap();
     let config = shared_file(directory.path());
     assert!(config.starts_with("# Shared with the team.\n"), "{config}");
     for part in [
@@ -3380,28 +3460,29 @@ fn the_dialog_creates_duplicates_renames_edits_and_deletes_configurations() {
         assert!(config.contains(part), "{part}: {config}");
     }
     assert!(!config.contains("hidden"), "{config}");
-    let shown = dialog_labels(&platform);
-    for label in [
-        "Environment on this machine: SECRET (values hidden)  [this machine]",
-        "TAGS: b  [shared]",
-        "[x] VERBOSE  [shared]",
-        "FLAGS: --a 'b c'  [shared]",
-    ] {
-        assert!(shown.contains(&label.to_owned()), "{label}: {shown:#?}");
-    }
+    // The values of this computer are covered.
+    assert!(matches!(
+        value(&mut platform, "b/Quick/local-environment"),
+        FieldValue::Text { text, secret: true, .. } if text == "SECRET=hidden"
+    ));
+    assert_eq!(
+        value(&mut platform, "b/Quick/set/tags"),
+        FieldValue::AnyOf(vec![("a".into(), false), ("b".into(), true)])
+    );
+    assert_eq!(text(&mut platform, "b/Quick/set/flags"), "--a 'b c'");
     // Values go back to their defaults.
-    activate(&mut platform, "b/Quick/set/verbose").unwrap();
-    activate(&mut platform, "b/Quick/set/tags/1").unwrap();
+    switch(&mut platform, "b/Quick/set/verbose", false);
+    choose(&mut platform, "b/Quick/set/tags", 1).unwrap();
     type_into(&mut platform, "b/Quick/set/label", "").unwrap();
     type_into(&mut platform, "b/Quick/set/flags", "").unwrap();
-    type_into(&mut platform, "b/Quick/local-env", "").unwrap();
+    type_into(&mut platform, "b/Quick/local-environment", "").unwrap();
     let config = shared_file(directory.path());
     for part in ["verbose", "tags", "label", "flags"] {
         assert!(!config.contains(part), "{part}: {config}");
     }
 
     // The active configuration is chosen, duplicated and protected.
-    activate(&mut platform, "b/Quick/use").unwrap();
+    press(&mut platform, "b/Quick", "use").unwrap();
     assert_eq!(
         workspace(&platform).build_configuration().unwrap().name,
         "Quick"
@@ -3411,22 +3492,18 @@ fn the_dialog_creates_duplicates_renames_edits_and_deletes_configurations() {
         workspace(&platform).build_configuration().unwrap().name,
         "Fast lane"
     );
-    activate(&mut platform, "b/Fast lane/duplicate").unwrap();
+    press(&mut platform, "b/Fast lane", "duplicate").unwrap();
     assert_eq!(
         platform.shell().status(),
         "Duplicated Fast lane as Fast lane copy"
     );
-    activate(&mut platform, "b/Fast lane copy/delete").unwrap();
+    press(&mut platform, "b/Fast lane copy", "delete").unwrap();
     for (item, error) in [
-        (
-            "b/FAST/name",
-            "type the new value in the field above and press Enter",
-        ),
-        ("b/GONE/use", "the configuration no longer exists"),
-        ("b/FAST/set/speed/9", "the choice no longer exists"),
+        ("b/FAST/set/speed", "the choice no longer exists"),
         ("b/FAST/set/missing", "the setting no longer exists"),
+        ("b/FAST/set/label", "this value cannot be changed so"),
     ] {
-        assert_eq!(activate(&mut platform, item).unwrap_err(), error, "{item}");
+        assert_eq!(choose(&mut platform, item, 9).unwrap_err(), error, "{item}");
     }
     for (item, text, error) in [
         (
@@ -3439,18 +3516,20 @@ fn the_dialog_creates_duplicates_renames_edits_and_deletes_configurations() {
             "a name that is much longer than sixty-four characters is refused here",
             "a name needs 1–64 printable characters without surrounding spaces",
         ),
-        ("b/FAST/env", "novalue", "`novalue` is not NAME=value"),
-        ("b/FAST/env", "'open", "the text has an unclosed quote"),
-        ("b/FAST/set/speed", "slow", "activate the item to change it"),
         (
-            "b/FAST/set/flags",
+            "b/FAST/environment",
+            "novalue",
+            "`novalue` is not NAME=value",
+        ),
+        (
+            "b/FAST/environment",
             "'open",
             "the text has an unclosed quote",
         ),
         (
-            "storage",
-            "x",
-            "select a name, text value or New item, then type",
+            "b/FAST/set/flags",
+            "'open",
+            "the text has an unclosed quote",
         ),
     ] {
         assert_eq!(
@@ -3461,18 +3540,36 @@ fn the_dialog_creates_duplicates_renames_edits_and_deletes_configurations() {
     }
     // Provider checks refuse invalid settings with the configuration's name.
     let config = shared_file(directory.path());
-    activate(&mut platform, "b/SLOW/delete").unwrap();
-    activate(&mut platform, "b/Fast lane/delete").unwrap();
+    press(&mut platform, "b/SLOW", "delete").unwrap();
+    press(&mut platform, "b/Fast lane", "delete").unwrap();
     assert_eq!(
-        activate(&mut platform, "b/FAST/delete").unwrap_err(),
+        press(&mut platform, "b/FAST", "delete").unwrap_err(),
         "the last build configuration cannot be deleted"
     );
     assert_ne!(shared_file(directory.path()), config);
     // Folders fold; other events change nothing.
     dialog(&mut platform, ViewEvent::TreeToggle("builds".into())).unwrap();
-    assert!(!dialog_labels(&platform).is_empty());
+    let (rows, form) = configurations(&platform);
+    assert_eq!(
+        rows,
+        [
+            "Build Configurations",
+            "Run Configurations",
+            "Selected Target [active]"
+        ]
+    );
+    assert_eq!(form.title, "Build Configurations");
+    assert_eq!(
+        dialog(
+            &mut platform,
+            ViewEvent::FieldChanged("name".into(), FieldInput::Text("x".into()))
+        )
+        .unwrap_err(),
+        "select a configuration first"
+    );
+    dialog(&mut platform, ViewEvent::TreeToggle("builds".into())).unwrap();
+    assert_eq!(configurations(&platform).0.len(), 4);
     dialog(&mut platform, ViewEvent::RowSelect(0)).unwrap();
-    activate(&mut platform, "storage").unwrap();
     platform.close_dialog();
     assert_eq!(platform.shell().active_view(ViewLocation::Dialog), None);
 }
@@ -3509,16 +3606,14 @@ fn run_configurations_launch_their_target_with_arguments_directory_and_environme
             target: "bin:tool".into(),
         })
         .unwrap();
-    activate(&mut platform, "r-new").unwrap();
+    press(&mut platform, "runs", "new-run").unwrap();
     type_into(&mut platform, "r/tool/arguments", "--x 'y z'").unwrap();
-    settle(&mut platform, "the arguments are saved", |platform| {
-        platform.shell().status() == "tool: arguments changed"
-    });
+    assert_eq!(platform.shell().status(), "tool: arguments changed");
     type_into(&mut platform, "r/tool/directory", "work").unwrap();
-    type_into(&mut platform, "r/tool/env", "A=1").unwrap();
-    type_into(&mut platform, "r/tool/local-env", "SECRET=s3").unwrap();
-    activate(&mut platform, "r/tool/build/1").unwrap();
-    activate(&mut platform, "r/tool/use").unwrap();
+    type_into(&mut platform, "r/tool/environment", "A=1").unwrap();
+    type_into(&mut platform, "r/tool/local-environment", "SECRET=s3").unwrap();
+    choose(&mut platform, "r/tool/build", 2).unwrap();
+    press(&mut platform, "r/tool", "use").unwrap();
     assert_eq!(
         choices(&platform, COMMAND_SELECT_RUN),
         [
@@ -3546,7 +3641,7 @@ fn run_configurations_launch_their_target_with_arguments_directory_and_environme
         ]
     );
     // To type into the program, it has to run in a terminal.
-    activate(&mut platform, "r/tool/terminal").unwrap();
+    switch(&mut platform, "r/tool/terminal", true);
     assert_eq!(
         descriptions(&platform)[1],
         "Run tool: bin tool (demo) with SLOW in the terminal"
@@ -3556,7 +3651,7 @@ fn run_configurations_launch_their_target_with_arguments_directory_and_environme
         execute(&mut platform, COMMAND_RUN).unwrap_err().to_string(),
         "this window has no terminal"
     );
-    activate(&mut platform, "r/tool/terminal").unwrap();
+    switch(&mut platform, "r/tool/terminal", false);
     let config = shared_file(directory.path());
     assert!(!config.contains("terminal"), "{config}");
     for part in [
@@ -3592,7 +3687,7 @@ fn run_configurations_launch_their_target_with_arguments_directory_and_environme
     );
     assert_eq!(
         type_into(&mut platform, "r/tool/local-directory", "relative").unwrap_err(),
-        "a working directory on this machine must be an absolute path"
+        "this has to be an absolute path"
     );
     type_into(&mut platform, "r/tool/local-directory", "").unwrap();
     fs::remove_dir(directory.path().join("work")).unwrap();
@@ -3612,9 +3707,9 @@ fn run_configurations_launch_their_target_with_arguments_directory_and_environme
     type_into(&mut platform, "r/tool/directory", "").unwrap();
 
     // A run configuration of a test runs it as a test, with its arguments.
-    activate(&mut platform, "r/tool/target/1").unwrap();
+    choose(&mut platform, "r/tool/target", 1).unwrap();
     type_into(&mut platform, "r/tool/name", "checks").unwrap();
-    activate(&mut platform, "r/checks/build/active").unwrap();
+    choose(&mut platform, "r/checks/build", 0).unwrap();
     execute(&mut platform, COMMAND_RUN).unwrap();
     finish(&mut platform);
     assert_eq!(
@@ -3632,9 +3727,9 @@ fn run_configurations_launch_their_target_with_arguments_directory_and_environme
     assert_eq!(lines(&platform)[1], command_line);
 
     // Duplicates and deletion; the default runs the selected target again.
-    activate(&mut platform, "r/checks/duplicate").unwrap();
-    activate(&mut platform, "r/checks copy/delete").unwrap();
-    activate(&mut platform, "r-default").unwrap();
+    press(&mut platform, "r/checks", "duplicate").unwrap();
+    press(&mut platform, "r/checks copy", "delete").unwrap();
+    press(&mut platform, "selected-target", "use").unwrap();
     assert_eq!(
         platform.shell().status(),
         "Run configuration follows the selection: core (demo)"
@@ -3646,28 +3741,25 @@ fn run_configurations_launch_their_target_with_arguments_directory_and_environme
     finish(&mut platform);
     assert_eq!(lines(&platform)[1], "> /bin/sh run.sh unit-core");
     for (item, error) in [
-        ("r/checks/target/9", "the target no longer exists"),
-        (
-            "r/checks/build/9",
-            "the build configuration no longer exists",
-        ),
+        ("r/checks/target", "the target no longer exists"),
+        ("r/checks/build", "the build configuration no longer exists"),
     ] {
-        assert_eq!(activate(&mut platform, item).unwrap_err(), error, "{item}");
+        assert_eq!(choose(&mut platform, item, 9).unwrap_err(), error, "{item}");
     }
-    activate(&mut platform, "r/checks/build/1").unwrap();
+    choose(&mut platform, "r/checks/build", 2).unwrap();
     assert_eq!(
-        activate(&mut platform, "b/SLOW/delete").unwrap_err(),
+        press(&mut platform, "b/SLOW", "delete").unwrap_err(),
         "run configuration checks uses SLOW"
     );
     type_into(&mut platform, "b/SLOW/name", "Slowest").unwrap();
     assert!(shared_file(directory.path()).contains("build = \"Slowest\""));
+    create(&mut platform, "new-run", "second");
     assert_eq!(
-        type_into(&mut platform, "r/checks/name", "checks").unwrap_err(),
+        type_into(&mut platform, "r/second/name", "checks").unwrap_err(),
         "a run configuration is already named checks"
     );
-    type_into(&mut platform, "r-new", "second").unwrap();
-    activate(&mut platform, "r/second/use").unwrap();
-    activate(&mut platform, "r/second/delete").unwrap();
+    press(&mut platform, "r/second", "use").unwrap();
+    press(&mut platform, "r/second", "delete").unwrap();
     assert_eq!(
         choices(&platform, COMMAND_SELECT_RUN)[0],
         ("Selection: core (demo)".to_owned(), true)
@@ -3675,116 +3767,7 @@ fn run_configurations_launch_their_target_with_arguments_directory_and_environme
 }
 
 #[test]
-fn run_arguments_are_committed_in_order_and_a_failed_save_requires_retry() {
-    let directory = project("echo ok\n");
-    fs::write(directory.path().join("run.sh"), "echo \"$*\"\n").unwrap();
-    let local = tempfile::tempdir().unwrap();
-    let (mut platform, _) = platform_with_local_state(local.path());
-    open(&mut platform, directory.path());
-    workspace(&platform)
-        .set_scope(Scope::Target {
-            unit: "core".into(),
-            target: "bin:tool".into(),
-        })
-        .unwrap();
-    activate(&mut platform, "r-new").unwrap();
-    activate(&mut platform, "r/tool/use").unwrap();
-    let item = "r/tool/arguments";
-    let change = "tool: arguments changed";
-    let mark = platform.shell().trace().last_seq();
-    type_into(&mut platform, item, "first").unwrap();
-    type_into(&mut platform, item, "second").unwrap();
-    let close = command(COMMAND_CLOSE);
-    assert_eq!(
-        platform.command_disabled_reason(&close, None).as_deref(),
-        Some("Saving run arguments…")
-    );
-    assert!(
-        execute(&mut platform, COMMAND_RUN)
-            .unwrap_err()
-            .to_string()
-            .contains("Saving run arguments")
-    );
-    assert!(
-        execute(&mut platform, COMMAND_CLOSE)
-            .unwrap_err()
-            .to_string()
-            .contains("Saving run arguments")
-    );
-    settle(&mut platform, "both edits to commit", |platform| {
-        platform
-            .shell()
-            .trace()
-            .since(mark)
-            .iter()
-            .filter(|event| event.kind == "configuration.changed" && event.detail == change)
-            .count()
-            == 2
-    });
-    let saved = shared_file(directory.path());
-    assert_eq!(platform.command_disabled_reason(&close, None), None);
-    assert!(
-        saved.contains("second") && !saved.contains("first"),
-        "{saved}"
-    );
-
-    let folder = directory.path().join(".retrowork");
-    set_writable(&folder, false);
-    type_into(&mut platform, item, "retry").unwrap();
-    settle(
-        &mut platform,
-        "the failed save to be reported",
-        |platform| {
-            platform
-                .shell()
-                .status()
-                .contains("Could not save arguments")
-        },
-    );
-    set_writable(&folder, true);
-    assert_eq!(shared_file(directory.path()), saved);
-    assert!(
-        dialog_labels(&platform)
-            .iter()
-            .any(|label| label.contains("Could not save arguments"))
-    );
-    assert!(
-        execute(&mut platform, COMMAND_RUN)
-            .unwrap_err()
-            .to_string()
-            .contains("Could not save arguments")
-    );
-    type_into(&mut platform, item, "retry").unwrap();
-    settle(&mut platform, "the retry to commit", |platform| {
-        platform.shell().status() == change
-    });
-    execute(&mut platform, COMMAND_RUN).unwrap();
-    finish(&mut platform);
-    assert!(
-        lines(&platform)
-            .iter()
-            .any(|line| line.ends_with(" retry") && !line.starts_with('>'))
-    );
-    type_into(&mut platform, item, "before-exit").unwrap();
-    type_into(&mut platform, item, "last-edit").unwrap();
-    platform
-        .begin_shutdown()
-        .unwrap()
-        .shutdown(Duration::from_secs(5))
-        .unwrap();
-    drop(platform);
-
-    let (mut platform, _) = platform_with_local_state(local.path());
-    open(&mut platform, directory.path());
-    assert!(
-        dialog_labels(&platform)
-            .iter()
-            .any(|label| label.starts_with("Arguments: last-edit"))
-    );
-}
-
-#[test]
-fn argument_saves_exclude_git_discard_and_projects_rename_until_published() {
+fn configurations_are_not_written_while_git_or_a_rename_has_their_file() {
     use retrowork_projects::{COMMAND_RENAME_FILE, config::CONFIG_PATH};
 
     let directory = project("echo ok\n");
@@ -3793,7 +3776,7 @@ fn argument_saves_exclude_git_discard_and_projects_rename_until_published() {
     map_sources(&root, &[".retrowork"]);
     let mut platform = platform();
     open(&mut platform, &root);
-    type_into(&mut platform, "r-new", "Named").unwrap();
+    create(&mut platform, "new-run", "Named");
     let indexed = shared_file(&root);
     for args in [
         "init -q",
@@ -3879,22 +3862,6 @@ fn argument_saves_exclude_git_discard_and_projects_rename_until_published() {
         }
     };
     let question = ask_discard(&mut platform);
-    type_into(&mut platform, "r/Named/arguments", "new").unwrap();
-    platform.answer_confirmation(&question, true);
-    let status = platform.shell().status();
-    assert!(
-        status.contains("A workspace edit is in progress"),
-        "{status}"
-    );
-    let error = rename(&mut platform).unwrap_err().to_string();
-    assert!(error.contains("The source is busy; try again"), "{error}");
-    assert!(!renamed.exists());
-    settle(&mut platform, "the argument save is delivered", |p| {
-        p.shell().status() == "Named: arguments changed"
-    });
-    assert!(shared_file(&root).contains("arguments = [\"new\"]"));
-
-    let question = ask_discard(&mut platform);
     platform.answer_confirmation(&question, true);
     let error = type_into(&mut platform, "r/Named/arguments", "during-discard").unwrap_err();
     assert!(error.contains("A workspace edit is in progress"), "{error}");
@@ -3911,33 +3878,6 @@ fn argument_saves_exclude_git_discard_and_projects_rename_until_published() {
     });
     assert!(!path.exists());
     assert_eq!(fs::read_to_string(renamed).unwrap(), indexed);
-}
-
-#[test]
-fn quit_reports_a_failed_argument_save_queued_for_the_ui() {
-    let directory = project("echo ok\n");
-    let mut platform = platform();
-    open(&mut platform, directory.path());
-    type_into(&mut platform, "r-new", "Named").unwrap();
-    let saved = shared_file(directory.path());
-    let folder = directory.path().join(".retrowork");
-    set_writable(&folder, false);
-    platform.pump();
-    type_into(&mut platform, "r/Named/arguments", "unsaved").unwrap();
-    assert!(platform.wait(Duration::from_secs(20)));
-    assert!(platform.shell().status().contains("Saving run arguments"));
-    let error = platform
-        .begin_shutdown()
-        .unwrap()
-        .shutdown(Duration::from_secs(5))
-        .unwrap_err();
-    set_writable(&folder, true);
-    assert!(
-        error.contains("Could not save arguments for Named"),
-        "{error}"
-    );
-    assert!(error.contains("cannot write"), "{error}");
-    assert_eq!(shared_file(directory.path()), saved);
 }
 
 /// What Build, Run and Test would start, as their controls describe it.
@@ -3993,8 +3933,8 @@ fn the_run_selector_names_project_and_target_and_marks_what_cannot_run() {
 
     // A run configuration, here named after the project, names itself and its
     // target; Build and Test keep to the selection.
-    type_into(&mut platform, "r-new", "demo").unwrap();
-    activate(&mut platform, "r/demo/use").unwrap();
+    create(&mut platform, "new-run", "demo");
+    press(&mut platform, "r/demo", "use").unwrap();
     assert_eq!(
         run_choices(&platform),
         [
@@ -4013,7 +3953,7 @@ fn the_run_selector_names_project_and_target_and_marks_what_cannot_run() {
             "Test lib core (demo) with FAST"
         ]
     );
-    activate(&mut platform, "r/demo/build/1").unwrap();
+    choose(&mut platform, "r/demo/build", 2).unwrap();
     assert_eq!(
         descriptions(&platform)[1],
         "Run demo: bin tool (demo) with SLOW"
@@ -4040,8 +3980,8 @@ fn run_refuses_a_missing_named_selection_until_the_user_chooses() {
             target: "bin:tool".into(),
         })
         .unwrap();
-    type_into(&mut platform, "r-new", "Named").unwrap();
-    activate(&mut platform, "r/Named/use").unwrap();
+    create(&mut platform, "new-run", "Named");
+    press(&mut platform, "r/Named", "use").unwrap();
     let renamed = shared_file(directory.path()).replace("name = \"Named\"", "name = \"Renamed\"");
     fs::write(directory.path().join(".retrowork/project.toml"), renamed).unwrap();
 
@@ -4057,7 +3997,7 @@ fn run_refuses_a_missing_named_selection_until_the_user_chooses() {
         ("Selection: bin tool (demo)".into(), false)
     );
 
-    activate(&mut platform, "r-default").unwrap();
+    press(&mut platform, "selected-target", "use").unwrap();
     execute(&mut platform, COMMAND_RUN).unwrap();
     finish(&mut platform);
     assert!(task_started_since(&platform, mark));
@@ -4087,9 +4027,12 @@ fn hand_edited_files_with_errors_keep_the_last_valid_configurations() {
         lines(&platform)[..3],
         [problem, "Configuration: FAST", "> /bin/sh build.sh project"]
     );
-    assert!(dialog_labels(&platform).contains(&problem.to_owned()));
     assert_eq!(
-        activate(&mut platform, "b-new").unwrap_err(),
+        configurations(&platform).1.problem.as_deref(),
+        Some(problem)
+    );
+    assert_eq!(
+        press(&mut platform, "builds", "new-build").unwrap_err(),
         format!("Fix the file first. {problem}")
     );
     // Other kinds of mistakes are named too.
@@ -4232,7 +4175,8 @@ fn plain_folders_have_no_configurations() {
             format!("{name} has no build configurations")
         );
     }
-    assert!(dialog_labels(&platform).is_empty());
+    let content = platform.view_content(&ViewId::literal(VIEW_CONFIGURATIONS));
+    assert!(matches!(content, Some(ViewContent::Tree(tree)) if tree.roots.is_empty()));
     assert!(workspace(&platform).build_configuration().is_none());
 }
 
@@ -4269,7 +4213,11 @@ fn a_change_that_cannot_be_stored_leaves_both_files_and_what_is_in_effect() {
     assert_eq!(fs::read(&shared).unwrap(), shared_before);
     assert_eq!(fs::read(&state).unwrap(), state_before);
     assert_eq!(active(&platform), "SLOW");
-    assert!(dialog_labels(&platform).contains(&"SLOW (active)".to_owned()));
+    assert!(
+        configurations(&platform)
+            .0
+            .contains(&"SLOW [active]".to_owned())
+    );
 
     // When the shared file cannot be written, this machine's state is put back.
     let folder = directory.path().join(".retrowork");
@@ -5099,8 +5047,8 @@ fn delayed_save_launches_only_after_the_chosen_revision_reaches_disk() {
         let mut platform = asking_platform();
         open(&mut platform, directory.path());
         let action = if interruption == "arguments" {
-            activate(&mut platform, "r-new").unwrap();
-            activate(&mut platform, "r/tool/use").unwrap();
+            press(&mut platform, "runs", "new-run").unwrap();
+            press(&mut platform, "r/tool", "use").unwrap();
             COMMAND_RUN
         } else {
             COMMAND_BUILD
@@ -5139,9 +5087,6 @@ fn delayed_save_launches_only_after_the_chosen_revision_reaches_disk() {
             }
             "arguments" => {
                 type_into(&mut platform, "r/tool/arguments", "new").unwrap();
-                settle(&mut platform, "the new arguments are saved", |platform| {
-                    platform.shell().status() == "tool: arguments changed"
-                });
             }
             _ => {}
         }

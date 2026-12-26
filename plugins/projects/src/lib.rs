@@ -41,7 +41,6 @@
 //! module, which this module depends on.
 
 mod actions;
-mod argument_save;
 pub mod config;
 mod configuration_view;
 pub mod configurations;
@@ -321,7 +320,6 @@ struct Session {
     chosen_problem: problems::Chosen,
     /// The build and run configurations and the active choices.
     configured: configured::Configured,
-    argument_saves: argument_save::ArgumentSaves,
     /// The last test run.
     tests: Option<testing::TestRun>,
     /// A cursor program result shown in front of the last test run.
@@ -444,7 +442,6 @@ impl Default for Session {
             background_problems: None,
             chosen_problem: problems::Chosen::default(),
             configured: configured::Configured::default(),
-            argument_saves: argument_save::ArgumentSaves::default(),
             tests: None,
             program_result: None,
         }
@@ -484,7 +481,6 @@ pub struct ProjectWorkspace {
     /// Whether the user wants to be asked before a launch saves files.
     ask_before_saving: Setting<bool>,
     preparing: RefCell<Option<launch_save::PendingLaunch>>,
-    argument_writer: RefCell<Option<argument_save::Writer>>,
     terminal_launches: Arc<()>,
     /// Shows programs that run in a terminal, if the window has terminals.
     terminal: RefCell<Option<terminal::StartProgram>>,
@@ -558,7 +554,6 @@ impl ProjectWorkspace {
             }),
             alias_scan: Arc::default(),
             preparing: RefCell::default(),
-            argument_writer: RefCell::default(),
             terminal_launches: Arc::default(),
             terminal: RefCell::default(),
             coverage_editor: RefCell::default(),
@@ -1162,7 +1157,6 @@ impl Module for ProjectsModule {
                 if state.active.current.is_none() {
                     return Err("no project is open".into());
                 }
-                state.active.argument_saves.idle()?;
                 if state.active.task.is_some() {
                     return Err("stop this project's task before closing it".into());
                 }
@@ -1477,14 +1471,14 @@ impl ProjectsModule {
         workspace: &Rc<ProjectWorkspace>,
     ) -> Result<(), ActivationError> {
         use configurations::Kind;
+        let dialog = configuration_view::ConfigurationsView::new(Rc::clone(workspace));
+        let dialog = Rc::new(dialog);
         cx.view(
             ViewId::literal(VIEW_CONFIGURATIONS),
             "Build and Run Configurations",
             ViewLocation::Dialog,
             0,
-            Rc::new(configuration_view::ConfigurationsView::new(Rc::clone(
-                workspace,
-            ))),
+            dialog.clone(),
         )?;
         let selectors = [
             (
@@ -1556,6 +1550,7 @@ impl ProjectsModule {
                 "Edit Configurations…",
                 move |cx| {
                     edited.reload(cx);
+                    dialog.select_active();
                     cx.shell.show_view(ViewId::literal(VIEW_CONFIGURATIONS));
                     Ok(())
                 },
@@ -1603,19 +1598,11 @@ impl ProjectsModule {
 
 impl retrowork_platform::ModuleResource for ProjectWorkspace {
     fn shutdown(&self) {
-        drop(self.begin_shutdown());
-    }
-
-    fn begin_shutdown(&self) -> Option<retrowork_platform::ShutdownWorker> {
         self.preparing.borrow_mut().take();
         let mut state = self.state.borrow_mut();
         state.pending = None;
         state.active = Session::default();
         state.others.clear();
-        self.argument_writer
-            .borrow_mut()
-            .take()
-            .map(argument_save::Writer::finish)
     }
 }
 

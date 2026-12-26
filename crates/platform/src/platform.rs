@@ -892,6 +892,21 @@ impl Platform {
         self.dispatch_view_event(target, |provider, cx| provider.handle(event, cx))
     }
 
+    /// Forwards an event of a form like [`Self::view_event`]. The front end shows
+    /// at the form why the provider refused it, so Output says nothing.
+    pub fn form_event(
+        &mut self,
+        target: &ViewTarget,
+        event: ViewEvent,
+    ) -> Result<(), CommandError> {
+        let result = self.deliver(target, |provider, cx| provider.handle(event, cx));
+        if let Err(error) = &result {
+            (self.shell.trace_mut()).record("form.refused", error.to_string());
+        }
+        self.save_if_changed();
+        result
+    }
+
     /// Delivers a batch of native source edits to the identified document.
     pub fn source_edits(
         &mut self,
@@ -904,6 +919,24 @@ impl Platform {
     }
 
     fn dispatch_view_event(
+        &mut self,
+        target: &ViewTarget,
+        deliver: impl FnOnce(
+            &dyn crate::ViewProvider,
+            &mut CommandContext<'_>,
+        ) -> Result<(), CommandError>,
+    ) -> Result<(), CommandError> {
+        let result = self.deliver(target, deliver);
+        if let Err(error) = &result {
+            self.report_failure("View event failed", error);
+        }
+        self.save_if_changed();
+        result
+    }
+
+    /// Hands an event to the provider of `target` and carries out what that
+    /// asked for.
+    fn deliver(
         &mut self,
         target: &ViewTarget,
         deliver: impl FnOnce(
@@ -925,7 +958,7 @@ impl Platform {
                 .document(*id)
                 .map(|document| (document.owner.clone(), Rc::clone(&document.provider))),
         };
-        let result = match provider {
+        match provider {
             Some((owner, provider)) => deliver(
                 provider.as_ref(),
                 &mut CommandContext {
@@ -938,12 +971,7 @@ impl Platform {
             None => Err(CommandError::Failed(format!(
                 "no such view target: {target:?}"
             ))),
-        };
-        if let Err(error) = &result {
-            self.report_failure("View event failed", error);
         }
-        self.save_if_changed();
-        result
     }
 
     /// Whether active plugins have requested clicks in the source gutter.

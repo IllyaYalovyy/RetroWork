@@ -4,10 +4,23 @@
 use super::*;
 use gpui::component::{Sizable as _, WindowExt as _, button::Button, dialog::DialogFooter};
 
+/// The height of a dialog that does not follow its content.
+const HEIGHT: f32 = 600.;
+
+/// The width of a dialog for `content`, and whether it is as high as that.
+fn dialog_size(content: &ViewContent) -> (f32, bool) {
+    match content {
+        ViewContent::InputForm(..) => (620., true),
+        ViewContent::TreeForm(..) => (920., false),
+        _ => (760., false),
+    }
+}
+
 impl Workbench {
     /// Opens the dialog of `view`, which draws the view's current content on
-    /// every frame. Escape and the Close button close it; Enter only does on
-    /// that button, so it can submit the view's input field.
+    /// every frame. Escape and the Close button close it, unless a form in it
+    /// has a text that the view refuses. Enter only closes it on that button, so
+    /// it can submit the view's input field.
     pub(super) fn show_dialog_view(
         &mut self,
         view: ViewId,
@@ -33,7 +46,7 @@ impl Workbench {
             let prefix = format!("view.{view}");
             let content = owner.update(cx, |this, cx| {
                 let content = this.platform.view_content(&view)?;
-                let compact = matches!(content, ViewContent::InputForm(..));
+                let size = dialog_size(&content);
                 let element = this.render_content(
                     prefix.clone(),
                     ViewTarget::View(view.clone()),
@@ -41,22 +54,38 @@ impl Workbench {
                     window,
                     cx,
                 );
-                Some((element, compact))
+                Some((element, size))
             });
-            let (content, compact) = content.ok().flatten().unzip();
-            let compact = compact.unwrap_or_default();
+            let (content, size) = content.ok().flatten().unzip();
+            let (width, fits_content) = size.unwrap_or((760., false));
             let automation = owner
                 .upgrade()
                 .is_some_and(|this| this.read(cx).automation_enabled);
             let close_id = format!("dialog.{view}.close");
-            let [close, cancel, enter] = [(); 3].map(|()| owner.clone());
+            // Returns whether the dialog closes.
+            let leave = Rc::new({
+                let (owner, view) = (owner.clone(), view.clone());
+                move |window: &mut Window, cx: &mut App| {
+                    let left = owner.update(cx, |this, cx| {
+                        let target = ViewTarget::View(view.clone());
+                        let left = this.send_texts(&target, window, cx);
+                        if left {
+                            this.close_dialog_view(window, cx);
+                        }
+                        left
+                    });
+                    left.unwrap_or(true)
+                }
+            });
+            let [close, cancel, enter] = [(); 3].map(|()| Rc::clone(&leave));
             let button = Button::new(eid(close_id.clone()))
                 .label("Close")
                 .small()
                 .track_focus(&close_button)
                 .on_click(move |_, window, cx| {
-                    window.close_dialog(cx);
-                    let _ = close.update(cx, |this, cx| this.close_dialog_view(window, cx));
+                    if close(window, cx) {
+                        window.close_dialog(cx);
+                    }
                 });
             let footer = DialogFooter::new().child(
                 div()
@@ -68,11 +97,11 @@ impl Workbench {
             dialog
                 .text_size(px(FONT_SIZE))
                 .title(title.clone())
-                .w(px(if compact { 620. } else { 760. }))
+                .w(px(width))
                 .margin_top(px(16.))
                 .child(
                     div()
-                        .when(!compact, |body| body.h(px(600.)))
+                        .when(!fits_content, |body| body.h(px(HEIGHT)))
                         .flex()
                         .flex_col()
                         .children(content),
@@ -83,17 +112,8 @@ impl Workbench {
                 .when(automation, |dialog| {
                     dialog.child(crate::semantics::frame_marker(&frame))
                 })
-                .on_ok(move |_, window, cx| {
-                    let closes = close_button.is_focused(window);
-                    if closes {
-                        let _ = enter.update(cx, |this, cx| this.close_dialog_view(window, cx));
-                    }
-                    closes
-                })
-                .on_cancel(move |_, window, cx| {
-                    let _ = cancel.update(cx, |this, cx| this.close_dialog_view(window, cx));
-                    true
-                })
+                .on_ok(move |_, window, cx| close_button.is_focused(window) && enter(window, cx))
+                .on_cancel(move |_, window, cx| cancel(window, cx))
         });
     }
 
@@ -104,6 +124,10 @@ impl Workbench {
             return;
         }
         self.dialog_view = false;
+        let shell = self.platform.shell();
+        if let Some(view) = shell.active_view(ViewLocation::Dialog).cloned() {
+            self.forget_form(&view);
+        }
         self.platform.close_dialog();
         let owner = cx.weak_entity();
         window.on_next_frame(move |window, cx| {

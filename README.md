@@ -924,14 +924,18 @@ the project has several, and its project, such as `Selection: bin app (app,
 workspace)`, or the project alone when the project itself is selected. A
 choice that Run cannot start, such as a library or a project without a binary,
 is marked with a warning and the reason in the selector, its menu and Run's
-tooltip. Run > Edit Configurations… (`Alt+Shift+F10`), also at the end of both
-lists on the toolbar, opens a dialog that creates, duplicates, renames, edits
-and deletes them: double-click an item to choose or switch it, or select it,
-type into the field above and press Enter. Each value says where it is stored:
-`[shared]` values go to `.retrowork/project.toml`, which can also be edited by
-hand; `[this machine]` values (machine paths and secret environment values)
-and the active choices stay in the application's state folder. Build Output
-shows the configuration and the command line it runs. Names of profiles,
+tooltip.
+
+Run > Edit Configurations… (`Alt+Shift+F10`), also at the end of both lists on
+the toolbar, opens a dialog with the configurations on the left and the values
+of the selected one on the right. A value applies as soon as you choose it; a
+text applies when you press Enter or leave its field, and Escape takes back
+what you typed. A value that cannot be used stays in its field with the reason
+below it. The values go to `.retrowork/project.toml`, which can also be edited
+by hand. Those under *Only on This Computer*, such as machine paths and
+passwords in the environment, stay in the application's state folder, like the
+active choices. Build Output shows the configuration and the command line it
+runs. Names of profiles,
 features and target triples are checked against the workspace manifest, `cargo
 metadata` and `rustc --print target-list`; a hand-edited file with errors is
 reported and the last valid configurations stay in effect. Ninja projects have

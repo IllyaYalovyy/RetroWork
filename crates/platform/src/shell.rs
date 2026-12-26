@@ -518,6 +518,7 @@ pub struct Shell {
     trace: Trace,
     quit_requested: bool,
     focus_request: Option<FocusTarget>,
+    field_request: Option<(ViewId, String)>,
     line_command: Option<LineCommand>,
     review_command: Option<ReviewCommand>,
     /// Documents whose editor has text selected, as the front end reports.
@@ -574,6 +575,7 @@ impl Default for Shell {
             trace: Trace::new(Trace::DEFAULT_CAPACITY),
             quit_requested: false,
             focus_request: None,
+            field_request: None,
             line_command: None,
             review_command: None,
             selections: BTreeSet::new(),
@@ -2200,6 +2202,18 @@ impl Shell {
     /// Returns and clears the pending focus request. Called by the front end.
     pub fn take_focus_request(&mut self) -> Option<FocusTarget> {
         self.focus_request.take()
+    }
+
+    /// Asks the front end to give the keyboard to a text field of the form in
+    /// `view`, with its text selected. Unlike other requests, this one does not
+    /// wait until a dialog closes, because the form may be in it.
+    pub fn request_field(&mut self, view: ViewId, field: impl Into<String>) {
+        self.field_request = Some((view, field.into()));
+    }
+
+    /// Returns and clears the request for a field. Called by the front end.
+    pub fn take_field_request(&mut self) -> Option<(ViewId, String)> {
+        self.field_request.take()
     }
 
     /// Asks the front end to carry out `command` on the active source's

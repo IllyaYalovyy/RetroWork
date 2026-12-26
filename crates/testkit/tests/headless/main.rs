@@ -40,6 +40,7 @@ use retrowork_workbench::{Workbench, open_workbench, semantics::UiSnapshot};
 
 mod comments;
 mod editing;
+mod forms;
 mod language;
 mod menus;
 mod output;

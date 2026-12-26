@@ -14,8 +14,8 @@ use std::{
 
 use retrowork_cargo::{CargoModule, CargoProvider};
 use retrowork_platform::{
-    ActivationContext, ActivationError, CommandId, Dependency, Module, ModuleManifest, Platform,
-    TextPoint, ViewContent, ViewEvent, ViewId, ViewTarget,
+    ActivationContext, ActivationError, CommandId, Dependency, FieldInput, FieldValue, Module,
+    ModuleManifest, Platform, TextPoint, ViewContent, ViewEvent, ViewId, ViewTarget,
     task::{Captured, OutputLine, ProcessSpec, capture},
     trial::Trial,
 };
@@ -471,7 +471,7 @@ fn checkout_open_writes_no_metadata_until_a_configuration_is_saved() {
             .any(|line| line.text.contains("no RetroWork configuration"))
     );
     assert!(!metadata.exists());
-    choose(&mut platform, "b-new");
+    create(&mut platform, "new-build", "Third");
     let saved = retrowork_projects::config::ProjectConfig::load(&root).unwrap();
     assert_eq!(saved.provider, "cargo");
     assert_eq!(saved.build.len(), 3);
@@ -1783,31 +1783,39 @@ fn configure(platform: &mut Platform, event: ViewEvent) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
-fn choose(platform: &mut Platform, item: &str) {
-    configure(platform, ViewEvent::TreeActivate(item.into())).unwrap();
+/// Gives a value of a configuration, such as `b/Debug/set/target`, a new one.
+fn change(platform: &mut Platform, item: &str, input: FieldInput) -> Result<(), String> {
+    let (end, _) = item.match_indices('/').nth(1).unwrap();
+    configure(platform, ViewEvent::TreeSelect(item[..end].into()))?;
+    let field = item[end + 1..].into();
+    configure(platform, ViewEvent::FieldChanged(field, input))
+}
+
+fn choose(platform: &mut Platform, item: &str, option: usize) {
+    change(platform, item, FieldInput::Option(option)).unwrap();
 }
 
 fn type_into(platform: &mut Platform, item: &str, text: &str) -> Result<(), String> {
-    configure(platform, ViewEvent::TreeSelect(item.into()))?;
-    configure(platform, ViewEvent::InputSubmitted(text.into()))
+    change(platform, item, FieldInput::Text(text.into()))
 }
 
-/// Pumps the worker's completion before operating on the saved configuration.
-fn save_run_arguments(platform: &mut Platform, name: &str, text: &str) {
-    let mark = platform.shell().trace().last_seq();
-    type_into(platform, &format!("r/{name}/arguments"), text).unwrap();
-    let saved = format!("{name}: arguments changed");
-    settle(
-        platform,
-        "the run arguments to be saved",
-        Duration::from_secs(20),
-        |platform| {
-            platform.shell().trace().since(mark).iter().any(|event| {
-                assert_ne!(event.kind, "configuration.save-failed", "{}", event.detail);
-                event.kind == "configuration.changed" && event.detail == saved
-            })
-        },
-    );
+/// Creates a configuration with a button of the dialog and names it.
+fn create(platform: &mut Platform, action: &str, name: &str) {
+    let (action, text) = (action.into(), String::new());
+    configure(platform, ViewEvent::InputAction { action, text }).unwrap();
+    let name = FieldInput::Text(name.into());
+    configure(platform, ViewEvent::FieldChanged("name".into(), name)).unwrap();
+}
+
+/// The values of configuration `row`, by the names of their fields.
+fn values(platform: &mut Platform, row: &str) -> Vec<(String, FieldValue)> {
+    configure(platform, ViewEvent::TreeSelect(row.into())).unwrap();
+    let content = platform.view_content(&ViewId::literal(VIEW_CONFIGURATIONS));
+    let Some(ViewContent::TreeForm(_, form)) = content else {
+        panic!("the dialog has no form");
+    };
+    let fields = (form.sections.into_iter()).flat_map(|section| section.fields);
+    fields.map(|field| (field.label, field.value)).collect()
 }
 
 fn select_configuration(platform: &mut Platform, command: &str, name: serde_json::Value) {
@@ -1832,26 +1840,36 @@ fn build_configurations_shape_every_cargo_action() {
         .map(|path| (root.join(path), fs::read(root.join(path)).unwrap()))
         .to_vec();
     let mut platform = opened(&root);
-    let shown = labels(&platform, VIEW_CONFIGURATIONS);
-    for label in [
-        "Debug (active)",
-        "Release",
-        "Profile: dev  [shared]",
-        "(x) dev",
-        "( ) profiling",
-        "Features: (none)  [shared]",
-        "[ ] checks/fixed",
-        "[ ] All features  [shared]",
-        "Target triple: (none)  [shared]",
-        "Environment on this machine: (none)  [this machine]",
-        "(x) Selected target in Projects (default)",
-    ] {
-        assert!(shown.contains(&label.to_owned()), "{label}: {shown:#?}");
-    }
+    let shown = values(&mut platform, "b/Debug");
+    let names: Vec<&str> = shown.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "Name",
+            "Profile",
+            "Features",
+            "All features",
+            "No default features",
+            "Target triple",
+            "Cargo arguments",
+            "Environment",
+            "Environment",
+        ]
+    );
+    let profile = FieldValue::OneOf {
+        options: ["bench", "dev", "profiling", "release", "test"]
+            .map(String::from)
+            .to_vec(),
+        chosen: Some(1),
+        otherwise: "dev".into(),
+    };
+    assert_eq!(shown[1].1, profile);
+    let features = FieldValue::AnyOf(vec![("checks/fixed".into(), false)]);
+    assert_eq!(shown[2].1, features);
 
     // Release with the feature that fixes `checks` makes its tests pass.
     select_configuration(&mut platform, COMMAND_SELECT_BUILD, "Release".into());
-    choose(&mut platform, "b/Release/set/features/0");
+    choose(&mut platform, "b/Release/set/features", 0);
     type_into(&mut platform, "b/Release/set/cargo-arguments", "--offline").unwrap();
     select(&mut platform, "unit:checks");
     let (header, lines) = act(&mut platform, COMMAND_TEST);
@@ -1870,7 +1888,7 @@ fn build_configurations_shape_every_cargo_action() {
     assert!(config.contains("features = [\"checks/fixed\"]"), "{config}");
 
     // A custom profile from the workspace manifest and the host's target triple.
-    choose(&mut platform, "b/Debug/set/profile/2");
+    choose(&mut platform, "b/Debug/set/profile", 2);
     let host = String::from_utf8(
         std::process::Command::new("rustc")
             .args(["--print", "host-tuple"])
@@ -1911,22 +1929,23 @@ fn build_configurations_shape_every_cargo_action() {
     // A run configuration launches its target with arguments, environment
     // and working directory, using the build configuration it pins.
     select(&mut platform, "target:slow:bin:slow");
-    type_into(&mut platform, "r-new", "slow with arguments").unwrap();
-    save_run_arguments(
+    create(&mut platform, "new-run", "slow with arguments");
+    type_into(
         &mut platform,
-        "slow with arguments",
+        "r/slow with arguments/arguments",
         r#"--greeting "two words""#,
-    );
+    )
+    .unwrap();
     type_into(&mut platform, "r/slow with arguments/directory", "slow").unwrap();
     type_into(
         &mut platform,
-        "r/slow with arguments/local-env",
+        "r/slow with arguments/local-environment",
         "SLOW_GREETING=secret",
     )
     .unwrap();
-    choose(&mut platform, "r/slow with arguments/build/1");
+    choose(&mut platform, "r/slow with arguments/build", 2);
     // Cargo refuses features of packages the launched one does not use.
-    choose(&mut platform, "b/Release/set/features/0");
+    choose(&mut platform, "b/Release/set/features", 0);
     select_configuration(
         &mut platform,
         COMMAND_SELECT_RUN,
@@ -2074,7 +2093,7 @@ fn test_results_list_each_test_with_output_place_and_rerun() {
 
     // With the feature that fixes it, the whole package passes.
     select(&mut platform, "unit:checks");
-    choose(&mut platform, "b/Debug/set/features/0");
+    choose(&mut platform, "b/Debug/set/features", 0);
     let results = rerun(&mut platform, COMMAND_TEST);
     assert!(
         results[0].starts_with("Test checks: succeeded; 2 passed, 0 failed, 0 ignored"),
@@ -2416,9 +2435,9 @@ fn a_test_run_configuration_starts_the_tests_in_its_working_directory() {
     // A run configuration of the test with the `data` directory passes. Its
     // runner, set for the host's target triple, takes the place of the
     // workspace's runner for this run instead of conflicting with it.
-    type_into(&mut platform, "r-new", "files in data").unwrap();
+    create(&mut platform, "new-run", "files in data");
     type_into(&mut platform, "r/files in data/directory", "data").unwrap();
-    save_run_arguments(&mut platform, "files in data", "--nocapture");
+    type_into(&mut platform, "r/files in data/arguments", "--nocapture").unwrap();
     select_configuration(&mut platform, COMMAND_SELECT_RUN, "files in data".into());
     // A target chosen only in Cargo's configuration does not move the tests
     // away from the runner: the command names the host's triple.
@@ -3573,7 +3592,7 @@ fn task_started_after(platform: &Platform, mark: u64) -> bool {
 fn refreshed_profile_choices_reject_a_removed_profile_before_build() {
     let (_keep, root) = fixture("workspace");
     let mut platform = opened(&root);
-    choose(&mut platform, "b/Debug/set/profile/2");
+    choose(&mut platform, "b/Debug/set/profile", 2);
     let manifest = root.join("Cargo.toml");
     let original = fs::read_to_string(&manifest).unwrap();
     assert!(original.contains("[profile.profiling]"));
@@ -3596,11 +3615,10 @@ fn refreshed_profile_choices_reject_a_removed_profile_before_build() {
         },
     );
     assert!(!task_started_after(&platform, mark));
-    assert!(
-        labels(&platform, VIEW_CONFIGURATIONS)
-            .iter()
-            .any(|label| label.contains("replacement"))
-    );
+    assert!(matches!(
+        &values(&mut platform, "b/Debug")[1].1,
+        FieldValue::OneOf { options, .. } if options.contains(&"replacement".to_owned())
+    ));
     let repaired = format!("{edited}\n[profile.profiling]\ninherits = \"release\"\n");
     source_session(&mut platform, &manifest).edit(repaired.as_str().into());
     platform

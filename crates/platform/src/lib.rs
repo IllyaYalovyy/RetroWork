@@ -56,6 +56,7 @@ mod diagnostics;
 pub mod document_file;
 pub mod document_session;
 pub mod external;
+mod form;
 pub mod framing;
 pub mod groups;
 mod gutter;
@@ -103,6 +104,7 @@ pub use contribution::{
     MenuContext, MenuItem, MenuSpec, OpenedDocument, SessionState, StatusAction, StatusLabel,
     StatusPart, StatusProgress, ToolbarGroup, ToolbarItem, ViewAction, ViewLocation, ViewSpec,
 };
+pub use form::{FieldInput, FieldValue, FormField, FormModel, FormSection};
 pub use groups::{EditorGroup, EditorGroups, GroupId, SplitAxis};
 pub use gutter::{
     GutterClick, GutterMark, GutterShape, MAX_GUTTER_MARKS, MAX_GUTTER_SNAPSHOT_MARKS,

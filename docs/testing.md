@@ -221,6 +221,10 @@ the headless driver advances its clock by the tooltip delay. Ids:
 | `dock.<bottom\|right>.more`, `….more.<view>`, `….hide` | button that lists every view that can be in the dock, a view in that list, selected while it has a tab there, and the button that hides the dock |
 | `view.<view>.action.<command>`, `….<choice>` | button of a view beside the tabs of its dock, and an item of the list that it opens |
 | `view.<view>.node.<node>` | tree node; value `expanded`, `collapsed` or `leaf` |
+| `view.<view>.field.<field>`, `….problem` | field of a form, valued with its text, choice, or `on` or `off`; a covered text is `hidden`; why its last value was refused |
+| `view.<view>.field.<field>.<n>` | option of such a field: a row of its open list, or a check box |
+| `view.<view>.form.title`, `….form.problem` | what a form is about, and what went wrong with it |
+| `view.<view>.button.<action>` | button beside the title of a form or below a tree |
 | `view.<view>.typed` | what the user typed to find a node, labelled with the number of nodes found |
 | `view.<view>.row.<n>` | table row; value is its cells joined by tabs |
 | `view.<view>.stacked.<n>` | top cell of a row that stacks its cells in a narrow dock |

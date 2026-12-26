@@ -16,6 +16,7 @@ use crate::{
     changes::Staged,
     command::{CommandContext, CommandError},
     document_session::DocumentSession,
+    form::{FieldInput, FormModel},
     id::CommandId,
     shell::Shell,
     text_log::{TextLine, TextLog},
@@ -374,6 +375,9 @@ pub struct TreeModel {
     /// A single-line field above the tree. Pressing Enter in it reports
     /// [`ViewEvent::InputSubmitted`]. Only shown in docked and dialog views.
     pub input: Option<InputModel>,
+    /// Buttons below the tree. They send [`ViewEvent::InputAction`] without a
+    /// text.
+    pub actions: Vec<InputAction>,
 }
 
 /// A text field whose content is submitted with Enter.
@@ -398,7 +402,7 @@ pub struct InputModel {
     pub caption: Option<String>,
 }
 
-/// A named submission button beside a view input.
+/// A button of a view.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InputAction {
     /// Identifies the button in the submitted event.
@@ -774,6 +778,8 @@ pub enum ViewContent {
     EditPreview(Vec<crate::workspace_edit::PreviewFile>),
     /// A tree of folders and leaves.
     Tree(TreeModel),
+    /// Such a tree with a form about its selected node beside it.
+    TreeForm(TreeModel, FormModel),
     /// A table with an optional filter.
     Table(TableModel),
     /// A row-selectable table with component-provided pointer and keyboard navigation.
@@ -797,6 +803,16 @@ pub enum ViewContent {
     Review(Rc<crate::review::ReviewModel>),
     /// A list over the window that is narrowed by typing.
     Chooser(ChooserModel),
+}
+
+impl ViewContent {
+    /// The tree in the content, if there is one.
+    pub fn into_tree(self) -> Option<TreeModel> {
+        match self {
+            Self::Tree(tree) | Self::TreeForm(tree, _) => Some(tree),
+            _ => None,
+        }
+    }
 }
 
 /// One name or change offered at the caret.
@@ -939,11 +955,13 @@ pub enum ViewEvent {
     InputSubmitted(String),
     /// The draft changed in an input that offers submission buttons.
     InputEdited(String),
-    /// A button beside the view input was pressed with the current draft.
+    /// The user gave the field of a form with this id a new value.
+    FieldChanged(String, FieldInput),
+    /// A button of the view was pressed.
     InputAction {
         /// Id of the button that was pressed.
         action: String,
-        /// The draft at that moment.
+        /// The text in the input beside the button, if there is one.
         text: String,
     },
 }

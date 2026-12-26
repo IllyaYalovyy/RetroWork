@@ -72,18 +72,19 @@ pub struct RunConfiguration {
     pub terminal: bool,
 }
 
-/// How the configuration dialog edits one provider-owned build setting.
+/// The control that the configuration dialog has for a provider-owned build
+/// setting.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SettingKind {
     /// Free text; empty text removes the setting.
     Text,
     /// A list of words, typed as a shell would split them.
     Words,
-    /// On or off; activating it switches.
+    /// On or off.
     Flag,
     /// Exactly one of these values.
     OneOf(Vec<String>),
-    /// Any number of these values; activating one switches it.
+    /// Any number of these values.
     AnyOf(Vec<String>),
 }
 
@@ -96,6 +97,8 @@ pub struct SettingField {
     pub label: String,
     /// How the value is edited and which values it accepts.
     pub kind: SettingKind,
+    /// Shown while the setting has no value: what counts then, or an example.
+    pub hint: String,
 }
 
 /// Checks a configuration or variable name: 1–64 printable characters.
@@ -154,21 +157,14 @@ pub(crate) fn parse_environment(text: &str) -> Result<BTreeMap<String, String>, 
     Ok(environment)
 }
 
-/// Shell-style text of `words`, or `(none)`.
+/// Shell-style text of `words`.
 pub(crate) fn words_text(words: &[String]) -> String {
-    if words.is_empty() {
-        return "(none)".into();
-    }
     shlex::try_join(words.iter().map(String::as_str)).unwrap_or_else(|_| words.join(" "))
 }
 
-/// `NAME=value` text of `environment`, or `(none)`.
-/// Values are quoted as a shell would need them, so the text can be typed
-/// back.
+/// `NAME=value` text of `environment`. Values are quoted as a shell would need
+/// them, so the text can be typed back.
 pub(crate) fn environment_text(environment: &BTreeMap<String, String>) -> String {
-    if environment.is_empty() {
-        return "(none)".into();
-    }
     let words: Vec<String> = (environment.iter())
         .map(|(name, value)| {
             let value = shlex::try_quote(value)
@@ -424,6 +420,14 @@ impl Set {
     pub(crate) fn run(&self, name: &str) -> Option<&RunConfiguration> {
         self.runs.iter().find(|run| run.name == name)
     }
+
+    pub(crate) fn build_mut(&mut self, name: &str) -> Option<&mut BuildConfiguration> {
+        self.builds.iter_mut().find(|build| build.name == name)
+    }
+
+    pub(crate) fn run_mut(&mut self, name: &str) -> Option<&mut RunConfiguration> {
+        self.runs.iter_mut().find(|run| run.name == name)
+    }
 }
 
 /// Which kind of configuration a name belongs to.
@@ -446,8 +450,8 @@ impl Kind {
 /// Writes `set` into the shared file of the project at `directory`,
 /// changing only what differs so that comments and layout survive. A
 /// configuration renamed from `renamed.1` keeps the table it had. The file
-/// is replaced atomically; a file that cannot be parsed is never written. A
-/// project opened without a shared file gets one.
+/// is replaced atomically; a file that cannot be parsed, or that changes
+/// meanwhile, is not written. A project opened without a shared file gets one.
 pub(crate) fn write_shared(
     project: &Project,
     set: &Set,
@@ -461,23 +465,13 @@ pub(crate) fn write_shared(
         return ProjectConfig::publish(directory, &text);
     };
     let updated = update_shared(&path, &text, set, renamed)?;
-    replace_file(&path, updated.as_bytes(), || Ok(()))
-}
-
-/// Replaces the shared file using the same text the edit was based on and
-/// returns the text committed to disk. Refuses replacement if the file
-/// changed while the new contents were prepared and synced.
-pub(crate) fn write_shared_from(directory: &Path, text: &str, set: &Set) -> Result<String, String> {
-    let path = directory.join(CONFIG_PATH);
-    let updated = update_shared(&path, text, set, None)?;
     replace_file(&path, updated.as_bytes(), || {
         if ProjectConfig::read_text(directory)? == text {
             Ok(())
         } else {
             Err(format!("{} changed during the save", path.display()))
         }
-    })?;
-    Ok(updated)
+    })
 }
 
 fn update_shared(
@@ -783,13 +777,6 @@ mod tests {
         assert_eq!(config.build.len(), 2);
         assert!(config.run.is_empty());
 
-        let reason = write_shared_from(directory.path(), text, &set).unwrap_err();
-        assert!(reason.contains("changed during the save"), "{reason}");
-        assert_eq!(
-            fs::read_to_string(directory.path().join(CONFIG_PATH)).unwrap(),
-            written
-        );
-
         // A file that does not parse is never written.
         fs::write(directory.path().join(CONFIG_PATH), "version = ").unwrap();
         assert!(write_shared(&project, &set, None).is_err());
@@ -827,7 +814,7 @@ mod tests {
     }
 
     #[test]
-    fn editor_save_conflicts_if_arguments_publish_after_the_final_check() {
+    fn an_editor_save_conflicts_with_a_configuration_published_meanwhile() {
         use retrowork_platform::document_file::{DocumentFile, FileError};
         use std::{sync::mpsc, thread, time::Duration};
 
@@ -900,6 +887,6 @@ mod tests {
         );
         assert!(parse_environment("=1").is_err());
         assert!(check_arguments(&["a\0b".to_owned()]).is_err());
-        assert_eq!(words_text(&[]), "(none)");
+        assert_eq!(words_text(&["--a".into(), "b c".into()]), "--a 'b c'");
     }
 }

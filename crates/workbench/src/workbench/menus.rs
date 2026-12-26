@@ -343,12 +343,9 @@ impl Workbench {
     /// The node of `context` that its tree highlights to follow the editor.
     fn followed_node(&self, context: &MenuContext) -> Option<(ViewTarget, String)> {
         let view = context.view()?;
-        match self.platform.view_content(view)? {
-            ViewContent::Tree(tree) if tree.follows.is_some() => {
-                Some((ViewTarget::View(view.clone()), tree.selected?))
-            }
-            _ => None,
-        }
+        let tree = self.platform.view_content(view)?.into_tree()?;
+        tree.follows?;
+        Some((ViewTarget::View(view.clone()), tree.selected?))
     }
 
     /// The automation id of the node or row of `context` that its view has
@@ -1031,7 +1028,7 @@ fn with_lines(menu: PopupMenu, items: Vec<(i32, PopupMenuItem)>) -> PopupMenu {
 
 /// A row of a list of choices.
 #[derive(Clone)]
-struct ChoiceRow {
+pub(super) struct ChoiceRow {
     id: String,
     title: String,
     /// The shortcut that picks it; empty for none.
@@ -1045,7 +1042,19 @@ struct ChoiceRow {
 }
 
 impl ChoiceRow {
-    fn item(self, frame: SharedFrame) -> PopupMenuItem {
+    /// A row that has no shortcut and can always be picked.
+    pub(super) fn new(id: String, title: String, selected: bool) -> Self {
+        Self {
+            id,
+            title,
+            chord: String::new(),
+            selected,
+            refused: None,
+            disabled: None,
+        }
+    }
+
+    pub(super) fn item(self, frame: SharedFrame) -> PopupMenuItem {
         let (selected, enabled) = (self.selected, self.disabled.is_none());
         let title = self.title.clone();
         let item = PopupMenuItem::element(move |_, _| {

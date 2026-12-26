@@ -366,33 +366,49 @@ fn owned_option(argument: &str) -> Option<(&'static str, &'static str)> {
     None
 }
 
-/// The settings the configuration dialog edits.
+/// The settings the configuration dialog edits. Those about features are left
+/// out in a project that declares none.
 pub(crate) fn fields(project: &Project, facts: &Value) -> Vec<SettingField> {
-    let field = |key: &str, label: &str, kind| SettingField {
+    let field = |key: &str, label: &str, hint: &str, kind| SettingField {
         key: key.into(),
         label: label.into(),
         kind,
+        hint: hint.into(),
     };
-    vec![
+    let mut fields = vec![field(
+        "profile",
+        "Profile",
+        "The one that Cargo takes",
+        SettingKind::OneOf(Facts::read(facts).profiles()),
+    )];
+    let features = declared_features(project);
+    if !features.is_empty() {
+        fields.extend([
+            field("features", "Features", "", SettingKind::AnyOf(features)),
+            field("all-features", "All features", "", SettingKind::Flag),
+            field(
+                "no-default-features",
+                "No default features",
+                "",
+                SettingKind::Flag,
+            ),
+        ]);
+    }
+    fields.extend([
         field(
-            "profile",
-            "Profile",
-            SettingKind::OneOf(Facts::read(facts).profiles()),
+            "target",
+            "Target triple",
+            "The platform of this computer",
+            SettingKind::Text,
         ),
         field(
-            "features",
-            "Features",
-            SettingKind::AnyOf(declared_features(project)),
+            "cargo-arguments",
+            "Cargo arguments",
+            "--offline -j 4",
+            SettingKind::Words,
         ),
-        field("all-features", "All features", SettingKind::Flag),
-        field(
-            "no-default-features",
-            "No default features",
-            SettingKind::Flag,
-        ),
-        field("target", "Target triple", SettingKind::Text),
-        field("cargo-arguments", "Cargo arguments", SettingKind::Words),
-    ]
+    ]);
+    fields
 }
 
 /// Checks the Cargo settings of `configuration` against the project's

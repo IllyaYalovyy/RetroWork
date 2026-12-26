@@ -434,6 +434,7 @@ impl ViewProvider for SourcesView {
             | ViewEvent::Native(_)
             | ViewEvent::InputSubmitted(_)
             | ViewEvent::InputEdited(_)
+            | ViewEvent::FieldChanged(..)
             | ViewEvent::InputAction { .. }
             | ViewEvent::TreeCheck(_)
             | ViewEvent::TreeSearch(_)
@@ -496,6 +497,7 @@ impl ViewProvider for LogDocumentView {
             | ViewEvent::Native(_)
             | ViewEvent::InputSubmitted(_)
             | ViewEvent::InputEdited(_)
+            | ViewEvent::FieldChanged(..)
             | ViewEvent::InputAction { .. }
             | ViewEvent::TreeCheck(_)
             | ViewEvent::TreeSearch(_)

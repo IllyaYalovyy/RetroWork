@@ -142,7 +142,6 @@ impl ProjectWorkspace {
     }
 
     fn available_in(session: &Session, action: &ActionId, scope: &Scope) -> Result<(), String> {
-        session.argument_saves.idle()?;
         Self::supported_in(session, action, scope)
     }
 
@@ -305,7 +304,6 @@ impl ProjectWorkspace {
         let run = session.configured.local.active_run.as_deref().map(|configured| {
             let run = session.configured.set.run(configured)
                 .ok_or_else(|| format!("run configuration `{configured}` is missing"))?;
-            session.argument_saves.check_run(configured)?;
             session.configured.set.check_run(run, &current.project)?;
             if !matches!(&scope, Scope::Target { unit, target } if *unit == run.unit && *target == run.target) {
                 return Err("Run configuration selects a different Cargo target".to_owned());
@@ -494,7 +492,6 @@ impl ProjectWorkspace {
     fn run_request(&self, selected: bool) -> Result<(ActionId, Launch), String> {
         let state = self.state.borrow();
         let session = &state.active;
-        session.argument_saves.idle()?;
         let Some(name) = session
             .configured
             .local
@@ -515,7 +512,6 @@ impl ProjectWorkspace {
         let run = session.configured.set.run(name).ok_or_else(|| {
             format!("Run configuration `{name}` is missing. Choose a run configuration.")
         })?;
-        session.argument_saves.check_run(&run.name)?;
         Self::configured_launch(session, run)
     }
 
@@ -840,12 +836,6 @@ impl ProjectWorkspace {
             .ok_or_else(|| CommandError::failed("provider does not declare this action"))?;
         let configured = &session.configured;
         let run = launch.run.as_ref();
-        if let Some(run) = run {
-            session
-                .argument_saves
-                .check_run(&run.name)
-                .map_err(CommandError::Failed)?;
-        }
         let build = match run.and_then(|run| run.build.as_deref()) {
             Some(name) => Some(configured.set.build(name).ok_or_else(|| {
                 CommandError::failed(format!(

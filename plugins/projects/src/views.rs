@@ -417,6 +417,7 @@ impl TreeView {
             | ViewEvent::RowActivate(_)
             | ViewEvent::FilterChanged(_)
             | ViewEvent::InputEdited(_)
+            | ViewEvent::FieldChanged(..)
             | ViewEvent::InputAction { .. }
             | ViewEvent::OpenLink(_)
             | ViewEvent::OpenPlace(..)

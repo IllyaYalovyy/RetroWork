@@ -26,9 +26,6 @@ pub(super) const SCENARIO: NativeScenario = NativeScenario {
 /// Element id of the Test Results tab in the bottom dock.
 pub const TEST_RESULTS_TAB: &str = "dock.bottom.tab.projects.tests";
 
-/// Element id of the field above the configurations dialog's items.
-const CONFIGURATION_INPUT: &str = "view.projects.configurations.input";
-
 /// Element id of the button that closes the configurations dialog.
 const CONFIGURATIONS_CLOSE: &str = "dialog.projects.configurations.close";
 
@@ -37,8 +34,19 @@ const TEST_RUN: &str = "view.projects.tests.node.run";
 
 const TEST_ITEM: &str = "view.projects.tests.node.";
 
-fn configuration_item(item: &str) -> String {
-    format!("view.projects.configurations.node.{item}")
+/// Element id of a row in the configurations dialog.
+fn configuration(row: &str) -> String {
+    format!("view.projects.configurations.node.{row}")
+}
+
+/// Element id of a value of the configuration that the dialog shows.
+fn configuration_field(field: &str) -> String {
+    format!("view.projects.configurations.field.{field}")
+}
+
+/// Element id of a button of the configurations dialog.
+fn configuration_button(action: &str) -> String {
+    format!("view.projects.configurations.button.{action}")
 }
 
 /// Waits for a Test Results item labelled `label` and returns its id.
@@ -55,45 +63,13 @@ fn test_item(ui: &mut Ui<'_>, label: &str) -> Outcome<String> {
         .clone())
 }
 
-/// Selects configurations dialog item `item`, types `text` into the field
-/// above the items, and waits until item `shown` reads `label`.
-fn type_configuration(
-    ui: &mut Ui<'_>,
-    item: &str,
-    text: &str,
-    (shown, label): (&str, &str),
-) -> Outcome {
-    submit_configuration(ui, item, text)?;
-    expect_label(ui, &configuration_item(shown), label)
-}
-
-/// Submits an edit through the dialog without waiting for it to be saved.
-fn submit_configuration(ui: &mut Ui<'_>, item: &str, text: &str) -> Outcome {
-    ui.click(&configuration_item(item))?;
-    ui.expect_selected(&configuration_item(item), true)?;
-    ui.click(CONFIGURATION_INPUT)?;
-    ui.expect_focused(CONFIGURATION_INPUT)?;
+/// Types `text` over the value `field` in the configurations dialog.
+fn type_configuration(ui: &mut Ui<'_>, field: &str, text: &str) -> Outcome {
+    let field = configuration_field(field);
+    ui.click(&field)?;
+    ui.expect_focused(&field)?;
     ui.press("ctrl-a")?;
-    ui.type_text(text)?;
-    ui.press("enter")
-}
-
-/// Selects dialog item `other` and waits until the field above the items is
-/// empty and no element shows `value`, a machine-local value just entered.
-fn expect_value_hidden(ui: &mut Ui<'_>, other: &str, value: &str) -> Outcome {
-    ui.click(&configuration_item(other))?;
-    ui.expect_selected(&configuration_item(other), true)?;
-    ui.expect_text(CONFIGURATION_INPUT, "")?;
-    ui.wait_for(&format!("no element showing {value:?}"), |snapshot| {
-        !(snapshot.nodes.iter()).any(|node| {
-            node.label.contains(value)
-                || node
-                    .value
-                    .as_deref()
-                    .is_some_and(|text| text.contains(value))
-        })
-    })
-    .map(drop)
+    ui.type_text(text)
 }
 
 /// Opens toolbar selector `selector` with the pointer, picks its choice
@@ -225,24 +201,12 @@ pub fn configure_cargo_and_inspect_tests(ui: &mut Ui<'_>) -> Outcome {
             ("dialog.opened", "projects.configurations"),
         ],
     )?;
-    expect_label(ui, &configuration_item("b/Debug"), "Debug (active)")?;
-    ui.click(&configuration_item("b/Release"))?;
-    ui.click(&configuration_item("b/Release/set/features"))?;
-    ui.double_click(&configuration_item("b/Release/set/features/0"))?;
-    expect_label(
-        ui,
-        &configuration_item("b/Release/set/features/0"),
-        "[x] checks/fixed",
-    )?;
-    expect_label(
-        ui,
-        &configuration_item("b/Release/set/features"),
-        "Features: checks/fixed  [shared]",
-    )?;
+    expect_label(ui, &configuration("b/Debug"), "Debug [active]")?;
+    ui.click(&configuration("b/Release"))?;
+    let feature = configuration_field("set/features.0");
+    ui.click(&feature)?;
+    ui.expect_text(&feature, "on")?;
     ui.checkpoint("configured")?;
-    ui.click(&configuration_item("b/Release/set/features"))?;
-    ui.click(&configuration_item("b/Release"))?;
-    ui.expect_absent(&configuration_item("b/Release/set/features"))?;
     close_configurations(ui)?;
 
     // The Run menu makes Release active; Test uses it.
@@ -333,43 +297,23 @@ pub fn configure_cargo_and_inspect_tests(ui: &mut Ui<'_>) -> Outcome {
     ui.expect_selected(&project_node("target:slow:bin:slow"), true)?;
     ui.click("menu.run")?;
     ui.click("menu.run.edit-configurations")?;
-    ui.double_click(&configuration_item("r-new"))?;
-    expect_label(ui, &configuration_item("r/slow"), "slow")?;
-    ui.click(&configuration_item("r/slow"))?;
-    let mark = ui.trace_mark()?;
-    submit_configuration(ui, "r/slow/arguments", "--greeting \"two words\"")?;
-    let environment = configuration_item("r/slow/local-env");
-    ui.click(&environment)?;
-    ui.expect_selected(&environment, true)?;
-    ui.click(CONFIGURATION_INPUT)?;
-    ui.press("end")?;
-    ui.expect_trace(mark, &[("ui.key_down", "enter"), ("ui.key_down", "end")])?;
+    ui.click(&configuration_button("new-run"))?;
+    ui.expect_selected(&configuration("r/slow"), true)?;
+    ui.expect_focused(&configuration_field("name"))?;
+    // A text applies when its field is left. Values of this computer stay
+    // covered.
+    type_configuration(ui, "arguments", "--greeting \"two words\"")?;
     ui.checkpoint("argument-input")?;
-    expect_label(
-        ui,
-        &configuration_item("r/slow/arguments"),
-        "Arguments: --greeting 'two words'  [shared]",
-    )?;
-    type_configuration(
-        ui,
-        "r/slow/local-env",
-        "SLOW_GREETING=hello",
-        (
-            "r/slow/local-env",
-            "Environment on this machine: SLOW_GREETING (values hidden)  [this machine]",
-        ),
-    )?;
-    expect_value_hidden(ui, "r/slow/arguments", "SLOW_GREETING=hello")?;
-    ui.click(&configuration_item("r/slow/build"))?;
-    ui.double_click(&configuration_item("r/slow/build/0"))?;
-    expect_label(
-        ui,
-        &configuration_item("r/slow/build"),
-        "Build configuration: Debug  [shared]",
-    )?;
-    ui.click(&configuration_item("r/slow/build"))?;
-    ui.double_click(&configuration_item("r/slow/use"))?;
-    expect_label(ui, &configuration_item("r/slow"), "slow (active)")?;
+    type_configuration(ui, "local-environment", "SLOW_GREETING=hello")?;
+    ui.expect_text(&configuration_field("arguments"), "--greeting 'two words'")?;
+    ui.press("enter")?;
+    ui.expect_text(&configuration_field("local-environment"), "hidden")?;
+    let build = configuration_field("build");
+    ui.click(&build)?;
+    ui.click(&format!("{build}.1"))?;
+    ui.expect_text(&build, "Debug")?;
+    ui.click(&configuration_button("use"))?;
+    expect_label(ui, &configuration("r/slow"), "slow [active]")?;
     ui.checkpoint("run-configuration")?;
     close_configurations(ui)?;
     ui.expect_text(RUN_SELECTOR, "slow")?;
@@ -396,23 +340,15 @@ pub fn configure_cargo_and_inspect_tests(ui: &mut Ui<'_>) -> Outcome {
 
     // The dialog renames, duplicates and deletes run configurations.
     ui.press("alt-shift-f10")?;
-    type_configuration(
-        ui,
-        "r/slow/name",
-        "Slow greeting",
-        ("r/Slow greeting", "Slow greeting (active)"),
-    )?;
-    ui.click(&configuration_item("r/Slow greeting"))?;
-    ui.double_click(&configuration_item("r/Slow greeting/duplicate"))?;
-    expect_label(
-        ui,
-        &configuration_item("r/Slow greeting copy"),
-        "Slow greeting copy",
-    )?;
-    ui.click(&configuration_item("r/Slow greeting"))?;
-    ui.click(&configuration_item("r/Slow greeting copy"))?;
-    ui.double_click(&configuration_item("r/Slow greeting copy/delete"))?;
-    ui.expect_absent(&configuration_item("r/Slow greeting copy"))?;
+    type_configuration(ui, "name", "Slow greeting")?;
+    ui.press("enter")?;
+    let renamed = configuration("r/Slow greeting");
+    expect_label(ui, &renamed, "Slow greeting [active]")?;
+    ui.click(&configuration_button("duplicate"))?;
+    let copy = configuration("r/Slow greeting copy");
+    ui.expect_selected(&copy, true)?;
+    ui.click(&configuration_button("delete"))?;
+    ui.expect_absent(&copy)?;
     ui.checkpoint("renamed-duplicated-deleted")?;
     close_configurations(ui)?;
     ui.expect_text(RUN_SELECTOR, "Slow greeting")?;

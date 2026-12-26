@@ -1067,9 +1067,12 @@ brings the default back.
 - **Displayed command lines.** Build Output and Test Results quote every
   argument a shell would change, with shlex, so the shown line splits back
   into the arguments that ran; values stored on this machine stay hidden.
-- **Dialog field.** After a value is accepted, the dialog's field is
-  emptied, so machine-local values such as tokens do not stay visible; a
-  refused value stays for correcting.
+- **Dialog.** The configurations are rows of a tree, and the selected one is
+  a form beside it. A choice or switch applies at once, a text on Enter, when
+  its field is left, and before anything else in the dialog. A refused text
+  stays with the reason below it, and holds up the rest until it is corrected
+  or taken back with Escape. The variables of this machine are covered until
+  the button in their field shows them.
 - **One path.** Build, Run, Test, reruns and provider actions all start in
   `ProjectWorkspace::launch`, which rereads the shared file, checks the
   configurations, passes the build configuration to the provider's `plan`
@@ -1083,7 +1086,7 @@ brings the default back.
   changes. The active choices, machine-local environment values and
   absolute working directories are stored in
   `$XDG_STATE_HOME/retrowork-demo/projects/<digest>.toml` (in memory with
-  `--no-state`). The dialog marks each value `[shared]` or `[this machine]`.
+  `--no-state`). The dialog shows the last two under Only on This Computer.
   Cargo manifests are only read.
 - **Checks.** Feature names are checked against `cargo metadata`, profiles
   against the built-in ones and the workspace manifest's `[profile]` table,
@@ -1099,9 +1102,8 @@ brings the default back.
   build configuration of the project that holds the file. Switching or
   editing it restarts only servers whose settings changed; open documents,
   including unsaved text, are sent again.
-- **Limits.** The dialog is a tree with one text field, not a form. Cargo
-  may still refuse features of packages a command does not build, which it
-  reports in Build Output. Profiles defined only in `.cargo/config.toml` are
+- **Limits.** Cargo may still refuse features of packages a command does not
+  build, which it reports in Build Output. Profiles defined only in `.cargo/config.toml` are
   not offered. Ninja projects have no build or run configurations; their
   selectors and Edit Configurations are disabled with that reason. Shared
   file reads and writes happen on the UI thread and are bounded to 64 KiB.

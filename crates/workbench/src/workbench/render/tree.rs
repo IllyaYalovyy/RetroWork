@@ -326,6 +326,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let input = self.render_view_input(&prefix, &target, model.input.as_ref(), window, cx);
+        let buttons = self.form_buttons(&prefix, &target, &model.actions, cx);
         let body = if model.roots.is_empty() {
             self.hint(&prefix, &model.empty_hint)
         } else {
@@ -337,6 +338,10 @@ impl Workbench {
             .flex_col()
             .children(input)
             .child(div().flex_1().min_h_0().child(body))
+            .when(!buttons.is_empty(), |tree| {
+                let buttons = div().flex().flex_col().items_start().children(buttons);
+                tree.child(buttons.flex_none().gap_1().p_2())
+            })
             .into_any_element()
     }
 
@@ -356,6 +361,7 @@ impl Workbench {
         self.follow_editor(&prefix, selected.as_ref(), follows, &rows, cx);
         let drawn = self.drawn_tree(&prefix, cx);
         let (state, focus) = (drawn.list.clone(), drawn.focus.clone());
+        let focus = focus.tab_stop(self.dialog_view);
         let tree = Rc::new(Tree {
             context: match &target {
                 ViewTarget::View(view) => Some(MenuContext::TreeNode(view.clone())),
@@ -492,6 +498,8 @@ impl Workbench {
         let wraps = wraps(node);
         let indent = INDENT * *depth as f32;
         let hovered = SharedString::from(id.clone());
+        let marked = node.mark.map(|mark| mark.meaning);
+        let needs_words = marked.is_some() && marked != node.detail.as_deref();
         div()
             .id(eid(id.clone()))
             .group(hovered.clone())
@@ -566,7 +574,7 @@ impl Workbench {
             })
             // A tooltip would cover the open menu of the row.
             .when(
-                (node.title.is_some() || node.mark.is_some()) && self.menu.is_none(),
+                (node.title.is_some() || needs_words) && self.menu.is_none(),
                 |row| {
                     let shown = format!("{id}.tooltip");
                     row.tooltip(probed_tooltip(node.display_label(), shown, &self.frame))
@@ -865,10 +873,7 @@ impl Workbench {
             ViewTarget::View(view) => self.platform.view_content(view),
             ViewTarget::Document(document) => self.platform.document_content(*document),
         };
-        match content? {
-            ViewContent::Tree(model) => Some(model),
-            _ => None,
-        }
+        content?.into_tree()
     }
 
     /// Whether the rows below `node` are shown.

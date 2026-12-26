@@ -1,55 +1,57 @@
-//! The build and run configurations dialog: a tree of the active project's
-//! configurations, each value marked with where it is stored.
-//!
-//! Activating an item (double-click or Enter) runs it: a choice is picked,
-//! a switch flips, Use, Duplicate and Delete do what they say, and New
-//! creates a configuration. Text values are typed into the field above the
-//! tree after selecting their item, and apply on Enter.
+//! The dialog for build and run configurations: the configurations of the
+//! active project in a tree, and beside it a form with the values of the
+//! selected one. A value applies as soon as the user is done with its field.
 
 use super::*;
 use configurations::{
     Kind, Local, Set, SettingField, SettingKind, environment_text, parse_environment, words_text,
 };
+use retrowork_platform::{
+    FieldInput, FieldValue, FormField, FormModel, FormSection, InputAction, RowMark,
+};
 use serde_json::Value;
 
-/// Marks values stored in the shared project file.
-const SHARED: &str = "[shared]";
-/// Marks values stored only on this machine.
-const LOCAL: &str = "[this machine]";
+/// The rows above the configurations of each kind.
+const BUILDS: &str = "builds";
+const RUNS: &str = "runs";
+/// The row that stands for no run configuration.
+const TARGET: &str = "selected-target";
+/// The field with the name of a configuration.
+const NAME: &str = "name";
+/// How variables are typed.
+const VARIABLES: &str = "NAME=value OTHER='two words'";
+/// What a configuration in use is. The word stands beside its name, too.
+const ACTIVE: RowMark = RowMark {
+    meaning: "active",
+    sign: "",
+    tone: Tone::Normal,
+};
 
-/// Escapes a configuration name so it cannot contain the `/` that separates
-/// the parts of an item id.
-fn key(name: &str) -> String {
-    name.replace('%', "%25").replace('/', "%2F")
-}
-
-fn mark(on: bool, radio: bool) -> &'static str {
-    match (on, radio) {
-        (true, true) => "(x)",
-        (false, true) => "( )",
-        (true, false) => "[x]",
-        (false, false) => "[ ]",
+/// The row `row`, which says whether what it stands for is in use.
+fn in_use(row: TreeNode, active: bool) -> TreeNode {
+    if !active {
+        return row;
+    }
+    TreeNode {
+        mark: Some(ACTIVE),
+        ..row.with_detail(ACTIVE.meaning)
     }
 }
 
-/// The options of a choice field and the values chosen now.
-fn options(field: &SettingField, value: Option<&Value>) -> Vec<(String, bool)> {
-    match &field.kind {
-        SettingKind::OneOf(options) => (options.iter())
-            .map(|option| {
-                (
-                    option.clone(),
-                    value.and_then(Value::as_str) == Some(option),
-                )
-            })
-            .collect(),
-        SettingKind::AnyOf(options) => {
-            let chosen = strings(value);
-            (options.iter())
-                .map(|option| (option.clone(), chosen.contains(option)))
-                .collect()
-        }
-        _ => Vec::new(),
+/// The row of configuration `name`. The rest of the id is its name.
+fn row(kind: Kind, name: &str) -> String {
+    match kind {
+        Kind::Build => format!("b/{name}"),
+        Kind::Run => format!("r/{name}"),
+    }
+}
+
+/// The configuration of a row, or `None` for the other rows.
+fn configuration(row: &str) -> Option<(Kind, &str)> {
+    match row.split_once('/')? {
+        ("b", name) => Some((Kind::Build, name)),
+        ("r", name) => Some((Kind::Run, name)),
+        _ => None,
     }
 }
 
@@ -59,15 +61,29 @@ fn strings(value: Option<&Value>) -> Vec<String> {
         .collect()
 }
 
-/// How a setting's value reads in the dialog.
-fn value_text(field: &SettingField, value: Option<&Value>) -> String {
-    match (&field.kind, value) {
-        (SettingKind::Words, value) => words_text(&strings(value)),
-        (SettingKind::AnyOf(_), value) if !strings(value).is_empty() => strings(value).join(", "),
-        (_, Some(Value::String(text))) if !text.is_empty() => text.clone(),
-        (SettingKind::Flag, Some(Value::Bool(true))) => "on".into(),
-        (SettingKind::Flag, _) => "off".into(),
-        _ => "(none)".into(),
+/// The control for a setting of the provider.
+fn setting_value(field: &SettingField, value: Option<&Value>) -> FieldValue {
+    let text = value.and_then(Value::as_str);
+    match &field.kind {
+        SettingKind::Flag => FieldValue::Switch(value == Some(&Value::Bool(true))),
+        SettingKind::Text => FieldValue::text(text.unwrap_or_default(), &field.hint),
+        SettingKind::Words => FieldValue::text(words_text(&strings(value)), &field.hint),
+        SettingKind::OneOf(options) => FieldValue::OneOf {
+            chosen: options
+                .iter()
+                .position(|option| Some(option.as_str()) == text),
+            options: options.clone(),
+            otherwise: text.unwrap_or(&field.hint).to_owned(),
+        },
+        SettingKind::AnyOf(options) => {
+            let chosen = strings(value);
+            let options = options.iter();
+            FieldValue::AnyOf(
+                options
+                    .map(|option| (option.clone(), chosen.contains(option)))
+                    .collect(),
+            )
+        }
     }
 }
 
@@ -90,17 +106,33 @@ struct Snapshot {
     local: Local,
     active_build: Option<String>,
     active_run: Option<String>,
-    error: Option<String>,
-    save_status: Option<String>,
+    problem: Option<String>,
+}
+
+impl Snapshot {
+    fn has(&self, kind: Kind, name: &str) -> bool {
+        match kind {
+            Kind::Build => self.set.build(name).is_some(),
+            Kind::Run => self.set.run(name).is_some(),
+        }
+    }
+
+    fn is_active(&self, kind: Kind, name: &str) -> bool {
+        let active = match kind {
+            Kind::Build => &self.active_build,
+            Kind::Run => &self.active_run,
+        };
+        active.as_deref() == Some(name)
+    }
 }
 
 /// Shows and changes the configurations of the active project.
 pub(crate) struct ConfigurationsView {
     workspace: Rc<ProjectWorkspace>,
-    /// The selected item, which typed text applies to.
+    /// The row that the user selected last.
     selected: RefCell<Option<String>>,
-    /// Folders whose expansion the user changed.
-    toggled: RefCell<BTreeSet<String>>,
+    /// The groups that the user closed.
+    closed: RefCell<BTreeSet<String>>,
 }
 
 impl ConfigurationsView {
@@ -108,7 +140,7 @@ impl ConfigurationsView {
         Self {
             workspace,
             selected: RefCell::default(),
-            toggled: RefCell::default(),
+            closed: RefCell::default(),
         }
     }
 
@@ -125,479 +157,370 @@ impl ConfigurationsView {
             local: configured.local.clone(),
             active_build: configured.active_build().map(|build| build.name.clone()),
             active_run: configured.local.active_run.clone(),
-            error: (configured.error.as_ref()).map(|error| error.message.clone()),
-            save_status: session.argument_saves.error(),
+            problem: (configured.error.as_ref()).map(|error| error.message.clone()),
         })
     }
 
-    /// A folder, collapsed unless `open` or the user changed it.
-    fn folder(&self, id: String, label: String, open: bool, children: Vec<TreeNode>) -> TreeNode {
-        let expanded = open != self.toggled.borrow().contains(&id);
-        TreeNode::folder(id, label, expanded, children)
+    /// Selects what Run starts now.
+    pub(crate) fn select_active(&self) {
+        *self.selected.borrow_mut() = None;
     }
 
-    fn build_items(&self, snapshot: &Snapshot) -> Vec<TreeNode> {
-        let mut items = Vec::new();
-        for build in &snapshot.set.builds {
-            let id = format!("b/{}", key(&build.name));
-            let mut children = vec![TreeNode::leaf(
-                format!("{id}/name"),
-                format!("Name: {}  {SHARED}", build.name),
-            )];
-            for field in &snapshot.fields {
-                let field_id = format!("{id}/set/{}", field.key);
-                let value = build.settings.get(&field.key);
-                let label = format!("{}: {}  {SHARED}", field.label, value_text(field, value));
-                children.push(match &field.kind {
-                    SettingKind::Flag => TreeNode::leaf(
-                        field_id,
-                        format!(
-                            "{} {}  {SHARED}",
-                            mark(value == Some(&Value::Bool(true)), false),
-                            field.label
-                        ),
-                    ),
-                    SettingKind::OneOf(_) | SettingKind::AnyOf(_) => {
-                        let radio = matches!(field.kind, SettingKind::OneOf(_));
-                        let choices = (options(field, value).into_iter().enumerate())
-                            .map(|(index, (option, on))| {
-                                TreeNode::leaf(
-                                    format!("{field_id}/{index}"),
-                                    format!("{} {option}", mark(on, radio)),
-                                )
-                            })
-                            .collect();
-                        self.folder(field_id, label, false, choices)
-                    }
-                    SettingKind::Text | SettingKind::Words => TreeNode::leaf(field_id, label),
-                });
-            }
-            let local = snapshot.local.build_environment.get(&build.name);
-            children.extend([
-                TreeNode::leaf(
-                    format!("{id}/env"),
-                    format!(
-                        "Environment: {}  {SHARED}",
-                        environment_text(&build.environment)
-                    ),
-                ),
-                TreeNode::leaf(
-                    format!("{id}/local-env"),
-                    format!("Environment on this machine: {}  {LOCAL}", hidden(local)),
-                ),
-                TreeNode::leaf(format!("{id}/use"), "Use this configuration"),
-                TreeNode::leaf(format!("{id}/duplicate"), "Duplicate"),
-                TreeNode::leaf(format!("{id}/delete"), "Delete"),
-            ]);
-            let active = snapshot.active_build.as_deref() == Some(build.name.as_str());
-            let label = format!("{}{}", build.name, if active { " (active)" } else { "" });
-            items.push(self.folder(id, label, false, children));
-        }
-        items.push(TreeNode::leaf(
-            "b-new",
-            "New build configuration (activate, or type a name)",
-        ));
-        items
+    /// The row that the form is about: the one the user selected as long as it
+    /// exists, or else what Run starts now.
+    fn selected(&self, snapshot: &Snapshot) -> String {
+        let selected = self.selected.borrow().clone();
+        let exists =
+            |row: &String| configuration(row).is_none_or(|(kind, name)| snapshot.has(kind, name));
+        selected.filter(exists).unwrap_or_else(|| {
+            let run = snapshot.active_run.as_deref();
+            run.map_or_else(|| TARGET.into(), |name| row(Kind::Run, name))
+        })
     }
 
-    fn run_items(&self, snapshot: &Snapshot) -> Vec<TreeNode> {
-        let targets = launchable_targets(&snapshot.project);
-        let mut items = vec![TreeNode::leaf(
-            "r-default",
-            format!(
-                "{} Selected target in Projects (default)",
-                mark(snapshot.active_run.is_none(), true)
-            ),
-        )];
-        for run in &snapshot.set.runs {
-            let id = format!("r/{}", key(&run.name));
-            let launched = (targets.iter())
-                .find(|(unit, target)| unit.id == run.unit && target.id == run.target);
-            let current = launched.map_or_else(
-                || format!("{} {} (missing)", run.unit, run.target),
-                |(unit, target)| target_label(unit, target),
-            );
-            let target_choices = (targets.iter().enumerate())
-                .map(|(index, (unit, target))| {
-                    let on = unit.id == run.unit && target.id == run.target;
-                    TreeNode::leaf(
-                        format!("{id}/target/{index}"),
-                        format!("{} {}", mark(on, true), target_label(unit, target)),
-                    )
-                })
-                .collect();
-            let mut build_choices = vec![TreeNode::leaf(
-                format!("{id}/build/active"),
-                format!(
-                    "{} The active build configuration",
-                    mark(run.build.is_none(), true)
-                ),
-            )];
-            build_choices.extend(
-                snapshot
-                    .set
-                    .builds
-                    .iter()
-                    .enumerate()
-                    .map(|(index, build)| {
-                        let on = run.build.as_deref() == Some(build.name.as_str());
-                        TreeNode::leaf(
-                            format!("{id}/build/{index}"),
-                            format!("{} {}", mark(on, true), build.name),
-                        )
-                    }),
-            );
-            let directory = (run.working_directory.as_ref()).map_or_else(
-                || "(project root)".into(),
-                |path| path.display().to_string(),
-            );
-            let local_directory = (snapshot.local.run_directory.get(&run.name))
-                .map_or_else(|| "(none)".into(), |path| path.display().to_string());
-            let mut children = vec![
-                TreeNode::leaf(
-                    format!("{id}/name"),
-                    format!("Name: {}  {SHARED}", run.name),
-                ),
-                self.folder(
-                    format!("{id}/target"),
-                    format!("Target: {current}  {SHARED}"),
-                    false,
-                    target_choices,
-                ),
-                TreeNode::leaf(
-                    format!("{id}/arguments"),
-                    format!("Arguments: {}  {SHARED}", words_text(&run.arguments)),
-                ),
-                TreeNode::leaf(
-                    format!("{id}/directory"),
-                    format!("Working directory: {directory}  {SHARED}"),
-                ),
-                TreeNode::leaf(
-                    format!("{id}/local-directory"),
-                    format!("Working directory on this machine: {local_directory}  {LOCAL}"),
-                ),
-                TreeNode::leaf(
-                    format!("{id}/env"),
-                    format!(
-                        "Environment: {}  {SHARED}",
-                        environment_text(&run.environment)
-                    ),
-                ),
-                TreeNode::leaf(
-                    format!("{id}/local-env"),
-                    format!(
-                        "Environment on this machine: {}  {LOCAL}",
-                        hidden(snapshot.local.run_environment.get(&run.name))
-                    ),
-                ),
-                self.folder(
-                    format!("{id}/build"),
-                    format!(
-                        "Build configuration: {}  {SHARED}",
-                        run.build.as_deref().unwrap_or("the active one")
-                    ),
-                    false,
-                    build_choices,
-                ),
-                TreeNode::leaf(format!("{id}/use"), "Use this configuration"),
-                TreeNode::leaf(format!("{id}/duplicate"), "Duplicate"),
-                TreeNode::leaf(format!("{id}/delete"), "Delete"),
-            ];
-            if launched.is_none_or(|(_, target)| target.kind != TargetKind::Test) {
-                let check = mark(run.terminal, false);
-                let label =
-                    format!("{check} Run in the terminal, to type into the program  {SHARED}");
-                children.insert(3, TreeNode::leaf(format!("{id}/terminal"), label));
-            }
-            let active = snapshot.active_run.as_deref() == Some(run.name.as_str());
-            let label = format!("{}{}", run.name, if active { " (active)" } else { "" });
-            items.push(self.folder(id, label, false, children));
-        }
-        items.push(TreeNode::leaf(
-            "r-new",
-            "New run configuration for the selected target (activate, or type a name)",
-        ));
-        items
-    }
-
-    fn items(&self, snapshot: &Snapshot) -> Vec<TreeNode> {
-        let mut items = Vec::new();
-        if let Some(error) = &snapshot.error {
-            items.push(TreeNode::leaf("error", error.clone()));
-        }
-        if let Some(status) = &snapshot.save_status {
-            items.push(TreeNode::leaf("save-status", status.clone()));
-        }
-        items.push(TreeNode::leaf(
-            "storage",
-            format!(
-                "{SHARED} values are stored in {}; {LOCAL} values and the active choices only on this computer.",
-                config::CONFIG_PATH
-            ),
-        ));
-        items.push(self.folder(
-            "builds".into(),
-            "Build configurations".into(),
-            true,
-            self.build_items(snapshot),
-        ));
-        items.push(self.folder(
-            "runs".into(),
-            "Run configurations".into(),
-            true,
-            self.run_items(snapshot),
-        ));
-        items
-    }
-
-    /// Runs the item `node`. Returns `false` for items that do nothing.
-    fn activate(&self, node: &str, cx: &mut CommandContext<'_>) -> Result<bool, CommandError> {
-        let snapshot = self
-            .snapshot()
-            .ok_or_else(|| CommandError::failed("no project is open"))?;
-        let parts: Vec<&str> = node.split('/').collect();
-        let workspace = &self.workspace;
-        match parts.as_slice() {
-            ["b-new"] => self.create(Kind::Build, None, &snapshot, cx)?,
-            ["r-new"] => self.create(Kind::Run, None, &snapshot, cx)?,
-            ["r-default"] => workspace.choose(Kind::Run, None, cx)?,
-            [kind @ ("b" | "r"), name, action] => {
-                let kind = if *kind == "b" { Kind::Build } else { Kind::Run };
-                let name = configuration_name(&snapshot, kind, name)?;
-                match *action {
-                    "use" => workspace.choose(kind, Some(name), cx)?,
-                    "duplicate" => self.duplicate(kind, &name, &snapshot, cx)?,
-                    "delete" => delete(workspace, kind, name, cx)?,
-                    "terminal" => edit_run(workspace, name, cx, |run, _| {
-                        run.terminal = !run.terminal;
-                        Ok("terminal setting".into())
-                    })?,
-                    "set" | "name" | "env" | "local-env" | "arguments" | "directory"
-                    | "local-directory" => {
-                        return Err(CommandError::failed(
-                            "type the new value in the field above and press Enter",
-                        ));
-                    }
-                    _ => return Ok(false),
-                }
-            }
-            ["b", name, "set", field] => {
-                let name = configuration_name(&snapshot, Kind::Build, name)?;
-                let field = find_field(&snapshot, field)?;
-                if field.kind != SettingKind::Flag {
-                    return Ok(false);
-                }
-                edit_setting(
-                    workspace,
-                    name,
-                    field.key.clone(),
-                    cx,
-                    |value| match value {
-                        Some(Value::Bool(true)) => None,
-                        _ => Some(Value::Bool(true)),
-                    },
-                )?;
-            }
-            ["b", name, "set", field, option] => {
-                let name = configuration_name(&snapshot, Kind::Build, name)?;
-                let field = find_field(&snapshot, field)?;
-                let option = (option.parse::<usize>().ok())
-                    .and_then(|index| match &field.kind {
-                        SettingKind::OneOf(options) | SettingKind::AnyOf(options) => {
-                            options.get(index).cloned()
-                        }
-                        _ => None,
-                    })
-                    .ok_or_else(|| CommandError::failed("the choice no longer exists"))?;
-                let any = matches!(field.kind, SettingKind::AnyOf(_));
-                edit_setting(workspace, name, field.key.clone(), cx, move |value| {
-                    if !any {
-                        return Some(Value::String(option));
-                    }
-                    let mut chosen = strings(value);
-                    match chosen.iter().position(|item| *item == option) {
-                        Some(index) => {
-                            chosen.remove(index);
-                        }
-                        None => chosen.push(option),
-                    }
-                    chosen.sort();
-                    (!chosen.is_empty()).then(|| Value::from(chosen))
-                })?;
-            }
-            ["r", name, "target", index] => {
-                let name = configuration_name(&snapshot, Kind::Run, name)?;
-                let (unit, target) = index
-                    .parse::<usize>()
-                    .ok()
-                    .and_then(|index| {
-                        launchable_targets(&snapshot.project)
-                            .get(index)
-                            .map(|(unit, target)| (unit.id.clone(), target.id.clone()))
-                    })
-                    .ok_or_else(|| CommandError::failed("the target no longer exists"))?;
-                edit_run(workspace, name, cx, move |run, _| {
-                    (run.unit, run.target) = (unit, target);
-                    Ok("target".into())
-                })?;
-            }
-            ["r", name, "build", choice] => {
-                let name = configuration_name(&snapshot, Kind::Run, name)?;
-                let build = match *choice {
-                    "active" => None,
-                    index => Some(
-                        (index.parse::<usize>().ok())
-                            .and_then(|index| snapshot.set.builds.get(index))
-                            .map(|build| build.name.clone())
-                            .ok_or_else(|| {
-                                CommandError::failed("the build configuration no longer exists")
-                            })?,
-                    ),
-                };
-                edit_run(workspace, name, cx, move |run, _| {
-                    run.build = build;
-                    Ok("build configuration".into())
-                })?;
-            }
-            _ => return Ok(false),
-        }
-        Ok(true)
-    }
-
-    /// Applies typed `text` to the selected item.
-    fn type_in(&self, text: &str, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
-        let snapshot = self
-            .snapshot()
-            .ok_or_else(|| CommandError::failed("no project is open"))?;
-        let selected = self.selected.borrow().clone().unwrap_or_default();
-        let parts: Vec<&str> = selected.split('/').collect();
-        let workspace = &self.workspace;
-        let text = text.trim();
-        let words = || {
-            shlex::split(text).ok_or_else(|| CommandError::failed("the text has an unclosed quote"))
+    fn tree(&self, snapshot: &Snapshot) -> TreeModel {
+        let leaf = |kind: Kind, name: &str| {
+            let leaf = TreeNode::leaf(row(kind, name), name);
+            in_use(leaf, snapshot.is_active(kind, name))
         };
-        match parts.as_slice() {
-            ["b-new"] => self.create(Kind::Build, Some(text), &snapshot, cx),
-            ["r-new"] => self.create(Kind::Run, Some(text), &snapshot, cx),
-            [kind @ ("b" | "r"), name, "name"] => {
-                let kind = if *kind == "b" { Kind::Build } else { Kind::Run };
-                let name = configuration_name(&snapshot, kind, name)?;
-                rename(workspace, kind, name, text.to_owned(), cx)?;
-                *self.selected.borrow_mut() = None;
-                Ok(())
-            }
-            [kind @ ("b" | "r"), name, scope @ ("env" | "local-env")] => {
-                let kind = if *kind == "b" { Kind::Build } else { Kind::Run };
-                let name = configuration_name(&snapshot, kind, name)?;
-                let environment = parse_environment(text).map_err(CommandError::Failed)?;
-                let shared = *scope == "env";
-                workspace.change(
-                    cx,
-                    None,
-                    Box::new(move |set, local, _| {
-                        let place = if shared { "shared" } else { "this machine's" };
-                        match (kind, shared) {
-                            (Kind::Build, true) => {
-                                set.builds
-                                    .iter_mut()
-                                    .find(|build| build.name == name)
-                                    .ok_or("the configuration no longer exists")?
-                                    .environment = environment;
-                            }
-                            (Kind::Run, true) => {
-                                set.runs
-                                    .iter_mut()
-                                    .find(|run| run.name == name)
-                                    .ok_or("the configuration no longer exists")?
-                                    .environment = environment;
-                            }
-                            (Kind::Build, false) => {
-                                store(&mut local.build_environment, &name, environment)
-                            }
-                            (Kind::Run, false) => {
-                                store(&mut local.run_environment, &name, environment)
-                            }
-                        }
-                        Ok(format!("{name}: {place} environment changed"))
-                    }),
-                )
-            }
-            ["b", name, "set", field] => {
-                let name = configuration_name(&snapshot, Kind::Build, name)?;
-                let field = find_field(&snapshot, field)?;
-                let value = match field.kind {
-                    SettingKind::Text => (!text.is_empty()).then(|| Value::from(text)),
-                    SettingKind::Words => {
-                        let words = words()?;
-                        (!words.is_empty()).then(|| Value::from(words))
-                    }
-                    _ => return Err(CommandError::failed("activate the item to change it")),
-                };
-                edit_setting(workspace, name, field.key.clone(), cx, move |_| value)
-            }
-            ["r", name, "arguments"] => {
-                let name = configuration_name(&snapshot, Kind::Run, name)?;
-                workspace.save_run_arguments(name, words()?, cx)
-            }
-            ["r", name, "directory"] => {
-                let name = configuration_name(&snapshot, Kind::Run, name)?;
-                let directory = (!text.is_empty()).then(|| PathBuf::from(text));
-                edit_run(workspace, name, cx, move |run, _| {
-                    run.working_directory = directory;
-                    Ok("working directory".into())
-                })
-            }
-            ["r", name, "local-directory"] => {
-                let name = configuration_name(&snapshot, Kind::Run, name)?;
-                let directory = PathBuf::from(text);
-                if !text.is_empty() && !directory.is_absolute() {
-                    return Err(CommandError::failed(
-                        "a working directory on this machine must be an absolute path",
-                    ));
-                }
-                workspace.change(
-                    cx,
-                    None,
-                    Box::new(move |_, local, _| {
-                        if text.is_empty() {
-                            local.run_directory.remove(&name);
-                        } else {
-                            local.run_directory.insert(name.clone(), directory);
-                        }
-                        Ok(format!("{name}: this machine's working directory changed"))
-                    }),
-                )
-            }
-            _ => Err(CommandError::failed(
-                "select a name, text value or New item, then type",
-            )),
+        let builds = snapshot.set.builds.iter();
+        let builds = builds.map(|build| leaf(Kind::Build, &build.name)).collect();
+        let target = TreeNode::leaf(TARGET, "Selected Target");
+        let target = in_use(target, snapshot.active_run.is_none());
+        let runs = snapshot.set.runs.iter();
+        let runs = runs.map(|run| leaf(Kind::Run, &run.name));
+        let group = |id: &str, label: &str, rows| {
+            TreeNode::folder(id, label, !self.closed.borrow().contains(id), rows)
+        };
+        TreeModel {
+            roots: vec![
+                group(BUILDS, "Build Configurations", builds),
+                group(
+                    RUNS,
+                    "Run Configurations",
+                    std::iter::once(target).chain(runs).collect(),
+                ),
+            ],
+            selected: Some(self.selected(snapshot)),
+            actions: vec![
+                action("new-run", "New Run Configuration", true),
+                action("new-build", "New Build Configuration", true),
+            ],
+            ..TreeModel::default()
         }
     }
 
-    /// Creates a configuration of `kind`, named `name` or a new name. A
-    /// build configuration starts with the settings of the provider's first
-    /// default; a run configuration launches the target selected in
-    /// Projects, or the first launchable one.
-    fn create(
+    fn form(&self, snapshot: &Snapshot) -> FormModel {
+        let selected = self.selected(snapshot);
+        let form = match configuration(&selected) {
+            Some((Kind::Build, name)) => build_form(snapshot, name),
+            Some((Kind::Run, name)) => run_form(snapshot, name),
+            None => group_form(snapshot, &selected),
+        };
+        FormModel {
+            problem: snapshot.problem.clone(),
+            ..form
+        }
+    }
+}
+
+fn action(id: &'static str, label: &str, enabled: bool) -> InputAction {
+    InputAction {
+        id,
+        label: label.to_owned(),
+        enabled,
+    }
+}
+
+/// The form for a row that has no values.
+fn group_form(snapshot: &Snapshot, selected: &str) -> FormModel {
+    let (title, detail) = match selected {
+        TARGET => (
+            "Selected Target",
+            "Run, Test and Debug start what is selected in Projects. To give a program \
+             arguments, an environment or a terminal, make a run configuration for it.",
+        ),
+        RUNS => (
+            "Run Configurations",
+            "A run configuration starts one program or test, with its own arguments, \
+             working directory and environment.",
+        ),
+        _ => (
+            "Build Configurations",
+            "A build configuration says how the project is built. The active one counts for \
+             Build, Run, Test and Debug.",
+        ),
+    };
+    let use_target = action("use", "Use", snapshot.active_run.is_some());
+    FormModel {
+        title: title.into(),
+        detail: Some(detail.into()),
+        actions: (selected == TARGET)
+            .then_some(use_target)
+            .into_iter()
+            .collect(),
+        ..FormModel::default()
+    }
+}
+
+/// The form of a configuration: its shared values, and those that stay on this
+/// computer.
+fn configuration_form(
+    snapshot: &Snapshot,
+    (kind, name): (Kind, &str),
+    shared: Vec<FormField>,
+    local: Vec<FormField>,
+) -> FormModel {
+    let mut fields = vec![FormField::new(NAME, "Name", FieldValue::text(name, ""))];
+    fields.extend(shared);
+    let deletable = kind == Kind::Run || snapshot.set.builds.len() > 1;
+    FormModel {
+        title: name.to_owned(),
+        detail: Some(format!(
+            "Kept in {}, for everyone who works on the project.",
+            config::CONFIG_PATH
+        )),
+        sections: vec![
+            FormSection {
+                title: None,
+                fields,
+            },
+            FormSection {
+                title: Some("Only on This Computer".into()),
+                fields: local,
+            },
+        ],
+        actions: vec![
+            action("use", "Use", !snapshot.is_active(kind, name)),
+            action("duplicate", "Duplicate", true),
+            action("delete", "Delete", deletable),
+        ],
+        ..FormModel::default()
+    }
+}
+
+fn environment_field(environment: &BTreeMap<String, String>) -> FormField {
+    let value = FieldValue::text(environment_text(environment), VARIABLES);
+    FormField::new("environment", "Environment", value)
+}
+
+/// The variables of this computer, which may be secrets.
+fn local_environment_field(environment: Option<&BTreeMap<String, String>>) -> FormField {
+    let value = FieldValue::Text {
+        text: environment.map(environment_text).unwrap_or_default(),
+        hint: VARIABLES.into(),
+        secret: true,
+    };
+    FormField::new("local-environment", "Environment", value)
+        .with_detail("For passwords and other values that nobody else should get.")
+}
+
+fn build_form(snapshot: &Snapshot, name: &str) -> FormModel {
+    let build = snapshot.set.build(name).expect("the row exists");
+    let mut shared: Vec<_> = (snapshot.fields.iter())
+        .map(|field| {
+            let value = setting_value(field, build.settings.get(&field.key));
+            FormField::new(format!("set/{}", field.key), &field.label, value)
+        })
+        .collect();
+    shared.push(environment_field(&build.environment));
+    let local = local_environment_field(snapshot.local.build_environment.get(name));
+    configuration_form(snapshot, (Kind::Build, name), shared, vec![local])
+}
+
+fn run_form(snapshot: &Snapshot, name: &str) -> FormModel {
+    let run = snapshot.set.run(name).expect("the row exists");
+    let targets = launchable_targets(&snapshot.project);
+    let chosen =
+        (targets.iter()).position(|(unit, target)| unit.id == run.unit && target.id == run.target);
+    let target = FieldValue::OneOf {
+        options: (targets.iter())
+            .map(|(unit, target)| target_label(unit, target))
+            .collect(),
+        chosen,
+        otherwise: format!("{} {} (missing)", run.unit, run.target),
+    };
+    let builds = snapshot.set.builds.iter().map(|build| build.name.clone());
+    let build = FieldValue::OneOf {
+        options: std::iter::once("The active one".to_owned())
+            .chain(builds)
+            .collect(),
+        chosen: match &run.build {
+            None => Some(0),
+            Some(name) => (snapshot.set.builds.iter())
+                .position(|build| build.name == *name)
+                .map(|index| index + 1),
+        },
+        otherwise: run.build.clone().unwrap_or_default(),
+    };
+    let path = |path: Option<&PathBuf>| path.map(|path| path.display().to_string());
+    let directory = path(run.working_directory.as_ref()).unwrap_or_default();
+    let local_directory = path(snapshot.local.run_directory.get(name)).unwrap_or_default();
+    let mut shared = vec![
+        FormField::new("target", "Target", target),
+        FormField::new(
+            "arguments",
+            "Arguments",
+            FieldValue::text(words_text(&run.arguments), "--verbose 'two words'"),
+        ),
+        FormField::new(
+            "directory",
+            "Working directory",
+            FieldValue::text(directory, "The folder of the project"),
+        ),
+        environment_field(&run.environment),
+        FormField::new("build", "Build configuration", build),
+    ];
+    let is_test = chosen.is_some_and(|index| targets[index].1.kind == TargetKind::Test);
+    if !is_test {
+        let terminal = FormField::new(
+            "terminal",
+            "Run in the terminal",
+            FieldValue::Switch(run.terminal),
+        );
+        shared.insert(2, terminal.with_detail("To type into the program."));
+    }
+    let local = vec![
+        FormField::new(
+            "local-directory",
+            "Working directory",
+            FieldValue::text(local_directory, "The one above"),
+        ),
+        local_environment_field(snapshot.local.run_environment.get(name)),
+    ];
+    configuration_form(snapshot, (Kind::Run, name), shared, local)
+}
+
+/// Changes to the configurations.
+impl ConfigurationsView {
+    /// Applies what the user made of `field` to the selected configuration.
+    fn change(
         &self,
-        kind: Kind,
-        name: Option<&str>,
-        snapshot: &Snapshot,
+        field: &str,
+        input: FieldInput,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
-        let name = name.filter(|name| !name.is_empty()).map(str::to_owned);
+        let (snapshot, kind, name) = self.edited()?;
+        let workspace = &self.workspace;
+        let input = match input {
+            FieldInput::Text(text) => FieldInput::Text(text.trim().to_owned()),
+            other => other,
+        };
+        match (kind, field, input) {
+            (_, NAME, FieldInput::Text(new)) => {
+                rename(workspace, kind, name, new.clone(), cx)?;
+                *self.selected.borrow_mut() = Some(row(kind, &new));
+                Ok(())
+            }
+            (_, "environment" | "local-environment", FieldInput::Text(text)) => {
+                let environment = parse_environment(&text).map_err(CommandError::Failed)?;
+                let shared = field == "environment";
+                set_environment(workspace, (kind, name), shared, environment, cx)
+            }
+            (Kind::Build, field, input) => {
+                let key = field.strip_prefix("set/").unwrap_or_default();
+                let field = (snapshot.fields.iter())
+                    .find(|field| field.key == key)
+                    .ok_or_else(|| CommandError::failed("the setting no longer exists"))?;
+                set_setting(workspace, name, field, input, cx)
+            }
+            (Kind::Run, "arguments", FieldInput::Text(text)) => {
+                let arguments = words(&text)?;
+                edit_run(workspace, name, "arguments", cx, |run| {
+                    run.arguments = arguments
+                })
+            }
+            (Kind::Run, "directory", FieldInput::Text(text)) => {
+                let directory = (!text.is_empty()).then(|| PathBuf::from(text));
+                edit_run(workspace, name, "working directory", cx, |run| {
+                    run.working_directory = directory;
+                })
+            }
+            (Kind::Run, "local-directory", FieldInput::Text(text)) => {
+                set_local_directory(workspace, name, PathBuf::from(text), cx)
+            }
+            (Kind::Run, "terminal", FieldInput::Switch(on)) => {
+                edit_run(workspace, name, "terminal setting", cx, |run| {
+                    run.terminal = on
+                })
+            }
+            (Kind::Run, "target", FieldInput::Option(index)) => {
+                let targets = launchable_targets(&snapshot.project);
+                let (unit, target) = (targets.get(index))
+                    .map(|(unit, target)| (unit.id.clone(), target.id.clone()))
+                    .ok_or_else(|| CommandError::failed("the target no longer exists"))?;
+                edit_run(workspace, name, "target", cx, |run| {
+                    (run.unit, run.target) = (unit, target);
+                })
+            }
+            (Kind::Run, "build", FieldInput::Option(index)) => {
+                // The first option stands for the active one.
+                let build = match index.checked_sub(1) {
+                    None => None,
+                    Some(index) => {
+                        let build = snapshot.set.builds.get(index).ok_or_else(|| {
+                            CommandError::failed("the build configuration no longer exists")
+                        })?;
+                        Some(build.name.clone())
+                    }
+                };
+                edit_run(workspace, name, "build configuration", cx, |run| {
+                    run.build = build
+                })
+            }
+            _ => Err(CommandError::failed("this value cannot be changed so")),
+        }
+    }
+
+    /// The configuration that the form shows.
+    fn edited(&self) -> Result<(Snapshot, Kind, String), CommandError> {
+        let snapshot =
+            (self.snapshot()).ok_or_else(|| CommandError::failed("no project is open"))?;
+        let selected = self.selected(&snapshot);
+        let (kind, name) = configuration(&selected)
+            .ok_or_else(|| CommandError::failed("select a configuration first"))?;
+        let name = name.to_owned();
+        Ok((snapshot, kind, name))
+    }
+
+    /// Runs the button `action`.
+    fn act(&self, action: &str, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
+        let made = match action {
+            "new-build" => self.create(Kind::Build, cx)?,
+            "new-run" => self.create(Kind::Run, cx)?,
+            "duplicate" => {
+                let (snapshot, kind, name) = self.edited()?;
+                self.duplicate(kind, &name, &snapshot, cx)?
+            }
+            "delete" => {
+                let (_, kind, name) = self.edited()?;
+                return delete(&self.workspace, kind, name, cx);
+            }
+            _ => {
+                let chosen = self.edited();
+                let (kind, name) =
+                    chosen.map_or((Kind::Run, None), |(_, kind, name)| (kind, Some(name)));
+                return self.workspace.choose(kind, name, cx);
+            }
+        };
+        // The next thing to do is to name the new configuration.
+        *self.selected.borrow_mut() = Some(made);
+        (cx.shell).request_field(ViewId::literal(VIEW_CONFIGURATIONS), NAME);
+        Ok(())
+    }
+
+    /// Creates a configuration and returns its row. A build configuration starts
+    /// with the settings of the provider's first default; a run configuration
+    /// launches the target selected in Projects, or the first launchable one.
+    fn create(&self, kind: Kind, cx: &mut CommandContext<'_>) -> Result<String, CommandError> {
+        let snapshot =
+            (self.snapshot()).ok_or_else(|| CommandError::failed("no project is open"))?;
         let template = {
             let state = self.workspace.state.borrow();
-            let session = &state.active;
-            (session
-                .current
-                .as_ref()
-                .and_then(|current| current.provider.as_ref()))
-            .and_then(|provider| {
-                provider
-                    .default_build_configurations(&snapshot.project)
-                    .into_iter()
-                    .next()
+            let current = state.active.current.as_ref();
+            (current.and_then(|current| current.provider.as_ref())).and_then(|provider| {
+                let defaults = provider.default_build_configurations(&snapshot.project);
+                defaults.into_iter().next()
             })
         };
         let selected = self.workspace.scope();
@@ -612,16 +535,17 @@ impl ConfigurationsView {
             })
             .or_else(|| targets.first())
             .map(|(unit, target)| (unit.id.clone(), target.id.clone(), target.name.clone()));
+        let mut created = String::new();
         self.workspace.change(
             cx,
             None,
-            Box::new(move |set, _, _| {
-                let created = match kind {
+            Box::new(|set, _, _| {
+                created = match kind {
                     Kind::Build => {
                         let names = set.builds.iter().map(|build| build.name.as_str());
-                        let name = name.unwrap_or_else(|| unique_name("New configuration", names));
+                        let name = unique_name("New configuration", names);
                         let mut build = template.ok_or("this project has no build settings")?;
-                        build.name = name.clone();
+                        build.name.clone_from(&name);
                         build.environment.clear();
                         set.builds.push(build);
                         name
@@ -630,7 +554,7 @@ impl ConfigurationsView {
                         let (unit, target, target_name) =
                             target.ok_or("the project has nothing to launch")?;
                         let names = set.runs.iter().map(|run| run.name.as_str());
-                        let name = name.unwrap_or_else(|| unique_name(&target_name, names));
+                        let name = unique_name(&target_name, names);
                         set.runs.push(RunConfiguration {
                             name: name.clone(),
                             unit,
@@ -646,88 +570,73 @@ impl ConfigurationsView {
                 };
                 Ok(format!("Created configuration {created}"))
             }),
-        )
+        )?;
+        Ok(row(kind, &created))
     }
 
     /// Adds a copy of configuration `name`, with this machine's values, as
-    /// "<name> copy".
+    /// "<name> copy", and returns its row.
     fn duplicate(
         &self,
         kind: Kind,
         name: &str,
         snapshot: &Snapshot,
         cx: &mut CommandContext<'_>,
-    ) -> Result<(), CommandError> {
-        let name = name.to_owned();
+    ) -> Result<String, CommandError> {
+        let base = format!("{name} copy");
         let copy = match kind {
-            Kind::Build => unique_name(
-                &format!("{name} copy"),
-                snapshot.set.builds.iter().map(|build| build.name.as_str()),
-            ),
-            Kind::Run => unique_name(
-                &format!("{name} copy"),
-                snapshot.set.runs.iter().map(|run| run.name.as_str()),
-            ),
+            Kind::Build => {
+                let builds = snapshot.set.builds.iter();
+                unique_name(&base, builds.map(|build| build.name.as_str()))
+            }
+            Kind::Run => {
+                let runs = snapshot.set.runs.iter();
+                unique_name(&base, runs.map(|run| run.name.as_str()))
+            }
         };
         self.workspace.change(
             cx,
             None,
-            Box::new(move |set, local, _| {
+            Box::new(|set, local, _| {
+                let copied = |map: &mut BTreeMap<String, BTreeMap<String, String>>| {
+                    if let Some(environment) = map.get(name).cloned() {
+                        map.insert(copy.clone(), environment);
+                    }
+                };
                 match kind {
                     Kind::Build => {
-                        let mut build = set
-                            .build(&name)
-                            .ok_or("the configuration no longer exists")?
-                            .clone();
-                        build.name = copy.clone();
-                        set.builds.push(build);
-                        if let Some(environment) = local.build_environment.get(&name).cloned() {
-                            local.build_environment.insert(copy.clone(), environment);
-                        }
+                        let build = set.build(name).ok_or(GONE)?.clone();
+                        set.builds.push(BuildConfiguration {
+                            name: copy.clone(),
+                            ..build
+                        });
+                        copied(&mut local.build_environment);
                     }
                     Kind::Run => {
-                        let mut run = set
-                            .run(&name)
-                            .ok_or("the configuration no longer exists")?
-                            .clone();
-                        run.name = copy.clone();
-                        set.runs.push(run);
-                        if let Some(environment) = local.run_environment.get(&name).cloned() {
-                            local.run_environment.insert(copy.clone(), environment);
-                        }
-                        if let Some(directory) = local.run_directory.get(&name).cloned() {
+                        let run = set.run(name).ok_or(GONE)?.clone();
+                        set.runs.push(RunConfiguration {
+                            name: copy.clone(),
+                            ..run
+                        });
+                        copied(&mut local.run_environment);
+                        if let Some(directory) = local.run_directory.get(name).cloned() {
                             local.run_directory.insert(copy.clone(), directory);
                         }
                     }
                 }
                 Ok(format!("Duplicated {name} as {copy}"))
             }),
-        )
+        )?;
+        Ok(row(kind, &copy))
     }
 }
 
-/// Names of the variables in `environment`, without their values.
-fn hidden(environment: Option<&BTreeMap<String, String>>) -> String {
-    match environment.filter(|environment| !environment.is_empty()) {
-        Some(environment) => {
-            let names: Vec<&str> = environment.keys().map(String::as_str).collect();
-            format!("{} (values hidden)", names.join(" "))
-        }
-        None => "(none)".into(),
-    }
-}
+/// Why a change to a configuration that another program removed fails.
+const GONE: &str = "the configuration no longer exists";
 
-/// Puts `environment` under `name`, or removes the entry when it is empty.
-fn store(
-    map: &mut BTreeMap<String, BTreeMap<String, String>>,
-    name: &str,
-    environment: BTreeMap<String, String>,
-) {
-    if environment.is_empty() {
-        map.remove(name);
-    } else {
-        map.insert(name.to_owned(), environment);
-    }
+/// Text as a shell would split it.
+fn words(text: &str) -> Result<Vec<String>, CommandError> {
+    shlex::split(text).ok_or_else(|| CommandError::failed("the text has an unclosed quote"))
 }
 
 /// The targets a run configuration can launch, in project order.
@@ -742,78 +651,142 @@ fn target_label(unit: &Unit, target: &Target) -> String {
     format!("{}: {} {}", unit.name, target.kind.label(), target.name)
 }
 
-/// The configuration of `kind` whose escaped name is `escaped`.
-fn configuration_name(
-    snapshot: &Snapshot,
-    kind: Kind,
-    escaped: &str,
-) -> Result<String, CommandError> {
-    let names: Vec<&str> = match kind {
-        Kind::Build => snapshot
-            .set
-            .builds
-            .iter()
-            .map(|build| build.name.as_str())
-            .collect(),
-        Kind::Run => snapshot
-            .set
-            .runs
-            .iter()
-            .map(|run| run.name.as_str())
-            .collect(),
-    };
-    (names.into_iter())
-        .find(|name| key(name) == escaped)
-        .map(str::to_owned)
-        .ok_or_else(|| CommandError::failed("the configuration no longer exists"))
+/// Sets the variables of a configuration, those for everybody or those of this
+/// computer.
+fn set_environment(
+    workspace: &ProjectWorkspace,
+    (kind, name): (Kind, String),
+    shared: bool,
+    environment: BTreeMap<String, String>,
+    cx: &mut CommandContext<'_>,
+) -> Result<(), CommandError> {
+    workspace.change(
+        cx,
+        None,
+        Box::new(move |set, local, _| {
+            let place = if shared { "shared" } else { "this machine's" };
+            let changed = format!("{name}: {place} environment changed");
+            if shared {
+                *(match kind {
+                    Kind::Build => &mut set.build_mut(&name).ok_or(GONE)?.environment,
+                    Kind::Run => &mut set.run_mut(&name).ok_or(GONE)?.environment,
+                }) = environment;
+                return Ok(changed);
+            }
+            let map = match kind {
+                Kind::Build => &mut local.build_environment,
+                Kind::Run => &mut local.run_environment,
+            };
+            if environment.is_empty() {
+                map.remove(&name);
+            } else {
+                map.insert(name, environment);
+            }
+            Ok(changed)
+        }),
+    )
 }
 
-fn find_field<'a>(snapshot: &'a Snapshot, key: &str) -> Result<&'a SettingField, CommandError> {
-    (snapshot.fields.iter())
-        .find(|field| field.key == key)
-        .ok_or_else(|| CommandError::failed("the setting no longer exists"))
-}
-
-/// Replaces setting `key` of build configuration `name` with what `edit`
-/// makes of its value; `None` removes it.
-fn edit_setting(
+/// Sets the working directory that a run configuration has on this computer. An
+/// empty one leaves the shared one in effect.
+fn set_local_directory(
     workspace: &ProjectWorkspace,
     name: String,
-    key: String,
+    directory: PathBuf,
     cx: &mut CommandContext<'_>,
-    edit: impl FnOnce(Option<&Value>) -> Option<Value> + 'static,
+) -> Result<(), CommandError> {
+    let is_empty = directory.as_os_str().is_empty();
+    if !is_empty && !directory.is_absolute() {
+        return Err(CommandError::failed("this has to be an absolute path"));
+    }
+    workspace.change(
+        cx,
+        None,
+        Box::new(move |_, local, _| {
+            let changed = format!("{name}: this machine's working directory changed");
+            if is_empty {
+                local.run_directory.remove(&name);
+            } else {
+                local.run_directory.insert(name, directory);
+            }
+            Ok(changed)
+        }),
+    )
+}
+
+/// Changes the provider's setting `field` of build configuration `name`. A
+/// setting without a value is left out of the file.
+fn set_setting(
+    workspace: &ProjectWorkspace,
+    name: String,
+    field: &SettingField,
+    input: FieldInput,
+    cx: &mut CommandContext<'_>,
+) -> Result<(), CommandError> {
+    let option = |options: &[String], index: usize| {
+        let option = options.get(index).cloned();
+        option.ok_or_else(|| CommandError::failed("the choice no longer exists"))
+    };
+    let mut switched = None;
+    let value = match (&field.kind, input) {
+        (SettingKind::Text, FieldInput::Text(text)) => {
+            (!text.is_empty()).then(|| Value::from(text))
+        }
+        (SettingKind::Words, FieldInput::Text(text)) => {
+            let words = words(&text)?;
+            (!words.is_empty()).then(|| Value::from(words))
+        }
+        (SettingKind::Flag, FieldInput::Switch(on)) => on.then_some(Value::Bool(true)),
+        (SettingKind::OneOf(options), FieldInput::Option(index)) => {
+            Some(Value::from(option(options, index)?))
+        }
+        (SettingKind::AnyOf(options), FieldInput::Option(index)) => {
+            switched = Some(option(options, index)?);
+            None
+        }
+        _ => return Err(CommandError::failed("this value cannot be changed so")),
+    };
+    let key = field.key.clone();
+    workspace.change(
+        cx,
+        None,
+        Box::new(move |set, _, _| {
+            let build = set.build_mut(&name).ok_or(GONE)?;
+            let value = match switched {
+                None => value,
+                Some(option) => {
+                    let mut chosen = strings(build.settings.get(&key));
+                    match chosen.iter().position(|item| *item == option) {
+                        Some(index) => drop(chosen.remove(index)),
+                        None => chosen.push(option),
+                    }
+                    chosen.sort();
+                    (!chosen.is_empty()).then(|| Value::from(chosen))
+                }
+            };
+            let changed = format!("{name}: {key} changed");
+            match value {
+                Some(value) => build.settings.insert(key, value),
+                None => build.settings.remove(&key),
+            };
+            Ok(changed)
+        }),
+    )
+}
+
+/// Changes `what` of run configuration `name` with `edit`.
+fn edit_run(
+    workspace: &ProjectWorkspace,
+    name: String,
+    what: &str,
+    cx: &mut CommandContext<'_>,
+    edit: impl FnOnce(&mut RunConfiguration),
 ) -> Result<(), CommandError> {
     workspace.change(
         cx,
         None,
         Box::new(move |set, _, _| {
-            let build = (set.builds.iter_mut())
-                .find(|build| build.name == name)
-                .ok_or("the configuration no longer exists")?;
-            match edit(build.settings.get(&key)) {
-                Some(value) => build.settings.insert(key.clone(), value),
-                None => build.settings.remove(&key),
-            };
-            Ok(format!("{name}: {key} changed"))
-        }),
-    )
-}
-
-/// Changes run configuration `name` with `edit`, which names what changed.
-fn edit_run(
-    workspace: &ProjectWorkspace,
-    name: String,
-    cx: &mut CommandContext<'_>,
-    edit: impl FnOnce(&mut RunConfiguration, &Project) -> Result<String, String> + 'static,
-) -> Result<(), CommandError> {
-    workspace.change(
-        cx,
-        None,
-        Box::new(move |set, _, project| {
-            let run = (set.runs.iter_mut())
-                .find(|run| run.name == name)
-                .ok_or("the configuration no longer exists")?;
-            let what = edit(run, project)?;
+            edit(set.run_mut(&name).ok_or(GONE)?);
             Ok(format!("{name}: {what} changed"))
         }),
     )
@@ -828,6 +801,9 @@ fn rename(
     new: String,
     cx: &mut CommandContext<'_>,
 ) -> Result<(), CommandError> {
+    if old == new {
+        return Ok(());
+    }
     configurations::check_name(&new).map_err(CommandError::Failed)?;
     let (from, to) = (old.clone(), new.clone());
     workspace.change(
@@ -839,11 +815,7 @@ fn rename(
                     if set.build(&new).is_some() {
                         return Err(format!("a build configuration is already named {new}"));
                     }
-                    set.builds
-                        .iter_mut()
-                        .find(|build| build.name == old)
-                        .ok_or("the configuration no longer exists")?
-                        .name = new.clone();
+                    set.build_mut(&old).ok_or(GONE)?.name.clone_from(&new);
                     for run in &mut set.runs {
                         if run.build.as_deref() == Some(old.as_str()) {
                             run.build = Some(new.clone());
@@ -854,11 +826,7 @@ fn rename(
                     if set.run(&new).is_some() {
                         return Err(format!("a run configuration is already named {new}"));
                     }
-                    set.runs
-                        .iter_mut()
-                        .find(|run| run.name == old)
-                        .ok_or("the configuration no longer exists")?
-                        .name = new.clone();
+                    set.run_mut(&old).ok_or(GONE)?.name.clone_from(&new);
                 }
             }
             local.rename(kind, &old, &new);
@@ -903,38 +871,29 @@ fn delete(
 
 impl ViewProvider for ConfigurationsView {
     fn content(&self, _shell: &Shell) -> ViewContent {
-        ViewContent::Tree(TreeModel {
-            roots: self
-                .snapshot()
-                .map(|snapshot| self.items(&snapshot))
-                .unwrap_or_default(),
-            selected: self.selected.borrow().clone(),
-            empty_hint: "Open a project with build configurations.".into(),
-            input: Some(retrowork_platform::InputModel {
-                placeholder: "Select a name, value or New item, type, press Enter".into(),
-                // Values of this machine may be secrets.
-                clear_on_submit: true,
-                ..Default::default()
+        match self.snapshot() {
+            Some(snapshot) => ViewContent::TreeForm(self.tree(&snapshot), self.form(&snapshot)),
+            None => ViewContent::Tree(TreeModel {
+                empty_hint: "Open a project with build configurations.".into(),
+                ..TreeModel::default()
             }),
-            ..TreeModel::default()
-        })
+        }
     }
 
     fn handle(&self, event: ViewEvent, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
         match event {
-            ViewEvent::TreeSelect(node) => *self.selected.borrow_mut() = Some(node),
-            ViewEvent::TreeToggle(node) => {
-                let mut toggled = self.toggled.borrow_mut();
-                if !toggled.remove(&node) {
-                    toggled.insert(node.clone());
+            ViewEvent::TreeSelect(row) | ViewEvent::TreeActivate(row) => {
+                *self.selected.borrow_mut() = Some(row);
+            }
+            ViewEvent::TreeToggle(row) => {
+                let mut closed = self.closed.borrow_mut();
+                if !closed.remove(&row) {
+                    closed.insert(row.clone());
                 }
-                *self.selected.borrow_mut() = Some(node);
+                *self.selected.borrow_mut() = Some(row);
             }
-            ViewEvent::TreeActivate(node) => {
-                *self.selected.borrow_mut() = Some(node.clone());
-                self.activate(&node, cx)?;
-            }
-            ViewEvent::InputSubmitted(text) => self.type_in(&text, cx)?,
+            ViewEvent::FieldChanged(field, input) => self.change(&field, input, cx)?,
+            ViewEvent::InputAction { action, .. } => self.act(&action, cx)?,
             _ => {}
         }
         Ok(())

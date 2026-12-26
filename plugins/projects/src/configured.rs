@@ -214,9 +214,6 @@ impl ProjectWorkspace {
             let Some(current) = &session.current else {
                 return;
             };
-            if session.argument_saves.idle().is_err() {
-                return;
-            }
             let read = config::ProjectConfig::read_optional_text(&current.project.root);
             if session.configured.is_known(&read) {
                 return;
@@ -233,9 +230,6 @@ impl ProjectWorkspace {
         let changed = {
             let mut state = self.state.borrow_mut();
             let session = &mut state.active;
-            if session.argument_saves.idle().is_err() {
-                return;
-            }
             let Some(ProjectSession { project, provider }) = &mut session.current else {
                 return;
             };
@@ -278,9 +272,6 @@ impl ProjectWorkspace {
                     configured.set = set;
                     configured.text = read.expect("valid shared text was read");
                     configured.error = None;
-                    session
-                        .argument_saves
-                        .configurations_changed(&configured.set, None);
                     changed
                 }
                 Err(reason) => {
@@ -317,18 +308,16 @@ impl ProjectWorkspace {
         renamed: Option<(Kind, &str, &str)>,
         change: Box<Change<'_>>,
     ) -> Result<(), CommandError> {
-        self.state
-            .borrow()
-            .active
-            .argument_saves
-            .idle()
-            .map_err(CommandError::Failed)?;
         self.reload(cx);
         let description = {
             let mut state = self.state.borrow_mut();
             let session = &mut state.active;
             let ProjectSession { project, provider } = (session.current.as_ref())
                 .ok_or_else(|| CommandError::failed("no project is open"))?;
+            let shared = project.root.join(config::CONFIG_PATH);
+            if let Some(reason) = cx.shell.file_reservation_reason(&shared, None) {
+                return Err(CommandError::failed(reason));
+            }
             let configured = &mut session.configured;
             if let Some(error) = &configured.error {
                 return Err(CommandError::Failed(format!(
@@ -370,9 +359,6 @@ impl ProjectWorkspace {
                 configured.text = config::ProjectConfig::read_text(&project.root).ok();
             }
             configured.set = set;
-            session
-                .argument_saves
-                .configurations_changed(&configured.set, renamed);
             description
         };
         cx.shell
@@ -391,12 +377,6 @@ impl ProjectWorkspace {
         name: Option<String>,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
-        self.state
-            .borrow()
-            .active
-            .argument_saves
-            .idle()
-            .map_err(CommandError::Failed)?;
         self.reload(cx);
         let description = {
             let mut state = self.state.borrow_mut();
