@@ -476,7 +476,10 @@ fn a_program_of_the_project_runs_in_a_terminal() {
     first.input(b"you\r".into());
     let ended = |platform: &Platform| {
         let model = model(platform);
-        (model.tabs[0].folder == "ended").then(|| model.screen.unwrap().picture())
+        let screen = model.screen.filter(|_| model.tabs[0].folder == "ended")?;
+        // The terminal writes this a moment after the end.
+        let picture = screen.picture();
+        (picture.text().contains("[The program ended")).then_some(picture)
     };
     let picture = app.until("end", ended);
     assert!(picture.text().contains("Hello you, see notes/one.txt:2"));
