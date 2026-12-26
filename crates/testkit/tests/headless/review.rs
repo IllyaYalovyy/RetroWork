@@ -845,10 +845,13 @@ fn a_review_shows_and_hides_what_the_user_asks_for(cx: &mut TestAppContext) {
     ui.click("doc.review.unchanged").unwrap();
     ui.visible(&hidden).unwrap();
 
-    // In one column the old lines have no editor of their own.
+    // In one column the old lines have no editor of their own. The menu of the
+    // review opens from the one of Git.
     ui.click("doc.review.sides").unwrap();
     ui.expect_absent(&id(".old")).unwrap();
-    ui.click("doc.review.sides").unwrap();
+    ui.click("menu.git").unwrap();
+    ui.point_at("menu.review").unwrap();
+    ui.click("menu.review.toggle-sides").unwrap();
     ui.visible(&id(".old")).unwrap();
 
     // A collapsed file stays so while the user goes past it.

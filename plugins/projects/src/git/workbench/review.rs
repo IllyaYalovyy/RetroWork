@@ -979,20 +979,29 @@ impl Git {
             let context = MenuContext::Gutter(mark_kind(kind));
             cx.context_menu_item(context, "review", "Review This Change", id.clone(), None, 0)?;
         }
-        let menu = MenuId::literal(MENU_GIT);
-        cx.menu_item(
-            menu.clone(),
-            "review",
-            "Review Changes",
-            id.clone(),
-            None,
-            1,
-        )?;
-        for (order, command) in (100..).zip(ReviewCommand::ALL) {
+        let git = MenuId::literal(MENU_GIT);
+        cx.menu_item(git.clone(), "review", "Review Changes", id.clone(), None, 1)?;
+        let menu = MenuId::literal(MENU_REVIEW);
+        cx.submenu(menu.clone(), "Review", git, 100)?;
+        for (order, command) in (0..).zip(ReviewCommand::ALL) {
             let (item, id) = (
                 command.id().trim_start_matches("review."),
                 CommandId::literal(command.id()),
             );
+            let group = match command {
+                ReviewCommand::NextChange
+                | ReviewCommand::PreviousChange
+                | ReviewCommand::NextFile
+                | ReviewCommand::PreviousFile
+                | ReviewCommand::OtherPlace => 0,
+                ReviewCommand::RevertChange | ReviewCommand::StageChange => 100,
+                ReviewCommand::ToggleFile
+                | ReviewCommand::ToggleSides
+                | ReviewCommand::ToggleUnchanged
+                | ReviewCommand::ToggleReviewed
+                | ReviewCommand::HideUses => 200,
+            };
+            let order = group + order;
             cx.menu_item(menu.clone(), item, command.title(), id, None, order)?;
         }
         cx.key_binding("ctrl-alt-e", id.clone(), None)?;

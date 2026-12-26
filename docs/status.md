@@ -1657,7 +1657,7 @@ queries match.
 The menu bar works with the keyboard: Alt and the underlined letter of a title
 open its menu, the arrows go through items, submenus and the neighbouring
 menus, Enter runs an item, and Escape gives the keyboard back. Lines separate
-groups of items that belong together: the review commands are in the Git menu,
+groups of items that belong together: the review commands are in Git > Review,
 starting and attaching the debugger in the Debug menu, and going to a line in
 the Go menu. The View menu has the panes and how things look; docks, the
 places of panels, tabs and editor groups are in the Window menu. Undo, Redo,

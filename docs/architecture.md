@@ -477,10 +477,13 @@ every menu in the component library's `PopupMenu`, the popup of its `menu`
 module, which has the keyboard while it is open. It takes the letter that
 opens a menu with Alt from the title: the first that no menu before it has. A
 command with choices opens them in a submenu, with the commands that change
-them below. A command that hides itself while it is unavailable
-(`CommandDefinition::hide_when_unavailable`) is left out, and so is one that
-is about something that is not open, such as the actions of Ninja in a Cargo
-project (`relevant_when`); any other disabled item carries its reason. An open
+them below. `ActivationContext::submenu` adds a menu that opens from a row of
+another one, as those for the review in front and for conflicts open from the Git
+menu. It has no row while it has nothing to show. A command that hides itself
+while it is unavailable (`CommandDefinition::hide_when_unavailable`) is left
+out, and so is one that is about something that is not open, such as the actions
+of Ninja in a Cargo project (`relevant_when`); any other disabled item carries
+its reason. An open
 menu follows changes of its commands. While one of its submenus is open it
 waits with that, because the popup closes a submenu when its menu changes.
 `ActivationContext::menu_key` names a key that the text editor handles itself,

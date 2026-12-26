@@ -143,6 +143,8 @@ pub const MENU_CARGO: &str = "cargo";
 /// The menu for everything about Git, which the branch in the status bar opens
 /// too.
 pub const MENU_GIT: &str = "git";
+/// The menu for the review in front, which opens from the Git menu.
+pub const MENU_REVIEW: &str = "review";
 
 /// Opens the folder in the `directory` argument, or asks for one with the
 /// system picker. A folder that its provider cannot open without

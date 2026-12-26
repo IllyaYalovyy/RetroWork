@@ -18,8 +18,8 @@ use crate::{
     command::{CommandContext, CommandError, CommandSpec},
     contribution::{
         ContextMenuItem, Contributions, DocumentFactory, DocumentObserver, KeyBinding, KeyChord,
-        MenuContext, MenuItem, MenuSpec, SessionState, StatusAction, StatusItem, StatusLabel,
-        ToolbarGroup, ToolbarItem, ViewAction, ViewLocation, ViewSpec,
+        MenuContext, MenuItem, MenuPlace, MenuSpec, SessionState, StatusAction, StatusItem,
+        StatusLabel, ToolbarGroup, ToolbarItem, ViewAction, ViewLocation, ViewSpec,
     },
     core::CORE_MODULE_ID,
     id::{CommandId, DocumentKind, MenuId, ModuleId, ViewId},
@@ -288,6 +288,38 @@ impl<'a> ActivationContext<'a> {
 
     /// Adds a top-level menu. Menus are shown by ascending `order`, then id.
     pub fn menu(&mut self, id: MenuId, title: &str, order: i32) -> Result<(), ActivationError> {
+        self.add_menu(id, title, MenuPlace::Bar, order)
+    }
+
+    /// Adds a menu that is not in the menu bar, for [`Self::status_menu`] to
+    /// open.
+    pub fn popup_menu(&mut self, id: MenuId, title: &str) -> Result<(), ActivationError> {
+        self.add_menu(id, title, MenuPlace::Label, i32::MAX)
+    }
+
+    /// Adds a menu that opens beside a row of `parent`, which must be registered.
+    /// The row stands at `order` among the items there, and is left out while
+    /// the new menu has nothing to show.
+    pub fn submenu(
+        &mut self,
+        id: MenuId,
+        title: &str,
+        parent: MenuId,
+        order: i32,
+    ) -> Result<(), ActivationError> {
+        if !self.menu_exists(&parent) {
+            return Err(ActivationError::new(format!("unknown menu `{parent}`")));
+        }
+        self.add_menu(id, title, MenuPlace::Menu(parent), order)
+    }
+
+    fn add_menu(
+        &mut self,
+        id: MenuId,
+        title: &str,
+        place: MenuPlace,
+        order: i32,
+    ) -> Result<(), ActivationError> {
         if self.menu_exists(&id) {
             return Err(ActivationError::new(format!(
                 "menu `{id}` is already registered"
@@ -297,18 +329,9 @@ impl<'a> ActivationContext<'a> {
             id,
             title: title.to_owned(),
             order,
-            in_bar: true,
+            place,
             owner: self.manifest.id.clone(),
         });
-        Ok(())
-    }
-
-    /// Adds a menu that is not in the menu bar, for [`Self::status_menu`] to
-    /// open.
-    pub fn popup_menu(&mut self, id: MenuId, title: &str) -> Result<(), ActivationError> {
-        self.menu(id, title, i32::MAX)?;
-        let menu = self.staged.menus.last_mut().expect("the menu was added");
-        menu.in_bar = false;
         Ok(())
     }
 

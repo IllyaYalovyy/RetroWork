@@ -206,6 +206,7 @@ impl Git {
         cx.provide(git.clone())?;
         cx.manage(git.clone());
         cx.observe_documents(git.clone());
+        cx.menu(MenuId::literal(MENU_GIT), "Git", 170)?;
         git.contribute_changes(cx)?;
         git.contribute_review(cx)?;
         git.contribute_tests(cx)?;

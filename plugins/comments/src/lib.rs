@@ -57,7 +57,7 @@ use retrowork_platform::{
     ViewEvent, ViewId, ViewLocation, ViewProvider,
     core::{MENU_TOOLS, MENU_VIEW},
 };
-use retrowork_projects::{MENU_GIT, ProjectWorkspace, VIEW_FILES, VIEW_TREE};
+use retrowork_projects::{MENU_REVIEW, ProjectWorkspace, VIEW_FILES, VIEW_TREE};
 use semver::Version;
 use serde_json::json;
 
@@ -272,8 +272,8 @@ fn contribute_reviews(
             .hide_when_unavailable(),
     )?;
     cx.command_keywords(&changes, &["claude", "ai", "diff", "check"])?;
-    let menu = MenuId::literal(MENU_GIT);
-    cx.menu_item(menu, "review-with-assistant", title, changes, None, 130)?;
+    let menu = MenuId::literal(MENU_REVIEW);
+    cx.menu_item(menu, "review-with-assistant", title, changes, None, 300)?;
 
     let code = CommandId::literal(COMMAND_REVIEW_CODE);
     let (known, asked) = (Rc::clone(comments), Rc::clone(comments));

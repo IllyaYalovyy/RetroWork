@@ -170,15 +170,16 @@ impl Git {
         }))?;
         cx.command_keywords(&id, &["review", "diff", "branch", "tag", "since", "base"])?;
         let menu = MenuId::literal(MENU_GIT);
-        cx.menu_item(menu.clone(), "compare", title, id, None, 2)?;
+        cx.menu_item(menu, "compare", title, id, None, 2)?;
+        let menu = MenuId::literal(MENU_REVIEW);
         for (name, title, forward, keys, order) in [
-            (NEXT_COMMIT, "Next Commit", true, "ctrl-alt-n", 120),
+            (NEXT_COMMIT, "Next Commit", true, "ctrl-alt-n", 50),
             (
                 PREVIOUS_COMMIT,
                 "Previous Commit",
                 false,
                 "ctrl-alt-shift-n",
-                121,
+                51,
             ),
         ] {
             let id = CommandId::literal(name);

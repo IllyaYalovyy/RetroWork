@@ -101,8 +101,9 @@ pub use command::{
 };
 pub use contribution::{
     ContextMenuItem, Contributions, DocumentFactory, DocumentObserver, KeyBinding, KeyChord,
-    MenuContext, MenuItem, MenuSpec, OpenedDocument, SessionState, StatusAction, StatusLabel,
-    StatusPart, StatusProgress, ToolbarGroup, ToolbarItem, ViewAction, ViewLocation, ViewSpec,
+    MenuContext, MenuItem, MenuPlace, MenuSpec, OpenedDocument, SessionState, StatusAction,
+    StatusLabel, StatusPart, StatusProgress, ToolbarGroup, ToolbarItem, ViewAction, ViewLocation,
+    ViewSpec,
 };
 pub use form::{BarModel, FieldInput, FieldValue, FormField, FormModel, FormSection};
 pub use groups::{EditorGroup, EditorGroups, GroupId, SplitAxis};

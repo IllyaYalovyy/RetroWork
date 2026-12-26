@@ -414,7 +414,6 @@ impl Git {
         self: &Rc<Self>,
         cx: &mut ActivationContext<'_>,
     ) -> Result<(), ActivationError> {
-        cx.menu(MenuId::literal(MENU_GIT), "Git", 170)?;
         let git = self.clone();
         cx.status_menu("status.git", 10, MenuId::literal(MENU_GIT), move |_| {
             git.status_label()

@@ -29,7 +29,9 @@ use gpui::{
     },
     deferred,
 };
-use retrowork_platform::{Choice, DocumentId, GroupId, GutterClick, MenuContext, TextPoint};
+use retrowork_platform::{
+    Choice, DocumentId, GroupId, GutterClick, MenuContext, MenuItem, MenuPlace, TextPoint,
+};
 use std::collections::HashSet;
 
 /// Opens the context menu of what has the keyboard. `key` is the chord that
@@ -100,10 +102,7 @@ struct MenuRow {
     title: String,
     /// The shortcut of the same command, shown at the right; empty for none.
     chord: String,
-    command: CommandId,
-    args: Option<Value>,
-    /// What the command can run with, which a submenu offers.
-    choices: Option<Vec<Choice>>,
+    action: RowAction,
     /// Why the command cannot run now, if it cannot.
     disabled: Option<String>,
     /// Whether what the command switches is on, or the row is the choice in
@@ -113,6 +112,23 @@ struct MenuRow {
     group: i32,
     /// The document and text place a right-click in the editor landed on.
     clicked: Option<(DocumentId, TextPoint)>,
+}
+
+/// What a row of a menu does.
+#[derive(Clone, PartialEq)]
+enum RowAction {
+    /// It runs a command with these arguments.
+    Run(CommandId, Option<Value>),
+    /// It opens a submenu with what the command can run with.
+    Choose(CommandId, Vec<Choice>),
+    /// It opens another menu, which has these rows.
+    Open(Vec<MenuRow>),
+}
+
+impl RowAction {
+    fn opens_submenu(&self) -> bool {
+        !matches!(self, Self::Run(..))
+    }
 }
 
 /// Height of a row of the library's popup menu.
@@ -603,7 +619,7 @@ impl Workbench {
         let frame = self.frame.borrow();
         let mut rows = rows
             .iter()
-            .filter(|row| row.choices.is_some() && row.disabled.is_none());
+            .filter(|row| row.action.opens_submenu() && row.disabled.is_none());
         rows.any(|row| {
             (frame.nodes.iter()).any(|node| match node.id.strip_prefix(&row.id) {
                 Some("") => node.bounds.contains(pointer),
@@ -622,35 +638,54 @@ impl Workbench {
         }
     }
 
+    /// The items of `menu` and the menus that open from it, in order.
     fn bar_rows(&self, menu: &MenuId, scope: Scope) -> Vec<MenuRow> {
-        (self.platform.contributions().menu_items(menu).into_iter())
-            .filter_map(|item| {
-                let disabled = self.menu_disabled_reason(&item.command, item.args.as_ref());
-                if (self.platform).command_hidden(&item.command, disabled.is_some()) {
-                    return None;
-                }
-                let choices = (item.args.is_none())
-                    .then(|| self.platform.command_choices(&item.command))
-                    .flatten();
-                Some(MenuRow {
-                    id: format!("menu.{menu}.{}", item.id),
-                    title: item.title.clone(),
-                    chord: self.shown_chord(
-                        scope,
-                        &item.command,
-                        item.args.as_ref(),
-                        item.key.as_ref(),
-                    ),
-                    checked: self.platform.command_checked(&item.command) == Some(true),
-                    command: item.command.clone(),
-                    args: item.args.clone(),
-                    choices,
-                    disabled,
-                    group: item.order.div_euclid(100),
-                    clicked: None,
-                })
-            })
-            .collect()
+        let contributions = self.platform.contributions();
+        let items = (contributions.menu_items(menu).into_iter())
+            .filter_map(|item| Some((item.order, &*item.id, self.item_row(item, scope)?)));
+        let submenus = contributions.submenus(menu).filter_map(|submenu| {
+            let rows = self.bar_rows(&submenu.id, scope);
+            let row = (!rows.is_empty()).then(|| MenuRow {
+                id: format!("menu.{}", submenu.id),
+                title: submenu.title.clone(),
+                chord: String::new(),
+                action: RowAction::Open(rows),
+                disabled: None,
+                checked: false,
+                group: submenu.order.div_euclid(100),
+                clicked: None,
+            });
+            Some((submenu.order, submenu.id.as_str(), row?))
+        });
+        let mut rows: Vec<_> = items.chain(submenus).collect();
+        rows.sort_by_key(|(order, id, _)| (*order, *id));
+        rows.into_iter().map(|(_, _, row)| row).collect()
+    }
+
+    /// The row of `item`, unless its command is hidden now.
+    fn item_row(&self, item: &MenuItem, scope: Scope) -> Option<MenuRow> {
+        let (command, args) = (&item.command, item.args.as_ref());
+        let disabled = self.menu_disabled_reason(command, args);
+        if (self.platform).command_hidden(command, disabled.is_some()) {
+            return None;
+        }
+        let choices = match args {
+            None => self.platform.command_choices(command),
+            Some(_) => None,
+        };
+        Some(MenuRow {
+            id: format!("menu.{}.{}", item.menu, item.id),
+            title: item.title.clone(),
+            chord: self.shown_chord(scope, command, args, item.key.as_ref()),
+            checked: self.platform.command_checked(command) == Some(true),
+            action: match choices {
+                Some(choices) => RowAction::Choose(command.clone(), choices),
+                None => RowAction::Run(command.clone(), args.cloned()),
+            },
+            disabled,
+            group: item.order.div_euclid(100),
+            clicked: None,
+        })
     }
 
     /// How the shortcut of `command` with `args` is written, or else the key
@@ -700,9 +735,7 @@ impl Workbench {
                         id: format!("{id}.{}", choice.id),
                         title: choice.label,
                         chord: String::new(),
-                        command: item.command.clone(),
-                        args: Some(choice.args),
-                        choices: None,
+                        action: RowAction::Run(item.command.clone(), Some(choice.args)),
                         disabled: choice.unavailable,
                         checked: choice.selected,
                         group: item.order.div_euclid(100),
@@ -726,10 +759,8 @@ impl Workbench {
                         item.args.as_ref(),
                         item.key.as_ref(),
                     ),
-                    command: item.command.clone(),
-                    choices: None,
+                    action: RowAction::Run(item.command.clone(), args),
                     disabled,
-                    args,
                     checked: false,
                     group: item.order.div_euclid(100),
                     clicked,
@@ -750,18 +781,29 @@ impl Workbench {
         let tells_reasons = source.context_id().is_some();
         (rows.iter())
             .map(|row| {
-                let item = if let Some(choices) = &row.choices {
-                    let (id, command) = (row.id.clone(), row.command.clone());
-                    let choices = self.choice_items(id, command, choices.clone(), scope, cx);
-                    let submenu = PopupMenu::build(window, cx, |menu, window, _| {
-                        choices(fitted(menu, window))
-                    });
-                    PopupMenuItem::submenu(row.title.clone(), submenu)
-                        .disabled(row.disabled.is_some())
-                } else {
-                    let (owner, frame) = (cx.weak_entity(), Rc::clone(&self.frame));
-                    row.clone().item(tells_reasons, owner, frame)
+                let submenu = match &row.action {
+                    RowAction::Run(command, args) => {
+                        let (owner, frame) = (cx.weak_entity(), Rc::clone(&self.frame));
+                        let run = (command.clone(), args.clone());
+                        let item = row.clone().item(run, tells_reasons, owner, frame);
+                        return (row.group, item);
+                    }
+                    RowAction::Choose(command, choices) => {
+                        let (id, command) = (row.id.clone(), command.clone());
+                        let choices = self.choice_items(id, command, choices.clone(), scope, cx);
+                        PopupMenu::build(window, cx, |menu, window, _| {
+                            choices(fitted(menu, window))
+                        })
+                    }
+                    RowAction::Open(rows) => {
+                        let items = self.popup_items(source, rows, scope, window, cx);
+                        PopupMenu::build(window, cx, |menu, window, _| {
+                            with_lines(fitted(menu, window), items)
+                        })
+                    }
                 };
+                let item = PopupMenuItem::submenu(row.title.clone(), submenu)
+                    .disabled(row.disabled.is_some());
                 (row.group, item)
             })
             .collect()
@@ -891,7 +933,7 @@ impl Workbench {
                 });
                 let first = known.unwrap_or(menu.top() + px(MENU_PADDING + ROW_HEIGHT / 2.));
                 for (at, (_, row)) in rows.iter().enumerate() {
-                    if row.choices.is_some() {
+                    if row.action.opens_submenu() {
                         let middle = gpui::point(menu.center().x, first + below_first(at));
                         let size = gpui::size(menu.size.width, px(ROW_HEIGHT));
                         let bounds = Bounds::centered_at(middle, size);
@@ -910,7 +952,9 @@ impl Workbench {
         let contributions = self.platform.contributions();
         let mut taken = HashSet::new();
         (contributions.menus().into_iter())
-            .filter(|menu| menu.in_bar && !contributions.menu_items(&menu.id).is_empty())
+            .filter(|menu| {
+                menu.place == MenuPlace::Bar && !contributions.menu_items(&menu.id).is_empty()
+            })
             .map(|menu| BarMenu {
                 id: menu.id.clone(),
                 title: menu.title.clone(),
@@ -1128,11 +1172,11 @@ impl MenuSource {
 
 impl MenuRow {
     fn probe(&self) -> Probe {
-        let value = match &self.choices {
-            Some(choices) => (choices.iter().find(|choice| choice.selected))
+        let value = match &self.action {
+            RowAction::Choose(_, choices) => (choices.iter().find(|choice| choice.selected))
                 .map(|choice| choice.label.clone())
                 .unwrap_or_default(),
-            None => self.chord.clone(),
+            RowAction::Run(..) | RowAction::Open(_) => self.chord.clone(),
         };
         let probe = Probe::new(self.id.clone(), Role::MenuItem, self.title.clone())
             .selected(self.checked)
@@ -1144,11 +1188,12 @@ impl MenuRow {
         }
     }
 
-    /// Shows the title and the shortcut. An enabled item runs its command when
-    /// clicked or confirmed. A disabled one shows why, in the row if
+    /// Shows the title and the shortcut. An enabled item runs `command` with
+    /// `args` when clicked or confirmed. A disabled one shows why, in the row if
     /// `tells_reasons` and else in a tooltip.
     fn item(
         self,
+        (command, args): (CommandId, Option<Value>),
         tells_reasons: bool,
         owner: WeakEntity<Workbench>,
         frame: SharedFrame,
@@ -1203,7 +1248,7 @@ impl MenuRow {
                     );
                 }
                 this.settle_on_found_row(window, cx);
-                this.execute(&self.command, self.args.as_ref(), window, cx);
+                this.execute(&command, args.as_ref(), window, cx);
             });
         });
         marked(item, title, checked)

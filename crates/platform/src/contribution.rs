@@ -14,27 +14,39 @@ use crate::{
     command::{CommandContext, CommandError, CommandSpec, RegisteredCommand},
     id::{CommandId, DocumentKind, MenuId, ModuleId, ViewId},
     model::{Severity, Tone, ViewProvider},
+    palette::SEPARATOR,
     profiles::ProfileSpec,
     shell::Shell,
 };
+
+/// Where a menu opens.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MenuPlace {
+    /// In the menu bar.
+    Bar,
+    /// Only from status labels.
+    Label,
+    /// Beside a row of the menu with this id.
+    Menu(MenuId),
+}
 
 /// A menu. Items are added separately, by any module.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MenuSpec {
     /// Unique across menus; part of the automation id `menu.<id>`.
     pub id: MenuId,
-    /// Label shown in the menu bar.
+    /// The label that opens it.
     pub title: String,
-    /// Position among menus, lowest first.
+    /// Position among the menus of the bar, or among the items of the menu that
+    /// it opens from, lowest first.
     pub order: i32,
-    /// Whether the menu bar has it. Another menu opens only from a status
-    /// label.
-    pub in_bar: bool,
+    /// Where it opens.
+    pub place: MenuPlace,
     /// The module that registered it.
     pub owner: ModuleId,
 }
 
-/// An item of a top-level menu.
+/// An item of a menu.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MenuItem {
     /// The menu this item belongs to.
@@ -728,6 +740,24 @@ impl Contributions {
         let mut menus: Vec<&MenuSpec> = self.menus.iter().collect();
         menus.sort_by(|a, b| (a.order, &a.id).cmp(&(b.order, &b.id)));
         menus
+    }
+
+    /// The menus that open from a row of `menu`.
+    pub fn submenus(&self, menu: &MenuId) -> impl Iterator<Item = &MenuSpec> {
+        (self.menus.iter()).filter(move |spec| spec.place == MenuPlace::Menu(menu.clone()))
+    }
+
+    /// The titles of the menus that lead to the items of `menu`, such as
+    /// `Git › Review`.
+    pub fn menu_path(&self, menu: &MenuSpec) -> String {
+        let parent = match &menu.place {
+            MenuPlace::Menu(id) => self.menus.iter().find(|spec| &spec.id == id),
+            MenuPlace::Bar | MenuPlace::Label => None,
+        };
+        match parent {
+            Some(parent) => format!("{}{SEPARATOR}{}", self.menu_path(parent), menu.title),
+            None => menu.title.clone(),
+        }
     }
 
     /// Items of `menu` in display order.

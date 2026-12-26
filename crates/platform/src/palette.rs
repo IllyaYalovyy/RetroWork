@@ -16,7 +16,7 @@ use crate::{
 };
 
 /// Separates the place of an entry from its name in [`PaletteCommand::path`].
-const SEPARATOR: &str = " › ";
+pub(crate) const SEPARATOR: &str = " › ";
 
 /// One runnable entry of a command palette: a command with the arguments of
 /// the control, shortcut or choice that offers it.
@@ -199,8 +199,9 @@ impl Platform {
             entries: Vec::new(),
         };
         for menu in contributions.menus() {
+            let place = contributions.menu_path(menu);
             for item in contributions.menu_items(&menu.id) {
-                listing.offer(&item.command, item.args.as_ref(), &menu.title, &item.title);
+                listing.offer(&item.command, item.args.as_ref(), &place, &item.title);
             }
         }
         for context in contributions.menu_contexts() {

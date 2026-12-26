@@ -27,6 +27,8 @@ use crate::{
 
 const NEXT: &str = "git.next-conflict";
 const PREVIOUS: &str = "git.previous-conflict";
+/// The menu of these commands, which opens from the Git menu.
+const MENU: &str = "conflicts";
 
 /// The commands that decide the conflicts at the caret, with their shortcuts.
 const TAKE: [(&str, &str, &str, Version); 3] = [
@@ -101,14 +103,15 @@ impl Git {
         self: &Rc<Self>,
         cx: &mut ActivationContext<'_>,
     ) -> Result<(), ActivationError> {
-        let menu = MenuId::literal(MENU_GIT);
+        let menu = MenuId::literal(MENU);
+        cx.submenu(menu.clone(), "Conflicts", MenuId::literal(MENU_GIT), 550)?;
         let walks = [
             (NEXT, "Next Conflict", "f7", true),
             (PREVIOUS, "Previous Conflict", "shift-f7", false),
         ];
-        for (order, (id, title, chord, forward)) in (550..).zip(walks) {
+        for (order, (id, title, chord, forward)) in (0..).zip(walks) {
             let command = CommandId::literal(id);
-            let (git, available, relevant) = (self.clone(), self.clone(), self.clone());
+            let (git, available) = (self.clone(), self.clone());
             let definition = CommandDefinition::new(command.clone(), title, move |cx| {
                 git.go_to_conflict(forward, cx)
             });
@@ -118,13 +121,13 @@ impl Git {
                         let (_, merge) = available.merge_to_end(shell)?;
                         (merge.unresolved().next()).map_or_else(|| Err(NO_MERGE.into()), |_| Ok(()))
                     })
-                    .relevant_when(move |shell, _| relevant.merge_to_end(shell).is_ok()),
+                    .hide_when_unavailable(),
             )?;
             cx.menu_item(menu.clone(), item(id), title, command.clone(), None, order)?;
             cx.key_binding(chord, command.clone(), None)?;
             cx.command_keywords(&command, &["merge", "resolve"])?;
         }
-        for (order, (id, title, chord, version)) in (552..).zip(TAKE) {
+        for (order, (id, title, chord, version)) in (100..).zip(TAKE) {
             let command = CommandId::literal(id);
             let (available, relevant) = (self.clone(), self.clone());
             let definition = CommandDefinition::new(command.clone(), title, move |cx| {
@@ -142,7 +145,7 @@ impl Git {
             )?;
             cx.menu_item(menu.clone(), item(id), title, command.clone(), None, order)?;
             let editor = MenuContext::Editor;
-            cx.context_menu_item(editor, item(id), title, command.clone(), None, order - 252)?;
+            cx.context_menu_item(editor, item(id), title, command.clone(), None, order + 200)?;
             cx.key_binding(chord, command.clone(), None)?;
             cx.command_keywords(&command, &["conflict", "merge", "resolve", "accept"])?;
         }

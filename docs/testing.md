@@ -195,7 +195,7 @@ the headless driver advances its clock by the tooltip delay. Ids:
 
 | Id | Element |
 |---|---|
-| `menu.<menu>`, `menu.<menu>.<item>` | menu title, item of the open menu |
+| `menu.<menu>`, `menu.<menu>.<item>` | menu title or row that opens a menu, item of the open menu |
 | `menu.<menu>.<item>.<choice>`, `menu.<menu>.<item>.<command>` | choice in the open submenu, and a command that changes the choices |
 | `context.<context>`, `context.<context>.<item>` | open context menu (`editor`, `tab`, `tree.<view>`, `list.<view>`, `view.<view>`) and its item |
 | `palette.query`, `palette.count`, `palette.empty` | command palette's search field (value is its text), count of matches and no-match hint |

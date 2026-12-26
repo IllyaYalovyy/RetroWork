@@ -269,6 +269,32 @@ fn contributions_may_only_refer_to_commands_of_declared_dependencies() {
 }
 
 #[test]
+fn a_menu_opens_from_a_row_of_a_registered_one() {
+    let platform = Platform::builder()
+        .module(module("owner", &[], |cx| {
+            let inner = MenuId::literal("inner");
+            cx.submenu(inner.clone(), "Inner", tools(), 0)?;
+            cx.command(command("owner.run"), "Run", |_| Ok(()))?;
+            cx.menu_item(inner, "run", "Run", command("owner.run"), None, 0)
+        }))
+        .module(module("lost", &[], |cx| {
+            let menu = MenuId::literal("lost");
+            cx.submenu(menu.clone(), "Lost", menu, 0)
+        }))
+        .build();
+    assert_eq!(state(&platform, "owner"), &ModuleState::Active);
+    assert!(rejection(&platform, "lost").contains("unknown menu `lost`"));
+    let submenus: Vec<_> = platform.contributions().submenus(&tools()).collect();
+    assert_eq!(submenus.len(), 1);
+    assert_eq!(submenus[0].id.as_str(), "inner");
+    let commands = platform.palette_commands();
+    let run = commands
+        .iter()
+        .find(|entry| entry.command == command("owner.run"));
+    assert_eq!(run.unwrap().path(), "Tools › Inner › Run");
+}
+
+#[test]
 fn context_menu_items_are_grouped_by_context_and_checked_like_menu_items() {
     fn tree() -> MenuContext {
         MenuContext::TreeNode(ViewId::literal("owner.tree"))
