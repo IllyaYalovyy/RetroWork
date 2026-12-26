@@ -152,7 +152,7 @@ pub const COMMAND_OPEN: &str = "projects.open";
 pub const COMMAND_OPEN_RECENT: &str = "projects.open-recent";
 /// Opens the file or target source selected in Projects in the editor.
 pub const COMMAND_OPEN_ITEM: &str = "projects.open-item";
-/// Renames the selected file in its directory.
+/// Gives the selected file or folder another name.
 pub const COMMAND_RENAME_FILE: &str = "projects.rename-file";
 /// Closes the selected project without deleting files.
 pub const COMMAND_CLOSE: &str = "projects.close";
@@ -273,9 +273,12 @@ impl Drop for Discovery {
     }
 }
 
-/// Tracks a selected leaf until its move is reflected in a fresh tree.
-struct RenameSelection {
-    old: String,
+/// A file or folder that gets another path, until a fresh tree shows it there.
+struct Moving {
+    /// Its row before.
+    row: String,
+    source: PathBuf,
+    /// Where it is, once it has moved.
     destination: Option<PathBuf>,
 }
 
@@ -289,7 +292,7 @@ struct Session {
     collapsed: BTreeSet<String>,
     dependency_page: Option<packages::Page>,
     selected: Option<String>,
-    rename_selection: Option<RenameSelection>,
+    moving: Option<Moving>,
     scope: Scope,
     task: Option<RunningTask>,
     /// How the last task ended.
@@ -420,7 +423,7 @@ impl Default for Session {
             collapsed: BTreeSet::new(),
             dependency_page: None,
             selected: None,
-            rename_selection: None,
+            moving: None,
             scope: Scope::Project,
             task: None,
             last: None,
@@ -952,72 +955,6 @@ impl ProjectWorkspace {
         })
     }
 
-    /// Captures only a file entry from the tree, independent of build targets.
-    fn selected_file(&self) -> Result<PathBuf, String> {
-        let state = self.state.borrow();
-        let (session, local) = state.highlighted_item().ok_or("Select a file")?;
-        session.navigation.rename_leaf(local)
-    }
-
-    /// Prompts for a new name or renames the exact file captured by the prompt.
-    fn rename_file(&self, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
-        let source = self.selected_file().map_err(CommandError::failed)?;
-        if cx.shell.is_read_only_source(&source) {
-            return Err(CommandError::failed("Dependency source is read-only"));
-        }
-        if source.to_str().is_none() {
-            return Err(CommandError::failed("Selected file path is not UTF-8"));
-        }
-        if let Some(args) = cx.args {
-            let captured = args
-                .get("source")
-                .and_then(serde_json::Value::as_str)
-                .map(Path::new);
-            let name = args.get("name").and_then(serde_json::Value::as_str);
-            if captured != Some(source.as_path()) {
-                return Err(CommandError::failed("The selected file has changed"));
-            }
-            let name = name.ok_or_else(|| CommandError::failed("Enter a new file name"))?;
-            if source.file_name().is_some_and(|original| original == name) {
-                return Ok(());
-            }
-            let old = (self.state.borrow().highlighted())
-                .expect("selected file")
-                .to_owned();
-            let (id, _) = follow::split_node(&old).expect("selected file");
-            retrowork_editor::rename_source(
-                &source,
-                name,
-                move |destination, cx| {
-                    if let Some(workspace) = cx.services.get::<ProjectWorkspace>() {
-                        workspace.finish_file_rename(id, destination, cx);
-                    }
-                },
-                cx,
-            )?;
-            if let Some(session) = self.state.borrow_mut().session_mut(id) {
-                session.rename_selection = Some(RenameSelection {
-                    old,
-                    destination: None,
-                });
-            }
-            return Ok(());
-        }
-        let name = (source.file_name().unwrap_or(source.as_os_str())).to_string_lossy();
-        let args = [("source".to_owned(), serde_json::json!(source))];
-        cx.shell.ask_name(retrowork_platform::NameRequest {
-            kind: "rename-file",
-            title: format!("Rename {name}"),
-            detail: "References in code stay as they are.".into(),
-            confirm: "Rename",
-            name: name.into_owned(),
-            keeps_extension: true,
-            command: CommandId::literal(COMMAND_RENAME_FILE),
-            args: args.into_iter().collect(),
-        });
-        Ok(())
-    }
-
     /// Opens the item selected in Projects in the editor.
     fn open_selected(&self, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
         if let Some(open) = self.selected_source_tree_link(false) {
@@ -1292,23 +1229,6 @@ impl Module for ProjectsModule {
             1,
         )?;
 
-        let rename = CommandId::literal(COMMAND_RENAME_FILE);
-        let renamed = workspace.clone();
-        cx.register_command(
-            CommandDefinition::new(rename.clone(), "Rename File", move |cx| {
-                renamed.rename_file(cx)
-            })
-            .available_when(|shell, services, _| {
-                let file = services
-                    .get::<ProjectWorkspace>()
-                    .ok_or("project service unavailable")?
-                    .selected_file()?;
-                if shell.is_read_only_source(&file) {
-                    return Err("Dependency source is read-only".into());
-                }
-                Ok(())
-            }),
-        )?;
         for view in [VIEW_TREE, VIEW_FILES] {
             cx.context_menu_item(
                 MenuContext::TreeNode(ViewId::literal(view)),

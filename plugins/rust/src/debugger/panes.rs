@@ -5,7 +5,8 @@ use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, CommandDefinition, CommandError, CommandId,
-    DesktopRequest, FocusTarget, MenuContext, MenuId, NameRequest, Shell, ViewEvent, ViewId,
+    DesktopRequest, FocusTarget, MenuContext, MenuId, NamePart, NameRequest, Shell, ViewEvent,
+    ViewId,
 };
 use ropey::LineType;
 use serde_json::{Value, json};
@@ -204,7 +205,8 @@ impl Debugger {
                 detail: "The program goes on with this value.".to_owned(),
                 confirm: "Set",
                 name: slot.text,
-                keeps_extension: false,
+                selected: NamePart::All,
+                problem: None,
                 command: CommandId::literal(SET_VALUE),
                 args: serde_json::Map::new(),
             });

@@ -438,6 +438,7 @@ impl ViewProvider for SourcesView {
             | ViewEvent::TreeCheck(_)
             | ViewEvent::TreeSearch(_)
             | ViewEvent::TreePreview(_)
+            | ViewEvent::TreeMove { .. }
             | ViewEvent::OpenLink(_)
             | ViewEvent::OpenPlace(..) => {}
         }
@@ -499,6 +500,7 @@ impl ViewProvider for LogDocumentView {
             | ViewEvent::TreeCheck(_)
             | ViewEvent::TreeSearch(_)
             | ViewEvent::TreePreview(_)
+            | ViewEvent::TreeMove { .. }
             | ViewEvent::OpenLink(_)
             | ViewEvent::OpenPlace(..) => {}
         }

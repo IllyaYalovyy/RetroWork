@@ -997,34 +997,37 @@ impl Session {
         changed || facts_changed
     }
 
-    /// Remaps the old selection once a tree read after the completed move arrives.
-    fn select_renamed_file(&mut self) {
-        let Some(rename) = self
-            .rename_selection
-            .take_if(|rename| rename.destination.is_some())
+    /// Selects what moved, and shows its rows as they were, once a tree read after
+    /// the completed move arrives. In a closed folder, that folder is selected.
+    fn follow_move(&mut self) {
+        let Some(Moving {
+            row,
+            source,
+            destination: Some(destination),
+        }) = (self.moving).take_if(|moving| moving.destination.is_some())
         else {
             return;
         };
-        if self.selected.as_ref() != Some(&rename.old) {
+        let project = Arc::clone(&self.current.as_ref().expect("open project").project);
+        let new_id = |id: &str| navigation::moved_id(id, &project.root, &source, &destination);
+        self.collapsed = (std::mem::take(&mut self.collapsed).into_iter())
+            .map(|id| new_id(&id).unwrap_or(id))
+            .collect();
+        if self.selected.as_ref() != Some(&row) {
             return;
         }
-        let project = &self.current.as_ref().expect("open project").project;
-        let local = rename
-            .destination
-            .as_deref()
-            .and_then(|destination| destination.strip_prefix(&project.root).ok())
-            .map(|path| {
-                if rename
-                    .old
-                    .split_once('/')
-                    .is_some_and(|(_, id)| navigation::is_disk_id(id))
-                {
-                    navigation::disk_id(path)
-                } else {
-                    navigation::file_id(path)
-                }
-            })
-            .filter(|local| self.navigation.contains(local));
+        let local = (row.split_once('/'))
+            .and_then(|(_, id)| new_id(id))
+            .and_then(|id| {
+                let is_disk = navigation::is_disk_id(&id);
+                let path = navigation::file_id_path(&id)?.into_owned();
+                (path.ancestors())
+                    .map(|path| match is_disk {
+                        true => navigation::disk_id(path),
+                        false => navigation::file_id(path),
+                    })
+                    .find(|id| self.navigation.contains(id))
+            });
         self.selected = Some(format!(
             "p{}/{}",
             self.id,
@@ -1035,10 +1038,7 @@ impl Session {
     pub(super) fn reconcile_selection(&mut self, cx: &mut CommandContext<'_>) {
         let project = &self.current.as_ref().expect("open project").project;
         // An in-flight refresh can omit the old name before the editor reports the move.
-        if self
-            .rename_selection
-            .as_ref()
-            .is_some_and(|rename| self.selected.as_ref() == Some(&rename.old))
+        if (self.moving.as_ref()).is_some_and(|moving| self.selected.as_ref() == Some(&moving.row))
         {
             return;
         }
@@ -1099,7 +1099,9 @@ impl ProjectWorkspace {
     }
 
     /// Carries a completed move into the next tree read of the same project.
-    pub(super) fn finish_file_rename(
+    /// Shows what moved in the project `id` at its new path, or `None` if it did
+    /// not move.
+    pub(super) fn finish_move(
         &self,
         id: u64,
         destination: Option<&Path>,
@@ -1110,13 +1112,13 @@ impl ProjectWorkspace {
             let Some(session) = state.session_mut(id) else {
                 return;
             };
-            match (destination, &mut session.rename_selection) {
-                (Some(destination), Some(rename))
-                    if session.selected.as_ref() == Some(&rename.old) =>
-                {
-                    rename.destination = Some(destination.to_owned());
+            match (destination, &mut session.moving, &session.current) {
+                (Some(destination), Some(moving), Some(current)) => {
+                    let root = &current.project.root;
+                    (session.navigation).moved(root, &moving.source, destination);
+                    moving.destination = Some(destination.to_owned());
                 }
-                _ => session.rename_selection = None,
+                _ => session.moving = None,
             }
         }
         self.files_changed(id, cx);
@@ -1545,7 +1547,7 @@ impl ProjectWorkspace {
                 }
             }
             if fresh_tree {
-                session.select_renamed_file();
+                session.follow_move();
             }
             session.reconcile_selection(cx);
             let project = &session.current.as_ref().expect("open project").project;

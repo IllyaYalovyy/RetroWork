@@ -153,7 +153,8 @@ letter shows errors and warnings, also on the folders above.
 | Keep the tab of a file you look at | Edit it, or double-click its tab |
 | Move, open and close folders | The arrow keys, Page Up, Page Down, Home, End |
 | Find a row | Type a part of its name |
-| Rename, delete, or copy the path of a file | F2, Delete, Ctrl+C |
+| Rename, delete, or copy the path of a file or folder | F2, Delete, Ctrl+C |
+| Move a file or folder | Drag it onto a folder, or Move… in its menu |
 | Go back to the editor | Escape |
 | Find the file of the editor in the tree | Alt+F1 |
 
@@ -164,8 +165,10 @@ Files leaves out what Git ignores, unless you opened its folder.
 
 The buttons beside the tabs create a file or folder in the selected folder,
 find the file of the editor and close all folders. A new name can lead through
-new folders, such as `parser/tokens.rs`. Delete moves the file or folder to the
-trash of the desktop after a question. A right-click shows everything else.
+new folders, such as `parser/tokens.rs`. Delete moves the file or folder to
+the trash of the desktop after a question. Open editors stay with a file that
+you rename or move, or whose folder you do, with unsaved text and undo.
+References in code stay as they are. A right-click shows everything else.
 
 Projects, Files and Changes follow the active file. When you open a file,
 switch tabs, jump to a definition or problem, or go Back or Forward, the view
@@ -178,7 +181,7 @@ stays selected until a file comes to the front again or you decide on a code
 action, whether you apply or cancel it. Following moves only the highlight:
 Build, Run, Test and Commit keep applying to the row you last clicked, which
 the *Run Configuration* selector names in its *Selection* choice. Commands that work
-on a file, such as **Rename File**, use the highlighted row. Clicking the tab
+on a file, such as **Rename**, use the highlighted row. Clicking the tab
 of a source file puts the cursor in its editor.
 
 Local builds and tests use Cargo, including its dependency resolution, build

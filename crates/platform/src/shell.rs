@@ -230,6 +230,29 @@ pub struct NewPathRequest {
     pub command: CommandId,
 }
 
+/// The part of a name that is selected at first in the field of a
+/// [`NameRequest`], ready to be typed over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NamePart {
+    /// All of it.
+    All,
+    /// What stands before the extension of a file.
+    Stem,
+    /// The folders before the last slash.
+    Folder,
+}
+
+impl NamePart {
+    /// How many bytes of `name` the part has.
+    pub fn length(self, name: &str) -> usize {
+        match self {
+            Self::All => name.len(),
+            Self::Stem => (name.rfind('.').filter(|&dot| dot > 0)).unwrap_or(name.len()),
+            Self::Folder => name.rfind('/').unwrap_or(0),
+        }
+    }
+}
+
 /// A question for a name or another short text, asked in a small dialog.
 #[derive(Clone, Debug)]
 pub struct NameRequest {
@@ -241,10 +264,12 @@ pub struct NameRequest {
     pub detail: String,
     /// Label of the button that confirms the name.
     pub confirm: &'static str,
-    /// The name the field starts with. It is selected, ready to be typed over.
+    /// The name the field starts with.
     pub name: String,
-    /// Whether what follows the last dot is not selected, as for a file.
-    pub keeps_extension: bool,
+    /// The part of it that is selected.
+    pub selected: NamePart,
+    /// Why this name cannot be used, if the user has to change it.
+    pub problem: Option<String>,
     /// Command that receives the answer.
     pub command: CommandId,
     /// Arguments carried to the command, with the answer as its `name`.

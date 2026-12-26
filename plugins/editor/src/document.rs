@@ -22,6 +22,7 @@ use serde_json::{Value, json};
 use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
+    ffi::OsStr,
     fs, io,
     path::{Path, PathBuf},
     rc::{Rc, Weak as RcWeak},
@@ -110,7 +111,7 @@ enum Job {
         lease: Arc<()>,
         inbox: Inbox,
     },
-    Rename(Box<Rename>),
+    Move(Box<Move>),
     Save {
         task: Box<SaveTask>,
         path: PathBuf,
@@ -120,45 +121,49 @@ enum Job {
     },
 }
 
-/// Reports an admitted move after its document resource and reservation are settled.
-type RenameFinished = Box<dyn FnOnce(Option<&Path>, &mut CommandContext<'_>) + Send>;
+/// Reports an admitted move after its documents and reservations are settled.
+type MoveFinished = Box<dyn FnOnce(Option<&Path>, &mut CommandContext<'_>) + Send>;
 
-/// A sibling move holds both paths until the UI installs the new baseline.
-struct Rename {
+/// A move of a file or folder, which holds its paths until the UI has installed
+/// the new baselines of the open documents.
+struct Move {
     source: PathBuf,
     destination: PathBuf,
-    baseline: Option<DocumentFile>,
-    document: Option<(DocumentId, ResourceChange)>,
+    /// The open documents among what moves.
+    documents: Vec<(DocumentId, ResourceChange)>,
+    /// Their saved baselines.
+    baselines: Vec<DocumentFile>,
     lease: Arc<()>,
-    finished: RenameFinished,
+    finished: MoveFinished,
     inbox: Inbox,
 }
 
-impl Rename {
+impl Move {
     fn run(self) {
         let Self {
             source,
             destination,
-            baseline,
-            document,
+            documents,
+            baselines,
             lease,
             finished,
             inbox,
         } = self;
-        let result = DocumentFile::rename(&source, &destination, baseline);
+        let result = DocumentFile::rename(&source, &destination, baselines);
         let _ = inbox.post_blocking(Box::new(move |cx| {
-            if let Some((id, change)) = document {
-                if let Ok(Some(file)) = &result {
+            for (index, (id, change)) in documents.into_iter().enumerate() {
+                if let Ok(files) = &result {
                     cx.shell
                         .document(id)
                         .and_then(|tab| tab.provider.session())
                         .expect("reserved document keeps its session")
-                        .renamed(file.clone());
+                        .renamed(files[index].clone());
                 }
                 cx.shell.finish_resource_change(change, result.is_ok());
             }
             drop(lease);
             finished(result.as_ref().ok().map(|_| destination.as_path()), cx);
+            let renamed = source.parent() == destination.parent();
             match result {
                 Ok(_) => {
                     if let Some(factory) = cx.services.get::<SourceFactory>() {
@@ -167,10 +172,21 @@ impl Rename {
                     cx.shell
                         .trace_mut()
                         .record("file.renamed", destination.display().to_string());
-                    cx.shell
-                        .set_status(format!("Renamed to {}", destination.display()));
+                    let name = |path: Option<&OsStr>| {
+                        path.unwrap_or_default().to_string_lossy().into_owned()
+                    };
+                    let (was, is) = (name(source.file_name()), name(destination.file_name()));
+                    cx.shell.set_status(if renamed {
+                        format!("Renamed {was} to {is}")
+                    } else {
+                        let folder = destination.parent().and_then(Path::file_name);
+                        format!("Moved {is} into {}", name(folder))
+                    });
                 }
-                Err(error) => report_file_error(cx, "rename", &source, &error),
+                Err(error) => {
+                    let action = if renamed { "rename" } else { "move" };
+                    report_file_error(cx, action, &source, &error);
+                }
             }
         }));
     }
@@ -227,39 +243,25 @@ fn publish_new_file(destination: PathBuf, cx: &mut CommandContext<'_>) -> Result
         .map_err(|_| CommandError::failed("Source worker is busy; retry New File"))
 }
 
-/// Checks the selected path and reserves it before the worker can move it.
-pub(crate) fn rename_source(
+/// Checks the paths and reserves them before the worker can move anything.
+pub(crate) fn move_source(
     source: &Path,
-    name: &str,
-    finished: RenameFinished,
+    destination: &Path,
+    finished: MoveFinished,
     cx: &mut CommandContext<'_>,
 ) -> Result<(), CommandError> {
-    let mut components = Path::new(name).components();
-    if name.contains('\0')
-        || !matches!(components.next(), Some(std::path::Component::Normal(part)) if part == name)
-        || components.next().is_some()
-    {
-        return Err(CommandError::failed(
-            "Enter a file name in the same directory",
-        ));
-    }
-    let destination = source.with_file_name(name);
-    if cx
-        .shell
-        .is_read_only_source(&document_file::identity(source))
-        || cx
-            .shell
-            .is_read_only_source(&document_file::identity(&destination))
-    {
-        return Err(CommandError::failed("Dependency source is read-only"));
+    for path in [source, destination] {
+        if (cx.shell).is_read_only_source(&document_file::identity(path)) {
+            return Err(CommandError::failed("Dependency source is read-only"));
+        }
     }
     if destination == source {
         finished(Some(source), cx);
         return Ok(());
     }
-    let resource = destination
-        .to_str()
-        .ok_or_else(|| CommandError::failed("Destination path is not UTF-8"))?;
+    if destination.starts_with(source) {
+        return Err(CommandError::failed("A folder cannot go into itself"));
+    }
     let factory = cx
         .services
         .get::<SourceFactory>()
@@ -268,69 +270,63 @@ pub(crate) fn rename_source(
     let sender = sender
         .as_ref()
         .ok_or_else(|| CommandError::failed("Source worker is closed"))?;
-    let tab = cx
-        .shell
-        .documents()
-        .iter()
-        .find(|tab| tab.backing_file() == Some(source));
-    let (id, baseline) = if let Some(tab) = tab {
+    let mut open = Vec::new();
+    for tab in cx.shell.documents() {
+        let Some(path) = (tab.backing_file())
+            .and_then(|file| document_file::moved_path(file, source, destination))
+        else {
+            continue;
+        };
         if let Err(retrowork_platform::CloseError::Blocked(reason)) = tab.provider.can_close() {
             return Err(CommandError::failed(reason));
         }
-        let session = tab
-            .provider
-            .session()
-            .ok_or_else(|| CommandError::failed("Source is read-only or still loading"))?;
-        (
-            Some(tab.id),
-            Some(session.rename_baseline().map_err(CommandError::failed)?),
-        )
-    } else {
-        (None, None)
-    };
-    let identity = baseline.as_ref().and_then(DocumentFile::file_identity);
-    if cx.shell.file_reserved(source, identity) {
-        return Err(CommandError::failed(
-            "The source is busy; retry Rename File",
-        ));
+        let session = (tab.provider.session()).ok_or_else(|| {
+            CommandError::failed(format!("{} is read-only or still loading", tab.title))
+        })?;
+        let baseline = session.rename_baseline().map_err(CommandError::failed)?;
+        open.push((tab.id, baseline, path));
     }
-    if cx.shell.file_path_in_use(&destination) {
+    let mut held: Vec<_> = (open.iter())
+        .map(|(_, file, _)| (file.path().to_owned(), file.file_identity()))
+        .collect();
+    held.push((source.to_owned(), None));
+    if (held.iter()).any(|(path, identity)| cx.shell.file_reserved(path, *identity)) {
+        return Err(CommandError::failed("The source is busy; try again"));
+    }
+    if cx.shell.file_path_in_use(destination) {
         return Err(CommandError::failed("Destination is already in use"));
     }
-    let document = id
-        .map(|id| {
-            cx.shell
-                .reserve_resource(id, resource.to_owned(), name.to_owned(), None)
-                .map(|change| (id, change))
-        })
-        .transpose()
-        .map_err(CommandError::failed)?;
+    held.push((destination.to_owned(), None));
+    let mut changes = Vec::new();
     let admitted = (|| {
-        let lease = cx
-            .shell
-            .reserve_edit(vec![
-                (source.to_owned(), identity),
-                (destination.clone(), None),
-            ])
-            .ok_or_else(|| CommandError::failed("A workspace edit is in progress"))?;
+        let mut baselines = Vec::new();
+        for (id, baseline, path) in open {
+            let resource = path.to_str().ok_or("Destination path is not UTF-8")?;
+            let title = (path.file_name().unwrap_or_default()).to_string_lossy();
+            let change =
+                (cx.shell).reserve_resource(id, resource.to_owned(), title.into_owned(), None)?;
+            changes.push((id, change));
+            baselines.push(baseline);
+        }
+        let lease = (cx.shell.reserve_edit(held)).ok_or("A workspace edit is in progress")?;
         sender
-            .try_send(Job::Rename(Box::new(Rename {
+            .try_send(Job::Move(Box::new(Move {
                 source: source.to_owned(),
-                destination,
-                baseline,
-                document: document.clone(),
+                destination: destination.to_owned(),
+                documents: changes.clone(),
+                baselines,
                 lease,
                 finished,
                 inbox: cx.services.inbox(),
             })))
-            .map_err(|_| CommandError::failed("Source worker is busy; retry Rename File"))
+            .map_err(|_| "The source worker is busy; try again".to_owned())
     })();
-    if admitted.is_err()
-        && let Some((_, change)) = document
-    {
-        cx.shell.finish_resource_change(change, false);
+    if admitted.is_err() {
+        for (_, change) in changes {
+            cx.shell.finish_resource_change(change, false);
+        }
     }
-    admitted
+    admitted.map_err(CommandError::failed)
 }
 
 /// Reloads the owning document after the platform has checked discard consent.
@@ -686,8 +682,8 @@ impl SourceFactory {
                             }));
                             continue;
                         }
-                        Job::Rename(rename) => {
-                            rename.run();
+                        Job::Move(moving) => {
+                            moving.run();
                             continue;
                         }
                         Job::Save {

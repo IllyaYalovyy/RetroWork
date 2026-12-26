@@ -137,8 +137,8 @@ pub use settings::{
 };
 pub use shell::{
     Answer, Confirmation, DesktopRequest, Document, DocumentId, FocusTarget, FocusedText,
-    FolderRequest, NameRequest, NewPathRequest, OutputLog, PathRequest, Question, ResourceChange,
-    SavePathRequest, Shell, Trace, TraceEvent,
+    FolderRequest, NamePart, NameRequest, NewPathRequest, OutputLog, PathRequest, Question,
+    ResourceChange, SavePathRequest, Shell, Trace, TraceEvent,
 };
 pub use state::{LoadOutcome, PersistedState, StateStore, WindowSize};
 pub mod tabs;

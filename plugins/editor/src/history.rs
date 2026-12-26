@@ -13,7 +13,7 @@ use std::{
 
 use retrowork_platform::{
     CommandContext, CommandError, DocumentId, DocumentKind, DocumentObserver, Shell, TextPoint,
-    Tone, ViewEvent,
+    Tone, ViewEvent, document_file,
 };
 
 use crate::{DOCUMENT_SOURCE, document};
@@ -63,7 +63,7 @@ pub(crate) struct History {
 }
 
 impl History {
-    /// Navigation continues to use the moved file's new path.
+    /// Navigation continues to use the new paths of what moved.
     pub(crate) fn renamed(&self, source: &Path, destination: &Path) {
         for place in self
             .back
@@ -71,8 +71,9 @@ impl History {
             .iter_mut()
             .chain(self.forward.borrow_mut().iter_mut())
         {
-            if Path::new(&place.resource) == source {
-                place.resource = destination.display().to_string();
+            let moved = document_file::moved_path(place.resource.as_ref(), source, destination);
+            if let Some(path) = moved {
+                place.resource = path.display().to_string();
             }
         }
     }

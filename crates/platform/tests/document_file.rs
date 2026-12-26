@@ -646,7 +646,7 @@ fn file_rename_rejects_collisions_and_read_only_sources_without_moving_either_en
     fs::write(&destination, "destination").unwrap();
     let file = DocumentFile::open(&source, 64).unwrap();
     assert!(matches!(
-        DocumentFile::rename(&source, &destination, Some(file.clone())),
+        DocumentFile::rename(&source, &destination, vec![file.clone()]),
         Err(FileError::Io(error)) if error.kind() == std::io::ErrorKind::AlreadyExists
     ));
     assert_eq!(fs::read_to_string(&source).unwrap(), "source");
@@ -658,7 +658,7 @@ fn file_rename_rejects_collisions_and_read_only_sources_without_moving_either_en
     read_only.set_readonly(true);
     fs::set_permissions(&source, read_only).unwrap();
     assert!(matches!(
-        DocumentFile::rename(&source, &destination, None),
+        DocumentFile::rename(&source, &destination, Vec::new()),
         Err(FileError::ReadOnly)
     ));
     assert!(!destination.exists());
@@ -666,14 +666,14 @@ fn file_rename_rejects_collisions_and_read_only_sources_without_moving_either_en
     fs::set_permissions(&source, writable).unwrap();
     fs::write(&source, "revised").unwrap();
     assert!(matches!(
-        DocumentFile::rename(&source, &destination, Some(file)),
+        DocumentFile::rename(&source, &destination, vec![file]),
         Err(FileError::Conflict)
     ));
     assert!(!destination.exists());
     assert!(
-        DocumentFile::rename(&source, &destination, None)
+        DocumentFile::rename(&source, &destination, Vec::new())
             .unwrap()
-            .is_none()
+            .is_empty()
     );
     assert_eq!(fs::read_to_string(&destination).unwrap(), "revised");
     assert!(!source.exists());
@@ -684,9 +684,9 @@ fn file_rename_rejects_collisions_and_read_only_sources_without_moving_either_en
     let identity = file
         .file_identity()
         .expect("the source has a file identity");
-    let moved = DocumentFile::rename(&destination, &source, Some(file))
+    let moved = DocumentFile::rename(&destination, &source, vec![file])
         .unwrap()
-        .unwrap();
+        .remove(0);
     assert_eq!(moved.path(), source);
     assert_eq!(moved.file_identity(), Some(identity));
     assert_eq!(

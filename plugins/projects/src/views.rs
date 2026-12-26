@@ -195,6 +195,7 @@ impl ViewProvider for TreeView {
             selected,
             follows,
             busy,
+            moves_files: true,
             empty_hint: state
                 .open_error
                 .clone()
@@ -328,6 +329,7 @@ impl TreeView {
                 (self.workspace).search_rows(self.files, typed, ignored, cx);
                 Ok(())
             }
+            ViewEvent::TreeMove { node, into } => self.workspace.drop_item(&node, &into, cx),
             // Folders toggle on click; they are also what the user selects to
             // build a unit or the whole project.
             ViewEvent::TreeToggle(node) => {

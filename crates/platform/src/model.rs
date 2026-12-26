@@ -366,6 +366,9 @@ pub struct TreeModel {
     /// Whether nodes may be missing that are still being read, while the user
     /// looks for one.
     pub busy: bool,
+    /// Whether the pointer can carry the nodes of files and folders into another
+    /// folder, which reports [`ViewEvent::TreeMove`].
+    pub moves_files: bool,
     /// Shown instead of an empty tree.
     pub empty_hint: String,
     /// A single-line field above the tree. Pressing Enter in it reports
@@ -913,6 +916,13 @@ pub enum ViewEvent {
     /// stopped looking. Until then a provider that reads nodes only when their
     /// folder opens has to offer those in closed folders, too.
     TreeSearch(String),
+    /// The pointer let go of a tree node on a folder.
+    TreeMove {
+        /// The id of the node.
+        node: String,
+        /// The id of the folder.
+        into: String,
+    },
     /// A link in formatted text was followed; this is its address.
     OpenLink(String),
     /// The user chose a place in a file that the lines of text name.

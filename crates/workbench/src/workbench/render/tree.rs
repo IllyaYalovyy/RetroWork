@@ -8,6 +8,7 @@
 //! them. Letters look for a row: the tree then shows only those that have them,
 //! with the rows that lead there, until Escape or until something is opened.
 
+use super::carry::{Carried, CarriedRow};
 use super::*;
 use gpui::{
     Bounds, ListAlignment, ListState,
@@ -50,6 +51,8 @@ struct Tree {
     typed: String,
     /// Whether rows may be missing that are still being read.
     busy: bool,
+    /// Whether the pointer can carry files and folders into another folder.
+    moves_files: bool,
 }
 
 impl Tree {
@@ -346,6 +349,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (several, follows, busy) = (model.roots.len() > 1, model.follows, model.busy);
+        let moves_files = model.moves_files;
         let drawn = self.drawn_tree(&prefix, cx);
         let (typed, (rows, selected)) = (drawn.typed.clone(), drawn.rows_of(model));
         let follows = follows.filter(|_| typed.is_empty());
@@ -364,6 +368,7 @@ impl Workbench {
             several,
             typed,
             busy,
+            moves_files,
             prefix,
             rows,
         });
@@ -543,6 +548,21 @@ impl Workbench {
                         this.right_clicked(context.clone(), select, event.position, window, cx);
                     }),
                 )
+            })
+            .when(tree.moves_files, |row| {
+                let is_project = matches!(node.kind, Some(RowKind::Project { .. }));
+                let is_folder = node.kind == Some(RowKind::Folder);
+                let (from, id) = (tree.target.clone(), node.id.clone());
+                let row = row.when(is_folder || node.kind == Some(RowKind::File), |row| {
+                    let carried = CarriedRow {
+                        tree: from.clone(),
+                        node: id.clone(),
+                    };
+                    Self::carried(row, carried, Carried::Row, &node.label, cx)
+                });
+                row.when(is_folder || is_project, |row| {
+                    Self::takes_rows(row, from, id, cx)
+                })
             })
             // A tooltip would cover the open menu of the row.
             .when(

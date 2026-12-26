@@ -80,11 +80,15 @@ to closed files, but the marks of such a file are right when it is opened.
   were never opened for that, up to 20,000 files and without those that Git
   ignores, and Projects the modules of closed targets. Dependencies are found
   only below a Dependencies row that is open.
-- Files can be created, renamed and moved to the trash of the desktop, their
-  path copied and their folder opened, from the context menu or by key. The
-  buttons beside the tabs of the left dock do what is needed most, such as
-  finding the file of the editor (Alt+F1) or closing all folders. Folders are
-  created and deleted but not renamed yet.
+- Files and folders can be created, renamed, moved into another folder and put
+  into the trash of the desktop, their path copied and their folder opened,
+  from the context menu or by key. The pointer can carry a row onto a folder,
+  which asks first. Open documents follow what is renamed or moved, with
+  unsaved text and undo, and so do the open rows below a folder. A name that
+  cannot be used stays in its field, with the reason. References in code stay
+  as they are. The buttons beside the tabs of the left dock do what is needed
+  most, such as finding the file of the editor (Alt+F1) or closing all
+  folders.
 - Git > Changes (Ctrl+Alt+G) lists the changed files of each open worktree
   with a check box that says what the next commit holds. It is one list; a
   partly staged file has a dash. The active project's branch or detached commit

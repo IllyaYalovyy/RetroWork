@@ -34,7 +34,9 @@ use crate::{
     resolve::resolve,
     services::Services,
     settings::{Setting, Settings},
-    shell::{DETACHED_RESOURCE_PREFIX, Document, DocumentId, Shell, ShellRequest, Showing},
+    shell::{
+        DETACHED_RESOURCE_PREFIX, Document, DocumentId, NameRequest, Shell, ShellRequest, Showing,
+    },
     state::{
         LoadOutcome, PersistedDocument, PersistedSplit, PersistedState, STATE_SCHEMA_VERSION,
         StateStore,
@@ -501,18 +503,38 @@ impl Platform {
         command: &CommandId,
         args: Option<&Value>,
     ) -> Result<(), CommandError> {
-        let result = self
-            .run_handler(command, args)
-            .and_then(|()| self.drain_requests());
-        match &result {
-            Ok(()) => self
-                .shell
-                .trace_mut()
-                .record("command.executed", command.as_str()),
-            Err(error) => self.report_failure(&format!("Command `{command}` failed"), error),
+        let result = self.run(command, args);
+        if let Err(error) = &result {
+            self.report_failure(&format!("Command `{command}` failed"), error);
         }
         self.save_if_changed();
         result
+    }
+
+    /// Gives the answer `name` to the command that asked for it with `request`.
+    /// When the command refuses it, the user is asked again and told why.
+    pub fn answer_name(&mut self, request: NameRequest, name: String) {
+        let mut args = request.args.clone();
+        args.insert("name".into(), name.clone().into());
+        if let Err(error) = self.run(&request.command, Some(&args.into())) {
+            let problem = error.to_string();
+            self.shell.requests.clear();
+            self.shell.trace_mut().record("name.refused", &problem);
+            self.shell.ask_name(NameRequest {
+                name,
+                problem: Some(problem),
+                ..request
+            });
+        }
+        self.save_if_changed();
+    }
+
+    /// Runs `command` and what its handler asks for.
+    fn run(&mut self, command: &CommandId, args: Option<&Value>) -> Result<(), CommandError> {
+        self.run_handler(command, args)?;
+        self.drain_requests()?;
+        (self.shell.trace_mut()).record("command.executed", command.as_str());
+        Ok(())
     }
 
     /// Returns why a command is unavailable, or `None` when it can run.

@@ -1,7 +1,8 @@
-//! Moving tabs and the user's own toolbar buttons with the pointer. While a tab
-//! is carried, the docks and the document area show the places that can take it.
+//! Moving tabs, the user's own toolbar buttons and the files of a tree with the
+//! pointer. While a tab is carried, the docks and the document area show the
+//! places that can take it.
 
-use gpui::{InteractiveElement, component::StyledExt as _, relative};
+use gpui::{InteractiveElement, Point, component::StyledExt as _, point, relative};
 use retrowork_platform::{DocumentId, GroupId, SplitAxis, buttons::ButtonPlace};
 
 use super::*;
@@ -21,12 +22,20 @@ pub(super) struct CarriedDocument {
 #[derive(Clone)]
 pub(super) struct CarriedButton(pub(super) ButtonPlace);
 
+/// A row of a tree on its way into a folder of that tree.
+#[derive(Clone)]
+pub(super) struct CarriedRow {
+    pub(super) tree: ViewTarget,
+    pub(super) node: String,
+}
+
 /// What can be carried.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Carried {
     View,
     Document,
     Button,
+    Row,
 }
 
 /// The title of what is carried, drawn at the pointer. The toolkit keeps it for
@@ -34,11 +43,14 @@ pub(super) enum Carried {
 pub(in crate::workbench) struct CarriedTitle {
     title: SharedString,
     kind: Carried,
+    /// How far from its usual place it is drawn: that is where the element was
+    /// when the pointer took it.
+    shift: Point<Pixels>,
 }
 
 impl Render for CarriedTitle {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
+        let title = div()
             .h(px(TAB_STRIP_HEIGHT))
             .px_3()
             .flex()
@@ -49,7 +61,8 @@ impl Render for CarriedTitle {
             .text_color(text())
             .text_size(px(FONT_SIZE))
             .opacity(0.85)
-            .child(self.title.clone())
+            .child(self.title.clone());
+        div().pl(self.shift.x).pt(self.shift.y).child(title)
     }
 }
 
@@ -108,9 +121,14 @@ impl Workbench {
     ) -> Stateful<Div> {
         let owner = cx.weak_entity();
         let title = SharedString::from(title.to_owned());
-        element.on_drag(value, move |_, _, _, cx| {
+        element.on_drag(value, move |_, grip, _, cx| {
             let title = title.clone();
-            let carried = cx.new(|_| CarriedTitle { title, kind });
+            let shift = match kind {
+                // The names of the rows under the pointer stay readable.
+                Carried::Row => grip + point(px(12.), px(12.)),
+                _ => Point::default(),
+            };
+            let carried = cx.new(|_| CarriedTitle { title, kind, shift });
             let _ = owner.update(cx, |this, cx| {
                 this.carried = Some(carried.downgrade());
                 cx.notify();
@@ -175,6 +193,24 @@ impl Workbench {
                 if this.shutdown.is_none() {
                     this.platform.move_button(&from.0, &to);
                     this.after_change(window, cx);
+                }
+            }))
+    }
+
+    /// Makes `target`, the row of the folder `into`, take a carried row of the same
+    /// `tree`.
+    pub(super) fn takes_rows<E: InteractiveElement>(
+        target: E,
+        tree: ViewTarget,
+        into: String,
+        cx: &Context<Self>,
+    ) -> E {
+        target
+            .drag_over::<CarriedRow>(|style, _, _, _| style.bg(highlight()))
+            .on_drop(cx.listener(move |this, row: &CarriedRow, window, cx| {
+                if this.shutdown.is_none() && row.tree == tree && row.node != into {
+                    let (node, into) = (row.node.clone(), into.clone());
+                    this.view_event(&tree, ViewEvent::TreeMove { node, into }, window, cx);
                 }
             }))
     }

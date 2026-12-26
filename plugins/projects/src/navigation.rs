@@ -2,7 +2,7 @@
 
 use super::*;
 use config::{Group, LogicalRoot, ProjectConfig};
-use retrowork_platform::nodes_to;
+use retrowork_platform::{document_file, nodes_to};
 use std::{borrow::Cow, ffi::OsString, fmt::Write as _, os::unix::ffi::OsStringExt as _};
 
 const FILE_ID: &str = "file:";
@@ -46,6 +46,19 @@ pub(super) fn file_id(path: &Path) -> String {
     id
 }
 
+/// The key of the row `id` of the project at `root` after `source` has moved to
+/// `destination`. `None` if its path stays the same.
+pub(super) fn moved_id(id: &str, root: &Path, source: &Path, destination: &Path) -> Option<String> {
+    let path = root.join(file_id_path(id)?);
+    let path = document_file::moved_path(&path, source, destination)?;
+    let path = path.strip_prefix(root).ok()?;
+    Some(if is_disk_id(id) {
+        disk_id(path)
+    } else {
+        file_id(path)
+    })
+}
+
 /// Whether the row represents a path, whose children are loaded on expansion.
 pub(super) fn is_file_id(id: &str) -> bool {
     let id = id.strip_prefix(DISK_PREFIX).unwrap_or(id);
@@ -78,7 +91,6 @@ pub(super) struct Navigation {
     pub(super) logical_roots: Arc<[LogicalRoot]>,
     /// Roots, relative to the project, that the project declares as generated.
     pub(super) generated: Vec<PathBuf>,
-    mapped_files: BTreeSet<PathBuf>,
     paths: BTreeMap<String, PathBuf>,
     loaded: BTreeSet<String>,
     pending: BTreeSet<String>,
@@ -190,9 +202,6 @@ impl Navigation {
             }
             let id = file_id(&root.path);
             let is_folder = canonical.is_dir();
-            if !is_folder {
-                navigation.mapped_files.insert(canonical.clone());
-            }
             if navigation
                 .paths
                 .insert(id.clone(), canonical.clone())
@@ -355,21 +364,30 @@ impl Navigation {
             .find(|id| self.paths.contains_key(id) && !self.loaded.contains(id))
     }
 
-    /// A rename must leave every configured file root pointing to an existing entry.
-    /// Check the row ID as well as its target so a selected symlink root cannot
-    /// turn into a rename of the regular file it points to.
-    pub(super) fn rename_leaf(&self, id: &str) -> Result<PathBuf, String> {
-        let path = self.leaf(id).ok_or("Select a file")?;
-        if self.mapped_files.contains(&path)
-            || self
-                .roots
-                .iter()
-                .flat_map(|group| &group.children)
-                .any(|root| !root.is_folder && root.id == id)
-        {
+    /// The path of the file or folder in the row `id`, if it can get another one.
+    /// Every configured file root has to keep pointing to an existing entry. This
+    /// checks the row ID as well as its target so that a selected symlink root
+    /// cannot turn into a move of the regular file it points to.
+    pub(super) fn movable(&self, id: &str) -> Result<PathBuf, String> {
+        let row = self.row(id).ok_or("Select a file or folder")?;
+        let path = self.paths.get(&row.id).ok_or("Select a file or folder")?;
+        let is_mapped = (self.roots.iter().flat_map(|group| &group.children))
+            .filter(|root| !root.is_folder)
+            .any(|root| {
+                root.id == id || (self.paths.get(&root.id)).is_some_and(|at| at.starts_with(path))
+            });
+        if is_mapped {
             return Err("Files mapped directly in the project tree cannot be renamed".into());
         }
-        Ok(path)
+        Ok(path.clone())
+    }
+
+    /// Takes the folders below `source` for read at their places below
+    /// `destination`, so that the next tree has their rows there.
+    pub(super) fn moved(&mut self, root: &Path, source: &Path, destination: &Path) {
+        self.loaded = (std::mem::take(&mut self.loaded).into_iter())
+            .map(|id| moved_id(&id, root, source, destination).unwrap_or(id))
+            .collect();
     }
 
     /// Reads the tree ancestors required to show a saved file selection.

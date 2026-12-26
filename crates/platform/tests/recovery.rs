@@ -1420,9 +1420,9 @@ fn reassign_path(
                 baseline.file_identity(),
             )
             .unwrap();
-        let file = DocumentFile::rename(source, &destination, Some(baseline))
+        let file = DocumentFile::rename(source, &destination, vec![baseline])
             .unwrap()
-            .unwrap();
+            .remove(0);
         session.renamed(file);
         platform.shell_mut().finish_resource_change(change, true);
     } else {

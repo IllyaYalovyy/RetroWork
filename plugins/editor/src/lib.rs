@@ -101,16 +101,17 @@ pub const COMMAND_NEW_FILE: &str = "editor.new-file";
 /// Opens a source at a path chosen in the system picker.
 pub const COMMAND_OPEN_FILE: &str = "editor.open-file";
 
-/// Renames a sibling file on the editor worker, preserving its open session if present.
-/// After an admitted move, calls `finished` on the UI thread with its new path
-/// on success or `None` on failure. An unchanged name completes immediately.
-pub fn rename_source(
+/// Moves a file or folder on the editor worker to a path where nothing is yet.
+/// Open documents among it keep their text and history. After an admitted move,
+/// calls `finished` on the UI thread with the new path on success or `None` on
+/// failure. An unchanged path completes immediately.
+pub fn move_source(
     source: &Path,
-    name: &str,
+    destination: &Path,
     finished: impl FnOnce(Option<&Path>, &mut retrowork_platform::CommandContext<'_>) + Send + 'static,
     cx: &mut retrowork_platform::CommandContext<'_>,
 ) -> Result<(), retrowork_platform::CommandError> {
-    document::rename_source(source, name, Box::new(finished), cx)
+    document::move_source(source, destination, Box::new(finished), cx)
 }
 
 /// Saves the active source document, or the one named by a `document` argument.

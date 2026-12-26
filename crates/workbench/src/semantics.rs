@@ -25,7 +25,7 @@
 //! | `toolbar.<item>.tooltip`, `toolbar.<item>.unavailable` | shown tooltip; why a selector's choice cannot run |
 //! | `dialog.<view>.close` | Close button of a view's dialog |
 //! | `dialog.<question>.cancel`, `.confirm`, `.message` | buttons and wording of a yes-or-no question, such as `discard` |
-//! | `dialog.<question>.name` | text field of a question for a name, such as `rename-file` |
+//! | `dialog.<question>.name`, `.problem` | text field of a question for a name, such as `rename-file`, and why the name in it was refused |
 //! | `dock.<left\|left-lower\|bottom\|right>` | a shown dock or pane of the left dock; its bounds are its size, and it is absent while hidden or empty |
 //! | `dock.area` | the area shared by the docks and documents |
 //! | `dock.<location>.tab.<view>` | tab of a docked view |

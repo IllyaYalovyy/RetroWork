@@ -8,8 +8,8 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     ActivationContext, ActivationError, Choice, CommandContext, CommandDefinition, CommandError,
-    CommandId, FocusTarget, MenuContext, MenuId, ModuleId, NameRequest, Platform, Setting,
-    SettingDefinition, Settings, Shell, ToolbarGroup, ToolbarItem,
+    CommandId, FocusTarget, MenuContext, MenuId, ModuleId, NamePart, NameRequest, Platform,
+    Setting, SettingDefinition, Settings, Shell, ToolbarGroup, ToolbarItem,
     core::{CORE_MODULE_ID, MENU_VIEW},
     profiles::free_name,
 };
@@ -411,7 +411,8 @@ fn ask(shell: &mut Shell, command: &'static str, title: &str, renamed: Option<&O
             "Create"
         },
         name: renamed.map(|group| group.name.clone()).unwrap_or_default(),
-        keeps_extension: false,
+        selected: NamePart::All,
+        problem: None,
         command: CommandId::literal(command),
         args,
     });

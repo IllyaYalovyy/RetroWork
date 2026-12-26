@@ -1,7 +1,7 @@
 //! The project trees and the list of changes: looking through files, working
 //! with them, and choosing what a commit contains.
 
-use super::*;
+use super::{tabs::middle, *};
 use retrowork_testkit::scenarios::git_fixture;
 
 const FILE: &str = "view.projects.files.node.p1/files/file:";
@@ -170,16 +170,35 @@ fn files_are_made_renamed_and_deleted_in_the_tree(cx: &mut TestAppContext) {
     ui.expect_text("doc.source", "x").unwrap();
 
     // Keys of the menu work on the selected row while the tree has the
-    // keyboard.
+    // keyboard. A name that is taken comes back with the reason.
     ui.click(&row("b.txt")).unwrap();
     ui.press("f2").unwrap();
     ui.expect_text("dialog.rename-file.name", "b.txt").unwrap();
-    ui.press("ctrl-a").unwrap();
-    ui.type_text("renamed.txt").unwrap();
+    ui.type_text("a").unwrap();
+    ui.press("enter").unwrap();
+    ui.expect_text("dialog.rename-file.problem", "a.txt exists already")
+        .unwrap();
+    ui.type_text("renamed").unwrap();
     ui.press("enter").unwrap();
     ui.visible(&row("renamed.txt")).unwrap();
     ui.expect_absent(&row("b.txt")).unwrap();
     ui.expect_file("renamed.txt", "new text of b.txt\n")
+        .unwrap();
+
+    // The pointer carries it into a folder, and the open tab stays with it.
+    ui.double_click(&row("renamed.txt")).unwrap();
+    ui.type_text("My ").unwrap();
+    let (from, to) = (
+        middle(&mut ui, &row("renamed.txt")),
+        middle(&mut ui, &row("sub")),
+    );
+    ui.drag(from, to).unwrap();
+    ui.press("enter").unwrap();
+    ui.expect_absent(&row("renamed.txt")).unwrap();
+    ui.expect_text("doc.source", "My new text of b.txt")
+        .unwrap();
+    ui.press("ctrl-s").unwrap();
+    ui.expect_file("sub/renamed.txt", "My new text of b.txt\n")
         .unwrap();
     ui.click(&row("a.txt")).unwrap();
     ui.press("ctrl-c").unwrap();

@@ -6,9 +6,9 @@ use std::{cell::RefCell, fs, rc::Rc, time::Duration};
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, CommandError, CommandId, Dependency,
     DocumentFactory, DocumentKind, Extension, MenuContext, MenuId, Module, ModuleId,
-    ModuleManifest, ModuleState, OpenedDocument, Platform, RejectReason, SessionState, Shell,
-    SplitAxis, StateStore, TextModel, ViewContent, ViewEvent, ViewId, ViewLocation, ViewProvider,
-    ViewTarget,
+    ModuleManifest, ModuleState, NamePart, NameRequest, OpenedDocument, PathRequest, Platform,
+    RejectReason, SessionState, Shell, SplitAxis, StateStore, TextModel, ViewContent, ViewEvent,
+    ViewId, ViewLocation, ViewProvider, ViewTarget,
     core::{
         COMMAND_CLEAR_OUTPUT, COMMAND_CLOSE_DOCUMENT, COMMAND_CLOSE_GROUP, COMMAND_EXIT,
         COMMAND_FOCUS_OTHER_GROUP, COMMAND_GROW_GROUP, COMMAND_LIST_MODULES, COMMAND_RESET_LAYOUT,
@@ -1499,6 +1499,49 @@ fn inbox_bounds_admission_and_work_per_turn_and_releases_producers_on_shutdown()
         inbox.try_post(rejected.completion).unwrap_err().reason,
         PostError::Closed
     );
+}
+
+#[test]
+fn a_refused_name_is_asked_for_again() {
+    let mut platform = Platform::builder()
+        .module(module("names", &[], |cx| {
+            cx.command(command("names.take"), "Take a Name", |cx| {
+                let name = cx.string_arg("name")?.to_owned();
+                if name == "taken" {
+                    return Err(CommandError::failed("taken exists already"));
+                }
+                cx.shell
+                    .set_status(format!("{} {name}", cx.string_arg("greeting")?));
+                Ok(())
+            })
+        }))
+        .build();
+    platform.shell_mut().ask_name(NameRequest {
+        kind: "name",
+        title: "Name".to_owned(),
+        detail: String::new(),
+        confirm: "Take",
+        name: "old.name".to_owned(),
+        selected: NamePart::Stem,
+        problem: None,
+        command: command("names.take"),
+        args: serde_json::Map::from_iter([("greeting".to_owned(), json!("Hello"))]),
+    });
+    let mut asked = |name: &str| {
+        let Some(PathRequest::Name(request)) = platform.shell_mut().take_path_request() else {
+            panic!("no name is asked for");
+        };
+        platform.answer_name(request.clone(), name.to_owned());
+        (request, platform.shell().status().to_owned())
+    };
+
+    let (first, _) = asked("taken");
+    assert_eq!(first.selected.length(&first.name), "old".len());
+    let (second, status) = asked("free");
+    assert_eq!(second.name, "taken");
+    assert_eq!(second.problem.as_deref(), Some("taken exists already"));
+    assert_eq!(status, "Hello free");
+    assert!(platform.shell_mut().take_path_request().is_none());
 }
 
 #[test]

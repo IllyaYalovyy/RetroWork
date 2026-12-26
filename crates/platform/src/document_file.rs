@@ -790,44 +790,45 @@ impl DocumentFile {
         create_new_file(path, "").map(drop)
     }
 
-    /// Renames a regular writable file within its directory without clobbering any entry.
-    /// An open document supplies its saved baseline to reject a replaced or modified source.
+    /// Moves a regular writable file, or a folder, to a path where nothing is yet.
+    /// `open` are the saved baselines of the open documents among what moves. One
+    /// that was replaced or modified on disk refuses the move. They come back with
+    /// their new paths, in the same order.
     /// Performs filesystem I/O; call it on a worker thread.
     pub fn rename(
         source: &Path,
         destination: &Path,
-        baseline: Option<Self>,
-    ) -> Result<Option<Self>, FileError> {
-        if resolve(source)? != source
-            || resolve(destination)? != destination
-            || source.parent() != destination.parent()
-        {
+        mut open: Vec<Self>,
+    ) -> Result<Vec<Self>, FileError> {
+        if resolve(source)? != source || resolve(destination)? != destination {
             return Err(FileError::Conflict);
         }
-        let (current, metadata) = if let Some(file) = &baseline {
-            if file.path != source {
-                return Err(FileError::Conflict);
+        let check = |path: &Path, (file, metadata): (File, Metadata)| {
+            let (named, identity) = named_file(path)?;
+            let same = stamp(&metadata) == stamp(&named) && descriptor_identity(&file) == identity;
+            if same {
+                Ok(identity)
+            } else {
+                Err(FileError::Conflict)
             }
-            file.check_writable_version()?
-        } else {
+        };
+        if open.is_empty() && !fs::symlink_metadata(source)?.is_dir() {
             let (file, metadata) = open_regular(source)?;
             check_writable(source, &metadata)?;
-            (file, metadata)
-        };
-        let (named, identity) = named_file(source)?;
-        if stamp(&metadata) != stamp(&named)
-            || descriptor_identity(&current) != identity
-            || baseline
-                .as_ref()
-                .is_some_and(|file| file.identity != identity)
-        {
-            return Err(FileError::Conflict);
+            check(source, (file, metadata))?;
+        }
+        let mut paths = Vec::new();
+        for file in &open {
+            paths.push(moved_path(&file.path, source, destination).ok_or(FileError::Conflict)?);
+            if check(&file.path, file.check_writable_version()?)? != file.identity {
+                return Err(FileError::Conflict);
+            }
         }
         rename_without_replacing(source, destination)?;
-        Ok(baseline.map(|mut file| {
-            file.path = destination.to_owned();
-            file
-        }))
+        for (file, path) in open.iter_mut().zip(paths) {
+            file.path = path;
+        }
+        Ok(open)
     }
 
     /// Creates a new file without replacing any existing entry, then moves this baseline.
@@ -1079,6 +1080,18 @@ impl DocumentFile {
         }
         Ok((file, metadata))
     }
+}
+
+/// Where `path` is once `source`, a file or a folder, has moved to `destination`.
+/// `None` if it does not move along.
+pub fn moved_path(path: &Path, source: &Path, destination: &Path) -> Option<PathBuf> {
+    let rest = path.strip_prefix(source).ok()?;
+    // An empty rest would add a slash at the end.
+    Some(if rest.as_os_str().is_empty() {
+        destination.to_owned()
+    } else {
+        destination.join(rest)
+    })
 }
 
 /// Uses the filesystem's exclusive rename so a concurrent creator cannot be overwritten.

@@ -70,9 +70,7 @@ impl Workbench {
         let owner = cx.weak_entity();
         let frame = self.frame.clone();
         let automation = self.automation_enabled;
-        let dot = request.name.rfind('.');
-        let stem = dot.filter(|&dot| dot > 0 && request.keeps_extension);
-        let selected = 0..stem.unwrap_or(request.name.len());
+        let selected = 0..request.selected.length(&request.name);
         let kind = request.kind;
         let request = Rc::new(request);
         let cancel_button = cx.focus_handle();
@@ -94,9 +92,8 @@ impl Workbench {
                                 .record("dialog.closed", format!("{kind}.{outcome}"));
                             this.close_dialog_view(window, cx);
                             if agree {
-                                let mut args = request.args.clone();
-                                args.insert("name".into(), name.into());
-                                this.execute(&request.command, Some(&args.into()), window, cx);
+                                this.platform.answer_name((*request).clone(), name);
+                                this.after_change(window, cx);
                             }
                         });
                     }
@@ -129,6 +126,12 @@ impl Workbench {
                 let confirm = answer(true);
                 let cancel_button = cancel_button.clone();
                 let field = format!("dialog.{kind}.name");
+                let problem = request.problem.clone().map(|problem| {
+                    let id = format!("dialog.{kind}.problem");
+                    (div().relative().text_color(tone(Tone::Error)))
+                        .child(problem.clone())
+                        .child(Probe::new(id, Role::Text, problem).element(&frame))
+                });
                 dialog
                     .text_size(px(FONT_SIZE))
                     .title(request.title.clone())
@@ -141,6 +144,7 @@ impl Workbench {
                                 .element(&frame),
                         ),
                     )
+                    .children(problem)
                     .close_button(false)
                     .overlay_closable(false)
                     .footer(footer)

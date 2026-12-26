@@ -2113,14 +2113,8 @@ fn renaming_a_dirty_file_in_files_preserves_the_session_after_a_collision() {
         )
     };
     assert!(rename(&mut platform, "../escaped.rs").is_err());
-    rename(&mut platform, "occupied.rs").unwrap();
-    settle(&mut platform, "the collision is reported", |p| {
-        p.shell()
-            .output()
-            .lines()
-            .iter()
-            .any(|line| line.text.contains("Cannot rename") && line.text.contains("exists"))
-    });
+    let error = rename(&mut platform, "occupied.rs").unwrap_err();
+    assert_eq!(error.to_string(), "src/occupied.rs exists already");
     assert_eq!(
         files(&platform).selected.as_deref(),
         Some("p1/files/file:src/lib.rs")
@@ -2188,6 +2182,88 @@ fn renaming_a_dirty_file_in_files_preserves_the_session_after_a_collision() {
             .iter()
             .any(|line| line.contains("selected in the last session no longer exists"))
     );
+}
+
+#[test]
+fn a_moved_folder_takes_its_open_documents_and_rows_along() {
+    use retrowork_projects::{COMMAND_RENAME_FILE, VIEW_FILES};
+
+    let directory = project("echo ok");
+    let root = directory.path().canonicalize().unwrap();
+    fs::create_dir_all(root.join("src/deep")).unwrap();
+    fs::create_dir(root.join("lib")).unwrap();
+    fs::write(root.join("src/deep/a.rs"), "one").unwrap();
+    let mut platform = restarted(tempfile::tempdir().unwrap().path(), false);
+    open(&mut platform, directory.path());
+    let rows = |p: &Platform| -> Vec<String> {
+        match p.view_content(&ViewId::literal(VIEW_FILES)) {
+            Some(ViewContent::Tree(tree)) => (tree.visible().iter())
+                .filter_map(|(_, row)| row.id.strip_prefix("p1/files/file:").map(str::to_owned))
+                .collect(),
+            _ => panic!("expected Files tree"),
+        }
+    };
+    let id = |path: &str| format!("p1/files/file:{path}");
+    for folder in ["src", "src/deep"] {
+        settle(&mut platform, "the folder is listed", |p| {
+            rows(p).iter().any(|row| row == folder)
+        });
+        let toggle = ViewEvent::TreeToggle(id(folder));
+        platform.view_event(&view(VIEW_FILES), toggle).unwrap();
+    }
+    settle(&mut platform, "the file is listed", |p| {
+        rows(p).iter().any(|row| row == "src/deep/a.rs")
+    });
+    let opened = ViewEvent::TreeActivate(id("src/deep/a.rs"));
+    platform.view_event(&view(VIEW_FILES), opened).unwrap();
+    let document = platform.shell().active_document().unwrap().id;
+    settle(
+        &mut platform,
+        "the source is loaded",
+        |p| matches!(p.document_content(document), Some(ViewContent::Source(source)) if source.editing.is_some()),
+    );
+    let edited = document_session::SourceEvent::Edited("two".into());
+    (platform.view_event(&ViewTarget::Document(document), edited.into())).unwrap();
+    let file = |p: &Platform| {
+        let document = p.shell().document(document).unwrap();
+        let session = document.provider.session().unwrap();
+        assert_eq!(session.text().to_string(), "two");
+        document.backing_file().map(Path::to_owned)
+    };
+
+    // The folder gets another name.
+    let select = ViewEvent::TreeSelect(id("src/deep"));
+    platform.view_event(&view(VIEW_FILES), select).unwrap();
+    let args = serde_json::json!({ "source": root.join("src/deep"), "name": "far" });
+    platform
+        .execute(&CommandId::literal(COMMAND_RENAME_FILE), Some(&args))
+        .unwrap();
+    settle(&mut platform, "the rows have the new name", |p| {
+        rows(p).iter().any(|row| row == "src/far/a.rs")
+    });
+    assert_eq!(file(&platform), Some(root.join("src/far/a.rs")));
+
+    // The pointer lets go of it on another folder.
+    let dropped = ViewEvent::TreeMove {
+        node: id("src/far"),
+        into: id("lib"),
+    };
+    platform.view_event(&view(VIEW_FILES), dropped).unwrap();
+    let question = platform.shell_mut().take_confirmation().unwrap();
+    assert_eq!(question.question().title, "Move far into lib?");
+    platform.answer_confirmation(&question, true);
+    settle(&mut platform, "the document follows", |p| {
+        file(p) == Some(root.join("lib/far/a.rs"))
+    });
+    settle(
+        &mut platform,
+        "the folder it is in is selected",
+        |p| match p.view_content(&ViewId::literal(VIEW_FILES)) {
+            Some(ViewContent::Tree(tree)) => tree.selected == Some(id("lib")),
+            _ => false,
+        },
+    );
+    assert!(root.join("lib/far/a.rs").exists() && !root.join("src/far").exists());
 }
 
 #[test]
@@ -3782,10 +3858,7 @@ fn argument_saves_exclude_git_discard_and_projects_rename_until_published() {
         "{status}"
     );
     let error = rename(&mut platform).unwrap_err().to_string();
-    assert!(
-        error.contains("The source is busy; retry Rename File"),
-        "{error}"
-    );
+    assert!(error.contains("The source is busy; try again"), "{error}");
     assert!(!renamed.exists());
     settle(&mut platform, "the argument save is delivered", |p| {
         p.shell().status() == "Named: arguments changed"
@@ -4602,6 +4675,7 @@ fn project_nodes_and_test_results_offer_their_actions_in_context_menus() {
             pair("new-file", "projects.new-file"),
             pair("new-folder", "projects.new-folder"),
             pair("rename-file", COMMAND_RENAME_FILE),
+            pair("move-file", "projects.move-file"),
             pair("delete-file", "projects.delete-file"),
             pair("copy-path", "projects.copy-path"),
             pair("copy-relative-path", "projects.copy-relative-path"),
@@ -4620,6 +4694,7 @@ fn project_nodes_and_test_results_offer_their_actions_in_context_menus() {
             pair("new-file", "projects.new-file"),
             pair("new-folder", "projects.new-folder"),
             pair("rename-file", COMMAND_RENAME_FILE),
+            pair("move-file", "projects.move-file"),
             pair("delete-file", "projects.delete-file"),
             pair("copy-path", "projects.copy-path"),
             pair("copy-relative-path", "projects.copy-relative-path"),
