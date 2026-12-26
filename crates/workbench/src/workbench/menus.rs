@@ -1047,7 +1047,8 @@ struct ChoiceRow {
 impl ChoiceRow {
     fn item(self, frame: SharedFrame) -> PopupMenuItem {
         let (selected, enabled) = (self.selected, self.disabled.is_none());
-        PopupMenuItem::element(move |_, _| {
+        let title = self.title.clone();
+        let item = PopupMenuItem::element(move |_, _| {
             let probe = Probe::new(self.id.clone(), Role::MenuItem, self.title.clone())
                 .selected(selected)
                 .disabled_reason(self.disabled.clone());
@@ -1072,9 +1073,20 @@ impl ChoiceRow {
                 )
                 .children(self.refused.as_ref().map(|reason| muted(reason).text_xs()))
                 .child(probe.element(&frame))
-        })
-        .checked(selected)
-        .disabled(!enabled)
+        });
+        marked(item, title, selected).disabled(!enabled)
+    }
+}
+
+/// Puts a check mark before `item` if it is `on`, and names it for screen
+/// readers. The mark of the library itself would also scroll a menu that is too
+/// long for the window, so that its first rows are out of view from the start.
+fn marked(item: PopupMenuItem, title: String, on: bool) -> PopupMenuItem {
+    if on {
+        let name = format!("{title}, on");
+        item.icon(IconName::Check).accessibility_label(name)
+    } else {
+        item.accessibility_label(title)
     }
 }
 
@@ -1116,7 +1128,8 @@ impl MenuRow {
         frame: SharedFrame,
     ) -> PopupMenuItem {
         let row = self.clone();
-        PopupMenuItem::element(move |_, _| {
+        let (title, checked) = (self.title.clone(), self.checked);
+        let item = PopupMenuItem::element(move |_, _| {
             let (beside, on_hover) = match row.disabled.clone() {
                 Some(reason) if tells_reasons => (Some(reason), None),
                 reason => (None, reason),
@@ -1147,7 +1160,6 @@ impl MenuRow {
                 .child(div().text_color(text_muted()).child(row.chord.clone()))
                 .child(row.probe().element(&frame))
         })
-        .checked(self.checked)
         .disabled(self.disabled.is_some())
         .on_click(move |_, window, cx| {
             let _ = owner.update(cx, |this, cx| {
@@ -1167,7 +1179,8 @@ impl MenuRow {
                 this.settle_on_found_row(window, cx);
                 this.execute(&self.command, self.args.as_ref(), window, cx);
             });
-        })
+        });
+        marked(item, title, checked)
     }
 }
 
