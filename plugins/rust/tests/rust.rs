@@ -535,9 +535,33 @@ fn active(platform: &Platform) -> (DocumentId, Option<DocumentSession>) {
     (document.id, document.provider.session())
 }
 
-/// Runs `command` at `cursor` until `found` holds, since rust-analyzer
-/// answers with nothing or refuses while it is still loading the workspace or
-/// has too much to do.
+/// Runs `command` and tells whether it was accepted. rust-analyzer refuses while
+/// it is loading the workspace or has too much to do. That can begin again at any
+/// time, so the command is due again after this has waited a moment.
+fn try_command(platform: &mut Platform, command: &CommandId) -> bool {
+    let later = [RequestError::Loading, RequestError::Busy]
+        .map(|error| error("rust-analyzer".into()).to_string());
+    match platform.execute(command, None) {
+        Ok(()) => true,
+        Err(CommandError::Failed(reason)) if later.iter().any(|later| reason.ends_with(later)) => {
+            platform.wait(Duration::from_millis(20));
+            platform.pump();
+            false
+        }
+        Err(error) => panic!("{command} was refused: {error}"),
+    }
+}
+
+/// Runs `command` once rust-analyzer accepts it.
+fn run_when_ready(platform: &mut Platform, command: &'static str) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !try_command(platform, &CommandId::literal(command)) {
+        assert!(Instant::now() < deadline, "rust-analyzer stays busy");
+    }
+}
+
+/// Runs `command` at `cursor` until `found` holds, since rust-analyzer can also
+/// answer with nothing while it is loading the workspace.
 fn search(
     platform: &mut Platform,
     id: DocumentId,
@@ -545,8 +569,6 @@ fn search(
     cursor: TextPoint,
     found: impl Fn(&Platform) -> bool,
 ) {
-    let later = [RequestError::Loading, RequestError::Busy]
-        .map(|error| error("rust-analyzer".into()).to_string());
     let completing = command == COMMAND_COMPLETE;
     let command = CommandId::new(command).unwrap();
     let servers = platform.services().get::<LanguageServers>().unwrap();
@@ -562,20 +584,11 @@ fn search(
         let session = platform.shell().document(id).unwrap().provider.session();
         session.unwrap().set_cursor(cursor);
         platform.activate_document(id);
-        match platform.execute(&command, None) {
-            Ok(()) => {
-                let asked = platform.shell().status().to_owned();
-                settle(platform, "an answer", |platform| {
-                    platform.shell().status() != asked || found(platform)
-                });
-            }
-            Err(CommandError::Failed(reason))
-                if later.iter().any(|later| reason.ends_with(later)) =>
-            {
-                platform.wait(Duration::from_millis(20));
-                platform.pump();
-            }
-            Err(error) => panic!("{command} was refused: {error}"),
+        if try_command(platform, &command) {
+            let asked = platform.shell().status().to_owned();
+            settle(platform, "an answer", |platform| {
+                platform.shell().status() != asked || found(platform)
+            });
         }
         if completing && !found(platform) {
             settle(platform, "completion analysis is ready", |_| match servers
@@ -1388,14 +1401,7 @@ pub fn take(_: u8) {}
     let method = TextPoint::new(2, receiver.len() + 1);
     let arg = TextPoint::new(7, argument.len() + 1);
     request(&mut platform, method, "probe_left");
-    // On a busy machine the analysis can start over after an answer.
-    let servers = platform.services().get::<LanguageServers>().unwrap();
-    settle(&mut platform, "the analysis is ready", |_| {
-        servers.analysis_epoch(main, Completion::METHOD).is_ok()
-    });
-    platform
-        .execute(&CommandId::literal(COMMAND_COMPLETE), None)
-        .unwrap();
+    run_when_ready(&mut platform, COMMAND_COMPLETE);
     // Restart before the platform can deliver the pending completion reply.
     platform
         .execute(&CommandId::literal(COMMAND_RESTART), None)
@@ -2067,11 +2073,7 @@ pub fn panic_report(_: TokenStream) -> TokenStream {
     };
     await_analysis(&mut platform, 6);
     assert_eq!(platform.command_disabled_reason(&expand_macro, None), None);
-    let expand = |platform: &mut Platform| {
-        platform
-            .execute(&CommandId::literal("rust.expand-macro"), None)
-            .unwrap();
-    };
+    let expand = |platform: &mut Platform| run_when_ready(platform, "rust.expand-macro");
     let status = |platform: &Platform, text: &str| platform.shell().status().contains(text);
 
     session.set_cursor(TextPoint::new(3, 2));
