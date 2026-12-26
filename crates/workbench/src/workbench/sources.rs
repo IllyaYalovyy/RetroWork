@@ -334,14 +334,21 @@ impl Workbench {
     ) -> Subscription {
         let focus = input.read(cx).focus_handle(cx);
         cx.on_focus(&focus, window, move |this, window, cx| {
-            let place = this.source_editors.get(&id).map(|editor| editor.place);
-            if let Some(host) = place.and_then(|place| place.review)
-                && this.shutdown.is_none()
-            {
-                this.platform.focus_held_document(host, Some(id));
+            if this.shutdown.is_none() && this.use_held_document(id) {
                 this.after_change(window, cx);
             }
         })
+    }
+
+    /// Lets commands act on the document `id` if its live editor is a part of a
+    /// review. Returns whether it is.
+    pub(super) fn use_held_document(&mut self, id: DocumentId) -> bool {
+        let place = self.source_editors.get(&id).map(|editor| editor.place);
+        let Some(host) = place.and_then(|place| place.review) else {
+            return false;
+        };
+        self.platform.focus_held_document(host, Some(id));
+        true
     }
 
     /// Reports where the caret of `input` is whenever it moves.

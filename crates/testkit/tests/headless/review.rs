@@ -760,6 +760,15 @@ fn a_review_shows_and_hides_what_the_user_asks_for(cx: &mut TestAppContext) {
     ui.expect_focused("doc.source").unwrap();
     ui.press("ctrl-w").unwrap();
     ui.expect_focused(&id(".source")).unwrap();
+
+    // The menu of another file is about that one, and so is the status bar.
+    ui.press("ctrl-end").unwrap();
+    ui.scroll_at((800., 400.), 100).unwrap();
+    let text = ui.visible(&format!("{other}.source")).unwrap();
+    let text = text.visible.unwrap();
+    ui.right_click_at(text.x + 30., text.y + 8.).unwrap();
+    ui.visible("context.editor.copy").unwrap();
+    ui.expect_text_contains("status.position", "Ln 1,").unwrap();
 }
 
 #[gpui::test]
