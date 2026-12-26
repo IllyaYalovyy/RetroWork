@@ -127,7 +127,7 @@ impl Fixture {
 
 #[test]
 fn nobody_is_asked_before_the_user_chose_who_answers() {
-    let mut fixture = Fixture::new("model = \"codex:gpt-7\"", "touch \"$FOLDER/started\"\n");
+    let fixture = Fixture::new("model = \"codex:gpt-7\"", "touch \"$FOLDER/started\"\n");
     let assistant = fixture.assistant();
     assert_eq!(assistant.name(Model::Capable), None);
     assert_eq!(assistant.signature(Model::Quick), None);
@@ -144,16 +144,24 @@ fn nobody_is_asked_before_the_user_chose_who_answers() {
     ] {
         let (_, link) = offer.split_once(&format!("[{title}](")).unwrap();
         let (link, _) = link.split_once(')').unwrap();
+        let mut fixture = Fixture::new("", "");
+        let assistant = fixture.assistant();
         let shell = fixture.platform.shell_mut();
+        assert_eq!(assistant.follow("https://example.org", shell), None);
         assert_eq!(assistant.follow(link, shell), Some(Ok(())));
         fixture.settle("the choice", |fixture| {
             (fixture.assistant().name(Model::Quick).as_deref() == Some(name)).then_some(())
         });
+        let provider = link.split_once(':').unwrap().1;
+        let setting = format!("provider = \"{provider}\"");
+        assert!(fixture.file("settings.toml").unwrap().contains(&setting));
+
+        // Then only the settings can change that.
+        let shell = fixture.platform.shell_mut();
+        let refused = assistant.follow("assistant:codex", shell);
+        assert!(refused.unwrap().unwrap_err().starts_with(name));
+        assert!(fixture.file("settings.toml").unwrap().contains(&setting));
     }
-    let shell = fixture.platform.shell_mut();
-    assert_eq!(assistant.follow("https://example.org", shell), None);
-    let settings = fixture.file("settings.toml").unwrap();
-    assert!(settings.contains("provider = \"server\""), "{settings}");
 }
 
 #[test]

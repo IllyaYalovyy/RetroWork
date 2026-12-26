@@ -221,9 +221,16 @@ impl Assistant {
     }
 
     /// Lets the provider answer from now on that the user chose with a link of
-    /// [`Self::offer`]. Other links are not followed.
+    /// [`Self::offer`]. Other links are not followed. There is no offer once
+    /// somebody answers, so a link of this kind is refused then: it can be in what a
+    /// model says, and would send the code to somebody else.
     pub fn follow(&self, link: &str, shell: &mut Shell) -> Option<Result<(), String>> {
         let provider = Provider::named(link.strip_prefix(LINK)?)?;
+        if let Some(name) = self.name(Model::Capable) {
+            return Some(Err(format!(
+                "{name} answers already. Choose another assistant in the settings."
+            )));
+        }
         Some(self.settings.set_user(PROVIDER, &provider, shell))
     }
 
