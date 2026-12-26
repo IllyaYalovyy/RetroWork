@@ -20,7 +20,7 @@ use crate::{
     id::{CommandId, DocumentKind, ModuleId, ViewId},
     layout::DockLayout,
     line_edit::LineCommand,
-    model::{SourceChoices, TextPoint, Tone, ViewEvent, ViewProvider},
+    model::{FileCount, SourceChoices, TextPoint, Tone, ViewEvent, ViewProvider},
     profiles::{Arrangement, Profiles},
     review::ReviewCommand,
     state::WindowSize,
@@ -542,6 +542,8 @@ pub struct Shell {
     selections: BTreeSet<DocumentId>,
     /// Where the editor of each document has its cursor, as the front end reports.
     cursors: BTreeMap<DocumentId, TextPoint>,
+    /// What each module counts in files.
+    pub(crate) file_counts: BTreeMap<ModuleId, BTreeMap<PathBuf, FileCount>>,
     focused_text: Option<FocusedText>,
     pub(crate) requests: VecDeque<ShellRequest>,
 }
@@ -597,6 +599,7 @@ impl Default for Shell {
             review_command: None,
             selections: BTreeSet::new(),
             cursors: BTreeMap::new(),
+            file_counts: BTreeMap::new(),
             focused_text: None,
             requests: VecDeque::new(),
         }
@@ -2308,6 +2311,11 @@ impl Shell {
     /// reported. `None` for a document it never reported.
     pub fn cursor(&self, document: DocumentId) -> Option<TextPoint> {
         self.cursors.get(&document).copied()
+    }
+
+    /// What modules count in the file at `path`.
+    pub fn file_counts(&self, path: &Path) -> impl Iterator<Item = &FileCount> {
+        (self.file_counts.values()).filter_map(move |files| files.get(path))
     }
 
     /// Records whether the editor of `document` has text selected, for

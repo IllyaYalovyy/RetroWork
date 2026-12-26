@@ -21,6 +21,8 @@ use crate::{
 
 /// The kind of the marks beside commented lines.
 pub(crate) const MARK: &str = "comment";
+/// The icon that stands for comments.
+pub(crate) const ICON: &str = "message-square";
 /// The bytes of a comment that the description of its mark has.
 const MAX_DESCRIPTION: usize = 200;
 
@@ -170,7 +172,7 @@ fn mark(row: usize, threads: &[&Thread]) -> GutterMark {
             [thread] => summary(thread),
             _ => format!("{} comments start here", threads.len()),
         },
-        shape: GutterShape::Icon("message-square"),
+        shape: GutterShape::Icon(ICON),
     }
 }
 

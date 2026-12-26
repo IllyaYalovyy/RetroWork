@@ -407,7 +407,9 @@ and is never committed. Put the caret on a line or select lines, in a tab or
 in the review, and choose Edit > Add Comment to Lines (Ctrl+Alt+C). The editor
 only tints the lines, marks them along its scroll bar and has an icon beside
 the first one. What was said is in the Comments pane on the right, which a
-click on the icon or View > Comments (Ctrl+Alt+Shift+C) opens too.
+click on the icon or View > Comments (Ctrl+Alt+Shift+C) opens too. In a review and
+in Git > Changes, each file tells how many open comments it has. A click on the number
+in the header of a file goes to the first of them.
 
 | To | Use |
 |---|---|

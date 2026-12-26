@@ -259,6 +259,30 @@ pub struct RowMark {
     pub tone: Tone,
 }
 
+/// How many things of one kind a module knows about a file, such as open comments.
+/// Lists of files and the headers of a review show it beside the name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileCount {
+    /// How many there are.
+    pub count: usize,
+    /// What one of them is called, such as `comment`.
+    pub what: &'static str,
+    /// The file name, without extension, of an icon in the front end's icon
+    /// catalog.
+    pub icon: &'static str,
+    /// The colour.
+    pub tone: Tone,
+    /// Shows them. Its arguments have the path of the file as `file`.
+    pub command: CommandId,
+}
+
+impl FileCount {
+    /// The count in words, such as `2 comments`.
+    pub fn words(&self) -> String {
+        crate::counted(self.count, self.what)
+    }
+}
+
 /// A button at the right end of a tree row. Pressing it selects the row and
 /// runs the command, which acts on the selected row.
 #[derive(Clone, Debug, PartialEq, Eq)]

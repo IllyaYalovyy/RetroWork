@@ -15,9 +15,9 @@ use chrono::{DateTime, Utc};
 use retrowork_assistant::{Answer, Assistant, Heard, Listener};
 use retrowork_editor::{go_to_source_file, open_source, reveal_source};
 use retrowork_platform::{
-    CommandContext, CommandError, DesktopRequest, DocumentId, DocumentObserver, FocusTarget,
-    GutterClick, Inbox, ModuleResource, SessionState, Shell, ShutdownWorker, TextPoint, ViewId,
-    changes::line_changes, counted, review::ReviewFile,
+    CommandContext, CommandError, CommandId, DesktopRequest, DocumentId, DocumentObserver,
+    FileCount, FocusTarget, GutterClick, Inbox, ModuleResource, SessionState, Shell,
+    ShutdownWorker, TextPoint, Tone, ViewId, changes::line_changes, counted, review::ReviewFile,
 };
 use retrowork_projects::ProjectWorkspace;
 use serde::{Deserialize, Serialize};
@@ -25,10 +25,10 @@ use serde_json::Value;
 use url::Url;
 
 use crate::{
-    VIEW_COMMENTS,
+    COMMAND_SHOW, VIEW_COMMENTS,
     anchor::{Anchor, Source},
     ask,
-    documents::{File, Open},
+    documents::{File, ICON, Open},
     follow::Place,
     pane::{Asked, Card, Draft, FileCards, Lines, PaneModel, Scope, lines, name},
     review,
@@ -95,6 +95,8 @@ struct State {
     written: u64,
     /// Grows whenever something that is listed changed.
     revision: u64,
+    /// The revision when the comments of the files were counted last.
+    counted: Option<u64>,
     /// The cards that were built last, and what for.
     cards: RefCell<Option<(Listed, Rc<[FileCards]>)>>,
 }
@@ -232,6 +234,39 @@ impl State {
         (self.documents.iter())
             .find(|(_, open)| open.places.contains_key(id))
             .map(|(document, open)| (*document, open))
+    }
+
+    /// The open threads in all worktrees that are known, with their files.
+    fn open_threads(&self) -> impl Iterator<Item = (PathBuf, &ThreadId, &Thread)> {
+        let homes: BTreeMap<_, _> = (self.directories.values().flatten())
+            .map(|(home, _)| (&home.root, &home.name))
+            .collect();
+        (homes.into_iter())
+            .filter_map(move |(root, name)| Some((root, &self.kept.get(name)?.threads)))
+            .flat_map(|(root, threads)| {
+                (threads.iter())
+                    .filter(|(_, thread)| !thread.resolved && !thread.entries.is_empty())
+                    .map(move |(id, thread)| (root.join(&thread.path), id, thread))
+            })
+    }
+
+    /// How many open comments each file has.
+    fn counts(&self) -> BTreeMap<PathBuf, FileCount> {
+        let mut files = BTreeMap::new();
+        for (file, _, thread) in self.open_threads() {
+            let comments = files.entry(file).or_insert_with(|| FileCount {
+                count: 0,
+                what: "comment",
+                icon: ICON,
+                tone: Tone::Muted,
+                command: CommandId::literal(COMMAND_SHOW),
+            });
+            comments.count += 1;
+            if thread.critical {
+                comments.tone = Tone::Error;
+            }
+        }
+        files
     }
 
     /// The thread at the caret of the active document, if it is listed.
@@ -543,6 +578,20 @@ impl Comments {
             let _ = cx.set_line_tints(document, shown.revision, shown.tints);
             let _ = cx.set_gutter_snapshot(document, shown.revision, shown.marks);
         }
+    }
+
+    /// Tells lists of files how many open comments each file has.
+    fn count(&self, cx: &mut CommandContext<'_>) {
+        let counts = {
+            let mut state = self.state.borrow_mut();
+            let revision = state.revision;
+            if state.counted.replace(revision) == Some(revision) {
+                return;
+            }
+            state.counts()
+        };
+        // It is this module that runs, so there is an owner.
+        let _ = cx.set_file_counts(counts);
     }
 
     /// The lines the user points at in the active document: the selected ones
@@ -969,6 +1018,23 @@ impl Comments {
         Ok(())
     }
 
+    /// Goes to the first open comment of the file at `path`.
+    pub(crate) fn open_first(&self, path: &Path, shell: &mut Shell) -> Result<(), CommandError> {
+        let first = {
+            let state = self.state.borrow();
+            let line = |id: &ThreadId, thread: &Thread| {
+                let rows = state.document_of(id).and_then(|(_, open)| open.rows(id));
+                rows.map_or(thread.lines.line, |rows| rows.start + 1)
+            };
+            (state.open_threads())
+                .filter(|(file, ..)| file == path)
+                .min_by_key(|(_, id, thread)| line(id, thread))
+                .map(|(_, id, _)| id.clone())
+        };
+        let first = first.ok_or_else(|| CommandError::failed("This file has no open comments"))?;
+        self.open(&first, shell)
+    }
+
     /// Goes to the line whose mark was clicked.
     pub(crate) fn go_to_mark(&self, click: GutterClick, shell: &mut Shell) {
         if let Some(open) = self.state.borrow().documents.get(&click.document) {
@@ -1309,6 +1375,7 @@ impl DocumentObserver for Comments {
     fn update_documents(&self, cx: &mut CommandContext<'_>) {
         self.follow_documents(cx.shell);
         self.tint(cx);
+        self.count(cx);
     }
 
     fn files_moved(&self, source: &Path, destination: &Path, _: &mut CommandContext<'_>) {

@@ -11,14 +11,14 @@ use std::{
 use retrowork_assistant::{Assistant, AssistantModule};
 use retrowork_comments::{
     COMMAND_ADD, COMMAND_ASK, COMMAND_COPY, COMMAND_NEXT, COMMAND_PREVIOUS, COMMAND_RESOLVE,
-    COMMAND_REVIEW_CODE, CommentsModule, ThreadId, VIEW_COMMENTS, VIEW_REVIEW,
+    COMMAND_REVIEW_CODE, COMMAND_SHOW, CommentsModule, ThreadId, VIEW_COMMENTS, VIEW_REVIEW,
     pane::{Asked, Card, Code, PaneEvent, PaneModel, Reviewed, Scope},
 };
 use retrowork_editor::{COMMAND_SAVE, DOCUMENT_SOURCE, EditorModule};
 use retrowork_platform::{
-    ChooserModel, CommandError, CommandId, DesktopRequest, DocumentId, DocumentKind, FocusTarget,
-    GutterShape, NativeValue, Platform, StateStore, TextPoint, Tone, ViewContent, ViewEvent,
-    ViewId, ViewLocation, ViewTarget,
+    ChooserModel, CommandError, CommandId, DesktopRequest, DocumentId, DocumentKind, FileCount,
+    FocusTarget, GutterShape, NativeValue, Platform, StateStore, TextPoint, Tone, ViewContent,
+    ViewEvent, ViewId, ViewLocation, ViewTarget,
     document_session::{DocumentSession, LineTint, SourceEvent},
     test_support::write_script,
 };
@@ -229,6 +229,11 @@ fn draft(platform: &Platform) -> ThreadId {
     let card = open.next().expect("an open text field");
     assert!(open.next().is_none(), "more than one text field");
     card.id
+}
+
+/// How many open comments the file at `path` has, as lists of files know it.
+fn count_in(platform: &Platform, path: &Path) -> Option<FileCount> {
+    platform.shell().file_counts(path).next().cloned()
 }
 
 /// Comments on the line `line`, counted from one.
@@ -580,6 +585,66 @@ fn third_function() {}
 
 ";
     assert_eq!(copied, expected);
+}
+
+#[test]
+fn files_tell_how_many_open_comments_they_have() {
+    let fixture = Fixture::new();
+    let (main, other) = (fixture.main(), fixture.other());
+    let words = |platform: &Platform, file: &Path| count_in(platform, file).map(|it| it.words());
+    let follow = |platform: &mut Platform, file: &Path| {
+        let args = serde_json::json!({ "file": file });
+        platform.execute(&CommandId::literal(COMMAND_SHOW), Some(&args))
+    };
+    let mut platform = fixture.platform();
+    let id = open(&mut platform, &main);
+    assert_eq!(count_in(&platform, &main), None);
+    let later = comment(&mut platform, id, 7, "Later");
+    comment(&mut platform, id, 3, "First");
+    let both = count_in(&platform, &main).unwrap();
+    assert_eq!(
+        (both.words(), both.tone),
+        ("2 comments".into(), Tone::Muted)
+    );
+    assert_eq!(both.command, CommandId::literal(COMMAND_SHOW));
+
+    // Git > Changes tells it at the end, which a narrow view shows.
+    let directory = serde_json::json!({ "directory": fixture.root });
+    let open_project = CommandId::literal(retrowork_projects::COMMAND_OPEN);
+    platform.execute(&open_project, Some(&directory)).unwrap();
+    let detail = |platform: &Platform| {
+        let Some(ViewContent::Tree(changes)) =
+            platform.view_content(&ViewId::literal("git.changes"))
+        else {
+            panic!("a tree")
+        };
+        let rows = changes.visible();
+        let main = rows.iter().find(|(_, row)| row.label == "main.rs");
+        main.and_then(|(_, row)| row.detail.clone())
+    };
+    settle(&mut platform, "the changes are listed", |platform| {
+        detail(platform).is_some()
+    });
+    assert_eq!(detail(&platform).as_deref(), Some("src · 2 comments"));
+
+    // It leads to the first of them from another file.
+    open(&mut platform, &other);
+    follow(&mut platform, &main).unwrap();
+    platform.flush_requests().unwrap();
+    assert_eq!(platform.shell().active_document().unwrap().id, id);
+    assert_eq!(jumped(&platform), Some(TextPoint::new(3, 1)));
+
+    send(&mut platform, PaneEvent::Resolve(later, true));
+    assert_eq!(words(&platform, &main).as_deref(), Some("1 comment"));
+    end(platform);
+
+    // The next session knows it before the file is open.
+    let mut platform = fixture.platform();
+    open(&mut platform, &other);
+    assert_eq!(words(&platform, &main).as_deref(), Some("1 comment"));
+    assert_eq!(count_in(&platform, &other), None);
+    let error = follow(&mut platform, &other).unwrap_err();
+    assert_eq!(error.to_string(), "This file has no open comments");
 }
 
 #[test]
@@ -1064,6 +1129,8 @@ fn a_critical_remark_on_selected_lines_stands_out() {
             .map(|tint| (tint.lines.clone(), tint.tone))
             .eq([(1..2, Tone::Error)])
     });
+    let count = count_in(&platform, &fixture.other()).unwrap();
+    assert_eq!((count.count, count.tone), (1, Tone::Error));
     // Files with such remarks come first until they are settled.
     let order = |platform: &Platform| {
         (pane(platform).files.iter())

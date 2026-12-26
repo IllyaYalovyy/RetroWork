@@ -136,7 +136,8 @@ to closed files, but the marks of such a file are right when it is opened.
 - Lines of any source can have comments, with replies, that are kept outside
   the repository and shared by its worktrees. The editor tints the lines and
   has an icon beside them, and the Comments pane lists what was said on the
-  file or in the repository.
+  file or in the repository. The review and Git > Changes tell for each file how
+  many open comments it has.
   Comments follow edits, undo and moved lines, and go along when RetroWork
   renames or moves the file or a folder around it. They are found again by their
   text after other programs changed the file. Other programs can write them

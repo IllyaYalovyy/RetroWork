@@ -47,7 +47,10 @@ mod store;
 mod thread;
 mod worker;
 
-use std::{path::PathBuf, rc::Rc};
+use std::{
+    path::{Path, PathBuf},
+    rc::Rc,
+};
 
 use retrowork_assistant::Assistant;
 use retrowork_editor::{MENU_EDIT, MENU_GO};
@@ -71,7 +74,8 @@ pub const MODULE_ID: &str = "retrowork.comments";
 pub const VIEW_COMMENTS: &str = "comments.list";
 /// The dialog in which the user chooses code for a review.
 pub const VIEW_REVIEW: &str = "comments.review-code";
-/// Shows the comments.
+/// Shows the comments. With `{"file": path}` it goes to the first open one of that
+/// file.
 pub const COMMAND_SHOW: &str = "comments.show";
 /// Opens a text field for a comment on the selected lines or the caret's line.
 pub const COMMAND_ADD: &str = "comments.add";
@@ -151,6 +155,9 @@ fn contribute_commands(
         let click = (cx.args).and_then(|args| serde_json::from_value(args.clone()).ok());
         if let Some(click) = click {
             marked.go_to_mark(click, cx.shell);
+        }
+        if let Some(file) = cx.args.and_then(|args| args["file"].as_str()) {
+            marked.open_first(Path::new(file), cx.shell)?;
         }
         cx.shell.show_view(ViewId::literal(VIEW_COMMENTS));
         Ok(())

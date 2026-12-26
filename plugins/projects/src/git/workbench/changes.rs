@@ -5,7 +5,7 @@
 //! that tells whether the user reviewed it.
 
 use retrowork_platform::{
-    CommandDefinition, FocusTarget, RowAction, counted,
+    CommandDefinition, FileCount, FocusTarget, RowAction, counted,
     review::{FileChange, left_to_merge},
 };
 
@@ -304,7 +304,7 @@ impl Repositories {
 }
 
 impl ViewProvider for Git {
-    fn content(&self, _: &Shell) -> ViewContent {
+    fn content(&self, shell: &Shell) -> ViewContent {
         let repos = self.repositories.borrow();
         let selection = self.selection.borrow();
         let reviews = self.reviews.list();
@@ -326,6 +326,7 @@ impl ViewProvider for Git {
         let failed = (repos.projects.iter())
             .filter_map(|(project, result)| Some(failed_row(project, result.as_ref().err()?)));
         roots.extend(failed);
+        roots.iter_mut().for_each(|row| add_counts(row, shell));
         let (selected, follows) = (selection.follow).shown(VIEW, selection.selected.as_deref());
         ViewContent::Tree(TreeModel {
             roots,
@@ -773,9 +774,7 @@ impl Git {
                     (None, 0) => "no conflicts left".to_owned(),
                     (None, left) => counted(left, "conflict"),
                 };
-                // The start is what a narrow view leaves out.
-                let parts = row.detail.into_iter().chain([left]);
-                row.detail = Some(parts.collect::<Vec<_>>().join(" · "));
+                add_detail(&mut row, [left]);
             }
             (Some(_), _) => {}
             (None, _) => row.actions.push(RowAction {
@@ -786,6 +785,25 @@ impl Git {
             }),
         }
         row
+    }
+}
+
+/// Adds `words` to the detail of a row. They stand at its end, because a narrow view
+/// leaves out the start.
+fn add_detail(row: &mut TreeNode, words: impl IntoIterator<Item = String>) {
+    let parts: Vec<_> = row.detail.take().into_iter().chain(words).collect();
+    row.detail = (!parts.is_empty()).then(|| parts.join(" · "));
+}
+
+/// Adds what modules count in files, such as open comments, to the row of a file or to
+/// those below `row`.
+fn add_counts(row: &mut TreeNode, shell: &Shell) {
+    if let Some((root, Some(path))) = row_place(&row.id) {
+        let file = root.join(path);
+        add_detail(row, shell.file_counts(&file).map(FileCount::words));
+    }
+    for child in &mut row.children {
+        add_counts(child, shell);
     }
 }
 

@@ -13,13 +13,14 @@ use gpui::{
     fill, linear_color_stop, linear_gradient, size,
 };
 use retrowork_platform::{
+    FileCount,
     changes::{Block, Edit, Staged},
     counted,
     review::{Boxes, FileChange, ReviewBase, ReviewCommand, ReviewTests, ShownUses, TriedChange},
 };
 
 use super::{
-    super::render::{DISABLED, probed_tooltip},
+    super::render::{DISABLED, icon_named, probed_tooltip},
     file::{OPEN_AT_ONCE, OPEN_STEP},
     *,
 };
@@ -191,6 +192,56 @@ impl Workbench {
         .when(disabled.is_some(), |button| button.opacity(DISABLED))
     }
 
+    /// An empty control in `color` that runs `command` with `args`. `words` say what
+    /// it shows, and `tip` what else there is to know.
+    fn link(
+        &self,
+        id: String,
+        (words, color, tip): (&str, Tone, String),
+        (command, args): (CommandId, serde_json::Value),
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let probe = Probe::new(id.clone(), Role::Button, words.to_owned());
+        let tip = probed_tooltip(tip, format!("{id}.tooltip"), &self.frame);
+        div()
+            .id(eid(id.clone()))
+            .relative()
+            .flex_none()
+            .text_color(tone(color))
+            .cursor_pointer()
+            .hover(|style| style.text_color(text()))
+            .tooltip(tip)
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                cx.stop_propagation();
+                this.activated(&id);
+                this.run_or_explain(&command, Some(&args), window, cx);
+            }))
+            .child(probe.element(&self.frame))
+    }
+
+    /// What modules count in the file at `path`, such as open comments. A click on a
+    /// number shows them.
+    fn file_counts(&self, prefix: &str, path: &Path, cx: &Context<Self>) -> Vec<Stateful<Div>> {
+        let shown = |counted: &FileCount| {
+            let words = counted.words();
+            let icon = icon_named(counted.icon).map(|icon| Icon::new(icon).size(px(13.)));
+            let args = serde_json::json!({ "file": path.to_string_lossy() });
+            self.link(
+                format!("{prefix}.{}s", counted.what),
+                (&words, counted.tone, words.clone()),
+                (counted.command.clone(), args),
+                cx,
+            )
+            .flex()
+            .items_center()
+            .gap_1()
+            .children(icon)
+            .child(counted.count.to_string())
+        };
+        let counts = self.platform.shell().file_counts(path);
+        counts.map(shown).collect()
+    }
+
     /// Tells on the toolbar what the tests check. With a `gap`, a kind of
     /// place that they leave out, a click goes to the next one of these, as
     /// the text with it says.
@@ -203,26 +254,18 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let id = format!("{}.{name}", drawn.prefix);
+        if let Some((gap, tip)) = gap {
+            let about = (label.as_str(), Tone::Error, self.with_chord(tip, next));
+            let next = (next.clone(), serde_json::json!({ "gap": gap }));
+            return self.link(id, about, next, cx).child(label);
+        }
         let probe = Probe::new(id.clone(), Role::Button, label.clone());
-        let color = gap.map_or(Tone::Success, |_| Tone::Error);
         div()
-            .id(eid(id.clone()))
+            .id(eid(id))
             .relative()
-            .text_color(tone(color))
+            .text_color(tone(Tone::Success))
             .child(label)
             .child(probe.element(&self.frame))
-            .when_some(gap, |found, (gap, tip)| {
-                let (tip, shown) = (self.with_chord(tip, next), format!("{id}.tooltip"));
-                let (next, args) = (next.clone(), serde_json::json!({ "gap": gap }));
-                found
-                    .cursor_pointer()
-                    .hover(|style| style.text_color(text()))
-                    .tooltip(probed_tooltip(tip, shown, &self.frame))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.activated(&id);
-                        this.run_or_explain(&next, Some(&args), window, cx);
-                    }))
-            })
     }
 
     /// The buttons that test what changed, and what is known of that: how many
@@ -872,6 +915,7 @@ impl Workbench {
                     .child(probe.element(&self.frame))
             }))
             .children(self.merged_controls(drawn, index, state, cx))
+            .children(self.file_counts(&prefix, &file.file, cx))
             .when(file.problem.is_none() && has_counts, |row| {
                 row.child(counts((added, removed)))
             })

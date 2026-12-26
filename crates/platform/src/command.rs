@@ -1,7 +1,7 @@
 //! Commands: named, module-owned actions that menus, toolbars and key
 //! bindings refer to by id.
 
-use std::rc::Rc;
+use std::{collections::BTreeMap, path::PathBuf, rc::Rc};
 
 use serde_json::Value;
 
@@ -110,6 +110,17 @@ impl CommandContext<'_> {
             .and_then(|document| document.provider.analysis_session())
             .ok_or_else(|| CommandError::failed("Tinted lines require an open source"))?;
         session.set_line_tints(owner, revision, lines)
+    }
+
+    /// Replaces all that this plugin counts in files.
+    pub fn set_file_counts(
+        &mut self,
+        files: BTreeMap<PathBuf, crate::FileCount>,
+    ) -> Result<(), CommandError> {
+        let owner = (self.services.owner())
+            .ok_or_else(|| CommandError::failed("Counts in files require a plugin owner"))?;
+        self.shell.file_counts.insert(owner.clone(), files);
+        Ok(())
     }
 
     fn gutter_session(

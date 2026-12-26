@@ -1284,6 +1284,14 @@ so they never show on other lines, and the module gives new ones in the same
 turn. Tints work wherever the document is drawn, also in the review and in
 sources that cannot be edited.
 
+### Counts for files
+
+`CommandContext::set_file_counts` tells how many things of one kind, such as open
+comments, files have. A module replaces all its counts at once and names the files by
+their paths. The headers of a review and the list of changes show the counts beside
+the names, so neither has to know the module. In the review, a click on a count runs
+its command with the path of the file.
+
 ### Navigation history
 
 There is one path for jumps. `open_source` delivers `ViewEvent::Jump(point)`

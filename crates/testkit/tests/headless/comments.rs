@@ -336,6 +336,15 @@ fn the_assistant_comments_on_the_changes_in_the_review(cx: &mut TestAppContext) 
     ui.click(&id("row.3.go")).unwrap();
     ui.expect_text("status.position", "Ln 148, Col 1").unwrap();
     ui.visible("doc.review.src/steps.rs").unwrap();
+    // The header of the file tells that it has a comment, and leads there.
+    let count = "doc.review.src/steps.rs.comments";
+    ui.expect_text(count, "1 comment").unwrap();
+    ui.expect_absent("doc.review..env.comments").unwrap();
+    ui.click("doc.review.src/steps.rs.source").unwrap();
+    ui.press("ctrl-home").unwrap();
+    ui.expect_text("status.position", "Ln 1, Col 1").unwrap();
+    ui.click(count).unwrap();
+    ui.expect_text("status.position", "Ln 148, Col 1").unwrap();
     let asked = fs::read_to_string(question).unwrap();
     for part in [
         "## src/main.rs: Added",
