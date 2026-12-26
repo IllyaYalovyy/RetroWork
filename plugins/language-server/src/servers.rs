@@ -687,20 +687,43 @@ impl State {
     /// Asks a server to read its workspace again, if that is wanted and it is at
     /// rest. While it is still reading, rust-analyzer would drop what it has yet
     /// to do for the request and miss crates from then on. It says by its
-    /// progress when it reads, so nothing waits for the answer.
-    fn reload_at_rest(&mut self, index: usize, output: &OutputLog) {
+    /// progress when it reads, so nothing waits for the answer. Returns whether
+    /// it was asked.
+    fn reload_at_rest(&mut self, index: usize, output: &OutputLog) -> bool {
         let server = &self.servers[index];
         let status = server.analyzer_status.as_ref();
         let due = server.reload_wanted && status.is_some_and(|status| status.quiescent);
         let Some(method) = server.spec.reload_request.filter(|_| due) else {
-            return;
+            return false;
         };
         let id = next_request(self);
         let request = lsp_server::Request::new(id.into(), method.to_owned(), Value::Null);
         let server = &mut self.servers[index];
-        if server.send(Outgoing::Message(request.into()), output) {
+        let asked = server.send(Outgoing::Message(request.into()), output);
+        if asked {
             server.reload_wanted = false;
             server.record(&format!("Sent {method} ({id})"));
+        }
+        asked
+    }
+
+    /// Closes the documents of a server, so that the next synchronization opens
+    /// them again. At the end of its indexing, rust-analyzer drops the search
+    /// for problems that is under way. It does not repeat that before the next
+    /// edit, except for documents that are opened.
+    fn reopen_documents(&mut self, index: usize, output: &OutputLog) {
+        let generation = self.servers[index].generation;
+        let open: Vec<_> = (self.documents.iter())
+            .filter(|(_, tracked)| tracked.server == Some(index))
+            .filter(|(_, tracked)| tracked.generation == generation)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in open {
+            if close(self, id, output)
+                && let Some(tracked) = self.documents.get_mut(&id)
+            {
+                tracked.generation = 0;
+            }
         }
     }
 
@@ -1895,6 +1918,7 @@ impl LanguageServers {
     /// transient messages. Replies can also report the result of an action.
     pub(crate) fn handle(&self, generation: u64, event: Event, cx: &mut CommandContext<'_>) {
         let mut replies = Vec::new();
+        let mut came_to_rest = false;
         {
             let mut state = self.state.borrow_mut();
             let Some(index) =
@@ -1973,7 +1997,9 @@ impl LanguageServers {
                         "Analysis health: {:?}, quiescent: {}",
                         status.health, status.quiescent
                     ));
-                    server.analyzer_status = Some(status);
+                    let is_at_rest = status.quiescent;
+                    let before = server.analyzer_status.replace(status);
+                    came_to_rest = is_at_rest && !before.is_some_and(|before| before.quiescent);
                 }
                 Event::SemanticRefresh => server.semantic_refreshes += 1,
                 Event::Trace(text) => server.record(&text),
@@ -2004,7 +2030,10 @@ impl LanguageServers {
                     }
                 }
             }
-            state.reload_at_rest(index, cx.shell.output());
+            let output = cx.shell.output();
+            if !state.reload_at_rest(index, output) && came_to_rest {
+                state.reopen_documents(index, output);
+            }
         }
         finish(replies, cx);
     }

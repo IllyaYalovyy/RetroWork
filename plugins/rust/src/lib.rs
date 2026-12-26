@@ -79,7 +79,7 @@ const fn pair(open: &'static str, close: &'static str) -> ClosingPair {
 /// features, target triple and environment. Without a configuration, or
 /// with unreadable Cargo settings, Cargo's defaults apply.
 pub fn analysis_options(configuration: Option<&BuildConfiguration>) -> Value {
-    options(configuration, Policy::default(), false)
+    options(configuration, Policy::default(), true)
 }
 
 fn options(
@@ -264,8 +264,9 @@ impl Module for RustModule {
         let prime_caches = cx.setting(
             SettingDefinition::new(
                 "rust.prime-analysis-caches",
-                false,
-                "Index the workspace in the background after rust-analyzer starts.",
+                true,
+                "Index the project and its dependencies as soon as rust-analyzer starts, so that \
+                 the first completion or search does not have to wait for that.",
             )
             .user_only(),
         )?;

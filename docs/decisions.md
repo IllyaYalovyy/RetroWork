@@ -1576,13 +1576,22 @@ through the existing Language Servers client. The server already owns the
 Cargo configuration, unsaved text and procedural macro policy. A separate
 Cargo expansion command would use a build and its project-code permissions.
 Reuse the editor's read-only Tree-sitter rendering for the output.
+
 ## Rust editor performance workload
 
 Reuse rust-analyzer's cache priming and standard LSP work-done notifications
-to identify the indexing interval. The Rust plugin keeps cache priming off by
-default and the runner enables it in its isolated user settings. The client
-already specifies this option in initialization, which takes precedence over
-rust-analyzer's own user configuration.
+to identify the indexing interval. Cache priming is on, as in rust-analyzer's
+own defaults: without it the first request does the same work on one processor
+while the status already says that the analysis is ready. On this repository
+the first colours then came after 32 seconds instead of 19, with the same
+memory. The client specifies this option in initialization, which takes
+precedence over rust-analyzer's own user configuration.
+
+With cache priming, rust-analyzer 1.100 loses the diagnostics of documents that
+were open during the indexing. Requesting them (`textDocument/diagnostic`) gives
+the right list, but the server compares what it publishes with its own last list,
+which is empty, so a corrected problem would stay. Closing and opening the
+documents once the server is at rest costs 0.04 seconds and has no such effect.
 [rust-analyzer configuration](https://rust-analyzer.github.io/book/configuration.html)
 
 Reuse the native XTEST driver, prepared-frame automation and performance

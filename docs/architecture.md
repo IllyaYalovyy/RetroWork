@@ -1562,8 +1562,8 @@ machine-local configuration for that root. The dialog asks before granting
 permission to run project code, and the local file is replaced before the
 new policy takes effect. Build scripts and procedural macros start disabled.
 Procedural macros require build scripts, and their initialization options
-participate in the ordinary server reconfiguration. Cache priming and
-rust-analyzer's own check on save stay disabled.
+participate in the ordinary server reconfiguration. rust-analyzer's own check
+on save stays disabled.
 Save-mode changes restart the project's server through the same scoped
 restart command used by the Language Servers view. RetroWork schedules the
 selected Cargo check.
@@ -1855,6 +1855,12 @@ the answer goes through `request`, so it too is dropped if the text changed
 meanwhile. Shown diagnostics are kept across edits until newer ones arrive
 rather than cleared at every edit, which would leave a document without the
 errors it still has.
+
+At the end of its indexing, rust-analyzer also drops the search for
+diagnostics that is under way and publishes an empty list. Only an edit, or
+opening the document, makes it search again. When a server says that it is at
+rest again, its documents are therefore closed for it and opened again, unless
+its workspace has to be read again first.
 
 ### Semantic highlighting
 
