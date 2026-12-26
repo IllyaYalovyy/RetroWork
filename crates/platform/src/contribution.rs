@@ -552,6 +552,11 @@ impl KeyChord {
     /// Text for menus, e.g. `Ctrl+Shift+S`.
     pub fn display(&self) -> String {
         let (modifiers, key) = self.parts();
+        let key = match key {
+            "pageup" => "page Up",
+            "pagedown" => "page Down",
+            key => key,
+        };
         (modifiers.split_terminator('-').chain([key]))
             .map(|part| part[..1].to_ascii_uppercase() + &part[1..])
             .collect::<Vec<_>>()
@@ -876,7 +881,7 @@ mod tests {
         assert_eq!(KeyChord::parse("f5").unwrap().as_str(), "f5");
         assert_eq!(
             KeyChord::parse("ctrl-pagedown").unwrap().display(),
-            "Ctrl+Pagedown"
+            "Ctrl+Page Down"
         );
         assert_eq!(
             KeyChord::parse("ctrl-shift-s").unwrap().display(),
