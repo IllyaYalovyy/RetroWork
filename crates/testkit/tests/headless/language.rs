@@ -300,6 +300,7 @@ fn the_missing_fields_of_a_value_are_added_with_a_key(cx: &mut TestAppContext) {
     fs::write(workspace.join("app/src/main.rs"), code).unwrap();
     let modules = rust_modules()
         .module(retrowork_assistant::AssistantModule)
+        .module(retrowork_comments::CommentsModule::default())
         .module(retrowork_suggestions::SuggestionsModule);
     let (platform, _) = open_rust_main(&workspace, modules);
     let mut driver = Headless::launch(cx, platform);

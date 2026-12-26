@@ -148,9 +148,10 @@ impl Module for AssistantModule {
                 PROVIDER,
                 Provider::None,
                 "Who answers questions about your code: \"none\", or \"claude\" for Claude \
-                 through its program and your login there. A question sends the code that it \
-                 is about to that service. For a question in a comment, Claude also reads \
-                 other files of the project.",
+                 through its program and your login there. That sends code to this service: \
+                 what you ask about and, for that, other files of the project; also the structs \
+                 that you pause in and the functions that you change while the Suggestions pane \
+                 is open.",
             )
             .user_only(),
         )?;
@@ -158,8 +159,8 @@ impl Module for AssistantModule {
             SettingDefinition::new(
                 "assistant.model",
                 "sonnet".to_owned(),
-                "The model that answers what you ask, by the name the program has for it, such \
-                 as \"sonnet\" or \"opus\".",
+                "The model that answers what you ask and reads the functions that you change, \
+                 by the name the program has for it, such as \"sonnet\" or \"opus\".",
             )
             .user_only(),
         )?;
@@ -167,7 +168,8 @@ impl Module for AssistantModule {
             SettingDefinition::new(
                 "assistant.quick-model",
                 "haiku".to_owned(),
-                "The model that makes suggestions while you write, where a quick answer counts.",
+                "The model that proposes fields and values for structs, where a quick answer \
+                 counts.",
             )
             .user_only(),
         )?;

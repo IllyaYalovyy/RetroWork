@@ -1448,22 +1448,45 @@ module apply to the user only, so a project cannot choose who gets the code.
 A topic can name a folder that the model may read. The program then has its
 tools for reading and searching, limited to that folder, and no others.
 
-`plugins/suggestions` follows the caret while its pane is on screen. When the
-caret rests, it parses the file and looks for the innermost struct around the
-caret, a definition or a value. A syntax tree has only words for what a macro
-gets, so the name of a macro around the caret is blank when the file is parsed:
-`vec![Crate { … }]` is an array then. For a value it asks the language server at
-the place right behind the opening brace: the completions there are the missing
-fields, the documentation comes from resolving them, and the edit of the action
-"Fill struct fields" tells what each can get. The server is asked again only when
-a field was taken out, because one that was added is just left out of the list.
-For a definition, the fields in use come from the diagnostics of open documents.
+`plugins/suggestions` has two parts with one pane.
+
+**What is missing.** `needs.rs` follows the caret while the pane is on screen.
+When the caret rests, it parses the file and looks for the innermost code around
+the caret that can lack parts: a struct's definition or value, a `match` or an
+`impl`. A syntax tree has only words for what a macro gets, so the name of a macro
+around the caret is blank when the file is parsed: `vec![Crate { … }]` is an array
+then. For a value it asks the language server at the place right behind the
+opening brace: the completions there are the missing fields, the documentation
+comes from resolving them, and the edit of the action "Fill struct fields" tells
+what each can get. The missing arms and items come from the edits of the actions
+that add them. The server is asked again only when a part was taken out, because
+one that was added is just left out of the list. For a definition, the fields in
+use come from the diagnostics of open documents.
 
 A model is asked once for each struct, after a pause of a second. A definition is
 known by its file, name and documentation, and a value by its place. The answers
 are kept for the session. What is no Rust is dropped. A field goes into the text
 as one edit that Undo takes back, and `DocumentSession::replace_selecting` lets
 the editor select its value.
+
+**What was overlooked.** `remarks.rs` knows each function of the open Rust files by
+its path in the file and by a digest of its words and signs, so a comment or
+another format is no change. A function that the user typed in is read by the
+model when the caret has been elsewhere for two seconds, or when the file was
+saved and stays as it is for five. What a rename, a formatter or another program
+changed is the new state to compare with, and nothing is asked. Tests, functions
+of a few words, and code that is no Rust yet or has errors are left out. A question
+has the function with the code around it and what was remarked there before. At
+most two are open at a time, and after one without an answer there are none for
+five minutes. A remark names its line by the text of the line and follows it
+through edits. It ends with its function.
+
+A remark that the model calls critical is checked before anybody sees it. A second
+question gives the claim to a model that may read the project and is told to
+refute it. What still holds is shown as critical, or becomes a comment if the user
+turned that on, and what does not is dropped. If that question has no answer, the
+remark is shown like any other. While comments are turned on, functions are read
+also when the pane is hidden.
 
 ## Tests that a model writes
 

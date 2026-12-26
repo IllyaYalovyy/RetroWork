@@ -1,5 +1,5 @@
-//! What a struct may need: the fields that other code uses already or that a
-//! value lacks, and what a language model proposes.
+//! What code may need: the fields of a struct that other code uses already,
+//! what the language server misses, and what a language model proposes.
 
 use retrowork_assistant::{Answer, Model, Topic};
 use retrowork_platform::{Shell, TextPoint, document_session::DocumentSession, markdown_text};
@@ -7,7 +7,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::{
-    code::{Field, Kind, Struct, is_expression},
+    code::{Code, Kind, Part, is_expression},
     facts::Missing,
 };
 
@@ -25,10 +25,10 @@ programmer most likely wants there. Rely on the documentation of the field and o
 the value, and use the variables, constants and functions that this code has. Where nothing \
 fits, give a typical value.";
 
-/// A field with what is known about it.
+/// Something that code may need, with what is known about it.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Suggestion {
-    pub(crate) field: Field,
+    pub(crate) part: Part,
     /// Where code uses the field although the struct has none of the name.
     used: Option<String>,
 }
@@ -60,11 +60,12 @@ struct ProposedField {
 /// Who proposes: a quick model, because the user goes on writing meanwhile.
 pub(crate) const MODEL: Model = Model::Quick;
 
-/// What a model is asked to do: to propose fields, or values for them.
+/// What a model is asked to do: to propose fields for the definition of a
+/// struct, or else values for them.
 pub(crate) fn topic(kind: &Kind) -> Topic {
     let (instructions, asked): (_, &[&str]) = match kind {
         Kind::Definition { .. } => (FIELDS, &["name", "type", "doc", "value"]),
-        Kind::Value { .. } => (VALUES, &["name", "value"]),
+        _ => (VALUES, &["name", "value"]),
     };
     let text = |name: &&str| ((*name).to_owned(), json!({ "type": "string" }));
     let field = json!({
@@ -86,23 +87,23 @@ pub(crate) fn topic(kind: &Kind) -> Topic {
     }
 }
 
-/// Asks what the struct needs, of which code uses the fields `used`, or which
-/// values the `missing` fields get.
-pub(crate) fn question(subject: &Struct, used: &[Used], missing: &[Missing]) -> String {
-    let Struct { name, code, .. } = subject;
-    let mut question = format!("The struct is `{name}` in this code:\n```rust\n{code}\n```\n");
+/// Asks what the struct `subject` in these `lines` needs, of which code uses the
+/// fields `used`, or which values the `missing` fields get.
+pub(crate) fn question(subject: &Code, lines: &str, used: &[Used], missing: &[Missing]) -> String {
+    let name = &subject.name;
+    let mut question = format!("The struct is `{name}` in this code:\n```rust\n{lines}\n```\n");
     if !used.is_empty() {
         let names: Vec<_> = used.iter().map(|used| format!("`{}`", used.name)).collect();
         let names = names.join(", ");
         question.push_str(&format!("Other code uses these fields already: {names}."));
     }
     let lacked: String = (missing.iter())
-        .filter(|missing| !subject.has(&missing.field.name))
-        .map(|Missing { field, .. }| {
-            let docs = field.docs.lines().map(|line| format!("/// {line}\n"));
+        .filter(|missing| !subject.has(&missing.part.name))
+        .map(|Missing { part, .. }| {
+            let docs = part.docs.lines().map(|line| format!("/// {line}\n"));
             let docs: String = docs.collect();
-            let ty = if field.ty.is_empty() { "_" } else { &field.ty };
-            format!("{docs}{}: {ty},\n", field.name)
+            let ty = if part.ty.is_empty() { "_" } else { &part.ty };
+            format!("{docs}{}: {ty},\n", part.name)
         })
         .collect();
     if !lacked.is_empty() {
@@ -112,18 +113,18 @@ pub(crate) fn question(subject: &Struct, used: &[Used], missing: &[Missing]) -> 
 }
 
 /// The fields in `answer`. Those that are not Rust are left out.
-pub(crate) fn proposed(kind: &Kind, answer: Answer) -> Result<Vec<Field>, String> {
+pub(crate) fn proposed(kind: &Kind, answer: Answer) -> Result<Vec<Part>, String> {
     let proposed: Proposed = serde_json::from_value(answer.value)
         .map_err(|error| format!("The answer is not understood: {error}"))?;
-    let field = |proposed: ProposedField| Field {
+    let field = |proposed: ProposedField| Part {
         name: proposed.name,
         ty: proposed.r#type,
         docs: proposed.doc.trim_start_matches('/').trim().to_owned(),
         value: proposed.value.trim().to_owned(),
     };
-    let is_rust = |field: &Field| match kind {
-        Kind::Definition { .. } => field.is_rust(),
-        Kind::Value { .. } => is_expression(&field.value),
+    let is_rust = |field: &Part| match kind {
+        Kind::Definition { .. } => field.is_field(),
+        _ => is_expression(&field.value),
     };
     Ok(proposed
         .fields
@@ -135,38 +136,38 @@ pub(crate) fn proposed(kind: &Kind, answer: Answer) -> Result<Vec<Field>, String
 
 /// What the definition `subject` may need: fields in use first, then the
 /// `proposed` ones, without those that it has.
-pub(crate) fn needed(subject: &Struct, used: &[Used], proposed: &[Field]) -> Vec<Suggestion> {
-    let named = |name: &str| proposed.iter().find(|field| field.name == name).cloned();
+pub(crate) fn needed(subject: &Code, used: &[Used], proposed: &[Part]) -> Vec<Suggestion> {
+    let named = |name: &str| proposed.iter().find(|part| part.name == name).cloned();
     let in_use = used.iter().map(|Used { name, place }| Suggestion {
-        field: named(name).unwrap_or_else(|| Field {
+        part: named(name).unwrap_or_else(|| Part {
             name: name.clone(),
-            ..Field::default()
+            ..Part::default()
         }),
         used: Some(place.clone()),
     });
-    let is_used = |field: &&Field| used.iter().any(|used| used.name == field.name);
-    let others = proposed.iter().filter(|field| !is_used(field));
-    let others = others.map(|field| Suggestion {
-        field: field.clone(),
+    let is_used = |part: &&Part| used.iter().any(|used| used.name == part.name);
+    let others = proposed.iter().filter(|part| !is_used(part));
+    let others = others.map(|part| Suggestion {
+        part: part.clone(),
         used: None,
     });
     (in_use.chain(others))
-        .filter(|suggestion| !subject.has(&suggestion.field.name))
+        .filter(|suggestion| !subject.has(&suggestion.part.name))
         .collect()
 }
 
-/// The `missing` fields that the value `subject` still lacks. They get what is
-/// `proposed` for them, if anything.
-pub(crate) fn lacked(subject: &Struct, missing: &[Missing], proposed: &[Field]) -> Vec<Suggestion> {
+/// What of `missing` the code `subject` still lacks. It gets what is `proposed`
+/// for it, if anything.
+pub(crate) fn lacked(subject: &Code, missing: &[Missing], proposed: &[Part]) -> Vec<Suggestion> {
     let lacked = missing
         .iter()
-        .filter(|missing| !subject.has(&missing.field.name));
+        .filter(|missing| !subject.has(&missing.part.name));
     let suggestion = |missing: &Missing| {
-        let mut field = missing.field.clone();
-        if let Some(better) = proposed.iter().find(|proposed| proposed.name == field.name) {
-            field.value.clone_from(&better.value);
+        let mut part = missing.part.clone();
+        if let Some(better) = proposed.iter().find(|proposed| proposed.name == part.name) {
+            part.value.clone_from(&better.value);
         }
-        Suggestion { field, used: None }
+        Suggestion { part, used: None }
     };
     lacked.map(suggestion).collect()
 }
@@ -177,17 +178,18 @@ const ROW: usize = 40;
 impl Suggestion {
     /// What to say about it, as Markdown: what gets into the code of `subject`,
     /// and why.
-    pub(crate) fn text(&self, subject: &Struct) -> String {
+    pub(crate) fn text(&self, subject: &Code) -> String {
         let code = |code: &str| format!("```rust\n{code}\n```\n");
-        let added = code(&subject.code_of(&self.field).0);
-        let Field { docs, value, .. } = &self.field;
+        let added = code(&subject.code_of(&self.part).0);
+        let Part { docs, value, .. } = &self.part;
         match (&subject.kind, &self.used) {
             (Kind::Value { .. }, _) => {
-                let declaration = Some(self.field.declaration());
-                let cut = declaration.filter(|text| text.chars().count() > ROW);
+                let title = Some(subject.title(&self.part));
+                let cut = title.filter(|text| text.chars().count() > ROW);
                 let whole = cut.map_or_else(String::new, |text| code(&text));
                 format!("{whole}\n{docs}\n\n{added}")
             }
+            (Kind::Match { .. } | Kind::Impl { .. }, _) => format!("{added}\n{docs}\n"),
             (Kind::Definition { .. }, Some(place)) => {
                 format!("{added}\nUsed in {} already.\n", markdown_text(place))
             }
@@ -263,7 +265,7 @@ mod tests {
 
     #[test]
     fn what_is_in_use_comes_first_and_what_exists_is_left_out() {
-        let subject = Struct::at("struct Crate {\n    weight: f32,\n}", 20).unwrap();
+        let subject = &Code::around("struct Crate {\n    weight: f32,\n}", 20)[0];
         let used = ["size", "color"].map(|name| Used {
             name: name.into(),
             place: "main.rs:7".into(),
@@ -280,8 +282,8 @@ mod tests {
             field("two words", "u8", "0"),
             field("size", "u32", ""),
         ])));
-        let shown: Vec<_> = (needed(&subject, &used, &known.unwrap()).iter())
-            .map(|suggestion| (suggestion.field.name.clone(), suggestion.text(&subject)))
+        let shown: Vec<_> = (needed(subject, &used, &known.unwrap()).iter())
+            .map(|suggestion| (suggestion.part.name.clone(), suggestion.text(subject)))
             .collect();
         let is_used = format!("Used in {} already.\n", markdown_text("main.rs:7"));
         let expected = [
@@ -299,20 +301,20 @@ mod tests {
         ];
         assert_eq!(shown, expected.map(|(name, text)| (name.to_owned(), text)));
         assert!(proposed(answer(json!("none"))).is_err());
-        assert!(question(&subject, &used, &[]).contains("already: `size`, `color`."));
+        assert!(question(subject, "", &used, &[]).contains("already: `size`, `color`."));
         // What the list cuts off is in the text.
-        let value = Struct::at("fn f() { Crate {} }", 16).unwrap();
+        let value = &Code::around("fn f() { Crate {} }", 16)[0];
         let whole = |ty: &str| {
-            let field = Field {
+            let part = Part {
                 name: "label".into(),
                 ty: ty.into(),
-                ..Field::default()
+                ..Part::default()
             };
-            Suggestion { field, used: None }
-                .text(&value)
+            Suggestion { part, used: None }
+                .text(value)
                 .contains(&format!("label: {ty}"))
         };
         assert!(!whole("String") && whole("BTreeMap<String, Vec<Option<String>>>"));
-        assert!(!question(&subject, &[], &[]).contains("already"));
+        assert!(!question(subject, "", &[], &[]).contains("already"));
     }
 }

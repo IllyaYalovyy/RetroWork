@@ -427,7 +427,8 @@ without code is sent if you choose it itself.
 
 Remarks on critical mistakes, which destroy data, open a security hole or make the
 program crash in ordinary use, are red in the editor. In All Files they come
-first.
+first. With Code > Let Assistant Comment on Critical Mistakes, Claude also makes
+such remarks unasked on the functions that you change.
 
 ## Switch branches and sync with remotes
 
@@ -1121,29 +1122,47 @@ it follows the caret and leaves the keyboard in the editor. The pin beside its
 tab keeps the text until you ask again. A link to a type or function opens its
 source, and other links open in the browser.
 
-**Suggestions** (`Ctrl+Alt+I`) opens a pane on the right that tells which fields
-the struct at the caret needs. Nothing appears in the text by itself, and the
-pane never opens on its own or takes the keyboard.
+**Suggestions** (`Ctrl+Alt+I`) opens a pane on the right that helps while you
+write. Nothing appears in the text by itself, and the pane never opens on its own
+or takes the keyboard. It lists what the code at the caret still lacks:
 
-- Between the braces of a value, such as `Order { … }`, it lists the fields that
-  are still missing, with their types, their documentation and a value for each:
-  a variable that has the name and the type of the field, or else a usual value
-  such as `String::new()`. All this comes from rust-analyzer.
-- Where a struct is defined, it lists the fields that code in open files uses
-  already although the struct has none of the name.
+- Between the braces of a value, such as `Order { … }`, the missing fields, with
+  their types, their documentation and a value for each: a variable that has the
+  name and the type of the field, or else a usual value such as `String::new()`.
+- In a `match`, the arms for the cases that it does not handle.
+- In an `impl` of a trait, the items that the trait asks for.
+- Where a struct is defined, the fields that code in open files uses already
+  although the struct has none of the name.
 
-`Ctrl+Alt+I` adds the selected field and selects the next one in the list. The
-new value is selected in the text, so typing replaces it. A double click on a
-field or Enter does the same.
+All this comes from rust-analyzer. `Ctrl+Alt+I` adds the selected entry and
+selects the next one in the list. A new value is selected in the text, so typing
+replaces it. A double click on an entry or Enter does the same.
 
-Claude can propose more: fields for a new struct from its name, its documentation
-and the code around it, and values that fit this code. It is off until you choose
-**Use Claude** in the pane, which sets `assistant.provider`. RetroWork then runs
-the program `claude`, which must be installed and logged in, without any tools.
-It sends up to 12 KB of the file around the struct to Anthropic: once for each
-struct, when you pause in one for a second while the pane is on screen. The pane
-shows how many questions there were and what they are worth.
-`assistant.quick-model` chooses another model.
+Claude can do more. It is off until you choose **Use Claude** in the pane, which
+sets `assistant.provider`. RetroWork then runs the program `claude`, which must be
+installed and logged in.
+
+- When you leave a Rust function that you changed, Claude reads it and tells what
+  you may have overlooked: a case that is not handled, an error that gets lost, a
+  mistake in the logic. A remark is one or two sentences without code. Click its
+  place to go there, choose **Make it a comment** to keep it with the lines, or
+  dismiss it. Most functions get none. This works while the pane is on screen, and
+  only for what you typed. Code > Have Assistant Check Function asks at any time.
+- It proposes fields for a new struct from its name, its documentation and the
+  code around it, and values that fit this code.
+
+Each question sends the function or the struct to Anthropic, with the code around
+it up to 12 KB. One about a function is worth about 2 cents at the public prices,
+one about a struct a tenth of a cent.
+The pane shows how many questions there were and what they are worth.
+`assistant.model` chooses the model for functions, `assistant.quick-model` the one
+for structs.
+
+Before Claude calls a mistake critical, it has to try to refute that in a second
+look, for which it may read the project. With Code > Let Assistant Comment on
+Critical Mistakes, what still holds then becomes a comment without being asked,
+also while the pane is closed. Everything else stays in the pane. This is off until
+you turn it on.
 
 **Write Tests** (`Ctrl+Alt+W`, or the context menu) has Claude write tests for
 the function at the caret. The *New Tests* panel lists them after they ran: what
@@ -1461,7 +1480,7 @@ UI test; [docs/quality.md](docs/quality.md) explains the gates and budgets.
 | `plugins/comments` | Bundled module: comments on lines of code, kept outside the code, how they find their lines again, and reviews by the assistant. |
 | `plugins/comments-view` | The Comments view, drawn with GPUI. |
 | `plugins/assistant` | Bundled module: answers questions about code with a language model that the user chose. |
-| `plugins/suggestions` | Bundled module: the Suggestions pane with the fields that the struct at the caret needs. |
+| `plugins/suggestions` | Bundled module: the Suggestions pane with what the code at the caret lacks and what the user may have overlooked. |
 | `plugins/terminal` | Bundled module: shells in the window, their screens and the links in their text. |
 | `plugins/terminal-view` | The Terminal view, drawn with GPUI. |
 | `plugins/test-writer` | Bundled module: tests for the function at the caret that a language model writes, and that ran before they are shown. |

@@ -1,6 +1,6 @@
-//! What the language server knows about a value of a struct that the user
-//! writes: the fields that it lacks, with their types, their documentation and
-//! what they can get.
+//! What the language server knows about code that the user writes: the fields
+//! that a value lacks, the arms of a `match`, or the items of an `impl`, with
+//! their documentation and what they can get.
 
 use std::{cell::RefCell, rc::Rc};
 
@@ -14,24 +14,22 @@ use ropey::Rope;
 use serde::Deserialize as _;
 use serde_json::{Value, json};
 
-use crate::code::{self, Field};
+use crate::code::{self, Code, Kind, Part};
 
-/// The title of the action that adds all missing fields.
-const FILL: &str = "Fill struct fields";
-/// The most fields that are listed.
-const MAX_FIELDS: usize = 40;
+/// The most parts that are listed.
+const MAX_PARTS: usize = 40;
 /// How the server writes a type that it does not know.
 const UNKNOWN: &str = "{unknown}";
 
-/// What a server has to support to know the fields.
+/// What a server has to support to know what is missing.
 pub(crate) const METHOD: &str = Completion::METHOD;
 
-/// A field that a value lacks.
+/// Something that code lacks.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Missing {
-    pub(crate) field: Field,
+    pub(crate) part: Part,
     /// How the server described it, to ask for its documentation.
-    sent: Value,
+    sent: Option<Value>,
 }
 
 /// Runs with the answers to all requests, or with the first error.
@@ -106,17 +104,24 @@ fn answered(
     }
 }
 
-/// Asks what the value lacks that opens before the byte `open` of `text`.
-/// [`missing`] reads the answers.
+/// Asks what the code of this `kind` in `text` lacks. [`missing`] reads the
+/// answers. Nothing is asked about the definition of a struct.
 pub(crate) fn ask(
     servers: &LanguageServers,
     shell: &Shell,
     document: DocumentId,
-    (text, open): (&Rope, usize),
+    (text, kind): (&Rope, &Kind),
     then: impl FnOnce(Result<Vec<Value>, RequestError>, &mut CommandContext<'_>) + 'static,
 ) -> Result<Vec<RequestHandle>, RequestError> {
-    let position = servers.encoding(document).position(text, open);
-    let completion = json!({ "textDocument": null, "position": position });
+    // The action that adds all is offered at the keyword, or in a value.
+    let (start, open) = match *kind {
+        Kind::Definition { .. } => return Ok(Vec::new()),
+        Kind::Value { open } => (open, open),
+        Kind::Match { start, open } | Kind::Impl { start, open } => (start, open),
+    };
+    let encoding = servers.encoding(document);
+    let completion = json!({ "textDocument": null, "position": encoding.position(text, open) });
+    let position = encoding.position(text, start);
     let action = json!({
         "textDocument": null,
         "range": { "start": position, "end": position },
@@ -129,11 +134,11 @@ pub(crate) fn ask(
     send(servers, shell, document, requests, then)
 }
 
-/// The fields in the answers to [`ask`], in the order of the struct. `offset`
-/// finds the byte of a position in `text`.
+/// What `code` lacks by the answers to [`ask`], in the order of the server.
+/// `offset` finds the byte of a position in `text`.
 pub(crate) fn missing(
     answers: Vec<Value>,
-    (text, open): (&str, usize),
+    (text, code): (&str, &Code),
     offset: impl Fn(Position) -> Option<usize>,
 ) -> Vec<Missing> {
     let mut answers = answers.into_iter();
@@ -142,38 +147,86 @@ pub(crate) fn missing(
         Some(Value::Object(mut list)) => list.remove("items"),
         items => items,
     };
-    let values = filled(actions, text, open, offset);
-    let place = |field: &Field| values.iter().position(|(name, _)| *name == field.name);
+    let items = items.and_then(|items| serde_json::from_value::<Vec<Value>>(items).ok());
+    let items = items.unwrap_or_default();
+    let filled = filled(actions, text, &code.kind, offset);
+    let mut missing: Vec<_> = if let Kind::Value { .. } = code.kind {
+        fields(items, &filled)
+    } else {
+        (filled.into_iter())
+            .filter(|part| !code.has(&part.name))
+            .map(|part| {
+                let label = |item: &&Value| item["label"].as_str().unwrap_or_default().to_owned();
+                let is_it = |item: &&Value| is_about(&label(item), &part.name, &code.kind);
+                let sent = items.iter().find(is_it).cloned();
+                Missing { part, sent }
+            })
+            .collect()
+    };
+    missing.truncate(MAX_PARTS);
+    missing
+}
+
+/// The fields among the completions in a value. They get what the server has
+/// `filled` in for them.
+fn fields(items: Vec<Value>, filled: &[Part]) -> Vec<Missing> {
+    let place = |name: &str| filled.iter().position(|part| part.name == name);
     let listed = |sent: Value| {
         let item = CompletionItem::deserialize(&sent).ok()?;
         let described = item.label_details.and_then(|details| details.description);
         let ty = item.detail.or(described).filter(|ty| ty != UNKNOWN);
-        let mut field = Field {
+        let part = Part {
+            value: place(&item.label).map_or_else(String::new, |place| filled[place].value.clone()),
             name: item.label,
             ty: ty.unwrap_or_default(),
-            ..Field::default()
+            ..Part::default()
         };
-        if let Some(place) = place(&field) {
-            field.value = values[place].1.clone();
-        }
-        (item.kind == Some(CompletionItemKind::FIELD)).then_some(Missing { field, sent })
+        let sent = Some(sent);
+        (item.kind == Some(CompletionItemKind::FIELD)).then_some(Missing { part, sent })
     };
-    let items = items.and_then(|items| serde_json::from_value::<Vec<Value>>(items).ok());
-    let mut missing: Vec<_> = items.into_iter().flatten().filter_map(listed).collect();
-    missing.sort_by_key(|missing| place(&missing.field).unwrap_or(usize::MAX));
-    missing.truncate(MAX_FIELDS);
-    missing
+    let mut fields: Vec<_> = items.into_iter().filter_map(listed).collect();
+    fields.sort_by_key(|missing| place(&missing.part.name).unwrap_or(usize::MAX));
+    fields
 }
 
-/// What each field gets from the action that adds all missing ones.
+/// Whether the completion with this `label` is for the arm or the item `name`.
+/// Labels are such as `Shape::Circle {…}`, `fn get(..)` or `type Item =`.
+fn is_about(label: &str, name: &str, kind: &Kind) -> bool {
+    let head = |text: &str, ends: &[char]| {
+        let head = text.split(ends).next().unwrap_or_default();
+        head.trim().to_owned()
+    };
+    if let Kind::Impl { .. } = kind {
+        let label = head(label, &['(', '<', ':', '=']);
+        (label.split_once(' ')).is_some_and(|(word, named)| {
+            matches!(word, "fn" | "type" | "const") && named.trim() == name
+        })
+    } else {
+        head(label, &['(', '{']) == head(name, &['(', '{'])
+    }
+}
+
+/// Whether the action with this `title` adds all that code of this `kind` lacks.
+fn adds_all(title: &str, kind: &Kind) -> bool {
+    match kind {
+        Kind::Definition { .. } => false,
+        Kind::Value { .. } => title == "Fill struct fields",
+        // The title can tell how many there are.
+        Kind::Match { .. } => title.ends_with(" match arms"),
+        Kind::Impl { .. } => title == "Implement missing members",
+    }
+}
+
+/// The parts of the code of this `kind` after the action that adds all missing
+/// ones.
 fn filled(
     actions: Option<Value>,
     text: &str,
-    open: usize,
+    kind: &Kind,
     offset: impl Fn(Position) -> Option<usize>,
-) -> Vec<(String, String)> {
-    let values = |action: &Value| {
-        let edit = (action["title"] == FILL).then(|| &action["edit"])?;
+) -> Vec<Part> {
+    let parts = |action: &Value| {
+        let edit = adds_all(action["title"].as_str()?, kind).then(|| &action["edit"])?;
         let edits = (edit["documentChanges"][0].get("edits"))
             .or_else(|| edit["changes"].as_object()?.values().next())?;
         let mut edits: Vec<TextEdit> = serde_json::from_value(edits.clone()).ok()?;
@@ -183,16 +236,16 @@ fn filled(
             let range = offset(edit.range.start)?..offset(edit.range.end)?;
             text.replace_range(range, &edit.new_text);
         }
-        code::values(&text, open)
+        Some(code::written(&text, kind))
     };
     let actions = actions.as_ref().and_then(Value::as_array);
-    // The value can be inside of another one, which has such an action, too.
-    (actions.into_iter().flatten().filter_map(values))
+    // The code can be inside of other code, which has such an action, too.
+    (actions.into_iter().flatten().filter_map(parts))
         .max_by_key(Vec::len)
         .unwrap_or_default()
 }
 
-/// Asks for the documentation of `missing`. [`docs`] reads each answer.
+/// Asks for the documentation of `missing`. [`document`] reads the answers.
 pub(crate) fn describe(
     servers: &LanguageServers,
     shell: &Shell,
@@ -201,17 +254,25 @@ pub(crate) fn describe(
     then: impl FnOnce(Result<Vec<Value>, RequestError>, &mut CommandContext<'_>) + 'static,
 ) -> Result<Vec<RequestHandle>, RequestError> {
     let requests = (missing.iter())
-        .map(|missing| (ResolveCompletionItem::METHOD, missing.sent.clone()))
+        .filter_map(|missing| Some((ResolveCompletionItem::METHOD, missing.sent.clone()?)))
         .collect();
     send(servers, shell, document, requests, then)
 }
 
-/// The documentation in the answer about a field, as Markdown.
-pub(crate) fn docs(answer: Value) -> String {
-    let item = CompletionItem::deserialize(answer).ok();
-    match item.and_then(|item| item.documentation) {
-        Some(Documentation::String(text)) => text,
-        Some(Documentation::MarkupContent(content)) => content.value,
-        None => String::new(),
+/// Whether [`describe`] has something to ask.
+pub(crate) fn is_described(missing: &[Missing]) -> bool {
+    missing.iter().any(|missing| missing.sent.is_some())
+}
+
+/// Takes over the documentation in the answers to [`describe`], as Markdown.
+pub(crate) fn document(missing: &mut [Missing], answers: Vec<Value>) {
+    let asked = missing.iter_mut().filter(|missing| missing.sent.is_some());
+    for (missing, answer) in asked.zip(answers) {
+        let item = CompletionItem::deserialize(answer).ok();
+        missing.part.docs = match item.and_then(|item| item.documentation) {
+            Some(Documentation::String(text)) => text,
+            Some(Documentation::MarkupContent(content)) => content.value,
+            None => String::new(),
+        };
     }
 }

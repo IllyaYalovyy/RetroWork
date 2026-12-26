@@ -8,23 +8,34 @@ use std::{
 };
 
 use retrowork_assistant::AssistantModule;
+use retrowork_comments::{CommentsModule, VIEW_COMMENTS, pane::PaneModel};
 use retrowork_editor::{DOCUMENT_SOURCE, EditorModule};
 use retrowork_language_server::LanguageServerModule;
 use retrowork_platform::{
     CommandError, CommandId, DocumentKind, MarkdownModel, Platform, PlatformBuilder, Severity,
     TextPoint, ViewContent, ViewEvent, ViewId, ViewTarget,
+    core::COMMAND_TOGGLE_LEFT_DOCK,
     document_session::{Diagnostic, DocumentSession},
     markdown_text,
     test_support::write_script,
 };
-use retrowork_suggestions::{COMMAND_INSERT, COMMAND_SHOW, SuggestionsModule, VIEW_SUGGESTIONS};
+use retrowork_projects::ProjectsModule;
+use retrowork_suggestions::{
+    COMMAND_CHECK, COMMAND_CRITICAL, COMMAND_INSERT, COMMAND_SHOW, SuggestionsModule,
+    VIEW_SUGGESTIONS,
+};
 
-/// Counts the programs and the questions, and proposes two fields.
+/// Counts the programs and the questions, and answers with a file: `checked`
+/// about a claim, `remarks` about a function, and `answer` about a struct.
 const PROPOSE: &str = r#"
 echo >> started
 read -r question
 echo "$question" >> questions
-cat answer
+case "$question" in
+  *"The claim is about"*) cat checked ;;
+  *"The function is"*) cat remarks ;;
+  *) cat answer ;;
+esac
 "#;
 
 const TEXT: &str = "\
@@ -38,6 +49,8 @@ fn main() {}
 struct Fixture {
     folder: tempfile::TempDir,
     platform: Platform,
+    /// How long something may take.
+    patience: Duration,
 }
 
 impl Fixture {
@@ -45,6 +58,7 @@ impl Fixture {
     fn new(provider: &str, text: &str) -> Self {
         let plain = Platform::builder()
             .module(EditorModule)
+            .module(ProjectsModule::default())
             .module(LanguageServerModule);
         Self::with(plain, provider, text)
     }
@@ -53,11 +67,14 @@ impl Fixture {
     fn analyzed(provider: &str, text: &str) -> Self {
         let modules = Platform::builder()
             .module(EditorModule)
-            .module(retrowork_projects::ProjectsModule::default())
+            .module(ProjectsModule::default())
             .module(retrowork_cargo::CargoModule)
             .module(LanguageServerModule)
             .module(retrowork_rust::RustModule);
-        Self::with(modules, provider, text)
+        let mut fixture = Self::with(modules, provider, text);
+        // The language server reads the whole standard library first.
+        fixture.patience = Duration::from_secs(60);
+        fixture
     }
 
     fn with(modules: PlatformBuilder, provider: &str, text: &str) -> Self {
@@ -77,6 +94,7 @@ impl Fixture {
         let mut platform = modules
             .user_settings(path("settings.toml"))
             .module(AssistantModule)
+            .module(CommentsModule::default())
             .module(SuggestionsModule)
             .build();
         assert!(platform.modules().iter().all(|module| module.is_active()));
@@ -86,7 +104,11 @@ impl Fixture {
             source.to_str().unwrap(),
         );
         platform.flush_requests().unwrap();
-        let mut fixture = Self { folder, platform };
+        let mut fixture = Self {
+            folder,
+            platform,
+            patience: Duration::from_secs(20),
+        };
         fixture.settle("the file is open", |fixture| {
             let document = fixture.platform.shell().active_document();
             document.is_some_and(|document| document.provider.session().is_some())
@@ -111,12 +133,86 @@ impl Fixture {
                 })
             })
             .collect();
+        self.say("answer", serde_json::json!({ "fields": fields }));
+    }
+
+    /// Sets what is said about functions from now on: a line, the remark on it,
+    /// and whether it is critical.
+    fn remark(&self, remarks: &[(&str, &str, bool)]) {
+        let remarks: Vec<_> = (remarks.iter())
+            .map(|(line, remark, critical)| {
+                serde_json::json!({ "line": line, "remark": remark, "critical": critical })
+            })
+            .collect();
+        self.say("remarks", serde_json::json!({ "remarks": remarks }));
+    }
+
+    fn say(&self, file: &str, answer: serde_json::Value) {
         let outcome = serde_json::json!({
             "type": "result",
-            "structured_output": { "fields": fields },
+            "structured_output": answer,
             "total_cost_usd": 0.001,
         });
-        fs::write(self.path("answer"), format!("{outcome}\n")).unwrap();
+        fs::write(self.path(file), format!("{outcome}\n")).unwrap();
+    }
+
+    /// Types `new` in the place of the first `old`, with the caret behind it.
+    fn retype(&mut self, old: &str, new: &str) {
+        let text = self.text().replacen(old, new, 1);
+        self.session().edit(text.as_str().into());
+        self.go(new);
+    }
+
+    /// Puts the caret behind the first `before` and lets the module see it.
+    fn go(&mut self, before: &str) {
+        self.caret(before);
+        self.execute(COMMAND_TOGGLE_LEFT_DOCK).unwrap();
+    }
+
+    /// The questions so far, as they were put.
+    fn questions(&self) -> Vec<String> {
+        let questions = fs::read_to_string(self.path("questions")).unwrap_or_default();
+        let text = |line: &str| {
+            let question: serde_json::Value = serde_json::from_str(line).unwrap();
+            question["message"]["content"].as_str().unwrap().to_owned()
+        };
+        questions.lines().map(text).collect()
+    }
+
+    /// Lets some time pass, in which nothing is asked.
+    fn wait(&mut self, time: Duration) {
+        let (asked, end) = (self.questions(), Instant::now() + time);
+        while Instant::now() < end {
+            self.platform.wait(Duration::from_millis(20));
+            self.platform.pump();
+        }
+        assert_eq!(self.questions(), asked);
+    }
+
+    /// Follows a link of the pane, the one with this title.
+    fn follow(&mut self, title: &str) {
+        let (_, _, text) = self.pane();
+        let start = text.find(&format!("[{title}](")).unwrap() + title.len() + 3;
+        let link = text[start..].split(')').next().unwrap().to_owned();
+        self.event(ViewEvent::OpenLink(link)).unwrap();
+    }
+
+    /// The comments on the file: the line, whether it is critical, and the text.
+    fn comments(&self) -> Vec<(usize, bool, String)> {
+        let view = ViewId::literal(VIEW_COMMENTS);
+        let Some(ViewContent::Native(model)) = self.platform.view_content(&view) else {
+            panic!("the comments have a pane of their own");
+        };
+        let model = model.get::<PaneModel>().unwrap();
+        (model.files.iter().flat_map(|file| &file.cards))
+            .map(|card| {
+                (
+                    card.rows.start + 1,
+                    card.critical,
+                    card.entries[0].text.clone(),
+                )
+            })
+            .collect()
     }
 
     fn session(&self) -> DocumentSession {
@@ -175,8 +271,7 @@ impl Fixture {
 
     /// Lets time pass until `condition` holds.
     fn settle(&mut self, what: &str, condition: impl Fn(&Self) -> bool) {
-        // A language server reads the whole standard library first.
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = Instant::now() + self.patience;
         while !condition(self) {
             assert!(
                 Instant::now() < deadline,
@@ -240,9 +335,7 @@ fn fields_are_proposed_on_a_pause_and_inserted_with_a_key() {
     // The same struct is no new question, unless the user asks again.
     assert_eq!(fixture.lines("started"), 1);
     fixture.answer(&[("state", "State")]);
-    fixture
-        .event(ViewEvent::OpenLink("suggestions:ask-again".into()))
-        .unwrap();
+    fixture.follow("Propose others");
     fixture.settle("another answer", |fixture| fixture.names() == ["state"]);
     fixture.event(ViewEvent::RowActivate(0)).unwrap();
     assert!(
@@ -256,7 +349,8 @@ fn fields_are_proposed_on_a_pause_and_inserted_with_a_key() {
 fn nothing_is_asked_while_the_pane_is_hidden_or_nobody_was_chosen() {
     let mut fixture = Fixture::new("none", TEXT);
     fixture.execute(COMMAND_SHOW).unwrap();
-    assert!(fixture.pane().2.contains("between the braces"));
+    let (_, _, idle) = fixture.pane();
+    assert!(idle.contains("the arms of a `match`") && idle.contains("to Anthropic"));
     fixture.caret("struct Order {");
     fixture.execute(COMMAND_SHOW).unwrap();
     fixture.settle("the struct is seen", |fixture| {
@@ -265,9 +359,7 @@ fn nothing_is_asked_while_the_pane_is_hidden_or_nobody_was_chosen() {
     std::thread::sleep(Duration::from_millis(1200));
     fixture.execute(COMMAND_SHOW).unwrap();
     assert_eq!(fixture.lines("started"), 0);
-    fixture
-        .event(ViewEvent::OpenLink("suggestions:use-claude".into()))
-        .unwrap();
+    fixture.follow("Use Claude");
     fixture.settle("the model answers", |fixture| {
         fixture.names() == ["customer", "lines"]
     });
@@ -284,10 +376,10 @@ fn fields_in_use_come_before_what_a_model_proposes() {
         source: "rustc".into(),
         details: Default::default(),
     };
-    let session = fixture.session();
-    session.set_diagnostics(vec![missing("total", 5), missing("total", 6)]);
     fixture.caret("struct Order {");
     fixture.execute(COMMAND_SHOW).unwrap();
+    let session = fixture.session();
+    session.set_diagnostics(vec![missing("total", 5), missing("total", 6)]);
     fixture.settle("the use is seen", |fixture| fixture.names() == ["total"]);
     let (rows, _, text) = fixture.pane();
     assert_eq!(rows, ["total"]);
@@ -386,4 +478,304 @@ pub fn first(count: u32) -> Order {
     fixture.caret("note: default()");
     fixture.execute(COMMAND_SHOW).unwrap();
     fixture.settle("one is gone", |fixture| fixture.names() == ["count"]);
+}
+
+#[test]
+fn a_match_and_an_impl_get_what_they_lack() {
+    let text = "\
+/// What can be drawn.
+pub enum Shape {
+    /// It has no corners.
+    Circle { radius: f32 },
+    Square(f32),
+    Point,
+}
+
+pub trait Measure {
+    type Unit;
+    /// How large it is.
+    fn size(&self) -> f32;
+    fn is_empty(&self) -> bool {
+        false
+    }
+}
+
+impl Measure for Shape {}
+
+pub fn corners(shape: &Shape) -> u32 {
+    match shape {
+        Shape::Square(_) => 4,
+    }
+}
+";
+    let mut fixture = Fixture::analyzed("none", text);
+    fixture.caret("=> 4,");
+    fixture.execute(COMMAND_SHOW).unwrap();
+    fixture.settle("rust-analyzer knows the arms", |fixture| {
+        let (rows, _, text) = fixture.pane();
+        rows == ["Shape::Circle { radius }", "Shape::Point"] && text.contains("no corners")
+    });
+    let (_, _, shown) = fixture.pane();
+    assert!(shown.starts_with("Missing in match shape\n"), "{shown}");
+    fixture.execute(COMMAND_INSERT).unwrap();
+    let code = fixture.text();
+    let arm =
+        "        Shape::Square(_) => 4,\n        Shape::Circle { radius } => todo!(),\n    }\n";
+    assert!(code.contains(arm), "{code}");
+    let start = code.find("todo!()").unwrap();
+    assert_eq!(
+        fixture.session().replacement_selection(),
+        Some(start..start + "todo!()".len())
+    );
+    // A pattern that covers the others leaves nothing to add.
+    fixture.retype("Shape::Circle { radius }", "_");
+    fixture.settle("nothing is missing", |fixture| fixture.names().is_empty());
+
+    fixture.go("for Shape {");
+    fixture.settle("rust-analyzer knows the items", |fixture| {
+        let (rows, _, text) = fixture.pane();
+        rows == ["type Unit", "fn size(&self) -> f32"] && text.contains("impl Measure for Shape")
+    });
+    fixture.event(ViewEvent::RowSelect(1)).unwrap();
+    fixture.settle("the selected one is described", |fixture| {
+        fixture.pane().2.contains("How large it is.")
+    });
+    fixture.execute(COMMAND_INSERT).unwrap();
+    let code = fixture.text();
+    let size = "for Shape {\n    fn size(&self) -> f32 {\n        todo!()\n    }\n}\n";
+    assert!(code.contains(size), "{code}");
+    fixture.go("fn size(&self) -> f32 {\n        todo!()\n    }");
+    fixture.settle("one is there", |fixture| fixture.names() == ["type Unit"]);
+}
+
+const FUNCTIONS: &str = "\
+fn total(prices: &[u32]) -> u32 {
+    let mut sum = 0;
+    for price in prices {
+        sum += price;
+    }
+    sum
+}
+
+fn highest(prices: &[u32]) -> u32 {
+    let known = prices.iter().copied().max();
+    known.unwrap_or_default().min(99)
+}
+";
+
+/// More than the time until a function counts as left.
+const LEFT: Duration = Duration::from_millis(2600);
+
+#[test]
+fn a_changed_function_is_read_once_the_caret_has_left_it() {
+    let mut fixture = Fixture::new("claude", FUNCTIONS);
+    fixture.remark(&[("        sum += price;", "It can `overflow`.", false)]);
+    fixture.execute(COMMAND_SHOW).unwrap();
+    fixture.go("let mut sum");
+    fixture.settle("the function is known", |fixture| {
+        fixture.pane().2.contains("[Check `total` now]")
+    });
+    fixture.go("fn highest");
+    fixture.wait(LEFT);
+    // Nothing is asked while the caret is there, or if the code is the same.
+    fixture.retype("let mut sum = 0;", "let mut sum = 0; // None");
+    fixture.go("let known");
+    fixture.wait(LEFT);
+    fixture.retype("let mut sum = 0;", "let mut sum = 1;");
+    fixture.wait(LEFT);
+    assert_eq!(fixture.questions(), [""; 0]);
+    fixture.go("let known");
+    fixture.settle("the remark is there", |fixture| {
+        fixture.pane().2.contains("It can `overflow`.")
+    });
+    let (_, _, text) = fixture.pane();
+    assert!(
+        text.starts_with("1 remark on total, by Claude (sonnet)\n"),
+        "{text}"
+    );
+    assert!(text.contains("1 question so far, worth $0.001"), "{text}");
+    let question = &fixture.questions()[0];
+    assert!(question.contains("The function is `total`") && question.contains("let mut sum = 1;"));
+
+    // The remark leads to its line, also after lines were added above it.
+    fixture.retype("let mut sum = 1;", "let mut sum = 1;\n\n");
+    fixture.settle("the line is followed", |fixture| {
+        fixture.pane().2.contains("order\\.rs:6")
+    });
+    fixture.follow("`total` in order\\.rs:6");
+    fixture.platform.flush_requests().unwrap();
+    let document = fixture.platform.shell().active_document().unwrap().id;
+    let Some(ViewContent::Source(model)) = fixture.platform.document_content(document) else {
+        panic!("a source")
+    };
+    assert_eq!(model.reveal.unwrap().point, TextPoint::new(6, 1));
+    let pane = ViewId::literal(VIEW_SUGGESTIONS);
+    fixture.platform.shell_mut().close_view_tab(&pane);
+    fixture.retype("let mut sum = 1;", "\n    let mut sum = 1;");
+    fixture.execute(COMMAND_SHOW).unwrap();
+    fixture.settle("the line is found again", |fixture| {
+        fixture.pane().2.contains("order\\.rs:7")
+    });
+    fixture.follow("Make it a comment");
+    assert!(!fixture.pane().2.contains("overflow"));
+    assert_eq!(
+        fixture.comments(),
+        [(7, false, "It can `overflow`.".into())]
+    );
+
+    // The model gets to know what was said already.
+    fixture.remark(&[]);
+    fixture.retype("sum += price;", "sum += *price;");
+    fixture.go("let known");
+    fixture.settle("the function is right", |fixture| {
+        fixture.pane().2.starts_with("No remarks on total")
+    });
+    let question = &fixture.questions()[1];
+    assert!(
+        question.ends_with("Do not repeat them:\n- It can `overflow`.\n"),
+        "{question}"
+    );
+}
+
+#[test]
+fn only_what_the_user_types_is_read_by_itself() {
+    let mut fixture = Fixture::new("claude", FUNCTIONS);
+    fixture.remark(&[("known.unwrap_or_default().min(99)", "Why 99?", false)]);
+    fixture.execute(COMMAND_SHOW).unwrap();
+    fixture.go("let mut sum");
+    fixture.wait(Duration::from_millis(500));
+    // A formatter or another program changes a function elsewhere.
+    let text = fixture.text().replace("99", "90");
+    fixture.session().edit(text.as_str().into());
+    fixture.go("let mut sum");
+    fixture.wait(LEFT);
+    // Code with mistakes that the compiler finds is not read, and neither is
+    // what is to be done.
+    fixture.retype("sum += price;", "sum += todo!();");
+    fixture.go("let known");
+    fixture.wait(LEFT);
+    let session = fixture.session();
+    session.set_diagnostics(vec![Diagnostic {
+        start: TextPoint::new(4, 9),
+        end: TextPoint::new(4, 12),
+        severity: Severity::Error,
+        message: "mismatched types".into(),
+        source: "rustc".into(),
+        details: Default::default(),
+    }]);
+    fixture.retype("sum += todo!();", "sum += \"\";");
+    fixture.go("let known");
+    fixture.wait(LEFT);
+    // The user can have any function read.
+    fixture.execute(COMMAND_CHECK).unwrap();
+    fixture.settle("the remark is there", |fixture| {
+        fixture.pane().2.contains("Why 99?")
+    });
+    assert!(fixture.questions()[0].contains("The function is `highest`"));
+    // The line is not in the function, so its name stands for it.
+    assert!(fixture.pane().2.contains("order\\.rs:9"));
+    fixture.follow("Dismiss");
+    assert!(!fixture.pane().2.contains("Why 99?"));
+    fixture.execute(COMMAND_CHECK).unwrap();
+    fixture.settle("it is asked again", |fixture| {
+        fixture.questions().len() == 2
+    });
+    assert!(fixture.questions()[1].contains("Do not repeat them:\n- Why 99?"));
+}
+
+#[test]
+fn a_critical_remark_is_checked_before_it_becomes_a_comment() {
+    let mut fixture = Fixture::new("claude", FUNCTIONS);
+    fixture.remark(&[("sum += price;", "It loses money.", true)]);
+    let check = |holds: bool, remark: &str| serde_json::json!({ "holds": holds, "remark": remark });
+    fixture.say("checked", check(true, "It loses **all** money."));
+    fixture.go("let mut sum");
+    fixture.wait(Duration::from_millis(500));
+    // With the pane hidden, nothing is read until the user wants it.
+    fixture.retype("let mut sum = 0;", "let mut sum = 1;");
+    fixture.go("let known");
+    fixture.wait(LEFT);
+    fixture.execute(COMMAND_CRITICAL).unwrap();
+    fixture.settle("the setting is read", |fixture| {
+        let critical = CommandId::literal(COMMAND_CRITICAL);
+        fixture.platform.command_checked(&critical) == Some(true)
+    });
+    fixture.go("let mut sum");
+    fixture.wait(Duration::from_millis(500));
+    fixture.retype("let mut sum = 1;", "let mut sum = 2;");
+    fixture.go("let known");
+    fixture.settle("the comment is there", |fixture| {
+        fixture.comments().len() == 1
+    });
+    assert_eq!(
+        fixture.comments(),
+        [(4, true, "It loses **all** money.".into())]
+    );
+    assert!(!fixture.platform.shell().is_view_shown(VIEW_SUGGESTIONS));
+    let status = fixture.platform.shell().status();
+    assert_eq!(
+        status,
+        "Claude commented on a critical mistake in order.rs:4"
+    );
+    let questions = fixture.questions();
+    assert!(questions[1].contains("The function is `total` in `order.rs`"));
+    assert!(
+        questions[1].contains("on disk it is older") && questions[1].contains("It loses money.")
+    );
+
+    // A claim that does not hold is not told.
+    fixture.say("checked", check(false, ""));
+    fixture.retype("let mut sum = 2;", "let mut sum = 3;");
+    fixture.go("let known");
+    fixture.settle("the claim is checked", |fixture| {
+        fixture.questions().len() == 4
+    });
+    fixture.execute(COMMAND_SHOW).unwrap();
+    fixture.settle("the claim is dropped", |fixture| {
+        fixture.pane().2.starts_with("No remarks on total")
+    });
+    assert_eq!(fixture.comments().len(), 1);
+
+    // Without the setting it is told in the pane.
+    fixture.follow("Stop that");
+    fixture.settle("the setting is read", |fixture| {
+        fixture.pane().2.contains("[Turn that on]")
+    });
+    fixture.say("checked", check(true, "It loses money."));
+    fixture.execute(COMMAND_CHECK).unwrap();
+    fixture.go("let mut sum");
+    fixture.execute(COMMAND_CHECK).unwrap();
+    fixture.settle("it is in the pane", |fixture| {
+        fixture
+            .pane()
+            .2
+            .contains("**Critical** · [`total` in order\\.rs:4]")
+    });
+    assert_eq!(fixture.comments().len(), 1);
+}
+
+#[test]
+fn after_a_failure_nothing_is_asked_until_the_user_goes_on() {
+    let mut fixture = Fixture::new("claude", FUNCTIONS);
+    // There is no answer yet, so the program ends without one.
+    fixture.execute(COMMAND_SHOW).unwrap();
+    fixture.go("let mut sum");
+    fixture.wait(Duration::from_millis(500));
+    fixture.retype("let mut sum = 0;", "let mut sum = 1;");
+    fixture.go("let known");
+    fixture.settle("the failure is told", |fixture| {
+        fixture
+            .pane()
+            .2
+            .starts_with("No answer from Claude (sonnet)")
+    });
+    fixture.retype("let known =", "let known: Option<u32> =");
+    fixture.go(".min(99)\n}\n");
+    fixture.wait(LEFT);
+    fixture.remark(&[("sum", "It is wrong.", false)]);
+    fixture.follow("Go on");
+    fixture.settle("both are read", |fixture| {
+        fixture.pane().2.matches("It is wrong.").count() == 2
+    });
+    assert_eq!(fixture.questions().len(), 3);
 }

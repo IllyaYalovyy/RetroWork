@@ -429,6 +429,56 @@ fn the_assistant_reviews_code_that_the_user_chooses(cx: &mut TestAppContext) {
         .unwrap();
 }
 
+/// Once the user turned that on, a critical mistake in a function that they
+/// changed is commented on without being asked. The rest waits in the pane.
+#[gpui::test]
+fn the_assistant_comments_by_itself_only_on_critical_mistakes(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let remark = |line: &str, text: &str, critical: bool| serde_json::json!({ "line": line, "remark": text, "critical": critical });
+    let remarks = [
+        remark("part.finish().twice()", "It deletes the input.", true),
+        remark("let part = input.part(1);", "`part` can be empty.", false),
+    ];
+    let answer = |output: serde_json::Value| serde_json::json!({ "type": "result", "structured_output": output, "total_cost_usd": 0.02 });
+    let remarks = answer(serde_json::json!({ "remarks": remarks }));
+    let checked =
+        answer(serde_json::json!({ "holds": true, "remark": "It deletes **all** input." }));
+    answer_with(
+        folder.path(),
+        &format!(
+            "read -r question\ncase \"$question\" in\n*'The claim is about'*) echo '{checked}' ;;\n\
+             *) echo '{remarks}' ;;\nesac\n"
+        ),
+    );
+    let mut driver = comments_window(cx, folder.path());
+    let mut ui = Ui::new(&mut driver);
+    ui.expect_text_contains("doc.source", "fn main()").unwrap();
+    ui.click("menu.code").unwrap();
+    ui.click("menu.code.comment-on-critical").unwrap();
+    ui.click("doc.source").unwrap();
+    go_to_line(&mut ui, 5);
+    ui.press("end").unwrap();
+    ui.type_text(".twice()").unwrap();
+    go_to_line(&mut ui, 10);
+    ui.expect_text(
+        "status.message",
+        "Claude commented on a critical mistake in main.rs:5",
+    )
+    .unwrap();
+    ui.expect_text("doc.tints", "5").unwrap();
+    ui.expect_focused("doc.source").unwrap();
+    ui.expect_absent("dock.right").unwrap();
+
+    ui.press("ctrl-alt-i").unwrap();
+    ui.expect_text_contains("view.suggestions.list.text", "`part` can be empty.")
+        .unwrap();
+    ui.click("doc.gutter-action.5").unwrap();
+    ui.expect_text(&id("row.0.said.0"), "It deletes **all** input.")
+        .unwrap();
+    ui.visible(&id("row.0.tag.critical")).unwrap();
+    ui.expect_absent(&id("row.1")).unwrap();
+}
+
 /// A comment that another program makes above the first one is seen, as long as
 /// the user has not scrolled down.
 #[gpui::test]

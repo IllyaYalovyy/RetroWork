@@ -144,13 +144,18 @@ to closed files, but the marks of such a file are right when it is opened.
   and changes nothing. Comments on critical mistakes are red and come first. A
   review of code goes on after a failure, but not after a restart. Its remarks
   stay.
-- Suggestions (Ctrl+Alt+I) opens a pane that tells which fields the struct at
-  the caret needs: those that a value still lacks, with their types,
-  documentation and usual values, and those that open files use although the
-  struct does not define them. The same key adds one after the other. The pane
-  is on screen only when the user opened it and never takes the keyboard. It
-  knows Rust only, and has nothing to say in the rules of a macro. If the user
-  chose Claude, it also proposes fields and values. See
+- Suggestions (Ctrl+Alt+I) opens a pane that tells what the code at the caret
+  lacks: the fields of a value with their types, documentation and usual values,
+  the arms of a `match`, the items of an `impl`, and the fields that open files
+  use although the struct does not define them. The same key adds one after the
+  other. The pane is on screen only when the user opened it and never takes the
+  keyboard. It knows Rust only, and has nothing to say in the rules of a macro.
+- If the user chose Claude, the pane also proposes fields and values, and tells
+  what the user may have overlooked in a function that they changed and left. It
+  sends these structs and functions unasked, but only while it is on screen. The
+  user can also let Claude comment on critical mistakes by itself, and then
+  changed functions are sent with the pane closed too. Claude can miss a mistake,
+  and a remark can be wrong. See
   [Suggestions while writing](architecture.md#suggestions-while-writing).
 - Write Tests (Ctrl+Alt+W) has Claude write tests for the function at the caret.
   They run before they are listed, on Linux only, where they cannot change the

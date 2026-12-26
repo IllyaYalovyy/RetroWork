@@ -28,6 +28,7 @@ retrowork-platform = { workspace = true, features = ["test-support"] }
 # end-to-end runner and the demo executable are built without it.
 gpui = { workspace = true, features = ["test-support"] }
 retrowork-assistant = { workspace = true }
+retrowork-comments = { workspace = true }
 retrowork-editor = { workspace = true }
 retrowork-file-finder = { workspace = true }
 retrowork-language-server = { workspace = true }

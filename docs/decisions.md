@@ -1724,13 +1724,24 @@ question about one struct should not carry the text of the last one along. It
 needs about two seconds to get ready, which happens while the user is still
 typing, and then it waits for the question.
 
-**Which model.** On structs of a public project, the smallest model proposed 27 of
-36 fields by their real names from the code above them, in 4 to 10 seconds and
-for about a tenth of a cent each. That is enough for a list to choose from.
+**Who proposes fields.** On structs of a public project, the smallest model
+proposed 27 of 36 fields by their real names from the code above them, in 4 to 10
+seconds and for about a tenth of a cent each. That is enough for a list to choose
+from.
 
 **What works without a model.** The missing fields of a value, their types, their
 documentation and usual values are facts that rust-analyzer has at hand within
 20 milliseconds. They come first and need no choice in the settings.
+
+**Who reads the functions that the user changes.** The larger model. It named all
+of six made-up critical mistakes and 8 of 10 real mistakes that open-source
+projects had fixed, in 2 to 13 seconds and for up to three cents a function.
+
+**Why a second look.** A half-written function looks like a function with a bad
+mistake. Of twelve that were cut in the middle, one was called critical. A second
+question, which may read the project and is told to refute the claim, dropped both
+wrong claims of a test and kept all four right ones. It costs one to seven cents,
+and only for what is called critical.
 
 **How code is reviewed on request.** In parts of about 100 KB, not in one question
 for the project and not in one for each file. In eight files of open-source
@@ -1738,8 +1749,8 @@ projects, up to 115 KB each, such questions found 8 of 9 known mistakes. On whol
 modules of 24 to 74 KB they made one to five remarks each, which all look right.
 Smaller parts would pay again and again for reading what is around them.
 
-**Libraries.** `ra_ap_syntax`, which the Rust module uses already, finds the
-struct at the caret and rejects proposals that are not Rust.
+**Libraries.** `ra_ap_syntax`, which the Rust module uses already, finds the code
+at the caret and the functions of a file, and rejects proposals that are not Rust.
 `ignore` lists the files of a project, and Nucleo finds the ones that the user
 types, as in Find File. The file types that `ignore` knows are not used to tell
 code from other files: they include files with secrets, such as `.env` among the
