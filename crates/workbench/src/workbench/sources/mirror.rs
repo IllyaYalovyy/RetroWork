@@ -66,7 +66,14 @@ impl SourceEditor {
     /// Scrolls to the caret when the editor is next laid out. Text of
     /// `font_size` pixels is assumed until the editor was laid out.
     pub(super) fn reveal_caret(&mut self, font_size: u32, cx: &mut App) {
-        (self.input).update(cx, |state, cx| scroll_to_caret(state, font_size, cx));
+        let wraps = self.look.is_some_and(|look| look.soft_wrap);
+        (self.input).update(cx, |state, cx| {
+            // How many rows the lines above it take is not known yet. The first
+            // layout brings the caret on the screen by itself.
+            if !wraps || state.line_height().is_some() {
+                scroll_to_caret(state, font_size, cx);
+            }
+        });
     }
 
     /// Shows the text as `style` says. What was on the screen stays there when
@@ -110,10 +117,14 @@ fn row_height(font_size: u32) -> f64 {
     f64::from((font_size as f32 * 1.5).round())
 }
 
-/// The row that the line with the caret starts at.
+/// The row that the line with the caret starts at. An editor that was not laid
+/// out yet has no rows; then each line takes one, because nothing is folded.
 fn caret_row(state: &EditorState) -> usize {
     let line = state.cursor_position().line as usize;
-    state.display_map().buffer_line_to_display_row(line)
+    match state.line_height() {
+        Some(_) => state.display_map().buffer_line_to_display_row(line),
+        None => line,
+    }
 }
 
 /// Whether the line with the caret is on the screen once `state` is scrolled to

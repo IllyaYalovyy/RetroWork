@@ -57,6 +57,49 @@ fn matches_are_replaced_in_the_checked_lines_and_taken_back(cx: &mut TestAppCont
         .unwrap();
 }
 
+#[gpui::test]
+fn each_file_with_a_match_shows_it_in_the_same_tab(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().canonicalize().unwrap();
+    let empty = "\n".repeat(200);
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        fs::write(
+            root.join(name),
+            format!("{empty}{name} has a needle\n{empty}"),
+        )
+        .unwrap();
+    }
+    fs::write(root.join("open.txt"), "This file stays open.\n").unwrap();
+    let mut driver = Headless::launch(cx, demo_platform(Path::new("packages"), None));
+    let tab = |name: &str| format!("doc.tab.projects.source:{}", root.join(name).display());
+    driver.files = Some(root.clone());
+    let mut ui = Ui::new(&mut driver);
+    ui.press("ctrl-o").unwrap();
+    ui.choose_folder(Some(".")).unwrap();
+    ui.double_click("view.projects.files.node.p1/files/file:open.txt")
+        .unwrap();
+    ui.expect_text("doc.source", "This file stays open.")
+        .unwrap();
+
+    ui.press("ctrl-shift-f").unwrap();
+    ui.type_text("needle").unwrap();
+    ui.press("enter").unwrap();
+    for (index, name) in ["a.txt", "b.txt", "c.txt"].into_iter().enumerate() {
+        if index > 0 {
+            ui.press("down").unwrap();
+            ui.press("down").unwrap();
+        }
+        ui.expect_text("doc.source", &format!("{name} has a needle"))
+            .unwrap();
+        ui.expect_present("doc.gutter.201").unwrap();
+        ui.expect_selected(&tab(name), true).unwrap();
+    }
+    ui.expect_present(&tab("open.txt")).unwrap();
+    ui.expect_absent(&tab("a.txt")).unwrap();
+    ui.expect_absent(&tab("b.txt")).unwrap();
+}
+
 /// A window with the finder fixture projects `alpha` and `beta` already open,
 /// copied into `folder`.
 fn finder_window(cx: &mut TestAppContext, folder: &Path) -> Headless {
