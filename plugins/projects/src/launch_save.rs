@@ -711,7 +711,7 @@ impl ProjectWorkspace {
                 if let Some(navigation) = navigation
                     && active.navigation.revision == nav_revision
                 {
-                    active.navigation.replace(navigation);
+                    active.show_tree(navigation);
                 }
                 active.reconcile_selection(cx);
                 pending.requested.project = active
@@ -1361,6 +1361,10 @@ impl DocumentObserver for ProjectWorkspace {
 
     fn document_reloaded(&self, path: &Path, cx: &mut CommandContext<'_>) {
         self.update_cargo_sources([path], CargoSourceChange::Changed, cx);
+    }
+
+    fn files_moved(&self, source: &Path, destination: &Path, cx: &mut CommandContext<'_>) {
+        self.follow_moved(source, destination, cx);
     }
 
     fn workspace_files_edited(&self, paths: &[PathBuf], cx: &mut CommandContext<'_>) {

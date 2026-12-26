@@ -48,7 +48,7 @@ use retrowork_platform::{
     CommandDefinition, CommandError, CommandId, Dependency, DocumentObserver, MenuId, Module,
     ModuleManifest, ModuleResource, ProfileSpec, RowKind, SessionState, Setting, SettingDefinition,
     Shell, TextPoint, Tone, ViewContent, ViewEvent, ViewId, ViewLocation, ViewProvider,
-    places::name_and_place,
+    document_file::moved_path, places::name_and_place,
 };
 use retrowork_projects::ProjectWorkspace;
 use semver::Version;
@@ -469,6 +469,14 @@ impl DocumentObserver for Search {
             state.recent.retain(|known| known != file);
             state.recent.insert(0, file.to_owned());
             state.recent.truncate(MAX_RECENT);
+        }
+    }
+
+    fn files_moved(&self, source: &Path, destination: &Path, _: &mut CommandContext<'_>) {
+        for file in &mut self.0.state.borrow_mut().recent {
+            if let Some(path) = moved_path(file, source, destination) {
+                *file = path;
+            }
         }
     }
 }

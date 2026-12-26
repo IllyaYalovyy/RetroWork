@@ -674,6 +674,21 @@ impl Platform {
                 return Err(CommandError::RunawayChain(MAX_CHAINED_REQUESTS));
             }
             match request {
+                ShellRequest::FilesMoved(moves) => {
+                    for (source, destination) in &moves {
+                        for (owner, observer) in &self.contributions.document_observers {
+                            observer.files_moved(
+                                source,
+                                destination,
+                                &mut CommandContext {
+                                    shell: &mut self.shell,
+                                    services: self.services.access(Some(owner)),
+                                    args: None,
+                                },
+                            );
+                        }
+                    }
+                }
                 ShellRequest::WorkspaceFilesEdited(paths) => {
                     for (owner, observer) in &self.contributions.document_observers {
                         observer.workspace_files_edited(

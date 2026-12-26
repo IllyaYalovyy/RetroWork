@@ -3,6 +3,7 @@
 //! editor.
 
 use super::*;
+use retrowork_editor::move_source;
 use retrowork_platform::{DesktopRequest, FocusTarget, NamePart, NameRequest, Question};
 use serde_json::{Value, json};
 
@@ -40,12 +41,13 @@ impl Item {
         (path.strip_prefix(&self.root).unwrap_or(path).display()).to_string()
     }
 
-    /// The question for another name.
-    fn name_request(&self) -> NameRequest {
+    /// The question for another name, with what becomes of the code that refers
+    /// to it.
+    fn name_request(&self, code: String) -> NameRequest {
         NameRequest {
             kind: "rename-file",
             title: format!("Rename {}", self.name()),
-            detail: "References in code stay as they are.".into(),
+            detail: code,
             confirm: "Rename",
             name: self.name(),
             selected: if self.is_folder {
@@ -76,6 +78,13 @@ impl Item {
             command: CommandId::literal(MOVE),
             args: self.args(),
         }
+    }
+
+    fn check_writable(&self, shell: &Shell) -> Result<(), String> {
+        let is_read_only = shell.is_read_only_source(&self.path);
+        (!is_read_only)
+            .then_some(())
+            .ok_or_else(|| "Dependency source is read-only".to_owned())
     }
 
     fn args(&self) -> serde_json::Map<String, Value> {
@@ -231,12 +240,34 @@ impl ProjectWorkspace {
         Ok(item)
     }
 
-    /// Asks for another name, and with an answer gives it to the highlighted file or
-    /// folder.
+    /// What gets another name with the highlighted row: the file or folder that has
+    /// the name of its module, or else its own.
+    fn renamable(&self) -> Result<Item, String> {
+        let state = self.state.borrow();
+        let module = state.highlighted_item().and_then(|(session, local)| {
+            let project = &session.current.as_ref()?.project;
+            let path = self.module_name_file(project, local)?;
+            Some(Item {
+                project: session.id,
+                root: project.root.clone(),
+                is_folder: path.is_dir(),
+                path,
+            })
+        });
+        drop(state);
+        module.map_or_else(|| self.movable(), Ok)
+    }
+
+    /// Asks for another name, and with an answer gives it to the highlighted module,
+    /// file or folder.
     fn rename(&self, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
-        let item = self.movable().map_err(CommandError::failed)?;
+        let item = self.renamable().map_err(CommandError::failed)?;
         let Some(name) = item.answer(cx)? else {
-            cx.shell.ask_name(item.name_request());
+            let code = match self.references(&item.path) {
+                Ok(_) => "The code that refers to it changes, too. You see that first.".into(),
+                Err(reason) => reason,
+            };
+            cx.shell.ask_name(item.name_request(code));
             return Ok(());
         };
         let mut parts = Path::new(&name).components();
@@ -265,7 +296,8 @@ impl ProjectWorkspace {
     }
 
     /// Gives `item` the path `destination`, for which missing folders are created.
-    /// Open editors follow it with their text and history, and so does its row.
+    /// The code that refers to it can change with its name. Open editors follow it
+    /// with their text and history, and so does its row.
     fn move_to(
         &self,
         item: Item,
@@ -288,24 +320,15 @@ impl ProjectWorkspace {
             .map_err(|error| {
                 CommandError::failed(format!("Cannot use {}: {error}", item.within(folder)))
             })?;
-        let state = self.state.borrow();
-        let row = state.highlighted().unwrap_or_default().to_owned();
-        drop(state);
-        let project = item.project;
-        let finished = move |destination: Option<&Path>, cx: &mut CommandContext<'_>| {
-            if let Some(workspace) = cx.services.get::<ProjectWorkspace>() {
-                workspace.finish_move(project, destination, cx);
-            }
-        };
-        retrowork_editor::move_source(&item.path, &folder.join(name), finished, cx)?;
-        if let Some(session) = self.state.borrow_mut().session_mut(project) {
-            session.moving = Some(Moving {
-                row,
-                source: item.path,
-                destination: None,
-            });
+        let (path, destination) = (item.path, folder.join(name));
+        if path.parent() == Some(&*folder)
+            && let Ok(references) = self.references(&path)
+        {
+            let (from, to) = (path.clone(), destination.clone());
+            let alone = move |cx: &mut CommandContext<'_>| move_source(&from, &to, cx);
+            return references.rename(&path, &destination, Box::new(alone), cx);
         }
-        Ok(())
+        move_source(&path, &destination, cx)
     }
 
     /// Asks whether to move the file or folder of the row `node` into the folder
@@ -474,12 +497,8 @@ impl ProjectWorkspace {
         type Usable = fn(&ProjectWorkspace, &Shell) -> Result<(), String>;
         let creates: Usable = |workspace, _| workspace.target_folder().map(drop);
         let selected: Usable = |workspace, _| workspace.item().map(drop);
-        let movable: Usable = |workspace, shell| {
-            let item = workspace.movable()?;
-            let read_only = shell.is_read_only_source(&item.path);
-            let reason = "Dependency source is read-only";
-            (!read_only).then_some(()).ok_or_else(|| reason.to_owned())
-        };
+        let movable: Usable = |workspace, shell| workspace.movable()?.check_writable(shell);
+        let renamable: Usable = |workspace, shell| workspace.renamable()?.check_writable(shell);
         let commands: [(&'static str, &'static str, Run, Usable); 9] = [
             (
                 COMMAND_NEW_FILE,
@@ -497,7 +516,7 @@ impl ProjectWorkspace {
                 COMMAND_RENAME_FILE,
                 "Rename File or Folder",
                 |w, cx| w.rename(cx),
-                movable,
+                renamable,
             ),
             (MOVE, "Move File or Folder", |w, cx| w.relocate(cx), movable),
             (DELETE, "Delete", |w, cx| w.delete(cx), selected),

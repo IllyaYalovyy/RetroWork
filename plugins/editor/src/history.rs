@@ -65,21 +65,6 @@ pub(crate) struct History {
 }
 
 impl History {
-    /// Navigation continues to use the new paths of what moved.
-    pub(crate) fn renamed(&self, source: &Path, destination: &Path) {
-        for place in self
-            .back
-            .borrow_mut()
-            .iter_mut()
-            .chain(self.forward.borrow_mut().iter_mut())
-        {
-            let moved = document_file::moved_path(place.resource.as_ref(), source, destination);
-            if let Some(path) = moved {
-                place.resource = path.display().to_string();
-            }
-        }
-    }
-
     fn places(&self, direction: Direction) -> &RefCell<VecDeque<Location>> {
         match direction {
             Direction::Back => &self.back,
@@ -243,6 +228,17 @@ impl DocumentObserver for History {
         {
             self.last_source.set(Some(document.id));
             self.last_host.set(host_of(shell, document.id));
+        }
+    }
+
+    fn files_moved(&self, source: &Path, destination: &Path, _: &mut CommandContext<'_>) {
+        for places in [&self.back, &self.forward] {
+            for place in places.borrow_mut().iter_mut() {
+                let moved = document_file::moved_path(place.resource.as_ref(), source, destination);
+                if let Some(path) = moved {
+                    place.resource = path.display().to_string();
+                }
+            }
         }
     }
 }

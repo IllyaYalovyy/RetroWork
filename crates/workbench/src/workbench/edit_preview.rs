@@ -7,7 +7,7 @@ use gpui::component::{
 };
 use retrowork_platform::workspace_edit::{PreviewDecision, PreviewFile};
 use similar::TextDiff;
-use std::{collections::HashSet, fmt::Write as _, path::Path, time::Instant};
+use std::{collections::HashSet, fmt::Write as _, path::Path, sync::Arc, time::Instant};
 
 pub(super) struct EditPreview {
     files: Vec<PreviewFile>,
@@ -183,11 +183,10 @@ fn common_parent(files: &[PreviewFile]) -> &Path {
     let Some(first) = files.first() else {
         return Path::new("");
     };
-    first
-        .path
-        .ancestors()
-        .skip(1)
-        .find(|parent| files.iter().all(|file| file.path.starts_with(parent)))
+    let paths = (files.iter()).flat_map(|file| [Some(&file.path), file.moved_from.as_ref()]);
+    let paths: Vec<_> = paths.flatten().collect();
+    (first.path.ancestors().skip(1))
+        .find(|parent| paths.iter().all(|path| path.starts_with(parent)))
         .unwrap_or_else(|| Path::new(""))
 }
 
@@ -196,32 +195,30 @@ fn diff_file(
     base: &Path,
     deadline: Instant,
 ) -> Result<DiffFile, DiffParseError> {
-    let mut display = file
-        .path
-        .strip_prefix(base)
-        .unwrap_or(&file.path)
-        .display()
-        .to_string();
-    if let Some(label) = &file.label {
-        let _ = write!(display, " ({label})");
-    }
-    let mut escaped = String::with_capacity(display.len());
-    for character in display.chars() {
-        if character.is_control() || character == '\\' {
-            escaped.extend(character.escape_default());
-        } else {
-            escaped.push(character);
+    let side = |prefix, path: &Path, text: &Option<Arc<str>>| {
+        if text.is_none() {
+            return "/dev/null".to_owned();
         }
-    }
-    let side = |prefix, present| {
-        if present {
-            format!("{prefix}/{escaped}")
-        } else {
-            "/dev/null".into()
+        let mut name = format!(
+            "{prefix}/{}",
+            path.strip_prefix(base).unwrap_or(path).display()
+        );
+        if let Some(label) = &file.label {
+            let _ = write!(name, " ({label})");
         }
+        let mut escaped = String::with_capacity(name.len());
+        for character in name.chars() {
+            if character.is_control() || character == '\\' {
+                escaped.extend(character.escape_default());
+            } else {
+                escaped.push(character);
+            }
+        }
+        escaped
     };
-    let old = side('a', file.before.is_some());
-    let new = side('b', file.after.is_some());
+    let before = file.moved_from.as_ref().unwrap_or(&file.path);
+    let old = side('a', before, &file.before);
+    let new = side('b', &file.path, &file.after);
     let mut patch = format!("--- {old}\n+++ {new}\n");
     let diff = TextDiff::configure().deadline(deadline).diff_lines(
         file.before.as_deref().unwrap_or(""),
@@ -252,6 +249,7 @@ mod tests {
     fn the_diff_shows_empty_file_operations_and_line_ending_changes() {
         let mut file = PreviewFile {
             path: "/work/app/src/test.rs".into(),
+            moved_from: None,
             label: None,
             before: None,
             after: Some("".into()),
@@ -273,5 +271,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!((diff.additions(), diff.deletions()), (1, 1));
+        // A file that moves is one file with two names, also if its text stays.
+        file.moved_from = Some("/work/app/src/old name.rs".into());
+        file.before = file.after.clone();
+        let diffs = [file];
+        let base = common_parent(&diffs);
+        let diff = diff_file(&diffs[0], base, Instant::now() + Duration::from_secs(1)).unwrap();
+        assert_eq!(diff.original_path().unwrap().as_ref(), "old name.rs");
+        assert_eq!(diff.path().as_ref(), "test.rs");
+        assert_eq!((diff.additions(), diff.deletions()), (0, 0));
     }
 }

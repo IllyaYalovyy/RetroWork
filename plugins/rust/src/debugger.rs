@@ -14,7 +14,7 @@ mod watches;
 
 use std::{
     cell::{Cell, RefCell},
-    path::PathBuf,
+    path::{Path, PathBuf},
     rc::Rc,
     sync::mpsc::{self, Sender},
     thread,
@@ -573,6 +573,10 @@ impl DocumentObserver for Debugger {
         if let Err(reason) = result.and_then(|()| self.show_marks(cx)) {
             self.finish(reason, true, cx);
         }
+    }
+
+    fn files_moved(&self, source: &Path, destination: &Path, _: &mut CommandContext<'_>) {
+        self.breakpoints.borrow_mut().moved(source, destination);
     }
 }
 

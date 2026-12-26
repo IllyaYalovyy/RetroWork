@@ -77,17 +77,22 @@ pub(super) fn params(
 impl Assist {
     /// Lets the user type a rule, or change this one.
     pub(super) fn ask_for_rule(&self, spot: Spot, rule: String, shell: &mut Shell) {
-        let input = Input {
-            placeholder: "Old code ==>> new code, then press Enter",
-            ..self.input(Action::Replace, spot, rule)
-        };
+        self.presentation.set(self.presentation.get() + 1);
         let shown = Shown {
             summary: "Replace all code of one form: type the rule and press Enter".into(),
             notes: ABOUT,
-            input: Some(input),
+            input: Some(Input {
+                spot,
+                text: rule,
+                revision: self.presentation.get(),
+            }),
             ..Shown::default()
         };
-        self.ask_user(shown, shell);
+        self.withdraw();
+        *self.shown.borrow_mut() = shown;
+        let view = ViewId::literal(VIEW_ASSIST);
+        shell.show_view(view.clone());
+        shell.request_focus(FocusTarget::ViewInput(view));
         shell.set_status("Replace Structurally: enter the rule in the Assistance view");
     }
 

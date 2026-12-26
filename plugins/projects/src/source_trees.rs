@@ -20,6 +20,9 @@ pub struct TargetSourceTree {
     pub files: BTreeMap<String, Vec<PathBuf>>,
     /// The file that holds each module's body, where it is known.
     pub sources: BTreeMap<String, PathBuf>,
+    /// The file or folder that has the name of each module, unless the module is a
+    /// part of another one's file. Both get another name together.
+    pub names: BTreeMap<String, PathBuf>,
 }
 
 /// Cargo or another provider's target identity and canonical crate source.
@@ -44,6 +47,12 @@ pub struct SourceTrees {
     pub tree: TargetLookup<Rc<TargetSourceTree>>,
     /// Diagnosed source paths that belong to a target, even when collapsed.
     pub diagnostic_paths: TargetLookup<Rc<[PathBuf]>>,
+}
+
+/// The identifier of the row of the module `name` below the row `above`. `place`
+/// counts the modules with this name there.
+pub fn module_id(above: &str, name: &str, place: &str) -> String {
+    format!("{above}/{name}:{place}")
 }
 
 impl ProjectWorkspace {
@@ -221,12 +230,7 @@ impl ProjectWorkspace {
         local: &str,
         declaration: bool,
     ) -> Option<SourceLink> {
-        let trees = self.source_trees.get(&project.provider)?;
-        let (branch, row) = branch_and_row(local)?;
-        let row = row?;
-        let (unit, target, source) = find_target(project, branch)?;
-        let target = describe_target(project, unit, target, source);
-        let tree = (trees.tree)(&project.root, &target);
+        let (tree, row) = self.module_row(project, local)?;
         let links = if declaration {
             &tree.declarations
         } else {
@@ -243,14 +247,56 @@ impl ProjectWorkspace {
 
     /// The file that holds the body of the module at row `local`.
     pub(super) fn module_file(&self, project: &Project, local: &str) -> Option<PathBuf> {
+        let (tree, row) = self.module_row(project, local)?;
+        tree.sources.get(row).cloned()
+    }
+
+    /// The file or folder that has the name of the module at row `local`.
+    pub(super) fn module_name_file(&self, project: &Project, local: &str) -> Option<PathBuf> {
+        let (tree, row) = self.module_row(project, local)?;
+        tree.names.get(row).cloned()
+    }
+
+    /// The rows of the modules that get the name of `destination` when `source`
+    /// moves there, each with the id that it has then.
+    pub(super) fn moved_modules(
+        &self,
+        project: &Project,
+        source: &Path,
+        destination: &Path,
+    ) -> Vec<(String, String)> {
+        let (Some(trees), Some(name)) = (
+            self.source_trees.get(&project.provider),
+            destination.file_stem().and_then(|name| name.to_str()),
+        ) else {
+            return Vec::new();
+        };
+        let mut moved = Vec::new();
+        for (unit, target, file) in targets(project) {
+            let tree = (trees.tree)(&project.root, &describe_target(project, unit, target, file));
+            let rows = tree.names.iter().filter(|(_, path)| *path == source);
+            moved.extend(rows.filter_map(|(row, _)| {
+                let row = format!("{}/{row}", branch_id(unit, target));
+                let (above, old) = row.rsplit_once('/')?;
+                let (_, place) = old.rsplit_once(':')?;
+                let new = module_id(above, name, place);
+                Some((row, new))
+            }));
+        }
+        moved
+    }
+
+    /// The tree with the module at row `local`, and the row's id in it.
+    fn module_row<'a>(
+        &self,
+        project: &Project,
+        local: &'a str,
+    ) -> Option<(Rc<TargetSourceTree>, &'a str)> {
         let trees = self.source_trees.get(&project.provider)?;
         let (branch, row) = branch_and_row(local)?;
         let (unit, target, source) = find_target(project, branch)?;
         let target = describe_target(project, unit, target, source);
-        (trees.tree)(&project.root, &target)
-            .sources
-            .get(row?)
-            .cloned()
+        Some(((trees.tree)(&project.root, &target), row?))
     }
 }
 

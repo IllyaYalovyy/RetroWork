@@ -25,8 +25,8 @@ use retrowork_language_server::{
 use retrowork_platform::workspace_edit::PreviewDecision;
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandError, CommandId, DocumentId, DocumentKind, Module,
-    ModuleManifest, Platform, RowKind, Severity, SourceChoiceEvent, TextPoint, ViewContent,
-    ViewEvent, ViewId, ViewTarget,
+    ModuleManifest, PathRequest, Platform, RowKind, Severity, SourceChoiceEvent, TextPoint,
+    ViewContent, ViewEvent, ViewId, ViewTarget,
     document_session::{DocumentSession, SourceEvent},
     nodes_to,
     task::{Captured, OutputLine, ProcessSpec},
@@ -115,7 +115,11 @@ fn platform() -> Platform {
 fn settle(platform: &mut Platform, what: &str, condition: impl Fn(&Platform) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(60);
     while !condition(platform) {
-        assert!(Instant::now() < deadline, "timed out waiting until {what}");
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting until {what}; the status is `{}`",
+            platform.shell().status()
+        );
         platform.wait(Duration::from_millis(20));
         platform.pump();
     }
@@ -1539,9 +1543,11 @@ fn preview_salutation(
             .unwrap()
             .set_cursor(TextPoint::new(4, 30));
         platform
-            .execute(&CommandId::literal(COMMAND_RENAME), None)
+            .execute(
+                &CommandId::literal(COMMAND_RENAME),
+                Some(&json!({ "name": "salutation" })),
+            )
             .unwrap();
-        assistance_event(platform, ViewEvent::InputSubmitted("salutation".into())).unwrap();
         settle(platform, "a rename answer", |platform| {
             let status = platform.shell().status();
             !status.contains("reading the workspace") && !status.contains("asking about")
@@ -1552,6 +1558,159 @@ fn preview_salutation(
             return files;
         }
     }
+}
+
+/// The row of a module renames its file with the folder of its child modules and
+/// the code that names it. One Undo takes all of that back.
+/// The files of a package with a module that has a child.
+const NESTED_MODULES: [(&str, &str); 4] = [
+    (
+        "Cargo.toml",
+        "[package]\nname = \"sample\"\nedition = \"2024\"\n",
+    ),
+    ("src/lib.rs", "mod parser;\n\npub use parser::tree::Node;\n"),
+    ("src/parser.rs", "pub mod tree;\n"),
+    (
+        "src/parser/tree.rs",
+        "pub struct Node;\npub type Same = crate::parser::tree::Node;\n",
+    ),
+];
+
+/// The ids of the highlighted row and of all rows in Projects.
+fn project_rows(platform: &Platform) -> (Option<String>, Vec<String>) {
+    let view = ViewId::literal(retrowork_projects::VIEW_TREE);
+    let Some(ViewContent::Tree(tree)) = platform.view_content(&view) else {
+        panic!("expected Projects tree");
+    };
+    let rows = tree.visible().into_iter().map(|(_, row)| row.id.clone());
+    (tree.selected.clone(), rows.collect())
+}
+
+fn module_row(name: &str) -> String {
+    format!("p1/source-trees/target:sample:lib:sample/mod/{name}:1")
+}
+
+fn module_is_highlighted(platform: &mut Platform, name: &str) {
+    settle(platform, "the module's row is highlighted", |platform| {
+        project_rows(platform).0 == Some(module_row(name))
+    });
+}
+
+/// Opens the package, with the module `parser` as the active document, and gives the
+/// module another name as `ask` does it. Returns the crate root and the module.
+fn rename_module(
+    root: &Path,
+    platform: &mut Platform,
+    name: &str,
+    ask: impl Fn(&mut Platform, DocumentId),
+) -> [DocumentId; 2] {
+    fs::create_dir_all(root.join("src/parser")).unwrap();
+    for (path, text) in NESTED_MODULES {
+        fs::write(root.join(path), text).unwrap();
+    }
+    retrowork_projects::config::ProjectConfig::new("Sample".into(), "cargo".into(), vec![])
+        .create(root)
+        .unwrap();
+    open_project(platform, root);
+    let main = open(platform, &root.join("src/lib.rs"));
+    let module = open(platform, &root.join("src/parser.rs"));
+    ready(platform);
+    assert_eq!(symbols(platform, main), ["parser"]);
+    module_is_highlighted(platform, "parser");
+
+    let is_shown = |platform: &Platform| {
+        let content = platform.view_content(&ViewId::literal(VIEW_ASSIST));
+        matches!(content, Some(ViewContent::EditPreview(_)))
+    };
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !is_shown(platform) {
+        assert!(Instant::now() < deadline, "rust-analyzer stays busy");
+        ask(platform, main);
+        // rust-analyzer cannot tell while it loads the project.
+        settle(platform, "the changes are shown", |platform| {
+            is_shown(platform) || platform.shell().status().contains("is loading")
+        });
+        if let Some(question) = platform.shell_mut().take_confirmation() {
+            platform.answer_confirmation(&question, false);
+        }
+    }
+    assistance_event(platform, PreviewDecision::Apply.into()).unwrap();
+    settle(platform, "the module has its new name", |platform| {
+        platform.shell().status().starts_with("Renamed `parser.rs`")
+    });
+    let [_, code, _, child] = NESTED_MODULES.map(|(_, text)| text.replace("parser", name));
+    assert_eq!(text(platform, main), code);
+    let moved = root.join(format!("src/{name}/tree.rs"));
+    assert_eq!(fs::read_to_string(moved).unwrap(), child);
+    assert!(root.join(format!("src/{name}.rs")).exists());
+    assert!(!root.join("src/parser.rs").exists());
+    [main, module]
+}
+
+#[test]
+fn a_module_is_renamed_in_projects_with_its_children_and_the_code() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let mut platform = platform();
+    let child = |module: &str| format!("{}/tree:1", module_row(module));
+    let is_open = |platform: &Platform, module| project_rows(platform).1.contains(&child(module));
+    let [main, module] = rename_module(&root, &mut platform, "syntax", |platform, main| {
+        platform.activate_document(main);
+        settle(platform, "the target's row is highlighted", |platform| {
+            project_rows(platform).0.as_deref() == Some("p1/target:sample:lib:sample")
+        });
+        let row = module_row("parser");
+        let pick = match is_open(platform, "parser") {
+            true => ViewEvent::TreeSelect(row),
+            false => ViewEvent::TreeToggle(row),
+        };
+        let tree = ViewId::literal(retrowork_projects::VIEW_TREE);
+        platform.view_event(&tree.into(), pick).unwrap();
+        let command = CommandId::literal(retrowork_projects::COMMAND_RENAME_FILE);
+        platform.execute(&command, None).unwrap();
+        let Some(PathRequest::Name(request)) = platform.shell_mut().take_path_request() else {
+            panic!("expected the question for a name");
+        };
+        assert_eq!(request.name, "parser.rs");
+        if request.detail.contains("changes, too") {
+            platform.answer_name(request, "syntax.rs".into());
+        } else {
+            platform.shell_mut().set_status(request.detail);
+        }
+    });
+    let tab = platform.shell().document(module).unwrap();
+    assert_eq!(tab.backing_file(), Some(&*root.join("src/syntax.rs")));
+    module_is_highlighted(&mut platform, "syntax");
+    settle(&mut platform, "the module's row stays open", |platform| {
+        is_open(platform, "syntax")
+    });
+
+    platform
+        .execute(&CommandId::literal(COMMAND_UNDO_EDIT), None)
+        .unwrap();
+    settle(&mut platform, "the module has its old name", |platform| {
+        platform.shell().status().starts_with("Undid")
+    });
+    module_is_highlighted(&mut platform, "parser");
+    assert_eq!(text(&platform, main), NESTED_MODULES[1].1);
+    let is_there = |name: &str| root.join("src").join(name).exists();
+    assert!(is_there("parser.rs") && is_there("parser/tree.rs"));
+    assert!(!is_there("syntax.rs"));
+}
+
+#[test]
+fn a_new_name_for_a_module_in_the_code_moves_its_files() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    rename_module(&root, &mut platform(), "reader", |platform, main| {
+        platform.activate_document(main);
+        let session = platform.shell().document(main).unwrap().provider.session();
+        session.unwrap().set_cursor(TextPoint::new(1, 6));
+        let name = json!({ "name": "reader" });
+        platform
+            .execute(&CommandId::literal(COMMAND_RENAME), Some(&name))
+            .unwrap();
+    });
 }
 
 #[test]

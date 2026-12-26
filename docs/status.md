@@ -84,9 +84,12 @@ to closed files, but the marks of such a file are right when it is opened.
   into the trash of the desktop, their path copied and their folder opened,
   from the context menu or by key. The pointer can carry a row onto a folder,
   which asks first. Open documents follow what is renamed or moved, with
-  unsaved text and undo, and so do the open rows below a folder. A name that
-  cannot be used stays in its field, with the reason. References in code stay
-  as they are. The buttons beside the tabs of the left dock do what is needed
+  unsaved text and undo, and so do the open rows below a folder, breakpoints,
+  closed tabs and the places of Back and Forward. A name that
+  cannot be used stays in its field, with the reason. A Rust module gets another
+  name together with the code that refers to it and the folder of its child
+  modules, also from its own row in Projects. Moved into another folder, it leaves
+  the code as it is. The buttons beside the tabs of the left dock do what is needed
   most, such as finding the file of the editor (Alt+F1) or closing all
   folders.
 - Git > Changes (Ctrl+Alt+G) lists the changed files of each open worktree
@@ -676,7 +679,7 @@ to closed files, but the marks of such a file are right when it is opened.
   Completions show their kind, their type, the letters that match, and the
   documentation of the selected one; a function is inserted with its
   parentheses.
-  Rename Symbol (F2) takes the new name in the Assistance view. Repeat Change
+  Rename Symbol (F2) asks for the new name in a dialog. Repeat Change
   Elsewhere makes a rule from a change at the caret and does the same to all
   code of this form, and Replace Structurally takes a typed rule. Show
   Documentation (Ctrl+Alt+D) and Signature Help (Ctrl+Shift+Space) open the
@@ -1324,8 +1327,9 @@ the transaction. Open sessions are checked again before committing any
 buffer changes. A stale buffer or disk target prevents the whole transaction.
 The error names the failed path and any restoration the filesystem prevented.
 
-Resource operations use regular UTF-8 files and existing parent directories
-inside the server's workspace. The preview shows moves between their original
+Resource operations use regular UTF-8 files inside the server's workspace. A
+folder is moved file by file. Missing folders are made, and those that are empty
+afterwards are removed. The preview shows moves between their original
 and final paths and labels a move followed by deletion as Delete. An open tab
 follows a move. The saved file moves on disk and the session keeps its unsaved
 edits. An open deleted

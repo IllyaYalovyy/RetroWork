@@ -29,7 +29,7 @@ use retrowork_platform::{
 };
 use retrowork_projects::{
     BuildConfiguration, Project, ProjectWorkspace, SourceLink, SourceTreeTarget, SourceTrees,
-    TargetSourceTree, Unit,
+    TargetSourceTree, Unit, module_id,
 };
 
 use reader::{Body, Build, Module, OpenTexts, Reader, Revision};
@@ -444,7 +444,7 @@ fn rows(modules: &[Module], above: &str, tree: &mut TargetSourceTree) -> Vec<Tre
             // Conditions can choose between modules of the same name.
             let count = names.entry(&module.name).or_insert(0);
             *count += 1;
-            let id = format!("{above}/{}:{count}", module.name);
+            let id = module_id(above, &module.name, &count.to_string());
             let (file, point) = module.declared.clone();
             let declaration: SourceLink = Rc::new({
                 let file = file.clone();
@@ -452,6 +452,9 @@ fn rows(modules: &[Module], above: &str, tree: &mut TargetSourceTree) -> Vec<Tre
             });
             let link = if let Body::File(body) = &module.body {
                 tree.files.insert(id.clone(), vec![body.clone()]);
+                if let Some(path) = named_after(&module.name, body) {
+                    tree.names.insert(id.clone(), path.to_owned());
+                }
                 let body = body.clone();
                 Rc::new(move |shell: &mut Shell| retrowork_editor::open_source_file(shell, &body))
             } else {
@@ -474,6 +477,14 @@ fn rows(modules: &[Module], above: &str, tree: &mut TargetSourceTree) -> Vec<Tre
             }
         })
         .collect()
+}
+
+/// The source of the module `name` at `body`, or the folder with its `mod.rs`, if
+/// that has the name of the module. A `path` attribute can lead to another one.
+fn named_after<'a>(name: &str, body: &'a Path) -> Option<&'a Path> {
+    let is_in_folder = body.file_name()? == "mod.rs";
+    let path = if is_in_folder { body.parent()? } else { body };
+    (path.file_stem()? == name).then_some(path)
 }
 
 /// What is special about a module: that it is left out, on what that depends,

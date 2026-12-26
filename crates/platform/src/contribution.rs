@@ -412,6 +412,17 @@ pub trait DocumentObserver {
     /// Receives a changed on-disk baseline after the document adopts it.
     fn document_reloaded(&self, _path: &std::path::Path, _cx: &mut CommandContext<'_>) {}
 
+    /// Receives the old and the new path of a file or folder that has moved, for
+    /// everything that is kept by path. A folder stands for all that is in it.
+    /// Its open documents may still have their old paths.
+    fn files_moved(
+        &self,
+        _source: &std::path::Path,
+        _destination: &std::path::Path,
+        _cx: &mut CommandContext<'_>,
+    ) {
+    }
+
     /// Receives disk paths once a workspace edit commits its writes.
     fn workspace_files_edited(&self, _paths: &[std::path::PathBuf], _cx: &mut CommandContext<'_>) {}
 

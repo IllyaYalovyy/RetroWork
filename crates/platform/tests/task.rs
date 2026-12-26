@@ -326,7 +326,7 @@ fn cancelling_stops_the_whole_process_group() {
     let directory = tempfile::tempdir().unwrap();
     let pid_file = directory.path().join("child.pid");
     let script = format!(
-        "sleep 60 & echo $! > {}; echo started; wait",
+        "echo started; sleep 60 & echo $! > {}; wait",
         pid_file.display()
     );
     let (handle, events) = run(&shell(&script, directory.path()));

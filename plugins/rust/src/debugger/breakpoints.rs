@@ -7,7 +7,7 @@ use std::{
 
 use retrowork_platform::{
     CommandContext, CommandError, DocumentId, GutterClick, GutterMark, GutterShape,
-    document_session::DocumentSession,
+    document_file::moved_path, document_session::DocumentSession,
 };
 use retrowork_projects::ProjectWorkspace;
 
@@ -138,6 +138,19 @@ impl Breakpoints {
         edited
     }
 
+    /// Keeps the breakpoints of files that moved.
+    pub(super) fn moved(&mut self, source: &Path, destination: &Path) {
+        let follow = |file: PathBuf| moved_path(&file, source, destination).unwrap_or(file);
+        for files in self.saved.values_mut() {
+            *files = (std::mem::take(files).into_iter())
+                .map(|(file, lines)| (follow(file), lines))
+                .collect();
+        }
+        for (_, file, _) in self.open.values_mut() {
+            *file = follow(std::mem::take(file));
+        }
+    }
+
     fn record(&mut self, root: PathBuf, file: PathBuf, source: &DocumentSession) {
         let lines: BTreeSet<_> = source
             .gutter_marks()
@@ -213,4 +226,21 @@ pub(super) fn mark(
             retrowork_platform::Tone::Error
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn breakpoints_stay_in_a_file_that_moves() {
+        let root = Path::new("/app");
+        let set = |file: &str| Saved::from([(root.into(), [(root.join(file), [3].into())].into())]);
+        let mut breakpoints = Breakpoints {
+            saved: set("src/parser/tree.rs"),
+            ..Breakpoints::default()
+        };
+        breakpoints.moved(&root.join("src/parser"), &root.join("src/syntax"));
+        assert_eq!(breakpoints.saved, set("src/syntax/tree.rs"));
+    }
 }

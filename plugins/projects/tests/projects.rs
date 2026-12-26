@@ -2106,6 +2106,7 @@ fn renaming_a_dirty_file_in_files_preserves_the_session_after_a_collision() {
         panic!("expected a file rename prompt");
     };
     assert_eq!(request.name, source.file_name().unwrap().to_string_lossy());
+    assert_eq!(request.detail, "References in code stay as they are.");
     assert_eq!(request.args["source"], source.to_str().unwrap());
 
     let rename = |platform: &mut Platform, name| {

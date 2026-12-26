@@ -314,6 +314,16 @@ fn a_closed_file_is_reopened() {
 }
 
 #[test]
+fn a_closed_file_that_moved_is_opened_from_its_new_path() {
+    let mut app = three_files_with_the_middle_one_closed();
+    let (old, new) = (app.path("b.src"), app.path("moved.src"));
+    fs::rename(&old, &new).unwrap();
+    app.platform.shell_mut().files_moved(vec![(old, new)]);
+    app.turn();
+    assert_eq!(app.back(), "moved.src:20");
+}
+
+#[test]
 fn a_file_that_is_gone_is_skipped_with_a_message() {
     let mut app = three_files_with_the_middle_one_closed();
     fs::remove_file(app.path("b.src")).unwrap();

@@ -185,6 +185,7 @@ pub(crate) enum ShellRequest {
         succeeded: bool,
     },
     DocumentsReloaded(BTreeSet<PathBuf>),
+    FilesMoved(Vec<(PathBuf, PathBuf)>),
     WorkspaceFilesEdited(Vec<PathBuf>),
     ConfirmedAction(Option<ModuleId>, ConfirmedAction),
     DocumentEvent {
@@ -788,6 +789,15 @@ impl Shell {
                 .first()
                 .map(PathBuf::as_path)
         })
+    }
+
+    /// Tells everything that is kept by path that files or folders have moved,
+    /// each from its first to its second path.
+    pub fn files_moved(&mut self, moves: Vec<(PathBuf, PathBuf)>) {
+        for (source, destination) in &moves {
+            self.closed.moved(source, destination);
+        }
+        self.requests.push_back(ShellRequest::FilesMoved(moves));
     }
 
     /// Whether a pending Save As or workspace edit holds the file.

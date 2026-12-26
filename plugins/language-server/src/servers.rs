@@ -31,7 +31,7 @@ use lsp_types::{
     notification::{Cancel, DidCloseTextDocument, Initialized, Notification as _},
     request::{
         CallHierarchyIncomingCalls, DocumentDiagnosticRequest, GotoImplementation, Initialize,
-        References, Rename, Request as _, WorkspaceSymbolRequest,
+        References, Rename, Request as _, WillRenameFiles, WorkspaceSymbolRequest,
     },
 };
 use retrowork_platform::{
@@ -461,6 +461,9 @@ impl Server {
                 caps.rename_provider,
                 Some(OneOf::Left(true) | OneOf::Right(_))
             ),
+            WillRenameFiles::METHOD => (caps.workspace.as_ref())
+                .and_then(|workspace| workspace.file_operations.as_ref())
+                .is_some_and(|operations| operations.will_rename.is_some()),
             CodeActionRequest::METHOD => matches!(
                 caps.code_action_provider,
                 Some(
@@ -802,6 +805,11 @@ impl LanguageServers {
             inbox: cx.inbox(),
             state: RefCell::default(),
         }
+    }
+
+    /// Where the background threads of this module post work for the UI thread.
+    pub(crate) fn inbox(&self) -> Inbox {
+        self.inbox.clone()
     }
 
     /// Adds a server for documents that `spec` handles. The registering module
@@ -1559,6 +1567,21 @@ impl LanguageServers {
         let state = self.state.borrow();
         let tracked = state.documents.get(&document)?;
         Some(state.servers.get(tracked.server?)?.root.clone())
+    }
+
+    /// An open document of the server that analyses the file or folder `path`,
+    /// for a request with this method. The file need not be open.
+    pub(crate) fn document_near(&self, path: &Path, method: &str) -> Result<DocumentId, String> {
+        let state = self.state.borrow();
+        let served = (state.documents.iter())
+            .filter_map(|(id, tracked)| Some((*id, &state.servers.get(tracked.server?)?.root)));
+        let (document, _) = served
+            .filter(|(_, root)| path.starts_with(root))
+            .max_by_key(|(_, root)| root.as_os_str().len())
+            .ok_or("no source file of its project is open")?;
+        self.check(document, method)
+            .map_err(|error| error.to_string())?;
+        Ok(document)
     }
 
     /// The ready process currently serving this document, if any.
@@ -3007,6 +3030,10 @@ fn initialize_params(root: &Path, root_uri: Uri, options: Value) -> InitializePa
                     ]),
                     ..WorkspaceEditClientCapabilities::default()
                 }),
+                file_operations: Some(lsp_types::WorkspaceFileOperationsClientCapabilities {
+                    will_rename: Some(true),
+                    ..Default::default()
+                }),
                 ..WorkspaceClientCapabilities::default()
             }),
             general: Some(GeneralClientCapabilities {
@@ -3037,6 +3064,7 @@ fn searches_project(method: &str) -> bool {
         GotoImplementation::METHOD,
         References::METHOD,
         Rename::METHOD,
+        WillRenameFiles::METHOD,
         WorkspaceSymbolRequest::METHOD,
         crate::assist::replace::METHOD,
     ]

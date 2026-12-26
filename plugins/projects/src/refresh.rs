@@ -997,51 +997,69 @@ impl Session {
         changed || facts_changed
     }
 
-    /// Selects what moved, and shows its rows as they were, once a tree read after
-    /// the completed move arrives. In a closed folder, that folder is selected.
-    fn follow_move(&mut self) {
-        let Some(Moving {
-            row,
-            source,
-            destination: Some(destination),
-        }) = (self.moving).take_if(|moving| moving.destination.is_some())
-        else {
-            return;
-        };
+    /// Shows a tree that was read after the last change. The rows of what moved
+    /// stay as they were: selected and open. If a closed folder hides the selected
+    /// one, that folder is selected.
+    pub(super) fn show_tree(&mut self, navigation: navigation::Navigation) {
+        self.navigation.replace(navigation);
         let project = Arc::clone(&self.current.as_ref().expect("open project").project);
-        let new_id = |id: &str| navigation::moved_id(id, &project.root, &source, &destination);
+        for (source, destination) in std::mem::take(&mut self.moved) {
+            let new_id = |id: &str| navigation::moved_id(id, &project.root, &source, &destination);
+            self.collapsed = (std::mem::take(&mut self.collapsed).into_iter())
+                .map(|id| new_id(&id).unwrap_or(id))
+                .collect();
+            let row = self.selected.as_deref().and_then(|row| row.split_once('/'));
+            let Some(id) = row.and_then(|(_, id)| new_id(id)) else {
+                continue;
+            };
+            let is_disk = navigation::is_disk_id(&id);
+            let path = navigation::file_id_path(&id).unwrap_or_default();
+            let local = (path.ancestors())
+                .map(|path| match is_disk {
+                    true => navigation::disk_id(path),
+                    false => navigation::file_id(path),
+                })
+                .find(|id| self.navigation.contains(id));
+            let local = local.as_deref().unwrap_or(PROJECT_NODE);
+            self.selected = Some(format!("p{}/{local}", self.id));
+        }
+    }
+
+    /// Keeps the state of the rows of modules, and of those below them, that get
+    /// other ids.
+    fn follow_modules(&mut self, moved: &[(String, String)]) {
+        let new_id = |id: &str| {
+            moved.iter().find_map(|(old, new)| {
+                let below = id.strip_prefix(old.as_str())?;
+                (below.is_empty() || below.starts_with('/')).then(|| format!("{new}{below}"))
+            })
+        };
         self.collapsed = (std::mem::take(&mut self.collapsed).into_iter())
             .map(|id| new_id(&id).unwrap_or(id))
             .collect();
-        if self.selected.as_ref() != Some(&row) {
-            return;
+        let row = self.selected.as_deref().and_then(|row| row.split_once('/'));
+        if let Some(id) = row.and_then(|(_, id)| new_id(id)) {
+            self.selected = Some(format!("p{}/{id}", self.id));
         }
-        let local = (row.split_once('/'))
-            .and_then(|(_, id)| new_id(id))
-            .and_then(|id| {
-                let is_disk = navigation::is_disk_id(&id);
-                let path = navigation::file_id_path(&id)?.into_owned();
-                (path.ancestors())
-                    .map(|path| match is_disk {
-                        true => navigation::disk_id(path),
-                        false => navigation::file_id(path),
-                    })
-                    .find(|id| self.navigation.contains(id))
-            });
-        self.selected = Some(format!(
-            "p{}/{}",
-            self.id,
-            local.as_deref().unwrap_or(PROJECT_NODE)
-        ));
+    }
+
+    /// Whether a file operation has the file or folder of the selected row now.
+    fn is_selection_busy(&self, shell: &Shell) -> bool {
+        let project = &self.current.as_ref().expect("open project").project;
+        let row = self.selected.as_deref().and_then(|row| row.split_once('/'));
+        let path = row.and_then(|(_, id)| navigation::file_id_path(id));
+        path.is_some_and(|path| {
+            let path = project.root.join(path);
+            path.ancestors().any(|path| shell.file_reserved(path, None))
+        })
     }
 
     pub(super) fn reconcile_selection(&mut self, cx: &mut CommandContext<'_>) {
-        let project = &self.current.as_ref().expect("open project").project;
-        // An in-flight refresh can omit the old name before the editor reports the move.
-        if (self.moving.as_ref()).is_some_and(|moving| self.selected.as_ref() == Some(&moving.row))
-        {
+        // It can be on its way to another path, of which the notice comes later.
+        if self.is_selection_busy(cx.shell) {
             return;
         }
+        let project = &self.current.as_ref().expect("open project").project;
         let exists = match &self.scope {
             Scope::Project => self
                 .selected
@@ -1098,30 +1116,34 @@ impl ProjectWorkspace {
         let _ = self.reload_project(Some(id), cx);
     }
 
-    /// Carries a completed move into the next tree read of the same project.
-    /// Shows what moved in the project `id` at its new path, or `None` if it did
-    /// not move.
-    pub(super) fn finish_move(
+    /// Reads the trees again that had what moved, or have it now. The next ones
+    /// show it as it was shown before.
+    pub(super) fn follow_moved(
         &self,
-        id: u64,
-        destination: Option<&Path>,
+        source: &Path,
+        destination: &Path,
         cx: &mut CommandContext<'_>,
     ) {
-        {
-            let mut state = self.state.borrow_mut();
-            let Some(session) = state.session_mut(id) else {
-                return;
+        let mut state = self.state.borrow_mut();
+        let State { active, others, .. } = &mut *state;
+        let mut changed = Vec::new();
+        for session in std::iter::once(active).chain(others.values_mut()) {
+            let Some(current) = &session.current else {
+                continue;
             };
-            match (destination, &mut session.moving, &session.current) {
-                (Some(destination), Some(moving), Some(current)) => {
-                    let root = &current.project.root;
-                    (session.navigation).moved(root, &moving.source, destination);
-                    moving.destination = Some(destination.to_owned());
-                }
-                _ => session.moving = None,
+            let root = &current.project.root;
+            if source.starts_with(root) || destination.starts_with(root) {
+                session.navigation.moved(root, source, destination);
+                (session.moved).push((source.to_owned(), destination.to_owned()));
+                changed.push(session.id);
             }
+            let modules = self.moved_modules(&current.project, source, destination);
+            session.follow_modules(&modules);
         }
-        self.files_changed(id, cx);
+        drop(state);
+        for id in changed {
+            self.files_changed(id, cx);
+        }
     }
 
     /// Reads the folders of the project `id` again after they were changed
@@ -1513,7 +1535,7 @@ impl ProjectWorkspace {
             let fresh_tree = session.navigation.revision == result.nav_revision;
             let navigation_warning = result.navigation_warning;
             if fresh_tree {
-                session.navigation.replace(result.navigation);
+                session.show_tree(result.navigation);
                 if let Some(error) = &navigation_warning {
                     let report = config::unusable(&previous.root, error);
                     discovery::append_lines(cx.shell, &report, Tone::Warning);
@@ -1545,9 +1567,6 @@ impl ProjectWorkspace {
                     }
                     report_failure(session, reason, cx);
                 }
-            }
-            if fresh_tree {
-                session.follow_move();
             }
             session.reconcile_selection(cx);
             let project = &session.current.as_ref().expect("open project").project;

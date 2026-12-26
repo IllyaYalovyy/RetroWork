@@ -121,9 +121,6 @@ enum Job {
     },
 }
 
-/// Reports an admitted move after its documents and reservations are settled.
-type MoveFinished = Box<dyn FnOnce(Option<&Path>, &mut CommandContext<'_>) + Send>;
-
 /// A move of a file or folder, which holds its paths until the UI has installed
 /// the new baselines of the open documents.
 struct Move {
@@ -134,7 +131,6 @@ struct Move {
     /// Their saved baselines.
     baselines: Vec<DocumentFile>,
     lease: Arc<()>,
-    finished: MoveFinished,
     inbox: Inbox,
 }
 
@@ -146,7 +142,6 @@ impl Move {
             documents,
             baselines,
             lease,
-            finished,
             inbox,
         } = self;
         let result = DocumentFile::rename(&source, &destination, baselines);
@@ -162,13 +157,10 @@ impl Move {
                 cx.shell.finish_resource_change(change, result.is_ok());
             }
             drop(lease);
-            finished(result.as_ref().ok().map(|_| destination.as_path()), cx);
             let renamed = source.parent() == destination.parent();
             match result {
                 Ok(_) => {
-                    if let Some(factory) = cx.services.get::<SourceFactory>() {
-                        factory.history.renamed(&source, &destination);
-                    }
+                    (cx.shell).files_moved(vec![(source.clone(), destination.clone())]);
                     cx.shell
                         .trace_mut()
                         .record("file.renamed", destination.display().to_string());
@@ -243,11 +235,12 @@ fn publish_new_file(destination: PathBuf, cx: &mut CommandContext<'_>) -> Result
         .map_err(|_| CommandError::failed("Source worker is busy; retry New File"))
 }
 
-/// Checks the paths and reserves them before the worker can move anything.
-pub(crate) fn move_source(
+/// Moves a file or folder on the editor worker to a path where nothing is yet.
+/// Open documents among it keep their text and history. Reserves the paths until
+/// that is done.
+pub fn move_source(
     source: &Path,
     destination: &Path,
-    finished: MoveFinished,
     cx: &mut CommandContext<'_>,
 ) -> Result<(), CommandError> {
     for path in [source, destination] {
@@ -256,7 +249,6 @@ pub(crate) fn move_source(
         }
     }
     if destination == source {
-        finished(Some(source), cx);
         return Ok(());
     }
     if destination.starts_with(source) {
@@ -316,7 +308,6 @@ pub(crate) fn move_source(
                 documents: changes.clone(),
                 baselines,
                 lease,
-                finished,
                 inbox: cx.services.inbox(),
             })))
             .map_err(|_| "The source worker is busy; try again".to_owned())

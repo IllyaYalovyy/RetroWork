@@ -69,7 +69,7 @@ use std::{
     time::Duration,
 };
 
-use assist::{Action, Assist, AssistView};
+use assist::{Action, AssistView};
 use files::FileWorker;
 use navigation::{LocationsView, Query};
 use retrowork_editor::found::FoundLists;
@@ -82,6 +82,7 @@ use retrowork_platform::{
 use semver::Version;
 use serde_json::Value;
 
+pub use assist::Assist;
 pub use formatting::{COMMAND_FORMAT_DOCUMENT, COMMAND_FORMAT_SELECTION};
 pub use navigation::{MAX_RESULTS, Navigation};
 pub use servers::WorkspaceAnalysis;

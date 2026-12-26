@@ -60,6 +60,7 @@ mod module_tests;
 mod navigation;
 mod packages;
 mod problems;
+mod references;
 mod refresh;
 mod registry;
 mod session;
@@ -76,9 +77,10 @@ pub use dependencies::DependencyPackage;
 pub use files::{COMMAND_NEW_FILE, COMMAND_SELECT_OPENED};
 pub use health::ProjectIssue;
 pub use languages::{Language, ReadSource};
+pub use references::{References, RenameAlone};
 pub use registry::ProjectRegistry;
 pub use session::MAX_RECENT_PROJECTS;
-pub use source_trees::{SourceLink, SourceTreeTarget, SourceTrees, TargetSourceTree};
+pub use source_trees::{SourceLink, SourceTreeTarget, SourceTrees, TargetSourceTree, module_id};
 pub use terminal::{ShellPlace, TerminalProgram};
 pub use verification::{CargoOutput, VerificationOutcome, VerificationRun};
 use views::{OutputView, TreeView};
@@ -259,15 +261,6 @@ impl Drop for Discovery {
     }
 }
 
-/// A file or folder that gets another path, until a fresh tree shows it there.
-struct Moving {
-    /// Its row before.
-    row: String,
-    source: PathBuf,
-    /// Where it is, once it has moved.
-    destination: Option<PathBuf>,
-}
-
 /// Selection and task results owned by one open project.
 struct Session {
     navigation: navigation::Navigation,
@@ -278,7 +271,9 @@ struct Session {
     collapsed: BTreeSet<String>,
     dependency_page: Option<packages::Page>,
     selected: Option<String>,
-    moving: Option<Moving>,
+    /// The files and folders that moved since the tree was read, by their old and
+    /// new paths.
+    moved: Vec<(PathBuf, PathBuf)>,
     scope: Scope,
     task: Option<RunningTask>,
     /// How the last task ended.
@@ -407,7 +402,7 @@ impl Default for Session {
             collapsed: BTreeSet::new(),
             dependency_page: None,
             selected: None,
-            moving: None,
+            moved: Vec::new(),
             scope: Scope::Project,
             task: None,
             last: None,
@@ -477,6 +472,7 @@ pub struct ProjectWorkspace {
     health: retrowork_platform::Registry<health::IssueProvider>,
     source_trees: retrowork_platform::Registry<SourceTrees>,
     languages: retrowork_platform::Registry<Language>,
+    references: retrowork_platform::Registry<Rc<dyn References>>,
     coverage_editor: RefCell<coverage::Editor>,
 }
 
@@ -522,6 +518,7 @@ impl ProjectWorkspace {
             health: retrowork_platform::Registry::new(ModuleId::literal(MODULE_ID)),
             source_trees: retrowork_platform::Registry::new(ModuleId::literal(MODULE_ID)),
             languages: retrowork_platform::Registry::new(ModuleId::literal(MODULE_ID)),
+            references: retrowork_platform::Registry::new(ModuleId::literal(MODULE_ID)),
             state: RefCell::new(State {
                 last_launch: None,
                 active: Session::default(),

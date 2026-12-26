@@ -20,6 +20,7 @@ use retrowork_platform::{
     CommandError, CommandId, DocumentId, DocumentObserver, FocusTarget, MenuId, RowKind, RowMark,
     Shell, TextPoint, Tone, TreeNode, ViewEvent,
     changes::{MovedRows, Staged},
+    document_file::moved_path,
 };
 use ropey::{LineType, Rope};
 
@@ -378,6 +379,8 @@ impl Line {
 
 /// A file of a list.
 struct Listed {
+    /// The id of its row, which stays when the file moves.
+    id: String,
     path: PathBuf,
     name: String,
     group: String,
@@ -391,7 +394,13 @@ struct Listed {
 
 impl Listed {
     fn new(file: FoundFile) -> Self {
+        let id = if file.group.is_empty() {
+            file.name.clone()
+        } else {
+            format!("{}/{}", file.group, file.name)
+        };
         Self {
+            id,
             path: file.path,
             name: file.name,
             group: file.group,
@@ -402,12 +411,19 @@ impl Listed {
         }
     }
 
-    fn id(&self) -> String {
-        if self.group.is_empty() {
-            self.name.clone()
-        } else {
-            format!("{}/{}", self.group, self.name)
+    /// Goes along with a file or folder that moved.
+    fn moved(&mut self, source: &Path, destination: &Path) {
+        let Some(path) = moved_path(&self.path, source, destination) else {
+            return;
+        };
+        // The listed name leads there from a folder, such as that of the project.
+        let depth = Path::new(&self.name).components().count();
+        let folder = (self.path.ancestors().nth(depth))
+            .filter(|folder| folder.join(&self.name) == self.path);
+        if let Some(name) = folder.and_then(|folder| path.strip_prefix(folder).ok()) {
+            self.name = name.display().to_string();
         }
+        self.path = path;
     }
 
     /// Where the line at `index` is.
@@ -469,7 +485,7 @@ impl State {
 
     fn id_of(&self, file: usize, line: usize) -> String {
         let file = &self.files[file];
-        line_id(&file.id(), &file.lines[line])
+        line_id(&file.id, &file.lines[line])
     }
 
     /// Every line by the positions of its file and in it.
@@ -570,7 +586,7 @@ impl State {
 
     /// The row of a file with the rows of its lines.
     fn file_row(&self, file: &Listed) -> TreeNode {
-        let id = file.id();
+        let id = file.id.clone();
         let lines: Vec<_> = (file.lines.iter())
             .map(|line| {
                 let id = line_id(&id, line);
@@ -635,7 +651,7 @@ impl State {
         let places: Vec<_> = self.places().filter(is_there).collect();
         let selected = self.selected.as_ref().and_then(|id| {
             let file = || {
-                let file = self.files.iter().position(|file| file.id() == *id)?;
+                let file = self.files.iter().position(|file| file.id == *id)?;
                 // Between the lines of the file before and its first one.
                 Some((file, 0, true))
             };
@@ -674,9 +690,10 @@ impl FoundList {
         state.waiting = None;
         state.followed.clear();
         state.follow(shell);
-        let selected = state.selected.take().filter(|id| {
-            state.find(id).is_some() || state.files.iter().any(|file| file.id() == *id)
-        });
+        let selected = state
+            .selected
+            .take()
+            .filter(|id| state.find(id).is_some() || state.files.iter().any(|file| file.id == *id));
         state.selected = selected;
         if !state.files.is_empty() {
             *self.lists.latest.borrow_mut() = Rc::downgrade(&self.state);
@@ -740,9 +757,8 @@ impl FoundList {
         let unchecked = state.unchecked.take().unwrap_or_default();
         state.files.retain(|file| is_replaced(&file.path));
         for file in &mut state.files {
-            let id = file.id();
             file.lines
-                .retain(|line| !unchecked.contains(&line_id(&id, line)));
+                .retain(|line| !unchecked.contains(&line_id(&file.id, line)));
             for line in &mut file.lines {
                 line.now = FoundLine {
                     row: line.now.row,
@@ -881,7 +897,10 @@ impl FoundLists {
         state.follow(shell);
         let place = state.neighbour(forward);
         let (file, line) = place.ok_or_else(|| CommandError::failed(NO_RESULTS))?;
-        let (id, group) = (state.files[file].id(), state.files[file].group.clone());
+        let (id, group) = (
+            state.files[file].id.clone(),
+            state.files[file].group.clone(),
+        );
         state
             .closed
             .retain(|closed| *closed != id && *closed != group);
@@ -915,6 +934,16 @@ impl DocumentObserver for FoundLists {
             update(&list, cx.shell);
         }
         update(&self.jump, cx.shell);
+    }
+
+    fn files_moved(&self, source: &Path, destination: &Path, _: &mut CommandContext<'_>) {
+        let lists = self.lists.borrow();
+        for list in lists.iter().filter_map(Weak::upgrade) {
+            let mut state = list.borrow_mut();
+            for file in &mut state.files {
+                file.moved(source, destination);
+            }
+        }
     }
 }
 
@@ -1049,6 +1078,26 @@ mod tests {
         );
         let back = through(&[TEXT, &deleted, &more, &format!("\n{TEXT}")], "greet()");
         assert_eq!(back[1], (5, "greet();".into(), Fate::Kept));
+    }
+
+    #[test]
+    fn a_listed_file_keeps_its_row_when_it_moves() {
+        let mut file = Listed::new(FoundFile {
+            path: "/home/app/src/parser/tree.rs".into(),
+            name: "src/parser/tree.rs".into(),
+            group: "app".into(),
+            kind: RowKind::File,
+            lines: Vec::new(),
+            seen: None,
+            workspace: None,
+        });
+        file.moved(
+            "/home/app/src/parser".as_ref(),
+            "/home/app/src/syntax".as_ref(),
+        );
+        assert_eq!(file.id, "app/src/parser/tree.rs");
+        assert_eq!(file.name, "src/syntax/tree.rs");
+        assert_eq!(file.path, Path::new("/home/app/src/syntax/tree.rs"));
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! Durable rollback for workspace edits with disk changes.
 
 use std::{
+    collections::BTreeSet,
     fs::{self, File},
     io,
     path::{Path, PathBuf},
@@ -116,6 +117,9 @@ struct Progress {
     drafts_kept: bool,
     steps: Vec<Step>,
     staging: Vec<StageDirectory>,
+    /// Folders to remove in the end if they are empty then.
+    #[serde(default)]
+    folders: BTreeSet<PathBuf>,
 }
 
 /// Holds the journal lock from preparation until publication or rollback ends.
@@ -231,6 +235,7 @@ impl Journal {
             drafts_kept: false,
             steps: Vec::new(),
             staging: Vec::new(),
+            folders: BTreeSet::new(),
         };
         progress_store.save(&progress)?;
         owned.store.save(&manifest)?;
@@ -241,6 +246,16 @@ impl Journal {
             progress_store,
             progress,
         })
+    }
+
+    /// Notes the folders that the edit may empty. The staging directories in
+    /// them have to go first.
+    pub fn empties(&mut self, folders: &BTreeSet<PathBuf>) -> io::Result<()> {
+        if folders.is_empty() {
+            return Ok(());
+        }
+        self.progress.folders.clone_from(folders);
+        self.progress_store.save(&self.progress).map(drop)
     }
 
     /// Registers a private location before writing any backup or output.
@@ -301,6 +316,7 @@ impl Journal {
                 directory.clean()?;
             }
         }
+        remove_empty(&self.progress.folders);
         Ok(())
     }
 
@@ -393,6 +409,14 @@ impl Journal {
         }
         self.clean_staging(&[])?;
         retire_directory(self.directory())
+    }
+}
+
+/// Removes the folders that have nothing in them, the inner ones first. It does
+/// not matter to anything when one stays.
+pub(crate) fn remove_empty(folders: &BTreeSet<PathBuf>) {
+    for folder in folders.iter().rev() {
+        let _ = fs::remove_dir(folder);
     }
 }
 
@@ -1015,6 +1039,7 @@ mod tests {
                 drafts_kept: false,
                 steps: Vec::new(),
                 staging: Vec::new(),
+                folders: BTreeSet::new(),
             })
             .unwrap();
         assert!(edit.recover().is_empty());
@@ -1114,6 +1139,22 @@ mod tests {
             fs::read_to_string(created).unwrap(),
             "created after recovery"
         );
+    }
+
+    #[test]
+    fn recovery_removes_the_folders_that_it_empties() {
+        let edit = Edit::new(&["made/deep/file"]);
+        let path = &edit.paths[0];
+        let root = &edit.location.directory;
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut journal = edit.journal(Vec::new());
+        let folders = ["made", "made/deep"].map(|name| root.join(name));
+        journal.empties(&folders.into()).unwrap();
+        replace(&mut journal, path, "new file");
+        drop(journal);
+
+        assert_eq!(edit.recover().len(), 1);
+        assert!(!root.join("made").exists());
     }
 
     #[test]

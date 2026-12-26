@@ -188,8 +188,7 @@ fn request_rename(ui: &mut Ui<'_>, by_keyboard: bool, name: &str) -> Outcome {
         by_keyboard,
         |snapshot| snapshot.find(EDIT_APPLY).is_some(),
         |ui| {
-            ui.expect_focused(ASSISTANCE_INPUT)?;
-            ui.press("ctrl-a")?;
+            ui.expect_focused("dialog.rename-symbol.name")?;
             ui.type_text(name)?;
             ui.press("enter")
         },
@@ -220,9 +219,6 @@ pub const ASSISTANCE_TAB: &str = "dock.bottom.tab.language-server.assist";
 
 /// Prefix of the lines of the Assistance view.
 const ASSISTANCE_LINE: &str = "view.language-server.assist.node.";
-
-/// Element id of the Assistance view's input field, which takes a new name.
-const ASSISTANCE_INPUT: &str = "view.language-server.assist.input";
 
 /// Places the caret on the workspace function whose documentation is requested.
 pub fn prepare_rust_assistance(ui: &mut Ui<'_>) -> Outcome {
@@ -334,9 +330,7 @@ fn assist_until_then(
         let snapshot = ui.allowing(RUST_ANALYZER_PATIENCE, |ui| {
             ui.wait_for("an answer from rust-analyzer", |snapshot| {
                 let status = snapshot.text("status.message").unwrap_or_default();
-                !status.contains("asking about")
-                    && !status.contains("enter the new name")
-                    && !status.contains("reading the workspace")
+                !status.contains("asking about") && !status.contains("reading the workspace")
             })
         })?;
         if answered(&snapshot) {
@@ -400,8 +394,8 @@ pub(super) fn row_where(
 /// Asks rust-analyzer with `ask` until `answered` holds. While it is still
 /// loading the workspace it may find nothing, find too little or refuse, so
 /// each answer that falls short is followed by the question again, until
-/// rust-analyzer has had its full patience. A question still waiting, or a
-/// rename still waiting for its name, is not an answer.
+/// rust-analyzer has had its full patience. A question still waiting is not an
+/// answer.
 pub(super) fn until_answered(
     ui: &mut Ui<'_>,
     ask: impl Fn(&mut Ui<'_>) -> Outcome,
@@ -415,7 +409,6 @@ pub(super) fn until_answered(
                 answered(snapshot)
                     || snapshot.text("status.message").is_some_and(|status| {
                         !status.contains("asking about")
-                            && !status.contains("enter the new name")
                             && !status.contains("reading the workspace")
                     })
             })

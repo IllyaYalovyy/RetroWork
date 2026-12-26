@@ -16,7 +16,7 @@ use std::{
 
 use retrowork_editor::{DOCUMENT_SOURCE, EditorModule};
 use retrowork_language_server::{
-    COMMAND_CALL_HIERARCHY, COMMAND_CODE_ACTIONS, COMMAND_COMPLETE, COMMAND_DECLARATION,
+    Assist, COMMAND_CALL_HIERARCHY, COMMAND_CODE_ACTIONS, COMMAND_COMPLETE, COMMAND_DECLARATION,
     COMMAND_DEFINITION, COMMAND_DOCUMENTATION, COMMAND_IMPLEMENTATIONS, COMMAND_PIN_DOCUMENTATION,
     COMMAND_REFERENCES, COMMAND_RENAME, COMMAND_REPLACE, COMMAND_RESTART, COMMAND_RESTART_SERVER,
     COMMAND_REVIEW_USES, COMMAND_SIGNATURE, COMMAND_SYMBOLS, COMMAND_TYPE_DEFINITION,
@@ -29,9 +29,9 @@ use retrowork_platform::workspace_edit::PreviewDecision;
 use retrowork_platform::{
     ActivationContext, ActivationError, ChooserModel, CommandContext, CommandError, CommandId,
     Dependency, DesktopRequest, DocumentFactory, DocumentId, DocumentKind, FocusTarget, MenuId,
-    Module, ModuleManifest, NameKind, OpenedDocument, Platform, RowKind, Severity, Shell,
-    SourceChoiceEvent, StatusProgress, TableModel, TextPoint, TreeModel, ViewContent, ViewEvent,
-    ViewId, ViewLocation, ViewProvider, ViewTarget,
+    Module, ModuleManifest, NameKind, OpenedDocument, PathRequest, Platform, RowKind, Severity,
+    Shell, SourceChoiceEvent, StatusProgress, TableModel, TextPoint, TreeModel, ViewContent,
+    ViewEvent, ViewId, ViewLocation, ViewProvider, ViewTarget, counted,
     document_session::{
         Diagnostic, DiagnosticDetails, DocumentSession, Fix, FixPart, RelatedInformation,
         SourceEdit, SourceEvent,
@@ -114,6 +114,21 @@ impl Module for FakeAdapter {
                 Ok(())
             })?;
         }
+        let assist: Rc<Assist> = cx.require_service()?;
+        cx.command(
+            CommandId::literal(RENAME_FILES),
+            "Rename files",
+            move |cx| {
+                let path = |name| Ok::<_, CommandError>(PathBuf::from(cx.string_arg(name)?));
+                let moves = vec![(path("from")?, path("to")?)];
+                (assist.can_rename_file(&moves[0].0)).map_err(CommandError::failed)?;
+                let alone = |cx: &mut CommandContext<'_>| {
+                    cx.shell.set_status("Renamed without the code");
+                    Ok(())
+                };
+                assist.rename_files(moves, alone, cx)
+            },
+        )?;
         let refreshed = Rc::clone(&servers);
         cx.command(CommandId::literal(REFRESH), "Refresh", move |cx| {
             let root = PathBuf::from(cx.string_arg("root")?);
@@ -131,6 +146,8 @@ impl Module for FakeAdapter {
 const RECONFIGURE: &str = "test.reconfigure";
 /// Says that the workspace in a folder changed.
 const REFRESH: &str = "test.refresh";
+/// Renames a file or folder with the code that refers to it.
+const RENAME_FILES: &str = "test.rename-files";
 const SET_PROJECT: &str = "test.set-project";
 
 fn fake_workspace_root(
@@ -4417,10 +4434,18 @@ impl Pair {
         answering(&self.project, &json!({ "textDocument/rename": edit }));
     }
 
-    /// Runs Rename Symbol and submits `name` in the Assistance view.
+    /// Renames the symbol at the caret.
     fn rename(&mut self, name: &str) -> Result<(), String> {
-        run(&mut self.platform, COMMAND_RENAME)?;
-        assist_event(&mut self.platform, ViewEvent::InputSubmitted(name.into()))
+        rename(&mut self.platform, name)
+    }
+
+    /// Renames `main.fake` or another file of the project with its references.
+    fn rename_file(&mut self, from: &str, to: &str) {
+        let [from, to] = [from, to].map(|name| self.project.file(name));
+        let args = json!({ "from": from, "to": to });
+        (self.platform)
+            .execute(&CommandId::literal(RENAME_FILES), Some(&args))
+            .unwrap();
     }
 
     /// Waits until the status starts with `status`.
@@ -4438,6 +4463,14 @@ impl Pair {
     }
 }
 
+/// Runs Rename Symbol the way its dialog does, with the new name.
+fn rename(platform: &mut Platform, name: &str) -> Result<(), String> {
+    let args = json!({ "name": name });
+    platform
+        .execute(&CommandId::literal(COMMAND_RENAME), Some(&args))
+        .map_err(|error| error.to_string())
+}
+
 fn replace_at(start: u32, end: u32, text: &str) -> Value {
     json!({ "range": range_in_line(start, end), "newText": text })
 }
@@ -4446,15 +4479,17 @@ fn replace_at(start: u32, end: u32, text: &str) -> Value {
 fn a_rename_asks_for_a_name_then_changes_every_file_and_is_undone_together() {
     let mut pair = Pair::new(&[]);
     run(&mut pair.platform, COMMAND_RENAME).unwrap();
-    assert_eq!(
-        assistance(&pair.platform),
-        ["Rename `greet`: type the new name and press Enter"]
-    );
-    assert_eq!(project_requests(&pair.project, "textDocument/rename"), 0);
-    // A blank or spaced name is refused before anything is asked.
+    let asked = |pair: &mut Pair| match pair.platform.shell_mut().take_path_request() {
+        Some(PathRequest::Name(request)) => request,
+        other => panic!("expected the question for a name, got {other:?}"),
+    };
+    let mut request = asked(&mut pair);
+    assert_eq!((&*request.title, &*request.name), ("Rename greet", "greet"));
+    // A blank or spaced name comes back before the server is asked.
     for name in ["", "two words"] {
-        let error = assist_event(&mut pair.platform, ViewEvent::InputSubmitted(name.into()));
-        assert!(error.unwrap_err().contains("one word"));
+        pair.platform.answer_name(request, name.into());
+        request = asked(&mut pair);
+        assert!(request.problem.as_ref().unwrap().contains("one word"));
     }
     assert_eq!(project_requests(&pair.project, "textDocument/rename"), 0);
 
@@ -4463,11 +4498,7 @@ fn a_rename_asks_for_a_name_then_changes_every_file_and_is_undone_together() {
         pair.file_edit("main.fake", json!(1),
             json!([replace_at(0, 5, "hello"), replace_at(9, 14, "hello")])),
     ]}));
-    assist_event(
-        &mut pair.platform,
-        ViewEvent::InputSubmitted("hello".into()),
-    )
-    .unwrap();
+    pair.platform.answer_name(request, "hello".into());
     pair.wait_for_status("Rename Symbol: asking");
     pair.wait_for_status("Review changes to ");
     assist_event(&mut pair.platform, PreviewDecision::Apply.into()).unwrap();
@@ -4490,6 +4521,68 @@ fn a_rename_asks_for_a_name_then_changes_every_file_and_is_undone_together() {
     assert_eq!(pair.texts(), ["greet(); greet();", "fn greet() {}"]);
     assert!(run(&mut pair.platform, COMMAND_UNDO_EDIT).is_err());
     assert!(!session(&pair.platform, pair.main).unwrap().status().dirty);
+}
+
+/// The code and the files change in one step, which one Undo takes back. The
+/// server only knows about the code.
+#[test]
+fn files_are_renamed_together_with_the_code_that_refers_to_them() {
+    let mut pair = Pair::new(&[]);
+    let closed = "greet";
+    fs::create_dir(pair.project.file("greet")).unwrap();
+    fs::write(pair.project.file("greet/deep.fake"), closed).unwrap();
+    // Without a reference there is nothing to ask the user.
+    pair.rename_file("closed.fake", "open.fake");
+    pair.wait_for_status("Renamed without the code");
+    assert_eq!(
+        pair.project.received_of("workspace/willRenameFiles")[0]["params"],
+        json!({ "files": [{
+            "oldUri": pair.project.uri("closed.fake"),
+            "newUri": pair.project.uri("open.fake"),
+        }] })
+    );
+
+    // The edit names the files as they are called before the renames.
+    let edit = json!({ "changes": {
+        pair.project.uri("main.fake"): [replace_at(0, 5, "hello")],
+        pair.project.uri("greet/deep.fake"): [replace_at(0, 5, "hello")],
+    }});
+    answering(&pair.project, &json!({ "workspace/willRenameFiles": edit }));
+    pair.rename_file("greet", "hello/far");
+    pair.wait_for_status("Review changes to ");
+    let shown = edit_preview(&pair.platform);
+    assert!(
+        shown
+            .iter()
+            .any(|file| file.path == pair.project.file("main.fake"))
+    );
+    assert_eq!(pair.text(pair.main), "greet(); greet();");
+    assist_event(&mut pair.platform, PreviewDecision::Apply.into()).unwrap();
+    pair.wait_for_status("Renamed `greet` and changed what refers to it in 2 files");
+    let [old, new] = ["greet", "hello"].map(|name| pair.project.file(name));
+    assert_eq!(pair.text(pair.main), "hello(); greet();");
+    assert_eq!(
+        fs::read_to_string(new.join("far/deep.fake")).unwrap(),
+        "hello"
+    );
+    run(&mut pair.platform, COMMAND_UNDO_EDIT).unwrap();
+    pair.wait_for_status("Undid the language edit");
+    assert_eq!(pair.text(pair.main), "greet(); greet();");
+    assert_eq!(fs::read_to_string(old.join("deep.fake")).unwrap(), closed);
+
+    // If the code cannot change, the user decides about the file.
+    let wrong =
+        json!({ "changes": { pair.project.uri("main.fake"): [replace_at(9, 5, "hello")] } });
+    answering(
+        &pair.project,
+        &json!({ "workspace/willRenameFiles": wrong }),
+    );
+    pair.rename_file("closed.fake", "open.fake");
+    pair.wait_for_status("Rename File: the edit of main.fake is invalid");
+    let question = pair.platform.shell_mut().take_confirmation().unwrap();
+    assert_eq!(question.question().title, "Rename without changing code?");
+    pair.platform.answer_confirmation(&question, true);
+    assert_eq!(pair.platform.shell().status(), "Renamed without the code");
 }
 
 fn project_requests(project: &Project, method: &str) -> usize {
@@ -4859,10 +4952,7 @@ fn listed_actions_cannot_interrupt_disk_undo_and_a_failed_undo_can_retry() {
         pause.recv_timeout(Duration::from_secs(10)).unwrap();
         for result in [
             pick_code_action(&mut pair.platform, 0),
-            assist_event(
-                &mut pair.platform,
-                ViewEvent::InputSubmitted("later".into()),
-            ),
+            pair.rename("later"),
         ] {
             let error = result.unwrap_err();
             assert!(
@@ -4952,23 +5042,22 @@ fn an_action_creates_moves_and_deletes_closed_files_and_undo_restores_them() {
     run_until(&mut pair.platform, COMMAND_CODE_ACTIONS, "1 code action");
     pick_code_action(&mut pair.platform, 0).unwrap();
     main.set_cursor(last);
-    pair.wait_for_status("Review changes to 4 files");
+    pair.wait_for_status("Review changes to 3 files");
     let actions = pair.project.received_of("textDocument/codeAction");
     assert_eq!(actions.len(), 2);
     assert_eq!(actions[0]["params"]["range"], range_in_line(0, 8));
     assert_eq!(actions[1]["params"]["range"], actions[0]["params"]["range"]);
     let files = edit_preview(&pair.platform);
-    assert_eq!(files.len(), 4);
+    assert_eq!(files.len(), 3);
     assert!(
         files
             .iter()
             .any(|file| file.label.as_deref() == Some("Delete"))
     );
-    assert!(files.iter().any(|file| {
-        file.label
-            .as_deref()
-            .is_some_and(|label| label.starts_with("Rename from"))
-    }));
+    assert!(
+        (files.iter())
+            .any(|file| file.path == moved && file.moved_from.as_deref() == Some(&*source))
+    );
     assert!(
         files
             .iter()
@@ -5144,7 +5233,7 @@ fn open_resource_operations_keep_dirty_text_and_undo_the_session_moves() {
         fs::remove_file(&moved).unwrap();
 
         offer(&mut pair).unwrap();
-        pair.wait_for_status("Review changes to 3 files");
+        pair.wait_for_status("Review changes to 2 files");
         let files = edit_preview(&pair.platform);
         assert!(
             files
@@ -5162,7 +5251,7 @@ fn open_resource_operations_keep_dirty_text_and_undo_the_session_moves() {
         assert_eq!(fs::read_to_string(&deleted).unwrap(), main_original);
 
         offer(&mut pair).unwrap();
-        pair.wait_for_status("Review changes to 3 files");
+        pair.wait_for_status("Review changes to 2 files");
         assist_event(&mut pair.platform, PreviewDecision::Apply.into()).unwrap();
         pair.wait_for_status("Applied");
         let shell = pair.platform.shell();
@@ -5227,7 +5316,7 @@ fn open_resource_operations_keep_dirty_text_and_undo_the_session_moves() {
         assert_eq!(pair.text(pair.main), main_live);
 
         offer(&mut pair).unwrap();
-        pair.wait_for_status("Review changes to 3 files");
+        pair.wait_for_status("Review changes to 2 files");
         assist_event(&mut pair.platform, PreviewDecision::Apply.into()).unwrap();
         pair.wait_for_status("Applied");
         edit(&mut pair.platform, pair.lib, "newer text");
@@ -5265,30 +5354,21 @@ fn closed_resource_preview_describes_the_final_disposition() {
         let confirm = |pair: &mut Pair, decision: PreviewDecision| {
             run_until(&mut pair.platform, COMMAND_CODE_ACTIONS, "1 code action");
             pick_code_action(&mut pair.platform, 0).unwrap();
-            let status = if delete {
-                "Review changes to 1 file"
-            } else {
-                "Review changes to 2 files"
-            };
-            pair.wait_for_status(status);
+            pair.wait_for_status("Review changes to 1 file");
             let preview = edit_preview(&pair.platform);
-            let source_row = preview.iter().find(|row| row.path == source).unwrap();
-            let label = if delete {
-                "Delete"
-            } else {
-                "Rename to destination.fake"
+            let [file] = &preview[..] else {
+                panic!("{preview:?}")
             };
-            assert_eq!(source_row.label.as_deref(), Some(label));
-            assert_eq!(source_row.before.as_deref(), Some(original));
-            assert!(source_row.after.is_none());
-            assert!(preview.iter().all(|row| row.path != middle));
+            assert_eq!(file.before.as_deref(), Some(original));
             if delete {
-                assert_eq!(preview.len(), 1);
+                assert_eq!((&file.path, &file.moved_from), (&source, &None));
+                assert_eq!(file.label.as_deref(), Some("Delete"));
+                assert_eq!(file.after, None);
             } else {
-                assert_eq!(preview.len(), 2);
-                let target = preview.iter().find(|row| row.path == destination).unwrap();
-                assert_eq!(target.label.as_deref(), Some("Rename from closed.fake"));
-                assert_eq!(target.after.as_deref(), Some(original));
+                let moved = (&file.path, &file.moved_from);
+                assert_eq!(moved, (&destination, &Some(source.clone())));
+                assert_eq!(file.label, None);
+                assert_eq!(file.after.as_deref(), Some(original));
             }
             assert_eq!(fs::read_to_string(&source).unwrap(), original);
             assert!(!middle.exists() && !destination.exists());
@@ -5348,14 +5428,12 @@ fn chained_moves_keep_the_open_session_at_the_final_destination() {
         );
         run_until(&mut pair.platform, COMMAND_CODE_ACTIONS, "1 code action");
         pick_code_action(&mut pair.platform, 0).unwrap();
-        let count = if recreate_middle { 3 } else { 2 };
-        pair.wait_for_status(&format!("Review changes to {count} files"));
+        let count = 1 + usize::from(recreate_middle);
+        pair.wait_for_status(&format!("Review changes to {}", counted(count, "file")));
         let files = edit_preview(&pair.platform);
         assert_eq!(files.len(), count);
-        assert!(files.iter().any(|file| file.path == source
-            && file.label.as_deref() == Some("Rename to destination.fake")));
         assert!(files.iter().any(|file| file.path == destination
-            && file.label.as_deref() == Some("Rename from lib.fake")
+            && file.moved_from.as_deref() == Some(&*source)
             && file.after.as_deref() == Some(draft)));
         assert_eq!(fs::read_to_string(&source).unwrap(), saved);
         assert!(!middle.exists() && !destination.exists());
@@ -6025,8 +6103,7 @@ fn files_of_another_server_change_only_while_they_have_no_unsaved_edits() {
 
     // The other server reads its files from disk, which a clean document
     // still matches: the rename reaches it.
-    run(&mut platform, COMMAND_RENAME).unwrap();
-    assist_event(&mut platform, ViewEvent::InputSubmitted("hello".into())).unwrap();
+    rename(&mut platform, "hello").unwrap();
     settle(&mut platform, "the rename", |platform| {
         platform.shell().status().starts_with("Review changes to ")
     });
@@ -6039,8 +6116,7 @@ fn files_of_another_server_change_only_while_they_have_no_unsaved_edits() {
     // With edits it has not been sent, the server's answer cannot fit.
     edit(&mut platform, other, "typed");
     platform.activate_document(main);
-    run(&mut platform, COMMAND_RENAME).unwrap();
-    assist_event(&mut platform, ViewEvent::InputSubmitted("hello".into())).unwrap();
+    rename(&mut platform, "hello").unwrap();
     settle(&mut platform, "the refusal", |platform| {
         platform
             .shell()

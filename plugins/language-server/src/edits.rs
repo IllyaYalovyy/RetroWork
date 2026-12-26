@@ -69,6 +69,8 @@ pub(crate) enum Operation {
     Create(PathBuf),
     Rename(PathBuf, PathBuf),
     Delete(PathBuf),
+    /// Says that a folder gets another path. Its files are renamed one by one.
+    RenameFolder(PathBuf, PathBuf),
 }
 
 impl Operation {
@@ -77,6 +79,7 @@ impl Operation {
             Self::Edit(file) => [Some(&file.path), None],
             Self::Create(path) | Self::Delete(path) => [Some(path), None],
             Self::Rename(from, to) => [Some(from), Some(to)],
+            Self::RenameFolder(..) => [None, None],
         }
     }
 }
@@ -201,11 +204,11 @@ impl DiskSnapshot {
         let matches = if let Some((file, image)) = target.closed() {
             self.matches_file(path, file, image.text())
         } else {
+            // The file is created together with its folder if that is missing.
+            let folder = path.ancestors().skip(1).find(|folder| folder.exists());
             self.complete
                 && !self.files.contains_key(path)
-                && path
-                    .parent()
-                    .is_some_and(|parent| self.directories.contains(parent))
+                && folder.is_some_and(|folder| self.directories.contains(folder))
         };
         if path.starts_with(&self.root) && !self.root.as_os_str().is_empty() && matches {
             Ok(())
@@ -248,20 +251,27 @@ pub(crate) fn files(edit: WorkspaceEdit) -> Result<Vec<Operation>, EditError> {
     };
     match edit.document_changes {
         Some(DocumentChanges::Edits(edits)) => edits.into_iter().map(document_edit).collect(),
-        Some(DocumentChanges::Operations(operations)) => operations
-            .into_iter()
-            .map(|operation| match operation {
-                DocumentChangeOperation::Edit(edit) => document_edit(edit),
-                DocumentChangeOperation::Op(op) => match op {
-                    ResourceOp::Create(create) => Ok(Operation::Create(path(create.uri)?)),
-                    ResourceOp::Rename(rename) => Ok(Operation::Rename(
-                        path(rename.old_uri)?,
-                        path(rename.new_uri)?,
-                    )),
-                    ResourceOp::Delete(delete) => Ok(Operation::Delete(path(delete.uri)?)),
-                },
-            })
-            .collect(),
+        Some(DocumentChanges::Operations(operations)) => {
+            let mut changes = Vec::new();
+            for operation in operations {
+                match operation {
+                    DocumentChangeOperation::Edit(edit) => changes.push(document_edit(edit)?),
+                    DocumentChangeOperation::Op(op) => match op {
+                        ResourceOp::Create(create) => {
+                            changes.push(Operation::Create(path(create.uri)?));
+                        }
+                        ResourceOp::Rename(rename) => {
+                            changes
+                                .extend(renamed(&path(rename.old_uri)?, &path(rename.new_uri)?)?);
+                        }
+                        ResourceOp::Delete(delete) => {
+                            changes.push(Operation::Delete(path(delete.uri)?));
+                        }
+                    },
+                }
+            }
+            Ok(changes)
+        }
         None => {
             let mut changes: Vec<_> = edit.changes.unwrap_or_default().into_iter().collect();
             changes.sort_by(|(a, _), (b, _)| a.as_str().cmp(b.as_str()));
@@ -271,6 +281,46 @@ pub(crate) fn files(edit: WorkspaceEdit) -> Result<Vec<Operation>, EditError> {
                 .collect()
         }
     }
+}
+
+/// Renames a file, or one by one the files in a folder, so that each can be
+/// checked, shown and put back.
+pub(crate) fn renamed(from: &Path, to: &Path) -> Result<Vec<Operation>, EditError> {
+    if !from.is_dir() {
+        return Ok(vec![Operation::Rename(from.to_owned(), to.to_owned())]);
+    }
+    if to.exists() {
+        return Err(invalid(
+            &to.display().to_string(),
+            "the folder exists already",
+        ));
+    }
+    let entries = ignore::WalkBuilder::new(from)
+        .standard_filters(false)
+        .build();
+    let mut operations = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            EditError::Checked(retrowork_platform::workspace_edit::EditError::at(
+                from, error,
+            ))
+        })?;
+        if operations.len() >= MAX_PATHS {
+            return Err(EditError::TooMany);
+        }
+        let is_folder = entry.file_type().is_some_and(|kind| kind.is_dir());
+        let old = entry.into_path();
+        let within = old
+            .strip_prefix(from)
+            .expect("the walk stays in the folder");
+        let new = to.join(within);
+        operations.push(if is_folder {
+            Operation::RenameFolder(old, new)
+        } else {
+            Operation::Rename(old, new)
+        });
+    }
+    Ok(operations)
 }
 
 fn path(uri: lsp_types::Uri) -> Result<PathBuf, EditError> {
@@ -442,6 +492,7 @@ pub(crate) fn plan(
     for path in operations.iter().flat_map(Operation::paths).flatten() {
         at(path)?;
     }
+    let mut folders = Vec::new();
     for operation in operations {
         match operation {
             Operation::Edit(file) => planned.get_mut(&file.path).unwrap().edit(file, encoding)?,
@@ -465,6 +516,7 @@ pub(crate) fn plan(
                 let file = planned.get_mut(from).unwrap().remove(from)?;
                 planned.get_mut(to).unwrap().create(to, file)?;
             }
+            Operation::RenameFolder(from, to) => folders.push((from.clone(), to.clone())),
         }
     }
     let after_bytes: usize = planned
@@ -516,7 +568,7 @@ pub(crate) fn plan(
             Ok(change)
         })
         .collect::<Result<Vec<_>, EditError>>()?;
-    Ok(CheckedEdit::new(changes)?)
+    Ok(CheckedEdit::new(changes)?.moving(folders))
 }
 
 /// `text` with the edits of `file` applied, and where the cursor goes. The

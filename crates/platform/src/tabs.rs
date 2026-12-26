@@ -10,6 +10,7 @@ use crate::{
     CommandId, Document, DocumentId, DocumentKind, EditorGroup, FocusTarget, MenuContext, MenuId,
     Shell,
     core::{MENU_FILE, MENU_WINDOW},
+    document_file,
 };
 
 /// Brings the tab on the right of the current one to the front (Window > Next Tab,
@@ -85,6 +86,16 @@ impl ClosedDocuments {
     pub fn gave_way(&mut self) {
         if let Some(closed) = self.0.back_mut() {
             closed.missed = false;
+        }
+    }
+
+    /// Opens the files at `source` from `destination` from now on.
+    pub fn moved(&mut self, source: &Path, destination: &Path) {
+        for closed in &mut self.0 {
+            let path = document_file::moved_path(closed.resource.as_ref(), source, destination);
+            if let Some(path) = path.as_deref().and_then(Path::to_str) {
+                path.clone_into(&mut closed.resource);
+            }
         }
     }
 
@@ -439,6 +450,22 @@ fn loose_tabs(shell: &Shell, kept: Option<DocumentId>) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_closed_file_that_moved_opens_from_its_new_path() {
+        let closed = |resource: &str| ClosedDocument {
+            kind: DocumentKind::literal("test.file"),
+            resource: resource.to_owned(),
+            state: None,
+            missed: true,
+        };
+        let mut documents = ClosedDocuments([closed("/a/b/c.rs"), closed("/a/bc.rs")].into());
+        documents.moved("/a/b".as_ref(), "/z".as_ref());
+        let paths: Vec<_> = (documents.0.iter())
+            .map(|closed| closed.resource.as_str())
+            .collect();
+        assert_eq!(paths, ["/z/c.rs", "/a/bc.rs"]);
+    }
 
     #[test]
     fn tabs_of_the_same_name_show_the_folders_that_differ() {

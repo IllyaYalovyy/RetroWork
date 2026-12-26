@@ -727,7 +727,13 @@ including when a file is deleted from disk.
 File and New Folder ask for a name (`Shell::ask_name`) and create the folders
 that it leads through. A new file is created by the Editor module, which never
 overwrites one. Delete asks first, refuses files with unsaved edits, runs
-`gio trash` on a worker and closes the documents of what is gone. Copy Path
+`gio trash` on a worker and closes the documents of what is gone. Rename leaves the
+work to the registered `References` if the file belongs to a module, or else to the
+Editor module like Move. What keeps something by path hears of each file and folder
+that has moved through `DocumentObserver::files_moved`, whoever moved it and also
+when it moves back: the trees keep their open and selected rows that way, Back and
+Forward their places, found lines their files and the debugger its breakpoints. Copy
+Path
 and Open Containing Folder go through `Shell::ask_desktop`, because the
 clipboard and the desktop belong to the front end.
 
@@ -1995,10 +2001,23 @@ the change at the caret: it takes only this change back, and the module that
 registered the language compares the two texts. For Rust, `rule.rs` finds the
 smallest expression, type or pattern that is different, and leaves open what both
 sides have in common.
+Rename Symbol asks for the name in a dialog (`Shell::ask_name`) and runs again
+with the answer. `assist/moved.rs` renames files together with the code that refers
+to them. It asks with `workspace/willRenameFiles` through an open document of the
+server, and adds the renames of the files to the edit that comes back, so that both
+are shown, applied and undone as one. The same follows when a new name for a symbol
+gives other names to files, because rust-analyzer then leaves the code out of its
+answer and expects this question. If the server fails, the user decides whether
+the files get their new names without the code. Projects does not know about
+servers: it asks the `References` that a module has registered with
+`ProjectWorkspace::register_references`. `module_files.rs` of the Rust plugin says
+which files and folders belong to a module.
+
 The Assistance view is a tree with the heading, then its choices; its
-input field holds the name for Rename Symbol or the rule. Activating a choice or
+input field holds the rule of Replace Structurally. Activating a choice or
 submitting the field prepares the edit. The adapter reads text edits and ordered
-create, rename and delete operations with `lsp-types`. It checks the
+create, rename and delete operations with `lsp-types`. A folder that is renamed
+becomes one operation for each file in it. It checks the
 open-document revisions recorded when the request was sent and the optional
 versions returned by the server. Before sending rename or code-action
 requests, a cancellable worker fingerprints bounded, non-ignored files
@@ -2033,9 +2052,13 @@ and reports when it cannot restore that path. The reservation lasts through
 completion. A failed restoration is reported and stops further retries of
 that transaction. Per-file publication and rollback
 cover ordinary operation failures. External processes can still race an
-individual filesystem operation, and the edit has no crash journal.
-Resource operations are limited to regular UTF-8 files and existing parent
-directories in the server's root. Open resource changes track the saved file
+individual filesystem operation. After a crash, the recovery journal puts back what
+an unfinished edit had written.
+Resource operations are limited to regular UTF-8 files in the server's root. The
+worker makes missing folders before the first write and takes them away again if
+the edit fails. Folders that an edit has emptied go once its journal is retired,
+since the staging directories are in them until then. Open resource changes track
+the saved file
 separately from the live session. A move updates the tab and watcher to the new
 path after disk publication and keeps the live text. The adapter carries the
 original file through ordered moves. The preview shows the original and final

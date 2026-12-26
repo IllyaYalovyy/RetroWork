@@ -256,6 +256,12 @@ A provider whose commands have options that only serve the IDE, or a launcher,
 returns the command that a person would type from `typed`. Build Output and
 questions show that one.
 
+With `ProjectWorkspace::register_references` a language module changes the code that
+refers to a file when the user renames that in Projects. `References::check` says
+before the name is asked for whether this is possible, or why the code stays as it
+is. A row of a source tree can be renamed if `TargetSourceTree::names` has its file
+or folder.
+
 A language module registers a `Language` for its file extension. Its `test_place`
 finds the declaration of a test by its full name, from the main file of a target,
 so that Test Results can open a test whose place the harness does not name.
@@ -459,9 +465,17 @@ source tab, or switches to the tab already showing it, and moves the cursor to
 the `TextPoint`. It also adds the place left to the navigation history that
 Back and Forward walk, so a module records nothing itself. When the place is
 known only after the file has loaded, call `open_source_file` first and
-`reveal_source` then. The Editor module owns that document kind and File → Save, Save As…,
+`reveal_source` then. `retrowork_editor::move_source` gives a file or folder another
+path. The Editor module owns that document kind and File → Save, Save As…,
 Save All and Reload from Disk. It needs no other module, so an application
 that edits files does not have to bundle Projects.
+
+A module that keeps something by path has to follow files that get other paths. Its
+`DocumentObserver` receives the old and the new path of each file or folder in
+`files_moved`, also of files that are not open and when an undo moves them back.
+`document_file::moved_path` says where a path in a moved folder leads afterwards.
+Whoever moves files in another way calls `Shell::files_moved` when they are in their
+new places.
 
 ## Forms and lists of found lines
 

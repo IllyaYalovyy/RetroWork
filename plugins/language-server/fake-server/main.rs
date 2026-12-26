@@ -170,6 +170,7 @@ const SCRIPTED: &[&str] = &[
     "textDocument/hover",
     "textDocument/signatureHelp",
     "textDocument/rename",
+    "workspace/willRenameFiles",
     "textDocument/codeAction",
     "textDocument/formatting",
     "textDocument/rangeFormatting",
@@ -244,6 +245,7 @@ fn initialize_result(options: &Options) -> Value {
             "hoverProvider": true,
             "signatureHelpProvider": {},
             "renameProvider": true,
+            "workspace": { "fileOperations": { "willRename": { "filters": [] } } },
             "codeActionProvider": { "codeActionKinds": ["quickfix", "refactor"] }
         })
     });

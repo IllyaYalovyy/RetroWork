@@ -19,6 +19,7 @@
 
 mod debugger;
 mod macro_expansion;
+mod module_files;
 mod modules;
 mod policy;
 mod rule;
@@ -310,6 +311,8 @@ impl Module for RustModule {
             Some(toolchain.pin(ProcessSpec::new("cargo", folder)))
         }));
         servers.register(cx, analyzer)?;
+        let assist = cx.require_service()?;
+        workspace.register_references(cx, Rc::new(module_files::ModuleFiles(assist)))?;
         macro_expansion::contribute(cx, &servers, &workspace)?;
         let modules = modules::contribute(cx, &workspace, &servers)?;
         test_code::contribute(cx)?;

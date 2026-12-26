@@ -167,8 +167,15 @@ The buttons beside the tabs create a file or folder in the selected folder,
 find the file of the editor and close all folders. A new name can lead through
 new folders, such as `parser/tokens.rs`. Delete moves the file or folder to
 the trash of the desktop after a question. Open editors stay with a file that
-you rename or move, or whose folder you do, with unsaved text and undo.
-References in code stay as they are. A right-click shows everything else.
+you rename or move, or whose folder you do, with unsaved text and undo, and so do
+breakpoints. A right-click shows everything else.
+
+Rename (`F2`) on a Rust module, or on its file or folder, also changes the `mod`
+line and the paths that lead through the module, and takes the folder of its child
+modules along. *Assistance* shows these changes before they are made, and Code >
+Undo Language Edit takes all of them back. This needs an open source file of the
+same project. Without one, the question for the name says that the code stays as it
+is. Moving a module into another folder does not change the code either.
 
 Projects, Files and Changes follow the active file. When you open a file,
 switch tabs, jump to a definition or problem, or go Back or Forward, the view
@@ -1220,17 +1227,16 @@ until then. A method is found by its name, whatever type has it. You see all
 changes before they are made. Code > Replace Structurally… takes a rule that you
 type.
 
-Rename Symbol (`F2`) asks for the new name in the *Assistance* view. Edits to
-several files or any closed file show
-a line-by-line preview in *Assistance*, which has the keyboard then. **Apply** or
-`Enter` makes the changes, **Cancel** or `Escape` discards them, and the arrow keys
-and `Page Down` scroll. Open files change in their editors and still
-need saving. Closed files change on disk. Actions can create, move and
-delete files inside the workspace. A code action that creates one source file,
-such as creating a missing module, opens that file. The preview shows where moved files end up
-and marks files deleted during a move sequence as deletions. Existing
-destinations are protected. A moved tab follows its file to the final
-destination and keeps its unsaved text.
+Rename Symbol (`F2`) asks for the new name. Edits to several files or any closed
+file show a line-by-line preview in *Assistance*, which has the keyboard then.
+**Apply** or `Enter` makes the changes, **Cancel** or `Escape` discards them, and
+the arrow keys and `Page Down` scroll. Open files change in their editors and
+still need saving. Closed files change on disk. Actions can create, move and
+delete files inside the workspace, together with their folders. A code action
+that creates one source file, such as creating a missing module, opens that file.
+The preview shows both names of a file that moves, with only the lines that
+change in it. Existing destinations are protected. A moved tab follows its file
+to the final destination and keeps its unsaved text.
 A deleted tab keeps its buffer for Undo Language Edit or Save As. If the
 former path is recreated, it opens in a separate tab and Undo refuses to
 replace it.

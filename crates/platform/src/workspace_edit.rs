@@ -1,8 +1,8 @@
 //! Checked text and file changes shared by editor tools.
 
 use std::{
-    collections::HashSet,
-    fs::File,
+    collections::{BTreeSet, HashMap, HashSet},
+    fs::{self, File},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -16,10 +16,10 @@ use ropey::Rope;
 
 use crate::{
     CommandContext, DocumentId, Inbox, NativeValue, Shell, TextPoint, ViewEvent,
-    document_file::{DocumentFile, FileError, FileIdentity, SearchFileVersion},
+    document_file::{DocumentFile, FileError, FileIdentity, SearchFileVersion, moved_path},
     document_session::DocumentSession,
     recovery::{self, Live},
-    workspace_recovery::{Journal, Location, MAX_PATHS, Original, Pending},
+    workspace_recovery::{Journal, Location, MAX_PATHS, Original, Pending, remove_empty},
 };
 
 /// The file and reason for a refused edit, including any failed restoration.
@@ -57,7 +57,6 @@ struct OpenDiskCheck {
 
 struct OpenResource {
     disk: Disk,
-    destination: Option<PathBuf>,
     original: FileImage,
 }
 
@@ -97,6 +96,7 @@ enum Baseline {
 #[derive(Clone)]
 struct Disk {
     file: Option<(DocumentFile, Arc<File>)>,
+    /// There is none as long as the folder is missing.
     parent: Option<FileIdentity>,
 }
 
@@ -136,7 +136,8 @@ pub struct Target {
 
 impl Target {
     /// Captures the session or disk state. The caller supplies the absolute
-    /// path with a canonical parent. A closed file must be regular UTF-8.
+    /// path with a canonical parent. A closed file must be regular UTF-8. The
+    /// folder of a vacant path can be missing. Creating the file makes it.
     pub fn capture(shell: &Shell, path: PathBuf, limit: u64) -> Result<Self, EditError> {
         check_dependency_source(shell, &path)?;
         let (baseline, image) = if let Some((document, session)) = session_at(shell, &path) {
@@ -154,8 +155,11 @@ impl Target {
                 None,
             )
         } else {
-            let parent = DocumentFile::workspace_parent(&path)
-                .map_err(|error| EditError::at(&path, error))?;
+            let parent = (has_folder(&path))
+                .then(|| DocumentFile::workspace_parent(&path))
+                .transpose()
+                .map_err(|error| EditError::at(&path, error))?
+                .flatten();
             match DocumentFile::workspace_snapshot(&path, limit) {
                 Ok((file, source)) => {
                     let image = FileImage {
@@ -302,10 +306,11 @@ impl Target {
                     file: Some((file, source)),
                     parent,
                 },
-                destination,
             });
         }
-        self.change(None, None, Some(label))
+        let mut change = self.change(None, None, Some(label))?;
+        change.0.destination = destination;
+        Ok(change)
     }
 
     /// Plans a text replacement or, for a closed path, a creation or deletion.
@@ -342,6 +347,7 @@ impl Target {
             after,
             cursor,
             label,
+            destination: None,
             disk_after: None,
         }))
     }
@@ -373,10 +379,18 @@ struct FileChange<B> {
     after: Option<FileImage>,
     cursor: Option<TextPoint>,
     label: Option<String>,
+    /// The path that the file has after the edit, if it moves.
+    destination: Option<PathBuf>,
     disk_after: Option<FileImage>,
 }
 
 impl FileChange<Baseline> {
+    /// Where the file is before the edit, or before its undo.
+    fn place(&self, forward: bool) -> &Path {
+        let moved = self.destination.as_deref().filter(|_| !forward);
+        moved.unwrap_or(&self.path)
+    }
+
     fn changed(&self) -> bool {
         self.before.as_ref().map(FileImage::text) != self.after.as_ref().map(FileImage::text)
     }
@@ -390,13 +404,9 @@ impl FileChange<Baseline> {
         check_dependency_source(shell, &self.path)?;
         match &self.baseline {
             Baseline::Open(open) => {
-                let path = open.path(&self.path, forward);
+                let path = self.place(forward);
                 open.check_writable(path)?;
-                let detached = !forward
-                    && open
-                        .resource
-                        .as_ref()
-                        .is_some_and(|resource| resource.destination.is_none());
+                let detached = !forward && open.resource.is_some() && self.destination.is_none();
                 // A save leaves the text as it is. It only matters to an edit of
                 // the file itself, or one that was planned from the saved text.
                 let reads_file = open.resource.is_some() || open.searched_disk.is_some();
@@ -480,6 +490,7 @@ impl FileChange<Baseline> {
             after: self.disk_after.clone().or_else(|| self.after.clone()),
             cursor: None,
             label: None,
+            destination: None,
             disk_after: None,
         })
     }
@@ -491,6 +502,7 @@ impl FileChange<Baseline> {
         published: &PublishedFiles,
         shell: &mut Shell,
     ) {
+        let path = self.place(!forward).to_owned();
         if let Baseline::Open(open) = &mut self.baseline {
             let text = open_text(
                 self.before.as_ref(),
@@ -502,20 +514,19 @@ impl FileChange<Baseline> {
             open.session
                 .replace(open.revision, Rope::from_str(text), cursor)
                 .expect("the checked session cannot change within this turn");
-            if let Some(resource) = &open.resource {
-                let path = open.path(&self.path, !forward);
+            if open.resource.is_some() {
                 let file = published
                     .files
                     .iter()
-                    .find(|(target, _)| target == path)
+                    .find(|(target, _)| *target == path)
                     .expect("open resource has a disk change")
                     .1
                     .clone();
                 open.session.workspace_resource(file);
                 shell.publish_document_resource(
                     open.document,
-                    path,
-                    !(forward && resource.destination.is_none()),
+                    &path,
+                    !(forward && self.destination.is_none()),
                     published.resource_sequence,
                 );
                 open.saved = open.session.baseline().load(Ordering::Acquire);
@@ -554,23 +565,13 @@ impl Open {
         }
         Ok(())
     }
-
-    fn path<'a>(&'a self, original: &'a Path, forward: bool) -> &'a Path {
-        if !forward
-            && let Some(destination) = self
-                .resource
-                .as_ref()
-                .and_then(|resource| resource.destination.as_deref())
-        {
-            return destination;
-        }
-        original
-    }
 }
 
 impl FileChange<Disk> {
     fn check_disk(&self) -> Result<(), EditError> {
-        check_parent(&self.path, self.baseline.parent)?;
+        if self.baseline.file.is_some() || has_folder(&self.path) {
+            check_parent(&self.path, self.baseline.parent)?;
+        }
         match &self.baseline.file {
             Some((file, _)) => file.check_workspace_baseline(),
             None => check_missing(&self.path),
@@ -751,6 +752,8 @@ impl FileChange<Disk> {
 pub struct PreviewFile {
     /// The file's path.
     pub path: PathBuf,
+    /// The path before the edit, if the file moves to this one.
+    pub moved_from: Option<PathBuf>,
     /// The name to show instead of the path; `None` shows the path.
     pub label: Option<String>,
     /// The text before the edit; `None` when the file does not exist.
@@ -778,6 +781,10 @@ impl From<PreviewDecision> for ViewEvent {
 /// changed. On a write failure, completed writes are restored in reverse order.
 pub struct WorkspaceEdit {
     changes: Vec<FileChange<Baseline>>,
+    /// The folders that go away when this edit or its undo empties them.
+    folders: BTreeSet<PathBuf>,
+    /// The folders that move with everything in them, by their old and new paths.
+    moved_folders: Vec<(PathBuf, PathBuf)>,
     preview: bool,
     applied: bool,
     restoration_failure: Option<(PathBuf, String)>,
@@ -800,7 +807,7 @@ impl WorkspaceEdit {
                     return None;
                 };
                 let resource = open.resource.as_ref()?;
-                Some((resource.destination.clone()?, resource.original.clone()))
+                Some((change.destination.clone()?, resource.original.clone()))
             })
             .collect();
         for (destination, saved) in moves {
@@ -823,10 +830,21 @@ impl WorkspaceEdit {
         changes.retain(FileChange::changed);
         Ok(Self {
             changes,
+            folders: BTreeSet::new(),
+            moved_folders: Vec::new(),
             preview,
             applied: false,
             restoration_failure: None,
         })
+    }
+
+    /// Says that the edit moves every file of these folders, each from its first to
+    /// its second path. The empty folders that this leaves go away.
+    pub fn moving(mut self, folders: Vec<(PathBuf, PathBuf)>) -> Self {
+        self.folders
+            .extend(folders.iter().map(|(from, _)| from.clone()));
+        self.moved_folders = folders;
+        self
     }
 
     /// Whether this edit needs confirmation before it is applied.
@@ -836,20 +854,41 @@ impl WorkspaceEdit {
 
     /// The path and before/after text of each change in display order.
     pub fn preview(&self) -> Vec<PreviewFile> {
-        self.changes
-            .iter()
-            .map(|change| PreviewFile {
-                path: change.path.clone(),
-                label: change.label.clone(),
-                before: change.before.as_ref().map(|image| image.text.clone()),
-                after: change.after.as_ref().map(|image| image.text.clone()),
+        let text = |image: &Option<FileImage>| image.as_ref().map(|image| image.text.clone());
+        let moved = self.moved();
+        (self.changes.iter())
+            .filter(|change| {
+                let destination = change.destination.as_deref();
+                destination.is_none_or(|path| !moved.contains_key(path))
+            })
+            .map(|change| {
+                let source = moved.get(&*change.path);
+                PreviewFile {
+                    path: change.path.clone(),
+                    moved_from: source.map(|source| source.path.clone()),
+                    label: change.label.clone().filter(|_| source.is_none()),
+                    before: text(&source.unwrap_or(&change).before),
+                    after: text(&change.after),
+                }
             })
             .collect()
     }
 
-    /// The number of changed paths.
+    /// The files that move to a path where there is none before the edit, by that path.
+    fn moved(&self) -> HashMap<&Path, &FileChange<Baseline>> {
+        let vacant: HashSet<_> = (self.changes.iter())
+            .filter(|change| change.before.is_none())
+            .map(|change| &*change.path)
+            .collect();
+        (self.changes.iter())
+            .filter_map(|change| Some((change.destination.as_deref()?, change)))
+            .filter(|(path, _)| vacant.contains(path))
+            .collect()
+    }
+
+    /// The number of files in the [preview](Self::preview).
     pub fn len(&self) -> usize {
-        self.changes.len()
+        self.changes.len() - self.moved().len()
     }
 
     /// Whether the requested edit would leave every path unchanged.
@@ -886,6 +925,7 @@ impl WorkspaceEdit {
         let resource_sequence = shell.next_resource_sequence();
         let job = DiskJob {
             changes: self.disk_changes(),
+            folders: self.folders.clone(),
             open_checks: self.open_disk_checks(),
             forward,
             lease: Arc::new(()),
@@ -939,6 +979,7 @@ impl WorkspaceEdit {
         let resource_sequence = shell.next_resource_sequence();
         Ok(DiskJob {
             changes,
+            folders: self.folders.clone(),
             open_checks: self.open_disk_checks(),
             forward,
             lease,
@@ -1013,6 +1054,10 @@ impl WorkspaceEdit {
                 let index = shell.document_index(document);
                 shell.remove_document(index.expect("the checked document is open"));
             }
+            let moves = self.moves(forward);
+            if !moves.is_empty() {
+                shell.files_moved(moves);
+            }
             if !published.files.is_empty() {
                 shell
                     .requests
@@ -1029,15 +1074,33 @@ impl WorkspaceEdit {
     }
 
     fn moved_text(&self, change: &FileChange<Baseline>) -> Option<&FileImage> {
-        let Baseline::Open(open) = &change.baseline else {
+        if !matches!(change.baseline, Baseline::Open(_)) {
             return None;
-        };
-        let destination = open.resource.as_ref()?.destination.as_ref()?;
+        }
+        let destination = change.destination.as_ref()?;
         self.changes
             .iter()
             .find(|target| &target.path == destination)?
             .after
             .as_ref()
+    }
+
+    /// What this edit, or its undo, moves from where to where. A folder stands for
+    /// the files that move with it.
+    fn moves(&self, forward: bool) -> Vec<(PathBuf, PathBuf)> {
+        let is_along = |from: &Path, to: &Path| {
+            (self.moved_folders.iter())
+                .any(|(old, new)| moved_path(from, old, new).as_deref() == Some(to))
+        };
+        let files = (self.changes.iter())
+            .filter_map(|change| Some((change.path.clone(), change.destination.clone()?)))
+            .filter(|(from, to)| !is_along(from, to));
+        let moves = self.moved_folders.iter().cloned().chain(files);
+        if forward {
+            moves.collect()
+        } else {
+            moves.map(|(from, to)| (to, from)).collect()
+        }
     }
 
     /// Takes back the worker's baselines and releases the reservation.
@@ -1062,6 +1125,7 @@ impl WorkspaceEdit {
         for (target, written) in targets.zip(result.changes) {
             target.take_disk(written.baseline);
         }
+        self.folders = result.folders;
         self.restoration_failure = result.restoration_failure;
         result.result?;
         self.applied = result.forward;
@@ -1127,9 +1191,9 @@ impl WorkspaceEdit {
                 clean,
                 document.resource_sequence,
             ));
-            let target = open.resource.as_ref().map(|resource| {
-                let path = open.path(&change.path, !forward);
-                let exists = !forward || resource.destination.is_some();
+            let exists = !forward || change.destination.is_some();
+            let target = open.resource.is_some().then(|| {
+                let path = change.place(!forward);
                 (
                     Shell::workspace_resource_key(document.id, path, exists),
                     exists.then_some(path),
@@ -1156,7 +1220,7 @@ impl WorkspaceEdit {
                 .session
                 .workspace_draft(Rope::from_str(text), open.resource.is_some());
             let backed = match &open.resource {
-                Some(change) => !forward || change.destination.is_some(),
+                Some(_) => exists,
                 None => !open.session.removed_by_edit(),
             };
             let clean = backed && projected.text == projected.saved;
@@ -1221,7 +1285,7 @@ impl WorkspaceEdit {
             let Baseline::Open(open) = &source.baseline else {
                 return None;
             };
-            (open.resource.as_ref()?.destination.as_ref()? == &change.path).then_some(open.document)
+            (source.destination.as_ref()? == &change.path).then_some(open.document)
         })
     }
 
@@ -1256,6 +1320,8 @@ impl Shell {
 /// The disk half of a transaction, which owns the reservation until delivery.
 pub struct DiskJob {
     changes: Vec<FileChange<Disk>>,
+    /// Those to remove once they are empty.
+    folders: BTreeSet<PathBuf>,
     open_checks: Vec<Arc<OpenDiskCheck>>,
     forward: bool,
     lease: Arc<()>,
@@ -1307,6 +1373,7 @@ impl Commit {
 /// Result of a disk job, including the baselines after commit or rollback.
 pub struct DiskCompletion {
     changes: Vec<FileChange<Disk>>,
+    folders: BTreeSet<PathBuf>,
     forward: bool,
     _lease: Arc<()>,
     result: Result<(), EditError>,
@@ -1443,6 +1510,37 @@ impl DiskJob {
         Ok(())
     }
 
+    /// Makes the missing folders of the files that are about to be created.
+    fn make_folders(&mut self) -> Result<(), EditError> {
+        let mut made = BTreeSet::new();
+        for change in &mut self.changes {
+            let to = if self.forward {
+                &change.after
+            } else {
+                &change.before
+            };
+            if to.is_none() || change.baseline.file.is_some() {
+                continue;
+            }
+            let folder = change.path.parent().expect("a resolved file has a parent");
+            let missing = folder.ancestors().take_while(|folder| !folder.exists());
+            let missing: Vec<_> = missing.map(Path::to_owned).collect();
+            self.folders.extend(missing.iter().cloned());
+            let failed = |error: std::io::Error| EditError::at(folder, error);
+            fs::create_dir_all(folder).map_err(failed)?;
+            for folder in &missing {
+                let above = folder.parent().expect("a missing folder has a parent");
+                crate::state::sync_directory(above).map_err(failed)?;
+            }
+            made.extend(missing);
+            if made.contains(folder) {
+                change.baseline.parent = DocumentFile::workspace_parent(&change.path)
+                    .map_err(|error| EditError::at(&change.path, error))?;
+            }
+        }
+        Ok(())
+    }
+
     fn run(
         mut self,
         mut before_write: impl FnMut(&Path) -> Result<(), EditError>,
@@ -1455,6 +1553,7 @@ impl DiskJob {
         let committed = Arc::new(AtomicBool::new(false));
         let result = (|| {
             self.check_baselines(preflight)?;
+            self.make_folders()?;
             if let Some(EditDrafts {
                 location,
                 before,
@@ -1492,15 +1591,16 @@ impl DiskJob {
                     .map(|change| change.original(&mut remaining))
                     .collect::<Result<_, _>>()?;
                 draft_ids.extend(after.iter().map(|draft| draft.document));
-                journal = Some(
-                    Journal::create(
-                        &location,
-                        originals,
-                        before.iter().map(Live::stored).collect(),
-                        after.iter().map(Live::stored).collect(),
-                    )
-                    .map_err(|error| EditError::at(&first.path, error))?,
-                );
+                let created = Journal::create(
+                    &location,
+                    originals,
+                    before.iter().map(Live::stored).collect(),
+                    after.iter().map(Live::stored).collect(),
+                )
+                .map_err(|error| EditError::at(&first.path, error))?;
+                (journal.insert(created))
+                    .empties(&self.folders)
+                    .map_err(|error| EditError::at(&first.path, error))?;
             }
             for (index, change) in self.changes.iter_mut().enumerate() {
                 before_write(&change.path)?;
@@ -1582,8 +1682,14 @@ impl DiskJob {
             error
         });
         let unresolved = restoration_failure.is_some() && !committed.load(Ordering::Acquire);
+        if journal.is_none() {
+            // The copies of the files before the edit lie beside them.
+            drop(backups);
+            remove_empty(&self.folders);
+        }
         DiskCompletion {
             changes: self.changes,
+            folders: self.folders,
             forward: self.forward,
             _lease: self.lease,
             result,
@@ -1611,7 +1717,10 @@ fn ask_workbench<T: Send + 'static>(
     })
 }
 
+/// Checks that nothing is at `path`, or that not even its folder exists.
 fn check_missing(path: &Path) -> Result<(), FileError> {
+    let folders = path.ancestors().skip(1);
+    let path = (folders.take_while(|folder| !folder.exists()).last()).unwrap_or(path);
     if DocumentFile::new_path(path)? == path {
         Ok(())
     } else {
@@ -1658,6 +1767,10 @@ fn check_closed(
     } else {
         Ok(())
     }
+}
+
+fn has_folder(path: &Path) -> bool {
+    path.parent().is_some_and(Path::exists)
 }
 
 fn check_parent(path: &Path, expected: Option<FileIdentity>) -> Result<(), EditError> {
@@ -1751,6 +1864,51 @@ mod tests {
             assert_eq!(fs::read_to_string(&first).unwrap(), to);
             assert_eq!(fs::read_to_string(&second).unwrap(), to);
         }
+    }
+
+    #[test]
+    fn a_folder_is_made_with_its_first_file_and_goes_with_its_last_one() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let (old, new) = (root.join("parser"), root.join("syntax/reader"));
+        fs::create_dir_all(old.join("tokens")).unwrap();
+        let names = ["tree.rs", "tokens/word.rs"];
+        for name in names {
+            fs::write(old.join(name), name).unwrap();
+        }
+        let mut shell = Shell::default();
+        let target = |path| Target::capture(&shell, path, 1024).unwrap();
+        let moved = names.iter().flat_map(|name| {
+            let (from, to) = (target(old.join(name)), target(new.join(name)));
+            let text = from.closed().unwrap().1.clone();
+            let created = to.change(Some(text), None, None).unwrap();
+            let removed = from.remove(Some(new.join(name)), String::new());
+            [removed.unwrap(), created]
+        });
+        let folders = ["", "tokens"].map(|name| (old.join(name), new.join(name)));
+        let mut edit =
+            (WorkspaceEdit::new(moved.collect()).unwrap()).moving(folders.clone().into());
+
+        let fail = |path: &Path| match path.ends_with("word.rs") {
+            true => Err(EditError::at(path, "injected write failure")),
+            false => Ok(()),
+        };
+        for (forward, from, to) in [(true, &old, &new), (false, &new, &old)] {
+            let is_at = |folder: &Path| names.map(|name| folder.join(name).is_file());
+            edit.transition_with(&mut shell, forward, fail).unwrap_err();
+            assert_eq!((is_at(from), to.exists()), ([true; 2], false));
+            shell.requests.clear();
+            edit.transition(&mut shell, forward).unwrap();
+            assert_eq!((is_at(to), from.exists()), ([true; 2], false));
+            let told = folders
+                .clone()
+                .map(|(old, new)| if forward { (old, new) } else { (new, old) });
+            assert!(matches!(
+                shell.requests.front(),
+                Some(crate::shell::ShellRequest::FilesMoved(moves)) if **moves == told
+            ));
+        }
+        assert!(!root.join("syntax").exists());
     }
 
     #[test]
