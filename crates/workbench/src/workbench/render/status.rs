@@ -14,6 +14,10 @@ use super::{toolbar::icon_named, *};
 /// How long a message stays. What failed stays until the next message.
 const MESSAGE_TIME: Duration = Duration::from_secs(8);
 
+/// How long a message stays that ends with `…`, because something is under way.
+/// Its end usually brings the next message.
+const PROGRESS_TIME: Duration = Duration::from_secs(60);
+
 /// The largest share of the bar one label takes, so that a long one does not
 /// push the others out of a narrow window.
 const LABEL_SHARE: f32 = 0.4;
@@ -36,9 +40,14 @@ impl Workbench {
         if self.message.revision == revision {
             return;
         }
+        let time = if shell.status().ends_with('…') {
+            PROGRESS_TIME
+        } else {
+            MESSAGE_TIME
+        };
         let timer = (!shell.status_is_failure()).then(|| {
             cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(MESSAGE_TIME).await;
+                cx.background_executor().timer(time).await;
                 let _ = this.update(cx, |this, cx| {
                     this.message.visible = false;
                     cx.notify();

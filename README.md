@@ -1021,9 +1021,10 @@ analysis is loading, RetroWork says the results may be incomplete. When the
 selected project's workspace lookup fails, the status bar shows that failure
 alongside any active work reported by another project. Interactive
 requests time out after eight seconds, or after thirty seconds if they overlap
-server-reported work. The first request of each kind has a minute, because
-rust-analyzer builds what the later ones reuse. You can retry the action on the same server or restart
-it from Project Health.
+server-reported work. Searches through the whole project, such as Find
+References, have a minute, and so has the first request of each kind, because
+rust-analyzer builds what the later ones reuse. You can retry the action on the
+same server or restart it from Project Health.
 
 Look for a warning mark in *Projects* and open the *Project Health* tab to see
 discovery, language-server and last-build failures. Double-click the matching

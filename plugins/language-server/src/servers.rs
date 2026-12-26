@@ -29,7 +29,10 @@ use lsp_types::{
     TextDocumentSyncKind, Uri, WorkspaceClientCapabilities, WorkspaceEditClientCapabilities,
     WorkspaceFolder,
     notification::{Cancel, DidCloseTextDocument, Initialized, Notification as _},
-    request::{DocumentDiagnosticRequest, Initialize, Request as _},
+    request::{
+        CallHierarchyIncomingCalls, DocumentDiagnosticRequest, GotoImplementation, Initialize,
+        References, Rename, Request as _, WorkspaceSymbolRequest,
+    },
 };
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, Document, DocumentId, DocumentObserver,
@@ -59,6 +62,10 @@ pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Maximum time for workspace probes and requests overlapping reported work.
 const LOADING_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long a search through the whole project may take. The first one for a
+/// name that is used everywhere makes the server analyze most of the code.
+const SEARCH_TIMEOUT: Duration = Duration::from_secs(60);
 
 const MAX_TRACE_LINES: usize = 128;
 
@@ -1367,7 +1374,9 @@ impl LanguageServers {
             server.overlay = Some((RequestId::from(id), uris));
         }
         let loading = server.progress.is_active() && method != DocumentDiagnosticRequest::METHOD;
-        let limit = if loading {
+        let limit = if searches_project(method) {
+            SEARCH_TIMEOUT
+        } else if loading {
             LOADING_REQUEST_TIMEOUT
         } else {
             REQUEST_TIMEOUT
@@ -3017,6 +3026,19 @@ fn initialize_params(root: &Path, root_uri: Uri, options: Value) -> InitializePa
 fn next_request(state: &mut State) -> i32 {
     state.next_request = state.next_request.checked_add(1).unwrap_or(1);
     state.next_request
+}
+
+/// Whether the answer to `method` can depend on the code of the whole project.
+fn searches_project(method: &str) -> bool {
+    [
+        CallHierarchyIncomingCalls::METHOD,
+        GotoImplementation::METHOD,
+        References::METHOD,
+        Rename::METHOD,
+        WorkspaceSymbolRequest::METHOD,
+        crate::assist::replace::METHOD,
+    ]
+    .contains(&method)
 }
 
 fn session_of(shell: &Shell, document: DocumentId) -> Option<DocumentSession> {

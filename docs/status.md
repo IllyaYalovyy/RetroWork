@@ -363,8 +363,9 @@ to closed files, but the marks of such a file are right when it is opened.
   warnings, which opens Problems; the state of the last Cargo check, with a menu
   to check now, see the result and choose checks on save; and the Rust analysis,
   an icon while there is nothing to say. The active project is named only while
-  several are open. In the middle a message stays for eight seconds; what
-  failed is red, stays until the next message and opens Output with a click. At
+  several are open. In the middle a message stays for eight seconds, or for up to
+  a minute while it says that something is under way; what failed is red, stays
+  until the next message and opens Output with a click. At
   the right are the line and column of the caret, which ask for a line to go to,
   the size of the selection, the indentation and the language. They follow the
   file the user works on, also inside a review.
@@ -540,9 +541,10 @@ to closed files, but the marks of such a file are right when it is opened.
 - **Tools > Show Language Server Log** opens the active project's server
   stderr tail and a recent protocol trace. An interactive request that waits
   eight seconds for an answer is cancelled. Server-reported work gives the
-  request a fixed thirty-second limit from when it was queued, and the first
-  request of each kind has a minute. Project Health
-  shows the timeout until a new action gets a reply or the server is restarted.
+  request a fixed thirty-second limit from when it was queued. A search through
+  the whole project and the first request of each kind have a minute. Project
+  Health shows the timeout until a new action gets a reply or the server is
+  restarted.
   Results from a cancelled request or replaced process are discarded.
 - Closing a workspace project stops and reaps its rust-analyzer while
   keeping source tabs and unsaved text open. Reopening the project starts
