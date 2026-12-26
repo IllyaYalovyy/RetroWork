@@ -46,6 +46,7 @@ mod ago;
 pub use ago::ago;
 pub mod activation;
 pub mod brackets;
+pub mod buttons;
 pub mod changes;
 pub mod command;
 pub mod contribution;

@@ -9,7 +9,11 @@
 //!
 //! Without a query the commands the user pinned come first, then the ones they
 //! ran last. The highlighted entry can be pinned, hidden and given another
-//! shortcut. Hidden entries are listed on their own, to show them again.
+//! shortcut, and put on the toolbar as a button. Hidden entries are listed on
+//! their own, to show them again.
+//!
+//! Another command can ask for one of the entries. It then runs with the chosen
+//! one as its argument, and the palette only chooses.
 //!
 //! Opening the palette changes no platform state, and closing it gives the
 //! keyboard back to what had it, so a chosen command runs where the user was.
@@ -25,7 +29,7 @@ use gpui::{
         kbd::Kbd,
     },
 };
-use retrowork_platform::{PaletteCommand, matching_commands};
+use retrowork_platform::{PaletteCommand, buttons::COMMAND_ADD_BUTTON, matching_commands};
 
 /// Name of the palette in `dialog.opened` and `dialog.closed` trace events.
 const DIALOG: &str = "palette";
@@ -37,6 +41,8 @@ pub(super) struct OpenPalette {
     scope: Scope,
     /// Whether it lists the entries the user hid instead of the others.
     hidden: bool,
+    /// The command that asked for an entry, with its other arguments.
+    asker: Option<(CommandId, Value)>,
     /// The entries drawn last, by group.
     groups: Rc<Vec<Group>>,
 }
@@ -68,8 +74,14 @@ enum Next {
 
 impl Workbench {
     /// Opens the palette over the window with an empty query and the keyboard
-    /// in its search field.
-    pub(super) fn show_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// in its search field. The chosen command goes to the `asker`, if there is
+    /// one, instead of running.
+    pub(super) fn show_palette(
+        &mut self,
+        asker: Option<(CommandId, Value)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.leave_menus(window, cx);
         let scope = Scope::focused(window);
         let state = self.open_list(
@@ -83,6 +95,7 @@ impl Workbench {
             state,
             scope,
             hidden: false,
+            asker,
             groups: Rc::default(),
         });
     }
@@ -144,7 +157,7 @@ impl Workbench {
         } else {
             all - commands.len()
         };
-        if !choices.shows_unavailable() {
+        if !choices.shows_unavailable() && palette.asker.is_none() {
             commands.retain(|command| command.disabled.is_none());
         }
         let row = |index: usize, letters| {
@@ -205,7 +218,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let palette = self.palette.as_ref()?;
-        let state = palette.state.clone();
+        let (state, asked) = (palette.state.clone(), palette.asker.is_some());
         let query = state.read(cx).query(cx);
         let (groups, total, hidden) = self.palette_groups(palette, &query);
         let groups = Rc::new(groups);
@@ -222,7 +235,7 @@ impl Workbench {
         let listed = groups.iter().enumerate().map(|(section, group)| {
             let items = group.rows.iter().enumerate().map(|(index, row)| {
                 let highlighted = highlighted == Some(IndexPath::new(index).section(section));
-                self.palette_item(row.clone(), highlighted, &owner)
+                self.palette_item(row.clone(), highlighted, highlighted && !asked, &owner)
             });
             let list = CommandGroup::new().items(items);
             match group.heading {
@@ -238,7 +251,11 @@ impl Workbench {
             .filterable(false)
             .bordered(false)
             .max_h(self.palette_choices.bounds(window.viewport_size().height).1)
-            .placeholder("Type a command name")
+            .placeholder(if asked {
+                "Choose a command for the toolbar"
+            } else {
+                "Type a command name"
+            })
             .empty(move |_, _, _| {
                 let text = "No matching command";
                 div()
@@ -293,7 +310,9 @@ impl Workbench {
         hidden: usize,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let listing = self.palette.as_ref().is_some_and(|palette| palette.hidden);
+        let palette = self.palette.as_ref();
+        let listing = palette.is_some_and(|palette| palette.hidden);
+        let asked = palette.is_some_and(|palette| palette.asker.is_some());
         let hint = |key: &str, does: &'static str| {
             (div().flex().items_center().gap_1())
                 .child(Kbd::label(key_text(key)))
@@ -337,17 +356,30 @@ impl Workbench {
             )
             .children(toggle)
             .child(div().flex_1())
-            .child(hint("enter", "Run"))
-            .child(hint(PIN_KEY, "Pin"))
-            .child(hint(HIDE_KEY, if listing { "Show" } else { "Hide" }))
-            .child(hint(CHANGE_KEY, "Change shortcut"))
+            .map(|footer| {
+                if asked {
+                    return footer.child(hint("enter", "Add"));
+                }
+                footer
+                    .child(hint("enter", "Run"))
+                    .child(hint(PIN_KEY, "Pin"))
+                    .child(hint(HIDE_KEY, if listing { "Show" } else { "Hide" }))
+                    .child(hint(BUTTON_KEY, "To the toolbar"))
+                    .child(hint(CHANGE_KEY, "Change shortcut"))
+            })
     }
 
     /// One row: the name with the letters the query matches, why the command
     /// cannot run, where it is found and its shortcut, observed as
-    /// `palette.item.<entry id>`. The highlighted one also has the buttons that
-    /// act on it.
-    fn palette_item(&self, row: Row, highlighted: bool, owner: &WeakEntity<Self>) -> CommandItem {
+    /// `palette.item.<entry id>`. With `acts` it also has the buttons that act on
+    /// it.
+    fn palette_item(
+        &self,
+        row: Row,
+        highlighted: bool,
+        acts: bool,
+        owner: &WeakEntity<Self>,
+    ) -> CommandItem {
         let frame = Rc::clone(&self.frame);
         let owner = owner.clone();
         CommandItem::new()
@@ -373,6 +405,13 @@ impl Workbench {
                         does: if row.hidden { "Show again" } else { "Hide" },
                         key: HIDE_KEY,
                         run: Self::hide_command,
+                    },
+                    RowButton {
+                        id: "palette.button",
+                        icon: "square-plus",
+                        does: "Add to the toolbar",
+                        key: BUTTON_KEY,
+                        run: Self::add_to_toolbar,
                     },
                     RowButton {
                         id: "palette.shortcut",
@@ -409,7 +448,7 @@ impl Workbench {
                             .italic()
                             .child(reason)
                     }))
-                    .when(highlighted, |line| {
+                    .when(acts, |line| {
                         line.child(
                             (div().flex().flex_none().my(px(-2.)))
                                 .children(buttons.map(|button| button.render(&owner, &frame))),
@@ -453,11 +492,12 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.palette.is_none() {
+        if (self.palette.as_ref()).is_none_or(|palette| palette.asker.is_some()) {
             return;
         }
         match chord_text(key).as_str() {
             CHANGE_KEY => self.change_highlighted_shortcut(window, cx),
+            BUTTON_KEY => self.add_to_toolbar(window, cx),
             PIN_KEY => self.pin_command(window, cx),
             HIDE_KEY => self.hide_command(window, cx),
             _ => return,
@@ -505,6 +545,22 @@ impl Workbench {
         self.after_change(window, cx);
     }
 
+    /// Puts a button for the highlighted command on the toolbar, and stays open.
+    fn add_to_toolbar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(command) = self.highlighted_command(cx).cloned() else {
+            return;
+        };
+        if self.lacks_arguments(&command) {
+            self.refuse_command(&command, window, cx);
+            return;
+        }
+        // A failure is already reported in Output, status and trace.
+        let add = CommandId::literal(COMMAND_ADD_BUTTON);
+        let _ = (self.platform).execute(&add, Some(&with_chosen(Value::Null, command)));
+        self.focus_palette(window, cx);
+        self.after_change(window, cx);
+    }
+
     /// Closes the palette and asks for another shortcut of the highlighted
     /// command.
     fn change_highlighted_shortcut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -522,29 +578,61 @@ impl Workbench {
         }
     }
 
-    /// Runs the entry at `index` after closing the palette, or says why it
-    /// cannot run and stays open.
+    /// Whether `command` can never run as it is listed.
+    fn lacks_arguments(&self, command: &PaletteCommand) -> bool {
+        let contributions = self.platform.contributions();
+        command.args.is_none() && contributions.requires_arguments(&command.command)
+    }
+
+    /// Says why `command` cannot be chosen, and keeps the palette open.
+    fn refuse_command(
+        &mut self,
+        command: &PaletteCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let reason = command.disabled.as_deref().unwrap_or_default();
+        let shell = self.platform.shell_mut();
+        (shell.trace_mut()).record("palette.refused", format!("palette.item.{}", command.id));
+        shell.set_status(format!("{} cannot run: {reason}", command.path()));
+        self.focus_palette(window, cx);
+        cx.notify();
+    }
+
+    /// Runs the entry at `index` after closing the palette, or gives it to the
+    /// command that asked for one. Says why it cannot run and stays open
+    /// otherwise.
     fn choose_command(&mut self, index: IndexPath, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(command) = (self.palette.as_ref())
-            .and_then(|palette| row_at(&palette.groups, index))
-            .map(|row| row.command.clone())
+        let Some(palette) = &self.palette else {
+            return;
+        };
+        let asker = palette.asker.clone();
+        let Some(mut command) = (row_at(&palette.groups, index)).map(|row| row.command.clone())
         else {
             return;
         };
-        let control = format!("palette.item.{}", command.id);
-        // Background work may have changed availability since the row was drawn.
-        let reason = (self.platform)
-            .command_disabled_reason(&command.command, command.args.as_ref())
-            .or_else(|| command.disabled.clone());
-        if let Some(reason) = reason {
-            let shell = self.platform.shell_mut();
-            shell.trace_mut().record("palette.refused", &control);
-            shell.set_status(format!("{} cannot run: {reason}", command.path()));
-            self.focus_palette(window, cx);
-            cx.notify();
+        let refused = match asker {
+            // It need not be possible now, but some time.
+            Some(_) => self.lacks_arguments(&command),
+            None => {
+                // Background work may have changed availability since the row
+                // was drawn.
+                command.disabled = (self.platform)
+                    .command_disabled_reason(&command.command, command.args.as_ref())
+                    .or(command.disabled);
+                command.disabled.is_some()
+            }
+        };
+        if refused {
+            self.refuse_command(&command, window, cx);
             return;
         }
-        self.activated(&control);
+        self.activated(&format!("palette.item.{}", command.id));
+        if let Some((asker, args)) = asker {
+            let next = Next::Run(asker, Some(with_chosen(args, command)));
+            self.close_palette(next, window, cx);
+            return;
+        }
         self.palette_choices.ran(&command);
         self.close_palette(Next::Run(command.command, command.args), window, cx);
     }
@@ -589,6 +677,19 @@ const CHANGE_KEY: &str = "alt-enter";
 const PIN_KEY: &str = "alt-p";
 /// Hides the highlighted entry, or shows it again.
 const HIDE_KEY: &str = "alt-h";
+/// Puts a button for the highlighted entry on the toolbar.
+const BUTTON_KEY: &str = "alt-t";
+
+/// The arguments `args` of a command that asked for another one, with the
+/// `chosen` one.
+fn with_chosen(mut args: Value, chosen: PaletteCommand) -> Value {
+    args["command"] = chosen.command.as_str().into();
+    args["title"] = chosen.name.into();
+    if let Some(given) = chosen.args {
+        args["args"] = given;
+    }
+    args
+}
 
 /// The entry at `index` of the list.
 fn row_at(groups: &[Group], index: IndexPath) -> Option<&Row> {

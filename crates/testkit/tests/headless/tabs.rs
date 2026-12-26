@@ -230,3 +230,52 @@ fn a_profile_brings_its_panels_and_buttons(cx: &mut TestAppContext) {
     ui.click(profile).unwrap();
     ui.expect_absent("toolbar.profile.Mine").unwrap();
 }
+
+#[gpui::test]
+fn the_toolbar_takes_buttons_of_ones_own(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().canonicalize().unwrap();
+    let mut driver = project_window(cx, &root);
+    let mut ui = Ui::new(&mut driver);
+
+    // A new group asks for its name and its first button.
+    ui.right_click("toolbar.review").unwrap();
+    ui.expect_absent("context.toolbar.delete-group").unwrap();
+    ui.click("context.toolbar.new-group").unwrap();
+    ui.expect_focused("dialog.button-group.name").unwrap();
+    ui.type_text("Mine").unwrap();
+    ui.press("enter").unwrap();
+    ui.expect_focused("palette.query").unwrap();
+    ui.type_text("Bottom Dock").unwrap();
+    ui.press("enter").unwrap();
+    ui.click("toolbar.own.1.0").unwrap();
+    ui.expect_absent("dock.bottom").unwrap();
+
+    // The palette adds more, and dragging changes their order.
+    ui.press("ctrl-shift-p").unwrap();
+    ui.type_text("Left Dock").unwrap();
+    ui.press("alt-t").unwrap();
+    ui.expect_text_contains("status.message", "Added Left Dock to Mine")
+        .unwrap();
+    ui.press("escape").unwrap();
+    let first = middle(&mut ui, "toolbar.own.1.0");
+    carry(&mut ui, "toolbar.own.1.1", first);
+    let label = |ui: &mut Ui<'_>, id: &str| ui.visible(id).unwrap().label;
+    assert_eq!(label(&mut ui, "toolbar.own.1.0"), "Left Dock");
+    assert_eq!(label(&mut ui, "toolbar.own.1.1"), "Bottom Dock");
+
+    // Its menu changes the group and the button under the pointer.
+    ui.right_click("toolbar.own.1.1").unwrap();
+    ui.click("context.toolbar.remove").unwrap();
+    ui.expect_absent("toolbar.own.1.1").unwrap();
+    ui.right_click("toolbar.own.1.0").unwrap();
+    ui.click("context.toolbar.rename-group").unwrap();
+    ui.expect_text("dialog.button-group.name", "Mine").unwrap();
+    ui.type_text("Docks").unwrap();
+    ui.press("enter").unwrap();
+    ui.right_click("toolbar.own.1.0").unwrap();
+    let shown = ui.visible("context.toolbar.buttons.own.1").unwrap();
+    assert_eq!((shown.label.as_str(), shown.selected), ("Docks", true));
+    ui.click("context.toolbar.delete-group").unwrap();
+    ui.expect_absent("toolbar.own.1.0").unwrap();
+}

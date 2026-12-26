@@ -21,6 +21,7 @@
 //! | `toolbar.<item>.<choice>` | item of a toolbar selector's open dropdown; its value is why the choice cannot run |
 //! | `toolbar.<item>.<command>` | a command that changes the choices of a selector, after them in its dropdown |
 //! | `toolbar.profile` | selector of the profile, at the right end of the toolbar |
+//! | `toolbar.<group>.<n>`, `toolbar.<group>.add` | button at position `n` of a group that the user made; the button that adds the first one |
 //! | `toolbar.<item>.tooltip`, `toolbar.<item>.unavailable` | shown tooltip; why a selector's choice cannot run |
 //! | `dialog.<view>.close` | Close button of a view's dialog |
 //! | `dialog.<question>.cancel`, `.confirm`, `.message` | buttons and wording of a yes-or-no question, such as `discard` |
@@ -73,7 +74,7 @@
 //! | `palette.query` | search field of the command palette; value is its text |
 //! | `palette.item.<entry>` | row of the command palette: label is the menu path, value the shortcut, selected while highlighted |
 //! | `palette.count`, `palette.empty` | count of matching commands; hint shown when none match |
-//! | `palette.pin`, `palette.hide`, `palette.shortcut` | buttons of the highlighted palette row |
+//! | `palette.pin`, `palette.hide`, `palette.button`, `palette.shortcut` | buttons of the highlighted palette row |
 //! | `palette.hidden` | button that lists the hidden commands, and leads back |
 //! | `view.<view>.query`, `view.<view>.row.<n>` | search field and rows of a list over the window, such as Find File |
 //! | `view.<view>.summary`, `.empty`, `.command.<command>` | line below such a list, its hint without rows, and its buttons |

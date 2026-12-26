@@ -502,6 +502,7 @@ impl Module for CoreModule {
         )?;
 
         let first = crate::profiles::contribute(cx)?;
+        crate::buttons::contribute(cx)?;
         cx.command(
             CommandId::literal(COMMAND_RESET_LAYOUT),
             "Reset Layout",

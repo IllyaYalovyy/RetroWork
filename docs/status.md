@@ -281,6 +281,13 @@ to closed files, but the marks of such a file are right when it is opened.
 - The toolbar shows groups of buttons: Build and Run, Debugger, Review, Git and
   Search. View > Toolbar Buttons and the menu of the toolbar show and hide a
   group in the profile in use.
+- The user makes groups of buttons with New Button Group there, and fills them
+  with Add Button in the menu of the toolbar or Alt+T in the palette. Without a
+  group on the toolbar the button goes into a new one called after the profile. A
+  button has the icon of another button for the same command, or else its title.
+  Dragging changes the order. The groups are kept as `workbench.toolbar-groups`
+  in the user settings, where a button can also get an `icon`. A button whose
+  plugin is missing is not shown but keeps its place.
 - Document tabs can be dragged along their row, into the other editor group, or
   to the right or lower edge of the text, which opens a second group with that
   document. A group whose last tab leaves closes.
@@ -1541,17 +1548,17 @@ to the command with the entry's arguments. The log commands, including Clear
 Filter, Reload Log and Summarize Levels, are unavailable while the active tab
 is not a log, in the palette as in menus and on the toolbar.
 
-Without a query the commands the user pinned come first, then the ones run last
-from the palette, then the rest, and last the ones that cannot run now. The
-highlighted row has buttons to pin the command (Alt+P), hide it (Alt+H) and
-change its shortcut (Alt+Enter). Hidden commands are left out until the user
-opens their list with "N hidden" in the footer and shows them again. Pinned,
-hidden and recent commands are kept with the session. A command whose module is
-missing is not listed but not forgotten either. The settings `palette.width`
-(400–2000, default 720), `palette.height` (120–2000, default 480),
-`palette.position` (`top` or `middle`), `palette.recent-commands` (0–50,
-default 8) and `palette.unavailable-commands` (default true) apply at once; the
-palette always fits into the window.
+Without a query the commands the user pinned come first, then the ones run
+last from the palette, then the rest, and last the ones that cannot run now.
+The highlighted row has buttons to pin the command (Alt+P), hide it (Alt+H),
+put it on the toolbar (Alt+T) and change its shortcut (Alt+Enter). Hidden
+commands are left out until the user opens their list with "N hidden" in the
+footer and shows them again. Pinned, hidden and recent commands are kept with
+the session. A command whose module is missing is not listed but not forgotten
+either. The settings `palette.width` (400–2000, default 720), `palette.height`
+(120–2000, default 480), `palette.position` (`top` or `middle`),
+`palette.recent-commands` (0–50, default 8) and `palette.unavailable-commands`
+(default true) apply at once; the palette always fits into the window.
 
 Typing filters with Nucleo, the File Finder's matcher: letters in order, words
 in any order, case sensitive only with capitals, matched against the path,

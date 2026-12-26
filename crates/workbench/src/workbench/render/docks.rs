@@ -1,7 +1,7 @@
 //! The docks around the documents, with their tabs and dividers. Each dock is a
 //! resizable panel of the component library.
 
-use super::carry::{CarriedView, TabKind, Zone};
+use super::carry::{Carried, CarriedView, Zone};
 use super::*;
 use gpui::component::{ResizablePanel, ResizableState, h_resizable, resizable_panel, v_resizable};
 use retrowork_platform::{
@@ -287,7 +287,7 @@ impl Workbench {
                 this.platform.activate_view(&clicked);
                 this.after_change(window, cx);
             }));
-        let tab = Self::carried(tab, CarriedView(view.clone()), TabKind::View, title, cx);
+        let tab = Self::carried(tab, CarriedView(view.clone()), Carried::View, title, cx);
         let tab = Self::takes_views(tab, location, Some(view.clone()), cx);
         let closed = view.clone();
         let has_button = front && matches!(location, ViewLocation::Bottom | ViewLocation::Right);

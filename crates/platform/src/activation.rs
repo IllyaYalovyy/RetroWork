@@ -491,6 +491,7 @@ impl<'a> ActivationContext<'a> {
             title: title.to_owned(),
             order,
             shown,
+            own: false,
         });
         Ok(())
     }

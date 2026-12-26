@@ -200,7 +200,7 @@ the headless driver advances its clock by the tooltip delay. Ids:
 | `context.<context>`, `context.<context>.<item>` | open context menu (`editor`, `tab`, `tree.<view>`, `list.<view>`, `view.<view>`) and its item |
 | `palette.query`, `palette.count`, `palette.empty` | command palette's search field (value is its text), count of matches and no-match hint |
 | `palette.item.<entry>` | palette row: label is the menu path, value the shortcut; selected while highlighted |
-| `palette.pin`, `palette.hide`, `palette.shortcut` | buttons of the highlighted palette row |
+| `palette.pin`, `palette.hide`, `palette.button`, `palette.shortcut` | buttons of the highlighted palette row |
 | `palette.hidden` | palette button that lists the hidden commands, and leads back |
 | `view.<view>.query`, `view.<view>.row.<n>` | search field of a list over the window such as Find File (`finder.files`), and its rows: label is the name, value what follows it; selected while highlighted |
 | `view.<view>.summary`, `view.<view>.empty`, `view.<view>.command.<command>` | line below such a list (`busy` until the rows answer the typed text), its hint without rows, and its buttons |
@@ -212,6 +212,7 @@ the headless driver advances its clock by the tooltip delay. Ids:
 | `toolbar.<item>.tooltip`, `toolbar.<item>.unavailable` | shown tooltip; why the selected choice cannot run |
 | `toolbar.profile` | selector of the profile, at the right end of the toolbar |
 | `toolbar.<item>.<command>` | a command that changes the choices of a selector, after them in its dropdown |
+| `toolbar.<group>.<n>`, `toolbar.<group>.add` | button at position `n` of a group that the user made, whose id is `own.<number>`; the button that adds the first one |
 | `context.toolbar.buttons.<group>` | a group of toolbar buttons in the menu of the toolbar, selected while it is shown |
 | `dock.<left\|left-lower\|bottom\|right>` | shown dock or left pane |
 | `dock.<location>.tab.<view>`, `dock.<location>.close` | docked view tab, and the close button on the front one |

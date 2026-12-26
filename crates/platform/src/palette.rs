@@ -208,9 +208,9 @@ impl Platform {
                 MenuContext::Editor => "Editor",
                 MenuContext::Tab => "Tab",
                 MenuContext::Panel => "Panel",
-                MenuContext::Toolbar => "Toolbar",
                 MenuContext::Text => "Text",
-                MenuContext::Gutter(_) => continue,
+                // These act on what the pointer is at.
+                MenuContext::Toolbar | MenuContext::Gutter(_) => continue,
                 MenuContext::TreeNode(view)
                 | MenuContext::ListRow(view)
                 | MenuContext::Content(view) => contributions

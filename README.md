@@ -32,7 +32,10 @@ and buttons for one kind of work: *Editing*, *Debug*, *Git* or *Search*.
 and the step buttons on the toolbar, and goes away with it. Each profile keeps
 what you change while it is in use. **View > Profile > New Profile** makes
 your own from what is on screen. A right-click on the toolbar shows and hides
-its groups of buttons.
+its groups of buttons, and **Add Button…** there puts any command on it. **New
+Button Group…** makes a named group of your own buttons. The profile in use
+shows it, and others when you choose it there. Drag its buttons to change their
+order, and right-click one to remove it or to rename or delete the group.
 
 Split Right (Ctrl+Alt+Shift+V) and Split Down (Ctrl+Alt+Shift+D), in the View
 menu and in a document tab's context menu, show the document in a second
@@ -779,14 +782,15 @@ keyboard back. A command without an availability rule is listed as ready and say
 why it did nothing, as from its menu.
 
 Before you type, the palette lists the commands you pinned, then the ones you
-ran from it last. Three keys, also buttons on the highlighted row, change the
-palette: `Alt+P` pins the command or unpins it, `Alt+H` hides it from the
-palette, and `Alt+Enter` asks for another shortcut. Hidden commands are listed
-by **N hidden** at the bottom, where `Alt+H` shows them again. These choices
-survive a restart. Settings change the rest: `palette.width` and
-`palette.height` in pixels, `palette.position` (`"top"` or `"middle"`),
-`palette.recent-commands` (how many recent ones, `0` for none) and
-`palette.unavailable-commands` (`false` leaves out what cannot run now).
+ran from it last. Four keys, also buttons on the highlighted row, act on the
+command: `Alt+P` pins it or unpins it, `Alt+H` hides it from the palette,
+`Alt+T` puts a button for it on the toolbar, and `Alt+Enter` asks for another
+shortcut. Hidden commands are listed by **N hidden** at the bottom, where
+`Alt+H` shows them again. These choices survive a restart. Settings change the
+rest: `palette.width` and `palette.height` in pixels, `palette.position`
+(`"top"` or `"middle"`), `palette.recent-commands` (how many recent ones, `0`
+for none) and `palette.unavailable-commands` (`false` leaves out what cannot
+run now).
 
 `Alt` with a letter opens a menu; hold `Alt` to see the letters underlined in the
 titles. `Up` and `Down` go through its items, `Left` and `Right` to the menus

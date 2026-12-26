@@ -300,6 +300,10 @@ impl ResourceChange {
 pub enum FocusTarget {
     /// The command palette, which the front end opens.
     CommandPalette,
+    /// The command palette, to choose a command for the one named here. That one
+    /// runs with these arguments, to which the front end adds the `command`, its
+    /// `args` and its `title` that were chosen.
+    CommandFor(CommandId, Value),
     /// The dialog that changes the shortcut which runs a command with these
     /// arguments, which the front end opens.
     ShortcutOf(CommandId, Option<Value>),

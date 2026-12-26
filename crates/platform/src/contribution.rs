@@ -172,7 +172,7 @@ pub struct ToolbarItem {
 }
 
 /// Toolbar buttons that are shown and hidden together. The profile in use
-/// decides which groups are shown; see [`crate::Shell::shown_buttons`].
+/// decides which groups are shown; see [`crate::Platform::toolbar`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolbarGroup {
     /// Unique within the toolbar.
@@ -183,6 +183,8 @@ pub struct ToolbarGroup {
     pub order: i32,
     /// Whether a profile that does not name the group shows it.
     pub shown: bool,
+    /// Whether the user made it.
+    pub own: bool,
 }
 
 /// A button beside the tabs of a dock, shown while its view is in front. Its

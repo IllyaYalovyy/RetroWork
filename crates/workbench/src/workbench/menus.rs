@@ -79,11 +79,14 @@ enum MenuSource {
     Context(MenuContext, Option<MenuOrigin>),
 }
 
-/// The source position a pointer menu acts on.
-#[derive(Clone, Copy, PartialEq)]
+/// What a pointer menu acts on.
+#[derive(Clone, PartialEq)]
 pub(super) enum MenuOrigin {
     Editor(DocumentId, TextPoint),
     Gutter(GutterClick),
+    /// A group of the user's buttons or one of them, as the arguments that name
+    /// it.
+    Buttons(Value),
 }
 
 /// One item of a menu.
@@ -455,8 +458,8 @@ impl Workbench {
     }
 
     /// Shows the items of `context` with their commands' availability at
-    /// `position`. A context without items opens nothing. A pointer menu runs
-    /// against its original source position.
+    /// `position`. A context without items opens nothing. A pointer menu acts on
+    /// what it was opened at.
     pub(super) fn open_context_menu(
         &mut self,
         context: MenuContext,
@@ -594,7 +597,9 @@ impl Workbench {
     fn menu_rows(&self, source: &MenuSource, scope: Scope) -> Vec<MenuRow> {
         match source {
             MenuSource::Bar(menu) | MenuSource::Label(menu, _) => self.bar_rows(menu, scope),
-            MenuSource::Context(context, origin) => self.context_rows(context, *origin, scope),
+            MenuSource::Context(context, origin) => {
+                self.context_rows(context, origin.as_ref(), scope)
+            }
         }
     }
 
@@ -653,14 +658,15 @@ impl Workbench {
     fn context_rows(
         &self,
         context: &MenuContext,
-        origin: Option<MenuOrigin>,
+        origin: Option<&MenuOrigin>,
         scope: Scope,
     ) -> Vec<MenuRow> {
         let contributions = self.platform.contributions();
         let name = context.name();
-        let (clicked, gutter_args) = match origin {
-            Some(MenuOrigin::Editor(document, point)) => (Some((document, point)), None),
+        let (clicked, pointed) = match origin {
+            Some(MenuOrigin::Editor(document, point)) => (Some((*document, *point)), None),
             Some(MenuOrigin::Gutter(click)) => (None, Some(serde_json::json!(click))),
+            Some(MenuOrigin::Buttons(args)) => (None, Some(args.clone())),
             None => (None, None),
         };
         (contributions.context_menu_items(context).into_iter())
@@ -685,7 +691,7 @@ impl Workbench {
                     });
                     return rows.collect();
                 }
-                let args = gutter_args.clone().or_else(|| item.args.clone());
+                let args = pointed.clone().or_else(|| item.args.clone());
                 let disabled = self
                     .platform
                     .command_disabled_reason(&item.command, args.as_ref());

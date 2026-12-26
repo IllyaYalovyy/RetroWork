@@ -16,8 +16,8 @@ use serde_json::{Value, json};
 
 use crate::{
     ActivationContext, ActivationError, Choice, CommandContext, CommandDefinition, CommandError,
-    CommandId, DockLayout, MenuContext, MenuId, NameRequest, Setting, SettingDefinition, Settings,
-    Shell, ToolbarGroup, ViewId, ViewLocation, core::MENU_VIEW,
+    CommandId, DockLayout, MenuId, NameRequest, Setting, SettingDefinition, Settings, Shell,
+    ToolbarGroup, ViewId, ViewLocation, core::MENU_VIEW,
 };
 
 /// Puts a profile into use (View > Profile). Argument: `profile`, its name.
@@ -30,15 +30,12 @@ pub const COMMAND_NEW_PROFILE: &str = "view.new-profile";
 pub const COMMAND_RENAME_PROFILE: &str = "view.rename-profile";
 /// Deletes the user's profile in use.
 pub const COMMAND_DELETE_PROFILE: &str = "view.delete-profile";
-/// Shows or hides a group of toolbar buttons in the profile in use (View >
-/// Toolbar Buttons and the menu of the toolbar). Argument: `group`, its id.
-pub const COMMAND_BUTTONS: &str = "view.toolbar-buttons";
 
 /// The setting that holds the profiles that the user made.
 const PROFILES_SETTING: &str = "workbench.profiles";
 /// The profile of a fresh launch.
 pub const EDITING: &str = "editing";
-/// How many characters the name of a profile can have.
+/// How many characters the name of a profile or a group of buttons can have.
 const LONGEST_NAME: usize = 40;
 
 /// A profile that a module contributes. It shows what the profile Editing
@@ -221,10 +218,17 @@ impl Shell {
         self.profiles.groups = groups;
     }
 
-    /// The groups of toolbar buttons that the profile in use shows, in display
-    /// order.
-    pub fn shown_buttons(&self) -> impl Iterator<Item = &ToolbarGroup> {
-        (self.profiles.groups.iter()).filter(|group| self.shows_buttons(group))
+    /// What the user reads as the name of the profile in use.
+    pub(crate) fn profile_title(&self) -> &str {
+        let current = self.profile();
+        (self.profiles.specs.iter())
+            .find(|spec| spec.id == current)
+            .map_or(current, |spec| &spec.title)
+    }
+
+    /// The groups of toolbar buttons that modules contributed, in display order.
+    pub(crate) fn button_groups(&self) -> &[ToolbarGroup] {
+        &self.profiles.groups
     }
 
     /// The contributed profiles that are in use while a command is possible, by
@@ -236,16 +240,24 @@ impl Shell {
     }
 
     /// Whether the profile in use shows the toolbar buttons of `group`.
-    fn shows_buttons(&self, group: &ToolbarGroup) -> bool {
+    pub(crate) fn shows_buttons(&self, group: &ToolbarGroup) -> bool {
         (self.profiles.toolbar.get(&group.id).copied()).unwrap_or(group.shown)
     }
 
     /// Shows or hides the toolbar buttons of `group` in the profile in use.
-    fn show_buttons(&mut self, group: &ToolbarGroup, shown: bool) {
+    pub(crate) fn show_buttons(&mut self, group: &ToolbarGroup, shown: bool) {
         if shown == group.shown {
             self.profiles.toolbar.remove(&group.id);
         } else {
             self.profiles.toolbar.insert(group.id.clone(), shown);
+        }
+    }
+
+    /// Forgets in which profiles the group of buttons `id` is shown.
+    pub(crate) fn forget_buttons(&mut self, id: &str) {
+        self.profiles.toolbar.remove(id);
+        for left in self.profiles.left.values_mut() {
+            left.toolbar.remove(id);
         }
     }
 
@@ -420,36 +432,22 @@ impl OwnProfiles {
         if self.setting.get().iter().any(|own| own.name == current) {
             return Ok(current.to_owned());
         }
-        let title = (shell.profiles.specs.iter())
-            .find(|spec| spec.id == current)
-            .map_or(current, |spec| &spec.title);
-        Err(format!("{title} is a built-in profile"))
+        Err(format!("{} is a built-in profile", shell.profile_title()))
     }
 
-    /// The trimmed `name`, unless a profile other than `renamed` has it or it
-    /// cannot be a name.
+    /// The trimmed `name`, unless a profile other than `renamed` has it.
     fn free_name(
         &self,
         name: &str,
         renamed: Option<&str>,
         shell: &Shell,
     ) -> Result<String, CommandError> {
-        let name = name.trim();
-        if name.is_empty() || name.chars().count() > LONGEST_NAME {
-            return Err(CommandError::failed(format!(
-                "Enter a name of at most {LONGEST_NAME} characters"
-            )));
-        }
-        let same = |other: &str| other.to_lowercase() == name.to_lowercase();
-        let taken = (shell.profiles.specs.iter()).any(|spec| same(&spec.id) || same(&spec.title))
-            || (self.setting.get().iter())
-                .any(|own| same(&own.name) && Some(own.name.as_str()) != renamed);
-        if taken {
-            return Err(CommandError::failed(format!(
-                "There is a profile {name} already"
-            )));
-        }
-        Ok(name.to_owned())
+        let contributed =
+            (shell.profiles.specs.iter()).flat_map(|spec| [spec.id.clone(), spec.title.clone()]);
+        let own = (self.setting.get().into_iter())
+            .map(|own| own.name)
+            .filter(|name| Some(name.as_str()) != renamed);
+        free_name("profile", name, contributed.chain(own))
     }
 
     /// Every profile, with the one in use selected.
@@ -550,6 +548,27 @@ impl OwnProfiles {
     }
 }
 
+/// The trimmed `name`, unless one of `taken` is the same or it cannot be a name.
+/// `what` gets the name.
+pub(crate) fn free_name(
+    what: &str,
+    name: &str,
+    mut taken: impl Iterator<Item = String>,
+) -> Result<String, CommandError> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > LONGEST_NAME {
+        return Err(CommandError::failed(format!(
+            "Enter a name of at most {LONGEST_NAME} characters"
+        )));
+    }
+    if taken.any(|other| other.to_lowercase() == name.to_lowercase()) {
+        return Err(CommandError::failed(format!(
+            "There is a {what} {name} already"
+        )));
+    }
+    Ok(name.to_owned())
+}
+
 /// Asks for the name of a profile that `command` takes.
 fn ask(
     shell: &mut Shell,
@@ -597,7 +616,6 @@ pub(crate) fn contribute(
         setting,
         settings: cx.require_service::<Settings>()?,
     });
-    contribute_buttons(cx)?;
     let menu = MenuId::literal(MENU_VIEW);
 
     let command = CommandId::literal(COMMAND_PROFILE);
@@ -640,46 +658,6 @@ pub(crate) fn contribute(
         )?;
     }
     Ok(move |shell: &Shell| own.definition(shell))
-}
-
-/// Registers the command that shows and hides groups of toolbar buttons.
-fn contribute_buttons(cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
-    let command = CommandId::literal(COMMAND_BUTTONS);
-    cx.register_command(
-        CommandDefinition::new(command.clone(), "Toolbar Buttons", |cx| {
-            let name = cx.string_arg("group")?;
-            let group = (cx.shell.profiles.groups.iter())
-                .find(|group| group.id == name)
-                .cloned()
-                .ok_or_else(|| CommandError::InvalidArguments(format!("no buttons `{name}`")))?;
-            let shown = !cx.shell.shows_buttons(&group);
-            cx.shell.show_buttons(&group, shown);
-            Ok(())
-        })
-        .requires_arguments()
-        .choices(|shell, _| {
-            (shell.profiles.groups.iter())
-                .map(|group| Choice {
-                    id: group.id.clone(),
-                    label: group.title.clone(),
-                    args: json!({ "group": group.id }),
-                    selected: shell.shows_buttons(group),
-                    unavailable: None,
-                })
-                .collect()
-        }),
-    )?;
-    cx.command_keywords(&command, &["palette", "icons", "show", "hide"])?;
-    let menu = MenuId::literal(MENU_VIEW);
-    cx.menu_item(
-        menu,
-        "toolbar-buttons",
-        "Toolbar Buttons",
-        command.clone(),
-        None,
-        202,
-    )?;
-    cx.context_menu_item(MenuContext::Toolbar, "buttons", "Buttons", command, None, 0)
 }
 
 #[cfg(test)]

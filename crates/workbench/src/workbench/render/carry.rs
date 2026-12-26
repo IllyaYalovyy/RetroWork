@@ -1,8 +1,8 @@
-//! Moving tabs with the pointer. While a tab is carried, the docks and the
-//! document area show the places that can take it.
+//! Moving tabs and the user's own toolbar buttons with the pointer. While a tab
+//! is carried, the docks and the document area show the places that can take it.
 
 use gpui::{InteractiveElement, component::StyledExt as _, relative};
-use retrowork_platform::{DocumentId, GroupId, SplitAxis};
+use retrowork_platform::{DocumentId, GroupId, SplitAxis, buttons::ButtonPlace};
 
 use super::*;
 
@@ -17,18 +17,23 @@ pub(super) struct CarriedDocument {
     pub(super) document: DocumentId,
 }
 
-/// The kinds of tabs that can be carried.
+/// A button of the user on its way to another place.
+#[derive(Clone)]
+pub(super) struct CarriedButton(pub(super) ButtonPlace);
+
+/// What can be carried.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum TabKind {
+pub(super) enum Carried {
     View,
     Document,
+    Button,
 }
 
-/// The title of a carried tab, drawn at the pointer. The toolkit keeps it for
-/// as long as the tab is carried.
+/// The title of what is carried, drawn at the pointer. The toolkit keeps it for
+/// as long as that goes on.
 pub(in crate::workbench) struct CarriedTitle {
     title: SharedString,
-    kind: TabKind,
+    kind: Carried,
 }
 
 impl Render for CarriedTitle {
@@ -92,17 +97,18 @@ impl Zone {
 }
 
 impl Workbench {
-    /// Lets the pointer carry `tab`, which stands for `value` and has `title`.
+    /// Lets the pointer carry `element`, which stands for `value` and has
+    /// `title`.
     pub(super) fn carried<T: 'static>(
-        tab: Stateful<Div>,
+        element: Stateful<Div>,
         value: T,
-        kind: TabKind,
+        kind: Carried,
         title: &str,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let owner = cx.weak_entity();
         let title = SharedString::from(title.to_owned());
-        tab.on_drag(value, move |_, _, _, cx| {
+        element.on_drag(value, move |_, _, _, cx| {
             let title = title.clone();
             let carried = cx.new(|_| CarriedTitle { title, kind });
             let _ = owner.update(cx, |this, cx| {
@@ -113,8 +119,8 @@ impl Workbench {
         })
     }
 
-    /// Whether the pointer carries a tab of `kind` now.
-    pub(super) fn carries(&self, kind: TabKind, cx: &App) -> bool {
+    /// Whether the pointer carries something of `kind` now.
+    pub(super) fn carries(&self, kind: Carried, cx: &App) -> bool {
         (self.carried.as_ref())
             .and_then(WeakEntity::upgrade)
             .is_some_and(|carried| carried.read(cx).kind == kind)
@@ -157,6 +163,22 @@ impl Workbench {
             }))
     }
 
+    /// Makes `target` take a carried button into the place `to`.
+    pub(super) fn takes_buttons<E: InteractiveElement>(
+        target: E,
+        to: ButtonPlace,
+        cx: &Context<Self>,
+    ) -> E {
+        target
+            .drag_over::<CarriedButton>(|style, _, _, _| style.bg(highlight()))
+            .on_drop(cx.listener(move |this, from: &CarriedButton, window, cx| {
+                if this.shutdown.is_none() {
+                    this.platform.move_button(&from.0, &to);
+                    this.after_change(window, cx);
+                }
+            }))
+    }
+
     /// The part of a dock that takes a carried view: everything below the
     /// tabs, or the `zone` where a hidden dock will appear.
     pub(super) fn view_zone(
@@ -165,7 +187,7 @@ impl Workbench {
         zone: Zone,
         cx: &Context<Self>,
     ) -> Option<Div> {
-        if !self.carries(TabKind::View, cx) {
+        if !self.carries(Carried::View, cx) {
             return None;
         }
         let id = format!("dock.{}.target", location.as_str());
@@ -199,7 +221,7 @@ impl Workbench {
         prefix: &str,
         cx: &Context<Self>,
     ) -> Vec<Div> {
-        if !self.carries(TabKind::Document, cx) {
+        if !self.carries(Carried::Document, cx) {
             return Vec::new();
         }
         let groups = self.platform.shell().editor_groups();

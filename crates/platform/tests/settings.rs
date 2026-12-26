@@ -192,7 +192,8 @@ fn defaults_apply_without_files_and_are_documented() {
             "tools.editor",
             "tools.program",
             "workbench.profiles",
-            SETTING_RESTORE_DOCUMENTS
+            SETTING_RESTORE_DOCUMENTS,
+            "workbench.toolbar-groups"
         ]
     );
     let limit = fixture.entry("sample.limit");

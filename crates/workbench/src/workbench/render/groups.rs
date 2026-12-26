@@ -2,7 +2,7 @@
 //! shows its front document; two groups are panels of the component library's
 //! resizable group, with a divider between them.
 
-use super::carry::{CarriedDocument, TabKind};
+use super::carry::{Carried, CarriedDocument};
 use super::*;
 use gpui::component::{h_resizable, resizable_panel, v_resizable};
 use retrowork_platform::{DocumentId, EditorGroup, GroupId, SplitAxis, groups::MIN_SHARE};
@@ -210,7 +210,7 @@ impl Workbench {
             .tab(element_id, &title, folder, selected, emphasized)
             .when(preview, |tab| tab.italic());
         let carried = CarriedDocument { group, document };
-        let element = Self::carried(element, carried, TabKind::Document, &title, cx);
+        let element = Self::carried(element, carried, Carried::Document, &title, cx);
         Self::takes_documents(element, group, Some(document), cx)
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 if this.shutdown.is_some() {

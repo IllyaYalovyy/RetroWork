@@ -882,7 +882,12 @@ impl Workbench {
             // The palette is modal: whatever else is pending waits for it
             // to close.
             Some(FocusTarget::CommandPalette) => {
-                self.show_palette(window, cx);
+                self.show_palette(None, window, cx);
+                cx.notify();
+                return;
+            }
+            Some(FocusTarget::CommandFor(command, args)) => {
+                self.show_palette(Some((command, args)), window, cx);
                 cx.notify();
                 return;
             }

@@ -1,12 +1,22 @@
-//! The toolbar: the buttons and selectors modules contributed, drawn in the
-//! style View > Toolbar chose.
+//! The toolbar: the buttons and selectors that modules contributed and the
+//! buttons that the user put there, drawn in the style View > Toolbar chose.
 
 use std::{collections::HashMap, sync::LazyLock};
 
 use super::*;
-use gpui::{AnyView, assets::IconName, component::Icon};
-use retrowork_platform::{MenuContext, ToolbarItem, profiles};
+use gpui::{AnyView, InteractiveElement, assets::IconName, component::Icon};
+use retrowork_platform::{
+    MenuContext, ModuleId, ToolbarGroup, ToolbarItem,
+    buttons::{ButtonPlace, COMMAND_ADD_BUTTON},
+    core::CORE_MODULE_ID,
+    profiles,
+};
+use serde_json::json;
 
+use super::{
+    carry::{Carried, CarriedButton},
+    menus::MenuOrigin,
+};
 use crate::toolbar::{ToolbarChoice, ToolbarStyle};
 
 /// The widest a selector is drawn; a longer choice is cut short, and its
@@ -28,6 +38,11 @@ static ICONS: LazyLock<HashMap<String, IconName>> = LazyLock::new(|| {
         })
         .collect()
 });
+
+/// The module that buttons belong to which no plugin contributed.
+fn core_module() -> ModuleId {
+    ModuleId::literal(CORE_MODULE_ID)
+}
 
 /// The catalog icon `name` names, if there is one.
 pub(in crate::workbench) fn icon_named(name: &str) -> Option<IconName> {
@@ -69,27 +84,27 @@ fn tooltip(
 
 impl Workbench {
     /// The groups of buttons that the profile in use shows, and the selector of
-    /// the profile at the right end. A right-click offers the groups.
+    /// the profile at the right end. A right-click offers the groups and buttons
+    /// of one's own.
     pub(super) fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let style = (self.platform.services().get::<ToolbarChoice>())
             .map_or_else(ToolbarStyle::default, |choice| choice.get());
-        let items = self.platform.contributions().toolbar();
-        let shown = (self.platform.shell().shown_buttons()).map(|group| Some(&group.id));
         let mut buttons: Vec<AnyElement> = Vec::new();
-        for group in std::iter::once(None).chain(shown) {
-            let items: Vec<_> = (items.iter().copied())
-                .filter(|item| item.group.as_ref() == group)
-                .collect();
-            if items.is_empty() {
+        for (group, items) in self.platform.toolbar() {
+            let own = group.filter(|group| group.own);
+            if items.is_empty() && own.is_none() {
                 continue;
             }
             if !buttons.is_empty() {
                 let line = div().w(px(1.)).h(px(18.)).bg(border());
                 buttons.push(line.into_any_element());
             }
-            buttons.extend(self.render_toolbar_group(items, style, cx));
+            match own {
+                Some(group) => buttons.push(self.render_own_buttons(&group, items, style, cx)),
+                None => buttons.extend(self.render_toolbar_group(&items, style, cx)),
+            }
         }
-        div()
+        let toolbar = div()
             .id("toolbar")
             .min_h(px(TOOLBAR_HEIGHT))
             .flex_none()
@@ -111,15 +126,67 @@ impl Workbench {
                     .gap_y_1()
                     .children(buttons),
             )
-            .child(self.render_profile_selector(style, cx))
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                    this.open_context_menu(MenuContext::Toolbar, event.position, None, window, cx);
-                    window.prevent_default();
-                    cx.stop_propagation();
-                }),
-            )
+            .child(self.render_profile_selector(style, cx));
+        Self::with_toolbar_menu(toolbar, None, cx)
+    }
+
+    /// Makes a right-click on `target` open the menu of the toolbar. It acts on
+    /// the group or the button that `pointed` names.
+    fn with_toolbar_menu<E: InteractiveElement>(
+        target: E,
+        pointed: Option<Value>,
+        cx: &Context<Self>,
+    ) -> E {
+        target.on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                let origin = pointed.clone().map(MenuOrigin::Buttons);
+                this.open_context_menu(MenuContext::Toolbar, event.position, origin, window, cx);
+                window.prevent_default();
+                cx.stop_propagation();
+            }),
+        )
+    }
+
+    /// A group that the user made. Its buttons can be carried to another place in
+    /// it or in another such group. An empty one has a button that adds the first.
+    fn render_own_buttons(
+        &self,
+        group: &ToolbarGroup,
+        items: Vec<ToolbarItem>,
+        style: ToolbarStyle,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let place = |button| ButtonPlace {
+            group: group.id.clone(),
+            button,
+        };
+        let pointed = json!({ "group": group.id });
+        let mut buttons = Vec::new();
+        if items.is_empty() {
+            let add = ToolbarItem {
+                id: format!("{}.add", group.id),
+                title: "Add Button…".to_owned(),
+                icon: Some("plus".to_owned()),
+                command: CommandId::literal(COMMAND_ADD_BUTTON),
+                args: Some(pointed.clone()),
+                order: 0,
+                group: Some(group.id.clone()),
+                owner: core_module(),
+            };
+            buttons.push(self.render_toolbar_button(&add, style, cx));
+        }
+        for item in items {
+            let place = place(item.order as usize);
+            let button = self.render_toolbar_button(&item, style, cx);
+            let button = Self::with_toolbar_menu(button, Some(json!(place)), cx);
+            let button = Self::takes_buttons(button, place.clone(), cx);
+            let (value, kind) = (CarriedButton(place), Carried::Button);
+            buttons.push(Self::carried(button, value, kind, &item.title, cx));
+        }
+        let row = div().flex().flex_none().items_center().gap_1();
+        let row = Self::with_toolbar_menu(row.children(buttons), Some(pointed), cx);
+        Self::takes_buttons(row, place(usize::MAX), cx).into_any_element()
     }
 
     /// Whether the choices of a selector or a context menu are open, which a
@@ -140,7 +207,7 @@ impl Workbench {
             args: None,
             order: 0,
             group: None,
-            owner: retrowork_platform::ModuleId::literal(retrowork_platform::core::CORE_MODULE_ID),
+            owner: core_module(),
         };
         self.render_selector(&item, choices, style, cx)
     }
@@ -149,11 +216,11 @@ impl Workbench {
     /// line, so a choice and the action it configures wrap together.
     fn render_toolbar_group(
         &self,
-        items: Vec<&ToolbarItem>,
+        items: &[ToolbarItem],
         style: ToolbarStyle,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let mut items = (items.into_iter())
+        let mut items = (items.iter())
             .map(|item| (item, self.platform.command_choices(&item.command)))
             .peekable();
         let mut groups = Vec::new();
@@ -180,7 +247,7 @@ impl Workbench {
         item: &ToolbarItem,
         style: ToolbarStyle,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> Stateful<Div> {
         let element_id = format!("toolbar.{}", item.id);
         let (command, args) = (item.command.clone(), item.args.clone());
         let disabled = self
@@ -245,7 +312,6 @@ impl Workbench {
                     .disabled_reason(disabled)
                     .element(&self.frame),
             )
-            .into_any_element()
     }
 
     /// A toolbar button of a choosing command: it shows the selected choice

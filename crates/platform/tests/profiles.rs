@@ -1,16 +1,19 @@
 //! Profiles through the platform's public API: what each keeps, the ones that
-//! come with some work, and the ones the user makes.
+//! come with some work, and the ones the user makes, with buttons of their own.
 
 use std::{cell::Cell, path::Path, rc::Rc, time::Duration};
 
 use retrowork_platform::{
-    ActivationContext, ActivationError, CommandDefinition, CommandId, Module, ModuleManifest,
-    Platform, ProfileSpec, Shell, StateStore, TextModel, ViewContent, ViewId, ViewLocation,
-    ViewProvider,
-    core::{COMMAND_MOVE_PANEL, COMMAND_RESET_LAYOUT},
+    ActivationContext, ActivationError, CommandDefinition, CommandId, FocusTarget, Module,
+    ModuleManifest, Platform, ProfileSpec, Shell, StateStore, TextModel, ViewContent, ViewId,
+    ViewLocation, ViewProvider,
+    buttons::{
+        ButtonPlace, COMMAND_ADD_BUTTON, COMMAND_BUTTONS, COMMAND_DELETE_GROUP, COMMAND_NEW_GROUP,
+        COMMAND_REMOVE_BUTTON, COMMAND_RENAME_GROUP,
+    },
+    core::{COMMAND_MOVE_PANEL, COMMAND_RESET_LAYOUT, COMMAND_TOGGLE_LEFT_DOCK},
     profiles::{
-        COMMAND_BUTTONS, COMMAND_DELETE_PROFILE, COMMAND_NEW_PROFILE, COMMAND_PROFILE,
-        COMMAND_RENAME_PROFILE,
+        COMMAND_DELETE_PROFILE, COMMAND_NEW_PROFILE, COMMAND_PROFILE, COMMAND_RENAME_PROFILE,
     },
 };
 use serde_json::{Value, json};
@@ -94,9 +97,8 @@ fn seen(platform: &Platform) -> String {
         });
         tabs.collect::<Vec<_>>().join(" ")
     };
-    let buttons: Vec<_> = shell
-        .shown_buttons()
-        .map(|group| group.id.as_str())
+    let buttons: Vec<_> = (platform.toolbar().into_iter())
+        .filter_map(|(group, _)| Some(group?.title.to_lowercase()))
         .collect();
     format!(
         "{}: {} | {} | {}",
@@ -214,5 +216,98 @@ fn the_user_makes_renames_and_deletes_profiles() {
     assert_eq!(
         platform.command_disabled_reason(&delete, None).as_deref(),
         Some("Editing is a built-in profile")
+    );
+}
+
+/// The title, the icon and the position of each button in the last group of the
+/// toolbar.
+fn buttons(platform: &Platform) -> Vec<String> {
+    let (_, items) = platform.toolbar().pop().unwrap();
+    let button = |item: retrowork_platform::ToolbarItem| {
+        format!(
+            "{} {:?} {}",
+            item.title,
+            item.icon.unwrap_or_default(),
+            item.order
+        )
+    };
+    items.into_iter().map(button).collect()
+}
+
+#[test]
+fn the_user_makes_groups_of_buttons_for_a_profile() {
+    let folder = tempfile::tempdir().unwrap();
+    let going_on = Rc::new(Cell::new(false));
+    let mut platform = start(folder.path(), &going_on);
+    // The first use of a profile takes over what Editing shows.
+    let profile = |name: &str| json!({ "profile": name });
+    for name in ["job", "editing"] {
+        run(&mut platform, COMMAND_PROFILE, profile(name)).unwrap();
+    }
+
+    // A new group asks for its first button. It takes the icon that another
+    // button for the same command has.
+    run(&mut platform, COMMAND_NEW_GROUP, json!({"name": "Mine"})).unwrap();
+    assert_eq!(seen(&platform), "editing: [output] |  | mine");
+    let group = json!({ "group": "own.1" });
+    assert_eq!(
+        platform.shell_mut().take_focus_request(),
+        Some(FocusTarget::CommandFor(
+            CommandId::literal(COMMAND_ADD_BUTTON),
+            group.clone()
+        ))
+    );
+    for (command, title) in [
+        ("work.stop", "Stop"),
+        ("gone.command", "Gone"),
+        (COMMAND_TOGGLE_LEFT_DOCK, "Left Dock"),
+    ] {
+        let button = json!({ "command": command, "title": title });
+        run(&mut platform, COMMAND_ADD_BUTTON, button.clone()).unwrap();
+        let again = run(&mut platform, COMMAND_ADD_BUTTON, button).unwrap_err();
+        assert!(again.contains("Mine has a button"), "{again}");
+    }
+    // The module of one is missing, which keeps its place.
+    assert_eq!(
+        buttons(&platform),
+        ["Stop \"square\" 0", "Left Dock \"\" 2"]
+    );
+    let place = |button| ButtonPlace {
+        group: "own.1".to_owned(),
+        button,
+    };
+    platform.move_button(&place(2), &place(0));
+    assert_eq!(
+        buttons(&platform),
+        ["Left Dock \"\" 0", "Stop \"square\" 1"]
+    );
+
+    // Other profiles show the group when the user asks for it there.
+    run(&mut platform, COMMAND_PROFILE, profile("job")).unwrap();
+    assert!(seen(&platform).ends_with("| job"));
+    let first = json!({ "command": "work.stop", "title": "Stop" });
+    run(&mut platform, COMMAND_ADD_BUTTON, first).unwrap();
+    assert!(seen(&platform).ends_with("| job job buttons"));
+    run(&mut platform, COMMAND_BUTTONS, group.clone()).unwrap();
+    assert!(seen(&platform).ends_with("| job mine job buttons"));
+
+    // A renamed group stays where it is, also after a restart.
+    let renamed = json!({ "group": "own.1", "name": "Tools" });
+    run(&mut platform, COMMAND_RENAME_GROUP, renamed).unwrap();
+    stop(platform);
+    let mut platform = start(folder.path(), &going_on);
+    assert!(seen(&platform).ends_with("| job tools job buttons"));
+    let button = json!({ "group": "own.1", "button": 1 });
+    run(&mut platform, COMMAND_REMOVE_BUTTON, button).unwrap();
+    run(&mut platform, COMMAND_PROFILE, profile("editing")).unwrap();
+    assert_eq!(buttons(&platform), ["Left Dock \"\" 0"]);
+    run(&mut platform, COMMAND_DELETE_GROUP, group.clone()).unwrap();
+    assert_eq!(seen(&platform), "editing: [output] |  | ");
+    let delete = CommandId::literal(COMMAND_DELETE_GROUP);
+    assert_eq!(
+        platform
+            .command_disabled_reason(&delete, Some(&group))
+            .as_deref(),
+        Some("This is not a group of your own")
     );
 }
