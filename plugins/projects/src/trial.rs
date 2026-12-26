@@ -91,6 +91,7 @@ impl TestSetup {
     /// all of them.
     fn plan(self, scope: &Scope, names: &[String]) -> Result<TestPlan, String> {
         let request = Request {
+            in_terminal: false,
             action: &ActionId::TEST,
             scope,
             arguments: names,

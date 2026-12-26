@@ -211,12 +211,12 @@ impl ConfigurationsView {
         )];
         for run in &snapshot.set.runs {
             let id = format!("r/{}", key(&run.name));
-            let current = (targets.iter())
-                .find(|(unit, target)| unit.id == run.unit && target.id == run.target)
-                .map_or_else(
-                    || format!("{} {} (missing)", run.unit, run.target),
-                    |(unit, target)| target_label(unit, target),
-                );
+            let launched = (targets.iter())
+                .find(|(unit, target)| unit.id == run.unit && target.id == run.target);
+            let current = launched.map_or_else(
+                || format!("{} {} (missing)", run.unit, run.target),
+                |(unit, target)| target_label(unit, target),
+            );
             let target_choices = (targets.iter().enumerate())
                 .map(|(index, (unit, target))| {
                     let on = unit.id == run.unit && target.id == run.target;
@@ -253,7 +253,7 @@ impl ConfigurationsView {
             );
             let local_directory = (snapshot.local.run_directory.get(&run.name))
                 .map_or_else(|| "(none)".into(), |path| path.display().to_string());
-            let children = vec![
+            let mut children = vec![
                 TreeNode::leaf(
                     format!("{id}/name"),
                     format!("Name: {}  {SHARED}", run.name),
@@ -303,6 +303,12 @@ impl ConfigurationsView {
                 TreeNode::leaf(format!("{id}/duplicate"), "Duplicate"),
                 TreeNode::leaf(format!("{id}/delete"), "Delete"),
             ];
+            if launched.is_none_or(|(_, target)| target.kind != TargetKind::Test) {
+                let check = mark(run.terminal, false);
+                let label =
+                    format!("{check} Run in the terminal, to type into the program  {SHARED}");
+                children.insert(3, TreeNode::leaf(format!("{id}/terminal"), label));
+            }
             let active = snapshot.active_run.as_deref() == Some(run.name.as_str());
             let label = format!("{}{}", run.name, if active { " (active)" } else { "" });
             items.push(self.folder(id, label, false, children));
@@ -362,6 +368,10 @@ impl ConfigurationsView {
                     "use" => workspace.choose(kind, Some(name), cx)?,
                     "duplicate" => self.duplicate(kind, &name, &snapshot, cx)?,
                     "delete" => delete(workspace, kind, name, cx)?,
+                    "terminal" => edit_run(workspace, name, cx, |run, _| {
+                        run.terminal = !run.terminal;
+                        Ok("terminal setting".into())
+                    })?,
                     "set" | "name" | "env" | "local-env" | "arguments" | "directory"
                     | "local-directory" => {
                         return Err(CommandError::failed(
@@ -629,6 +639,7 @@ impl ConfigurationsView {
                             working_directory: None,
                             environment: BTreeMap::new(),
                             build: None,
+                            terminal: false,
                         });
                         name
                     }

@@ -80,7 +80,7 @@ pub use languages::Language;
 pub use registry::ProjectRegistry;
 pub use session::MAX_RECENT_PROJECTS;
 pub use source_trees::{SourceLink, SourceTreeTarget, SourceTrees, TargetSourceTree};
-pub use terminal::ShellPlace;
+pub use terminal::{ShellPlace, TerminalProgram};
 pub use verification::{CargoOutput, VerificationOutcome, VerificationRun};
 use views::{OutputView, TreeView};
 #[cfg(test)]
@@ -222,6 +222,8 @@ struct RunningTask {
     verification: Option<(VerificationRun, CargoOutput)>,
     batches: Option<module_tests::BatchRun>,
     debug: Option<(DebugProgram, DebugReady)>,
+    /// What runs in a terminal once this has built it.
+    program: Option<TerminalProgram>,
     manifest_edit: Option<Arc<()>>,
     stopped: bool,
 }
@@ -481,6 +483,8 @@ pub struct ProjectWorkspace {
     preparing: RefCell<Option<launch_save::PendingLaunch>>,
     argument_writer: RefCell<Option<argument_save::Writer>>,
     terminal_launches: Arc<()>,
+    /// Shows programs that run in a terminal, if the window has terminals.
+    terminal: RefCell<Option<terminal::StartProgram>>,
     /// Where local state of projects is stored; `None` keeps it in memory.
     local_state: Option<PathBuf>,
     observers: retrowork_platform::Registry<ConfigurationObserver>,
@@ -553,6 +557,7 @@ impl ProjectWorkspace {
             preparing: RefCell::default(),
             argument_writer: RefCell::default(),
             terminal_launches: Arc::default(),
+            terminal: RefCell::default(),
             coverage_editor: RefCell::default(),
         }
     }

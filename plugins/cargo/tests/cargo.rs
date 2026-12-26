@@ -1060,6 +1060,7 @@ fn debug_build_reports_only_the_requested_test_harness_with_symbols() {
                 build: Some(&build),
                 working_directory: None,
                 facts: &serde_json::Value::Null,
+                in_terminal: false,
             },
         )
         .unwrap();
@@ -1130,6 +1131,7 @@ fn workspace_clean_preview_leaves_an_existing_build_artifact() {
                     build: Some(&configuration),
                     working_directory: None,
                     facts: &serde_json::Value::Null,
+                    in_terminal: false,
                 },
             )
             .unwrap();

@@ -6,7 +6,7 @@
 //! the text is scrolled back.
 
 use std::{
-    collections::HashMap,
+    collections::BTreeMap,
     ffi::OsString,
     fs::{self, File},
     io,
@@ -16,6 +16,7 @@ use std::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
+    time::Instant,
 };
 
 use alacritty_terminal::{
@@ -78,6 +79,19 @@ pub struct Place {
 /// What a selection grows by.
 pub use alacritty_terminal::selection::SelectionType as Selecting;
 
+/// What runs in a new terminal.
+pub struct Start {
+    /// The program with its arguments.
+    pub command: Vec<OsString>,
+    /// The folder it starts in.
+    pub folder: PathBuf,
+    /// Variables on top of those of this process.
+    pub environment: BTreeMap<String, String>,
+    /// Whether it is a shell. That runs other programs and otherwise only waits
+    /// for a command.
+    pub is_shell: bool,
+}
+
 /// A program in a terminal, and what it wrote. Clones are about the same one.
 #[derive(Clone)]
 pub struct Screen(Arc<Inner>);
@@ -89,6 +103,7 @@ struct Inner {
     device: File,
     /// The process that was started here.
     process: u32,
+    is_shell: bool,
     facts: Arc<Facts>,
     links: Mutex<Links>,
 }
@@ -107,8 +122,8 @@ struct State {
     size: WindowSize,
     colors: Colors,
     has_keyboard: bool,
-    /// Whether the user typed anything.
-    was_used: bool,
+    /// When the user typed something last.
+    typed_at: Option<Instant>,
     status: Option<ExitStatus>,
     has_ended: bool,
 }
@@ -144,11 +159,17 @@ impl Dimensions for Cells {
 }
 
 impl Screen {
-    /// Starts the program `command` with its arguments in a new terminal.
+    /// Starts a program in a new terminal.
     pub fn start(
-        command: Vec<OsString>,
+        start: Start,
         tell: impl Fn(News) -> bool + Send + Sync + 'static,
     ) -> io::Result<Self> {
+        let Start {
+            command,
+            folder,
+            environment,
+            is_shell,
+        } = start;
         let words: Result<Vec<_>, _> = command.into_iter().map(OsString::into_string).collect();
         let mut words = words
             .map_err(|word| io::Error::other(format!("{} is not UTF-8 text", word.display())))?
@@ -159,11 +180,12 @@ impl Screen {
             ("COLORTERM", "truecolor"),
             ("TERM_PROGRAM", "RetroWork"),
         ];
+        let variables = variables.map(|(name, value)| (name.to_owned(), value.to_owned()));
         let options = tty::Options {
             shell: Some(tty::Shell::new(program, words.collect())),
+            working_directory: Some(folder.clone()),
             drain_on_exit: true,
-            env: HashMap::from(variables.map(|(name, value)| (name.into(), value.into()))),
-            ..tty::Options::default()
+            env: variables.into_iter().chain(environment).collect(),
         };
         let pty = tty::new(&options, FIRST_SIZE, 0)?;
         let (process, device) = (pty.child().id(), pty.file().try_clone()?);
@@ -177,7 +199,7 @@ impl Screen {
                 size: FIRST_SIZE,
                 colors: Colors::default(),
                 has_keyboard: false,
-                was_used: false,
+                typed_at: None,
                 status: None,
                 has_ended: false,
             }),
@@ -198,8 +220,9 @@ impl Screen {
             program,
             device,
             process,
+            is_shell,
             facts,
-            links: Mutex::default(),
+            links: Mutex::new(Links::from(folder)),
         })))
     }
 
@@ -219,9 +242,9 @@ impl Screen {
         self.0.facts.state().has_ended
     }
 
-    /// Whether the user typed anything here.
-    pub fn was_used(&self) -> bool {
-        self.0.facts.state().was_used
+    /// When the user typed something here last.
+    pub fn typed_at(&self) -> Option<Instant> {
+        self.0.facts.state().typed_at
     }
 
     /// Writes a line of the terminal's own below what the program wrote.
@@ -272,7 +295,7 @@ impl Screen {
         term.selection = None;
         drop(term);
         self.0.links().forget_missing();
-        self.0.facts.state().was_used = true;
+        self.0.facts.state().typed_at = Some(Instant::now());
         self.send_bytes(bytes);
     }
 
@@ -386,14 +409,17 @@ impl Screen {
         Some(name.trim().to_owned())
     }
 
-    /// Whether something else than the program that was started here is at work.
+    /// Whether a program is at work, and not only a shell that waits for a
+    /// command.
     pub fn is_busy(&self) -> bool {
-        !self.has_ended() && self.front().is_some_and(|front| front != self.0.process)
+        let is_waiting = || self.0.is_shell && self.front().is_none_or(|it| it == self.0.process);
+        !self.has_ended() && !is_waiting()
     }
 
-    /// The folder that the program started here is in.
+    /// The folder that the program started here is in. `None` once it ended.
     pub fn folder(&self) -> Option<PathBuf> {
-        fs::read_link(format!("/proc/{}/cwd", self.0.process)).ok()
+        let folder = fs::read_link(format!("/proc/{}/cwd", self.0.process)).ok();
+        folder.filter(|_| !self.has_ended())
     }
 
     /// The process that gets what the user types.

@@ -44,6 +44,13 @@ dependencies is enough to leave out the packages that cannot run a change.
   a letter with Ctrl or Alt, which are also shortcuts of the workbench. Sending
   both to the program and only the rest to the workbench is a rule that users can
   remember, and Ctrl+` always leads out.
+- **Programs run through `cargo run --quiet`, after a build of their own.**
+  Cargo sets the variables and the runner that its users expect, and replaces
+  itself with the program, which then has the terminal for itself. The build
+  before is the usual one, whose messages become problems; in the terminal
+  they would only be text, so `build.warnings="allow"` keeps the known
+  warnings away there. The other options are the same, so Cargo builds nothing
+  twice.
 
 ## External terminals
 

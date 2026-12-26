@@ -891,6 +891,7 @@ impl ProjectProvider for CargoProvider {
             arguments,
             build,
             working_directory,
+            in_terminal,
             facts,
         } = *request;
         self.availability(project, action, scope)?;
@@ -997,11 +998,16 @@ impl ProjectProvider for CargoProvider {
                 }
             }
             args.extend(settings.options());
-            if !coverage {
+            if !coverage && !in_terminal {
                 args.push(MESSAGE_FORMAT.into());
             }
         }
-        args.push("--color=always".into());
+        if in_terminal {
+            // Only the program writes there. The build before told the warnings.
+            args.extend(["--quiet", r#"--config=build.warnings="allow""#].map(Into::into));
+        } else {
+            args.push("--color=always".into());
+        }
         if debug_test {
             let profile = settings.profile.as_deref().unwrap_or("test");
             args.extend([
@@ -1063,6 +1069,7 @@ impl ProjectProvider for CargoProvider {
             spec.env.insert("CARGO_LLVM_COV_SETUP".into(), "no".into());
         }
         match Toolchain::from_facts(facts) {
+            _ if in_terminal => Ok(spec),
             Some(toolchain) => toolchain.pin(spec),
             None => Ok(without_install(spec)),
         }
@@ -1623,6 +1630,7 @@ mod tests {
             build,
             working_directory: None,
             facts: &Value::Null,
+            in_terminal: false,
         };
         CargoProvider.plan(&project(), &request)
     }
@@ -1723,11 +1731,27 @@ mod tests {
             build: None,
             working_directory: Some(Path::new("/data")),
             facts: &host,
+            in_terminal: false,
         };
         let spec = CargoProvider.plan(&project(), &elsewhere).unwrap();
         assert_eq!(spec.cwd, Path::new("/data"));
         // Run names no target of its own.
         assert!(!spec.args.iter().any(|arg| arg.starts_with("--target")));
+        let typed = Request {
+            in_terminal: true,
+            ..elsewhere
+        };
+        let typed = CargoProvider.plan(&project(), &typed).unwrap();
+        assert_eq!(typed.program, "cargo");
+        assert_eq!(
+            typed.args,
+            words(&[
+                "run",
+                "--quiet",
+                r#"--config=build.warnings="allow""#,
+                "--manifest-path=/work/Cargo.toml"
+            ])
+        );
         // Tests run from Cargo in the workspace, and a runner for the exact
         // target triple starts each test executable in the directory. The
         // command names the host triple, so Cargo cannot pick another.
@@ -2374,6 +2398,7 @@ mod tests {
                     build: None,
                     working_directory: None,
                     facts: &facts,
+                    in_terminal: false,
                 },
             )
             .unwrap_err();

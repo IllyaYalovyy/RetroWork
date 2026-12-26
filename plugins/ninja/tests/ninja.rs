@@ -136,6 +136,7 @@ fn target_policy_and_invalid_discovery_remain_provider_owned() {
         build: None,
         working_directory: None,
         facts: &serde_json::Value::Null,
+        in_terminal: false,
     };
     assert_eq!(
         NinjaProvider.plan(&project, &request(&[])).unwrap().args,

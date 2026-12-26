@@ -415,6 +415,9 @@ pub struct Request<'a> {
     pub build: Option<&'a BuildConfiguration>,
     /// Where the launched program runs; the project root when `None`.
     pub working_directory: Option<&'a Path>,
+    /// Whether Run is for a terminal: the tool writes nothing of its own, and is
+    /// found in [`ProjectProvider::terminal_environment`].
+    pub in_terminal: bool,
     /// What [`ProjectProvider::configuration_facts`] read when the project
     /// opened.
     pub facts: &'a serde_json::Value,

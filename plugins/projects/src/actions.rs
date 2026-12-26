@@ -1,5 +1,7 @@
 //! Project action planning, task ownership and output.
 
+use std::time::Instant;
+
 use super::*;
 use crate::session::counted;
 
@@ -104,9 +106,13 @@ impl ProjectWorkspace {
         let build = (launch.run.as_ref())
             .and_then(|run| run.build.as_deref())
             .or_else(|| configured.active_build().map(|build| build.name.as_str()));
+        let place = match &launch.run {
+            Some(run) if run.terminal && action == ActionId::RUN => " in the terminal",
+            _ => "",
+        };
         match build {
-            Some(build) => format!("{title} {name}: {target} with {build}"),
-            None => format!("{title} {name}: {target}"),
+            Some(build) => format!("{title} {name}: {target} with {build}{place}"),
+            None => format!("{title} {name}: {target}{place}"),
         }
     }
 
@@ -556,6 +562,37 @@ impl ProjectWorkspace {
         self.available_on(&action, &launch.scope)
     }
 
+    /// Shows programs that run in a terminal with `start` from now on.
+    pub fn show_programs(&self, start: impl Fn(TerminalProgram, &mut Shell) + 'static) {
+        *self.terminal.borrow_mut() = Some(Rc::new(start));
+    }
+
+    /// Explains why [`Self::run_in_terminal`] cannot start now.
+    pub fn run_in_terminal_available(&self) -> Result<(), String> {
+        let launch = self.terminal_request()?;
+        self.available_on(&ActionId::RUN, &launch.scope)
+    }
+
+    /// Runs what Run would start, but in a terminal, where the program can read
+    /// what the user types.
+    pub fn run_in_terminal(&self, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
+        self.reload(cx);
+        let launch = self.terminal_request().map_err(CommandError::Failed)?;
+        self.available_on(&ActionId::RUN, &launch.scope)
+            .map_err(CommandError::Failed)?;
+        let mut requested = self.requested_action(&ActionId::RUN, &launch)?;
+        requested.in_terminal = true;
+        self.save_before_launch(ActionId::RUN, launch, requested, cx)
+    }
+
+    fn terminal_request(&self) -> Result<Launch, String> {
+        let (action, launch) = self.run_request(false)?;
+        if action != ActionId::RUN {
+            return Err("tests do not run in the terminal".into());
+        }
+        Ok(launch)
+    }
+
     /// Runs the active run configuration, or the selected target without one.
     pub(super) fn run(
         &self,
@@ -830,6 +867,7 @@ impl ProjectWorkspace {
             ),
             frozen: false,
             debug: None,
+            in_terminal: *action == ActionId::RUN && run.is_some_and(|run| run.terminal),
             directory: run.and_then(|run| configured.working_directory(run, &current.project.root)),
             environment: run
                 .map(|run| configured.run_environment(run))
@@ -845,12 +883,65 @@ impl ProjectWorkspace {
         requested: RequestedAction,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
-        let planned = self
-            .plan_action(action, launch, &requested)
-            .inspect_err(|error| {
-                self.record_build_failure(action, launch, error.to_string());
-            })?;
+        if requested.in_terminal {
+            return self.start_in_terminal(launch, requested, cx);
+        }
+        let planned = self.plan_or_record(action, launch, &requested)?;
         self.spawn_action(action, launch, requested, planned, cx)
+    }
+
+    /// Plans an action. Why it cannot run is recorded like a failed build.
+    fn plan_or_record(
+        &self,
+        action: &ActionId,
+        launch: &Launch,
+        requested: &RequestedAction,
+    ) -> Result<PreparedAction, CommandError> {
+        self.plan_action(action, launch, requested)
+            .inspect_err(|error| self.record_build_failure(action, launch, error.to_string()))
+    }
+
+    /// Builds what `launch` runs, which lists its problems, and then runs it in a
+    /// terminal.
+    fn start_in_terminal(
+        &self,
+        launch: &Launch,
+        requested: RequestedAction,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<(), CommandError> {
+        if self.terminal.borrow().is_none() {
+            return Err(CommandError::failed("this window has no terminal"));
+        }
+        let run = self.plan_or_record(&ActionId::RUN, launch, &requested)?;
+        let build = Launch {
+            arguments: Vec::new(),
+            base: Vec::new(),
+            ..launch.clone()
+        };
+        let mut building = requested.clone();
+        building.definition = (requested.provider.actions().iter())
+            .find(|definition| definition.id == ActionId::BUILD.as_str())
+            .ok_or_else(|| CommandError::failed("this project has no Build action"))?;
+        let mut planned = self.plan_or_record(&ActionId::BUILD, &build, &building)?;
+        let place = (self.state.borrow().active).shell_place(run.spec.cwd.clone());
+        let name = launch.run.as_ref().map(|run| run.name.clone());
+        planned.program = Some(TerminalProgram {
+            title: name.unwrap_or_else(|| launch.describe(&requested.project)),
+            asked_at: Instant::now(),
+            takes_keyboard: true,
+            caret: terminal::caret(cx.shell),
+            place,
+            spec: run.spec,
+        });
+        self.spawn_action(&ActionId::BUILD, &build, building, planned, cx)?;
+        let mut state = self.state.borrow_mut();
+        state.last_launch = Some(Rc::new(LastLaunch {
+            session: state.active.id,
+            action: ActionId::RUN,
+            launch: launch.clone(),
+            requested,
+        }));
+        Ok(())
     }
 
     fn plan_action(
@@ -902,6 +993,7 @@ impl ProjectWorkspace {
             },
             build: build.as_ref(),
             working_directory: directory.as_deref(),
+            in_terminal: requested.in_terminal && *action == ActionId::RUN,
             facts: &configured.facts,
         };
         let mut spec = match &launch.source {
@@ -938,6 +1030,7 @@ impl ProjectWorkspace {
             spec,
             warning: (configured.error.as_ref()).map(|error| error.message.clone()),
             debug_environment,
+            program: None,
             manifest_edit: None,
             coverage,
         })
@@ -956,6 +1049,7 @@ impl ProjectWorkspace {
             spec,
             warning,
             debug_environment,
+            program,
             manifest_edit,
             coverage,
         } = prepared;
@@ -1153,6 +1247,7 @@ impl ProjectWorkspace {
                         ready,
                     )
                 }),
+            program,
             manifest_edit,
             stopped: false,
         });
@@ -1406,6 +1501,10 @@ impl ProjectWorkspace {
                     .debug
                     .take()
                     .filter(|_| result.outcome.succeeded() && !running.stopped);
+                let program = running
+                    .program
+                    .take()
+                    .filter(|_| result.outcome.succeeded() && !running.stopped);
                 let reload = running.manifest_edit.take().map(|lease| {
                     drop(lease);
                     session.manifest_revision += 1;
@@ -1423,6 +1522,13 @@ impl ProjectWorkspace {
                 }
                 if let Some(id) = reload {
                     self.reload_project(Some(id), cx).ok();
+                }
+                if let Some(mut program) = program {
+                    program.takes_keyboard = program.caret == terminal::caret(cx.shell);
+                    let start = self.terminal.borrow().clone();
+                    if let Some(start) = start {
+                        start(program, cx.shell);
+                    }
                 }
                 if let Some((mut program, ready)) = debug {
                     match artifact {
@@ -1528,6 +1634,8 @@ pub(super) struct RequestedAction {
     local: BTreeSet<String>,
     pub(super) frozen: bool,
     debug: Option<DebugReady>,
+    /// Whether the program runs in a terminal after it is built.
+    in_terminal: bool,
 }
 
 impl RequestedAction {
@@ -1551,6 +1659,7 @@ impl RequestedAction {
             local: BTreeSet::new(),
             frozen: false,
             debug: None,
+            in_terminal: false,
         })
     }
 
@@ -1584,6 +1693,8 @@ pub(super) struct PreparedAction {
     spec: task::ProcessSpec,
     warning: Option<String>,
     debug_environment: Option<BTreeMap<String, String>>,
+    /// What runs in a terminal when the process of `spec` has succeeded.
+    program: Option<TerminalProgram>,
     manifest_edit: Option<Arc<()>>,
     coverage: Option<CoverageRead>,
 }
@@ -1595,6 +1706,7 @@ impl PreparedAction {
             spec,
             warning: None,
             debug_environment: None,
+            program: None,
             manifest_edit: Some(lease),
             coverage: None,
         }

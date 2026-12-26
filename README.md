@@ -544,6 +544,13 @@ file, such as `src/main.rs:12:5`, opens it in the editor, and one on a web addre
 opens the browser. Closing a terminal asks first while a program runs in it.
 The setting `terminal.shell` names another program than your login shell.
 
+**Run > Run in Terminal** starts your program there, so that you can type into
+it. It first builds what Run would start, with compiler messages in *Problems*
+as usual, and runs nothing when that fails. **Run** (`F6`) does the same for a
+run configuration with *Run in the terminal* (see below). What the program
+wrote stays after its end, and its next run takes the same tab. Ctrl+C ends
+it.
+
 **Project > Open in External Terminal** opens the shell in a terminal of the
 desktop instead, which stays open when the project or IDE closes.
 
@@ -867,33 +874,33 @@ or is saved under a new name and when one of them is saved in RetroWork; a
 change made by another program applies after the document is reloaded or
 reopened. A font family that is not installed is replaced by another font.
 
-New project actions use the active *build configuration*. Cargo projects start with
-Debug and Release; the *Build Configuration* selector on the toolbar and the
-Run menu switch between them. A build configuration holds the Cargo profile
-(dev, release or a custom profile from the workspace manifest), features, all
-features, no default features, a target triple, extra Cargo arguments and
-environment variables. A *run configuration* names a binary, example or test
-to launch, its arguments, working directory and environment, and may pin a
-build configuration; Run (`F6`) launches the one chosen in the *Run
-Configuration* selector, or the target you last clicked in Projects when
-its *Selection* choice is chosen. That choice names the target, its package
-when the project has several, and its project, such as `Selection: bin app
-(app, workspace)`, or the project alone when the project itself is selected. A
+New project actions use the active *build configuration*. Cargo projects start
+with Debug and Release; the *Build Configuration* selector on the toolbar and
+the Run menu switch between them. A build configuration holds the Cargo
+profile (dev, release or a custom profile from the workspace manifest),
+features, all features, no default features, a target triple, extra Cargo
+arguments and environment variables. A *run configuration* names a binary,
+example or test to launch, its arguments, working directory and environment,
+and may pin a build configuration; with *Run in the terminal* its program can
+read what you type. Run (`F6`) launches the one chosen in the *Run
+Configuration* selector, or the target you last clicked in Projects when its
+*Selection* choice is chosen. That choice names the target, its package when
+the project has several, and its project, such as `Selection: bin app (app,
+workspace)`, or the project alone when the project itself is selected. A
 choice that Run cannot start, such as a library or a project without a binary,
 is marked with a warning and the reason in the selector, its menu and Run's
-tooltip. Run > Edit Configurations… (`Alt+Shift+F10`), also at the end of
-both lists on the toolbar, opens a dialog
-that creates, duplicates, renames, edits and deletes them: double-click an
-item to choose or switch it, or select it, type into the field above and
-press Enter. Each value says where it is stored: `[shared]` values go to
-`.retrowork/project.toml`, which can also be edited by hand; `[this machine]`
-values (machine paths and secret environment values) and the active choices
-stay in the application's state folder. Build Output shows the configuration
-and the command line it runs. Names of profiles, features and target triples
-are checked against the workspace manifest, `cargo metadata` and `rustc
---print target-list`; a hand-edited file with errors is reported and the last
-valid configurations stay in effect. Ninja projects have no build
-configurations.
+tooltip. Run > Edit Configurations… (`Alt+Shift+F10`), also at the end of both
+lists on the toolbar, opens a dialog that creates, duplicates, renames, edits
+and deletes them: double-click an item to choose or switch it, or select it,
+type into the field above and press Enter. Each value says where it is stored:
+`[shared]` values go to `.retrowork/project.toml`, which can also be edited by
+hand; `[this machine]` values (machine paths and secret environment values)
+and the active choices stay in the application's state folder. Build Output
+shows the configuration and the command line it runs. Names of profiles,
+features and target triples are checked against the workspace manifest, `cargo
+metadata` and `rustc --print target-list`; a hand-edited file with errors is
+reported and the last valid configurations stay in effect. Ninja projects have
+no build configurations.
 
 *Test Results* lists each test with its result and output; double-click a
 failure's `at` line to open its source. Rerun Tests (`Shift+F6`) repeats the

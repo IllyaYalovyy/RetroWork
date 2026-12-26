@@ -5,9 +5,10 @@ use std::{
     ffi::{OsStr, OsString},
     os::unix::process::CommandExt,
     process::{Command, Stdio},
+    time::Instant,
 };
 
-use retrowork_platform::SettingDefinition;
+use retrowork_platform::{DocumentId, SettingDefinition, task::ProcessSpec};
 use rustix::fs::{Access, AtFlags, CWD, accessat};
 
 use super::*;
@@ -78,13 +79,72 @@ impl ShellPlace {
     /// The shell gets the tools of the project as far as they are known. This can
     /// run some of them, so it does not belong on the thread of the window.
     pub fn command(self, shell: Option<OsString>) -> Vec<OsString> {
+        let login = || std::env::var_os("SHELL").filter(|it| Path::new(it).is_absolute());
+        let shell = shell.or_else(login).unwrap_or_else(|| "/bin/sh".into());
+        self.starting([shell, "-i".into()])
+    }
+
+    /// Starts `program`, which its arguments follow, in the folder with the tools
+    /// of the project.
+    fn starting(self, program: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
         let environment = (self.project.as_ref()).and_then(|(project, provider, facts)| {
             provider.terminal_environment(&project.root, facts).ok()
         });
-        let login = || std::env::var_os("SHELL").filter(|it| Path::new(it).is_absolute());
-        let shell = shell.or_else(login).unwrap_or_else(|| "/bin/sh".into());
-        shell_command(&self.folder, shell, environment.unwrap_or_default())
+        command_in(&self.folder, program, environment.unwrap_or_default())
     }
+}
+
+/// A program of a project that runs in a terminal.
+pub struct TerminalProgram {
+    /// What it is called.
+    pub title: String,
+    /// When the user asked for it.
+    pub asked_at: Instant,
+    /// Whether the caret is still where it was then, so that what the user types
+    /// next is for the program.
+    pub takes_keyboard: bool,
+    pub(super) caret: Option<Caret>,
+    pub(super) place: ShellPlace,
+    pub(super) spec: ProcessSpec,
+}
+
+impl TerminalProgram {
+    /// The folder it starts in.
+    pub fn folder(&self) -> &Path {
+        &self.place.folder
+    }
+
+    /// The program with its arguments, and the variables set for it.
+    ///
+    /// It gets the tools of the project as far as they are known. This can run
+    /// some of them, so it does not belong on the thread of the window.
+    pub fn command(self) -> (Vec<OsString>, BTreeMap<String, String>) {
+        let ProcessSpec {
+            program,
+            args,
+            env,
+            env_remove,
+            ..
+        } = self.spec;
+        let words = std::iter::once(program).chain(args).map(OsString::from);
+        let mut command = self.place.starting(words);
+        let removed = (env_remove.into_iter()).flat_map(|name| ["-u".into(), name.into()]);
+        command.splice(1..1, removed);
+        (command, env)
+    }
+}
+
+/// Shows a program in a terminal.
+pub(super) type StartProgram = Rc<dyn Fn(TerminalProgram, &mut Shell)>;
+
+/// A place in a text: the document, its revision and the caret.
+pub(super) type Caret = (DocumentId, u64, TextPoint);
+
+/// Where the user is in the text in front.
+pub(super) fn caret(shell: &Shell) -> Option<Caret> {
+    let document = shell.active_document()?;
+    let session = document.provider.session()?;
+    Some((document.id, session.revision(), shell.cursor(document.id)?))
 }
 
 fn from_tree(args: Option<&serde_json::Value>) -> bool {
@@ -110,7 +170,7 @@ fn terminal_directory(session: &Session, tree: bool) -> Result<&Path, String> {
 }
 
 impl Session {
-    fn shell_place(&self, folder: PathBuf) -> ShellPlace {
+    pub(super) fn shell_place(&self, folder: PathBuf) -> ShellPlace {
         let current = self.current.as_ref();
         ShellPlace {
             folder,
@@ -288,9 +348,11 @@ fn launcher(
     Ok(command)
 }
 
-fn shell_command(
+/// The command that starts `program`, which its arguments follow, in `directory`
+/// with the changes of `environment`.
+fn command_in(
     directory: &Path,
-    shell: OsString,
+    program: impl IntoIterator<Item = OsString>,
     environment: BTreeMap<&'static str, Option<OsString>>,
 ) -> Vec<OsString> {
     // A terminal server can ignore the launcher's environment and directory.
@@ -309,7 +371,7 @@ fn shell_command(
         assignment.push(value);
         Some(assignment)
     }));
-    command.extend([shell, "-i".into()]);
+    command.extend(program);
     command
 }
 
@@ -474,9 +536,9 @@ command -v project-only-command || printf 'missing\n'
             (None, None),
         ] {
             let output = Command::new(&launcher)
-                .args(shell_command(
+                .args(command_in(
                     &directory,
-                    shell.as_os_str().to_owned(),
+                    [shell.as_os_str().to_owned(), "-i".into()],
                     BTreeMap::from([
                         ("PATH", path.map(Into::into)),
                         ("RUSTUP_TOOLCHAIN", toolchain.map(Into::into)),

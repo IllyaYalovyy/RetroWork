@@ -2,6 +2,7 @@
 
 use std::{
     cell::{Cell, RefCell},
+    collections::BTreeMap,
     ffi::OsString,
     io,
     path::Path,
@@ -13,13 +14,13 @@ use retrowork_platform::{
     Answer, CommandContext, CommandError, DesktopRequest, DocumentObserver, FocusTarget,
     ModuleResource, Question, Setting, Shell, Tone, services::Inbox,
 };
-use retrowork_projects::{ProjectWorkspace, ShellPlace};
+use retrowork_projects::{ProjectWorkspace, ShellPlace, TerminalProgram};
 use serde_json::Value;
 
 use crate::{
     TerminalModel, VIEW_TERMINAL,
     links::Target,
-    screen::{News, Screen},
+    screen::{News, Screen, Start},
     view,
 };
 
@@ -47,7 +48,7 @@ struct State {
     terminals: Vec<Terminal>,
     front: u64,
     last_id: u64,
-    /// Why no shell could be started. The view does not try it again by itself.
+    /// Why no terminal could be opened. The view does not try it again by itself.
     problem: Option<String>,
 }
 
@@ -55,7 +56,9 @@ struct Terminal {
     id: u64,
     /// The name of the folder it was opened in.
     folder: String,
-    /// `None` until the shell runs.
+    /// The name of the project's program that runs here instead of a shell.
+    program: Option<String>,
+    /// `None` until the shell or the program runs.
     screen: Option<Screen>,
 }
 
@@ -66,7 +69,7 @@ pub struct Tab {
     pub id: u64,
     /// The program at work in it.
     pub title: String,
-    /// The folder of its shell.
+    /// The folder it is in, or that its program ended.
     pub folder: String,
     /// The title that the program gave it.
     pub detail: String,
@@ -175,26 +178,75 @@ impl Terminals {
     }
 
     fn start(&self, place: ShellPlace) {
+        let shell = Some(self.shell.get()).filter(|shell| !shell.is_empty());
+        self.wishes.keyboard.set(true);
+        self.launch(&place.folder.clone(), None, true, move || {
+            let command = place.command(shell.map(OsString::from));
+            (command, BTreeMap::new())
+        });
+    }
+
+    /// Runs a program of a project. It takes the place of its last run, if that
+    /// has ended. A terminal that the user has typed in since they asked for the
+    /// program stays in front.
+    pub(crate) fn run(&self, program: TerminalProgram, shell: &mut Shell) {
+        shell.show_view(view());
+        let is_typing = self.front().is_some_and(|screen| {
+            screen.has_keyboard()
+                && !screen.has_ended()
+                && screen.typed_at() > Some(program.asked_at)
+        });
+        self.wishes
+            .keyboard
+            .set(program.takes_keyboard && !is_typing);
+        let folder = program.folder().to_owned();
+        let name = Some(program.title.clone());
+        self.launch(&folder, name, !is_typing, move || program.command());
+    }
+
+    /// Opens a terminal in `folder` for `program`, or for a shell without one.
+    /// `command` returns what to start, with its arguments and its variables. It
+    /// is called on another thread.
+    fn launch(
+        &self,
+        folder: &Path,
+        program: Option<String>,
+        in_front: bool,
+        command: impl FnOnce() -> (Vec<OsString>, BTreeMap<String, String>) + Send + 'static,
+    ) {
+        let is_shell = program.is_none();
         let id = {
             let mut state = self.state.borrow_mut();
             state.last_id += 1;
-            state.front = state.last_id;
             state.problem = None;
             let terminal = Terminal {
                 id: state.last_id,
-                folder: name_of(&place.folder),
+                folder: name_of(folder),
+                program,
                 screen: None,
             };
-            state.terminals.push(terminal);
+            if in_front {
+                state.front = terminal.id;
+            }
+            let last_run = (state.terminals.iter()).position(|other| other.is_last_run(&terminal));
+            match last_run {
+                Some(at) => state.terminals[at] = terminal,
+                None => state.terminals.push(terminal),
+            }
             state.last_id
         };
-        self.wishes.keyboard.set(true);
-        let shell = Some(self.shell.get()).filter(|shell| !shell.is_empty());
+        let folder = folder.to_owned();
         let inbox = self.inbox.clone();
         let start = move || {
             let news = inbox.clone();
-            let command = place.command(shell.map(OsString::from));
-            let screen = Screen::start(command, move |it| tell(&news, id, it));
+            let (command, environment) = command();
+            let start = Start {
+                command,
+                folder,
+                environment,
+                is_shell,
+            };
+            let screen = Screen::start(start, move |it| tell(&news, id, it));
             let _ = inbox.post_blocking(Box::new(move |cx| {
                 if let Some(terminals) = cx.services.get::<Terminals>() {
                     terminals.started(id, screen, cx.shell);
@@ -226,7 +278,7 @@ impl Terminals {
                 }
             }
             Err(error) => {
-                let message = format!("Cannot start a shell: {error}");
+                let message = format!("Cannot open a terminal: {error}");
                 shell.output().append(&message, Tone::Error);
                 let mut state = self.state.borrow_mut();
                 state.terminals.retain(|terminal| terminal.id != id);
@@ -237,22 +289,26 @@ impl Terminals {
     }
 
     /// Takes away a terminal whose shell ended. One that failed before the user
-    /// typed anything stays, so that they can read why.
+    /// typed anything stays, so that they can read why, and so does what a program
+    /// of the project wrote.
     fn ended(&self, id: u64, shell: &mut Shell) {
-        let screen = {
-            let state = self.state.borrow();
-            let terminal = state.terminals.iter().find(|terminal| terminal.id == id);
-            terminal.and_then(|terminal| terminal.screen.clone())
-        };
-        let Some(screen) = screen else {
+        let state = self.state.borrow();
+        let terminal = state.terminals.iter().find(|terminal| terminal.id == id);
+        let Some((terminal, screen)) = terminal.and_then(|it| Some((it, it.screen.as_ref()?)))
+        else {
             return;
         };
-        match screen
-            .status()
-            .filter(|status| !status.success() && !screen.was_used())
-        {
-            Some(status) => screen.note(&format!("The shell ended with {status}")),
-            None => self.remove(id, shell),
+        let failure = screen.status().filter(|status| !status.success());
+        match (terminal.program.is_some(), failure) {
+            (true, None) => screen.note("The program ended"),
+            (true, Some(status)) => screen.note(&format!("The program ended with {status}")),
+            (false, Some(status)) if screen.typed_at().is_none() => {
+                screen.note(&format!("The shell ended with {status}"));
+            }
+            (false, _) => {
+                drop(state);
+                self.remove(id, shell);
+            }
         }
     }
 
@@ -353,15 +409,25 @@ impl Terminals {
 }
 
 impl Terminal {
+    /// Whether this is an earlier run of the program of `next` that has ended.
+    fn is_last_run(&self, next: &Self) -> bool {
+        self.program.is_some()
+            && self.program == next.program
+            && self.screen.as_ref().is_some_and(Screen::has_ended)
+    }
+
     fn tab(&self, front: u64) -> Tab {
         let screen = self.screen.as_ref();
-        let folder = screen.and_then(Screen::folder);
+        let title = (self.program.clone()).or_else(|| screen.and_then(Screen::program));
+        let folder = match screen {
+            Some(screen) if screen.has_ended() => Some("ended".into()),
+            Some(screen) => screen.folder().map(|folder| name_of(&folder)),
+            None => None,
+        };
         Tab {
             id: self.id,
-            title: screen
-                .and_then(Screen::program)
-                .unwrap_or_else(|| "Terminal".into()),
-            folder: folder.map_or_else(|| self.folder.clone(), |folder| name_of(&folder)),
+            title: title.unwrap_or_else(|| "Terminal".into()),
+            folder: folder.unwrap_or_else(|| self.folder.clone()),
             detail: screen.and_then(Screen::title).unwrap_or_default(),
             is_front: self.id == front,
         }

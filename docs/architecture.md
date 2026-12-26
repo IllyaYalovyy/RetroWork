@@ -99,6 +99,14 @@ to the terminal that has the keyboard before the shortcuts are looked up;
 looked up from the folder of the shell and the eight above it, because Cargo
 names files from the root of the workspace.
 
+A program that is to run in a terminal starts with the Build action on the
+same scope, so its problems are listed and a failure ends it there. When the
+build succeeds, Projects gives a `TerminalProgram` to the function that the
+Terminal module registered with `ProjectWorkspace::show_programs`. It is no
+task: Stop does not end it, and other actions can start while it runs. The
+provider plans Run with `Request::in_terminal` for it. The tab keeps what the
+program wrote after its end.
+
 `MenuContext::Content` is the context menu of a view that a module draws itself.
 
 ## External terminal

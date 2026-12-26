@@ -66,6 +66,10 @@ pub struct RunConfiguration {
     /// The build configuration it always uses; the active one when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build: Option<String>,
+    /// Whether the program runs in a terminal of the window, where it can read
+    /// what the user types. A test never does.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub terminal: bool,
 }
 
 /// How the configuration dialog edits one provider-owned build setting.

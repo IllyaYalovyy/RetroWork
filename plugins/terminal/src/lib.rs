@@ -37,7 +37,7 @@ use semver::Version;
 pub use keys::{KeyPress, Meaning};
 pub use links::{Link, Target};
 pub use picture::{Cursor, Look, Part, Picture};
-pub use screen::{Colors, News, Place, Screen, Selecting};
+pub use screen::{Colors, News, Place, Screen, Selecting, Start};
 pub use terminals::{Tab, Terminals, Wishes};
 
 /// Module id.
@@ -52,6 +52,8 @@ pub const COMMAND_NEW: &str = "terminal.new";
 pub const COMMAND_OPEN: &str = "terminal.open";
 /// Closes the terminal in front.
 pub const COMMAND_CLOSE: &str = "terminal.close";
+/// Runs what Run would start in a terminal.
+pub const COMMAND_RUN: &str = "terminal.run";
 /// Puts the text that is selected in the terminal on the clipboard.
 pub const COMMAND_COPY: &str = "terminal.copy";
 /// Types the text on the clipboard into the terminal.
@@ -109,18 +111,41 @@ impl Module for TerminalModule {
             )
             .user_only(),
         )?;
-        let terminals = Rc::new(Terminals::new(workspace, shell, cx.inbox()));
+        let terminals = Rc::new(Terminals::new(Rc::clone(&workspace), shell, cx.inbox()));
+        let programs = Rc::downgrade(&terminals);
+        workspace.show_programs(move |program, shell| {
+            if let Some(terminals) = programs.upgrade() {
+                terminals.run(program, shell);
+            }
+        });
         cx.provide(Rc::clone(&terminals))?;
         cx.manage(terminals.clone());
         cx.observe_documents(terminals.clone());
         let pane = Rc::new(Pane(Rc::clone(&terminals)));
         cx.view(view(), "Terminal", ViewLocation::Bottom, 60, pane)?;
+        contribute_run(cx, workspace)?;
         contribute_commands(cx, &terminals)
     }
 }
 
 pub(crate) fn view() -> ViewId {
     ViewId::literal(VIEW_TERMINAL)
+}
+
+fn contribute_run(
+    cx: &mut ActivationContext<'_>,
+    workspace: Rc<ProjectWorkspace>,
+) -> Result<(), ActivationError> {
+    let title = "Run in Terminal";
+    let run = CommandId::literal(COMMAND_RUN);
+    let known = Rc::clone(&workspace);
+    cx.register_command(
+        CommandDefinition::new(run.clone(), title, move |cx| workspace.run_in_terminal(cx))
+            .available_when(move |_, _, _| known.run_in_terminal_available()),
+    )?;
+    cx.command_keywords(&run, &["input", "interactive"])?;
+    let menu = MenuId::literal(retrowork_projects::MENU_RUN);
+    cx.menu_item(menu, "run-in-terminal", title, run, None, 11)
 }
 
 fn contribute_commands(

@@ -47,16 +47,25 @@ pub enum Target {
 }
 
 /// Finds links and remembers which names stand for a file.
-#[derive(Default)]
 pub(crate) struct Links {
-    folder: Option<PathBuf>,
+    folder: PathBuf,
     files: HashMap<String, Option<PathBuf>>,
 }
 
 impl Links {
+    /// For a program that starts in `folder`.
+    pub(crate) fn from(folder: PathBuf) -> Self {
+        Self {
+            folder,
+            files: HashMap::new(),
+        }
+    }
+
     /// The links in `picture`. Names of files are relative to `folder` or to one
     /// that it is in, since Cargo names files from the folder of the workspace.
+    /// Without a `folder` it is the last one that was known.
     pub(crate) fn find(&mut self, picture: &Picture, folder: Option<PathBuf>) -> Vec<Link> {
+        let folder = folder.unwrap_or_else(|| self.folder.clone());
         if self.folder != folder || self.files.len() > MOST_NAMES {
             self.folder = folder;
             self.files.clear();
@@ -89,7 +98,7 @@ impl Links {
         if let Some(known) = self.files.get(name) {
             return known.clone();
         }
-        let folders = self.folder.as_deref()?.ancestors().take(FOLDERS_ABOVE);
+        let folders = self.folder.ancestors().take(FOLDERS_ABOVE);
         let nearest = if Path::new(name).is_absolute() {
             1
         } else {
@@ -147,8 +156,8 @@ mod tests {
             line("Listening on http://127.0.0.1:3000/a.", 80),
         ];
 
-        let mut links = Links::default();
-        let found = links.find(&picture, Some(folder.path().join("src/deep")));
+        let mut links = Links::from(folder.path().join("src/deep"));
+        let found = links.find(&picture, None);
         let address = "http://127.0.0.1:3000/a";
         assert_eq!(
             found,
@@ -168,7 +177,6 @@ mod tests {
 
         std::fs::write(folder.path().join("src/none.rs"), "").unwrap();
         links.forget_missing();
-        let folder = Some(folder.path().join("src/deep"));
-        assert_eq!(links.find(&picture, folder).len(), 3);
+        assert_eq!(links.find(&picture, None).len(), 3);
     }
 }

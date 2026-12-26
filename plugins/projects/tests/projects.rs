@@ -175,6 +175,7 @@ impl ProjectProvider for FakeProvider {
             build,
             working_directory,
             facts,
+            ..
         } = *request;
         // Projects hands back the facts read when the project opened.
         if facts["speeds"].as_array().is_none() {
@@ -3438,7 +3439,20 @@ fn run_configurations_launch_their_target_with_arguments_directory_and_environme
             "A=1 SECRET=s3".to_owned(),
         ]
     );
+    // To type into the program, it has to run in a terminal.
+    activate(&mut platform, "r/tool/terminal").unwrap();
+    assert_eq!(
+        descriptions(&platform)[1],
+        "Run tool: bin tool (demo) with SLOW in the terminal"
+    );
+    assert!(shared_file(directory.path()).contains("terminal = true"));
+    assert_eq!(
+        execute(&mut platform, COMMAND_RUN).unwrap_err().to_string(),
+        "this window has no terminal"
+    );
+    activate(&mut platform, "r/tool/terminal").unwrap();
     let config = shared_file(directory.path());
+    assert!(!config.contains("terminal"), "{config}");
     for part in [
         "unit = \"core\"",
         "target = \"bin:tool\"",

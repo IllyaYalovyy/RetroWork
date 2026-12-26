@@ -1,23 +1,128 @@
 //! The Terminal module through the platform's public API, with a real shell.
 
 use std::{
+    collections::BTreeMap,
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use retrowork_editor::EditorModule;
 use retrowork_platform::{
-    CommandId, DesktopRequest, NativeValue, Platform, TextPoint, ViewContent, ViewEvent, ViewId,
-    ViewTarget,
+    ActivationContext, ActivationError, CommandId, Dependency, DesktopRequest, Module,
+    ModuleManifest, NativeValue, Platform, TextPoint, ViewContent, ViewEvent, ViewId, ViewTarget,
+    task::{Captured, OutputLine, ProcessSpec},
 };
-use retrowork_projects::{COMMAND_OPEN, ProjectWorkspace, ProjectsModule};
+use retrowork_projects::{
+    ActionDefinition, ActionId, BuildConfiguration, COMMAND_OPEN, COMMAND_RERUN_LAST, COMMAND_RUN,
+    COMMAND_SELECT_RUN, Interpretation, Project, ProjectProvider, ProjectRegistry,
+    ProjectWorkspace, ProjectsModule, Request, STANDARD_ACTIONS, Scope, Target as ProjectTarget,
+    TargetKind, Unit,
+};
 use retrowork_terminal::{
     COMMAND_CLEAR, COMMAND_CLOSE, COMMAND_COPY, COMMAND_NEW, COMMAND_OPEN as COMMAND_OPEN_HERE,
-    COMMAND_SHOW, Colors, Flags, Place, Rgb, Screen, Scroll, Selecting, Target, TerminalEvent,
-    TerminalModel, TerminalModule, VIEW_TERMINAL, WindowSize,
+    COMMAND_RUN as COMMAND_RUN_HERE, COMMAND_SHOW, Colors, Flags, Place, Rgb, Screen, Scroll,
+    Selecting, Target, TerminalEvent, TerminalModel, TerminalModule, VIEW_TERMINAL, WindowSize,
 };
 use serde_json::json;
+
+/// Asks for a name and fails without one.
+const PROGRAM: &str = r#"
+printf 'Who? '; read name
+echo "$GREETING $name, see notes/one.txt:2"
+test -n "$name"
+"#;
+
+/// Makes every folder with `greet` a project with the program [`PROGRAM`]. It
+/// cannot be built while the file is empty.
+struct Greeter;
+
+impl Module for Greeter {
+    fn manifest(&self) -> ModuleManifest {
+        ModuleManifest::bundled("test.greeter", "Greeter", semver::Version::new(1, 0, 0))
+            .depends_on(Dependency::literal(retrowork_projects::MODULE_ID, "^0.1"))
+    }
+
+    fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+        cx.require_service::<ProjectRegistry>()?
+            .register(cx, Arc::new(Greeter))
+    }
+}
+
+impl ProjectProvider for Greeter {
+    fn id(&self) -> &'static str {
+        "greeter"
+    }
+
+    fn name(&self) -> &'static str {
+        "Greeter"
+    }
+
+    fn actions(&self) -> &'static [ActionDefinition] {
+        STANDARD_ACTIONS
+    }
+
+    fn detect(&self, folder: &Path) -> bool {
+        folder.join("greet").is_file()
+    }
+
+    fn opens_without_configuration(&self) -> bool {
+        true
+    }
+
+    fn discovery(&self, folder: &Path) -> ProcessSpec {
+        ProcessSpec::new("true", folder)
+    }
+
+    fn parse_discovery(&self, folder: &Path, _: &Captured) -> Result<Project, String> {
+        let target = ProjectTarget {
+            id: "greet".into(),
+            name: "greet".into(),
+            kind: TargetKind::Binary,
+            source: Some(folder.join("greet")),
+        };
+        Ok(Project {
+            provider: "greeter".into(),
+            name: "hall".into(),
+            root: folder.to_owned(),
+            units: vec![Unit {
+                id: "hall".into(),
+                name: "hall".into(),
+                version: None,
+                manifest: folder.join("greet"),
+                targets: vec![target],
+                features: Vec::new(),
+            }],
+            workspace: None,
+        })
+    }
+
+    fn default_build_configurations(&self, _: &Project) -> Vec<BuildConfiguration> {
+        vec![BuildConfiguration {
+            name: "Plain".into(),
+            environment: BTreeMap::new(),
+            settings: serde_json::Map::new(),
+        }]
+    }
+
+    fn availability(&self, _: &Project, _: &ActionId, _: &Scope) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn plan(&self, project: &Project, request: &Request<'_>) -> Result<ProcessSpec, String> {
+        let script = if request.in_terminal {
+            PROGRAM
+        } else {
+            "test -s greet"
+        };
+        Ok(ProcessSpec::new("/bin/sh", &project.root).args(["-c", script]))
+    }
+
+    fn interpret(&self, _: &Project, _: &OutputLine) -> Vec<Interpretation> {
+        Vec::new()
+    }
+}
 
 /// A window with a project whose shells run `shell`.
 struct App {
@@ -28,16 +133,27 @@ struct App {
 
 impl App {
     fn new(shell: &str) -> Self {
+        Self::with_files(shell, &[])
+    }
+
+    /// The project also has `files`, by path.
+    fn with_files(shell: &str, files: &[(&str, &str)]) -> Self {
         let folder = tempfile::tempdir().unwrap();
         let root = folder.path().canonicalize().unwrap().join("project");
         fs::create_dir_all(root.join("notes")).unwrap();
         fs::write(root.join("notes/one.txt"), "first\nsecond\n").unwrap();
+        for (path, text) in files {
+            let file = root.join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, text).unwrap();
+        }
         let settings = folder.path().join("settings.toml");
         fs::write(&settings, format!("[terminal]\nshell = \"{shell}\"\n")).unwrap();
         let mut platform = Platform::builder()
             .user_settings(settings)
             .module(EditorModule)
             .module(ProjectsModule::default())
+            .module(Greeter)
             .module(TerminalModule)
             .build();
         assert!(platform.modules().iter().all(|module| module.is_active()));
@@ -330,4 +446,78 @@ fn a_shell_that_cannot_run_says_why() {
     assert!(note(&app.platform));
     app.run(COMMAND_CLOSE);
     assert!(model(&app.platform).tabs.is_empty());
+}
+
+/// The program of a project takes what the user types. What it wrote stays, and
+/// its next run takes the same place.
+#[test]
+fn a_program_of_the_project_runs_in_a_terminal() {
+    let configuration = "version = 1\nname = \"hall\"\nprovider = \"greeter\"\n\n[[run]]\nname = \"Hello\"\nunit = \"hall\"\n\
+                         target = \"greet\"\nterminal = true\n\
+                         environment = { GREETING = \"Hello\" }\n";
+    let mut app = App::with_files(
+        "/bin/sh",
+        &[("greet", "x"), (".retrowork/project.toml", configuration)],
+    );
+    // The run configuration does it for Run.
+    let chosen = json!({ "name": "Hello" });
+    let select = CommandId::literal(COMMAND_SELECT_RUN);
+    app.platform.execute(&select, Some(&chosen)).unwrap();
+    app.run(COMMAND_RUN);
+    let asks = |platform: &Platform| {
+        let screen = model(platform).screen?;
+        let is_waiting = !screen.has_ended() && screen.picture().text().ends_with("Who?");
+        is_waiting.then_some(screen)
+    };
+    let first = app.until("question", asks);
+    assert!(app.is_shown());
+    // The user waited for the program, so the keyboard is there.
+    assert!(model(&app.platform).wishes.keyboard.get());
+    first.input(b"you\r".into());
+    let ended = |platform: &Platform| {
+        let model = model(platform);
+        (model.tabs[0].folder == "ended").then(|| model.screen.unwrap().picture())
+    };
+    let picture = app.until("end", ended);
+    assert!(picture.text().contains("Hello you, see notes/one.txt:2"));
+    assert!(picture.text().ends_with("[The program ended]"));
+    assert_eq!(model(&app.platform).tabs[0].title, "Hello");
+    let place = Target::File(
+        app.root.join("notes/one.txt"),
+        TextPoint { line: 2, column: 1 },
+    );
+    assert_eq!(first.links(&picture)[0].target, place);
+
+    app.run(COMMAND_RERUN_LAST);
+    let asked = app.platform.shell_mut().take_confirmation().unwrap();
+    app.platform.answer_confirmation(&asked, true);
+    let second = app.until("question", asks);
+    assert_ne!(second, first);
+    second.input(b"\r".into());
+    let picture = app.until("end", ended);
+    assert!(
+        picture
+            .text()
+            .ends_with("[The program ended with exit status: 1]")
+    );
+    assert_eq!(model(&app.platform).tabs.len(), 1);
+
+    // Without a configuration it is a command of its own. Nothing runs that
+    // could not be built.
+    let none = json!({ "name": null });
+    app.platform.execute(&select, Some(&none)).unwrap();
+    fs::write(app.root.join("greet"), "").unwrap();
+    app.run(COMMAND_RUN_HERE);
+    app.until("failure", |platform| {
+        platform.shell().status().contains("failed").then_some(())
+    });
+    assert_eq!(model(&app.platform).screen, Some(second));
+    fs::write(app.root.join("greet"), "x").unwrap();
+    app.run(COMMAND_RUN_HERE);
+    app.until("question", asks);
+    assert_eq!(model(&app.platform).tabs.len(), 2);
+    app.run(COMMAND_CLOSE);
+    let asked = app.platform.shell_mut().take_confirmation().unwrap();
+    app.platform.answer_confirmation(&asked, true);
+    assert_eq!(model(&app.platform).tabs.len(), 1);
 }

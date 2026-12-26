@@ -198,7 +198,8 @@ A build configuration's `name` and `environment` belong to Projects; the
 other keys belong to the provider. Cargo accepts `profile`, `features`,
 `all-features`, `no-default-features`, `target` and `cargo-arguments`. A run
 configuration names its target by unit and target id; `build` pins a build
-configuration, otherwise the active one is used. The active choices and
+configuration, otherwise the active one is used. With `terminal = true` its
+program runs in the Terminal view after it is built. The active choices and
 values of this machine are not stored here.
 
 Project navigation rejects directories above 2,000 entries, admits at most four pending
