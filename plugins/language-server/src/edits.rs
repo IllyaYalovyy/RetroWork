@@ -612,6 +612,22 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn a_file_takes_a_limited_number_of_changes() {
+        let insertion = TextEdit::new(Default::default(), "x".into());
+        let mut file = FileEdit {
+            path: "main.fake".into(),
+            version: None,
+            edits: vec![insertion; MAX_EDITS],
+            cursor: None,
+        };
+        let change = |file: &FileEdit| edited(&"y".into(), file, Encoding::default(), "", None);
+        let (text, _) = change(&file).unwrap();
+        assert_eq!(text.len(), MAX_EDITS + 1);
+        file.edits.push(file.edits[0].clone());
+        assert!(matches!(change(&file), Err(EditError::TooMany)));
+    }
+
+    #[test]
     fn rejected_reads_count_against_the_workspace_budget() {
         let root = tempfile::tempdir().unwrap();
         for index in 0..8 {

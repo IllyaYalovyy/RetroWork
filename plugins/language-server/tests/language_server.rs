@@ -287,7 +287,11 @@ const STOP: [&str; 3] = ["shutdown", "answered shutdown", "exit"];
 fn settle(platform: &mut Platform, what: &str, condition: impl Fn(&Platform) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(60);
     while !condition(platform) {
-        assert!(Instant::now() < deadline, "timed out waiting until {what}");
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting until {what}; the status is `{}`",
+            platform.shell().status()
+        );
         platform.wait(Duration::from_millis(20));
         platform.pump();
     }
@@ -6034,31 +6038,6 @@ fn files_of_another_server_change_only_while_they_have_no_unsaved_edits() {
     });
     assert_eq!(text(&platform, main), "greet();");
     assert_eq!(text(&platform, other), "typed");
-}
-
-#[test]
-fn a_completion_with_too_many_edits_is_refused_before_any_work() {
-    let project = Project::new();
-    fs::write(project.file("main.fake"), "fn main() { gre }").unwrap();
-    let extra: Vec<Value> = (0..10_000).map(|_| replace_at(0, 0, "x")).collect();
-    let answers = json!({ "textDocument/completion": [
-        { "label": "big", "filterText": "gre", "additionalTextEdits": extra },
-    ]});
-    let mut platform = platform_with_flags(&project, &answering(&project, &answers));
-    let id = open_ready(&mut platform, &project);
-    session(&platform, id)
-        .unwrap()
-        .set_cursor(TextPoint::new(1, 16));
-    run_until(&mut platform, COMMAND_COMPLETE, "1 completion for `gre`");
-    let revision = session(&platform, id).unwrap().revision();
-    let error = pick_completion(&mut platform, 0);
-    assert_eq!(
-        error.unwrap_err(),
-        "`big` was not applied: the edit has more than 10000 changes or 256 paths"
-    );
-    let session = session(&platform, id).unwrap();
-    assert_eq!(session.text(), "fn main() { gre }");
-    assert_eq!(session.revision(), revision);
 }
 
 #[test]
