@@ -27,6 +27,24 @@ crate answers the same question, but it needs `guppy` with a package graph of
 its own, and a second graph of the older commit. A walk over the known
 dependencies is enough to leave out the packages that cannot run a change.
 
+## Terminal in the window
+
+- **`alacritty_terminal` 0.26 for the shell and its screen.** It is Alacritty
+  without the window: it opens the pseudoterminal, reads it on a thread, and
+  keeps the grid, the history, the selection and the modes that programs ask for.
+  It has its own pseudoterminals, so `portable-pty` would do the same work twice.
+  Crates that only interpret the output, such as `vt100`, leave the
+  pseudoterminal and the selection to us. The license is Apache-2.0. The version
+  is pinned, because releases change its interface.
+- **The rows are drawn with GPUI's text shaping.** gpui-component has no
+  terminal. Every character has a cell of fixed size, so that tables and frames
+  drawn with characters fit together; the editor component cannot do that and
+  would keep an undo history of the output.
+- **The application keeps two modifiers together and the function keys.** A shell needs
+  a letter with Ctrl or Alt, which are also shortcuts of the workbench. Sending
+  both to the program and only the rest to the workbench is a rule that users can
+  remember, and Ctrl+` always leads out.
+
 ## External terminals
 
 Use Rust's standard process API, the desktop's `xdg-terminal-exec` when

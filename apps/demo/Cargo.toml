@@ -28,6 +28,8 @@ retrowork-platform = { workspace = true }
 retrowork-projects = { workspace = true }
 retrowork-rust = { workspace = true }
 retrowork-suggestions = { workspace = true }
+retrowork-terminal = { workspace = true }
+retrowork-terminal-view = { workspace = true }
 retrowork-test-writer = { workspace = true }
 retrowork-workbench = { workspace = true }
 

@@ -214,6 +214,27 @@ impl Workbench {
         cx.stop_propagation();
     }
 
+    /// Opens the menu of what a module draws in `view`.
+    pub(super) fn content_right_clicked(
+        &mut self,
+        view: &ViewId,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.dialog_open || self.path_prompt.is_some() || self.shutdown.is_some() {
+            return;
+        }
+        self.menu_target = None;
+        self.open_context_menu(
+            MenuContext::Content(view.clone()),
+            position,
+            None,
+            window,
+            cx,
+        );
+    }
+
     /// Remembers that the user pointed at an item of `context`, whose menu
     /// the menu key then opens, and takes the keyboard from the editor.
     /// Views without a context menu leave both as they were.

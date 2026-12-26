@@ -20,6 +20,8 @@ members = [
     "plugins/projects",
     "plugins/rust",
     "plugins/suggestions",
+    "plugins/terminal",
+    "plugins/terminal-view",
     "plugins/test-writer",
 ]
 # Test projects are outside the workspace.
@@ -47,9 +49,14 @@ retrowork-platform = { path = "crates/platform" }
 retrowork-projects = { path = "plugins/projects" }
 retrowork-rust = { path = "plugins/rust" }
 retrowork-suggestions = { path = "plugins/suggestions" }
+retrowork-terminal = { path = "plugins/terminal" }
+retrowork-terminal-view = { path = "plugins/terminal-view" }
 retrowork-test-writer = { path = "plugins/test-writer" }
 retrowork-workbench = { path = "crates/workbench" }
 
+# The terminal of Alacritty without its window: a shell on a pseudoterminal and
+# the grid of text that its programs draw.
+alacritty_terminal = { version = "=0.26.0", default-features = false }
 # Reads the escape codes for colours in what a program prints.
 anstream = { version = "1.0.1", default-features = false }
 anstyle = "1.0.14"

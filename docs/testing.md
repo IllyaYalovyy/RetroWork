@@ -197,7 +197,7 @@ the headless driver advances its clock by the tooltip delay. Ids:
 |---|---|
 | `menu.<menu>`, `menu.<menu>.<item>` | menu title, item of the open menu |
 | `menu.<menu>.<item>.<choice>`, `menu.<menu>.<item>.<command>` | choice in the open submenu, and a command that changes the choices |
-| `context.<context>`, `context.<context>.<item>` | open context menu (`editor`, `tab`, `tree.<view>`, `list.<view>`) and its item |
+| `context.<context>`, `context.<context>.<item>` | open context menu (`editor`, `tab`, `tree.<view>`, `list.<view>`, `view.<view>`) and its item |
 | `palette.query`, `palette.count`, `palette.empty` | command palette's search field (value is its text), count of matches and no-match hint |
 | `palette.item.<entry>` | palette row: label is the menu path, value the shortcut; selected while highlighted |
 | `palette.pin`, `palette.hide`, `palette.shortcut` | buttons of the highlighted palette row |
@@ -224,6 +224,9 @@ the headless driver advances its clock by the tooltip delay. Ids:
 | `view.<view>.stacked.<n>` | top cell of a row that stacks its cells in a narrow dock |
 | `view.<view>.prop.<name>` | property row |
 | `view.<view>.lines`, `….line.<n>`, `….caret` | text of a view, valued with its selected part up to 1024 characters; a line of it on the screen; the caret in it |
+| `view.terminal.screen`, `….link.<n>` | the terminal in front, valued with the text on its screen; a place in a file or a web address in it |
+| `view.terminal.tab.<id>`, `….tab.<id>.close` | tab of a terminal and its close button |
+| `view.terminal.message`, `….retry` | why the shell does not run, and the button that starts it again |
 | `view.<view>.place.<n>.<k>` | button on the `k`th place in a file that line `n` of a text names |
 | `view.<view>.find.<part>` | search bar of a text, with the parts of `doc.find` but for replacing |
 | `source.choices`, `.row.<n>`, `.text`, `.empty` | list at the caret, a row in it valued with the type of the name, the documentation of the selected row, and what is said instead of rows |
@@ -488,8 +491,9 @@ Only when that is still over either limit does it copy nothing and fail; then
 reduce screenshot size, and do not raise the budget.
 
 The full gate runs the unit and integration tests for platform, editor, Projects,
-assistant, suggestions, test writer, comments, file finder, Cargo, Ninja, language server, Rust, logs and log-stats
-under coverage once. Aggregate line coverage must reach 90% across those fourteen
+assistant, suggestions, test writer, comments, file finder, Cargo, Ninja, language
+server, Rust, terminal, logs and log-stats
+under coverage once. Aggregate line coverage must reach 90% across those fifteen
 packages and independently reach 90% across platform, Projects, Cargo, logs
 and log-stats.
 Stable rustdoc runs their doctests separately. The remaining workspace packages

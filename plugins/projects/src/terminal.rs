@@ -1,4 +1,5 @@
-//! Opens an independent external terminal for the selected project directory.
+//! Shells in the folders of projects, and a command that opens one in a terminal
+//! of the desktop.
 
 use std::{
     ffi::{OsStr, OsString},
@@ -11,7 +12,7 @@ use rustix::fs::{Access, AtFlags, CWD, accessat};
 
 use super::*;
 
-const TITLE: &str = "Open in Terminal";
+const TITLE: &str = "Open in External Terminal";
 const LIMIT: usize = 32;
 
 pub(super) fn contribute(
@@ -46,7 +47,7 @@ pub(super) fn contribute(
             let workspace = services
                 .get::<ProjectWorkspace>()
                 .ok_or("Project service unavailable")?;
-            terminal_directory(&workspace.state.borrow().active, from_tree(args)).map(drop)
+            workspace.selected_shell_place(args).map(drop)
         }),
     )?;
     cx.menu_item(menu, "open-in-terminal", TITLE, command.clone(), None, 200)?;
@@ -60,7 +61,30 @@ pub(super) fn contribute(
             303,
         )?;
     }
-    cx.key_binding("alt-shift-t", command, None)
+    Ok(())
+}
+
+/// A folder for a shell, and the project whose tools it gets.
+pub struct ShellPlace {
+    /// The folder.
+    pub folder: PathBuf,
+    project: Option<(Arc<Project>, Arc<dyn ProjectProvider>, serde_json::Value)>,
+}
+
+impl ShellPlace {
+    /// The program that starts `shell` in the folder, with its arguments. Without
+    /// a `shell` it is the login shell of the user.
+    ///
+    /// The shell gets the tools of the project as far as they are known. This can
+    /// run some of them, so it does not belong on the thread of the window.
+    pub fn command(self, shell: Option<OsString>) -> Vec<OsString> {
+        let environment = (self.project.as_ref()).and_then(|(project, provider, facts)| {
+            provider.terminal_environment(&project.root, facts).ok()
+        });
+        let login = || std::env::var_os("SHELL").filter(|it| Path::new(it).is_absolute());
+        let shell = shell.or_else(login).unwrap_or_else(|| "/bin/sh".into());
+        shell_command(&self.folder, shell, environment.unwrap_or_default())
+    }
 }
 
 fn from_tree(args: Option<&serde_json::Value>) -> bool {
@@ -85,7 +109,50 @@ fn terminal_directory(session: &Session, tree: bool) -> Result<&Path, String> {
     Ok(&current.project.root)
 }
 
+impl Session {
+    fn shell_place(&self, folder: PathBuf) -> ShellPlace {
+        let current = self.current.as_ref();
+        ShellPlace {
+            folder,
+            project: current.and_then(|current| {
+                let provider = current.provider.clone()?;
+                Some((
+                    current.project.clone(),
+                    provider,
+                    self.configured.facts.clone(),
+                ))
+            }),
+        }
+    }
+}
+
 impl ProjectWorkspace {
+    /// The place for a new shell: the folder of the active project, or the home
+    /// folder of the user without one.
+    pub fn shell_place(&self) -> ShellPlace {
+        let session = &self.state.borrow().active;
+        let root = session
+            .current
+            .as_ref()
+            .map(|current| current.project.root.clone());
+        let folder = root
+            .or_else(std::env::home_dir)
+            .unwrap_or_else(|| "/".into());
+        session.shell_place(folder)
+    }
+
+    /// The place for a shell where the user is in the project trees: the selected
+    /// folder, or else the one of the project. If `args` say that the user chose
+    /// this for an item of a tree, that item has to be one of the two.
+    pub fn selected_shell_place(
+        &self,
+        args: Option<&serde_json::Value>,
+    ) -> Result<ShellPlace, String> {
+        let session = &self.state.borrow().active;
+        let folder = terminal_directory(session, from_tree(args))?.to_owned();
+        Ok(session.shell_place(folder))
+    }
+
     fn open_terminal(
         &self,
         executable: String,
@@ -97,23 +164,8 @@ impl ProjectWorkspace {
                 "Too many external terminal launchers are still running",
             ));
         }
-        let (directory, project, provider, facts) = {
-            let state = self.state.borrow();
-            let session = &state.active;
-            let directory = terminal_directory(session, from_tree(cx.args))
-                .map_err(CommandError::failed)?
-                .to_owned();
-            let current = session
-                .current
-                .as_ref()
-                .expect("terminal directory needs a project");
-            (
-                directory,
-                current.project.clone(),
-                current.provider.clone(),
-                session.configured.facts.clone(),
-            )
-        };
+        let place = (self.selected_shell_place(cx.args)).map_err(CommandError::failed)?;
+        let directory = place.folder.clone();
         let inbox = cx.services.inbox();
         let slot = self.terminal_launches.clone();
         std::thread::Builder::new()
@@ -127,15 +179,7 @@ impl ProjectWorkspace {
                         &directory,
                         std::env::var_os("PATH").as_deref(),
                     )?;
-                    let environment = match provider {
-                        Some(provider) => provider.terminal_environment(&project.root, &facts)?,
-                        None => BTreeMap::new(),
-                    };
-                    command.args(shell_command(
-                        &directory,
-                        std::env::var_os("SHELL"),
-                        environment,
-                    ));
+                    command.args(place.command(None));
                     let program = command.get_program().to_string_lossy().into_owned();
                     let child = command
                         .spawn()
@@ -246,7 +290,7 @@ fn launcher(
 
 fn shell_command(
     directory: &Path,
-    shell: Option<OsString>,
+    shell: OsString,
     environment: BTreeMap<&'static str, Option<OsString>>,
 ) -> Vec<OsString> {
     // A terminal server can ignore the launcher's environment and directory.
@@ -265,9 +309,6 @@ fn shell_command(
         assignment.push(value);
         Some(assignment)
     }));
-    let shell = shell
-        .filter(|shell| Path::new(shell).is_absolute())
-        .unwrap_or_else(|| "/bin/sh".into());
     command.extend([shell, "-i".into()]);
     command
 }
@@ -435,7 +476,7 @@ command -v project-only-command || printf 'missing\n'
             let output = Command::new(&launcher)
                 .args(shell_command(
                     &directory,
-                    Some(shell.as_os_str().to_owned()),
+                    shell.as_os_str().to_owned(),
                     BTreeMap::from([
                         ("PATH", path.map(Into::into)),
                         ("RUSTUP_TOOLCHAIN", toolchain.map(Into::into)),

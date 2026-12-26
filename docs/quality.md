@@ -75,11 +75,12 @@ reviewed by hand.
 
 The local check requires at least 90% aggregate line coverage in each scope.
 
-- All fourteen measured packages are `retrowork-platform`, `retrowork-editor`,
+- All fifteen measured packages are `retrowork-platform`, `retrowork-editor`,
   `retrowork-logs`, `retrowork-log-stats`, `retrowork-projects`,
   `retrowork-assistant`, `retrowork-suggestions`, `retrowork-test-writer`,
   `retrowork-comments`, `retrowork-file-finder`, `retrowork-cargo`,
-  `retrowork-ninja`, `retrowork-language-server` and `retrowork-rust`.
+  `retrowork-ninja`, `retrowork-language-server`, `retrowork-rust` and
+  `retrowork-terminal`.
 - The required five packages are `retrowork-platform`, `retrowork-projects`,
   `retrowork-cargo`, `retrowork-logs` and `retrowork-log-stats`.
 
@@ -87,7 +88,7 @@ Each percentage is the sum of covered lines divided by the sum of measured
 lines in that scope. A scope at exactly 90% meets its floor. The gate tests
 both independent failures and the exact boundary with controlled inputs.
 
-Cargo-llvm-cov runs the fourteen packages' unit and integration tests once. The
+Cargo-llvm-cov runs the fifteen packages' unit and integration tests once. The
 Cargo tests run real `cargo` on fixture copies with coverage instrumentation
 disabled for fixture builds. The workbench, demo and test kit are outside both
 line-coverage scopes and have separate UI and control checks.

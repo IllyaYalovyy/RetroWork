@@ -516,12 +516,25 @@ are supported in the [project configuration](docs/project-workspace.md).
 Double-click a file to edit text with line numbers, selection, copying
 and keyboard navigation.
 
-**Project > Open in Terminal** opens an external shell in the directory
-selected in Projects, or at the active project root. The command is also
-available in the command palette, through **Alt+Shift+T**, and by right-clicking
-a project or directory. Cargo shells start with the workspace's resolved
-Rust toolchain. Build and run configuration variables are excluded. The
-terminal stays open when the project or IDE closes.
+**View > Terminal** (**Ctrl+`**) shows your shell in the bottom dock and gives it
+the keyboard; there the same keys go back to the editor. It starts in the folder
+of the active project. **Open in Terminal** (**Alt+Shift+T**, also in the menu of
+Projects and Files) starts one in the selected folder, and **Ctrl+Shift+`**
+another one beside it. Several terminals have tabs. Cargo shells start with
+the workspace's resolved Rust toolchain; build and run configuration variables
+are excluded.
+
+Programs in the terminal get what you type, also a letter with Ctrl or Alt. The IDE
+keeps combinations of two of Ctrl, Alt and Shift, and the function keys unless
+a program fills the screen. Drag to select, copy with Ctrl+Shift+C and paste with
+Ctrl+Shift+V; a middle click pastes what was selected last. The mouse wheel or
+Shift+Page Up goes back through the last 10,000 lines. A click on a place in a
+file, such as `src/main.rs:12:5`, opens it in the editor, and one on a web address
+opens the browser. Closing a terminal asks first while a program runs in it.
+The setting `terminal.shell` names another program than your login shell.
+
+**Project > Open in External Terminal** opens the shell in a terminal of the
+desktop instead, which stays open when the project or IDE closes.
 
 On Linux, RetroWork looks for `xdg-terminal-exec`, `cosmic-term` and `xterm`,
 in that order. You can override discovery in your user settings. For example,
@@ -1340,7 +1353,7 @@ has no single default set.
 | `cargo test --workspace` | Unit, integration, headless GPUI and source-rule tests. |
 | `cargo run -p retrowork-testkit --bin retrowork-e2e` | Real windows driven by XTEST: one scenario for each everyday Rust workflow. Add `-- --only installed-application` for the installed release application, which needs `cargo-about`. |
 | `cargo run --release -p retrowork-testkit --bin retrowork-perf` | Manual exclusive-host run; suspended from the default gate. Budgets remain in `perf/budgets.toml`. |
-| `bash scripts/coverage.sh` | At least 90% aggregate line coverage across the fourteen measured packages, with a separate 90% floor across platform, Projects, Cargo, Logs and Log Stats. See [line coverage](docs/quality.md#line-coverage) for both package lists. |
+| `bash scripts/coverage.sh` | At least 90% aggregate line coverage across the fifteen measured packages, with a separate 90% floor across platform, Projects, Cargo, Logs and Log Stats. See [line coverage](docs/quality.md#line-coverage) for both package lists. |
 
 Before running E2E directly, build its application and sample executable with
 `cargo build -p retrowork-demo -p retrowork-plugin-sample`. For an exclusive-host
@@ -1368,6 +1381,8 @@ UI test; [docs/quality.md](docs/quality.md) explains the gates and budgets.
 | `plugins/comments-view` | The Comments view, drawn with GPUI. |
 | `plugins/assistant` | Bundled module: answers questions about code with a language model that the user chose. |
 | `plugins/suggestions` | Bundled module: the Suggestions pane with the fields that the struct at the caret needs. |
+| `plugins/terminal` | Bundled module: shells in the window, their screens and the links in their text. |
+| `plugins/terminal-view` | The Terminal view, drawn with GPUI. |
 | `plugins/test-writer` | Bundled module: tests for the function at the caret that a language model writes, and that ran before they are shown. |
 | `plugins/language-server` | Bundled module: language server processes, document synchronization, diagnostics, the code commands of the Go menu and the Navigation view. |
 | `plugins/rust` | Bundled module: the rust-analyzer adapter for Cargo workspaces and standalone packages. |

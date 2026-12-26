@@ -1,0 +1,23 @@
+[package]
+name = "retrowork-terminal"
+description = "Bundled RetroWork module: the user's shell in a view of the workbench."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+alacritty_terminal = { workspace = true }
+regex = { workspace = true }
+retrowork-editor = { workspace = true }
+retrowork-platform = { workspace = true }
+retrowork-projects = { workspace = true }
+rustix = { workspace = true, features = ["termios"] }
+semver = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

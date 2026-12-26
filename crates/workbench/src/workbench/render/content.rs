@@ -19,6 +19,27 @@ const TABLE_HEIGHT: f32 = 220.;
 const LEAST_BELOW: f32 = 80.;
 
 impl Workbench {
+    /// What a module drew in `view`, with the menu that modules contribute to it.
+    /// A press that the content uses itself does not open it.
+    fn with_menu(&self, drawn: AnyElement, view: ViewId, cx: &mut Context<Self>) -> AnyElement {
+        let context = MenuContext::Content(view.clone());
+        if (self.platform.contributions().context_menu_items(&context)).is_empty() {
+            return drawn;
+        }
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(drawn)
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    this.content_right_clicked(&view, event.position, window, cx);
+                }),
+            )
+            .into_any_element()
+    }
+
     pub(in crate::workbench) fn render_content(
         &mut self,
         prefix: String,
@@ -28,23 +49,29 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         match content {
-            ViewContent::Native(model) => self
-                .platform
-                .services()
-                .get::<crate::views::ViewRenderers>()
-                .and_then(|registry| {
+            ViewContent::Native(model) => {
+                let renderers = self
+                    .platform
+                    .services()
+                    .get::<crate::views::ViewRenderers>();
+                let drawn = renderers.and_then(|registry| {
                     registry.render(
                         &model,
-                        (prefix.clone(), target),
+                        (prefix.clone(), target.clone()),
                         Rc::clone(&self.frame),
                         &mut self.native_focus,
                         window,
                         cx,
                     )
-                })
-                .unwrap_or_else(|| {
-                    self.hint(&prefix, &format!("No renderer for {}", model.type_name()))
-                }),
+                });
+                match (drawn, target) {
+                    (Some(drawn), ViewTarget::View(view)) => self.with_menu(drawn, view, cx),
+                    (Some(drawn), ViewTarget::Document(_)) => drawn,
+                    (None, _) => {
+                        self.hint(&prefix, &format!("No renderer for {}", model.type_name()))
+                    }
+                }
+            }
             ViewContent::EditPreview(files) => self.render_edit_preview(&prefix, target, files, cx),
             ViewContent::Tree(model) => self.render_tree(prefix, target, model, window, cx),
             ViewContent::ComponentTable(model) => {

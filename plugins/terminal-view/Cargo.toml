@@ -1,0 +1,17 @@
+[package]
+name = "retrowork-terminal-view"
+description = "The Terminal view of the RetroWork terminal module."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+gpui = { workspace = true }
+retrowork-platform = { workspace = true }
+retrowork-terminal = { workspace = true }
+retrowork-workbench = { workspace = true }
+semver = { workspace = true }
+
+[lints]
+workspace = true

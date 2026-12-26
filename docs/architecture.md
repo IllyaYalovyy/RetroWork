@@ -82,6 +82,25 @@ crates/testkit                   tests and gate runners; depends on all of the a
 - **The demo** composes these: bundled modules, packages from a directory,
   a state file, one window.
 
+## Terminal
+
+`plugins/terminal` runs shells, and `plugins/terminal-view` draws them. A `Screen`
+is one program on a pseudoterminal of its own. The terminal library reads its
+output on a thread and keeps the grid of cells; the view takes a `Picture` of the
+visible rows when it draws. The thread posts to the platform's inbox once until
+the next picture, so a program that writes a lot causes one redraw at a time.
+It never waits for the window, which may wait for the grid, except to report
+the end of the program.
+
+Projects says where a shell starts and with which variables (`ShellPlace`), for
+the terminals in the window and those of the desktop. The view gives every key
+to the terminal that has the keyboard before the shortcuts are looked up;
+`KeyPress::meaning` decides which ones the application keeps. Names of files are
+looked up from the folder of the shell and the eight above it, because Cargo
+names files from the root of the workspace.
+
+`MenuContext::Content` is the context menu of a view that a module draws itself.
+
 ## External terminal
 
 Projects resolves the active root and tree selection when the command

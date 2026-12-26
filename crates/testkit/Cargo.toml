@@ -34,6 +34,8 @@ retrowork-language-server = { workspace = true }
 retrowork-log-stats = { workspace = true }
 retrowork-rust = { workspace = true }
 retrowork-suggestions = { workspace = true }
+retrowork-terminal = { workspace = true }
+retrowork-terminal-view = { workspace = true }
 retrowork-test-writer = { workspace = true }
 semver = { workspace = true }
 

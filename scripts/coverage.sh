@@ -3,7 +3,8 @@
 # retrowork-editor, retrowork-projects, retrowork-assistant, retrowork-suggestions,
 # retrowork-test-writer, retrowork-comments, retrowork-file-finder,
 # retrowork-cargo, retrowork-ninja, retrowork-language-server, retrowork-rust,
-# retrowork-logs and retrowork-log-stats, measured by their own tests.
+# retrowork-terminal, retrowork-logs and retrowork-log-stats, measured by their
+# own tests.
 #
 # Scope: this does not measure the GPUI workbench, the demo executable or the
 # test kit; those are covered by the headless and native UI suites instead.
@@ -17,7 +18,7 @@ cd "$(dirname "$0")/.."
 
 readonly threshold=90
 
-covered=(retrowork-{platform,editor,logs,log-stats,projects,assistant,suggestions,test-writer,comments,file-finder,cargo,ninja,language-server,rust})
+covered=(retrowork-{platform,editor,logs,log-stats,projects,assistant,suggestions,test-writer,comments,file-finder,cargo,ninja,language-server,rust,terminal})
 required=(retrowork-{platform,projects,cargo,logs,log-stats})
 if [[ ${1:-} == --list-packages ]]; then
     printf '%s\n' "${covered[@]}"

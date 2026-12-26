@@ -84,11 +84,14 @@ pub enum MenuContext {
     Toolbar,
     /// The lines of text in a view, such as the output of a program.
     Text,
+    /// What a module draws itself in the docked view with this id.
+    Content(ViewId),
 }
 
 impl MenuContext {
     /// The name used in automation ids: `editor`, `gutter.<kind>`,
-    /// `tree.<view>`, `list.<view>`, `tab`, `panel`, `toolbar` or `text`.
+    /// `tree.<view>`, `list.<view>`, `view.<view>`, `tab`, `panel`, `toolbar` or
+    /// `text`.
     pub fn name(&self) -> String {
         match self {
             MenuContext::Editor => "editor".into(),
@@ -99,6 +102,7 @@ impl MenuContext {
             MenuContext::Gutter(kind) => format!("gutter.{kind}"),
             MenuContext::TreeNode(view) => format!("tree.{view}"),
             MenuContext::ListRow(view) => format!("list.{view}"),
+            MenuContext::Content(view) => format!("view.{view}"),
         }
     }
 
@@ -111,7 +115,9 @@ impl MenuContext {
             | MenuContext::Panel
             | MenuContext::Toolbar
             | MenuContext::Text => None,
-            MenuContext::TreeNode(view) | MenuContext::ListRow(view) => Some(view),
+            MenuContext::TreeNode(view)
+            | MenuContext::ListRow(view)
+            | MenuContext::Content(view) => Some(view),
         }
     }
 }

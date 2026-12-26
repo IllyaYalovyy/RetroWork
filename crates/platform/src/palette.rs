@@ -211,7 +211,9 @@ impl Platform {
                 MenuContext::Toolbar => "Toolbar",
                 MenuContext::Text => "Text",
                 MenuContext::Gutter(_) => continue,
-                MenuContext::TreeNode(view) | MenuContext::ListRow(view) => contributions
+                MenuContext::TreeNode(view)
+                | MenuContext::ListRow(view)
+                | MenuContext::Content(view) => contributions
                     .view(view)
                     .map_or(view.as_str(), |spec| spec.title.as_str()),
             };

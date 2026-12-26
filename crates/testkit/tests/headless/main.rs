@@ -51,6 +51,7 @@ mod search;
 mod sidebar;
 mod status;
 mod tabs;
+mod terminal;
 mod views;
 mod window;
 

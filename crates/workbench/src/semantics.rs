@@ -40,6 +40,10 @@
 //! | `view.<view>.stacked.<n>` | the top cell of a table row that stacks its cells; present only while the table is too narrow for its columns |
 //! | `view.<view>.lines` | lines of text; value is the selected part, up to 1024 characters |
 //! | `view.<view>.line.<n>`, `view.<view>.caret` | a line of the text on the screen, and the caret in it |
+//! | `view.terminal.screen` | the terminal in front; value is the text on its screen |
+//! | `view.terminal.tab.<id>`, `view.terminal.tab.<id>.close` | tab of a terminal and its close button |
+//! | `view.terminal.link.<n>` | a place in a file or a web address in the text of the terminal |
+//! | `view.terminal.message`, `view.terminal.retry` | why the shell does not run, and the button that starts it again |
 //! | `view.<view>.place.<n>.<k>` | button on a place in a file that line `n` names, counted from the start of the line |
 //! | `view.<view>.find.query`, … | search bar of the text, with the parts of `doc.find` but for replacing |
 //! | `view.<view>.text` | formatted text; value is its first 4000 characters as Markdown |
@@ -64,7 +68,7 @@
 //! | `doc.review.<path>.empty`, `doc.review.empty` | why a file has no texts; hint when nothing changed |
 //! | `doc.gutter.<line>` | the place beside a one-based source line; the value describes its marks |
 //! | `doc.gutter-bar.<line>`, `doc.gutter-action.<line>` | bar and icon beside a line that a click acts on |
-//! | `context.<context>` | the open context menu: `editor`, `tree.<view>` or `list.<view>` |
+//! | `context.<context>` | the open context menu: `editor`, `tree.<view>`, `list.<view>` or `view.<view>` |
 //! | `context.<context>.<item>` | item of the open context menu |
 //! | `palette.query` | search field of the command palette; value is its text |
 //! | `palette.item.<entry>` | row of the command palette: label is the menu path, value the shortcut, selected while highlighted |

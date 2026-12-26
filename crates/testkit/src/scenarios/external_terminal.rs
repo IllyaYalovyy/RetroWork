@@ -6,7 +6,7 @@ use super::*;
 
 pub(super) const SCENARIO: HeadlessScenario = HeadlessScenario {
     name: "external-terminal",
-    proves: "opens shells from the Project menu, palette, shortcut and both tree contexts in the correct directory",
+    proves: "opens shells from the Project menu, palette and both tree contexts in the correct directory",
     start: HeadlessStart::TerminalProject,
     steps: external_terminal,
 };
@@ -141,7 +141,7 @@ pub fn open_terminal_context(ui: &mut Ui<'_>) -> Outcome {
     let directory = file_node(DIRECTORY);
     reveal_project_item(ui, &directory)?;
     ui.right_click(&directory)?;
-    ui.expect_text(FILE_CONTEXT, "Open in Terminal")
+    ui.expect_text(FILE_CONTEXT, "Open in External Terminal")
 }
 
 /// Requests a terminal and requires the directory from that invocation.
@@ -163,7 +163,7 @@ fn launch(ui: &mut Ui<'_>, ending: &str, input: impl FnOnce(&mut Ui<'_>) -> Outc
     ui.expect_file(RECEIPT, &format!("{before}{path}\n"))
 }
 
-/// Operates the Project menu, palette, key binding and both tree contexts.
+/// Operates the Project menu, palette and both tree contexts.
 pub fn external_terminal(ui: &mut Ui<'_>) -> Outcome {
     let root = project_node("project");
     ui.visible(&file_node("."))?;
@@ -177,16 +177,15 @@ pub fn external_terminal(ui: &mut Ui<'_>) -> Outcome {
     launch_from_terminal_context(ui)?;
 
     ui.press("ctrl-shift-p")?;
-    ui.type_text("Open in Terminal")?;
+    ui.type_text("Open in External Terminal")?;
     let palette = "palette.item.projects.open-in-terminal";
     ui.visible(palette)?;
     ui.checkpoint("terminal-palette")?;
     launch(ui, DIRECTORY, |ui| ui.click(palette))?;
 
-    launch(ui, DIRECTORY, |ui| ui.press("alt-shift-t"))?;
     ui.click(PROJECTS_TAB)?;
     ui.right_click(&root)?;
-    ui.expect_text(CONTEXT, "Open in Terminal")?;
+    ui.expect_text(CONTEXT, "Open in External Terminal")?;
     ui.checkpoint("terminal-root-context")?;
     launch(ui, PROJECT, |ui| ui.click(CONTEXT))?;
     Ok(())

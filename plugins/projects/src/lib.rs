@@ -80,6 +80,7 @@ pub use languages::Language;
 pub use registry::ProjectRegistry;
 pub use session::MAX_RECENT_PROJECTS;
 pub use source_trees::{SourceLink, SourceTreeTarget, SourceTrees, TargetSourceTree};
+pub use terminal::ShellPlace;
 pub use verification::{CargoOutput, VerificationOutcome, VerificationRun};
 use views::{OutputView, TreeView};
 #[cfg(test)]
