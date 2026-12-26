@@ -75,7 +75,7 @@ pub use dep_info::{CompilerInputs, DependencyFiles};
 pub use dependencies::DependencyPackage;
 pub use files::{COMMAND_NEW_FILE, COMMAND_SELECT_OPENED};
 pub use health::ProjectIssue;
-pub use languages::Language;
+pub use languages::{Language, ReadSource};
 pub use registry::ProjectRegistry;
 pub use session::MAX_RECENT_PROJECTS;
 pub use source_trees::{SourceLink, SourceTreeTarget, SourceTrees, TargetSourceTree};
@@ -111,8 +111,8 @@ use semver::Version;
 pub use crate::model::{
     ActionDefinition, ActionId, BuildConfiguration, Diagnostic, DiagnosticDetails, Fix, FixPart,
     Interpretation, Location, Project, ProjectProvider, RelatedInformation, Request,
-    STANDARD_ACTIONS, Scope, SettingField, SettingKind, Severity, SourceRunnable, SourceTest,
-    Target, TargetKind, TestCounts, TestEvent, TestModulePlan, TestOutcome, Unit,
+    STANDARD_ACTIONS, Scope, SettingField, SettingKind, Severity, SourceRunnable, Target,
+    TargetKind, TestCounts, TestEvent, TestModulePlan, TestOutcome, Unit,
 };
 
 /// Module id that build-tool plugins depend on.
@@ -183,19 +183,6 @@ pub const COMMAND_RERUN_FAILED: &str = "projects.rerun-failed-tests";
 pub const MAX_DISCOVERY_BYTES: usize = 32 * 1024 * 1024;
 /// Longest a discovery may take.
 pub const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(60);
-
-fn tool_command_line(tool: &str, toolchain: &str, process: &task::ProcessSpec) -> TextLine {
-    let prefix = if process.path_tools.is_empty() {
-        String::new()
-    } else {
-        format!("{} · ", actions::PRIVATE_TOOL_PATH_NOTE)
-    };
-    let command = process.command_line();
-    TextLine::new(
-        format!("{tool} · {toolchain} · {prefix}> {command}"),
-        Tone::Muted,
-    )
-}
 
 /// A Cargo-built program and its approved runtime settings.
 pub struct DebugProgram {
@@ -315,15 +302,14 @@ struct Session {
     /// What the current or last task printed.
     output: TextLog,
     problems: Vec<Diagnostic>,
-    tool_commands: BTreeMap<&'static str, TextLine>,
+    /// How each background tool was started last, by its name.
+    tool_commands: BTreeMap<&'static str, String>,
     background_problems: Option<(&'static str, Vec<Diagnostic>)>,
     chosen_problem: problems::Chosen,
     /// The build and run configurations and the active choices.
     configured: configured::Configured,
     /// The last test run.
     tests: Option<testing::TestRun>,
-    /// A cursor program result shown in front of the last test run.
-    program_result: Option<testing::TestRun>,
 }
 
 /// Open projects and the one pending discovery operation.
@@ -443,7 +429,6 @@ impl Default for Session {
             chosen_problem: problems::Chosen::default(),
             configured: configured::Configured::default(),
             tests: None,
-            program_result: None,
         }
     }
 }
@@ -607,7 +592,7 @@ impl ProjectWorkspace {
         Some(read(&session.configured.facts))
     }
 
-    /// Keeps the most recent launch of a background tool in the project's Build Output.
+    /// Keeps how a background tool was started last for Project Health.
     pub fn record_tool_command(
         &self,
         root: &Path,
@@ -615,26 +600,8 @@ impl ProjectWorkspace {
         toolchain: &str,
         process: &retrowork_platform::task::ProcessSpec,
     ) {
-        let command = tool_command_line(tool, toolchain, process);
-        let mut state = self.state.borrow_mut();
-        let State { active, others, .. } = &mut *state;
-        if let Some(session) = std::iter::once(active)
-            .chain(others.values_mut())
-            .find(|session| {
-                session
-                    .current
-                    .as_ref()
-                    .is_some_and(|current| current.project.root == root)
-            })
-        {
-            if session
-                .tool_commands
-                .get(tool)
-                .is_some_and(|line| line.text == command.text)
-            {
-                return;
-            }
-            session.output.push(command.clone());
+        if let Some(session) = self.state.borrow_mut().session_for_root_mut(root) {
+            let command = format!("{toolchain} · {}", process.command_line());
             session.tool_commands.insert(tool, command);
         }
     }
@@ -1379,6 +1346,7 @@ impl Module for ProjectsModule {
                 COMMAND_RERUN_TESTS,
                 "Rerun Tests",
                 "rerun-tests",
+                "rotate-cw",
                 "shift-f6",
                 false,
                 201,
@@ -1387,12 +1355,13 @@ impl Module for ProjectsModule {
                 COMMAND_RERUN_FAILED,
                 "Rerun Failed Tests",
                 "rerun-failed-tests",
+                "list-restart",
                 "ctrl-shift-f6",
                 true,
                 203,
             ),
         ];
-        for (command, title, item, key, failed, order) in reruns {
+        for (command, title, item, icon, key, failed, order) in reruns {
             let workspace = Rc::clone(&workspace);
             cx.register_command(
                 CommandDefinition::new(CommandId::literal(command), title, move |cx| {
@@ -1414,14 +1383,16 @@ impl Module for ProjectsModule {
                 None,
                 order,
             )?;
+            let results = ViewId::literal(VIEW_TESTS);
             cx.context_menu_item(
-                MenuContext::TreeNode(ViewId::literal(VIEW_TESTS)),
+                MenuContext::TreeNode(results.clone()),
                 item,
                 title,
                 CommandId::literal(command),
                 None,
                 order,
             )?;
+            cx.view_action(results, icon, CommandId::literal(command), None, order)?;
             cx.key_binding(key, CommandId::literal(command), None)?;
         }
         cx.register_command(

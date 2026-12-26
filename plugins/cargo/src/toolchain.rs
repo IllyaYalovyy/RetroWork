@@ -11,6 +11,8 @@ use retrowork_platform::task::{Captured, ProcessSpec, shell_word};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::{COLOR, MESSAGE_FORMAT};
+
 type Query<'a> = dyn FnMut(&ProcessSpec) -> Result<Captured, String> + 'a;
 
 const COMPONENTS: [(&str, &str); 5] = [
@@ -499,6 +501,30 @@ pub(super) fn library_source(command: &ProcessSpec) -> Option<PathBuf> {
     (library.is_dir()).then(|| retrowork_platform::document_file::identity(&library))
 }
 
+/// The command that a person would type for `spec`: without what
+/// [`Toolchain::pin`] added and the options for output that a program reads.
+pub(super) fn typed(spec: &ProcessSpec) -> ProcessSpec {
+    let mut typed = spec.clone();
+    if let Some(program) = typed.path_assignment.take() {
+        typed.program = typed.args.drain(..=program).next_back().unwrap_or_default();
+    }
+    if let Some(name) = Path::new(&typed.program).file_name() {
+        typed.program = name.to_string_lossy().into_owned();
+    }
+    if typed.program == "cargo-clippy" {
+        typed.program = "cargo".into();
+        typed.env.remove("CARGO");
+    }
+    for name in ["RUSTUP_AUTO_INSTALL", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN"] {
+        typed.env.remove(name);
+    }
+    let end = typed.args.iter().position(|argument| argument == "--");
+    let of_program = typed.args.split_off(end.unwrap_or(typed.args.len()));
+    (typed.args).retain(|argument| argument != MESSAGE_FORMAT && argument != COLOR);
+    typed.args.extend(of_program);
+    typed
+}
+
 pub(super) fn check_cargo(
     root: &Path,
     query: &mut Query<'_>,
@@ -595,9 +621,12 @@ mod tests {
         script(&bin.join("clippy-driver"), "echo selected driver");
         let (toolchain, _) = inspect_on_path(root, Some("bin:run/bin".as_ref()), &mut query);
         let spec = toolchain
-            .pin(ProcessSpec::new("cargo", root).args(["clippy"]))
+            .pin(ProcessSpec::new("cargo", root).args(["clippy", COLOR]))
             .unwrap();
         assert_eq!(query(&spec).unwrap().stdout, "selected Clippy\n");
+        let clippy = typed(&spec);
+        assert_eq!(clippy.command_line(), "cargo clippy");
+        assert!(clippy.env.is_empty(), "{:?}", clippy.env);
         assert!(
             toolchain
                 .pin(ProcessSpec::new("rust-analyzer", root))
@@ -729,7 +758,11 @@ mod tests {
             );
         }
         let working_directory = root.join("work");
-        let build = || ProcessSpec::new("cargo", &working_directory).args(["run"]);
+        let build = || {
+            let mut spec = ProcessSpec::new("cargo", &working_directory);
+            spec.env.insert("LEVEL".into(), "2".into());
+            spec.args(["run", MESSAGE_FORMAT, COLOR, "--", COLOR])
+        };
         assert!(
             toolchain
                 .pin(build())
@@ -747,9 +780,16 @@ mod tests {
                 "beta-fixture",
                 "/usr/bin/env",
                 sysroot.join("bin/cargo").to_str().unwrap(),
-                "run"
+                "run",
+                MESSAGE_FORMAT,
+                COLOR,
+                "--",
+                COLOR
             ]
         );
+        let short = typed(&spec);
+        assert_eq!(short.command_line(), "cargo run -- --color=always");
+        assert_eq!(short.env.into_keys().collect::<Vec<_>>(), ["LEVEL"]);
         assert_eq!(spec.path_tools["cargo"], sysroot.join("bin/cargo"));
         assert_eq!(spec.cwd, working_directory);
         assert!(toolchain.inputs().contains(&root.join("settings.toml")));

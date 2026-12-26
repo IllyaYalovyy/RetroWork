@@ -608,8 +608,13 @@ streams share one pipe and arrive in the order they were written. Test Results t
 missing: a suite with no recognized results, counts that differ from the
 suite's own summary, announced tests without a result, and runs that stop.
 
-**Limits.** Places are known for failures (from the panic message) and for
-documentation tests (from their names), not for passing unit tests. With
+A place is known for failures (from the panic message) and for documentation
+tests (from their names). The place of any other test is read from the sources
+when the user opens it. rust-analyzer could name it, too, but only while it
+runs for this project, and through a list of all runnables of a file that has
+to be known first.
+
+**Limits.** With
 `--nocapture` and one test thread, a result printed after the test's own
 output is not recognized and is reported as missing. Reruns replace the
 run's test-name filters with the chosen names (the harness runs a test that

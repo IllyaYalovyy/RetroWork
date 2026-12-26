@@ -56,6 +56,7 @@
 //! | `view.<view>.text` | formatted text; value is its first 4000 characters as Markdown |
 //! | `view.<view>.header` | the line above a text that does not scroll |
 //! | `view.<view>.report` | what a tool printed about the chosen row of a list |
+//! | `view.<view>.text.<part>` | such a text beside a tree, with the parts of a view of lines, such as `.line.<n>` |
 //! | `source.choices`, `.row.<n>`, `.text`, `.empty` | list at the caret, a row valued with its type, what is known about the selected row, and what is said instead of rows |
 //! | `view.<view>.prop.<name>` | property row; value is the property value |
 //! | `view.<view>.empty` | hint shown for empty content |

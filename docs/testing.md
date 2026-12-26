@@ -13,7 +13,7 @@ another.
 | Process-plugin tests | `crates/platform/tests/process_plugin.rs` | real child processes | Deadlines, overload, floods, crashes, shutdown cleanup against misbehaving shell-script plugins. |
 | Task-runner tests | `crates/platform/tests/task.rs` | real child processes | Streaming, line limits, backpressure, process-group cancellation, `SIGKILL` escalation also after the leader exited, leftover descendants killed at task end, drop after the leader exited, capture size limits, one deadline when a child or a detached process holds the pipes, and merged standard output and error keeping their write order. |
 | Projects contract tests | `plugins/projects/tests/projects.rs` | platform API, shell-script provider | Opening, failures, scope, task states, bounded output, diagnostics to source lines, cancellation; build and run configurations: selectors, local state across restart, every dialog edit, comments kept in the shared file, refused deletions, hand-edited errors keeping the last valid set, a failed second write leaving both files and what is in effect unchanged. |
-| Cargo tests | `plugins/cargo/tests/cargo.rs` | platform API, real `cargo` | Discovery, build, run, test and diagnostics on copies of `fixtures/projects`, offline; build and run configurations reaching the commands (profile, features, target triple, Cargo arguments, pinned build configuration, arguments, working directory, machine-local environment), manifests left unchanged, hand-edited configurations refused with their name and reason, Cargo arguments that override settings refused, a test started in its run configuration's working directory, Test Results with output and failure places, reruns that keep the package and run only the failure's target, reruns that replace the run's filters, a same-named test rerun in its own target and an ambiguous selection refused, and a stopped test run. |
+| Cargo tests | `plugins/cargo/tests/cargo.rs` | platform API, real `cargo` | Discovery, build, run, test and diagnostics on copies of `fixtures/projects`, offline; build and run configurations reaching the commands (profile, features, target triple, Cargo arguments, pinned build configuration, arguments, working directory, machine-local environment), manifests left unchanged, hand-edited configurations refused with their name and reason, Cargo arguments that override settings refused, a test started in its run configuration's working directory, Test Results with the output of the selected test and the places of failures, reruns that keep the package and run only the failure's target, reruns that replace the run's filters, a same-named test rerun in its own target and an ambiguous selection refused, and a stopped test run. |
 | Ninja tests | `plugins/ninja/tests/ninja.rs` | platform API, real `ninja` and C compiler | Discovery, shared actions, custom Clean, missing targets and invalid options. |
 | Language server tests | `plugins/language-server/tests/language_server.rs` | platform API, scripted fake server | Start-up parameters, document versions, Save As, close, requests, cancellation, outdated and restarted answers, crashes, start failures, a server that stops reading, shutdown; diagnostics with UTF-16 columns, stale, foreign, unversioned and excess diagnostics, and diagnostics after restart and Save As; definitions in another project and in the open document, references that follow later edits, nested and flat symbols, withdrawn and outdated searches, invalid answers and availability; a closed `.rs` file in another project, with a non-BMP character before the target, opens at the exact character column from a UTF-16 server, also after its file changed; version 1 diagnostics delivered after version 2 was sent reach neither the session nor Problems, and a server that offers pulls is asked for current ones; an empty answer replaces listed results. Unit tests in `navigation.rs` go to listed lines after edits and back to the search, and deliver read results after the asking document was edited, renamed or closed and expect no rows and no opened target. `files.rs` supersedes a blocked job three times with a controlled reader and expects one look at a time, the old job stopped and only the newest delivered, and a cancelled job stops without a newer one. With that reader, `navigation.rs` holds the look at a linked definition while the UI runs another command, then expects the linked file's document at the exact column; it starts a symbols search while a references search waits on its first file, then expects the second file never read and only the symbols listed; and it changes the file of a definition while the worker is held, then expects the cursor at the definition where it is now. `crates/testkit/src/evidence.rs` removes single checkpoint files, report entries and outcomes from a complete bundle and expects each to fail the evidence check. A definition reached through a symlink opens the linked file's document at the exact column, also when it is already open. |
 | Rust tests | `plugins/rust/tests/rust.rs` | platform API, real `rust-analyzer` | Unsaved edits reach rust-analyzer before and after a restart; after shutdown it has been stopped and reaped. An unresolved module is reported as an error at its place; the definition of a function in another package opens there, its references and the document's symbols are listed. |
@@ -74,16 +74,16 @@ lock file outside `fixtures` differs from where the branch left `main`.
 Changed lines that only set a version do not count.
 
 The native `cargo-configuration-and-test-results` scenario opens its fixture
-through the system picker. It tests a package with Alt+F6, opens a failure's
-place from Test Results, reruns failed tests from the Run menu after another
-package was selected in Projects, opens the configurations dialog with
-Alt+Shift+F10 and adds a feature to Release, makes Release active from the Run
-menu, tests with the toolbar, reruns one selected test with Shift+F6, creates
-a run configuration with arguments, a machine-local variable and a pinned
-build configuration, runs it with F6 and checks what the program received,
-renames, duplicates and deletes run configurations, switches run
-configurations from the Run menu and both toolbar selectors, and stops a test
-run that never finishes.
+through the system picker. It tests a package with Alt+F6, reads what a failed
+test printed beside Test Results, opens the failure's place from there, reruns
+failed tests from the Run menu after another package was selected in Projects,
+opens the configurations dialog with Alt+Shift+F10 and adds a feature to
+Release, makes Release active from the Run menu, tests with the toolbar,
+reruns one selected test with Shift+F6, creates a run configuration with
+arguments, a machine-local variable and a pinned build configuration, runs it
+with F6 and checks what the program received, renames, duplicates and deletes
+run configurations, switches run configurations from the Run menu and both
+toolbar selectors, and stops a test run that never finishes.
 
 A headless editing test types into the actual editor, in a document with text
 and in an initially empty one, keeps the tab open when a dirty close or Exit
@@ -239,6 +239,7 @@ the headless driver advances its clock by the tooltip delay. Ids:
 | `source.choices`, `.row.<n>`, `.text`, `.empty` | list at the caret, a row in it valued with the type of the name, the documentation of the selected row, and what is said instead of rows |
 | `view.<view>.header`, `view.<view>.text` | line above a text that does not scroll; formatted text, valued with its first 4000 characters as Markdown |
 | `view.<view>.report` | text of a tool about the chosen row, valued with the text |
+| `view.<view>.text.<part>` | such a text beside a tree, with the parts of a view of lines, such as `.line.<n>` |
 | `doc.tab.<kind>:<resource>`, `….close`, `….unpin` | document tab, valued with the folders that tell apart tabs of the same name, and the button that closes it or, on a pinned one, lets it go |
 | `doc.tabs`, `….<kind>:<resource>` | button that lists the tabs of the group, and a tab in that list |
 | `tabs.used.<n>` | row of the list that appears while the user goes through the document tabs, the one used last first |

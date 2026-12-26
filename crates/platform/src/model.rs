@@ -202,6 +202,8 @@ pub enum RowKind {
     Value,
     /// A problem that a tool reported.
     Problem(Severity),
+    /// Something that runs or ran, such as a test.
+    Run(RunState),
     /// An explanation shown in full, on several lines in a narrow tree.
     Message,
     /// A line of tool output shown in full as the tool printed it, in a
@@ -210,6 +212,34 @@ pub enum RowKind {
     /// Tries a failed operation again. One click activates it, like a button,
     /// and its label is shown in full.
     Retry,
+}
+
+/// How something that ran ended, or that it still runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunState {
+    /// It has not ended yet.
+    Running,
+    /// It ended well.
+    Passed,
+    /// It ended with a failure.
+    Failed,
+    /// It was left out on purpose.
+    Ignored,
+    /// It ended without a result, such as after a stop.
+    Unfinished,
+}
+
+impl RunState {
+    /// The state in words.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Passed => "passed",
+            Self::Failed => "failed",
+            Self::Ignored => "ignored",
+            Self::Unfinished => "no result",
+        }
+    }
 }
 
 /// The state of the item of a tree row: a short sign at the right end and the
@@ -339,12 +369,17 @@ impl TreeNode {
         }
     }
 
-    /// The mark and the severity in words, such as `[Modified] [error]`;
-    /// empty without any.
+    /// The mark, the severity and the state of a run in words, such as
+    /// `[Modified] [error]`; empty without any.
     pub fn state(&self) -> String {
+        let run = match self.kind {
+            Some(RowKind::Run(state)) => Some(state.label()),
+            _ => None,
+        };
         let words = [
             self.mark.map(|mark| mark.meaning),
             self.severity.map(Severity::label),
+            run,
         ];
         let words: Vec<_> = (words.into_iter().flatten())
             .filter(|word| !word.is_empty())
@@ -808,6 +843,9 @@ pub enum ViewContent {
     Tree(TreeModel),
     /// Such a tree with a form about its selected node beside it.
     TreeForm(TreeModel, FormModel),
+    /// Such a tree with the text about its selected node beside it, or below it
+    /// in a narrow place.
+    TreeText(TreeModel, TextModel),
     /// A table with an optional filter.
     Table(TableModel),
     /// A row-selectable table with component-provided pointer and keyboard navigation.
@@ -837,7 +875,7 @@ impl ViewContent {
     /// The tree in the content, if there is one.
     pub fn into_tree(self) -> Option<TreeModel> {
         match self {
-            Self::Tree(tree) | Self::TreeForm(tree, _) => Some(tree),
+            Self::Tree(tree) | Self::TreeForm(tree, _) | Self::TreeText(tree, _) => Some(tree),
             _ => None,
         }
     }

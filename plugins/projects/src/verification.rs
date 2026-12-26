@@ -428,17 +428,17 @@ impl ProjectWorkspace {
         }
     }
 
-    /// Records the invocation with its save-check output.
-    pub fn record_save_check_command(
-        &self,
-        token: VerificationRun,
-        toolchain: &str,
-        process: &task::ProcessSpec,
-    ) {
-        if let Some(session) = self.state.borrow_mut().session_mut(token.session)
-            && let Some(run) = session.verification.running.get_mut(&token.sequence)
-        {
-            run.invocation = Some(tool_command_line(run.command, toolchain, process));
+    /// Shows how a check was started, as the user would type it, with its output.
+    pub fn record_save_check_command(&self, token: VerificationRun, process: &task::ProcessSpec) {
+        let mut state = self.state.borrow_mut();
+        let Some(session) = state.session_mut(token.session) else {
+            return;
+        };
+        let provider = session.current.as_ref().and_then(|it| it.provider.clone());
+        if let Some(run) = session.verification.running.get_mut(&token.sequence) {
+            let typed = provider.map_or_else(|| process.clone(), |it| it.typed(process));
+            let command = format!("> {}", typed.command_line());
+            run.invocation = Some(TextLine::new(command, Tone::Muted));
         }
     }
 

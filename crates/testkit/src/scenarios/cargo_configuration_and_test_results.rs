@@ -4,7 +4,7 @@ use super::*;
 
 pub(super) const SCENARIO: NativeScenario = NativeScenario {
     name: "cargo-configuration-and-test-results",
-    proves: "Test Results lists each test with its output and place, which opens; reruns by menu and keyboard keep the tested package; a feature added to Release in the configurations dialog and chosen in the Run menu makes Test pass; a run configuration created, renamed, duplicated and deleted in the dialog passes arguments and a machine-local environment value to Run with Debug pinned; the Run menu and the toolbar selectors switch run and build configurations; Stop keeps finished results and names what is missing",
+    proves: "Test Results lists each test with its state, shows what the failed one printed beside the list and opens the place of its failure; reruns by menu and keyboard keep the tested package; a feature added to Release in the configurations dialog and chosen in the Run menu makes Test pass; a run configuration created, renamed, duplicated and deleted in the dialog passes arguments and a machine-local environment value to Run with Debug pinned; the Run menu and the toolbar selectors switch run and build configurations; Stop keeps finished results and names what is missing",
     run: NativeRun::Fresh(cargo_configuration_and_test_results),
     checkpoints: &[
         "configurations",
@@ -29,10 +29,13 @@ pub const TEST_RESULTS_TAB: &str = "dock.bottom.tab.projects.tests";
 /// Element id of the button that closes the configurations dialog.
 const CONFIGURATIONS_CLOSE: &str = "dialog.projects.configurations.close";
 
-/// Element id of the summary line of Test Results.
+/// Element id of the first row of Test Results, which stands for the whole run.
 const TEST_RUN: &str = "view.projects.tests.node.run";
 
 const TEST_ITEM: &str = "view.projects.tests.node.";
+
+/// Start of the element ids of the lines beside the results.
+const TEST_OUTPUT: &str = "view.projects.tests.text.line.";
 
 /// Element id of a row in the configurations dialog.
 fn configuration(row: &str) -> String {
@@ -123,21 +126,20 @@ pub fn configure_cargo_and_inspect_tests(ui: &mut Ui<'_>) -> Outcome {
     ui.expect_selected(&project_node("unit:checks"), true)?;
     ui.press("alt-f6")?;
     ui.expect_selected(TEST_RESULTS_TAB, true)?;
-    expect_label(
-        ui,
-        TEST_RUN,
-        "Test checks: failed (exit code 101); 1 passed, 1 failed, 0 ignored",
-    )?;
-    test_item(ui, "passed  tests::answer_is_positive")?;
-    let failed = test_item(
-        ui,
-        "FAILED  tests::answer_is_forty_two  checks/src/lib.rs:14:9",
-    )?;
-    test_item(ui, "assertion `left == right` failed")?;
+    expect_label(ui, TEST_RUN, "Test checks: 1 failed, 1 passed [failed]")?;
+    test_item(ui, "tests::answer_is_positive [passed]")?;
+    // The first failure is selected, and what it printed is beside the list.
+    let failed = test_item(ui, "tests::answer_is_forty_two [failed]")?;
+    ui.expect_selected(&failed, true)?;
+    let reason = "assertion `left == right` failed";
+    ui.wait_for("the reason of the failure", |snapshot| {
+        let lines = snapshot.with_prefix(TEST_OUTPUT);
+        lines.iter().any(|line| line.label == reason)
+    })?;
     ui.checkpoint("test-failed")?;
 
-    // The failure's place opens in the editor.
-    ui.double_click(&format!("{failed}:location"))?;
+    // The place of the failure opens in the editor.
+    ui.double_click(&failed)?;
     let (_, title) = selected_document(ui, "projects.source")?;
     if title != "lib.rs" {
         return Err(format!("expected lib.rs to open, got {title:?}"));
@@ -153,11 +155,7 @@ pub fn configure_cargo_and_inspect_tests(ui: &mut Ui<'_>) -> Outcome {
     let mark = ui.trace_mark()?;
     ui.click("menu.run")?;
     ui.click("menu.run.rerun-failed-tests")?;
-    expect_label(
-        ui,
-        TEST_RUN,
-        "Test lib checks: failed (exit code 101); 0 passed, 1 failed",
-    )?;
+    expect_label(ui, TEST_RUN, "Test lib checks: 1 failed [failed]")?;
     ui.expect_trace(
         mark,
         &[
@@ -183,11 +181,7 @@ pub fn configure_cargo_and_inspect_tests(ui: &mut Ui<'_>) -> Outcome {
             ("task.finished", "Test lib checks: failed (exit code 101)"),
         ],
     )?;
-    expect_label(
-        ui,
-        TEST_RUN,
-        "Test lib checks: failed (exit code 101); 0 passed, 1 failed",
-    )?;
+    expect_label(ui, TEST_RUN, "Test lib checks: 1 failed [failed]")?;
     ui.checkpoint("failed-test-rerun")?;
 
     // The dialog adds the feature that fixes the test to Release.
@@ -223,11 +217,7 @@ pub fn configure_cargo_and_inspect_tests(ui: &mut Ui<'_>) -> Outcome {
     ui.click(PROJECTS_TAB)?;
     ui.click(&project_node("unit:checks"))?;
     ui.click("toolbar.projects.test")?;
-    expect_label(
-        ui,
-        TEST_RUN,
-        "Test checks: succeeded; 2 passed, 0 failed, 0 ignored",
-    )?;
+    expect_label(ui, TEST_RUN, "Test checks: 2 passed [passed]")?;
     ui.expect_trace(
         mark,
         &[
@@ -243,7 +233,7 @@ pub fn configure_cargo_and_inspect_tests(ui: &mut Ui<'_>) -> Outcome {
     ui.checkpoint("configured-tests-passed")?;
 
     // Rerun Tests by keyboard runs only the selected test.
-    let passed = test_item(ui, "passed  tests::answer_is_positive")?;
+    let passed = test_item(ui, "tests::answer_is_positive [passed]")?;
     ui.click(&passed)?;
     ui.expect_selected(&passed, true)?;
     let mark = ui.trace_mark()?;
@@ -260,11 +250,7 @@ pub fn configure_cargo_and_inspect_tests(ui: &mut Ui<'_>) -> Outcome {
             ("task.finished", "Test lib checks: succeeded"),
         ],
     )?;
-    expect_label(
-        ui,
-        TEST_RUN,
-        "Test lib checks: succeeded; 1 passed, 0 failed, 0 ignored",
-    )?;
+    expect_label(ui, TEST_RUN, "Test lib checks: 1 passed [passed]")?;
 
     // With the summary selected, Rerun Tests repeats the whole last run.
     ui.click(TEST_RUN)?;
@@ -284,11 +270,7 @@ pub fn configure_cargo_and_inspect_tests(ui: &mut Ui<'_>) -> Outcome {
             ("task.finished", "Test lib checks: succeeded"),
         ],
     )?;
-    expect_label(
-        ui,
-        TEST_RUN,
-        "Test lib checks: succeeded; 1 passed, 0 failed, 0 ignored",
-    )?;
+    expect_label(ui, TEST_RUN, "Test lib checks: 1 passed [passed]")?;
 
     // A run configuration of the selected target passes program arguments
     // and an environment value of this machine, with Debug pinned.
@@ -331,7 +313,7 @@ pub fn configure_cargo_and_inspect_tests(ui: &mut Ui<'_>) -> Outcome {
         &[
             "Configuration: Debug (run configuration slow)",
             "SLOW_GREETING=<value on this machine>",
-            "cargo run -p slow --bin slow --profile=dev --message-format=json-diagnostic-rendered-ansi --color=always -- --greeting 'two words'",
+            "cargo run -p slow --bin slow --profile=dev -- --greeting 'two words'",
             "arguments: --greeting | two words",
             "greeting: hello",
         ],
@@ -382,16 +364,16 @@ pub fn configure_cargo_and_inspect_tests(ui: &mut Ui<'_>) -> Outcome {
     ui.click(&project_node("unit:slow"))?;
     ui.expect_selected(&project_node("unit:slow"), true)?;
     ui.press("alt-f6")?;
-    test_item(ui, "passed  finishes_quickly")?;
+    test_item(ui, "finishes_quickly [passed]")?;
     ui.click("toolbar.projects.stop")?;
     expect_label(
         ui,
         TEST_RUN,
-        "Test slow: stopped; 1 passed, 0 failed, 0 ignored",
+        "Test slow: stopped \u{b7} 1 passed [no result]",
     )?;
     test_item(
         ui,
-        "tests/waits.rs (waits): 1 passed, 0 failed, 0 ignored (2 announced, 1 finished)",
+        "waits: slow \u{b7} tests/waits.rs \u{b7} 1 passed \u{b7} 2 announced, 1 finished [no result]",
     )?;
     ui.checkpoint("test-run-stopped")
 }

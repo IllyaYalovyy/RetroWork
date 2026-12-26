@@ -927,15 +927,18 @@ impl Workbench {
                     .child(name),
             )
             .children(node.detail.clone().map(|detail| {
-                // The end of a folder says most, and the start of code.
-                let is_code = matches!(node.kind, Some(RowKind::Name(_) | RowKind::Value));
+                // The end of a folder says most, and the start of anything else.
+                let starts_well = matches!(
+                    node.kind,
+                    Some(RowKind::Name(_) | RowKind::Value | RowKind::Run(_))
+                );
                 div()
                     .flex_1()
                     .min_w_0()
                     .whitespace_nowrap()
                     .overflow_hidden()
                     .map(|part| {
-                        if is_code {
+                        if starts_well {
                             part.text_ellipsis()
                         } else {
                             part.text_ellipsis_start()

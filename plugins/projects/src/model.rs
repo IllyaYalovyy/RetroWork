@@ -11,6 +11,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 pub use crate::configurations::{BuildConfiguration, SettingField, SettingKind};
@@ -504,8 +505,10 @@ pub enum TestEvent {
     /// A suite, such as one test executable, starts. `scope` runs only this
     /// suite, when the provider can name one.
     Suite {
-        /// Name of the suite as the tool reports it.
+        /// Name of the suite, such as the one of the target.
         name: String,
+        /// More about it, such as the file of its tests; empty for nothing.
+        detail: String,
         /// What a run of only this suite would target.
         scope: Option<Scope>,
         /// Executable named by the suite header, when one exists.
@@ -542,8 +545,9 @@ pub enum TestEvent {
         /// Where the panic happened.
         location: Location,
     },
-    /// The counts the suite reported itself, which the listed results must match.
-    Summary(TestCounts),
+    /// The counts the suite reported itself, which the listed results must match,
+    /// and how long it took, when the tool tells.
+    Summary(TestCounts, Option<Duration>),
 }
 
 /// Source scope resolved by a language adapter.
@@ -551,19 +555,10 @@ pub enum TestEvent {
 pub enum SourceRunnable {
     /// A program or a test function with its display label.
     Item(String),
-    /// An exact source test with its declaration and build requirements.
-    Test(String, SourceTest),
+    /// An exact source test with the Cargo features that it needs.
+    Test(String, Vec<String>),
     /// A fully qualified test module in a resolved target.
     TestModule(String),
-}
-
-/// The declaration and Cargo feature requirements of one source test.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SourceTest {
-    /// Where the test is declared.
-    pub declaration: Location,
-    /// Cargo features the test needs to build.
-    pub features: Vec<String>,
 }
 
 /// How the provider lists the tests of one target.
@@ -852,6 +847,13 @@ pub trait ProjectProvider: Send + Sync {
     /// Files outside the project model that can invalidate provider facts.
     fn configuration_inputs(&self, _facts: &serde_json::Value) -> Vec<PathBuf> {
         Vec::new()
+    }
+
+    /// The command that a person would type for `spec`, which this provider
+    /// planned: without a launcher, its variables and the options that only
+    /// serve the IDE.
+    fn typed(&self, spec: &ProcessSpec) -> ProcessSpec {
+        spec.clone()
     }
 
     /// Read-only details and recovery guidance for the project health view.

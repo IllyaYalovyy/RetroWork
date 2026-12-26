@@ -969,14 +969,24 @@ same invocation bounds.
 Projects retains the last successfully started Run or Test in memory,
 including its project session ID, target scope, executable arguments,
 effective configuration, working directory and environment. The confirmation
-shows the project and configuration labels, the original scope, and any
-test names explicitly selected in Test Results. It reopens that project's
-results on approval, keeping the editor tab and configuration selections. Replay uses the captured settings
-and current project metadata. Cancelling or failing before spawn leaves the
-previous launch available. A closed project, removed scope or invalid tool
-setting prevents replay. Cursor program exits appear in Test Results, and
-the same task's streamed output appears in Build Output. The project keeps
-the previous test run for the two test-specific rerun commands.
+shows the project and configuration labels, the original scope, and any test
+names explicitly selected in Test Results. It reopens that project's results
+on approval, keeping the editor tab and configuration selections. Replay uses
+the captured settings and current project metadata. Cancelling or failing
+before spawn leaves the previous launch available. A closed project, removed
+scope or invalid tool setting prevents replay. A program run at the cursor
+shows its output in Build Output, and the project keeps the previous test run
+for the two test-specific rerun commands.
+
+`testing.rs` keeps the last test run of each project. It reads the provider's
+test events and gives every test the lines between the start and the end of
+its captured output. Test Results is a `ViewContent::TreeText`: rows for the
+run, its suites and the tests of the open suites, and beside them the lines of
+the selected test, or the whole Build Output when these are empty for a
+failure or no test is selected. Suites sort their tests once for each change
+of a result. To open a test without a known place, Projects asks the
+`Language` of the suite's main file for its declaration. Rust answers by
+reading the modules that the test's name leads through.
 
 The current session is separate from pending discovery. Its tree stays visible
 while another directory is discovered; actions wait for discovery to finish.
@@ -1703,26 +1713,26 @@ restored symlink resolves to a different path. Build failures belong to the
 session that started the build. Run, Test and cancelled builds leave the
 previous finished build's health in place. The health entries are in memory.
 
-The Cargo provider asks rustup for the active toolchain at the workspace
-root and its reason, then queries that compiler for its version, host and
-targets. Discovery and workspace lookup use bounded subprocess captures.
-Configuration facts carry the selected toolchain and availability into
-project health, explicit actions, automatic checks and the Rust server
-adapter. The lookup worker uses the open workspace's selected Cargo for known
-members and resolves standalone launches itself. An explicit restart repeats
-the standalone lookup before launching a replacement. Rustup launches use an
-explicit toolchain and executable. Managed and system toolchains put only the
-selected Rust executable names on a private PATH prefix. Each launcher execs
-the original path so wrappers can find sibling tools. SDK tools keep their
-configured lookup order. Build Output identifies the private prefix. The task
-runner keeps the launchers until the process group is reaped. It checks
-their execute permissions before starting a tool and reports how to set
-`TMPDIR` if execution is denied. Checks on save invoke the resolved Clippy
-executable, whose driver must be alongside the actual binary. The analyzer uses a private Cargo home for tool lookup and passes the
-configured or inherited Cargo home to workspace commands for configuration and
-caches. Rustup invocations disable automatic installation. The analyzer
-receives an explicit source path when available and skips sysroot discovery
-when sources are missing. Neither case invokes its installer.
+The Cargo provider asks rustup for the active toolchain at the workspace root
+and its reason, then queries that compiler for its version, host and targets.
+Discovery and workspace lookup use bounded subprocess captures. Configuration
+facts carry the selected toolchain and availability into project health,
+explicit actions, automatic checks and the Rust server adapter. The lookup
+worker uses the open workspace's selected Cargo for known members and resolves
+standalone launches itself. An explicit restart repeats the standalone lookup
+before launching a replacement. Rustup launches use an explicit toolchain and
+executable. Managed and system toolchains put only the selected Rust
+executable names on a private PATH prefix. Each launcher execs the original
+path so wrappers can find sibling tools. SDK tools keep their configured
+lookup order. The task runner keeps the launchers until the process group is
+reaped. It checks their execute permissions before starting a tool and reports
+how to set `TMPDIR` if execution is denied. Checks on save invoke the resolved
+Clippy executable, whose driver must be alongside the actual binary. The
+analyzer uses a private Cargo home for tool lookup and passes the configured
+or inherited Cargo home to workspace commands for configuration and caches.
+Rustup invocations disable automatic installation. The analyzer receives an
+explicit source path when available and skips sysroot discovery when sources
+are missing. Neither case invokes its installer.
 
 Projects watches ancestor toolchain files, rustup settings and paths for
 the selected compiler and checked components. The existing project refresh

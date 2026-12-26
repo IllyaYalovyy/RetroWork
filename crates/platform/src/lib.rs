@@ -118,7 +118,7 @@ pub use line_edit::{
 pub use model::{
     ChooserCommand, ChooserModel, ChooserRow, CloseError, CodeLine, CodeMark, FilterModel,
     Followed, Indentation, IndentationOrigin, InputAction, InputModel, MarkdownModel, NameKind,
-    PropertyModel, Reveal, RowAction, RowKind, RowMark, Severity, SourceChoice,
+    PropertyModel, Reveal, RowAction, RowKind, RowMark, RunState, Severity, SourceChoice,
     SourceChoiceEvent, SourceChoices, SourceModel, SourceStyle, TableColumn, TableModel, TableRow,
     TextModel, TextPoint, Tone, TreeModel, TreeNode, ViewContent, ViewEvent, ViewProvider,
     nodes_to, typed_letters,

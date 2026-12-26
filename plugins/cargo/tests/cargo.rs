@@ -15,7 +15,8 @@ use std::{
 use retrowork_cargo::{CargoModule, CargoProvider};
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandId, Dependency, FieldInput, FieldValue, Module,
-    ModuleManifest, Platform, TextPoint, ViewContent, ViewEvent, ViewId, ViewTarget,
+    ModuleManifest, Platform, TextModel, TextPoint, TreeModel, TreeNode, ViewContent, ViewEvent,
+    ViewId, ViewTarget,
     task::{Captured, OutputLine, ProcessSpec, capture},
     trial::Trial,
 };
@@ -214,6 +215,9 @@ impl ProjectProvider for Isolated {
     }
     fn plan(&self, project: &Project, request: &Request<'_>) -> Result<ProcessSpec, String> {
         self.0.plan(project, request).map(isolate)
+    }
+    fn typed(&self, spec: &ProcessSpec) -> ProcessSpec {
+        self.0.typed(spec)
     }
     fn reads_sources(&self, action: &ActionId) -> bool {
         *action == ActionId::COVERAGE
@@ -656,51 +660,13 @@ fn select(platform: &mut Platform, node: &str) {
         .unwrap();
 }
 
-/// Removes the pinned toolchain wrapper when checking Cargo's own arguments.
-fn cargo_line(line: &str) -> String {
-    let Some((prefix, invocation)) = line.split_once(" run ") else {
-        return line.replace("RUSTUP_AUTO_INSTALL=0 ", "");
-    };
-    let Some((_, arguments)) = invocation.split_once("/bin/cargo ") else {
-        return line.to_owned();
-    };
-    let prefix = prefix.rsplit_once(' ').map_or("", |(prefix, _)| prefix);
-    let env = shlex::split(prefix).unwrap_or_default();
-    let prefix = env
-        .iter()
-        .filter(|word| {
-            !word.starts_with("RUSTUP_AUTO_INSTALL=")
-                && !word.starts_with("RUSTUP_HOME=")
-                && !word.starts_with("RUSTUP_TOOLCHAIN=")
-        })
-        .map(|word| {
-            // The displayed local value is a placeholder spanning several words.
-            if matches!(word.as_str(), ">" | "&&") || word.contains("<value") || word.ends_with('>')
-            {
-                word.clone()
-            } else {
-                retrowork_platform::task::shell_word(word).into_owned()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
-    if prefix.is_empty() {
-        format!("cargo {arguments}")
-    } else {
-        format!("{prefix} cargo {arguments}")
-    }
-}
-
 /// Runs `command` to completion and returns the output header and lines.
 fn act(platform: &mut Platform, command: &str) -> (String, Vec<String>) {
     run_action(platform, command, None);
     match platform.view_content(&ViewId::literal(VIEW_OUTPUT)) {
         Some(ViewContent::Text(text)) => (
             text.header.unwrap().text,
-            text.lines
-                .iter()
-                .map(|line| cargo_line(&line.text))
-                .collect(),
+            text.lines.iter().map(|line| line.text.clone()).collect(),
         ),
         other => panic!("not text: {other:?}"),
     }
@@ -977,7 +943,7 @@ fn build_run_and_test_report_their_outcome() {
         lines[..2],
         [
             "Configuration: Debug",
-            "> CARGO_NET_OFFLINE=true cargo build --profile=dev --message-format=json-diagnostic-rendered-ansi --color=always"
+            "> CARGO_NET_OFFLINE=true cargo build --profile=dev"
         ]
     );
     assert!(
@@ -1762,7 +1728,7 @@ fn an_unavailable_offline_dependency_keeps_the_workspace_model() {
 fn labels(platform: &Platform, view: &str) -> Vec<String> {
     fn walk(nodes: &[retrowork_platform::TreeNode], out: &mut Vec<String>) {
         for node in nodes {
-            out.push(cargo_line(&node.label));
+            out.push(node.label.clone());
             walk(&node.children, out);
         }
     }
@@ -1881,7 +1847,7 @@ fn build_configurations_shape_every_cargo_action() {
         lines[..2],
         [
             "Configuration: Release",
-            "> CARGO_NET_OFFLINE=true cargo test -p checks --release --features=checks/fixed --offline --message-format=json-diagnostic-rendered-ansi --color=always"
+            "> CARGO_NET_OFFLINE=true cargo test -p checks --release --features=checks/fixed --offline"
         ]
     );
     let config = fs::read_to_string(root.join(".retrowork/project.toml")).unwrap();
@@ -1904,7 +1870,7 @@ fn build_configurations_shape_every_cargo_action() {
     assert_eq!(
         lines[1],
         format!(
-            "> CARGO_NET_OFFLINE=true cargo build -p checks --profile=profiling --target={} --message-format=json-diagnostic-rendered-ansi --color=always",
+            "> CARGO_NET_OFFLINE=true cargo build -p checks --profile=profiling --target={}",
             host.trim()
         )
     );
@@ -1977,7 +1943,7 @@ fn build_configurations_shape_every_cargo_action() {
         [
             "Configuration: Release (run configuration slow with arguments)".to_owned(),
             format!(
-                "> cd {} && CARGO_NET_OFFLINE=true SLOW_GREETING=<value on this machine> cargo run -p slow --bin slow --release --offline --message-format=json-diagnostic-rendered-ansi --color=always --manifest-path={} -- --greeting 'two words'",
+                "> cd {} && CARGO_NET_OFFLINE=true SLOW_GREETING=<value on this machine> cargo run -p slow --bin slow --release --offline --manifest-path={} -- --greeting 'two words'",
                 root.join("slow").display(),
                 root.join("Cargo.toml").display()
             )
@@ -1994,41 +1960,50 @@ fn build_configurations_shape_every_cargo_action() {
 
 fn output(platform: &Platform) -> Vec<String> {
     match platform.view_content(&ViewId::literal(VIEW_OUTPUT)) {
-        Some(ViewContent::Text(text)) => text
-            .lines
-            .iter()
-            .map(|line| cargo_line(&line.text))
-            .collect(),
+        Some(ViewContent::Text(text)) => text.lines.iter().map(|line| line.text.clone()).collect(),
         _ => Vec::new(),
     }
 }
 
-/// The id of the first node of a tree view whose label starts with `prefix`.
-fn node(platform: &Platform, view: &str, prefix: &str) -> String {
-    fn walk<'a>(
-        nodes: &'a [retrowork_platform::TreeNode],
-        prefix: &str,
-    ) -> Option<&'a retrowork_platform::TreeNode> {
-        nodes.iter().find_map(|node| {
-            if node.label.starts_with(prefix) {
-                Some(node)
-            } else {
-                walk(&node.children, prefix)
-            }
-        })
+/// Test Results with the text beside it.
+fn tests(platform: &Platform) -> (TreeModel, TextModel) {
+    match platform.view_content(&ViewId::literal(VIEW_TESTS)) {
+        Some(ViewContent::TreeText(tree, text)) => (tree, text),
+        other => panic!("no test results: {other:?}"),
     }
-    let Some(ViewContent::Tree(tree)) = platform.view_content(&ViewId::new(view).unwrap()) else {
-        panic!("{view} is not a tree");
-    };
-    walk(&tree.roots, prefix)
-        .unwrap_or_else(|| panic!("no `{prefix}` in {view}"))
-        .id
+}
+
+/// The rows of Test Results that can be seen, each with its state.
+fn results(platform: &Platform) -> Vec<String> {
+    let (tree, _) = tests(platform);
+    let rows = tree.visible().into_iter();
+    rows.map(|(_, node)| node.display_label()).collect()
+}
+
+/// The visible row of Test Results whose name starts with `name`.
+fn result(platform: &Platform, name: &str) -> TreeNode {
+    let (tree, _) = tests(platform);
+    let mut rows = tree.visible().into_iter().map(|(_, node)| node);
+    let found = rows.find(|node| node.display_label().starts_with(name));
+    found
+        .unwrap_or_else(|| panic!("no result `{name}`"))
         .clone()
 }
 
-fn rerun(platform: &mut Platform, command: &str) -> Vec<String> {
+/// The lines beside the list.
+fn test_output(platform: &Platform) -> Vec<String> {
+    let (_, text) = tests(platform);
+    text.lines.iter().map(|line| line.text.clone()).collect()
+}
+
+fn printed_by_failed_test(platform: &Platform, text: &str) -> bool {
+    test_output(platform).iter().any(|line| line.contains(text))
+}
+
+/// Runs `command` and returns the command line and the results.
+fn rerun(platform: &mut Platform, command: &str) -> (String, Vec<String>) {
     run_action(platform, command, None);
-    labels(platform, VIEW_TESTS)
+    (output(platform)[1].clone(), results(platform))
 }
 
 #[test]
@@ -2036,29 +2011,38 @@ fn test_results_list_each_test_with_output_place_and_rerun() {
     let (_keep, root) = fixture("workspace");
     let mut platform = opened(&root);
     select(&mut platform, "unit:checks");
-    let (header, _) = act(&mut platform, COMMAND_TEST);
+    let (header, lines) = act(&mut platform, COMMAND_TEST);
     assert!(header.starts_with("Test checks: failed"), "{header}");
-    let results = labels(&platform, VIEW_TESTS);
     assert_eq!(
-        results[..3],
-        [
-            "Test checks: failed (exit code 101); 1 passed, 1 failed, 0 ignored",
-            "cargo test -p checks --profile=dev --message-format=json-diagnostic-rendered-ansi --color=always",
-            "unittests src/lib.rs (checks): 1 passed, 1 failed, 0 ignored",
-        ],
-        "{results:#?}"
+        lines[1],
+        "> CARGO_NET_OFFLINE=true cargo test -p checks --profile=dev"
     );
-    for line in [
-        "passed  tests::answer_is_positive",
-        "FAILED  tests::answer_is_forty_two  checks/src/lib.rs:14:9",
-        "assertion `left == right` failed",
-    ] {
-        assert!(results.contains(&line.to_owned()), "{line}: {results:#?}");
-    }
+    assert_eq!(
+        results(&platform),
+        [
+            "Test checks: 1 failed, 1 passed [failed]",
+            "checks: src/lib.rs \u{b7} 1 failed, 1 passed [failed]",
+            "tests::answer_is_forty_two [failed]",
+            "tests::answer_is_positive [passed]",
+        ]
+    );
 
-    // The failure opens its source at the reported place; a passed test has none.
-    let failed = node(&platform, VIEW_TESTS, "FAILED");
-    select_test(&mut platform, ViewEvent::TreeActivate(failed)).unwrap();
+    // The first failure is selected: its row tells the reason, and what the test
+    // printed is beside the list.
+    let failed = result(&platform, "tests::answer_is_forty_two");
+    let reason = "assertion `left == right` failed";
+    assert_eq!(failed.detail.as_deref(), Some(reason));
+    let (tree, text) = tests(&platform);
+    assert_eq!(tree.selected.as_ref(), Some(&failed.id));
+    let header = text.header.unwrap().text;
+    assert_eq!(header, "tests::answer_is_forty_two failed");
+    assert_eq!(text.folder.as_ref(), Some(&root));
+    let printed = test_output(&platform);
+    assert!(printed[1].contains("panicked at checks/src/lib.rs:14:9"));
+    assert_eq!(printed[2], reason);
+
+    // The failure opens its source at the reported place.
+    select_test(&mut platform, ViewEvent::TreeActivate(failed.id)).unwrap();
     let source = root.join("checks/src/lib.rs").display().to_string();
     assert!(
         platform
@@ -2067,37 +2051,31 @@ fn test_results_list_each_test_with_output_place_and_rerun() {
             .iter()
             .any(|document| document.resource == source)
     );
-    let passed = node(&platform, VIEW_TESTS, "passed");
-    let error = select_test(&mut platform, ViewEvent::TreeActivate(passed)).unwrap_err();
-    assert!(error.contains("names no source location"), "{error}");
 
     // Reruns stay in the package although another one is selected now, and
     // run only the failure's target.
     select(&mut platform, "unit:app");
-    let results = rerun(&mut platform, COMMAND_RERUN_FAILED);
-    assert_eq!(
-        results[1],
-        "cargo test -p checks --lib --profile=dev --message-format=json-diagnostic-rendered-ansi --color=always -- tests::answer_is_forty_two --exact"
-    );
-    assert!(
-        results[0].starts_with("Test lib checks: failed (exit code 101); 0 passed, 1 failed"),
-        "{results:#?}"
-    );
-    let suite = node(&platform, VIEW_TESTS, "unittests");
+    let one = "> CARGO_NET_OFFLINE=true cargo test -p checks --lib --profile=dev -- tests::answer_is_forty_two --exact";
+    let (command, rows) = rerun(&mut platform, COMMAND_RERUN_FAILED);
+    assert_eq!(command, one);
+    assert_eq!(rows[0], "Test lib checks: 1 failed [failed]");
+    let suite = result(&platform, "checks").id;
     select_test(&mut platform, ViewEvent::TreeSelect(suite)).unwrap();
-    let results = rerun(&mut platform, COMMAND_RERUN_TESTS);
-    assert_eq!(
-        results[1],
-        "cargo test -p checks --lib --profile=dev --message-format=json-diagnostic-rendered-ansi --color=always -- tests::answer_is_forty_two --exact"
-    );
+    assert_eq!(rerun(&mut platform, COMMAND_RERUN_TESTS).0, one);
 
-    // With the feature that fixes it, the whole package passes.
+    // With the feature that fixes it, the whole package passes. Its suite of
+    // documentation tests has none and is not listed.
     select(&mut platform, "unit:checks");
     choose(&mut platform, "b/Debug/set/features", 0);
-    let results = rerun(&mut platform, COMMAND_TEST);
-    assert!(
-        results[0].starts_with("Test checks: succeeded; 2 passed, 0 failed, 0 ignored"),
-        "{results:#?}"
+    let (_, rows) = rerun(&mut platform, COMMAND_TEST);
+    assert_eq!(
+        rows,
+        [
+            "Test checks: 2 passed [passed]",
+            "checks: src/lib.rs \u{b7} 2 passed [passed]",
+            "tests::answer_is_forty_two [passed]",
+            "tests::answer_is_positive [passed]",
+        ]
     );
     let error = platform
         .execute(&CommandId::literal(COMMAND_RERUN_FAILED), None)
@@ -2122,18 +2100,17 @@ fn stopping_a_test_run_keeps_finished_results_and_says_what_is_missing() {
         &mut platform,
         "the quick test passes",
         Duration::from_secs(180),
-        |platform| labels(platform, VIEW_TESTS).contains(&"passed  finishes_quickly".to_owned()),
+        |platform| output(platform).contains(&"test finishes_quickly ... ok".to_owned()),
     );
     let (header, _) = act(&mut platform, COMMAND_STOP);
     assert!(header.starts_with("Test test waits: cancelled"), "{header}");
-    let results = labels(&platform, VIEW_TESTS);
     assert_eq!(
-        results[0],
-        "Test test waits: stopped; 1 passed, 0 failed, 0 ignored"
-    );
-    assert_eq!(
-        results[2],
-        "tests/waits.rs (waits): 1 passed, 0 failed, 0 ignored (2 announced, 1 finished)"
+        results(&platform),
+        [
+            "Test test waits: stopped \u{b7} 1 passed [no result]",
+            "waits: slow \u{b7} tests/waits.rs \u{b7} 1 passed \u{b7} 2 announced, 1 finished [no result]",
+            "finishes_quickly [passed]",
+        ]
     );
 }
 
@@ -2146,29 +2123,24 @@ fn rerunning_failures_replaces_the_run_filters() {
         "tests::answer_is_positive", "tests::answer_is_forty_two", "--exact",
     ]});
     run_action(&mut platform, COMMAND_TEST, Some(&both));
-    let results = labels(&platform, VIEW_TESTS);
-    assert!(
-        results[0].starts_with("Test checks: failed (exit code 101); 1 passed, 1 failed"),
-        "{results:#?}"
+    assert_eq!(
+        results(&platform)[0],
+        "Test checks: 1 failed, 1 passed [failed]"
     );
 
-    let results = rerun(&mut platform, COMMAND_RERUN_FAILED);
+    let (command, rows) = rerun(&mut platform, COMMAND_RERUN_FAILED);
     assert_eq!(
-        results[1],
-        "cargo test -p checks --lib --profile=dev --message-format=json-diagnostic-rendered-ansi --color=always -- --exact tests::answer_is_forty_two"
+        command,
+        "> CARGO_NET_OFFLINE=true cargo test -p checks --lib --profile=dev -- --exact tests::answer_is_forty_two"
     );
-    assert!(
-        results[0].starts_with("Test lib checks: failed (exit code 101); 0 passed, 1 failed"),
-        "{results:#?}"
-    );
-    assert!(
-        results.contains(&"FAILED  tests::answer_is_forty_two  checks/src/lib.rs:14:9".to_owned())
-    );
-    assert!(
-        !results
-            .iter()
-            .any(|line| line.contains("tests::answer_is_positive")),
-        "the passed test ran again: {results:#?}"
+    // The passed test did not run again.
+    assert_eq!(
+        rows,
+        [
+            "Test lib checks: 1 failed [failed]",
+            "checks: src/lib.rs \u{b7} 1 failed [failed]",
+            "tests::answer_is_forty_two [failed]",
+        ]
     );
 }
 
@@ -2178,62 +2150,46 @@ fn reruns_run_only_the_chosen_target_or_explain_why_they_cannot() {
     let mut platform = opened(&root);
     let (header, _) = act(&mut platform, COMMAND_TEST);
     assert!(header.starts_with("Test test-names: failed"), "{header}");
-    let results = labels(&platform, VIEW_TESTS);
-    for suite in [
-        "tests/first.rs (first): 1 passed",
-        "tests/second.rs (second): 1 passed",
-        "tests/checks.rs (checks): 0 passed, 1 failed",
-    ] {
-        assert!(
-            results.iter().any(|line| line.starts_with(suite)),
-            "{suite}: {results:#?}"
-        );
-    }
+    let alpha = "alpha \u{b7} tests";
+    assert_eq!(
+        results(&platform),
+        [
+            "Test test-names: 1 failed, 3 passed [failed]".to_owned(),
+            format!("checks: {alpha}/checks.rs \u{b7} 1 passed [passed]"),
+            format!("first: {alpha}/first.rs \u{b7} 1 passed [passed]"),
+            format!("second: {alpha}/second.rs \u{b7} 1 passed [passed]"),
+            "checks: beta \u{b7} tests/checks.rs \u{b7} 1 failed [failed]".to_owned(),
+            "smoke [failed]".to_owned(),
+        ]
+    );
 
     // beta's `smoke` printed lines that look like the harness's own: they
     // stay its output and add no test or suite.
+    let printed = test_output(&platform);
     for line in [
         "---- phantom stdout ----",
         "failures:",
         "test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
         "     Running tests/fake.rs (target/debug/deps/fake-1)",
     ] {
-        assert!(results.contains(&line.to_owned()), "{line}: {results:#?}");
+        assert!(printed.contains(&line.to_owned()), "{line}: {printed:#?}");
     }
-    assert!(
-        results.contains(&"tests/checks.rs (checks): 0 passed, 1 failed, 0 ignored (output of smoke has lines that look like harness output, kept as output)".to_owned()),
-        "{results:#?}"
-    );
-    assert!(
-        !results
-            .iter()
-            .any(|line| line.contains("phantom  ") || line.contains("(fake)"))
-    );
 
     // `smoke` of one of alpha's targets reruns there alone.
-    let second = node(&platform, VIEW_TESTS, "tests/second.rs");
-    let index = second.strip_prefix("suite:").unwrap();
-    select_test(
-        &mut platform,
-        ViewEvent::TreeSelect(format!("test:{index}:0")),
-    )
-    .unwrap();
-    let results = rerun(&mut platform, COMMAND_RERUN_TESTS);
+    let second = result(&platform, "second").id;
+    select_test(&mut platform, ViewEvent::TreeSelect(second)).unwrap();
+    let (command, rows) = rerun(&mut platform, COMMAND_RERUN_TESTS);
     assert_eq!(
-        results[1],
-        "cargo test -p alpha --test second --profile=dev --message-format=json-diagnostic-rendered-ansi --color=always -- smoke --exact"
+        command,
+        "> CARGO_NET_OFFLINE=true cargo test -p alpha --test second --profile=dev"
     );
-    let suites: Vec<&String> = results
-        .iter()
-        .filter(|line| line.contains(": ") && line.contains(" passed, "))
-        .collect();
     assert_eq!(
-        suites,
+        rows,
         [
-            "Test test second: succeeded; 1 passed, 0 failed, 0 ignored",
-            "tests/second.rs (second): 1 passed, 0 failed, 0 ignored",
-        ],
-        "{results:#?}"
+            "Test test second: 1 passed [passed]",
+            "second: alpha \u{b7} tests/second.rs \u{b7} 1 passed [passed]",
+            "smoke [passed]",
+        ]
     );
 
     // beta's failing `smoke` cannot be told apart from alpha's
@@ -2241,7 +2197,7 @@ fn reruns_run_only_the_chosen_target_or_explain_why_they_cannot() {
     // name alone could run other `smoke` tests too.
     let (header, _) = act(&mut platform, COMMAND_TEST);
     assert!(header.starts_with("Test test-names: failed"), "{header}");
-    let before = labels(&platform, VIEW_TESTS);
+    let before = results(&platform);
     let error = platform
         .execute(&CommandId::literal(COMMAND_RERUN_FAILED), None)
         .unwrap_err();
@@ -2252,7 +2208,7 @@ fn reruns_run_only_the_chosen_target_or_explain_why_they_cannot() {
         "{error}"
     );
     assert!(!workspace(&platform).is_running());
-    assert_eq!(labels(&platform, VIEW_TESTS), before);
+    assert_eq!(results(&platform), before);
 }
 
 #[test]
@@ -2484,8 +2440,6 @@ fn a_test_run_configuration_starts_the_tests_in_its_working_directory() {
             "--test",
             "files",
             "--profile=dev",
-            "--message-format=json-diagnostic-rendered-ansi",
-            "--color=always",
             &format!("--target={host}"),
             &runner,
             "--",
@@ -2516,7 +2470,7 @@ fn cargo_arguments_cannot_override_the_settings_before_anything_runs() {
     );
     assert_eq!(
         lines[2],
-        "> CARGO_NET_OFFLINE=true cargo build --profile=dev --message-format=json-diagnostic-rendered-ansi --color=always"
+        "> CARGO_NET_OFFLINE=true cargo build --profile=dev"
     );
     assert!(header.contains("succeeded"), "{header}");
     let kinds: Vec<String> = (platform.shell().trace().since(mark).into_iter())
@@ -2668,11 +2622,7 @@ fn retargeted_manifest_requires_approval_for_the_new_external_test_source() {
             },
         );
         assert_eq!(fs::read_to_string(&outside).unwrap(), edited);
-        assert!(
-            labels(&platform, VIEW_TESTS)
-                .iter()
-                .any(|label| label.contains("edited external source"))
-        );
+        assert!(printed_by_failed_test(&platform, "edited external source"));
         let starts: Vec<_> = platform
             .shell()
             .trace()
@@ -2805,11 +2755,10 @@ fn smoke() {
                     .any(|event| event.kind == "task.finished")
             },
         );
-        assert!(
-            labels(&platform, VIEW_TESTS)
-                .iter()
-                .any(|label| label.contains("replacement manifest source"))
-        );
+        assert!(printed_by_failed_test(
+            &platform,
+            "replacement manifest source"
+        ));
         let starts: Vec<_> = platform
             .shell()
             .trace()
@@ -3375,11 +3324,10 @@ fn moved_manifest_with_no_dirty_old_tab_still_stages_replacement_before_source()
                     .any(|event| event.kind == "task.finished")
             },
         );
-        assert!(
-            labels(&platform, VIEW_TESTS)
-                .iter()
-                .any(|label| label.contains("edited replacement source"))
-        );
+        assert!(printed_by_failed_test(
+            &platform,
+            "edited replacement source"
+        ));
         assert_eq!(fs::read_to_string(outside).unwrap(), new_test);
         assert_eq!(fs::read_to_string(former).unwrap(), original);
     }
@@ -3446,11 +3394,7 @@ fn moved_named_test_link_stops_the_approved_write_and_refreshes_on_retry() {
                 .any(|event| event.kind == "task.finished")
         },
     );
-    assert!(
-        labels(&platform, VIEW_TESTS)
-            .iter()
-            .any(|label| label.contains("replacement test ran"))
-    );
+    assert!(printed_by_failed_test(&platform, "replacement test ran"));
     assert_eq!(fs::read_to_string(&replacement).unwrap(), new_test);
     assert_eq!(fs::read_to_string(&former).unwrap(), old_test);
     assert!(former_tab.status().dirty);
@@ -3569,11 +3513,7 @@ fn retargeted_manifest_leaves_the_former_target_in_another_project_dirty() {
                     .any(|event| event.kind == "task.finished")
             },
         );
-        assert!(
-            labels(&platform, VIEW_TESTS)
-                .iter()
-                .any(|label| label.contains("new local source"))
-        );
+        assert!(printed_by_failed_test(&platform, "new local source"));
         assert!(former_tab.status().dirty);
         assert_eq!(fs::read_to_string(former).unwrap(), original);
     }
@@ -4084,39 +4024,35 @@ fn parallel_test_results_keep_captured_output_and_leave_uncaptured_panics_unattr
     );
     let (header, _) = act(&mut platform, COMMAND_RUN);
     assert!(header.contains("failed"), "{header}");
-    let results = labels(&platform, VIEW_TESTS);
-    for part in [
-        "1 passed, 2 failed, 0 ignored",
-        "passed  three",
-        "FAILED  one  tests/parallel.rs:",
-        "FAILED  two  tests/parallel.rs:",
-        "first parallel panic",
-        "second parallel panic",
+    assert_eq!(
+        results(&platform)[2..],
+        ["one [failed]", "two [failed]", "three [passed]"]
+    );
+    for (test, reason) in [
+        ("one", "first parallel panic"),
+        ("two", "second parallel panic"),
     ] {
-        assert!(
-            results.iter().any(|line| line.contains(part)),
-            "{part}: {results:#?}"
-        );
+        let row = result(&platform, test);
+        assert_eq!(row.detail.as_deref(), Some(reason));
+        select_test(&mut platform, ViewEvent::TreeActivate(row.id)).unwrap();
+        let document = platform.shell().active_document().unwrap();
+        assert!(document.resource.ends_with("tests/parallel.rs"));
+        let printed = format!("captured output from {reason}");
+        assert!(test_output(&platform).contains(&printed), "{printed}");
     }
 
     select_configuration(&mut platform, COMMAND_SELECT_RUN, "Parallel output".into());
     let (header, raw) = act(&mut platform, COMMAND_RUN);
     assert!(header.contains("failed"), "{header}");
-    let results = labels(&platform, VIEW_TESTS);
+    // What the tests print hides some of their results, and all of it is beside
+    // the list.
+    let suite = result(&platform, "parallel").display_label();
+    let reported = "the suite reported 2 failed, 1 passed; ";
     assert!(
-        results.iter().any(|line| {
-            line.contains("the suite reported 1 passed, 2 failed, 0 ignored")
-                && line.contains("test output is incomplete")
-                && line.contains("Build Output")
-        }),
-        "{results:#?}"
+        suite.contains(reported) && suite.ends_with("[failed]"),
+        "{suite}"
     );
-    assert!(
-        !results
-            .iter()
-            .any(|line| line.contains("tests/parallel.rs:") || line.contains("parallel panic; ")),
-        "{results:#?}"
-    );
+    assert_eq!(test_output(&platform), raw);
     for part in [
         "first parallel panic",
         "second parallel panic",

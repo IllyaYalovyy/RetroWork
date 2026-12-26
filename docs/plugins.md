@@ -240,18 +240,25 @@ reconfigure rust-analyzer. `ProjectWorkspace::set_scope` selects a unit or
 target as the Projects tree does.
 
 A provider reports test runs with `Interpretation::Test` events (suite,
-announced count, result, captured-output section, failure place, summary).
-A suite event may name the scope that runs only that suite. Projects
-assembles the events into Test Results and follows the harness's own layout
-for captured output: a block starts with an output-start event only after
-the suite's `failures:` or `successes:` heading, for a listed test that has a
-result and no block yet, and after a blank line when another block is open.
-An end inside a block counts only once the harness's list of test names and
-its summary or next heading follow. Every other line inside a block,
-including text that looks like harness output, stays that test's output and
-changes no result; the suite's note says which tests printed such lines. It
-also flags suites whose results do not match what they announced or
+announced count, result, captured-output section, failure place, summary). A
+suite event may name the scope that runs only that suite. Projects assembles
+the events into Test Results and follows the harness's own layout for captured
+output: a block starts with an output-start event only after the suite's
+`failures:` or `successes:` heading, for a listed test that has a result and
+no block yet, and after a blank line when another block is open. An end inside
+a block counts only once the harness's list of test names and its summary or
+next heading follow. Every other line inside a block, including text that
+looks like harness output, stays that test's output and changes no result.
+Projects flags suites whose results do not match what they announced or
 reported.
+
+A provider whose commands have options that only serve the IDE, or a launcher,
+returns the command that a person would type from `typed`. Build Output and
+questions show that one.
+
+A language module registers a `Language` for its file extension. Its `test_place`
+finds the declaration of a test by its full name, from the main file of a target,
+so that Test Results can open a test whose place the harness does not name.
 
 For Rerun Tests and Rerun Failed Tests, Projects picks the scope: the suite's
 own scope when every chosen test belongs to one suite that has one, else the

@@ -8,14 +8,14 @@ use crate::views::row_icon;
 use gpui::component::{Sizable as _, h_resizable, resizable_panel, v_resizable};
 use retrowork_platform::{MarkdownModel, MenuContext, TableColumn, TableRow};
 
-/// The least width that a table and the text beside it have each. In a place
-/// with less room the text is below the table.
+/// The least width that a list and the text beside it have each. In a place
+/// with less room the text is below the list.
 const LEAST_BESIDE: f32 = 320.;
-/// The share of the width that a table has at first when a text is beside it.
-const TABLE_SHARE: f32 = 0.45;
-/// The height that a table has at first above its text, and the least height
+/// The share of the width that a list has at first when a text is beside it.
+const LIST_SHARE: f32 = 0.45;
+/// The height that a list has at first above its text, and the least height
 /// of both.
-const TABLE_HEIGHT: f32 = 220.;
+const LIST_HEIGHT: f32 = 220.;
 const LEAST_BELOW: f32 = 80.;
 
 impl Workbench {
@@ -76,6 +76,11 @@ impl Workbench {
             ViewContent::Tree(model) => self.render_tree(prefix, target, model, window, cx),
             ViewContent::TreeForm(tree, form) => {
                 self.render_tree_form(prefix, target, (tree, form), window, cx)
+            }
+            ViewContent::TreeText(tree, text) => {
+                let list = self.render_tree(prefix.clone(), target.clone(), tree, window, cx);
+                let text = self.render_text(format!("{prefix}.text"), target, text, window, cx);
+                self.with_text(&prefix, list, text, cx)
             }
             ViewContent::ComponentTable(model) => {
                 self.render_component_table(prefix, target, model, window, cx)
@@ -140,16 +145,27 @@ impl Workbench {
             return table;
         }
         let text = self.render_markdown(prefix.clone(), target, text, cx);
+        self.with_text(&prefix, table, text, cx)
+    }
+
+    /// A list with the text about its selected row beside it, or below it in a
+    /// narrow place.
+    fn with_text(
+        &self,
+        prefix: &str,
+        list: AnyElement,
+        text: AnyElement,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let [beside, below] = ["beside", "below"].map(|place| format!("{prefix}.{place}"));
         self.fill_width(cx, move |_, width, _, _| {
             let (parts, size, least) = if width >= 2. * LEAST_BESIDE {
-                let parts = h_resizable(eid(format!("{prefix}.beside")));
-                (parts, width * TABLE_SHARE, LEAST_BESIDE)
+                (h_resizable(eid(beside)), width * LIST_SHARE, LEAST_BESIDE)
             } else {
-                let parts = v_resizable(eid(format!("{prefix}.below")));
-                (parts, TABLE_HEIGHT, LEAST_BELOW)
+                (v_resizable(eid(below)), LIST_HEIGHT, LEAST_BELOW)
             };
             let part = || resizable_panel().size_range(px(least)..Pixels::MAX);
-            (parts.child(part().size(px(size)).child(table)))
+            (parts.child(part().size(px(size)).child(list)))
                 .child(part().child(text))
                 .into_any_element()
         })

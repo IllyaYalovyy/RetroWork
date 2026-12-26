@@ -251,10 +251,8 @@ impl SaveChecks {
                 request.settings.build.as_ref(),
                 directory.path(),
             )?;
-            if let Some(toolchain) = toolchain {
-                self.workspace
-                    .record_save_check_command(verification, &toolchain.summary(), &spec);
-            }
+            self.workspace
+                .record_save_check_command(verification, &spec);
             // Retain the directory until Cargo is reaped even if checking is disabled.
             let mut artifacts = Some(directory);
             let mut diagnostics = Vec::new();

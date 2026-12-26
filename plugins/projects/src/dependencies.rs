@@ -73,12 +73,13 @@ impl ProjectWorkspace {
             source: None,
             selected_tests: None,
         };
-        let (files, _, spec) = self.dependency_plan(package, lockfile, definition, &plan)?;
+        let (files, action, spec) = self.dependency_plan(package, lockfile, definition, &plan)?;
         files.clean_documents(cx.shell)?;
+        let typed = action.provider.typed(&spec);
         let detail = format!(
             "Working directory: {}\n{}",
             spec.cwd.display(),
-            shown_command(&spec, &spec.cwd, &BTreeSet::new()),
+            shown_command(&typed, &spec.cwd, &BTreeSet::new()),
         );
         let package = package.clone();
         let lockfile = lockfile.to_owned();

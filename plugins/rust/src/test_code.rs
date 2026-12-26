@@ -4,7 +4,7 @@ use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
     ops::Range,
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 use ra_ap_syntax::{
@@ -17,9 +17,10 @@ use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, CommandDefinition, CommandError, CommandId,
     DocumentId, MenuId, Shell, TextPoint, document_session::DocumentSession,
 };
+use retrowork_projects::ReadSource;
 use serde_json::json;
 
-use crate::modules::reader::{is_test_code, point};
+use crate::modules::reader::{is_test_code, module_file, point};
 
 const SWITCH: &str = "rust.switch-test-code";
 const TITLE: &str = "Go to Test or Tested Code";
@@ -179,6 +180,59 @@ pub fn is_test(function: &ast::Fn) -> bool {
         .any(|path| path.syntax().text().to_string().ends_with("test"))
 }
 
+/// Where the crate with the root `main` declares the test `name`, such as
+/// `shapes::tests::area`. A macro can make several tests of one function, which
+/// have its name before their own.
+pub(crate) fn test_place(
+    main: &Path,
+    name: &str,
+    read: ReadSource<'_>,
+) -> Option<(PathBuf, TextPoint)> {
+    let parse = |text: &str| SourceFile::parse(text, Edition::CURRENT).tree();
+    let mut file = main.to_owned();
+    let mut text = read(&file)?;
+    let mut items = parse(&text).syntax().clone();
+    let mut names = name.split("::").peekable();
+    while let Some(name) = names.next() {
+        let module = (items.children().filter_map(ast::Module::cast))
+            .filter(|_| names.peek().is_some())
+            .find(|module| module.name().is_some_and(|found| found.text() == name));
+        let Some(module) = module else {
+            let place = function_named(name, &items)?;
+            return Some((file, point(&text, place)));
+        };
+        if let Some(inside) = module.item_list() {
+            items = inside.syntax().clone();
+        } else {
+            file = module_file(&file, &text, &module)?;
+            text = read(&file)?;
+            items = parse(&text).syntax().clone();
+        }
+    }
+    None
+}
+
+/// The place of the name of a function among `items`, also of one that is written
+/// inside a macro, but not of one in another module. One that is an item itself
+/// comes before one inside others.
+fn function_named(name: &str, items: &SyntaxNode) -> Option<usize> {
+    let before = |token: &SyntaxToken| {
+        std::iter::successors(token.prev_token(), SyntaxToken::prev_token)
+            .find(|token| !token.kind().is_trivia())
+    };
+    let is_in_module = |token: &SyntaxToken| {
+        (token.parent_ancestors().take_while(|node| node != items))
+            .any(|node| ast::Module::can_cast(node.kind()))
+    };
+    (items.descendants_with_tokens())
+        .filter_map(|element| element.into_token())
+        .filter(|token| token.text() == name)
+        .filter(|token| before(token).is_some_and(|before| before.text() == "fn"))
+        .filter(|token| !is_in_module(token))
+        .min_by_key(|token| token.parent_ancestors().count())
+        .map(|token| token.text_range().start().into())
+}
+
 /// The name of `node` if it is a function, a type or another item. A module is
 /// not one of them.
 fn item_name(node: &SyntaxNode) -> Option<ast::Name> {
@@ -215,6 +269,8 @@ fn offset(text: &str, point: TextPoint) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     const TEXT: &str = "\
@@ -251,6 +307,42 @@ mod tests {
         assert_eq!(parts.tested_at(at("Shape.grow")), Some(at("Shape;")));
         assert!(parts.tests_around(at("helper")).is_some());
         assert!(parts.tests_around(at("let _")).is_none());
+    }
+
+    #[test]
+    fn a_test_is_found_by_its_full_name() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path().canonicalize().unwrap();
+        fs::create_dir(root.join("shapes")).unwrap();
+        for (name, text) in [
+            ("lib.rs", "mod shapes;\n#[test]\nfn top() {}\n"),
+            (
+                "shapes.rs",
+                "mod tests {\nmod inner { fn area() {} }\nfn area() {}\nmade! { fn by_macro() {} }\n}\nmod round;\n",
+            ),
+            ("shapes/round.rs", "fn area() {}\n"),
+        ] {
+            fs::write(root.join(name), text).unwrap();
+        }
+        let find = |name: &str| {
+            let read = |file: &Path| fs::read_to_string(file).ok();
+            let (file, place) = test_place(&root.join("lib.rs"), name, &read)?;
+            let file = file.strip_prefix(&root).unwrap().to_str()?.to_owned();
+            Some((file, place.line, place.column))
+        };
+        for (name, file, line, column) in [
+            ("top", "lib.rs", 3, 4),
+            ("shapes::tests::inner::area", "shapes.rs", 2, 16),
+            ("shapes::tests::area", "shapes.rs", 3, 4),
+            ("shapes::tests::area::case_1", "shapes.rs", 3, 4),
+            ("shapes::tests::by_macro", "shapes.rs", 4, 12),
+            ("shapes::round::area", "shapes/round.rs", 1, 4),
+        ] {
+            assert_eq!(find(name), Some((file.into(), line, column)), "{name}");
+        }
+        for name in ["area", "shapes::area::gone", "gone::area", ""] {
+            assert_eq!(find(name), None, "{name}");
+        }
     }
 
     #[test]

@@ -1910,7 +1910,10 @@ fn project_health_retries_workspace_lookup_after_a_manifest_repair() {
         &mut platform,
         "analysis and Project Health recover after the manifest repair",
         |p| {
-            tree(p, &health).roots == healthy
+            // The command that started the analysis is listed since then.
+            let rows = tree(p, &health).roots;
+            rows.starts_with(&healthy)
+                && rows.len() == healthy.len() + 1
                 && p.contributions()
                     .status_items(p.shell())
                     .any(|s| s == "Analysis ready")
@@ -3984,35 +3987,25 @@ mod other {
         harness_args.split_whitespace().collect::<Vec<_>>(),
         ["tests::fails", "tests::passes", "--exact"]
     );
-    let Some(ViewContent::Tree(results)) =
-        platform.view_content(&ViewId::literal(retrowork_projects::VIEW_TESTS))
-    else {
-        panic!("missing Test Results")
-    };
-    let labels: Vec<_> = results
-        .visible()
-        .into_iter()
-        .map(|(_, node)| node.label.as_str())
-        .collect();
+    // `other::tests::fails` did not run.
+    let results = test_results(&platform);
     assert!(
-        labels
-            .iter()
-            .any(|label| label.contains("1 passed, 1 failed")),
-        "{labels:?}"
+        results[0].ends_with(": 1 failed, 1 passed [failed]"),
+        "{results:?}"
     );
-    assert!(labels.contains(&"passed  tests::passes"), "{labels:?}");
-    assert!(
-        labels
-            .iter()
-            .any(|label| label.starts_with("FAILED  tests::fails")),
-        "{labels:?}"
+    assert_eq!(
+        results[2..],
+        ["tests::fails [failed]", "tests::passes [passed]"]
     );
-    assert!(
-        labels
-            .iter()
-            .all(|label| !label.contains("other::tests::fails")),
-        "{labels:?}"
-    );
+}
+
+/// The rows of Test Results that can be seen, each with its state.
+fn test_results(platform: &Platform) -> Vec<String> {
+    let results = ViewId::literal(retrowork_projects::VIEW_TESTS);
+    let tree = platform.view_content(&results).unwrap().into_tree();
+    let tree = tree.expect("a tree");
+    let rows = tree.visible().into_iter();
+    rows.map(|(_, node)| node.display_label()).collect()
 }
 
 fn wait_for_module_result(platform: &mut Platform, after: u64) {
@@ -4080,10 +4073,9 @@ fn cursor_modules_use_the_resolved_package_and_run_all_exact_batches() {
 
     let mut platform = platform();
     open_project(&mut platform, root);
-    let view = ViewId::literal(retrowork_projects::VIEW_TESTS);
     for (member, command, expected) in [
-        ("alpha", "rust.run-at-cursor", "1 passed, 0 failed"),
-        ("beta", "rust.test-at-cursor", "128 passed, 2 failed"),
+        ("alpha", "rust.run-at-cursor", "1 passed"),
+        ("beta", "rust.test-at-cursor", "2 failed, 128 passed"),
     ] {
         open(&mut platform, &root.join(member).join("tests/checks.rs"));
         active(&platform)
@@ -4113,29 +4105,30 @@ fn cursor_modules_use_the_resolved_package_and_run_all_exact_batches() {
                 .count(),
             usize::from(member == "beta")
         );
-        let Some(ViewContent::Tree(results)) = platform.view_content(&view) else {
-            panic!("missing Test Results")
-        };
-        let labels: Vec<_> = results
-            .visible()
-            .into_iter()
-            .map(|(_, node)| node.label.as_str())
-            .collect();
-        assert!(labels[0].contains(expected), "{:?}", labels[0]);
-        assert!(
-            labels
-                .iter()
-                .all(|label| !label.contains("other::tests::outside"))
-        );
+        assert_test_counts(&platform, expected);
+        let results = test_results(&platform);
         if member == "alpha" {
-            assert!(labels.contains(&"passed  tests::only_alpha"));
+            assert_eq!(results[2..], ["tests::only_alpha [passed]"]);
+            // A test that passed opens in its source.
+            let results = ViewTarget::View(ViewId::literal(retrowork_projects::VIEW_TESTS));
+            platform
+                .view_event(&results, ViewEvent::TreeActivate("test:0:0".into()))
+                .unwrap();
+            let Some(ViewContent::Source(source)) = platform.document_content(active(&platform).0)
+            else {
+                panic!("no source");
+            };
+            let place = source.reveal.map(|reveal| reveal.point);
+            assert_eq!(place, Some(TextPoint::new(2, 12)));
         } else {
-            assert!(
-                labels
-                    .iter()
-                    .any(|label| label.starts_with("FAILED  tests::beta_129"))
+            assert_eq!(
+                results[2..5],
+                [
+                    "tests::beta_000 [failed]",
+                    "tests::beta_129 [failed]",
+                    "tests::beta_001 [passed]"
+                ]
             );
-            assert!(!labels.contains(&"passed  tests::only_alpha"));
         }
     }
 
@@ -4161,12 +4154,12 @@ fn cursor_modules_use_the_resolved_package_and_run_all_exact_batches() {
         event.kind.as_str(),
         "task.listing-tests" | "task.test-batch"
     )));
-    assert_test_counts(&platform, &view, "0 passed, 2 failed");
+    assert_test_counts(&platform, "2 failed");
 
     let marker = root.join("beta/fail-all");
     fs::write(&marker, "").unwrap();
     run_module_action(&mut platform, &CommandId::literal("rust.test-at-cursor"));
-    assert_test_counts(&platform, &view, "0 passed, 130 failed");
+    assert_test_counts(&platform, "130 failed");
     fs::remove_file(marker).unwrap();
 
     let after = run_module_action(&mut platform, &failed);
@@ -4200,7 +4193,7 @@ fn cursor_modules_use_the_resolved_package_and_run_all_exact_batches() {
             .map(|index| format!("tests::beta_{index:03}"))
             .collect::<Vec<_>>()
     );
-    assert_test_counts(&platform, &view, "128 passed, 2 failed");
+    assert_test_counts(&platform, "2 failed, 128 passed");
 }
 
 fn run_module_action(platform: &mut Platform, command: &CommandId) -> u64 {
@@ -4211,12 +4204,9 @@ fn run_module_action(platform: &mut Platform, command: &CommandId) -> u64 {
     after
 }
 
-fn assert_test_counts(platform: &Platform, view: &ViewId, expected: &str) {
-    let Some(ViewContent::Tree(results)) = platform.view_content(view) else {
-        panic!("missing Test Results");
-    };
-    let label = &results.roots[0].label;
-    assert!(label.contains(expected), "{label}");
+fn assert_test_counts(platform: &Platform, expected: &str) {
+    let run = &test_results(platform)[0];
+    assert!(run.contains(&format!(": {expected} [")), "{run}");
 }
 
 fn debug_fixture() -> tempfile::TempDir {
@@ -5220,23 +5210,27 @@ fn selected_{package}() {{
             )
             .unwrap();
         wait_for_module_result(&mut platform, mark);
-        let Some(ViewContent::Tree(tree)) = platform.view_content(&results) else {
-            panic!("expected Test Results");
+        let shown = |platform: &Platform| match platform.view_content(&results) {
+            Some(ViewContent::TreeText(tree, text)) => (tree, text),
+            other => panic!("expected Test Results: {other:?}"),
         };
-        let suite = tree
-            .roots
-            .iter()
-            .find(|suite| {
-                suite
-                    .children
-                    .iter()
-                    .any(|test| test.label == format!("passed  selected_{package}"))
-            })
-            .unwrap();
-        let test = suite
-            .children
-            .iter()
-            .find(|test| test.label == "passed  selected")
+        // Suites that passed are closed when there are several.
+        let target = ViewTarget::View(results.clone());
+        let suite = |platform: &Platform| {
+            let name = format!("smoke: {package}");
+            let mut rows = shown(platform).0.roots.into_iter();
+            rows.find(|row| row.display_label().starts_with(&name))
+        };
+        let row = suite(&platform).expect("the suite of the package");
+        if !row.expanded {
+            platform
+                .view_event(&target, ViewEvent::TreeToggle(row.id))
+                .unwrap();
+        }
+        let test = suite(&platform).unwrap().children.remove(0);
+        assert_eq!(test.label, "selected");
+        platform
+            .view_event(&target, ViewEvent::TreeSelect(test.id))
             .unwrap();
         let bounded = |line: &str| {
             line.starts_with("verbose: ")
@@ -5244,7 +5238,8 @@ fn selected_{package}() {{
                 && line.len() <= retrowork_platform::task::MAX_LINE_BYTES
                 && !line.contains('�')
         };
-        assert!(test.children.iter().any(|line| bounded(&line.label)));
+        let (_, printed) = shown(&platform);
+        assert!(printed.lines.iter().any(|line| bounded(&line.text)));
         let output = ViewId::literal(retrowork_projects::VIEW_OUTPUT);
         let Some(ViewContent::Text(output)) = platform.view_content(&output) else {
             panic!("expected Build Output");
@@ -5256,12 +5251,6 @@ fn selected_{package}() {{
             .collect();
         assert_eq!(verbose.len(), if target_scoped { 1 } else { 2 });
         assert!(verbose.iter().all(|line| bounded(&line.text)));
-        platform
-            .view_event(
-                &ViewTarget::View(results.clone()),
-                ViewEvent::TreeSelect(test.id.clone()),
-            )
-            .unwrap();
         for member in ["alpha", "beta"] {
             for file in ["selected-ran", "sibling-ran"] {
                 let path = root.join(member).join(file);

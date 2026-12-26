@@ -15,9 +15,7 @@ use retrowork_platform::{
     DocumentId, DocumentObserver, GutterClick, GutterMark, GutterShape, MenuContext, MenuId, Shell,
     Tone,
 };
-use retrowork_projects::{
-    ActionId, Location, MENU_RUN, ProjectWorkspace, Scope, SourceRunnable, SourceTest, TargetKind,
-};
+use retrowork_projects::{ActionId, MENU_RUN, ProjectWorkspace, Scope, SourceRunnable, TargetKind};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -104,7 +102,7 @@ impl Runnables {
         &self,
         shell: &Shell,
         args: Option<&Value>,
-    ) -> Result<(Launch, SourceTest), String> {
+    ) -> Result<(Launch, Vec<String>), String> {
         let click: GutterClick = serde_json::from_value(args.cloned().unwrap_or(Value::Null))
             .map_err(|_| "choose a test in the source gutter")?;
         let revision = self.revision(shell)?;
@@ -127,18 +125,7 @@ impl Runnables {
             if !launch.arguments.iter().any(|arg| arg == "--exact") {
                 launch.arguments.push("--exact".into());
             }
-            let declaration = Location {
-                file: revision.path.clone(),
-                line: click.line,
-                column: 1,
-            };
-            Ok((
-                launch,
-                SourceTest {
-                    declaration,
-                    features: test.features.clone(),
-                },
-            ))
+            Ok((launch, test.features.clone()))
         })
     }
 
@@ -539,7 +526,7 @@ pub(super) fn contribute(
         let check = action.clone();
         cx.register_command(
             CommandDefinition::new(command.clone(), title, move |cx| {
-                let (launch, test) = execute
+                let (launch, features) = execute
                     .at_gutter(cx.shell, cx.args)
                     .map_err(CommandError::failed)?;
                 let debugger = if action == ActionId::DEBUG_TEST {
@@ -556,7 +543,7 @@ pub(super) fn contribute(
                     &launch.root,
                     launch.scope,
                     launch.arguments,
-                    test,
+                    features,
                     cx,
                     debugger,
                 )

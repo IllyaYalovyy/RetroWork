@@ -932,33 +932,37 @@ what you typed. A value that cannot be used stays in its field with the reason
 below it. The values go to `.retrowork/project.toml`, which can also be edited
 by hand. Those under *Only on This Computer*, such as machine paths and
 passwords in the environment, stay in the application's state folder, like the
-active choices. Build Output shows the configuration and the command line it
-runs. Names of profiles,
-features and target triples are checked against the workspace manifest, `cargo
-metadata` and `rustc --print target-list`; a hand-edited file with errors is
-reported and the last valid configurations stay in effect. Ninja projects have
-no build configurations.
+active choices. Build Output shows the configuration and the command, as you
+would type it in a terminal. Names of profiles, features and target triples
+are checked against the workspace manifest, `cargo metadata` and `rustc
+--print target-list`; a hand-edited file with errors is reported and the last
+valid configurations stay in effect. Ninja projects have no build
+configurations.
 
-*Test Results* lists each test with its result and output; double-click a
-failure's `at` line to open its source. Rerun Tests (`Shift+F6`) repeats the
-selected test, suite or the whole run, and Rerun Failed Tests
-(`Ctrl+Shift+F6`) the failures, in the same package and with the same
-arguments and run configuration.
+*Test Results* lists the run, its test programs and their tests, each with an
+icon for its state. Failures come first, with their reason in the row, and
+what the first one printed is beside the list. Select another test to see its
+output, or the run to see everything the tools printed. `Enter` or a double
+click opens the place of the failure, or the test itself. Programs whose tests
+all passed stay closed, and those without tests are left out. Type to find a
+test by its name. Rerun Tests (`Shift+F6`) repeats the selected test, program
+or the whole run, and Rerun Failed Tests (`Ctrl+Shift+F6`) the failures, in
+the same package and with the same arguments and run configuration. Both are
+buttons beside the pane's tabs, too, and each row has one.
 
 **Run > Run at Cursor** (`Ctrl+Shift+F10`) and **Test at Cursor** use
 rust-analyzer to run the innermost test function, test module or `main`
 containing the caret. Open the file's Cargo project first. The cursor commands
 use that project's active build configuration and the target identified by
-rust-analyzer. Tests and the program's exit status appear in *Test Results*.
-The test harness captures test prints and panic diagnostics to keep parallel
-result lines intact. Program output stays in *Build Output*. Disabled menu
-items explain when analysis is unavailable or the caret has no supported
-runnable. Module launches use the module path reported by rust-analyzer.
-RetroWork lists tests in the resolved Cargo package and target, then runs the
-module's fully qualified test names in bounded batches of exact matches. A
-module listing is bounded to 20,000 test names and 2 MiB of name text. A
-program exit leaves the previous test run available to Rerun Tests and Rerun
-Failed Tests.
+rust-analyzer. Tests appear in *Test Results*. The test harness captures test
+prints and panic diagnostics to keep parallel result lines intact. Program
+output stays in *Build Output*. Disabled menu items explain when analysis is
+unavailable or the caret has no supported runnable. Module launches use the
+module path reported by rust-analyzer. RetroWork lists tests in the resolved
+Cargo package and target, then runs the module's fully qualified test names in
+bounded batches of exact matches. A module listing is bounded to 20,000 test
+names and 2 MiB of name text. Running a program leaves the previous test run
+available to Rerun Tests and Rerun Failed Tests.
 
 **Run > Rerun Last** (`Ctrl+F6`) shows the original project, scope and
 configuration before you confirm, including test names selected in Test
@@ -971,12 +975,12 @@ must still exist. Usual save prompts and Cargo validation still apply.
 **Project > Project Health** shows each open Cargo workspace's Rust toolchain,
 compiler version and rustup's selection reason. Rustup can select a toolchain
 through a workspace or ancestor toolchain file, a directory override, the
-environment or its default. Build Output shows the chosen toolchain and the
-commands for Cargo actions, checks on save and rust-analyzer. Hover over an
-output line to read the command. Build Output also identifies the private PATH
-prefix that the IDE supplies for Rust subprocesses. A workspace uses one toolchain, including when a Run configuration changes directories.
-Selection and missing components update after filesystem changes or **Reload
-Project**. Existing tasks finish with the toolchain they started with.
+environment or its default. It also shows how rust-analyzer was started. A
+workspace uses one toolchain, including when a Run configuration changes
+directories. Build Output leaves out what pins the toolchain, and the options
+that make Cargo report to the IDE. Selection and missing components update
+after filesystem changes or **Reload Project**. Existing tasks finish with the
+toolchain they started with.
 
 Project Health lists missing tools and the command to add a component to a
 rustup-managed toolchain. RetroWork installs nothing. With a system Rust

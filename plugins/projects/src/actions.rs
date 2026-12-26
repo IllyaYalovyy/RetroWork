@@ -252,14 +252,15 @@ impl ProjectWorkspace {
             .map(drop)
     }
 
-    /// Runs or debugs one exact source test, using the active run configuration
-    /// of its owning project when it names the same Cargo target.
+    /// Runs or debugs one exact source test, which needs these Cargo `features`,
+    /// using the active run configuration of its owning project when it names the
+    /// same Cargo target.
     pub fn launch_source_test(
         &self,
         root: &Path,
         scope: Scope,
         arguments: Vec<String>,
-        test: SourceTest,
+        features: Vec<String>,
         cx: &mut CommandContext<'_>,
         debugger: Option<impl Fn(DebugProgram, &mut CommandContext<'_>) + 'static>,
     ) -> Result<(), CommandError> {
@@ -274,7 +275,7 @@ impl ProjectWorkspace {
         self.state.borrow_mut().activate(id)?;
         self.reload(cx);
         let launch = self
-            .source_test_request(id, scope, arguments, Some(test))
+            .source_test_request(id, scope, arguments, Some(features))
             .map_err(CommandError::failed)?;
         if let Some(ready) = debugger {
             self.build_debug(action, launch, cx, ready)
@@ -288,7 +289,7 @@ impl ProjectWorkspace {
         id: u64,
         scope: Scope,
         mut arguments: Vec<String>,
-        test: Option<SourceTest>,
+        features: Option<Vec<String>>,
     ) -> Result<Launch, String> {
         let state = self.state.borrow();
         let session = state.session(id).ok_or("the runnable's project closed")?;
@@ -320,8 +321,8 @@ impl ProjectWorkspace {
             base: arguments.clone(),
             arguments,
             run,
-            source: Some(match test {
-                Some(test) => SourceRunnable::Test(name, test),
+            source: Some(match features {
+                Some(features) => SourceRunnable::Test(name, features),
                 None => SourceRunnable::Item(name),
             }),
             selected_tests: None,
@@ -739,36 +740,34 @@ impl ProjectWorkspace {
     pub(super) fn rerun_request(&self, failed: bool) -> Result<Launch, String> {
         let state = self.state.borrow();
         let run = (state.active.tests.as_ref()).ok_or("no tests have run in this project yet")?;
-        if !failed && state.active.program_result.is_some() {
-            return Ok(run.launch.clone());
-        }
-        let Some(selection) = run.rerun(failed)? else {
-            return Ok(run.launch.clone());
+        let launch = run.launch.clone();
+        let (scope, tests) = match run.rerun(failed)? {
+            testing::Again::Run => return Ok(launch),
+            testing::Again::Part(scope) => return Ok(Launch { scope, ..launch }),
+            testing::Again::Tests(scope, tests) => (scope, tests),
         };
         let provider = (state.active.current.as_ref())
             .and_then(|session| session.provider.as_ref())
             .ok_or("this project has no build-tool provider")?;
-        let batched = run.launch.batches_exact_tests();
+        let batched = launch.batches_exact_tests();
         let arguments = if batched {
-            run.launch.base.clone()
+            launch.base.clone()
         } else {
-            provider.select_tests(&run.launch.base, &selection.scope, &selection.tests)?
+            provider.select_tests(&launch.base, &scope, &tests)?
         };
-        let source = run.launch.source.clone().filter(|source| {
+        let source = launch.source.filter(|source| {
             matches!(source, SourceRunnable::Test(name, _)
-                if selection.tests.as_slice() == std::slice::from_ref(name)
-                    && selection.scope == run.launch.scope)
+                if tests.as_slice() == std::slice::from_ref(name) && scope == launch.scope)
         });
         Ok(Launch {
-            scope: selection.scope,
+            scope,
             arguments,
-            base: run.launch.base.clone(),
-            run: run.launch.run.clone(),
             source,
             selected_tests: Some(SelectedTests {
-                names: selection.tests,
+                names: tests,
                 batched,
             }),
+            ..launch
         })
     }
 
@@ -987,8 +986,8 @@ impl ProjectWorkspace {
             facts: &configured.facts,
         };
         let mut spec = match &launch.source {
-            Some(SourceRunnable::Test(_, test)) => {
-                provider.plan_source_test(project, &request, &test.features)
+            Some(SourceRunnable::Test(_, features)) => {
+                provider.plan_source_test(project, &request, features)
             }
             _ => provider.plan(project, &request),
         }
@@ -1052,7 +1051,6 @@ impl ProjectWorkspace {
         } = &requested;
         let target = launch.describe(project);
         let testing = *action == ActionId::TEST;
-        let showing_results = testing || (*action == ActionId::RUN && launch.source.is_some());
         let build_launch = (*action == ActionId::BUILD).then(|| launch.clone());
 
         let generation = {
@@ -1096,7 +1094,8 @@ impl ProjectWorkspace {
         };
         let is_listing = listing.is_some();
         let command_line = process.command_line();
-        let shown = shown_command(&process, &project.root, local);
+        let typed = requested.provider.typed(&process);
+        let shown = shown_command(&typed, &project.root, local);
         let verification = self.begin_action_verification(&requested, &launch.scope);
         let handle = runner
             .spawn_with_artifact(
@@ -1141,9 +1140,6 @@ impl ProjectWorkspace {
             }
             session.output.clear();
             session.documentation_index = None;
-            for line in session.tool_commands.values() {
-                session.output.push(line.clone());
-            }
             if let Some(warning) = warning {
                 session.output.push(TextLine::new(warning, Tone::Warning));
             }
@@ -1152,36 +1148,13 @@ impl ProjectWorkspace {
                     .output
                     .push(TextLine::new(configuration, Tone::Muted));
             }
-            if let Some(detail) = requested
-                .provider
-                .project_details(&session.configured.facts)
-                .into_iter()
-                .next()
-            {
-                session.output.push(TextLine::new(detail, Tone::Muted));
-            }
             let command = TextLine::new(format!("> {shown}"), Tone::Muted);
             session.output.push(command);
-            if !process.path_tools.is_empty() {
-                let note = TextLine::new(PRIVATE_TOOL_PATH_NOTE, Tone::Muted);
-                session.output.push(note);
-            }
             session.problems.clear();
             session.chosen_problem.start_again();
-            if showing_results {
-                let mut results = testing::TestRun::new(
-                    generation,
-                    format!("{} {target}", definition.title),
-                    command_line.clone(),
-                    launch.clone(),
-                );
-                results.program = !testing;
-                if testing {
-                    session.tests = Some(results);
-                    session.program_result = None;
-                } else {
-                    session.program_result = Some(results);
-                }
+            if testing {
+                let title = format!("{} {target}", definition.title);
+                session.tests = Some(testing::TestRun::new(generation, title, launch.clone()));
             }
         }
         let phase = if is_listing {
@@ -1199,7 +1172,7 @@ impl ProjectWorkspace {
             format!("{} {command_line}", definition.title),
         );
         cx.shell.set_status(message);
-        cx.shell.show_view(ViewId::literal(if showing_results {
+        cx.shell.show_view(ViewId::literal(if testing {
             VIEW_TESTS
         } else {
             VIEW_OUTPUT
@@ -1268,11 +1241,7 @@ impl ProjectWorkspace {
             session
         };
         // Test events and captured lines belong only to the test run this task started.
-        let mut tests = session
-            .program_result
-            .as_mut()
-            .or(session.tests.as_mut())
-            .filter(|run| run.generation == generation);
+        let mut tests = (session.tests.as_mut()).filter(|run| run.generation == generation);
         match update {
             Update::Output { lines, batch } => {
                 if let Some((token, output)) = session
@@ -1287,7 +1256,7 @@ impl ProjectWorkspace {
                     }
                 }
                 for line in lines {
-                    if let Some(run) = tests.as_mut().filter(|run| !run.program) {
+                    if let Some(run) = &mut tests {
                         run.read(&line);
                     }
                     for item in line {
@@ -1325,11 +1294,8 @@ impl ProjectWorkspace {
                 if let Some(mut batches) = running.batches.take() {
                     let first_batch = listed.is_some();
                     match batches.advance(outcome, duration, listed) {
-                        Ok(Some((handle, command))) => {
-                            if first_batch && let Some(run) = tests.as_mut() {
-                                run.set_command(command.clone());
-                            }
-                            let line = TextLine::new(format!("> {command}"), Tone::Muted);
+                        Ok(Some((handle, command, typed))) => {
+                            let line = TextLine::new(format!("> {typed}"), Tone::Muted);
                             session.output.push(line);
                             cx.shell.trace_mut().record(
                                 if first_batch {
@@ -1364,7 +1330,7 @@ impl ProjectWorkspace {
                 }
                 let mut incomplete_test = false;
                 if let Some(run) = tests {
-                    run.finish(outcome.clone());
+                    run.finish(outcome.clone(), duration);
                     incomplete_test = outcome.succeeded() && run.missing_source_result();
                     if incomplete_test {
                         session.output.push(TextLine::new(
@@ -1773,8 +1739,6 @@ impl Launch {
         }
     }
 }
-
-pub(super) const PRIVATE_TOOL_PATH_NOTE: &str = "IDE supplies a private Rust tool PATH prefix";
 
 /// The command line of `spec` as Build Output shows it: the working
 /// directory when it is not the project root, the variables it sets, and

@@ -310,6 +310,7 @@ impl Module for FakeModule {
                 let (old, new) = lines.next()?;
                 lines.next().is_none().then(|| format!("{old} -> {new}"))
             },
+            test_place: |_, _, _| None,
         };
         workspace.register_language(cx, "src", language)?;
         cx.command(command("language-server.replace"), "Replace", |cx| {
@@ -2932,17 +2933,14 @@ fn view_select(platform: &mut Platform, node: &str) {
 }
 
 fn tests_tree(platform: &Platform) -> TreeModel {
-    match platform.view_content(&ViewId::literal(VIEW_TESTS)) {
-        Some(ViewContent::Tree(tree)) => tree,
-        other => panic!("not a tree: {other:?}"),
-    }
+    let content = platform.view_content(&ViewId::literal(VIEW_TESTS));
+    content.unwrap().into_tree().expect("a tree")
 }
 
-fn test_labels(platform: &Platform) -> Vec<String> {
-    tests_tree(platform)
-        .visible()
-        .into_iter()
-        .map(|(_, node)| node.label.clone())
+/// The rows of Test Results that can be seen, each with its state.
+fn results(platform: &Platform) -> Vec<String> {
+    (tests_tree(platform).visible().into_iter())
+        .map(|(_, node)| node.display_label())
         .collect()
 }
 
@@ -3030,28 +3028,39 @@ fn test_results_list_each_test_and_reruns_keep_the_run_scope() {
             .map(|view| view.as_str()),
         Some(VIEW_TESTS)
     );
-    assert!(test_labels(&platform)[0].starts_with("Test core: running;"));
-    finish(&mut platform);
     assert_eq!(
-        test_labels(&platform),
-        [
-            "Test core: failed (exit code 1); 1 passed, 1 failed, 0 ignored",
-            "/bin/sh test.sh unit-core",
-            "tests: 1 passed, 1 failed, 0 ignored (output of bad has lines that look like harness output, kept as output)",
-            "passed  good",
-            "FAILED  bad  main.src:3:1",
-            "at main.src:3:1",
-            "printed by bad",
-            "PASS bad",
-        ]
+        results(&platform),
+        ["Test core: building\u{2026} [running]"]
     );
-
-    // Collapsing hides the output; activating opens the failure's place.
-    platform
-        .view_event(&view(VIEW_TESTS), ViewEvent::TreeToggle("test:0:1".into()))
-        .unwrap();
-    assert_eq!(test_labels(&platform).len(), 5);
+    finish(&mut platform);
+    let command_line = "> /bin/sh test.sh unit-core";
+    assert_eq!(lines(&platform)[1], command_line);
+    let failed = [
+        "Test core: 1 failed, 1 passed [failed]",
+        "tests: 1 failed, 1 passed [failed]",
+        "bad [failed]",
+        "good [passed]",
+    ];
+    assert_eq!(results(&platform), failed);
     assert_eq!(tests_tree(&platform).selected.as_deref(), Some("test:0:1"));
+
+    // Beside the list is what the selected test printed, and everything for a
+    // suite.
+    let shown = |platform: &Platform| {
+        let content = platform.view_content(&ViewId::literal(VIEW_TESTS));
+        let Some(ViewContent::TreeText(_, text)) = content else {
+            panic!("no text beside the list");
+        };
+        texts(text.lines.iter())
+    };
+    assert_eq!(shown(&platform), ["printed by bad", "PASS bad"]);
+    platform
+        .view_event(&view(VIEW_TESTS), ViewEvent::TreeToggle("suite:0".into()))
+        .unwrap();
+    assert_eq!(results(&platform), failed[..2]);
+    assert_eq!(shown(&platform), lines(&platform));
+
+    // Activating a failed test opens the place of its failure.
     platform
         .view_event(
             &view(VIEW_TESTS),
@@ -3059,16 +3068,23 @@ fn test_results_list_each_test_and_reruns_keep_the_run_scope() {
         )
         .unwrap();
     assert_eq!(platform.shell().documents()[0].title, "main.src");
-    let error = platform
+    platform
         .view_event(
             &view(VIEW_TESTS),
             ViewEvent::TreeActivate("test:0:0".into()),
         )
-        .unwrap_err();
-    assert!(error.to_string().contains("no source location"), "{error}");
-    platform
-        .view_event(&view(VIEW_TESTS), ViewEvent::RowSelect(0))
         .unwrap();
+    assert_eq!(
+        platform.shell().status(),
+        "good was not found in the sources"
+    );
+    let place = ViewEvent::OpenPlace(directory.path().join("main.src"), TextPoint::new(2, 1));
+    platform.view_event(&view(VIEW_TESTS), place).unwrap();
+    let source = platform.shell().active_document().unwrap().id;
+    let Some(ViewContent::Source(source)) = platform.document_content(source) else {
+        panic!("no source");
+    };
+    assert_eq!(revealed(&source), Some(TextPoint::new(2, 1)));
 
     // The failed run may not have reached every suite, so names alone
     // cannot pick its failure; the whole run is repeated on its own scope
@@ -3091,12 +3107,12 @@ fn test_results_list_each_test_and_reruns_keep_the_run_scope() {
         .unwrap();
     execute(&mut platform, COMMAND_RERUN_TESTS).unwrap();
     finish(&mut platform);
-    assert_eq!(test_labels(&platform)[1], "/bin/sh test.sh unit-core");
+    assert_eq!(lines(&platform)[1], command_line);
 
     // Other actions keep the test results.
     execute(&mut platform, COMMAND_BUILD).unwrap();
     finish(&mut platform);
-    assert_eq!(test_labels(&platform)[1], "/bin/sh test.sh unit-core");
+    assert_eq!(results(&platform), failed);
 
     // After a run that finished every suite, this provider still cannot
     // pick single tests.
@@ -3125,11 +3141,8 @@ fn a_tool_that_cannot_start_keeps_the_last_test_results() {
     open(&mut platform, directory.path());
     execute(&mut platform, COMMAND_TEST).unwrap();
     finish(&mut platform);
-    let (results, output) = (test_labels(&platform), lines(&platform));
-    assert!(
-        results[0].starts_with("Test demo: failed (exit code 1)"),
-        "{results:?}"
-    );
+    let (rows, output) = (results(&platform), lines(&platform));
+    assert_eq!(rows[0], "Test demo: 1 failed, 1 passed [failed]");
 
     let missing = serde_json::json!({"arguments": ["program=/nonexistent/retrowork-tool"]});
     let error = platform
@@ -3137,7 +3150,7 @@ fn a_tool_that_cannot_start_keeps_the_last_test_results() {
         .unwrap_err();
     assert!(error.to_string().contains("retrowork-tool"), "{error}");
     assert!(!workspace(&platform).is_running());
-    assert_eq!(test_labels(&platform), results);
+    assert_eq!(results(&platform), rows);
     assert_eq!(lines(&platform), output);
     let error = execute(&mut platform, COMMAND_STOP).unwrap_err();
     assert!(error.to_string().contains("nothing is running"), "{error}");

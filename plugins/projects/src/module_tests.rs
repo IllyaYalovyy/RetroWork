@@ -203,14 +203,15 @@ impl BatchRun {
         Some(spec)
     }
 
-    /// Records a stage outcome and starts the next stage, if any. Stop takes
+    /// Records a stage outcome and starts the next stage, if any, which is
+    /// returned with its command and how a person would type it. Stop takes
     /// effect even when the preceding process exited before its event arrived.
     pub(super) fn advance(
         &mut self,
         outcome: TaskOutcome,
         duration: Duration,
         listed: Option<Result<Vec<String>, String>>,
-    ) -> Result<Option<(TaskHandle, String)>, String> {
+    ) -> Result<Option<(TaskHandle, String, String)>, String> {
         self.duration += duration;
         if self.stopped || outcome == TaskOutcome::Cancelled {
             self.outcome = TaskOutcome::Cancelled;
@@ -230,10 +231,10 @@ impl BatchRun {
         let Some(spec) = self.next() else {
             return Ok(None);
         };
-        let command = spec.command_line();
+        let typed = self.runner.provider.typed(&spec).command_line();
         self.runner
             .spawn(&spec, None)
-            .map(|handle| Some((handle, command)))
+            .map(|handle| Some((handle, spec.command_line(), typed)))
     }
 
     pub(super) fn result(self) -> (TaskOutcome, Duration) {

@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use retrowork_platform::{ActivationContext, ActivationError};
+use retrowork_platform::{ActivationContext, ActivationError, TextPoint};
 
 use crate::ProjectWorkspace;
 
@@ -22,7 +22,13 @@ pub struct Language {
     /// the second one, as the language server understands it. There is none if
     /// more than one expression or type is different.
     pub rule: fn(&str, &str) -> Option<String>,
+    /// Returns where the program or library with this main file declares the test
+    /// with this full name.
+    pub test_place: fn(&Path, &str, ReadSource<'_>) -> Option<(PathBuf, TextPoint)>,
 }
+
+/// Returns the text of a source, which can be one that is not saved yet.
+pub type ReadSource<'a> = &'a dyn Fn(&Path) -> Option<String>;
 
 impl ProjectWorkspace {
     /// Adds the language of the sources with this file extension.

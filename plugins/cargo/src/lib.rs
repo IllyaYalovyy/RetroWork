@@ -59,6 +59,7 @@ const CARGO: &str = "cargo";
 /// Reports compiler messages as JSON, with their text as rustc prints it in a
 /// terminal.
 const MESSAGE_FORMAT: &str = "--message-format=json-diagnostic-rendered-ansi";
+const COLOR: &str = "--color=always";
 
 /// Resolve from the local Cargo cache without creating or changing a lockfile.
 pub const LOCKED_METADATA_ARGS: [&str; 2] = ["--offline", "--locked"];
@@ -452,7 +453,7 @@ impl CheckTool {
             "--workspace",
             "--all-targets",
             MESSAGE_FORMAT,
-            "--color=always",
+            COLOR,
         ]);
         if let Some(configuration) = configuration {
             let mut settings = CargoSettings::of(configuration)?;
@@ -1006,7 +1007,7 @@ impl ProjectProvider for CargoProvider {
             // Only the program writes there. The build before told the warnings.
             args.extend(["--quiet", r#"--config=build.warnings="allow""#].map(Into::into));
         } else {
-            args.push("--color=always".into());
+            args.push(COLOR.into());
         }
         if debug_test {
             let profile = settings.profile.as_deref().unwrap_or("test");
@@ -1361,6 +1362,10 @@ impl ProjectProvider for CargoProvider {
             .terminal_environment(root, std::env::var_os("PATH").as_deref())
     }
 
+    fn typed(&self, spec: &ProcessSpec) -> ProcessSpec {
+        toolchain::typed(spec)
+    }
+
     fn project_details(&self, facts: &Value) -> Vec<String> {
         Toolchain::from_facts(facts).map_or_else(Vec::new, |toolchain| {
             std::iter::once(format!("Rust toolchain: {}", toolchain.summary()))
@@ -1654,7 +1659,7 @@ mod tests {
         }
     }
 
-    const TAIL: [&str; 2] = [MESSAGE_FORMAT, "--color=always"];
+    const TAIL: [&str; 2] = [MESSAGE_FORMAT, COLOR];
 
     fn expect(parts: &[&str]) -> Vec<String> {
         parts
@@ -2729,11 +2734,12 @@ mod tests {
             ]
         );
         let counts = |passed, failed| {
-            Interpretation::Test(TestEvent::Summary(TestCounts {
+            let counts = TestCounts {
                 passed,
                 failed,
                 ignored: 0,
-            }))
+            };
+            Interpretation::Test(TestEvent::Summary(counts, None))
         };
         assert_eq!(
             interpret(stdout("test result: FAILED. 1 passed; 1 failed")),

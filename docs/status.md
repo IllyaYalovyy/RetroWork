@@ -524,21 +524,19 @@ to closed files, but the marks of such a file are right when it is opened.
   successful discovery or build, or when restarting the failed server.
   The last ten distinct discovery failures and current project health are
   kept for this application session.
-- **Project > Project Health** reports the Rust toolchain, `rustc` version
-  and rustup selection reason for each Cargo workspace. Cargo actions,
-  checks on save and rust-analyzer use the reported workspace toolchain.
-  Build Output includes their invocations and identifies the private Rust
-  tool PATH prefix. A missing component has a
-  toolchain-specific install command when rustup manages the installation.
-  Systems without rustup use PATH. Both modes preserve the configured
-  lookup order for non-Rust tools. Installing tools is a manual step.
-  Missing Rust sources limit standard library analysis. Initial discovery
-  errors include toolchain details alongside Retry Discovery.
-  Toolchain files, rustup settings and installed tool changes refresh the
-  project in the background even if the manifest is temporarily invalid.
-  Existing tasks continue with their original launch. Known members use
-  the workspace's Cargo for lookup. Restart Language Servers checks tools
-  again for standalone Cargo workspaces.
+- **Project > Project Health** reports the Rust toolchain, `rustc` version and
+  rustup selection reason for each Cargo workspace. Cargo actions, checks on
+  save and rust-analyzer use the reported workspace toolchain. It also shows
+  how rust-analyzer was started. A missing component has a toolchain-specific
+  install command when rustup manages the installation. Systems without rustup
+  use PATH. Both modes preserve the configured lookup order for non-Rust
+  tools. Installing tools is a manual step. Missing Rust sources limit
+  standard library analysis. Initial discovery errors include toolchain
+  details alongside Retry Discovery. Toolchain files, rustup settings and
+  installed tool changes refresh the project in the background even if the
+  manifest is temporarily invalid. Existing tasks continue with their original
+  launch. Known members use the workspace's Cargo for lookup. Restart Language
+  Servers checks tools again for standalone Cargo workspaces.
 - **Tools > Show Language Server Log** opens the active project's server
   stderr tail and a recent protocol trace. An interactive request that waits
   eight seconds for an answer is cancelled. Server-reported work gives the
@@ -689,20 +687,20 @@ to closed files, but the marks of such a file are right when it is opened.
   of the active build configuration; defaults still honor Cargo default
   members. See [Build and run configurations](#build-and-run-configurations)
   and [Cargo configuration and test results](#cargo-configuration-and-test-results).
-- Test Results (bottom dock) lists each test of the last test run with its
-  result, captured output and failure place; Rerun Tests (Shift+F6) and Rerun
-  Failed Tests (Ctrl+Shift+F6) repeat the run's project and options, and
-  output the harness did not report in a recognized form is flagged, not
-  guessed.
-- Run at Cursor and Test at Cursor use rust-analyzer runnables for the
-  active Rust document in an open Cargo project. The innermost runnable
-  supplies the Cargo target and test function, test module, or program entry
-  point. Module launches list one Cargo target and run the exact names of
-  its module descendants in bounded batches.
-  The active build configuration applies. The commands show a disabled
-  reason while analysis is unavailable or no supported item contains
-  the caret. Test Results shows test cases or the program exit status and
-  retains the previous test run for test-specific reruns.
+- Test Results (bottom dock) lists the last test run, its suites and their
+  tests with an icon for each state, failures first, and shows beside the list
+  what the selected test printed. Enter opens the place of a failure, or the
+  test. Rerun Tests (Shift+F6) and Rerun Failed Tests (Ctrl+Shift+F6) repeat
+  the run's project and options. Output that the harness did not report in a
+  recognized form is flagged, not guessed.
+- Run at Cursor and Test at Cursor use rust-analyzer runnables for the active
+  Rust document in an open Cargo project. The innermost runnable supplies the
+  Cargo target and test function, test module, or program entry point. Module
+  launches list one Cargo target and run the exact names of its module
+  descendants in bounded batches. The active build configuration applies. The
+  commands show a disabled reason while analysis is unavailable or no
+  supported item contains the caret. A program shows its output in Build
+  Output and leaves the previous test run available for reruns.
 - Rerun Last (Ctrl+F6) previews the original project, scope, configuration
   and any test names explicitly selected in Test Results. It repeats the last
   started Run or Test after confirmation, even from a
@@ -1064,9 +1062,11 @@ brings the default back.
   `target/TRIPLE/`); set the target in the build configuration instead. That runner takes the place of the user's own
   runner for the run; doc tests are not moved; an unknown host triple
   refuses the test with the reason.
-- **Displayed command lines.** Build Output and Test Results quote every
-  argument a shell would change, with shlex, so the shown line splits back
-  into the arguments that ran; values stored on this machine stay hidden.
+- **Displayed command lines.** Build Output shows a command as it would be
+  typed: without the launcher and the variables that pin the toolchain, and
+  without the options that make Cargo report to the IDE. It quotes every
+  argument that a shell would change, with shlex; values stored on this
+  machine stay hidden.
 - **Dialog.** The configurations are rows of a tree, and the selected one is
   a form beside it. A choice or switch applies at once, a text on Enter, when
   its field is left, and before anything else in the dialog. A refused text
@@ -1075,10 +1075,10 @@ brings the default back.
   the button in their field shows them.
 - **One path.** Build, Run, Test, reruns and provider actions all start in
   `ProjectWorkspace::launch`, which rereads the shared file, checks the
-  configurations, passes the build configuration to the provider's `plan`
-  and adds the environment. Build Output starts with `Configuration: NAME`
-  and the command line as run, with the working directory and variables;
-  values stored on this machine are shown as `<value on this machine>`.
+  configurations, passes the build configuration to the provider's `plan` and
+  adds the environment. Build Output starts with `Configuration: NAME` and the
+  command, with the working directory and variables; values stored on this
+  machine are shown as `<value on this machine>`.
 - **Storage.** Shared configurations are `[[build]]` and `[[run]]` tables of
   `.retrowork/project.toml`. People may edit them by hand; the dialog writes
   them with `toml_edit`, changing only values that differ, so comments and
@@ -1125,22 +1125,33 @@ brings the default back.
 
 - **Test results.** `Running` and `Doc-tests` lines start suites; `running N
   tests`, `test NAME ... ok|FAILED|ignored`, `---- NAME stdout ----`, panic
-  places and `test result:` lines become events. Failed tests start expanded
-  with an `at FILE:LINE:COLUMN` item that opens the source, then their captured
-  output. Output and tests are bounded (500 lines per test, 20,000 tests).
-- **Honest gaps.** Suites with no recognized results say so and point to
-  Build Output; a suite whose own summary differs from the recognized results,
-  announced tests without a result, and stopped runs are labelled. Places of
-  passing unit tests are not known.
+  places and `test result:` lines become events. The list has a row for the
+  run, for each suite and for each test of the open suites, with an icon for
+  the state and the time of the run and of a suite. A suite is open when a
+  test of it failed or has no result, or when it is the only one, and one
+  without tests is left out. Failures come first, with the first line of their
+  message, and the first of them is selected when the run ends. The text
+  beside the list is what the selected test printed, with links to the places
+  that it names, or everything that the tools printed. Output and tests are
+  bounded (the last 1,000 lines per test, 20,000 tests).
+- **Opening a test.** Enter and a double click open the place in the project
+  where a test panicked. For any other test the Rust module follows the
+  modules in its name from the main file of the suite's target to the
+  function, also in text that is not saved. A test that a macro makes opens
+  the function that it was made of.
+- **Honest gaps.** Suites with no recognized results say so; a suite whose own
+  summary differs from the recognized results, announced tests without a
+  result, and stopped runs are labelled.
 - **Reruns and Stop.** Reruns stay inside the run's scope even when another
   project item is selected. Tests of one suite rerun in that suite's target
   only (`--lib`, `--test NAME`, `--bin NAME`); the chosen names replace the
   run's test filters, with `--exact`, and never accumulate across reruns. A
-  selection that the names cannot isolate, such as a test whose name another
-  unchosen test in the run shares, or one of a suite without its own target
-  after a run that did not finish every suite, is refused with that reason. Stop keeps
-  finished results; a test run whose tool cannot start keeps the previous
-  results.
+  whole suite of a run without chosen tests is run by its target, without
+  names. A selection that the names cannot isolate, such as a test whose name
+  another unchosen test in the run shares, or one of a suite without its own
+  target after a run that did not finish every suite, is refused with that
+  reason. Stop keeps finished results; a test run whose tool cannot start
+  keeps the previous results.
 - **Tests.** Unit tests in `plugins/cargo/src/test_output.rs`,
   `plugins/projects/src/testing.rs` and the Cargo provider; Projects contract
   tests with a scripted provider; real-Cargo tests in

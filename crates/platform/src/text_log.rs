@@ -82,7 +82,7 @@ impl EscapeCodes {
 }
 
 /// Lines that are added at the end, such as the output of a program. Only the
-/// newest [`Self::MAX_LINES`] are kept.
+/// newest are kept, [`Self::MAX_LINES`] unless it was made for fewer.
 ///
 /// A clone is cheap and keeps the lines that it was made with. While there is
 /// one, the next change of the log copies all its lines.
@@ -91,11 +91,20 @@ pub struct TextLog {
     id: u64,
     lines: Rc<VecDeque<TextLine>>,
     dropped: usize,
+    limit: usize,
 }
 
 impl TextLog {
     /// Most lines kept; older lines are dropped first.
     pub const MAX_LINES: usize = 10_000;
+
+    /// A log that keeps no more than `limit` lines.
+    pub fn with_limit(limit: usize) -> Self {
+        Self {
+            limit,
+            ..Self::default()
+        }
+    }
 
     /// Adds a line at the end.
     pub fn push(&mut self, line: TextLine) {
@@ -112,7 +121,7 @@ impl TextLog {
             } else {
                 lines.push_back(line);
             }
-            let excess = lines.len().saturating_sub(Self::MAX_LINES);
+            let excess = lines.len().saturating_sub(self.limit);
             lines.drain(..excess);
             self.dropped += excess;
         }
@@ -120,7 +129,7 @@ impl TextLog {
 
     /// Starts again without lines.
     pub fn clear(&mut self) {
-        *self = Self::default();
+        *self = Self::with_limit(self.limit);
     }
 
     /// Tells this log from others, and from itself before it was cleared. Two
@@ -142,6 +151,7 @@ impl Default for TextLog {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             lines: Rc::default(),
             dropped: 0,
+            limit: Self::MAX_LINES,
         }
     }
 }
@@ -230,5 +240,13 @@ mod tests {
 
         log.clear();
         assert!(log.is_empty() && log.dropped() == 0 && log.id() != id);
+
+        let mut short = TextLog::with_limit(2);
+        for _ in 0..2 {
+            short.extend(["a", "b", "c"].map(|text| TextLine::new(text, Tone::Normal)));
+            assert_eq!((short[0].text.as_str(), short.len()), ("b", 2));
+            assert_eq!(short.dropped(), 1);
+            short.clear();
+        }
     }
 }

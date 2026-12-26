@@ -6,7 +6,7 @@
 //! else stays plain output, and the Test Results view reports suites whose
 //! results do not match what they announced or reported.
 
-use std::path::Path;
+use std::{path::Path, time::Duration};
 
 use retrowork_platform::task::{OutputLine, Stream};
 use retrowork_projects::{Location, Project, Scope, TestCounts, TestEvent, TestOutcome};
@@ -38,7 +38,8 @@ fn suite(project: &Project, text: &str) -> Option<TestEvent> {
     if let Some(name) = text.strip_prefix("   Doc-tests ") {
         // No target scope runs only documentation tests.
         return Some(TestEvent::Suite {
-            name: format!("doc tests ({name})"),
+            name: name.to_owned(),
+            detail: "documentation".to_owned(),
             scope: None,
             executable: None,
         });
@@ -52,7 +53,8 @@ fn suite(project: &Project, text: &str) -> Option<TestEvent> {
     let name = file.rsplit_once('-').map_or(file, |(name, _)| name);
     let source = what.strip_prefix("unittests ").unwrap_or(what);
     Some(TestEvent::Suite {
-        name: format!("{what} ({name})"),
+        name: name.to_owned(),
+        detail: source.to_owned(),
         scope: target_scope(project, name, source),
         executable: Some(project.root.join(executable)),
     })
@@ -86,7 +88,7 @@ fn harness(project: &Project, text: &str) -> Option<TestEvent> {
         return count.parse().ok().map(TestEvent::Planned);
     }
     if let Some(rest) = text.strip_prefix("test result: ") {
-        return summary(rest).map(TestEvent::Summary);
+        return summary(rest).map(|(counts, time)| TestEvent::Summary(counts, time));
     }
     if let Some(rest) = text.strip_prefix("test ")
         && let Some(event) = result(project, rest)
@@ -141,10 +143,15 @@ fn doc_test_place(name: &str) -> Option<(&str, usize)> {
 }
 
 /// `ok. 2 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s`.
-fn summary(rest: &str) -> Option<TestCounts> {
+fn summary(rest: &str) -> Option<(TestCounts, Option<Duration>)> {
     let (_, parts) = rest.split_once(". ")?;
     let mut counts = TestCounts::default();
+    let mut time = None;
     for part in parts.split("; ") {
+        if let Some(seconds) = part.strip_prefix("finished in ") {
+            let seconds = seconds.strip_suffix('s').and_then(|text| text.parse().ok());
+            time = seconds.and_then(|seconds| Duration::try_from_secs_f64(seconds).ok());
+        }
         let Some((Ok(number), word)) = part
             .split_once(' ')
             .map(|(number, word)| (number.parse(), word))
@@ -158,7 +165,7 @@ fn summary(rest: &str) -> Option<TestCounts> {
             _ => {}
         }
     }
-    Some(counts)
+    Some((counts, time))
 }
 
 /// `NAME' (ID) panicked at FILE:LINE:COLUMN:`, and the older
@@ -266,27 +273,32 @@ mod tests {
                 target: target.into(),
             })
         };
-        for (line, name, scope, executable) in [
+        for (line, (name, detail), scope, executable) in [
             (
                 "     Running unittests src/lib.rs (target/debug/deps/my_app-dc9f059eeb8b14b8)",
-                "unittests src/lib.rs (my_app)",
+                ("my_app", "src/lib.rs"),
                 scoped("my-app", "lib:my_app"),
                 Some("target/debug/deps/my_app-dc9f059eeb8b14b8"),
             ),
             (
                 "     Running tests/smoke.rs (target/debug/deps/smoke-bacde9195f4e3d3c)",
-                "tests/smoke.rs (smoke)",
+                ("smoke", "tests/smoke.rs"),
                 // Both packages have this target, so the header alone names neither.
                 None,
                 Some("target/debug/deps/smoke-bacde9195f4e3d3c"),
             ),
             (
                 "     Running unittests src/main.rs (target/debug/deps/gone-1234)",
-                "unittests src/main.rs (gone)",
+                ("gone", "src/main.rs"),
                 None,
                 Some("target/debug/deps/gone-1234"),
             ),
-            ("   Doc-tests my_app", "doc tests (my_app)", None, None),
+            (
+                "   Doc-tests my_app",
+                ("my_app", "documentation"),
+                None,
+                None,
+            ),
         ] {
             // Test runs merge standard error into standard output.
             for stream in [Stream::Stdout, Stream::Stderr] {
@@ -300,6 +312,7 @@ mod tests {
                     event(&project, &line),
                     Some(TestEvent::Suite {
                         name: name.into(),
+                        detail: detail.into(),
                         scope: scope.clone(),
                         executable: executable.map(|path| project.root.join(path)),
                     })
@@ -384,12 +397,15 @@ mod tests {
             ("thread 'main' panicked at somewhere", None),
             ("thread 'main' has overflowed its stack", None),
             (
-                "test result: FAILED. 1 passed; 1 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.00s",
-                Some(TestEvent::Summary(TestCounts {
-                    passed: 1,
-                    failed: 1,
-                    ignored: 2,
-                })),
+                "test result: FAILED. 1 passed; 1 failed; 2 ignored; 0 measured; 0 filtered out; finished in 1.25s",
+                Some(TestEvent::Summary(
+                    TestCounts {
+                        passed: 1,
+                        failed: 1,
+                        ignored: 2,
+                    },
+                    Some(Duration::from_millis(1_250)),
+                )),
             ),
             ("test result: odd", None),
             ("Hello, RetroWork!", None),

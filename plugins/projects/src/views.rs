@@ -436,41 +436,51 @@ impl ViewProvider for OutputView {
             && let Some((header, log)) = session.verification.shown_output()
         {
             let hint = "Cargo recorded no output for this result.";
-            return output(session, log, header, hint);
+            return ViewContent::Text(output(session, log, header, hint));
         }
-        let header = if let Some(running) = &session.task {
-            let text = format!("{} {}: running", running.action.title, running.target);
-            TextLine::new(text, Tone::Info)
-        } else if let Some(last) = &session.last {
-            last.clone()
-        } else {
-            TextLine::new("No task has run yet.", Tone::Muted)
-        };
-        let hint = "Build, run or test a project to see its output here.";
-        output(session, session.output.clone(), header, hint)
+        ViewContent::Text(task_output(session))
     }
 
     fn handle(&self, event: ViewEvent, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
         if let ViewEvent::OpenPlace(path, point) = event {
-            retrowork_editor::open_source(cx.shell, &path, point);
-            cx.shell.request_focus(FocusTarget::DocumentEditor);
+            open_place(cx.shell, &path, point);
         }
         Ok(())
     }
 }
 
+/// Opens a place that a tool named, to work there.
+pub(super) fn open_place(shell: &mut Shell, path: &Path, point: TextPoint) {
+    retrowork_editor::open_source(shell, path, point);
+    shell.request_focus(FocusTarget::DocumentEditor);
+}
+
+/// What the current or last task of `session` printed, below how it goes or went.
+pub(super) fn task_output(session: &Session) -> TextModel {
+    let header = if let Some(running) = &session.task {
+        let text = format!("{} {}: running", running.action.title, running.target);
+        TextLine::new(text, Tone::Info)
+    } else if let Some(last) = &session.last {
+        last.clone()
+    } else {
+        TextLine::new("No task has run yet.", Tone::Muted)
+    };
+    let hint = "Build, run or test a project to see its output here.";
+    output(session, session.output.clone(), header, hint)
+}
+
 /// What a tool printed for the project of `session`. Tools name files from the
 /// project's folder.
-fn output(session: &Session, log: TextLog, mut header: TextLine, empty_hint: &str) -> ViewContent {
+fn output(session: &Session, log: TextLog, mut header: TextLine, empty_hint: &str) -> TextModel {
     if log.dropped() > 0 {
         let note = format!(" ({} earlier lines not kept)", log.dropped());
         header.text.push_str(&note);
     }
-    ViewContent::Text(TextModel {
+    TextModel {
         lines: log,
         empty_hint: empty_hint.to_owned(),
         header: Some(header),
         folder: (session.current.as_ref()).map(|current| current.project.root.clone()),
         ..TextModel::default()
-    })
+    }
 }

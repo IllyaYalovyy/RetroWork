@@ -128,6 +128,7 @@ impl Module for Tests {
             tested_code: str::to_owned,
             test_files: |_| Default::default(),
             rule: |_, _| None,
+            test_place: |_, _, _| None,
         };
         projects.register_language(cx, "txt", language)?;
         cx.require_service::<ProjectRegistry>()?

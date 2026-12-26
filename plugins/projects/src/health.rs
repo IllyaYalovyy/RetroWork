@@ -264,6 +264,10 @@ impl ViewProvider for HealthView {
                 provider
                     .project_details(&session.configured.facts)
                     .into_iter()
+                    .chain(
+                        (session.tool_commands.iter())
+                            .map(|(tool, command)| format!("{tool} · {command}")),
+                    )
                     .enumerate()
                     .map(|(index, detail)| {
                         TreeNode::leaf(

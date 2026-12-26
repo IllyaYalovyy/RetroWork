@@ -57,6 +57,7 @@ const KNOWN: Language = Language {
     tested_code: tested_code::tested_code,
     test_files: modules::reader::test_files,
     rule: rule::from_example,
+    test_place: test_code::test_place,
 };
 const EXTENSIONS: &[&str] = &["rs"];
 const CLOSING_PAIRS: &[ClosingPair] = &[

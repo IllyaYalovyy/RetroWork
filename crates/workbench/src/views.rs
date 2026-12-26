@@ -19,7 +19,8 @@ use gpui::{
 };
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, Module, ModuleId, ModuleManifest, NameKind,
-    NativeModel, NativeValue, Registry, RowKind, SessionState, Severity, ViewEvent, ViewTarget,
+    NativeModel, NativeValue, Registry, RowKind, RunState, SessionState, Severity, Tone, ViewEvent,
+    ViewTarget,
 };
 use serde_json::{Value, json};
 use std::{collections::HashMap, marker::PhantomData, rc::Rc};
@@ -39,6 +40,18 @@ pub fn row_icon(kind: RowKind) -> Icon {
             return Icon::new(name)
                 .size(px(14.))
                 .text_color(crate::theme::tone(severity.tone()));
+        }
+        RowKind::Run(state) => {
+            let (name, tone) = match state {
+                RunState::Running => (IconName::CircleDashed, Tone::Info),
+                RunState::Passed => (IconName::CircleCheck, Tone::Success),
+                RunState::Failed => (IconName::CircleX, Tone::Error),
+                RunState::Ignored => (IconName::CircleSlash, Tone::Muted),
+                RunState::Unfinished => (IconName::CircleQuestionMark, Tone::Warning),
+            };
+            return Icon::new(name)
+                .size(px(14.))
+                .text_color(crate::theme::tone(tone));
         }
         RowKind::Project { .. } => IconName::Briefcase,
         RowKind::Package => IconName::Package,
