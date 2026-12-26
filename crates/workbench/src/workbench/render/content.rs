@@ -380,15 +380,11 @@ impl Workbench {
             .into_any_element()
     }
 
-    pub(super) fn scroll(&mut self, prefix: &str) -> &mut ScrollState {
-        self.scrolls.entry(prefix.to_owned()).or_default()
-    }
-
     fn render_properties(&mut self, prefix: String, model: PropertyModel) -> AnyElement {
         if model.rows.is_empty() {
             return self.hint(&prefix, &model.empty_hint);
         }
-        let scroll = self.scroll(&prefix).handle.clone();
+        let scroll = self.scrolls.entry(prefix.clone()).or_default().clone();
         let rows = model.rows.into_iter().map(|(name, value)| {
             let slug: String = name
                 .chars()

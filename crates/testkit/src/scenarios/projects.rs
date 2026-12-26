@@ -61,20 +61,10 @@ pub fn project_node(node: &str) -> String {
     format!("view.projects.tree.node.p1/{node}")
 }
 
-/// Scrolls the Projects tree until the named row can receive pointer input.
+/// Scrolls the tree in the left dock until its row `id` can receive pointer
+/// input.
 pub fn reveal_project_item(ui: &mut Ui<'_>, id: &str) -> Outcome {
-    let dock = ui.visible("dock.left")?.bounds;
-    for _ in 0..12 {
-        let snapshot = ui.wait_for(id, |snapshot| snapshot.find(id).is_some())?;
-        let row = snapshot.find(id).expect("the row was found");
-        // The edge of a cut-off row can lie under the divider below the tree.
-        if (row.visible).is_some_and(|seen| seen.height >= row.bounds.height - 0.5) {
-            return Ok(());
-        }
-        let below = row.bounds.y + row.bounds.height > dock.y + dock.height;
-        ui.scroll_at(dock.center(), if below { 1 } else { -1 })?;
-    }
-    Err(format!("Could not scroll {id} into view"))
+    ui.scroll_to("dock.left", id)
 }
 
 /// Chooses `fixtures/<name>` in the system picker and waits for the project tree.

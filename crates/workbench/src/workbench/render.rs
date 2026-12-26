@@ -36,6 +36,7 @@ pub(super) use markdown::ShownMarkdown;
 pub(super) use status::ShownMessage;
 pub(super) use text::ShownText;
 pub(super) use toolbar::icon_named;
+pub(super) use tree::DrawnTree;
 
 /// How strongly a button is drawn whose command cannot run now.
 pub(super) const DISABLED: f32 = 0.4;

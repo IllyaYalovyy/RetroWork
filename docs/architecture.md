@@ -640,7 +640,9 @@ reads the same meaning from the node's `display_label`. The workbench draws
 every tree in one place (`workbench/render/tree.rs`) with one row height,
 colours that say the same everywhere, and buttons that show under the pointer.
 A row also shows how it can be used: `previews` tells that one click may show
-its document.
+its document. Only the rows in view are drawn, with GPUI's `list`. The rows
+that stay keep their place on the screen when others come and go, and a row
+that wraps counts as a low one until it was drawn.
 
 The tree reports `TreePreview` for a click on such a row, `TreeSelect` for a
 move with the keys, `TreeActivate` for a double-click and Enter, `TreeToggle`

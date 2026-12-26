@@ -34,9 +34,9 @@ pub fn browse_installed_modules(ui: &mut Ui<'_>) -> Outcome {
     expand_module_tree(ui)?;
     let nested = project_node(&format!("{LIB_MODULES}/mod/nested:1"));
     ui.allowing(RUST_ANALYZER_PATIENCE, |ui| {
-        expect_label(ui, &nested, "nested")
+        reveal_project_item(ui, &nested)
     })?;
-    reveal_project_item(ui, &nested)?;
+    expect_label(ui, &nested, "nested")?;
     if ui.visible(&nested)?.value.as_deref() == Some("collapsed") {
         ui.click(&nested)?;
     }

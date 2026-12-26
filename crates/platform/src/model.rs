@@ -418,6 +418,24 @@ impl TreeModel {
         walk(&self.roots, 0, &mut out);
         out
     }
+
+    /// The same nodes and depths as [`Self::visible`], taken out of the model.
+    /// They come without the nodes below them.
+    pub fn into_visible(self) -> Vec<(usize, TreeNode)> {
+        fn walk(nodes: Vec<TreeNode>, depth: usize, out: &mut Vec<(usize, TreeNode)>) {
+            for mut node in nodes {
+                let below = std::mem::take(&mut node.children);
+                let expanded = node.expanded;
+                out.push((depth, node));
+                if expanded {
+                    walk(below, depth + 1, out);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(self.roots, 0, &mut out);
+        out
+    }
 }
 
 /// A column of a [`TableModel`].
@@ -1013,6 +1031,11 @@ mod tests {
             visible,
             [(0, "open"), (1, "a"), (1, "closed"), (0, "b"), (1, "c")]
         );
+        let taken = model.clone().into_visible();
+        let taken: Vec<_> = (taken.iter())
+            .map(|(depth, node)| (*depth, node.id.as_str()))
+            .collect();
+        assert_eq!(taken, visible);
     }
 
     #[test]

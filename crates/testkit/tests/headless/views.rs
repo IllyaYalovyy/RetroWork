@@ -5,13 +5,14 @@ use super::*;
 
 #[gpui::test]
 fn a_tree_stays_scrolled_when_other_docks_change(cx: &mut TestAppContext) {
-    const FIRST_ROW: &str = "view.logs.sources.node.group:services";
     let packages = sample_packages();
     let mut driver = Headless::launch(cx, demo_platform(packages.path(), None));
     let mut ui = Ui::new(&mut driver);
+    // The first row in view, and where it is.
     let top = |ui: &mut Ui<'_>| {
         let snapshot = ui.wait_for("the tree", |_| true).unwrap();
-        snapshot.find(FIRST_ROW).unwrap().bounds.y
+        let rows = snapshot.with_prefix("view.logs.sources.node.");
+        (rows[0].id.clone(), rows[0].bounds.y)
     };
     // A tall lower pane leaves the tree too little room for its rows.
     let lower = ui.visible("dock.left-lower").unwrap().bounds;
@@ -22,7 +23,7 @@ fn a_tree_stays_scrolled_when_other_docks_change(cx: &mut TestAppContext) {
     ui.scroll_at((upper.x + 60., upper.y + upper.height - 10.), 1)
         .unwrap();
     let scrolled = top(&mut ui);
-    assert!(scrolled < before - 5., "{before} then {scrolled}");
+    assert_ne!(scrolled, before);
     ui.press("ctrl-j").unwrap();
     ui.expect_absent("dock.bottom").unwrap();
     assert_eq!(top(&mut ui), scrolled);
@@ -161,14 +162,18 @@ fn a_tree_that_follows_the_caret_keeps_its_node_in_view(cx: &mut TestAppContext)
     let mut driver = Headless::launch(cx, open_test_source(platform, &path));
     let mut ui = Ui::new(&mut driver);
     let node = |row: usize| format!("view.test.tree.node.{row}");
-    // Whether the row is highlighted, and how much of it is in view.
+    // Whether the row is highlighted, and how much of it is in view. Rows out of
+    // view are not drawn.
     let seen = |ui: &mut Ui<'_>, row: usize| {
         let snapshot = ui.wait_for("the tree", |_| true).unwrap();
-        let node = snapshot.find(&node(row)).unwrap();
+        let Some(node) = snapshot.find(&node(row)) else {
+            return HIDDEN;
+        };
         let height = node.visible.map_or(0., |visible| visible.height);
         (node.selected, height / node.bounds.height)
     };
     const SHOWN: (bool, f32) = (true, 1.);
+    const HIDDEN: (bool, f32) = (false, 0.);
     let last = SYMBOLS - 1;
     ui.click("doc.source").unwrap();
     ui.press("ctrl-end").unwrap();
@@ -182,11 +187,11 @@ fn a_tree_that_follows_the_caret_keeps_its_node_in_view(cx: &mut TestAppContext)
     let list = ui.visible("dock.left-lower").unwrap().bounds;
     let look_elsewhere = |ui: &mut Ui<'_>| {
         ui.scroll_at(list.center(), 5).unwrap();
-        assert_eq!(seen(ui, 0), (true, 0.));
+        assert_eq!(seen(ui, 0), HIDDEN);
     };
     look_elsewhere(&mut ui);
     ui.press("ctrl-j").unwrap();
-    assert_eq!(seen(&mut ui, 0), (true, 0.));
+    assert_eq!(seen(&mut ui, 0), HIDDEN);
     ui.press("right").unwrap();
     assert_eq!(seen(&mut ui, 0), SHOWN);
     ui.press("left").unwrap();
@@ -203,7 +208,7 @@ fn a_tree_that_follows_the_caret_keeps_its_node_in_view(cx: &mut TestAppContext)
     ui.press("up").unwrap();
     ui.expect_text_contains("doc.position", "Ln 1, Col 1")
         .unwrap();
-    assert_eq!(seen(&mut ui, 0), (false, 0.));
+    assert_eq!(seen(&mut ui, 0), HIDDEN);
     ui.press("down").unwrap();
     ui.expect_text_contains("doc.position", "Ln 2, Col 1")
         .unwrap();
@@ -218,7 +223,9 @@ fn a_tree_that_follows_the_caret_keeps_its_node_in_view(cx: &mut TestAppContext)
     // A click on a cut-off row leaves it under the pointer.
     ui.scroll_at(list.center(), 10).unwrap();
     let snapshot = ui.wait_for("the tree", |_| true).unwrap();
-    let cut = (snapshot.with_prefix("view.test.tree.node.").into_iter())
+    let rows = snapshot.with_prefix("view.test.tree.node.");
+    assert!(rows.len() < SYMBOLS / 2, "{} rows", rows.len());
+    let cut = (rows.into_iter())
         .find(|node| {
             let height = node.visible.map_or(0., |visible| visible.height);
             height > 2. && height < node.bounds.height - 2.
@@ -228,6 +235,12 @@ fn a_tree_that_follows_the_caret_keeps_its_node_in_view(cx: &mut TestAppContext)
     ui.click(&cut.id).unwrap();
     ui.expect_selected(&cut.id, true).unwrap();
     assert_eq!(ui.visible(&cut.id).unwrap().bounds, cut.bounds);
+
+    // The keys reach rows that were never drawn.
+    ui.press("home").unwrap();
+    assert_eq!(seen(&mut ui, 0), SHOWN);
+    ui.press("end").unwrap();
+    assert_eq!(seen(&mut ui, last), SHOWN);
 }
 
 #[gpui::test]

@@ -229,6 +229,33 @@ impl<'a> Ui<'a> {
         Ok(snapshot.find(id).expect("condition checked it").clone())
     }
 
+    /// Turns the mouse wheel over the element `area` until the row `id` of the
+    /// list in it is in view as a whole. Lists draw only the rows in view, so
+    /// this looks through all of it from the top, and again while rows may
+    /// still arrive.
+    pub fn scroll_to(&mut self, area: &str, id: &str) -> Outcome {
+        const LOOK: Duration = Duration::from_millis(200);
+        const STEPS: i32 = 25;
+        let at = self.visible(area)?.bounds.center();
+        let what = format!("`{id}` to be in view");
+        let deadline = Instant::now() + self.patience();
+        let mut step = 0;
+        loop {
+            let found = self.wait_for_up_to(LOOK, &what, |snapshot| {
+                // The edge of a cut-off row can lie under a divider.
+                (snapshot.find(id)).is_some_and(|row| {
+                    (row.visible).is_some_and(|seen| seen.height >= row.bounds.height - 0.5)
+                })
+            });
+            match found {
+                Ok(_) => return Ok(()),
+                Err(error) if Instant::now() >= deadline => return Err(error),
+                Err(_) => self.scroll_at(at, if step == 0 { -STEPS } else { 1 })?,
+            }
+            step = (step + 1) % STEPS;
+        }
+    }
+
     /// The centre of the visible part of element `id` once layout has
     /// settled: two consecutive observations must agree.
     fn aim(&mut self, id: &str) -> Outcome<(f32, f32)> {

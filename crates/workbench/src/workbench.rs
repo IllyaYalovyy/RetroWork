@@ -118,29 +118,6 @@ fn open_test_workbench(
     (futures::FutureExt::now_or_never(opening).expect("the window opened")).unwrap()
 }
 
-/// Scroll position of one tree or property list.
-#[derive(Default)]
-struct ScrollState {
-    handle: ScrollHandle,
-    /// The last frame that drew the tree.
-    drawn: Option<u64>,
-    /// The selected node, if any, and what it followed in the last frame of a
-    /// tree that follows the editor.
-    followed: Option<(Option<String>, Followed)>,
-    /// The row of that node.
-    row: Option<usize>,
-    /// The node clicked last, until the editor moves.
-    clicked: Option<String>,
-}
-
-impl ScrollState {
-    /// Whether any of the row was in view in the last frame.
-    fn shows(&self, row: usize) -> bool {
-        let row = self.handle.bounds_for_item(row);
-        row.is_some_and(|row| (row + self.handle.offset()).intersects(&self.handle.bounds()))
-    }
-}
-
 /// Scroll position of one row of tabs and the tab last scrolled into view.
 #[derive(Default)]
 struct TabStrip {
@@ -211,9 +188,11 @@ pub struct Workbench {
     /// Scroll state of each virtualized list, by element id prefix, so that
     /// lists in different views and documents scroll independently.
     lists: HashMap<String, UniformListScrollHandle>,
-    /// Scroll position of each tree and property list, by element id prefix, so
-    /// that it lasts while the docks change or another tab is in front.
-    scrolls: HashMap<String, ScrollState>,
+    /// Scroll position of each property list, by element id prefix, so that it
+    /// lasts while the docks change or another tab is in front.
+    scrolls: HashMap<String, ScrollHandle>,
+    /// What each tree keeps, by element id prefix, for the same time.
+    trees: HashMap<String, render::DrawnTree>,
     /// The formatted text of each view, by element id prefix.
     markdown: HashMap<String, render::ShownMarkdown>,
     /// The lines of text of each view, by element id prefix, and the prefix of
@@ -256,8 +235,6 @@ pub struct Workbench {
     /// The open reviews, one for each editor group that has it as a tab.
     reviews: HashMap<review::ReviewKey, review::ReviewView>,
     native_focus: HashMap<String, FocusHandle>,
-    /// Where each tree keeps the keyboard, by element id prefix.
-    tree_focus: HashMap<String, FocusHandle>,
     /// Whether what the last input in a tree shows leaves the keyboard there.
     tree_keeps_keyboard: bool,
     edit_preview: Option<edit_preview::EditPreview>,
@@ -452,6 +429,7 @@ impl Workbench {
             frame: SharedFrame::default(),
             lists: HashMap::new(),
             scrolls: HashMap::new(),
+            trees: HashMap::new(),
             markdown: HashMap::new(),
             texts: HashMap::new(),
             focused_text: None,
@@ -475,7 +453,6 @@ impl Workbench {
             source_choices_scroll: None,
             reviews: HashMap::new(),
             native_focus: HashMap::new(),
-            tree_focus: HashMap::new(),
             tree_keeps_keyboard: false,
             edit_preview: None,
             theme_setting: workbench_theme_setting,
@@ -939,7 +916,8 @@ impl Workbench {
                 }
             }
             Some(FocusTarget::ViewTree(view)) => {
-                (self.tree_focus(&format!("view.{view}"), cx)).focus(window, cx);
+                let tree = self.drawn_tree(&format!("view.{view}"), cx);
+                tree.focus.clone().focus(window, cx);
             }
             Some(FocusTarget::ViewText(view)) => self.enter_text(view, window, cx),
             // A menu or a dialog that is not drawn yet looks like lost focus.

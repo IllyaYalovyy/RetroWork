@@ -136,6 +136,12 @@ pub fn configure_cargo_and_inspect_tests(ui: &mut Ui<'_>) -> Outcome {
     ui.expect_text(RUN_SELECTOR, "Selection: workspace")?;
     ui.checkpoint("configurations")?;
 
+    // The rows of a whole result need more room than the dock has at first.
+    let bottom = ui.visible("dock.bottom")?.bounds;
+    let (x, y) = docks::bottom_divider(&bottom);
+    ui.drag((x, y), (x, y - 150.))?;
+    ui.expect_extent("dock.bottom", true, bottom.height + 150.)?;
+
     ui.click(PROJECTS_TAB)?;
     ui.click(&project_node("unit:checks"))?;
     ui.expect_selected(&project_node("unit:checks"), true)?;
