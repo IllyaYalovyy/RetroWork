@@ -912,7 +912,7 @@ impl ViewProvider for LocationsView {
         };
         ViewContent::Tree(TreeModel {
             bar: (!roots.is_empty()).then(|| BarModel {
-                summary,
+                summary: Some(summary),
                 ..BarModel::default()
             }),
             roots,
@@ -1199,7 +1199,7 @@ mod tests {
         );
         let tree = asked.tree();
         assert_eq!(
-            tree.bar.unwrap().summary,
+            tree.bar.unwrap().summary.unwrap(),
             "4 references to `greet` in 2 files"
         );
         assert_eq!(
@@ -1297,7 +1297,8 @@ mod tests {
         let looks = [first, asked.file("main.rs")];
         assert_eq!(asked.files.looks(), looks, "the second was never read");
         assert_eq!(asked.rows(), ["1: fn main() { greet(); }"]);
-        assert_eq!(asked.tree().bar.unwrap().summary, "1 symbol in `greet`");
+        let summary = asked.tree().bar.unwrap().summary;
+        assert_eq!(summary.unwrap(), "1 symbol in `greet`");
     }
 
     #[test]

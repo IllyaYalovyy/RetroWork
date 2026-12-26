@@ -82,9 +82,15 @@ fn each_file_with_a_match_shows_it_in_the_same_tab(cx: &mut TestAppContext) {
     ui.expect_text("doc.source", "This file stays open.")
         .unwrap();
 
+    let field = "view.finder.search.field.files";
     ui.press("ctrl-shift-f").unwrap();
+    let place = ui.visible(field).unwrap();
     ui.type_text("needle").unwrap();
     ui.press("enter").unwrap();
+    ui.expect_text("view.finder.search.summary", "3 matches in 3 files")
+        .unwrap();
+    let moved = ui.visible(field).unwrap() != place;
+    assert!(!moved, "the summary leaves the fields where they are");
     for (index, name) in ["a.txt", "b.txt", "c.txt"].into_iter().enumerate() {
         if index > 0 {
             ui.press("down").unwrap();

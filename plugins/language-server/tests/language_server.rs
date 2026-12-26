@@ -2328,7 +2328,8 @@ fn locations(platform: &Platform) -> TreeModel {
 
 /// What the References view says above its rows.
 fn summary(platform: &Platform) -> String {
-    locations(platform).bar.unwrap_or_default().summary
+    let bar = locations(platform).bar.unwrap_or_default();
+    bar.summary.unwrap_or_default()
 }
 
 /// The lines that the References view lists, each after the rows above it.

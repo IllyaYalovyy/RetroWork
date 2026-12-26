@@ -75,7 +75,7 @@ fn lines(platform: &Platform) -> Vec<String> {
 
 fn summary(platform: &Platform) -> String {
     let (list, bar) = search(platform);
-    let shown = [bar.summary, list.empty_hint];
+    let shown = [bar.summary.unwrap_or_default(), list.empty_hint];
     let shown = shown.into_iter().find(|text| !text.is_empty());
     shown.unwrap_or_default()
 }

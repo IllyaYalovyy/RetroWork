@@ -694,7 +694,7 @@ impl ViewProvider for Pane {
             bar: Some(BarModel {
                 fields,
                 actions: more.into_iter().collect(),
-                summary: state.summary(),
+                summary: Some(state.summary()),
                 problem: state.problem.clone(),
                 busy: state.reading.is_some(),
             }),
@@ -880,7 +880,7 @@ mod tests {
         let detail = tree.roots[0].detail.as_deref().unwrap();
         assert!(detail.starts_with("main · RetroWork · "), "{detail}");
         assert_eq!(tree.selected.as_ref(), Some(&tree.roots[0].id));
-        assert_eq!(tree.bar.unwrap().summary, "3 commits");
+        assert_eq!(tree.bar.unwrap().summary.unwrap(), "3 commits");
         let focus = fixture.platform.shell_mut().take_focus_request();
         let list = FocusTarget::ViewTree(ViewId::literal(VIEW));
         assert_eq!(focus, Some(list));

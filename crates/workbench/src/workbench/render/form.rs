@@ -120,18 +120,29 @@ impl Workbench {
             div()
                 .relative()
                 .flex_1()
-                .min_w(px(BAR_TEXT_WIDTH))
+                .min_w_0()
                 .truncate()
                 .px_1()
                 .text_color(color)
                 .child(text)
                 .child(probe.element(&self.frame))
         };
-        let summary = match bar.problem {
-            Some(problem) => Some(line("problem", problem, tone(Tone::Error))),
-            None if bar.summary.is_empty() => None,
-            None => Some(line("summary", bar.summary, text_muted())),
+        let told = match (bar.problem, bar.summary) {
+            (Some(problem), _) => Some(line("problem", problem, tone(Tone::Error))),
+            (None, Some(summary)) if summary.is_empty() => Some(div()),
+            (None, summary) => summary.map(|summary| line("summary", summary, text_muted())),
         };
+        // The fields stay where they are while a button or a text comes or goes.
+        let rest = (told.is_some() || !buttons.is_empty()).then(|| {
+            div()
+                .flex_1()
+                .min_w(px(BAR_TEXT_WIDTH))
+                .flex()
+                .items_center()
+                .gap_1()
+                .children(buttons)
+                .children(told)
+        });
         div()
             .flex_none()
             .flex()
@@ -144,8 +155,7 @@ impl Workbench {
             .border_b_1()
             .border_color(border_light())
             .children(fields)
-            .children(buttons)
-            .children(summary)
+            .children(rest)
     }
 
     /// A field of a bar: a text has its name in it as long as it is empty, and a

@@ -823,11 +823,11 @@ impl ViewProvider for Search {
             bar: Some(BarModel {
                 fields,
                 actions,
-                summary: if roots.is_empty() && !is_replaced {
+                summary: Some(if roots.is_empty() && !is_replaced {
                     String::new()
                 } else {
                     summary
-                },
+                }),
                 problem: state.problem.clone(),
                 busy: is_silent == Some(true),
             }),

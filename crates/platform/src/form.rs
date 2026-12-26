@@ -40,8 +40,9 @@ pub struct BarModel {
     ///
     /// [`ViewEvent::InputAction`]: crate::ViewEvent::InputAction
     pub actions: Vec<InputAction>,
-    /// What the list shows, such as how many rows there are.
-    pub summary: String,
+    /// What the list shows, such as how many rows there are. An empty text keeps
+    /// its place, so that the fields do not move when there is something to tell.
+    pub summary: Option<String>,
     /// Why the values make no sense, in place of the summary. The list then has
     /// the rows of the last ones that did.
     pub problem: Option<String>,
