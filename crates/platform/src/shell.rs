@@ -2,7 +2,7 @@
 //! active views, status text, output and the event trace.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet, VecDeque},
     path::{Path, PathBuf},
     rc::Rc,
@@ -435,7 +435,10 @@ impl Trace {
 /// The Output panel's content. Shared between the shell (writers) and the
 /// Output view (reader).
 #[derive(Default)]
-pub struct OutputLog(RefCell<TextLog>);
+pub struct OutputLog {
+    lines: RefCell<TextLog>,
+    unseen: Cell<usize>,
+}
 
 impl OutputLog {
     /// Adds a line, or several when the text has line breaks.
@@ -443,19 +446,32 @@ impl OutputLog {
         self.extend([TextLine::new(text, tone)]);
     }
 
-    /// Adds lines at the end.
+    /// Adds lines at the end, which belong together.
     pub fn extend(&self, lines: impl IntoIterator<Item = TextLine>) {
-        self.0.borrow_mut().extend(lines);
+        let mut failed = false;
+        let lines = (lines.into_iter()).inspect(|line| failed |= line.tone == Tone::Error);
+        self.lines.borrow_mut().extend(lines);
+        self.unseen.set(self.unseen.get() + usize::from(failed));
     }
 
     /// Removes every line.
     pub fn clear(&self) {
-        self.0.borrow_mut().clear();
+        self.lines.borrow_mut().clear();
+        self.mark_seen();
     }
 
     /// The current lines. Later changes do not affect them.
     pub fn lines(&self) -> TextLog {
-        self.0.borrow().clone()
+        self.lines.borrow().clone()
+    }
+
+    /// How many errors came since the user last had the lines on screen.
+    pub fn unseen_errors(&self) -> usize {
+        self.unseen.get()
+    }
+
+    pub(crate) fn mark_seen(&self) {
+        self.unseen.set(0);
     }
 }
 

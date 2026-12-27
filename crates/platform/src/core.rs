@@ -8,16 +8,17 @@ use serde_json::json;
 use crate::{
     activation::ActivationContext,
     command::{Choice, CommandContext, CommandDefinition, CommandError},
-    contribution::{MenuContext, ViewLocation, ViewSpec},
+    contribution::{MenuContext, StatusAction, StatusLabel, ViewLocation, ViewSpec},
     groups::{EditorGroup, SplitAxis},
     id::{CommandId, MenuId, ViewId},
-    model::{TextModel, Tone, ViewContent, ViewProvider},
+    model::{Severity, TextModel, Tone, ViewContent, ViewProvider},
     module::{
         ActivationError, Module, ModuleDirectory, ModuleManifest, ModuleState, PLATFORM_API_VERSION,
     },
     review::ReviewCommand,
     settings::{Setting, SettingDefinition},
     shell::{FocusTarget, OutputLog, Shell},
+    words::counted,
 };
 
 /// Id of the core module. Its commands may be referenced by any module
@@ -389,6 +390,20 @@ impl Module for CoreModule {
             104,
         )?;
         cx.key_binding("ctrl-4", CommandId::literal(COMMAND_SHOW_OUTPUT), None)?;
+        // Much of what fails in the background is reported nowhere else.
+        let show = StatusAction::Command(CommandId::literal(COMMAND_SHOW_OUTPUT));
+        cx.status_indicator("status.errors", 50, Some(show), |shell| {
+            let count = shell.output().unseen_errors();
+            if count == 0 {
+                return None;
+            }
+            let lines = shell.output().lines();
+            let last = lines.iter().rev().find(|line| line.tone == Tone::Error)?;
+            let mut label = StatusLabel::new(format!("{} in Output", counted(count, "error")));
+            label.detail = Some(format!("{}\nClick to show Output.", last.text));
+            label.severity = Some(Severity::Error);
+            Some(label)
+        });
 
         cx.register_command(
             CommandDefinition::new(

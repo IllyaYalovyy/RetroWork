@@ -100,8 +100,10 @@ fn restart_failed_server(ui: &mut Ui<'_>, folder: &Path) -> Outcome {
         ],
     )?;
     ui.expect_text(ROW, &row("1"))?;
-    ui.click("dock.bottom.tab.output")?;
+    ui.expect_text_contains("status.errors", "in Output")?;
+    ui.click("status.errors")?;
     ui.expect_output_contains("Use Tools > Restart Language Servers to start it again.")?;
+    ui.expect_absent("status.errors")?;
     ui.checkpoint("server-restarted")
 }
 

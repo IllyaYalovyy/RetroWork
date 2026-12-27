@@ -249,7 +249,7 @@ the headless driver advances its clock by the tooltip delay. Ids:
 | `doc.filter`, `doc.summary`, `doc.row.<n>` | active document's filter field, summary, rows |
 | `doc.empty`, `view.<view>.empty` | placeholder text |
 | `status.message` | status bar message with paths shortened to their last part; absent once its time is over |
-| `status.<item>`, `….severity`, `….progress`, `….spinner` | status label (`workspace`, `git`, `problems`, `problem`, `cargo`, `analysis`) with what it says in words, also when the bar draws icons; `error` or `warning` icon, bar with its percentage, spinner |
+| `status.<item>`, `….severity`, `….progress`, `….spinner` | status label (`workspace`, `git`, `problems`, `problem`, `cargo`, `analysis`, `errors`) with what it says in words, also when the bar draws icons; `error` or `warning` icon, bar with its percentage, spinner |
 | `status.modules` | how many modules could not be loaded; absent when all were |
 | `status.position`, `status.indentation`, `status.language`, `status.read-only` | caret and selection, indentation and language of the text the user works on; present for a text that cannot be edited |
 | `doc.position`, `doc.save-state` | place, language and indentation, and full save state of an editor; recorded for tests, not drawn |

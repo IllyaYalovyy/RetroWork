@@ -18,7 +18,7 @@ use crate::{
     activation::ActivationContext,
     command::{CommandContext, CommandError, CommandSpec},
     contribution::{Contributions, ViewLocation},
-    core::CoreModule,
+    core::{CoreModule, VIEW_OUTPUT},
     document_file::DocumentFile,
     groups::{EditorGroup, GroupId, SplitAxis},
     id::{CommandId, DocumentKind, ViewId},
@@ -1413,6 +1413,9 @@ impl Platform {
         self.close_failed_restores();
         self.shell.finish_closing();
         self.shell.keep_edited_preview();
+        if self.shell.is_view_shown(VIEW_OUTPUT) {
+            self.shell.output().mark_seen();
+        }
         if !self.shutting_down.get() {
             for (profile, command) in self.shell.work_profiles() {
                 let goes_on = self.command_disabled_reason(&command, None).is_none();

@@ -588,6 +588,8 @@ fn command_failure_is_visible_and_does_not_leak_into_the_next_action() {
     let message = "Command `m.fail` failed: disk on fire";
     assert_eq!(platform.shell().status(), message);
     assert_eq!(output(&platform), [message]);
+    // Output is in front, so the user has seen it.
+    assert_eq!(platform.shell().output().unseen_errors(), 0);
     assert_eq!(
         trace_kinds(&platform, before),
         [format!("command.failed {message}")]
@@ -596,6 +598,23 @@ fn command_failure_is_visible_and_does_not_leak_into_the_next_action() {
     platform.execute(&command("m.ok"), None).unwrap();
     assert_eq!(platform.shell().status(), "fine");
     assert_eq!(output(&platform), [message], "`m.mark` must not have run");
+
+    // The status bar counts what failed since the user last saw Output.
+    let unseen = |platform: &Platform| {
+        let mut labels = platform.contributions().status_entries(platform.shell());
+        let label = labels.find(|(id, ..)| *id == Some("status.errors"));
+        label.map(|(_, label, _)| (label.text, label.detail.unwrap()))
+    };
+    let bottom = ViewLocation::Bottom;
+    platform.shell_mut().set_dock_visible(bottom, false);
+    platform.execute(&command("m.fail"), None).unwrap_err();
+    platform.execute(&command("m.mark"), None).unwrap();
+    let detail = format!("{message}\nClick to show Output.");
+    let expected = ("1 error in Output".to_owned(), detail);
+    assert_eq!(unseen(&platform), Some(expected));
+    let show = CommandId::literal(retrowork_platform::core::COMMAND_SHOW_OUTPUT);
+    platform.execute(&show, None).unwrap();
+    assert_eq!(unseen(&platform), None);
 
     assert_eq!(
         platform.execute(&command("m.loop"), None),
