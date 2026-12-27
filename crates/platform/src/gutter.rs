@@ -21,6 +21,12 @@ pub const MAX_GUTTER_SNAPSHOT_MARKS: usize = 100_000;
 const MAX_KIND_BYTES: usize = 64;
 const MAX_DESCRIPTION_BYTES: usize = 256;
 const MAX_DIFF_LINES: usize = 32_768;
+/// Longest time to look for the lines that stayed the same in a long text.
+const DIFF_TIME: Duration = Duration::from_millis(4);
+/// Pairs of an old and a new line up to which the comparison is short in any
+/// case. Without a time limit its result does not depend on how busy the
+/// computer is.
+const SHORT_DIFF: usize = 1 << 18;
 const MAX_EDIT_GROUPS: usize = 1000;
 const MAX_GROUP_CHANGES: usize = 1000;
 const MAX_SAVED_POSITIONS: usize = MAX_EDIT_GROUPS * MAX_GUTTER_MARKS;
@@ -1444,11 +1450,12 @@ fn line_diff(
             .map(line_text)
             .collect::<Vec<_>>()
     };
+    let is_long = old_lines.len() * new_lines.len() > SHORT_DIFF;
     similar::capture_diff_slices_deadline(
         Algorithm::Myers,
         &lines(old, old_lines),
         &lines(new, new_lines),
-        Some(Instant::now() + Duration::from_millis(4)),
+        is_long.then(|| Instant::now() + DIFF_TIME),
     )
 }
 
