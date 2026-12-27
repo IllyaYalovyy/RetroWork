@@ -753,7 +753,9 @@ to closed files, but the marks of such a file are right when it is opened.
   descendants in bounded batches. The active build configuration applies. The
   commands show a disabled reason while analysis is unavailable or no
   supported item contains the caret. A program shows its output in Build
-  Output and leaves the previous test run available for reruns.
+  Output and leaves the previous test run available for reruns. The icon beside a
+  test in the editor runs or debugs it, and shows whether it passed when it ran last
+  since the project was opened.
 - Rerun Last (Ctrl+F6) previews the original project, scope, configuration
   and any test names explicitly selected in Test Results. It repeats the last
   started Run or Test after confirmation, even from a

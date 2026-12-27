@@ -254,6 +254,32 @@ struct HeldEnd {
     names: bool,
 }
 
+/// How the tests of a project ended when they ran last, whatever the last run
+/// was.
+#[derive(Default)]
+struct Outcomes {
+    targets: Vec<(Scope, HashMap<String, TestOutcome>)>,
+    /// Grows with each test that ends.
+    revision: u64,
+}
+
+impl Outcomes {
+    fn remember(&mut self, target: &Scope, name: String, outcome: TestOutcome) {
+        let known = self.targets.iter().position(|(scope, _)| scope == target);
+        let index = known.unwrap_or_else(|| {
+            self.targets.push((target.clone(), HashMap::new()));
+            self.targets.len() - 1
+        });
+        self.targets[index].1.insert(name, outcome);
+        self.revision += 1;
+    }
+
+    fn get(&self, target: &Scope, name: &str) -> Option<TestOutcome> {
+        let (_, tests) = self.targets.iter().find(|(scope, _)| scope == target)?;
+        tests.get(name).copied()
+    }
+}
+
 /// The last test run of one project: what ran and every result its output
 /// reported. Lines and tests beyond the limits are counted, not kept.
 pub(crate) struct TestRun {
@@ -265,6 +291,8 @@ pub(crate) struct TestRun {
     title: String,
     error: Option<String>,
     suites: Vec<Suite>,
+    /// How each test ended, also in earlier runs.
+    outcomes: Outcomes,
     /// Executable paths reported by this run. Conflicting targets are unresolved.
     executables: BTreeMap<PathBuf, Option<Scope>>,
     /// Tests kept in all suites, at most [`MAX_TESTS`].
@@ -297,6 +325,7 @@ impl TestRun {
             title,
             error: None,
             suites: Vec::new(),
+            outcomes: Outcomes::default(),
             executables: BTreeMap::new(),
             kept: 0,
             capturing: None,
@@ -309,6 +338,11 @@ impl TestRun {
             opened: BTreeMap::new(),
             is_searched: false,
         }
+    }
+
+    /// Takes over how the tests ended that this run may not have.
+    pub(crate) fn follow(&mut self, earlier: Option<Self>) {
+        self.outcomes = earlier.map(|run| run.outcomes).unwrap_or_default();
     }
 
     fn suite(&mut self) -> &mut Suite {
@@ -532,6 +566,9 @@ impl TestRun {
                     let case = self.case(index);
                     case.state = TestState::Done(outcome);
                     case.location = case.location.take().or(location);
+                    if let Some(target) = &self.suites[index.0].debug_scope {
+                        self.outcomes.remember(target, name, outcome);
+                    }
                 }
             }
             // A heading before the captured output, or after its list.
@@ -959,6 +996,22 @@ fn parse_node(node: &str) -> Option<NodePath> {
 }
 
 impl ProjectWorkspace {
+    /// How the test `name` of a target ended when it ran last since the project at
+    /// `root` was opened.
+    pub fn test_outcome(&self, root: &Path, target: &Scope, name: &str) -> Option<TestOutcome> {
+        let state = self.state.borrow();
+        let run = state.session_for_root(root)?.tests.as_ref()?;
+        run.outcomes.get(target, name)
+    }
+
+    /// Changes when [`Self::test_outcome`] may tell something else.
+    pub fn test_outcomes_revision(&self) -> u64 {
+        let state = self.state.borrow();
+        let sessions = std::iter::once(&state.active).chain(state.others.values());
+        let runs = sessions.filter_map(|session| session.tests.as_ref());
+        runs.map(|run| run.outcomes.revision).sum()
+    }
+
     /// Opens the place where the test that `node` stands for failed, or else the
     /// test itself.
     fn open_test(&self, node: &str, shell: &mut Shell) {

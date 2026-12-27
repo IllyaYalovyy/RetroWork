@@ -25,7 +25,7 @@ use retrowork_language_server::{
 use retrowork_platform::workspace_edit::PreviewDecision;
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandError, CommandId, DocumentId, DocumentKind,
-    FieldInput, Module, ModuleManifest, PathRequest, Platform, RowKind, Severity,
+    FieldInput, GutterShape, Module, ModuleManifest, PathRequest, Platform, RowKind, Severity,
     SourceChoiceEvent, TextPoint, Tone, ViewContent, ViewEvent, ViewId, ViewTarget,
     document_session::{DocumentSession, SourceEvent},
     nodes_to,
@@ -4159,6 +4159,19 @@ mod other {
         results[2..],
         ["tests::fails [failed]", "tests::passes [passed]"]
     );
+    // Beside each test in the source is how it ended.
+    let marks = || -> Vec<(usize, GutterShape)> {
+        let marks = session.gutter_marks();
+        let tests = marks.iter().filter(|mark| mark.mark.kind == "rust-test");
+        tests
+            .map(|test| (test.mark.line, test.mark.shape))
+            .collect()
+    };
+    let expected = [(6, "circle-check"), (9, "circle-x"), (16, "play")];
+    let expected = expected.map(|(line, icon)| (line, GutterShape::Icon(icon)));
+    settle(&mut platform, "the marks tell how it ended", |_| {
+        marks() == expected
+    });
 }
 
 /// The rows of Test Results that can be seen, each with its state.

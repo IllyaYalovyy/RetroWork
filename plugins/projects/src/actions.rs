@@ -1235,7 +1235,9 @@ impl ProjectWorkspace {
             session.chosen_problem.start_again();
             if testing {
                 let title = format!("{} {target}", definition.title);
-                session.tests = Some(testing::TestRun::new(generation, title, launch.clone()));
+                let mut run = testing::TestRun::new(generation, title, launch.clone());
+                run.follow(session.tests.take());
+                session.tests = Some(run);
             }
         }
         let phase = if is_listing {

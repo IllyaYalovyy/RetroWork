@@ -3,6 +3,7 @@
 use std::{
     cell::RefCell,
     cmp::Reverse,
+    collections::BTreeMap,
     path::PathBuf,
     rc::Rc,
     time::{Duration, Instant},
@@ -15,7 +16,9 @@ use retrowork_platform::{
     DocumentId, DocumentObserver, GutterClick, GutterMark, GutterShape, MenuContext, MenuId, Shell,
     Tone,
 };
-use retrowork_projects::{ActionId, MENU_RUN, ProjectWorkspace, Scope, SourceRunnable, TargetKind};
+use retrowork_projects::{
+    ActionId, MENU_RUN, ProjectWorkspace, Scope, SourceRunnable, TargetKind, TestOutcome,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -43,7 +46,8 @@ struct Runnables {
     servers: Rc<LanguageServers>,
     projects: Rc<ProjectWorkspace>,
     probe: Rc<RefCell<Option<(Revision, Probe)>>>,
-    marked: RefCell<Option<Revision>>,
+    /// What the marks were made of: the text, and which test results.
+    marked: RefCell<Option<(Revision, u64)>>,
 }
 
 impl Runnables {
@@ -129,7 +133,8 @@ impl Runnables {
         })
     }
 
-    fn launch_for(&self, runnable: &Runnable) -> Result<Launch, String> {
+    /// The open project and the target that `runnable` belongs to.
+    fn target_of(&self, runnable: &Runnable) -> Result<(PathBuf, Scope), String> {
         let project = self
             .projects
             .project_for_package("cargo", &runnable.root)
@@ -153,15 +158,20 @@ impl Runnables {
             unit: unit.id.clone(),
             target: target.id.clone(),
         };
+        Ok((project.root.clone(), scope))
+    }
+
+    fn launch_for(&self, runnable: &Runnable) -> Result<Launch, String> {
+        let (root, scope) = self.target_of(runnable)?;
         self.projects
-            .source_action_available(&project.root, &runnable.action, &scope)?;
+            .source_action_available(&root, &runnable.action, &scope)?;
         Ok(Launch {
             source: if runnable.module {
                 SourceRunnable::TestModule(runnable.label.clone())
             } else {
                 SourceRunnable::Item(runnable.label.clone())
             },
-            root: project.root.clone(),
+            root,
             scope,
             action: runnable.action.clone(),
             arguments: runnable.arguments.clone(),
@@ -203,48 +213,62 @@ impl DocumentObserver for Runnables {
     fn update_documents(&self, cx: &mut CommandContext<'_>) {
         let current = self.revision(cx.shell).ok();
         self.refresh(cx.shell, current.as_ref());
+        // The marks stay beside their lines until there are new ones, also while
+        // the analysis starts anew.
+        let Some(revision) = current else { return };
+        let results = self.projects.test_outcomes_revision();
         let mut marked = self.marked.borrow_mut();
-        if *marked == current {
+        if (marked.as_ref()).is_some_and(|(shown, of)| *shown == revision && *of == results) {
             return;
         }
-        if let Some(previous) = marked.take() {
-            let _ = cx.set_gutter_snapshot(previous.document, previous.text, Vec::new());
-        }
-        let Some(revision) = current else { return };
         let Some((uri, _)) = self.servers.document_position(cx.shell, revision.document) else {
             return;
         };
         if let Ok(marks) = self.with_runnables(&revision, |runnables| {
-            let mut lines: Vec<_> = runnables
-                .iter()
-                .filter_map(|runnable| runnable.declaration_line(&uri))
-                .collect();
-            lines.sort_unstable();
-            lines.dedup();
-            Ok(lines
-                .into_iter()
-                .map(|line| {
-                    (
-                        GutterMark {
-                            line,
-                            kind: TEST_MARK.into(),
-                            description: "Run or debug Rust test".into(),
-                            shape: GutterShape::Icon("play"),
-                        },
-                        Tone::Success,
-                    )
-                })
-                .collect())
+            // A macro can make several tests in one line. A failure among them counts.
+            let mut lines = BTreeMap::new();
+            for test in runnables {
+                let Some(line) = test.declaration_line(&uri) else {
+                    continue;
+                };
+                let known = lines.entry(line).or_insert(None);
+                if *known != Some(TestOutcome::Failed) {
+                    *known = self.last_outcome(test).or(*known);
+                }
+            }
+            let marks = lines.into_iter();
+            Ok(marks.map(|(line, last)| mark(line, last)).collect())
         }) && cx
             .set_gutter_snapshot(revision.document, revision.text, marks)
             .is_ok()
         {
-            *marked = Some(revision);
+            *marked = Some((revision, results));
         }
     }
 }
 
+/// The mark of a test in `line` that ended with `last` when it ran last.
+fn mark(line: usize, last: Option<TestOutcome>) -> (GutterMark, Tone) {
+    let (icon, tone, result) = match last {
+        Some(TestOutcome::Passed) => ("circle-check", Tone::Success, "Passed. "),
+        Some(TestOutcome::Failed) => ("circle-x", Tone::Error, "Failed. "),
+        Some(TestOutcome::Ignored) | None => ("play", Tone::Success, ""),
+    };
+    let mark = GutterMark {
+        line,
+        kind: TEST_MARK.into(),
+        description: format!("{result}Run or debug Rust test"),
+        shape: GutterShape::Icon(icon),
+    };
+    (mark, tone)
+}
+
 impl Runnables {
+    fn last_outcome(&self, test: &Runnable) -> Option<TestOutcome> {
+        let (root, target) = self.target_of(test).ok()?;
+        self.projects.test_outcome(&root, &target, &test.label)
+    }
+
     fn refresh(&self, shell: &Shell, current: Option<&Revision>) {
         let mut cache = self.probe.borrow_mut();
         if cache.as_ref().is_some_and(|(key, _)| Some(key) != current) {
