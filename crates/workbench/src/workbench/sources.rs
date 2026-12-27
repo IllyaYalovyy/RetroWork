@@ -602,6 +602,7 @@ impl Workbench {
                     &self.frame,
                     cx.weak_entity(),
                     clickable,
+                    self.menu.is_none(),
                 ))
             }
             _ => {

@@ -182,6 +182,7 @@ impl SourceGutter {
     /// What stands over the gutter: the signs, the buttons and the texts about
     /// the marks. With `clickable`, a press beside a line is reported to the
     /// plugins, and one with the right button opens the menu of the line's mark.
+    /// Without `explained` the marks have no tooltips, which would cover a menu.
     pub(super) fn controls(
         &self,
         view: DocumentView,
@@ -189,6 +190,7 @@ impl SourceGutter {
         frame: &SharedFrame,
         workbench: WeakEntity<Workbench>,
         clickable: bool,
+        explained: bool,
     ) -> AnyElement {
         let input = input.clone();
         let (pressed, target) = (input.clone(), workbench.clone());
@@ -273,7 +275,7 @@ impl SourceGutter {
                         control.prepaint_as_root(bounds.origin, space, window, cx);
                         controls.push(control);
                     };
-                    if !others.is_empty() {
+                    if explained && !others.is_empty() {
                         let texts: Vec<_> =
                             others.iter().map(|item| &*item.mark.description).collect();
                         let whole = Bounds::new(at, size(gutter, height));
@@ -299,6 +301,7 @@ impl SourceGutter {
                             id,
                             bounds,
                             workbench,
+                            explained,
                         ))
                     };
                     let is_bar = |shape| matches!(shape, GutterShape::Bar | GutterShape::Gap);
@@ -478,7 +481,8 @@ fn mark_icon(mark: &PlacedGutterMark, cx: &App) -> Option<Icon> {
     Some(icon.text_color(mark_color(mark.tone, cx)))
 }
 
-/// Lies over a mark and carries out its `action` on a click.
+/// Lies over a mark and carries out its `action` on a click. A tooltip says so
+/// when it is `explained`.
 fn mark_button(
     mark: &PlacedGutterMark,
     action: MarkAction,
@@ -486,6 +490,7 @@ fn mark_button(
     id: String,
     bounds: Bounds<Pixels>,
     workbench: WeakEntity<Workbench>,
+    explained: bool,
 ) -> Stateful<Div> {
     let mut about = mark.mark.description.clone();
     if let Some((_, title)) = &action.only {
@@ -497,7 +502,9 @@ fn mark_button(
             click.document, click.revision
         )))
         .size_full()
-        .tooltip(move |window, cx| Tooltip::new(about.clone()).build(window, cx))
+        .when(explained, |button| {
+            button.tooltip(move |window, cx| Tooltip::new(about.clone()).build(window, cx))
+        })
         .block_mouse_except_scroll()
         .cursor(CursorStyle::PointingHand)
         .on_click(move |_, window, cx| {
