@@ -1166,7 +1166,8 @@ To format before **Save** and **Save All**, set `format-on-save = true` under
 leaves the save snapshot unchanged and reports the reason. Later typing
 stays unsaved. Save As writes the current text to the chosen destination.
 Build, Run and Test save the exact revisions you approved.
-If rust-analyzer returns a null reply, RetroWork reports that formatting
+Rustfmt formats only what it can parse, so a syntax error stops it. RetroWork
+names the first one that the analysis found, or else reports that formatting
 could not be confirmed. **Tools > Show Language Server Log** shows any
 separate diagnostics from the formatter process.
 

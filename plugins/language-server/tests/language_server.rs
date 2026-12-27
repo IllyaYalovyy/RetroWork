@@ -727,6 +727,25 @@ fn rustfmt_null_replies_keep_concurrent_snapshots_and_late_stderr_separate() {
             .status()
             .contains("rustup component add rustfmt")
     );
+    // A syntax error that is known is the likely reason.
+    let details = DiagnosticDetails {
+        code: Some("syntax-error".into()),
+        ..Default::default()
+    };
+    let error = Diagnostic {
+        start: TextPoint::new(1, 7),
+        end: TextPoint::new(1, 7),
+        severity: Severity::Error,
+        message: "Syntax Error: expected SEMICOLON".into(),
+        source: "rust-analyzer".into(),
+        details: details.into(),
+    };
+    (session(&platform, second).unwrap()).set_diagnostics(vec![error]);
+    run_until(
+        &mut platform,
+        COMMAND_FORMAT_SELECTION,
+        "Format Selection: Syntax error in line 1: expected SEMICOLON",
+    );
 
     fs::write(
         project.directory.path().join("answers.json"),

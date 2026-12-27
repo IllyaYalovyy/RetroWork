@@ -228,7 +228,9 @@ impl Formatter {
                     })
                     .and_then(|value| {
                         if rust && value.is_null() {
-                            return Err(unconfirmed_rustfmt(method == RangeFormatting::METHOD));
+                            let selection = method == RangeFormatting::METHOD;
+                            return Err(syntax_error(&session)
+                                .unwrap_or_else(|| unconfirmed_rustfmt(selection)));
                         }
                         decode(value, path, &source, session.cursor(), encoding)
                     });
@@ -266,6 +268,19 @@ fn decode(
     let (after, point) =
         edits::edited(source, &file, encoding, &name, offset).map_err(|error| error.to_string())?;
     Ok(Some((after, point.unwrap_or(cursor))))
+}
+
+/// The first syntax error that the analysis found in the text. Rustfmt formats
+/// only what it can parse.
+fn syntax_error(session: &DocumentSession) -> Option<String> {
+    let problems = session.analysis_diagnostics();
+    let error = (problems.iter())
+        .find(|problem| problem.details.code.as_deref() == Some("syntax-error"))?;
+    let message = error.message.trim_start_matches("Syntax Error: ");
+    Some(format!(
+        "Syntax error in line {}: {message}",
+        error.start.line
+    ))
 }
 
 /// A null reply has no per-request diagnostic. The server log belongs to the process.
