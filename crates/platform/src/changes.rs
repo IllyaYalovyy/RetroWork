@@ -18,6 +18,7 @@
 //! a line break has an empty last line.
 
 mod conflicts;
+mod heads;
 mod moved;
 mod older;
 mod repeated;
@@ -32,6 +33,7 @@ use std::{
 use gix_imara_diff::{Algorithm, Diff, InternedInput, sources};
 
 pub use conflicts::{Conflict, Merged, Version, combine, compare_merged, conflicts, settle};
+pub use heads::{Head, heads};
 pub use moved::{ChangedText, Move, MovedLine, edited_words, moves};
 pub use older::without_older;
 pub use repeated::{Edit, edits};

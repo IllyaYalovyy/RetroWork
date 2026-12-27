@@ -102,8 +102,9 @@ to closed files, but the marks of such a file are right when it is opened.
   undo, save, highlighting, completion and navigation are those of the file.
   The changes follow each edit at once. The sides stay level, with room left
   beside added and removed lines, and one column shows both on request. The
-  changed words of a line are marked, unchanged lines are folded away and open
-  on request, and the marks beside the scrollbar show where changes are. An
+  changed words of a line are marked, and unchanged lines are folded away and open
+  on request. The row in their place names the function and the type around the next
+  change. The marks beside the scrollbar show where changes are. An
   edit that three or more changes repeat, such as a new name, is shown once
   with their number. The rows for the others tell what they do. Code that only
   went to another place, also in another file, has colours of its own and a link

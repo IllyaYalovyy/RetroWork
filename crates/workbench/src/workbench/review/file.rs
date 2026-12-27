@@ -1,15 +1,15 @@
 //! One file of a review: its changes, where its lines stand, and the read-only
 //! editor of its old text.
 
-use std::sync::Arc;
+use std::{cell::RefCell, sync::Arc};
 
 use gpui::component::input::{EditorState, TabSize};
 use retrowork_platform::{
     SourceStyle,
     changes::{
-        Block, CONTEXT_LINES, ChangeLayout, Conflict, Edit, HiddenSet, LineChange, MovedLine,
+        Block, CONTEXT_LINES, ChangeLayout, Conflict, Edit, Head, HiddenSet, LineChange, MovedLine,
         Sides, Staged, Whitespace, WordChanges, combine, compare_merged, edited_words,
-        editor_lines, edits, line_after, line_changes, staged, word_changes,
+        editor_lines, edits, heads, line_after, line_changes, staged, word_changes,
     },
     document_session::DocumentSession,
     review::{Boxes, FileChange, FileUses, MovedCode, MovedPart, ReviewFile, TriedChange},
@@ -138,6 +138,9 @@ pub(super) struct FileView {
     /// The old text, while it is painted between the lines of the working one.
     pub(super) painted: Option<Rc<OldSource>>,
     hidden: HiddenSet,
+    /// What the code after each run of hidden lines is in, by the working line after
+    /// the run. This is found when the run is drawn.
+    heads: RefCell<HashMap<usize, Rc<[SharedString]>>>,
     /// What is hidden again once the user leaves the uses.
     before_uses: Option<HiddenSet>,
     made: Option<Made>,
@@ -497,6 +500,7 @@ impl FileView {
         if !std::mem::take(&mut self.outdated) {
             return false;
         }
+        self.heads.take();
         let (old, new) = match self.panes {
             Panes::Old => ("", &*self.base),
             _ => (&*self.base, &*self.text),
@@ -668,6 +672,35 @@ impl FileView {
             .filter(|change| change.touches(lines))
             .map(|change| change.part(lines))
             .collect()
+    }
+
+    /// Tells what the code after hidden lines is in, from the type to the function,
+    /// as far as that starts above. The hidden lines end at `old` and `new`.
+    pub(super) fn heads_after(&self, old: usize, new: usize) -> Rc<[SharedString]> {
+        let mut known = self.heads.borrow_mut();
+        let found = known.entry(new).or_insert_with(|| {
+            let heads = self.find_heads(old, new).into_iter();
+            heads.map(|head| head.text.to_owned().into()).collect()
+        });
+        Rc::clone(found)
+    }
+
+    fn find_heads(&self, old: usize, new: usize) -> Vec<Head<'_>> {
+        let next = (self.layout.changes.iter()).find(|change| new <= change.new.start);
+        let used = (self.uses.iter().flat_map(|uses| &uses.lines)).find(|line| new <= **line);
+        let (text, line, above) = match (next, used) {
+            (Some(next), Some(used)) if *used < next.new.start => (&self.text, *used, new),
+            (Some(next), _) if next.new.is_empty() => (&self.base, next.old.start, old),
+            (Some(next), _) => (&self.text, next.new.start, new),
+            (None, Some(used)) => (&self.text, *used, new),
+            (None, None) => return Vec::new(),
+        };
+        let mut found = match self.file() {
+            Some(file) => heads(&file.file, text, line),
+            None => Vec::new(),
+        };
+        found.retain(|head| head.line < above);
+        found
     }
 
     /// Hides the far unchanged lines again, or shows them all.

@@ -122,6 +122,26 @@ fn repeats_hint(edit: Option<&Edit>, count: usize, lines: usize, cx: &App) -> (S
     (label, hint.into_any_element())
 }
 
+/// Names the code that a change is in. The innermost part is the last to be cut.
+fn place(heads: &[SharedString], cx: &App) -> Option<Div> {
+    let (last, outer) = heads.split_last()?;
+    let outer: String = outer.iter().map(|head| format!("{head} › ")).collect();
+    let mut outer = div().min_w_0().truncate().child(outer);
+    outer.style().flex_shrink = Some(1000.);
+    let last = div()
+        .min_w_0()
+        .truncate()
+        .text_color(text())
+        .child(last.clone());
+    let place = div()
+        .flex()
+        .min_w_0()
+        .font_family(cx.theme().mono_font_family.clone())
+        .child(outer)
+        .child(last);
+    Some(place)
+}
+
 /// Lines added and removed, in their colours.
 fn counts((added, removed): (usize, usize)) -> Div {
     div()
@@ -1308,6 +1328,8 @@ impl Workbench {
             } else {
                 repeats_hint(state.common_edit(changes), changes.len(), new.len(), cx)
             };
+            let heads = state.heads_after(old + lines, new.end);
+            let label = (heads.iter()).fold(label, |label, head| format!("{label} › {head}"));
             let all = show(old..old + lines);
             rows.push(
                 div()
@@ -1339,6 +1361,7 @@ impl Workbench {
                     .children(above)
                     .child(Icon::new(IconName::UnfoldVertical).size(px(12.)))
                     .child(words)
+                    .children(place(&heads, cx))
                     .children(below)
                     .child(Probe::new(id.clone(), Role::Button, label).element(&self.frame))
                     .into_any_element(),

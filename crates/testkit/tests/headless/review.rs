@@ -612,8 +612,8 @@ fn unchanged_callers_are_visited_and_edited_in_the_review(cx: &mut TestAppContex
     let lines = |used: &str| -> String {
         (1..=60)
             .map(|line| match line {
-                10 => "fn caller\n".to_owned(),
-                30 => format!("{used}\n"),
+                10 => "fn caller:\n".to_owned(),
+                30 => format!("    {used}\n"),
                 _ => format!("line {line}\n"),
             })
             .collect()
@@ -657,9 +657,12 @@ fn unchanged_callers_are_visited_and_edited_in_the_review(cx: &mut TestAppContex
         "caret at {caret}, use at {line}"
     );
 
-    // Between its lines and the line that names the caller nothing is shown.
+    // Between its lines and the line that names the caller nothing is shown. The row
+    // that stands for the lines there names the caller, too.
     ui.visible(&format!("{calls}.hidden.1")).unwrap();
-    ui.visible(&format!("{calls}.hidden.11")).unwrap();
+    let between = format!("{calls}.hidden.11");
+    ui.expect_text(&between, "16 unchanged lines › fn caller")
+        .unwrap();
 
     // It is one of the places that the keys for the changes go through.
     ui.press("ctrl-alt-k").unwrap();
