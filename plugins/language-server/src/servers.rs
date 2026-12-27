@@ -75,6 +75,10 @@ pub const MAX_DIAGNOSTICS: usize = 1000;
 
 /// Where users restart a server, for error messages.
 const RESTART_HINT: &str = "Use Tools > Restart Language Servers to start it again.";
+/// How often a server that stops by itself is started again within
+/// [`CRASH_WINDOW`]. After that it is up to the user.
+const MAX_CRASHES: usize = 3;
+const CRASH_WINDOW: Duration = Duration::from_secs(3 * 60);
 
 /// What a ready server advertises about the organize-imports source action.
 pub(crate) enum OrganizeImports {
@@ -321,6 +325,8 @@ struct Server {
     /// How the current process counts columns.
     encoding: Encoding,
     restarts: u32,
+    /// When a process was replaced because it stopped by itself, oldest first.
+    crashes: Vec<Instant>,
     /// Whether the user was told that the server is not reading.
     jam_reported: bool,
 }
@@ -2056,9 +2062,7 @@ impl LanguageServers {
                 }
                 Event::Exited { reason, stderr } => {
                     if server.connection.is_some() {
-                        replies = fail(server, &format!("stopped unexpectedly: {reason}"), output);
-                        server.stderr = stderr;
-                        server.stopping = false;
+                        replies = crashed(&mut state, index, &reason, stderr, &self.inbox, output);
                     }
                 }
             }
@@ -2460,6 +2464,7 @@ impl LanguageServers {
             capabilities: Default::default(),
             encoding: Encoding::default(),
             restarts: 0,
+            crashes: Vec::new(),
             jam_reported: false,
         });
         let index = state.servers.len() - 1;
@@ -2719,6 +2724,43 @@ fn restart(state: &mut State, index: usize, inbox: &Inbox, output: &OutputLog) {
     if !server.stopping {
         start(state, index, inbox, output);
     }
+}
+
+/// Replaces a process that stopped by itself for `reason`, with `stderr` as its
+/// last error output. The user decides about one that never got ready or that
+/// stopped too often lately, so that nothing starts again and again.
+fn crashed(
+    state: &mut State,
+    index: usize,
+    reason: &str,
+    stderr: Vec<String>,
+    inbox: &Inbox,
+    output: &OutputLog,
+) -> Vec<Finished> {
+    let reason = format!("stopped unexpectedly: {reason}");
+    let server = &mut state.servers[index];
+    (server.crashes).retain(|crash| crash.elapsed() < CRASH_WINDOW);
+    if server.state != ServerState::Ready || server.crashes.len() == MAX_CRASHES {
+        server.crashes.clear();
+        let replies = fail(server, &reason, output);
+        server.stderr = stderr;
+        server.stopping = false;
+        return replies;
+    }
+    server.crashes.push(Instant::now());
+    let news = format!("{reason}. It starts again.");
+    output.append(format!("{} {news}", server.label()), Tone::Warning);
+    let replies = stop(server, &format!("{} {news}", server.spec.name));
+    server.stopping = false;
+    restart(state, index, inbox, output);
+    let server = &mut state.servers[index];
+    // The texts are still those that the last diagnostics are about.
+    server.refreshing = !matches!(server.state, ServerState::Failed(_));
+    server.record(&format!("The process before {reason}"));
+    for line in stderr {
+        server.record(&format!("Its error output: {line}"));
+    }
+    replies
 }
 
 /// Stops a server because of an error and tells the user how to recover.

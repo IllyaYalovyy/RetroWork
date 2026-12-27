@@ -1970,8 +1970,10 @@ error, the start timeout, a malformed message or an unexpected exit marks the
 server Failed with a reason that includes the exit status and last error line,
 writes it to the Output with the way to recover, and ends its waiting
 requests. These background events never replace the status bar, which reports
-the user's own actions. Failed servers are not restarted automatically, so a server
-that crashes at start cannot loop. **Tools > Restart Language Servers** stops
+the user's own actions. A server that was ready and then stops by itself starts
+again at once, up to three times within three minutes; the last diagnostics stay
+until it has read the documents. One that never got ready, or that stops more
+often, waits for the user, so nothing loops. **Tools > Restart Language Servers** stops
 every server and starts a new process, which receives the open documents
 again. Stopping sends `shutdown`; the reader sends `exit` only after the
 server has answered it. The process group is killed after two seconds at the

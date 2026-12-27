@@ -1775,60 +1775,61 @@ fn servers_that_fail_to_start_say_why_and_how_to_recover() {
 }
 
 #[test]
-fn a_crashed_server_ends_its_requests_and_starts_again_with_current_text() {
+fn a_crashed_server_ends_its_requests_and_starts_again_a_few_times() {
     let project = Project::new();
     let mut platform = project.platform(&["--crash-on-change"]);
     let id = open_ready(&mut platform, &project);
     let replies = Replies::default();
     request(&platform, id, "fake/held", "held", &replies).unwrap();
-    edit(&mut platform, id, "crash");
-    platform.shell_mut().set_status("Editing main.fake");
-    settle(&mut platform, "the crash", |platform| {
-        matches!(state(platform), Some(ServerState::Failed(_)))
-    });
-    assert_eq!(
-        platform.shell().status(),
-        "Editing main.fake",
-        "a background failure leaves the status bar to the user's actions"
-    );
     let reason = "stopped unexpectedly: exited with status 3; its last error output was: \
                   fake server failure: crashed on change"
         .to_owned();
-    assert_eq!(state(&platform), Some(ServerState::Failed(reason.clone())));
-    let message = format!(
-        "fake for {} {reason}. Use Tools > Restart Language Servers to start it again.",
-        project.root().display()
-    );
-    assert!(output(&platform).contains(&message));
-    assert_eq!(
-        replies.borrow()[0],
-        (
-            "held".to_owned(),
-            Err(RequestError::Stopped(format!(
-                "fake {reason}. Use Tools > Restart Language Servers to start it again."
-            )))
-        )
-    );
-    assert_eq!(
-        request(&platform, id, "fake/echo", "after", &replies)
-            .unwrap_err()
-            .to_string(),
-        format!(
-            "fake is not ready: Failed: {reason}. Use Tools > Restart Language Servers to start it again."
-        )
-    );
+    let label = format!("fake for {}", project.root().display());
+    // Each process reads the text that the one before did not survive.
+    for crash in 1..=3 {
+        let text = format!("crash {crash}");
+        edit(&mut platform, id, &text);
+        platform.shell_mut().set_status("Editing main.fake");
+        settle(&mut platform, "the next process", |platform| {
+            let server = &servers(platform).servers()[0];
+            server.restarts == crash && server.documents == 1
+        });
+        assert_eq!(
+            platform.shell().status(),
+            "Editing main.fake",
+            "a background failure leaves the status bar to the user's actions"
+        );
+        let message = format!("{label} {reason}. It starts again.");
+        let shown = output(&platform).matches(&message).count();
+        assert_eq!(shown, crash as usize);
+        settle_log(&mut platform, &project, "the text", |log| {
+            log.iter().any(|message| {
+                message["method"] == "textDocument/didOpen"
+                    && message["params"]["textDocument"]["text"] == *text
+            })
+        });
+    }
+    let stopped = RequestError::Stopped(format!("fake {reason}. It starts again."));
+    assert_eq!(*replies.borrow(), [("held".to_owned(), Err(stopped))]);
 
-    execute(&mut platform, COMMAND_RESTART);
-    settle_log(&mut platform, &project, "the reopened document", |log| {
-        (log.iter())
-            .filter(|message| message["method"] == "textDocument/didOpen")
-            .count()
-            == 2
+    // It would go on like that, so the user decides.
+    edit(&mut platform, id, "crash 4");
+    settle(&mut platform, "the last crash", |platform| {
+        matches!(state(platform), Some(ServerState::Failed(_)))
     });
-    let reopened = project.received_of("textDocument/didOpen")[1].clone();
-    assert_eq!(reopened["params"]["textDocument"]["text"], "crash");
-    assert_eq!(reopened["params"]["textDocument"]["version"], 3);
-    assert_eq!(state(&platform), Some(ServerState::Ready));
+    assert_eq!(state(&platform), Some(ServerState::Failed(reason.clone())));
+    let advice = format!("{reason}. Use Tools > Restart Language Servers to start it again.");
+    assert!(output(&platform).contains(&format!("{label} {advice}")));
+    let refused = request(&platform, id, "fake/echo", "after", &replies).unwrap_err();
+    let refused = refused.to_string();
+    assert_eq!(refused, format!("fake is not ready: Failed: {advice}"));
+    execute(&mut platform, COMMAND_RESTART);
+    settle(
+        &mut platform,
+        "the process that was asked for",
+        |platform| state(platform) == Some(ServerState::Ready),
+    );
+    assert_eq!(servers(&platform).servers()[0].restarts, 4);
 }
 
 #[test]
@@ -2076,13 +2077,11 @@ fn a_server_request_that_cannot_be_answered_ends_the_connection() {
     }
     fs::write(&trigger, "").unwrap();
     settle(&mut platform, "the connection ended", |platform| {
-        matches!(state(platform), Some(ServerState::Failed(_)))
+        servers(platform).servers()[0].restarts == 1
     });
-    let reason = "stopped unexpectedly: sent a `workspace/configuration` request whose answer \
-                  did not fit in the full queue to it and was stopped";
-    assert_eq!(state(&platform), Some(ServerState::Failed(reason.into())));
-    let advice = format!("{reason}. Use Tools > Restart Language Servers to start it again.");
-    let message = format!("fake for {} {advice}", project.root().display());
+    let news = "stopped unexpectedly: sent a `workspace/configuration` request whose answer \
+                did not fit in the full queue to it and was stopped. It starts again.";
+    let message = format!("fake for {} {news}", project.root().display());
     assert!(
         output(&platform).contains(&message),
         "{}",
@@ -2092,7 +2091,7 @@ fn a_server_request_that_cannot_be_answered_ends_the_connection() {
         *replies.borrow(),
         [(
             "held".to_owned(),
-            Err(RequestError::Stopped(format!("fake {advice}")))
+            Err(RequestError::Stopped(format!("fake {news}")))
         )]
     );
 }
@@ -2149,13 +2148,11 @@ fn a_server_that_closes_its_input_is_stopped_and_ends_its_requests_once() {
 
     edit(&mut platform, id, "written to a closed input");
     settle(&mut platform, "the connection ended", |platform| {
-        matches!(state(platform), Some(ServerState::Failed(_)))
+        servers(platform).servers()[0].restarts == 1
     });
-    let reason =
-        "stopped unexpectedly: closed its input (Broken pipe (os error 32)) and was stopped";
-    assert_eq!(state(&platform), Some(ServerState::Failed(reason.into())));
-    let advice = format!("{reason}. Use Tools > Restart Language Servers to start it again.");
-    let message = format!("fake for {} {advice}", project.root().display());
+    let news = "stopped unexpectedly: closed its input (Broken pipe (os error 32)) and was \
+                stopped. It starts again.";
+    let message = format!("fake for {} {news}", project.root().display());
     assert!(
         output(&platform).contains(&message),
         "{}",
@@ -2169,7 +2166,7 @@ fn a_server_that_closes_its_input_is_stopped_and_ends_its_requests_once() {
         *replies.borrow(),
         [(
             "held".to_owned(),
-            Err(RequestError::Stopped(format!("fake {advice}")))
+            Err(RequestError::Stopped(format!("fake {news}")))
         )],
         "the waiting request ended exactly once"
     );
