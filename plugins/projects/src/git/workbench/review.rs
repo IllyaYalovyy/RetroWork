@@ -248,8 +248,9 @@ impl State {
             label: label.into(),
             detail: detail.into(),
         };
-        let head = read.and_then(|snapshot| snapshot.head.as_deref());
-        let head = head.unwrap_or("There is no commit yet");
+        let head = read.map_or("", |snapshot| {
+            (snapshot.head.as_deref()).unwrap_or("There is no commit yet")
+        });
         let mut bases = vec![
             base(Base::Commit, "Last commit", head),
             base(

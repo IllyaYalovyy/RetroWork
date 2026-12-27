@@ -181,11 +181,26 @@ impl Workbench {
             Field::Line(state) => Input::new(state).small().into_any_element(),
             Field::Text(state) => Textarea::new(state).small().into_any_element(),
         };
+        let caption = model.caption.clone().map(|caption| {
+            let id = format!("{prefix}.input.caption");
+            div()
+                .relative()
+                .w_full()
+                .truncate()
+                .text_sm()
+                .child(caption.clone())
+                .child(Probe::new(id, Role::Text, caption).element(&self.frame))
+        });
+        // What comes and goes below a line leaves the line where it is.
+        let (above, below) = match model.multi_line {
+            true => (caption, None),
+            false => (None, caption),
+        };
         Some(
             div()
                 .flex_none()
                 .flex()
-                // In a narrow dock the caption, field and buttons take a row each.
+                // In a narrow dock the field and the buttons take a row each.
                 .flex_wrap()
                 .items_center()
                 .gap_x_2()
@@ -195,20 +210,7 @@ impl Workbench {
                 .bg(chrome())
                 .border_b_1()
                 .border_color(border_light())
-                .when_some(model.caption.clone(), |row, caption| {
-                    row.child(
-                        div()
-                            .relative()
-                            .max_w_full()
-                            .truncate()
-                            .text_sm()
-                            .child(caption.clone())
-                            .child(
-                                Probe::new(format!("{prefix}.input.caption"), Role::Text, caption)
-                                    .element(&self.frame),
-                            ),
-                    )
-                })
+                .children(above)
                 .child(
                     div()
                         .relative()
@@ -225,7 +227,8 @@ impl Workbench {
                         .child(text)
                         .child(probe),
                 )
-                .children(buttons),
+                .children(buttons)
+                .children(below),
         )
     }
 
