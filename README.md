@@ -68,7 +68,7 @@ Licensed under Apache-2.0 ([LICENSE](LICENSE)).
 
 ## Screenshot
 
-![RetroWork showing a Rust project tree, the source editor, and Cargo test results](docs/screenshots/rust-workbench.png)
+![RetroWork with the project tree and outline, selected Rust code in metrics.rs, Cargo test results and a Codex review in the Comments panel](docs/screenshots/rust-workbench.png)
 
 ## Requirements
 
@@ -642,6 +642,22 @@ stay on your computer. They can contain names of your files, so look at them
 before you give them to somebody.
 
 ## Install on Linux
+
+### Fedora and Ubuntu packages
+
+Download the x86-64 package for your system from the
+[latest release](https://github.com/IllyaYalovyy/RetroWork/releases/latest).
+In the download directory, run the command for your distribution.
+
+- Fedora 45 — `sudo dnf install ./retrowork-*.x86_64.rpm`
+- Ubuntu 24.04 LTS — `sudo apt install ./retrowork_*_amd64.deb`
+
+Open RetroWork from the application menu or run `retrowork`. Install a Rust
+toolchain with Cargo and rust-analyzer to work on Rust projects. See
+[Requirements](#requirements) for debugging and coverage tools. To remove
+the package, run `sudo dnf remove retrowork` or `sudo apt remove retrowork`.
+
+### Build and install from source
 
 From the source checkout, with the build requirements above, make
 `cargo-about` available to Cargo (tested with 0.9.3). The installer uses GNU
