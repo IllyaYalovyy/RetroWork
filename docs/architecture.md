@@ -773,7 +773,8 @@ while the model says that they are still those of the values before.
 
 A `TreeNode` that is a line of a file has its number and the marked parts
 (`CodeLine`). The workbench draws it in the font of the editor, and a part that is
-to be replaced struck through with its new text behind it.
+to be replaced struck through with its new text behind it. A line with annotations
+is shown whole, on several rows if need be.
 
 Projects supplies a generic kind for rows without a recognized classification,
 and Rust supplies the module kind for the source trees it contributes. Find
@@ -2225,6 +2226,12 @@ Any other place withdraws it, except within the word that the last answer is
 about. The last answer stays for a moment while the next one is under way, so
 that the pane does not flicker. `documentation/page.rs` turns the answers into
 Markdown, which the workbench draws with the text view of the component library.
+
+`types.rs` fills the Types pane in the same way. It asks for the symbols of the
+document, and then for the inlay hints in the innermost function around the caret.
+It asks again when the text changes and when the caret comes to another function.
+The hints are put into copies of their lines, which the pane shows as lines of code
+whose marks are annotations. The editor never gets them.
 
 `assist.rs` runs Complete, Rename Symbol
 and Code Actions for the active document's cursor, one request at a time; a

@@ -595,6 +595,7 @@ impl State {
                     code: Some(CodeLine {
                         number: line.now.row + 1,
                         marks,
+                        ..CodeLine::default()
                     }),
                     detail: line.now.detail.clone(),
                     mark: line.fate.mark(),

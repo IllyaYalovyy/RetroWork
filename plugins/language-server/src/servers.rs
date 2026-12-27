@@ -21,13 +21,14 @@ use lsp_types::{
     DiagnosticSeverity, DidCloseTextDocumentParams, DocumentDiagnosticParams,
     DocumentDiagnosticReport, DocumentHighlightClientCapabilities,
     DocumentSymbolClientCapabilities, GeneralClientCapabilities, GotoCapability,
-    HoverClientCapabilities, InitializeParams, InitializeResult, InitializedParams, InsertTextMode,
-    InsertTextModeSupport, MarkupKind, NumberOrString, ParameterInformationSettings,
-    PublishDiagnosticsClientCapabilities, PublishDiagnosticsParams, ReferenceClientCapabilities,
-    RenameClientCapabilities, SignatureHelpClientCapabilities, SignatureInformationSettings,
-    TagSupport, TextDocumentClientCapabilities, TextDocumentIdentifier, TextDocumentSyncCapability,
-    TextDocumentSyncClientCapabilities, TextDocumentSyncKind, Uri, WorkspaceClientCapabilities,
-    WorkspaceEditClientCapabilities, WorkspaceFolder,
+    HoverClientCapabilities, InitializeParams, InitializeResult, InitializedParams,
+    InlayHintClientCapabilities, InsertTextMode, InsertTextModeSupport, MarkupKind, NumberOrString,
+    ParameterInformationSettings, PublishDiagnosticsClientCapabilities, PublishDiagnosticsParams,
+    ReferenceClientCapabilities, RenameClientCapabilities, SignatureHelpClientCapabilities,
+    SignatureInformationSettings, TagSupport, TextDocumentClientCapabilities,
+    TextDocumentIdentifier, TextDocumentSyncCapability, TextDocumentSyncClientCapabilities,
+    TextDocumentSyncKind, Uri, WorkspaceClientCapabilities, WorkspaceEditClientCapabilities,
+    WorkspaceFolder,
     notification::{Cancel, DidCloseTextDocument, Initialized, Notification as _},
     request::{
         CallHierarchyIncomingCalls, DocumentDiagnosticRequest, GotoImplementation, Initialize,
@@ -474,6 +475,10 @@ impl Server {
             DocumentDiagnosticRequest::METHOD => caps.diagnostic_provider.is_some(),
             DocumentSymbolRequest::METHOD => matches!(
                 caps.document_symbol_provider,
+                Some(OneOf::Left(true) | OneOf::Right(_))
+            ),
+            InlayHintRequest::METHOD => matches!(
+                caps.inlay_hint_provider,
                 Some(OneOf::Left(true) | OneOf::Right(_))
             ),
             Completion::METHOD => caps.completion_provider.is_some(),
@@ -3083,6 +3088,7 @@ fn initialize_params(root: &Path, root_uri: Uri, options: Value) -> InitializePa
                     context_support: Some(true),
                     ..CompletionClientCapabilities::default()
                 }),
+                inlay_hint: Some(InlayHintClientCapabilities::default()),
                 hover: Some(HoverClientCapabilities {
                     content_format: Some(vec![MarkupKind::Markdown, MarkupKind::PlainText]),
                     ..HoverClientCapabilities::default()

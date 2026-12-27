@@ -169,6 +169,7 @@ const SCRIPTED: &[&str] = &[
     "textDocument/references",
     "textDocument/documentHighlight",
     "textDocument/documentSymbol",
+    "textDocument/inlayHint",
     "textDocument/completion",
     "completionItem/resolve",
     "textDocument/hover",

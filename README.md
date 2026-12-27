@@ -1381,6 +1381,13 @@ it follows the caret and leaves the keyboard in the editor. The pin beside its
 tab keeps the text until you ask again. A link to a type or function opens its
 source, and other links open in the browser.
 
+**Show Types** (`Ctrl+Alt+T`) opens the *Types* pane beside it. It lists the lines
+of the function at the caret whose code leaves something out, with that put into
+them: the types of variables and closures, the type after each step of a chain of
+calls, what a closure captures, and lifetimes. The source text itself stays as it
+is. Click a line to go to it. While the pane is open, it follows the caret from
+function to function.
+
 **Suggestions** (`Ctrl+Alt+I`) opens a pane on the right that helps while you
 write. Nothing appears in the text by itself, and the pane never opens on its own
 or takes the keyboard. It lists what the code at the caret still lacks:

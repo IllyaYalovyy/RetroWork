@@ -19,8 +19,8 @@ use retrowork_editor::{DOCUMENT_SOURCE, EditorModule};
 use retrowork_language_server::{
     COMMAND_CODE_ACTIONS, COMMAND_COMPLETE, COMMAND_DEFINITION, COMMAND_DOCUMENTATION,
     COMMAND_REFERENCES, COMMAND_RENAME, COMMAND_RESTART, COMMAND_SIGNATURE, COMMAND_SYMBOLS,
-    COMMAND_UNDO_EDIT, LanguageServerModule, LanguageServers, RequestError, ServerState,
-    VIEW_ASSIST, VIEW_DOCUMENTATION, VIEW_LOCATIONS,
+    COMMAND_TYPES, COMMAND_UNDO_EDIT, LanguageServerModule, LanguageServers, RequestError,
+    ServerState, VIEW_ASSIST, VIEW_DOCUMENTATION, VIEW_LOCATIONS, VIEW_TYPES,
 };
 use retrowork_platform::workspace_edit::PreviewDecision;
 use retrowork_platform::{
@@ -1279,7 +1279,7 @@ fn text(platform: &Platform, id: DocumentId) -> String {
 }
 
 #[test]
-fn rust_analyzer_documents_signs_and_completes_only_on_request() {
+fn rust_analyzer_documents_signs_completes_and_names_types_only_on_request() {
     let workspace = workspace();
     let root = fs::canonicalize(workspace.path()).unwrap();
     let mut platform = platform();
@@ -1363,6 +1363,26 @@ fn rust_analyzer_documents_signs_and_completes_only_on_request() {
     let end = start + "name)".len();
     let blanks = session.replacement_blanks().concat();
     assert_eq!(blanks, [start..start + 4, end..end]);
+
+    // The type of a variable stands in the pane and not in the source.
+    let untyped = "fn main() {\n    let said = greeter::greeting(\"you\");\n}\n";
+    let edited = SourceEvent::Edited(untyped.into());
+    platform
+        .view_event(&ViewTarget::Document(id), edited.into())
+        .unwrap();
+    session.set_cursor(TextPoint::new(2, 9));
+    platform
+        .execute(&CommandId::literal(COMMAND_TYPES), None)
+        .unwrap();
+    settle(&mut platform, "the Types pane names the type", |platform| {
+        let Some(ViewContent::Tree(tree)) = platform.view_content(&ViewId::literal(VIEW_TYPES))
+        else {
+            panic!("not a list");
+        };
+        (tree.visible().into_iter())
+            .any(|(_, row)| row.label == "let said: String = greeter::greeting(\"you\");")
+    });
+    assert_eq!(text(&platform, id), untyped);
 }
 
 fn completion_labels(platform: &Platform) -> impl Iterator<Item = &str> {

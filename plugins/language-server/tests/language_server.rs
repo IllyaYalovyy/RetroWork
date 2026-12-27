@@ -20,18 +20,18 @@ use retrowork_language_server::{
     COMMAND_DEFINITION, COMMAND_DOCUMENTATION, COMMAND_IMPLEMENTATIONS, COMMAND_PIN_DOCUMENTATION,
     COMMAND_REFERENCES, COMMAND_RENAME, COMMAND_REPLACE, COMMAND_RESTART, COMMAND_RESTART_SERVER,
     COMMAND_REVIEW_USES, COMMAND_SIGNATURE, COMMAND_SYMBOLS, COMMAND_TYPE_DEFINITION,
-    COMMAND_UNDO_EDIT, COMMAND_WORKSPACE_SYMBOLS, LanguageServerModule, LanguageServers,
-    MAX_DIAGNOSTICS, MAX_PENDING_REQUESTS, MAX_RESULTS, RequestError, RequestHandle, ServerSpec,
-    ServerState, VIEW_ASSIST, VIEW_DOCUMENTATION, VIEW_LOCATIONS, VIEW_SERVERS, VIEW_SYMBOLS,
-    WorkspaceRoot,
+    COMMAND_TYPES, COMMAND_UNDO_EDIT, COMMAND_WORKSPACE_SYMBOLS, LanguageServerModule,
+    LanguageServers, MAX_DIAGNOSTICS, MAX_PENDING_REQUESTS, MAX_RESULTS, RequestError,
+    RequestHandle, ServerSpec, ServerState, VIEW_ASSIST, VIEW_DOCUMENTATION, VIEW_LOCATIONS,
+    VIEW_SERVERS, VIEW_SYMBOLS, VIEW_TYPES, WorkspaceRoot,
 };
 use retrowork_platform::workspace_edit::PreviewDecision;
 use retrowork_platform::{
     ActivationContext, ActivationError, ChooserModel, CommandContext, CommandError, CommandId,
     Dependency, DesktopRequest, DocumentFactory, DocumentId, DocumentKind, FocusTarget, MenuId,
     Module, ModuleManifest, NameKind, OpenedDocument, PathRequest, Platform, RowKind, Severity,
-    Shell, SourceChoiceEvent, StatusProgress, TableModel, TextPoint, TreeModel, ViewContent,
-    ViewEvent, ViewId, ViewLocation, ViewProvider, ViewTarget, counted,
+    Shell, SourceChoiceEvent, StatusProgress, TableModel, TextPoint, TreeModel, TreeNode,
+    ViewContent, ViewEvent, ViewId, ViewLocation, ViewProvider, ViewTarget, counted,
     document_session::{
         Diagnostic, DiagnosticDetails, DocumentSession, Fix, FixPart, RelatedInformation,
         SourceEdit, SourceEvent,
@@ -6384,6 +6384,7 @@ fn the_go_and_code_commands_follow_the_clipboard_in_the_editor_context_menu() {
         COMMAND_COMPLETE,
         COMMAND_SIGNATURE,
         COMMAND_DOCUMENTATION,
+        COMMAND_TYPES,
         COMMAND_RENAME,
         COMMAND_CODE_ACTIONS,
         COMMAND_UNDO_EDIT,
@@ -7072,4 +7073,111 @@ fn work_reported_after_a_request_keeps_it_alive_past_the_idle_deadline() {
     });
     assert!(replies.borrow()[0].1.is_ok());
     assert!(project.received_of("$/cancelRequest").is_empty());
+}
+
+/// The rows of the Types pane, with what was put into a line in brackets, or why
+/// there are none.
+fn types(platform: &Platform) -> Vec<String> {
+    let view = ViewId::literal(VIEW_TYPES);
+    let Some(ViewContent::Tree(tree)) = platform.view_content(&view) else {
+        panic!("expected a list");
+    };
+    if tree.roots.is_empty() {
+        return vec![tree.empty_hint];
+    }
+    let row = |(_, node): (usize, &TreeNode)| {
+        let mut text = node.label.clone();
+        let Some(line) = &node.code else { return text };
+        for mark in line.marks.iter().rev() {
+            text.insert(mark.range.end, ']');
+            text.insert(mark.range.start, '[');
+        }
+        format!("{} {text}", line.number)
+    };
+    tree.visible().into_iter().map(row).collect()
+}
+
+#[test]
+fn types_are_listed_for_the_function_at_the_caret_while_their_pane_is_open() {
+    let project = Project::new();
+    let text = "fn one() {\n    let sum = add(1);\n}\nfn two() { let all = list(); }\n";
+    fs::write(project.file("main.fake"), text).unwrap();
+    let function = |name: &str, first: u32, last: u32, end: u32| {
+        json!({
+            "name": name, "kind": 12, "selectionRange": range(first, 3),
+            "range": {
+                "start": { "line": first, "character": 0 },
+                "end": { "line": last, "character": end },
+            },
+        })
+    };
+    let hint = |line: u32, character: u32, kind: u32, label: &str| {
+        json!({
+            "position": { "line": line, "character": character }, "kind": kind, "label": label,
+        })
+    };
+    let know = |hints: Value| {
+        let functions = [function("one", 0, 2, 1), function("two", 3, 3, 30)];
+        let answers = json!({
+            "textDocument/documentSymbol": functions, "textDocument/inlayHint": hints,
+        });
+        answering(&project, &answers)
+    };
+    let mut flags = know(json!([hint(1, 18, 2, "to:"), hint(1, 11, 1, ": i32")]));
+    let served = r#"{"documentSymbolProvider":true,"inlayHintProvider":true}"#;
+    flags.extend(["--capabilities".into(), served.into()]);
+    let mut platform = platform_with_flags(&project, &flags);
+    let id = open_ready(&mut platform, &project);
+    let go = |platform: &mut Platform, line, column| {
+        let session = session(platform, id).unwrap();
+        session.set_cursor(TextPoint::new(line, column));
+        platform.caret_rested();
+    };
+    let asked = || project.received_of("textDocument/inlayHint");
+    go(&mut platform, 2, 9);
+    assert!(asked().is_empty());
+
+    execute(&mut platform, COMMAND_TYPES);
+    settle(
+        &mut platform,
+        "the types of the first function",
+        |platform| types(platform) == ["one", "2 let sum[: i32] = add(1);"],
+    );
+    let lines = |request: &Value| {
+        let range = &request["params"]["range"];
+        [&range["start"]["line"], &range["end"]["line"]].map(|line| line.as_u64().unwrap())
+    };
+    assert_eq!(asked().iter().map(lines).collect::<Vec<_>>(), [[0, 2]]);
+
+    // Another line of the same function is known already.
+    go(&mut platform, 1, 2);
+    know(json!([hint(3, 18, 1, ": Vec<u8>")]));
+    go(&mut platform, 4, 15);
+    let second = ["two", "4 fn two() { let all[: Vec<u8>] = list(); }"];
+    settle(
+        &mut platform,
+        "the types of the other function",
+        |platform| types(platform) == second,
+    );
+    assert_eq!(
+        asked().iter().map(lines).collect::<Vec<_>>(),
+        [[0, 2], [3, 3]]
+    );
+
+    let pane = ViewTarget::View(ViewId::literal(VIEW_TYPES));
+    platform
+        .view_event(&pane, ViewEvent::TreeSelect("4".into()))
+        .unwrap();
+    assert_eq!(revealed(&platform, id), Some(TextPoint::new(4, 19)));
+
+    go(&mut platform, 5, 1);
+    settle(&mut platform, "a place outside of functions", |platform| {
+        types(platform) == ["Put the caret into a function to see its types"]
+    });
+
+    platform.close_view(&ViewId::literal(VIEW_TYPES));
+    go(&mut platform, 2, 9);
+    platform.wait(Duration::from_millis(300));
+    platform.pump();
+    assert_eq!(asked().len(), 2);
 }

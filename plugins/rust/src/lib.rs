@@ -130,6 +130,15 @@ fn options(
             // It would be doubled by the one that is typed by habit.
             "addSemicolonToUnit": false,
         },
+        // What the Types pane puts into the lines of a function.
+        "inlayHints": {
+            "maxLength": 150,
+            "parameterHints": { "enable": false },
+            "closingBraceHints": { "enable": false },
+            "closureCaptureHints": { "enable": true },
+            "closureReturnTypeHints": { "enable": "with_block" },
+            "lifetimeElisionHints": { "enable": "skip_trivial", "useParameterNames": true },
+        },
         "cachePriming": { "enable": prime_caches },
     })
 }

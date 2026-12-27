@@ -32,7 +32,9 @@
 //!
 //! **Documentation**, a pane on the right, explains the code at the caret: what
 //! it is, what its documentation says and which parameter a call expects next.
-//! It opens on request, follows the caret, and can be pinned.
+//! It opens on request, follows the caret, and can be pinned. **Types**, a pane
+//! beside it, lists the lines of the function at the caret with the types and
+//! lifetimes that its code leaves out.
 //!
 //! The editor's context menu offers Definition, References, Document Symbols
 //! and the Code commands after clipboard commands. Right-clicking moves the
@@ -62,6 +64,7 @@ mod snippet;
 mod source;
 mod symbols;
 mod text;
+mod types;
 mod uses;
 
 use std::{
@@ -154,6 +157,9 @@ pub const VIEW_ASSIST: &str = "language-server.assist";
 /// Pane in the right dock that explains the code at the caret.
 pub const VIEW_DOCUMENTATION: &str = "language-server.documentation";
 
+/// Pane in the right dock with the types that the function at the caret leaves out.
+pub const VIEW_TYPES: &str = "language-server.types";
+
 /// Id of the Code menu.
 pub const MENU_CODE: &str = "code";
 
@@ -167,6 +173,10 @@ pub const COMMAND_SIGNATURE: &str = "language-server.signature";
 /// Shows the documentation of the symbol at the cursor in the Documentation
 /// pane (Code > Show Documentation).
 pub const COMMAND_DOCUMENTATION: &str = "language-server.documentation";
+
+/// Shows the types that the function at the caret leaves out, in a pane of their
+/// own (Code > Show Types).
+pub const COMMAND_TYPES: &str = "language-server.show-types";
 
 /// Keeps what the Documentation pane shows while the caret moves on.
 pub const COMMAND_PIN_DOCUMENTATION: &str = "language-server.pin-documentation";
@@ -422,6 +432,7 @@ fn activate(cx: &mut ActivationContext<'_>, files: FileWorker) -> Result<(), Act
     cx.observe_documents(assist.clone());
     activate_assist(cx, assist)?;
     documentation::contribute(cx, Rc::clone(&servers))?;
+    types::contribute(cx, Rc::clone(&servers))?;
     formatting::activate(cx, servers)
 }
 

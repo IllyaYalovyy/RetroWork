@@ -306,6 +306,9 @@ pub struct CodeLine {
     pub number: usize,
     /// The parts of the label that the row is about, in their order.
     pub marks: Vec<CodeMark>,
+    /// Whether the marked parts are not in the file, but tell more about it. Such a
+    /// line is shown whole, on several rows if need be.
+    pub is_annotated: bool,
 }
 
 /// A part of a line of code that stands out.

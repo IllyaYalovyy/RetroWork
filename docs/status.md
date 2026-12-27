@@ -765,7 +765,8 @@ to closed files, but the marks of such a file are right when it is opened.
   code of this form, and Replace Structurally takes a typed rule. Show
   Documentation (Ctrl+Alt+D) and Signature Help (Ctrl+Shift+Space) open the
   Documentation pane on the right, which follows the caret while it is open and
-  not pinned. Multi-file edits and edits to closed
+  not pinned. Show Types (Ctrl+Alt+T) opens a pane with the types and lifetimes that
+  the function at the caret leaves out. Multi-file edits and edits to closed
   files show a diff with Apply and Cancel. Code > Undo Language Edit restores
   the last complete change when its buffers and disk files still match.
 - Documents have non-reused IDs within a platform instance. Closing another tab
@@ -1412,6 +1413,9 @@ moving the caret ask the server only while that pane is on screen and not
 pinned, and only once the caret rests. The answer is formatted text that can be
 selected and copied. Links to items open their source, also those that the
 server gives as web pages of generated documentation. Images are not loaded.
+
+Show Types opens the Types pane, which asks for inlay hints only while it is on
+screen. They stand in its own list and never in the source.
 
 Rename and code actions can change open and closed workspace files. An edit
 that touches several paths or any closed path opens a unified diff in

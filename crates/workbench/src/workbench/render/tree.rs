@@ -251,7 +251,7 @@ fn wraps(node: &TreeNode) -> bool {
     matches!(
         node.kind,
         Some(RowKind::Message | RowKind::Retry | RowKind::Output)
-    )
+    ) || (node.code.as_ref()).is_some_and(|code| code.is_annotated)
 }
 
 /// The character that `key` types into the search of a tree.
@@ -325,8 +325,9 @@ fn file_icon(name: &str) -> (IconName, Tone) {
     }
 }
 
-/// A line of code with its marks: what was found has a coloured ground. With a
-/// text to replace it, it is struck out and that text follows it.
+/// A line of code with its marks: what was found, or was put into the line, has a
+/// coloured ground. With a text to replace it, it is struck out and that text
+/// follows it.
 fn marked_code(line: &str, code: &CodeLine) -> StyledText {
     let ground = |color: Tone| HighlightStyle {
         background_color: Some(gpui::Hsla::from(tone(color)).opacity(MARK_OPACITY)),
@@ -351,6 +352,7 @@ fn marked_code(line: &str, code: &CodeLine) -> StyledText {
         copied = mark.range.end;
         let style = match mark.replacement {
             Some(_) => struck,
+            None if code.is_annotated => ground(Tone::Info),
             None => ground(Tone::Warning),
         };
         for (text, style) in [
@@ -862,7 +864,8 @@ impl Workbench {
         let letters = typed_letters(&node.label, &tree.typed).unwrap_or_default();
         let letters: Vec<_> = letters.collect();
         let name = super::super::palette::marked(&node.label, &letters);
-        if wraps(node) {
+        let wraps = wraps(node);
+        if wraps && node.code.is_none() {
             return div()
                 .flex_1()
                 .min_w(px(WRAPPED_LABEL_WIDTH))
@@ -902,12 +905,13 @@ impl Workbench {
                 .min_w_0()
                 .flex()
                 .gap_3()
+                .line_height(px(TREE_ROW_HEIGHT))
                 .font_family(cx.theme().mono_font_family.clone())
                 .child(number.child(code.number.to_string()))
                 .child(
                     div()
                         .min_w_0()
-                        .truncate()
+                        .when(!wraps, |label| label.truncate())
                         .when_some(color, |label, color| label.text_color(tone(color)))
                         .child(text),
                 )
