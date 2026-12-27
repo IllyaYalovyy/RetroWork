@@ -69,6 +69,9 @@ const SEARCH_TIMEOUT: Duration = Duration::from_secs(60);
 
 const MAX_TRACE_LINES: usize = 128;
 
+/// The error of a server that gave up on a request because something changed.
+const INTERRUPTED: i32 = ErrorCode::ContentModified as i32;
+
 /// Diagnostics shown for one document. A server that publishes more has the
 /// rest ignored.
 pub const MAX_DIAGNOSTICS: usize = 1000;
@@ -226,8 +229,10 @@ pub struct RequestHandle {
 enum Pending {
     Initialize,
     Request {
-        document: Option<(DocumentId, PathBuf, u64)>,
+        /// What the request is about: the document, its path and its revision.
+        document: (DocumentId, PathBuf, u64),
         method: String,
+        params: Value,
         asked: Instant,
         /// How long the answer may take.
         limit: Duration,
@@ -549,7 +554,6 @@ impl Server {
         let now = Instant::now();
         for pending in self.pending.values_mut() {
             if let Pending::Request {
-                document: Some(_),
                 method,
                 asked,
                 limit,
@@ -1361,11 +1365,9 @@ impl LanguageServers {
             }
         }
         let path = tracked.path.clone();
-        let request = lsp_server::Request::new(
-            RequestId::from(id),
-            method.to_owned(),
-            params(TextDocumentIdentifier { uri }),
-        );
+        let params = params(TextDocumentIdentifier { uri });
+        let request =
+            lsp_server::Request::new(RequestId::from(id), method.to_owned(), params.clone());
         let mut uris = Vec::new();
         let outgoing = if let Some((generation, files)) = overlay {
             if server.generation != generation {
@@ -1409,8 +1411,9 @@ impl LanguageServers {
         server.pending.insert(
             RequestId::from(id),
             Pending::Request {
-                document: Some((document, path, revision)),
+                document: (document, path, revision),
                 method: method.to_owned(),
+                params,
                 asked: Instant::now(),
                 limit: if first {
                     limit.max(server.spec.first_answer_timeout)
@@ -2799,6 +2802,7 @@ fn answer(
     output: &OutputLog,
 ) -> Option<Finished> {
     let pending = server.pending.remove(&response.id)?;
+    let (response, pending) = ask_again(server, response, pending, shell, output)?;
     server.close_overlay();
     server.arm_deadline();
     match pending {
@@ -2839,16 +2843,11 @@ fn answer(
             reply,
             ..
         } => {
-            // Save As keeps the revision, so the path tells a moved document apart.
-            let outdated = document.is_some_and(|(id, path, revision)| {
-                session_of(shell, id)
-                    .is_none_or(|session| session.revision() != revision || session.path() != path)
-            });
-            let result = if outdated {
+            let result = if is_outdated(&document, shell) {
                 Err(RequestError::Outdated)
             } else {
                 response.response_result.map_err(|error| match error.code {
-                    code if code == ErrorCode::ContentModified as i32 => RequestError::Outdated,
+                    INTERRUPTED => RequestError::Outdated,
                     code => RequestError::Server {
                         code,
                         message: error.message,
@@ -2879,6 +2878,45 @@ fn answer(
     }
 }
 
+/// Whether the text or the path of the document that a request is about is
+/// another one now. Save As keeps the revision, so the path is compared too.
+fn is_outdated((id, path, revision): &(DocumentId, PathBuf, u64), shell: &Shell) -> bool {
+    session_of(shell, *id)
+        .is_none_or(|session| session.revision() != *revision || session.path() != *path)
+}
+
+/// Sends a request once more if the server gave up on it because its own work
+/// changed what it knows, such as a finished check, while the document is still
+/// the same. The request keeps its number and its deadline, and there is nothing
+/// to answer yet. Otherwise returns what was given.
+fn ask_again(
+    server: &mut Server,
+    response: Response,
+    pending: Pending,
+    shell: &Shell,
+    output: &OutputLog,
+) -> Option<(Response, Pending)> {
+    let interrupted =
+        (response.response_result.as_ref()).is_err_and(|error| error.code == INTERRUPTED);
+    let again = match &pending {
+        Pending::Request {
+            document,
+            method,
+            params,
+            ..
+        } if interrupted && !is_outdated(document, shell) => {
+            server.record(&format!("Sent {method} again ({})", response.id));
+            lsp_server::Request::new(response.id.clone(), method.clone(), params.clone())
+        }
+        _ => return Some((response, pending)),
+    };
+    if !server.send(Outgoing::Message(again.into()), output) {
+        return Some((response, pending));
+    }
+    server.pending.insert(response.id, pending);
+    None
+}
+
 /// Removes expired requests before sending cancellation, so neither a late
 /// reply nor the server's failure to read the cancellation can retain a slot.
 fn request_deadline(server: &mut Server, shell: &mut Shell) -> Vec<Finished> {
@@ -2897,7 +2935,6 @@ fn request_deadline(server: &mut Server, shell: &mut Shell) -> Vec<Finished> {
     let mut replies = Vec::new();
     for id in expired {
         let Some(Pending::Request {
-            document,
             method,
             limit,
             background,
@@ -2909,7 +2946,7 @@ fn request_deadline(server: &mut Server, shell: &mut Shell) -> Vec<Finished> {
         };
         server.send_cancel(&id);
         server.close_overlay();
-        if document.is_some() && method == DocumentDiagnosticRequest::METHOD {
+        if method == DocumentDiagnosticRequest::METHOD {
             continue;
         }
         let reason = format!("did not answer {method} within {} seconds", limit.as_secs(),);

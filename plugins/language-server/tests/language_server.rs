@@ -1438,7 +1438,9 @@ fn outline_discards_late_answers_and_rows_and_retries_interrupted_analysis() {
             "id": interrupted, "errorCode": -32801, "error": "Content modified",
         }),
     );
+    // Only the server's own work got in the way: the same request goes out again.
     let current = wait_request(&mut platform, 3);
+    assert_eq!(current, interrupted);
     reply(&mut platform, &current, symbols("newer"));
 
     let tree = outline(&platform);
