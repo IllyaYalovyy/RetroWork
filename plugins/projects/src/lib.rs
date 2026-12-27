@@ -1164,7 +1164,8 @@ impl Module for ProjectsModule {
                     return Ok(());
                 }
                 workspace.selected_source().map(drop)
-            }),
+            })
+            .hide_when_unavailable(),
         )?;
         let declaration = CommandId::literal("projects.open-declaration");
         let selected = workspace.clone();
@@ -1182,7 +1183,8 @@ impl Module for ProjectsModule {
                     .and_then(|workspace| workspace.selected_source_tree_link(true))
                     .map(drop)
                     .ok_or_else(|| "Select a module declaration".into())
-            }),
+            })
+            .hide_when_unavailable(),
         )?;
         cx.context_menu_item(
             project_items.clone(),
