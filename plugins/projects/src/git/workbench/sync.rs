@@ -1056,7 +1056,7 @@ impl Git {
                     let conflicts = if outcome.succeeded() || !action.merges {
                         0
                     } else {
-                        mutation::versions(&root, false).map_or(0, |files| files.len())
+                        mutation::versions(&root).map_or(0, |[left, _]| left.len())
                     };
                     // Shutdown can wait for ref cleanup without waiting for inbox delivery.
                     drop(finished.take());

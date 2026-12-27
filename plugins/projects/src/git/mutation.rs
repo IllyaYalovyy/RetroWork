@@ -292,28 +292,26 @@ pub(super) fn restore(target: &Target) -> Result<(), String> {
     checked(query(spec)?).map(drop)
 }
 
-/// The versions that the index has of the files that Git could not merge. With
-/// `resolved` those that it remembers of the ones that the user decided since.
-pub(super) fn versions(root: &Path, resolved: bool) -> Result<BTreeMap<PathBuf, Versions>, String> {
-    let which = if resolved {
-        "--resolve-undo"
-    } else {
-        "--unmerged"
-    };
-    list_versions(git(root).args(["ls-files", which, "-z"]))
+/// The versions that the index has of the files that Git could not merge, and those
+/// that it remembers of the ones that the user decided since. One reading gives both,
+/// so that a file is among them while it is being decided.
+pub(super) fn versions(root: &Path) -> Result<[BTreeMap<PathBuf, Versions>; 2], String> {
+    list_versions(git(root).args(["ls-files", "-t", "--unmerged", "--resolve-undo", "-z"]))
 }
 
-fn list_versions(list: ProcessSpec) -> Result<BTreeMap<PathBuf, Versions>, String> {
+/// Reads such a listing, in which a letter in front tells the two apart.
+fn list_versions(list: ProcessSpec) -> Result<[BTreeMap<PathBuf, Versions>; 2], String> {
     let output = checked(query_index(list)?)?;
-    let mut files = BTreeMap::<PathBuf, Versions>::new();
+    let mut files = <[BTreeMap<PathBuf, Versions>; 2]>::default();
     for (record, path) in index_edit::records(&output) {
         let mut fields = record.split(|byte| matches!(byte, b' ' | b'\t'));
-        let (Some(mode), Some(id), Some([stage @ b'1'..=b'3'])) =
-            (fields.next(), fields.next(), fields.next())
+        let (Some(kind), Some(mode), Some(id), Some([stage @ b'1'..=b'3'])) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
         else {
             continue;
         };
         if let Ok(id) = ObjectId::from_hex(id) {
+            let files = &mut files[usize::from(kind == b"U")];
             let versions = files.entry(path.to_owned()).or_default();
             versions[usize::from(stage - b'1')] = Some((id, mode.starts_with(b"100")));
         }
@@ -323,8 +321,8 @@ fn list_versions(list: ProcessSpec) -> Result<BTreeMap<PathBuf, Versions>, Strin
 
 /// The versions of the file of `target`, which must be one that Git could not merge.
 fn unmerged(target: &Target) -> Result<Versions, String> {
-    let list = git(&target.root).args(["ls-files", "--unmerged", "-z", "--"]);
-    let mut files = list_versions(list.args([target.utf8_path()?]))?;
+    let list = git(&target.root).args(["ls-files", "-t", "--unmerged", "-z", "--"]);
+    let [mut files, _] = list_versions(list.args([target.utf8_path()?]))?;
     files.remove(&target.path).ok_or_else(|| STALE.into())
 }
 
@@ -632,24 +630,23 @@ mod tests {
             path: "gone.txt".into(),
             ..text.clone()
         };
-        let left = || versions(root, false).unwrap().len();
+        let count = || versions(root).unwrap().map(|files| files.len());
         let shown = |target: &Target| fs::read_to_string(target.file()).ok();
-        assert_eq!(left(), 2);
+        assert_eq!(count(), [2, 0]);
         assert!(is_as_merged(&gone).unwrap());
         fs::write(gone.file(), "edited\n").unwrap();
         assert!(!is_as_merged(&gone).unwrap(), "the edit would be lost");
 
         settle(&task, &text, true).unwrap();
         settle(&task, &gone, true).unwrap();
-        assert_eq!(left(), 0);
-        assert_eq!(versions(root, true).unwrap().len(), 2);
+        assert_eq!(count(), [0, 2]);
         assert_eq!(shown(&text).as_deref(), Some("theirs\n"));
         assert_eq!(shown(&gone), None);
         assert!(settle(&task, &text, true).is_err(), "it is decided");
 
         let paths = [text.path.clone(), gone.path.clone()];
         unresolve(&task, root, &paths).unwrap();
-        assert_eq!(left(), 2);
+        assert_eq!(count(), [2, 0]);
         assert_eq!(shown(&text).as_deref(), Some("theirs\n"), "it stays");
         assert_eq!(shown(&gone).as_deref(), Some("ours\n"), "it returns");
         settle(&task, &text, false).unwrap();

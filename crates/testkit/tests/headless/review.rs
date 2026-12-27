@@ -454,7 +454,13 @@ fn a_merge_with_conflicts_is_finished_in_the_review(cx: &mut TestAppContext) {
     ui.click(&id(".stage")).unwrap();
     ui.expect_text(&id(".merged"), "Resolved").unwrap();
     ui.expect_text(merge, "Everything is resolved").unwrap();
-    ui.click("doc.review.merge.continue").unwrap();
+    // Git writes that first.
+    let proceed = "doc.review.merge.continue";
+    ui.wait_for("the merge to go on", |snapshot| {
+        (snapshot.find(proceed)).is_some_and(|button| button.disabled_reason.is_none())
+    })
+    .unwrap();
+    ui.click(proceed).unwrap();
     ui.expect_absent(merge).unwrap();
     let git = |args: &[&str]| git_fixture(&root, args).unwrap();
     assert_eq!(git(&["log", "-1", "--format=%s"]), "Merge branch 'topic'\n");

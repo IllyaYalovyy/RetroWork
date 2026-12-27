@@ -155,7 +155,8 @@ pub(super) fn read(
         return Ok(None);
     };
     let mut files = BTreeMap::new();
-    for (path, versions) in mutation::versions(root, true)? {
+    let [left, decided] = mutation::versions(root)?;
+    for (path, versions) in decided {
         let resolved = match unstaged(&path) {
             None => Staged::Yes,
             Some(_) => Staged::Partly,
@@ -167,7 +168,7 @@ pub(super) fn read(
         };
         files.insert(path, file);
     }
-    for (index, (path, versions)) in mutation::versions(root, false)?.into_iter().enumerate() {
+    for (index, (path, versions)) in left.into_iter().enumerate() {
         let mut file = Unmerged {
             versions,
             is_whole: true,
