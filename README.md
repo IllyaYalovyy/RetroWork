@@ -817,8 +817,21 @@ workflow.
 Click a line number or left of it, or press **F9**, to toggle a breakpoint.
 It is a red disc, and hollow when the debugger cannot use it. An arrow and a
 band mark the execution line when the program stops. Breakpoints move with edits and
-are stored per project in the machine's state directory. The Debug menu and
-the toolbar of the *Debug* profile offer **Continue** (F8), **Pause** (Shift+F8), **Step Over** (F10),
+are stored per project in the machine's state directory.
+
+Right-click the disc and choose **Edit…**, or press **Shift+F9** in the line, to
+say what the breakpoint does. A **Condition** such as `word == "fox"` is checked
+each time the program comes to the line. **Skip First** leaves out the first
+times. A **Message** such as `{word} of {words.len()}` goes to the Debug Console
+with the values of the expressions in braces, and the program does not stop. The
+disc has two lines in it when it counts only sometimes, and is blue when it
+writes a message. **Debug > Breakpoints** lists the breakpoints of the open
+projects. A check box turns one off and on without losing what it does, and
+**Delete** removes it. When a condition cannot be checked, for example because it
+has a name that is unknown in this line, the program stops and the pane says why.
+
+The Debug menu and the toolbar of the *Debug* profile offer
+**Continue** (F8), **Pause** (Shift+F8), **Step Over** (F10),
 **Step Into** (Alt+F11), **Step Out** (Shift+F11) and **Stop Debugging**
 (Shift+F2). **Run to Cursor** (F4) lets the program go on until it reaches the
 line of the caret. A program that panics stops too, at the line of your own code
@@ -868,14 +881,8 @@ So do the comparison with a text or with a variant, `kind == Kind::Word`, and
 Watches evaluate in the selected frame at each stop and are kept for the next
 session and the next start. They never call a function of the program.
 **Debug Console** shows what the program writes, until the next session starts,
-and evaluates expressions in that frame.
-
-Place the cursor on a breakpoint and choose **Debug > Breakpoint Options**
-to edit its condition or hit count during the session. The menu offers
-each option according to the adapter's capabilities. The adapter interprets
-the expressions. Editing a source file clears its session-local breakpoint
-options. The underlying source breakpoints are saved per project.
-
+and evaluates expressions in that frame. An assignment such as `counts[0] = 5`
+changes the value in the program.
 
 **Edit > Find in Projects** (`Ctrl+Shift+F`) shows the **Search** pane with the
 keyboard in its text field. A text that is selected in the editor is already in

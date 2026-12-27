@@ -1,10 +1,21 @@
 //! Assembles the debugger's output streams into bounded console lines.
 
 use retrowork_platform::{EscapeCodes, TextLine, TextLog, Tone, dap::types::OutputEventCategory};
+use serde_json::Value;
 
-use super::values::bounded;
+use super::{names::short, values::bounded};
 
 const MAX_LINE_BYTES: usize = 2048;
+
+/// The message of a breakpoint from the texts and values in turn that GDB sends
+/// for it with the plugin's script.
+pub(super) fn message(parts: &Value) -> Option<String> {
+    let mut parts: Vec<String> = serde_json::from_value(parts.clone()).ok()?;
+    for value in parts.iter_mut().skip(1).step_by(2) {
+        *value = short(value);
+    }
+    Some(parts.concat().trim_end().to_owned())
+}
 
 /// Completed lines and one live line per output stream for the current session.
 pub(super) struct Console {

@@ -17,9 +17,9 @@ use retrowork_platform::{
 };
 
 use super::{
-    Control,
-    breakpoints::{self, Lines},
-    console::Console,
+    Control, adapter,
+    breakpoints::{Breakpoint as Wanted, Lines, Use},
+    console::{self, Console},
     inspection::{Call, Inspection},
     panes::{Pane, Panes, Texts},
     values::{Fetch, Reading, Slot, bounded},
@@ -92,16 +92,21 @@ pub(super) struct Session {
     pub(super) root: PathBuf,
     pub(super) phase: Phase,
     start: Option<Command>,
+    /// The name of the adapter.
+    adapter: String,
     pub(super) attached: bool,
     warned_symbols: bool,
     pending: BTreeMap<i64, Pending>,
     initialized: bool,
     ready: bool,
     configuration_done: bool,
-    sent: BTreeMap<PathBuf, BTreeMap<usize, Rules>>,
-    rules: BTreeMap<(PathBuf, usize), Rules>,
-    pub(super) conditional: bool,
-    pub(super) hit_conditional: bool,
+    sent: BTreeMap<PathBuf, BTreeMap<usize, Wanted>>,
+    /// Whether the adapter can stop on a condition.
+    conditional: bool,
+    /// Whether it can count how often a breakpoint is passed.
+    counts: bool,
+    /// Whether it can write a message in place of stopping.
+    writes_messages: bool,
     /// Whether the adapter can change values.
     changes_values: bool,
     /// Whether the adapter can evaluate without running the program.
@@ -140,19 +145,6 @@ pub(super) struct Session {
     pub(super) last_output: Option<String>,
 }
 
-/// Session-local conditions attached to existing source breakpoints.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct Rules {
-    condition: Option<String>,
-    hit: Option<String>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Rule {
-    Condition,
-    Hit,
-}
-
 pub(super) enum Effect {
     None,
     Running,
@@ -175,15 +167,16 @@ impl Session {
             phase: Phase::Starting,
             attached: matches!(start, Command::Attach(_)),
             start: Some(start),
+            adapter: adapter.clone(),
             warned_symbols: false,
             pending: BTreeMap::new(),
             initialized: false,
             ready: false,
             configuration_done: false,
             sent: BTreeMap::new(),
-            rules: BTreeMap::new(),
             conditional: false,
-            hit_conditional: false,
+            counts: false,
+            writes_messages: false,
             changes_values: false,
             evaluates_only: false,
             stops_at_functions: false,
@@ -573,6 +566,10 @@ impl Session {
                 if !self.acknowledged {
                     return Ok(Effect::None);
                 }
+                if let Some(message) = event.data.as_ref().and_then(console::message) {
+                    self.console.add_line(&message, Tone::Info);
+                    return Ok(Effect::None);
+                }
                 self.console.output(event.category, &event.output);
                 if !output.trim().is_empty() {
                     cx.shell.output().append(output, Tone::Normal);
@@ -597,7 +594,10 @@ impl Session {
             self.conditional = supported;
         }
         if let Some(supported) = capabilities.supports_hit_conditional_breakpoints {
-            self.hit_conditional = supported;
+            self.counts = supported;
+        }
+        if let Some(supported) = capabilities.supports_log_points {
+            self.writes_messages = supported;
         }
         if let Some(supported) = capabilities.supports_set_variable {
             self.changes_values = supported;
@@ -930,42 +930,11 @@ impl Session {
         )
     }
 
-    pub(super) fn rule(&self, file: &Path, line: usize, rule: Rule) -> Option<&str> {
-        let rules = self.rules.get(&(file.to_owned(), line))?;
-        match rule {
-            Rule::Condition => rules.condition.as_deref(),
-            Rule::Hit => rules.hit.as_deref(),
-        }
-    }
-
-    pub(super) fn set_rule(
-        &mut self,
-        file: PathBuf,
-        line: usize,
-        rule: Rule,
-        value: Option<String>,
-    ) {
-        let rules = self.rules.entry((file, line)).or_default();
-        match rule {
-            Rule::Condition => rules.condition = value,
-            Rule::Hit => rules.hit = value,
-        }
-    }
-
-    /// A rule belongs to the source line it was configured against.
-    pub(super) fn forget_edited_rules(&mut self, files: &[PathBuf]) {
-        if !files.is_empty() {
-            self.rules.retain(|(file, _), _| !files.contains(file));
-        }
-    }
-
     pub(super) fn sync_breakpoints(&mut self, desired: &Lines) -> Result<(), String> {
         if !self.ready || self.phase == Phase::Stopping {
             return Ok(());
         }
         self.sync_panics()?;
-        self.rules
-            .retain(|(file, line), _| desired.get(file).is_some_and(|lines| lines.contains(line)));
         let cursor = self.cursor.clone();
         let files: BTreeSet<_> = (self.sent.keys())
             .chain(desired.keys())
@@ -974,45 +943,22 @@ impl Session {
             .collect();
         for file in files {
             let Some(path) = file.to_str() else { continue };
-            let rules: BTreeMap<_, _> = desired
-                .get(&file)
-                .into_iter()
-                .flatten()
-                .map(|&line| {
-                    let mut rules = self
-                        .rules
-                        .get(&(file.clone(), line))
-                        .cloned()
-                        .unwrap_or_default();
-                    if !self.conditional {
-                        rules.condition = None;
-                    }
-                    if !self.hit_conditional {
-                        rules.hit = None;
-                    }
-                    (line, rules)
-                })
+            let wanted: BTreeMap<_, _> = (desired.get(&file).into_iter().flatten())
+                .filter(|(_, breakpoint)| !breakpoint.off)
+                .map(|(&line, breakpoint)| (line, breakpoint.clone()))
                 .chain(
                     (cursor.iter())
                         .filter(|(target, _)| *target == file)
-                        .map(|(_, line)| (*line, Rules::default())),
+                        .map(|(_, line)| (*line, Wanted::default())),
                 )
                 .collect();
-            if self.sent.get(&file) == Some(&rules) {
+            if self.sent.get(&file).unwrap_or(&BTreeMap::new()) == &wanted {
                 continue;
             }
-            let breakpoints = rules
-                .iter()
-                .filter_map(|(&line, rules)| {
-                    Some(SourceBreakpoint {
-                        line: i64::try_from(line).ok()?,
-                        condition: rules.condition.clone(),
-                        hit_condition: rules.hit.clone(),
-                        ..Default::default()
-                    })
-                })
+            let breakpoints = (wanted.iter())
+                .filter_map(|(&line, breakpoint)| self.request_for(line, breakpoint))
                 .collect();
-            let lines = rules.keys().copied().collect();
+            let lines = wanted.keys().copied().collect();
             self.pending.retain(
                 |_, request| !matches!(request, Pending::Breakpoints(path, _) if path == &file),
             );
@@ -1028,13 +974,28 @@ impl Session {
                 Pending::Breakpoints(file.clone(), lines),
             )?;
             self.verified.retain(|(path, _), _| path != &file);
-            if rules.is_empty() {
+            if wanted.is_empty() {
                 self.sent.remove(&file);
             } else {
-                self.sent.insert(file, rules);
+                self.sent.insert(file, wanted);
             }
         }
         Ok(())
+    }
+
+    /// What the adapter is asked for, as far as it can do that.
+    fn request_for(&self, line: usize, breakpoint: &Wanted) -> Option<SourceBreakpoint> {
+        let condition = breakpoint.condition.clone();
+        let message = breakpoint.message.as_ref();
+        Some(SourceBreakpoint {
+            line: i64::try_from(line).ok()?,
+            condition: condition.filter(|_| self.conditional),
+            hit_condition: (self.counts && breakpoint.skip > 0)
+                .then(|| adapter::after(&self.adapter, breakpoint.skip)),
+            log_message: (message.filter(|_| self.writes_messages))
+                .map(|message| format!("{message}\n")),
+            ..Default::default()
+        })
     }
 
     /// Asks the adapter to stop where the program panics, or not to any more.
@@ -1074,16 +1035,37 @@ impl Session {
         self.control(Control::Continue)
     }
 
-    pub(super) fn description(&self, file: &Path, line: usize) -> &'static str {
-        if self
-            .verified
-            .get(&(file.to_owned(), line))
-            .is_some_and(|breakpoint| breakpoint.verified)
-        {
-            breakpoints::VERIFIED
-        } else {
-            breakpoints::UNVERIFIED
+    /// What the debugger makes of the breakpoint on `line`.
+    pub(super) fn uses(&self, file: &Path, line: usize) -> Use {
+        let answer = self.verified.get(&(file.to_owned(), line));
+        match answer {
+            Some(breakpoint) if breakpoint.verified => Use::Placed,
+            _ => Use::Refused,
         }
+    }
+
+    /// Why the debugger cannot use `breakpoint` as it is, if that is known.
+    pub(super) fn problem(&self, file: &Path, line: usize, breakpoint: &Wanted) -> Option<String> {
+        let missing = [
+            (
+                breakpoint.condition.is_some() && !self.conditional,
+                "This debugger cannot check conditions.",
+            ),
+            (
+                breakpoint.skip > 0 && !self.counts,
+                "This debugger cannot count how often a breakpoint is passed.",
+            ),
+            (
+                breakpoint.message.is_some() && !self.writes_messages,
+                "This debugger cannot write messages, so the program stops.",
+            ),
+        ];
+        if let Some((_, reason)) = missing.iter().find(|(is_missing, _)| *is_missing) {
+            return Some((*reason).into());
+        }
+        let answer = self.verified.get(&(file.to_owned(), line))?;
+        let reason = answer.message.as_ref().filter(|_| !answer.verified)?;
+        Some(format!("The debugger cannot use it: {}", bounded(reason)))
     }
 
     pub(super) fn permits(&self, control: Control) -> bool {

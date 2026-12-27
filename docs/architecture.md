@@ -1234,16 +1234,17 @@ its decoration strip beside the text, and move with the text while it is
 edited, before a plugin answers. They are repeated along the scroll bar. A
 `Shade` tints the line number, so that coverage and changes are both seen. A `Disc`
 and an `Arrow` stand left of the line numbers, in a column that is always there,
-so that showing a sign or a button never moves the text. The line of an `Arrow`
-has a band. An `Icon` is a button in the same column. Of several marks with the
-same shape on a line, the one with the most important tone is drawn, and a sign
-hides an icon.
+so that showing a sign or a button never moves the text. A `RuledDisc` is a disc
+with two lines in it. The line of an `Arrow` has a band. An `Icon` is a button in
+the same column. Of several marks with the same shape on a line, the one with the
+most important tone is drawn, and a sign hides an icon.
 
 Modules contribute commands for the marks of a kind to the menu
 `MenuContext::Gutter(kind)`. A click on a bar, a gap or an icon passes the
 clicked place to the command, as a `GutterClick`; if the menu has several
 commands, it opens first. A click elsewhere left of the bars goes to the
-handlers registered with `on_gutter_click`, which put breakpoints there.
+handlers registered with `on_gutter_click`, which put breakpoints there. A
+right-click there opens the menu of the line's mark, first the one of a disc.
 
 The editing session tracks byte positions through typing and undo so marks
 can return to their original lines after a join is undone. The document
@@ -2660,14 +2661,15 @@ attaches. Permission errors preserve GDB's reason with ptrace guidance.
 The stack view and output offer rebuild guidance when line
 information is unavailable for the selected frame.
 
-Editor sessions own live breakpoint anchors and remap them with edits. The
-Rust module keeps the requested lines in local session state, keyed by
-workspace and source file, and treats verification and the current execution
-line as temporary adapter state. Conditions and hit counts apply to existing
-breakpoints in the live session and are sent only when the corresponding
-adapter capability is present. Editing a source file clears its options
-so they cannot move to another breakpoint when editor anchors remap. The
-adapter determines their syntax and hit-count semantics.
+Editor sessions own the marks of breakpoints and move them with edits. A mark
+that stays has an `anchor`, by which the Rust module finds what the breakpoint
+does: its condition, how many times it is skipped, its message, and whether it is
+off. The module keeps that with the lines in the local session state, by project
+and source file, and treats verification and the current execution line as
+temporary state of the adapter. A breakpoint that is put back where it was just
+removed does what it did before. Each rule is sent only to an adapter that
+supports it; else the Breakpoints pane says what is missing. The adapter
+evaluates the expressions.
 
 On a stop the Rust plugin requests threads and the stopped thread's stack.
 The top frame opens in the existing editor when it has an existing local

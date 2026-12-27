@@ -14,7 +14,7 @@ pub(super) const SCENARIO: NativeScenario = NativeScenario {
         "debug-variables",
         "debug-watch-error",
         "debug-console",
-        "debug-breakpoint-options",
+        "debug-breakpoint-rules",
         "debug-stack",
         "debug-watch-refreshed",
         "debug-value-set",
@@ -29,7 +29,7 @@ const FRAMES: &str = "view.rust.debug.stack.node.frame-";
 const VALUES: &str = "view.rust.debug.variables.node.";
 const WATCHES: &str = "view.rust.debug.watches";
 const CONSOLE: &str = "view.rust.debug.console";
-const BREAKPOINT: &str = "view.rust.debug.breakpoint-options";
+const BREAKPOINTS: &str = "view.rust.debug.breakpoints";
 
 pub(super) fn debug_rust(ui: &mut Ui<'_>) -> Outcome {
     prepare_debug(ui)?;
@@ -195,9 +195,6 @@ pub(super) fn debug_rust(ui: &mut Ui<'_>) -> Outcome {
             "Nothing is being debugged",
         )?;
     }
-    ui.click("menu.debug")?;
-    ui.expect_absent("menu.debug.breakpoint-options")?;
-    ui.press("escape")?;
     ui.checkpoint("debug-session-ended")
 }
 
@@ -333,18 +330,14 @@ fn inspect_debug_stop(ui: &mut Ui<'_>) -> Outcome {
     })?;
     ui.checkpoint("debug-console")?;
 
-    open_debug_panel(ui, "breakpoint-options")?;
-    ui.click(&format!("{BREAKPOINT}.node.condition"))?;
-    submit(ui, BREAKPOINT, "1 == 1")?;
-    debug_row(ui, BREAKPOINT, "Condition: 1 == 1")?;
-    ui.click(&format!("{BREAKPOINT}.node.hit"))?;
-    submit(ui, BREAKPOINT, "0")?;
-    debug_row(ui, BREAKPOINT, "Hit count: 0")?;
-    ui.checkpoint("debug-breakpoint-options")?;
-    let close = "dialog.rust.debug.breakpoint-options.close";
-    ui.click(close)?;
-    // The closing dialog still occludes the menu until its exit finishes.
-    ui.expect_absent(close)
+    // The menu of the mark leads to what the breakpoint does.
+    ui.right_click("doc.gutter.13")?;
+    ui.click("context.gutter.breakpoint.edit")?;
+    ui.expect_focused(&format!("{BREAKPOINTS}.field.condition"))?;
+    ui.type_text("1 == 1")?;
+    ui.press("enter")?;
+    ui.expect_text_contains("doc.gutter.13", "Verified breakpoint if 1 == 1")?;
+    ui.checkpoint("debug-breakpoint-rules")
 }
 
 fn submit(ui: &mut Ui<'_>, view: &str, text: &str) -> Outcome {

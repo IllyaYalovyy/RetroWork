@@ -269,19 +269,22 @@ to closed files, but the marks of such a file are right when it is opened.
   a step changes the panes at once without emptying them first, and changed
   values have another colour. A value can be copied, watched and, when the
   adapter supports it, set (F2). Watches are editable, can index vectors and maps,
-  reevaluate per frame at each stop and are saved with the session of the IDE.
-  The bounded Debug Console shows program output and evaluates expressions in the
-  selected frame.
-- With GDB, a step and Continue finish the current line, also when it has several
-  places where a breakpoint stops. Steps stay out of the standard library, enter
+  compare with texts and variants and ask for a length, reevaluate per frame at
+  each stop and are saved with the session of the IDE. The bounded Debug Console
+  shows program output, evaluates expressions in the selected frame and changes
+  values by assignments.
+- With GDB, a line stops the program once each time the program comes to it, also
+  when it has several places where a breakpoint stops. Steps stay out of the standard library, enter
   closures that it calls, and return from it to the project.
 - Run to Cursor (F4) continues to the line of the caret. A panic stops the
   program in the topmost frame of the project, unless Debug > Stop at Panics
   (`rust.debug-stop-at-panics`) is off.
-- Conditional and hit-count breakpoint options are available in a session
-  when the adapter advertises support. Session end clears inspection data
-  and breakpoint options. The console keeps what the program wrote until
-  the next session. GDB 18.1 drives the native
+- A breakpoint can have a condition, leave out the first times, write a message
+  instead of stopping the program, and be off (Shift+F9, or the menu of its mark).
+  Debug > Breakpoints lists those of the open projects beside a form. All of this
+  is kept over edits and restarts, and works when the adapter supports it. The end
+  of a session clears the inspection data. The console keeps what the program wrote
+  until the next session. GDB 18.1 drives the native
   `debug-rust` scenario. CodeLLDB
   1.12.1 is a configured stdio alternative for launches. On Linux a
   per-session supervisor reaps the adapter’s remaining descendants at

@@ -212,6 +212,39 @@ fn complete_from_the_editor_context_menu_uses_the_caret_list(cx: &mut TestAppCon
     scenarios::complete_by_context_menu(&mut ui).unwrap();
 }
 
+/// The mark of a breakpoint leads to what it does, and the list turns it off.
+#[gpui::test]
+fn a_breakpoint_is_changed_from_its_mark(cx: &mut TestAppContext) {
+    const LIST: &str = "view.rust.debug.breakpoints";
+    cx.background_executor.allow_parking();
+    let folder = tempfile::tempdir().unwrap();
+    let workspace = copy_rust_workspace(&folder.path().canonicalize().unwrap());
+    let (mut platform, _) = open_rust_main(&workspace, rust_modules());
+    let open = CommandId::literal(retrowork_projects::COMMAND_OPEN);
+    let project = serde_json::json!({ "directory": workspace });
+    platform.execute(&open, Some(&project)).unwrap();
+    let mut driver = Headless::launch(cx, platform);
+    let mut ui = Ui::new(&mut driver);
+    let mark = "doc.gutter.2";
+    ui.click(mark).unwrap();
+    ui.expect_text_contains(mark, "Breakpoint").unwrap();
+    ui.right_click(mark).unwrap();
+    ui.click("context.gutter.breakpoint.edit").unwrap();
+    ui.expect_focused(&format!("{LIST}.field.condition"))
+        .unwrap();
+    ui.type_text("count > 3").unwrap();
+    ui.press("enter").unwrap();
+    ui.expect_text_contains(mark, "Breakpoint if count > 3")
+        .unwrap();
+    let row = format!("{LIST}.node.1");
+    ui.click(&format!("{row}.check")).unwrap();
+    ui.expect_text_contains(mark, "Disabled breakpoint if count > 3")
+        .unwrap();
+    ui.click(&row).unwrap();
+    ui.press("delete").unwrap();
+    ui.expect_absent(&row).unwrap();
+}
+
 /// Claude writes tests for the function at the caret. Cargo runs them before
 /// they are listed, and a double click puts one into the file.
 #[gpui::test]

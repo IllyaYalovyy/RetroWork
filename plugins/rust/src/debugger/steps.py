@@ -1,10 +1,8 @@
 # How GDB goes through a Rust program.
 #
-# A line with a loop or a `println!` has several places where a breakpoint stops.
-# While the program is on that line, only the first one counts. Steps stay out of
-# the standard library. When a step leaves a function that a library has called,
-# such as a closure, it goes on to the next closure or to the project's call of
-# the library.
+# Steps go from line to line and stay out of the standard library. When a step
+# leaves a function that a library has called, such as a closure, it goes on to
+# the next closure or to the project's call of the library.
 
 import os
 import re
@@ -32,37 +30,31 @@ surprised = False
 
 
 def go(name):
-    """The commands of GDB for `name`, which is `next`, `step`, `finish` or
-    `continue`. Each one starts when the one before has come to its end."""
-    steps = name in ("next", "step")
-    if steps and surprised:
+    """The commands of GDB for `name`, which is `next`, `step` or `finish`. Each
+    one starts when the one before has come to its end."""
+    if name == "finish":
+        frame = gdb.newest_frame()
+        yield from leave(frame) if is_own(frame) else [name]
+        return
+    if surprised:
         yield from to_project([])
     frame = gdb.newest_frame()
     own, function = is_own(frame), frame.function()
-    with one_stop_in_line(frame) as others:
-        if steps:
-            gdb.execute("skip enable" if own else "skip disable", to_string=True)
-            with stops_in(closures(frame) if own and name == "step" else []):
-                line, seen = frame.find_sal().line, set()
-                # GDB can stop at each part of a line. When the program comes
-                # to the same part again, a loop has brought it back.
-                while (
-                    gdb.newest_frame() == frame
-                    and frame.find_sal().line == line
-                    and frame.pc() not in seen
-                ):
-                    seen.add(frame.pc())
-                    yield name
-        elif others:
-            yield "next"
-    if name == "continue":
-        yield name
-    elif frame.is_valid():
-        if name == "finish":
-            yield from leave(frame) if own else [name]
-    elif own:
+    gdb.execute("skip enable" if own else "skip disable", to_string=True)
+    with stops_in(closures(frame) if own and name == "step" else []):
+        line, seen = frame.find_sal().line, set()
+        # GDB can stop at each part of a line. When the program comes to the same
+        # part again, a loop has brought it back.
+        while (
+            gdb.newest_frame() == frame
+            and frame.find_sal().line == line
+            and frame.pc() not in seen
+        ):
+            seen.add(frame.pc())
+            yield name
+    if own and not frame.is_valid():
         caller = own_caller(gdb.newest_frame())
-        yield from to_project([function, *(closures(caller) if caller else [])] if steps else [])
+        yield from to_project([function, *(closures(caller) if caller else [])])
 
 
 def to_project(functions):
@@ -149,45 +141,11 @@ def stops_in(functions):
                 entry.delete()
 
 
-@contextmanager
-def one_stop_in_line(frame):
-    """Keeps breakpoints from stopping the program again in the line of `frame`.
-    Gives the addresses where they would."""
-    line, function = frame.find_sal().line, frame.function()
-    others = {
-        place.address
-        for place in places()
-        if function is not None
-        and place.function == function.linkage_name
-        and place.source is not None
-        and place.source[1] == line
-        and place.address != frame.pc()
-    }
-    switch(others, False)
-    try:
-        yield others
-    finally:
-        switch(others, True)
-
-
-def places():
-    """All places where breakpoints stop the program."""
-    for stop in gdb.breakpoints():
-        yield from stop.locations or ()
-
-
-def switch(addresses, on):
-    with quietly():
-        for place in places():
-            if place.address in addresses:
-                place.enabled = on
-
-
 def run(command, *options):
     """Starts what the user has asked for with a GDB command."""
     global commands
     name = command.removesuffix(" &")
-    if name not in ("next", "step", "finish", "continue"):
+    if name not in ("next", "step", "finish"):
         return execute(command, *options)
     commands = go(name)
     try:

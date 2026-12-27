@@ -1,6 +1,7 @@
 //! Rust debugging commands, editor annotations and session lifetime.
 
 mod adapter;
+mod breakpoint_list;
 mod breakpoints;
 mod console;
 mod inspection;
@@ -34,7 +35,7 @@ use serde_json::Value;
 
 use crate::MODULE_ID;
 use adapter::Adapter;
-use breakpoints::Breakpoints;
+use breakpoints::{Breakpoints, Use};
 use console::Console;
 use panes::{Panes, Texts};
 use session::{Effect, Phase, Session};
@@ -329,8 +330,7 @@ impl Debugger {
             return;
         };
         let breakpoints = self.breakpoints.borrow();
-        let empty = Default::default();
-        let desired = breakpoints.saved.get(&session.root).unwrap_or(&empty);
+        let desired = breakpoints.of(&session.root);
         let result = match update {
             Update::Closed(reason) => {
                 let attached = session.attached;
@@ -464,8 +464,7 @@ impl Debugger {
                 .as_mut()
                 .ok_or_else(|| CommandError::failed("start a debug session first"))?;
             let breakpoints = self.breakpoints.borrow();
-            let empty = Default::default();
-            let desired = breakpoints.saved.get(&session.root).unwrap_or(&empty);
+            let desired = breakpoints.of(&session.root);
             (session.run_to(file, line, desired)).map_err(CommandError::failed)?;
         }
         cx.shell
@@ -475,18 +474,27 @@ impl Debugger {
     }
 
     fn toggle(&self, click: GutterClick, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
-        let mut breakpoints = self.breakpoints.borrow_mut();
-        let edited = breakpoints.update_documents(&self.workspace, cx);
-        if let Some(session) = self.session.borrow_mut().as_mut() {
-            session.forget_edited_rules(&edited);
-        }
-        breakpoints.toggle(click, &self.workspace, cx)
+        self.with_breakpoints(cx, |breakpoints, cx| {
+            breakpoints.toggle(click, &self.workspace, cx)
+        })
     }
 
-    /// Marks the lines where the program stands, and tells whether the adapter
-    /// knows the breakpoints.
+    /// Lets `act` change the breakpoints where the last edits have moved them.
+    fn with_breakpoints<T>(
+        &self,
+        cx: &mut CommandContext<'_>,
+        act: impl FnOnce(&mut Breakpoints, &mut CommandContext<'_>) -> T,
+    ) -> T {
+        let mut breakpoints = self.breakpoints.borrow_mut();
+        breakpoints.update_documents(&self.workspace, cx);
+        act(&mut breakpoints, cx)
+    }
+
+    /// Marks the lines where the program stands, and tells what the breakpoints
+    /// do and whether the adapter knows them.
     fn show_marks(&self, cx: &mut CommandContext<'_>) -> Result<(), String> {
         let session = self.session.borrow();
+        let breakpoints = self.breakpoints.borrow();
         let places = session.as_ref().map_or_else(Vec::new, Session::places);
         let sources: Vec<_> = cx
             .shell
@@ -501,25 +509,27 @@ impl Debugger {
                 .map(|place| (place.line, standing(place.next)))
                 .collect();
             let revision = source.revision();
-            for mark in
+            for shown in
                 (source.gutter_marks().iter()).filter(|mark| mark.owner.as_str() == MODULE_ID)
             {
-                let line = mark.mark.line;
-                if mark.mark.kind == CURRENT {
-                    let shown = places
+                let line = shown.mark.line;
+                if shown.mark.kind == CURRENT {
+                    let place = places
                         .iter()
-                        .position(|(at, (text, _))| *at == line && *text == mark.mark.description);
-                    if let Some(shown) = shown {
-                        places.remove(shown);
+                        .position(|(at, (text, _))| *at == line && *text == shown.mark.description);
+                    if let Some(place) = place {
+                        places.remove(place);
                     } else {
                         let _ = cx.remove_gutter_mark(id, revision, line, CURRENT);
                     }
-                } else if mark.mark.kind == breakpoints::KIND {
-                    let desc = session
-                        .as_ref()
-                        .map_or(breakpoints::SET, |session| session.description(&path, line));
-                    if mark.mark.description != desc {
-                        breakpoints::mark(id, revision, line, desc, cx)
+                } else if shown.mark.kind == breakpoints::KIND
+                    && let Some(breakpoint) = breakpoints.at(&path, line)
+                {
+                    let used =
+                        (session.as_ref()).map_or(Use::None, |session| session.uses(&path, line));
+                    let (mark, tone) = breakpoint.mark(line, used);
+                    if (&shown.mark, shown.tone) != (&mark, tone) {
+                        cx.set_gutter_mark_with_tone(id, revision, mark, tone)
                             .map_err(|error| error.to_string())?;
                     }
                 }
@@ -551,13 +561,12 @@ fn standing(next: bool) -> (&'static str, Tone) {
 impl DocumentObserver for Debugger {
     fn update_documents(&self, cx: &mut CommandContext<'_>) {
         let mut breakpoints = self.breakpoints.borrow_mut();
-        let edited = breakpoints.update_documents(&self.workspace, cx);
+        breakpoints.update_documents(&self.workspace, cx);
         let result = self
             .session
             .borrow_mut()
             .as_mut()
             .map_or(Ok(()), |session| {
-                session.forget_edited_rules(&edited);
                 if !session.attached
                     && self
                         .workspace
@@ -566,8 +575,7 @@ impl DocumentObserver for Debugger {
                 {
                     return Err("Debug project closed".into());
                 }
-                let empty = Default::default();
-                session.sync_breakpoints(breakpoints.saved.get(&session.root).unwrap_or(&empty))
+                session.sync_breakpoints(breakpoints.of(&session.root))
             });
         drop(breakpoints);
         if let Err(reason) = result.and_then(|()| self.show_marks(cx)) {
@@ -582,9 +590,8 @@ impl DocumentObserver for Debugger {
 
 impl SessionState for Debugger {
     fn save(&self) -> Value {
-        let breakpoints = serde_json::to_value(&self.breakpoints.borrow().saved);
         serde_json::json!({
-            "breakpoints": breakpoints.unwrap_or_default(),
+            "breakpoints": self.breakpoints.borrow().save(),
             "watches": self.panes.watches.borrow().save(),
         })
     }
@@ -592,9 +599,7 @@ impl SessionState for Debugger {
     fn restore(&self, saved: &Value, _reopen: bool, _cx: &mut CommandContext<'_>) {
         // Before watches were saved, the breakpoints were all there was.
         let breakpoints = saved.get("breakpoints").unwrap_or(saved);
-        if let Ok(snapshot) = serde_json::from_value(breakpoints.clone()) {
-            self.breakpoints.borrow_mut().restore(snapshot);
-        }
+        self.breakpoints.borrow_mut().restore(breakpoints.clone());
         let watches = saved.get("watches").cloned().unwrap_or_default();
         if let Ok(watches) = serde_json::from_value(watches) {
             self.panes.watches.borrow_mut().restore(watches);
@@ -919,5 +924,6 @@ pub(super) fn contribute(
     )?;
     cx.menu_item(menu, "detach", "Detach", detach, None, 117)?;
     panes::contribute(cx, &debugger)?;
-    views::contribute(cx, &debugger)
+    views::contribute(cx, &debugger)?;
+    breakpoint_list::contribute(cx, &debugger)
 }

@@ -94,12 +94,22 @@ impl Adapter {
             "-iex",
             &python(include_str!("values.py")),
             "-iex",
+            &python(include_str!("breakpoints.py")),
+            "-iex",
             &python(include_str!("steps.py")),
             "-i",
             "dap",
         ]);
         spec.env.insert("RUSTUP_AUTO_INSTALL".into(), "0".into());
         spec
+    }
+}
+
+/// What tells `adapter` to pass a breakpoint `count` times before it counts.
+pub(super) fn after(adapter: &str, count: u32) -> String {
+    match adapter {
+        "gdb" => count.to_string(),
+        _ => format!("> {count}"),
     }
 }
 

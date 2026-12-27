@@ -181,7 +181,7 @@ impl SourceGutter {
 
     /// What stands over the gutter: the signs, the buttons and the texts about
     /// the marks. With `clickable`, a press beside a line is reported to the
-    /// plugins.
+    /// plugins, and one with the right button opens the menu of the line's mark.
     pub(super) fn controls(
         &self,
         view: DocumentView,
@@ -192,6 +192,7 @@ impl SourceGutter {
     ) -> AnyElement {
         let input = input.clone();
         let (pressed, target) = (input.clone(), workbench.clone());
+        let (known, menus) = (self.marks.clone(), self.actions.clone());
         let frame = frame.clone();
         let marks = self.marks.clone();
         let revision = self.revision;
@@ -239,9 +240,8 @@ impl SourceGutter {
                         .collect();
                     let shade = strongest(row_marks, |shape| shape == GutterShape::Shade);
                     shades.extend(shade.map(|mark| (mark.tone, numbers)));
-                    let sign = [GutterShape::Disc, GutterShape::Arrow]
-                        .into_iter()
-                        .find_map(|shape| strongest(row_marks, |other| other == shape));
+                    let sign = strongest(row_marks, is_disc)
+                        .or_else(|| strongest(row_marks, |shape| shape == GutterShape::Arrow));
                     signs.extend(sign.map(|mark| (mark.mark.shape, mark.tone, column.center())));
                     let icon = strongest(row_marks, is_icon).filter(|_| sign.is_none());
                     let id = format!("{prefix}.gutter.{line}");
@@ -344,26 +344,40 @@ impl SourceGutter {
                 }
                 window.set_cursor_style(CursorStyle::PointingHand, &hitbox);
                 window.on_mouse_event(move |press: &MouseDownEvent, phase, window, cx| {
-                    if phase != DispatchPhase::Bubble
-                        || press.button != MouseButton::Left
-                        || !hitbox.is_hovered(window)
-                    {
+                    if phase != DispatchPhase::Bubble || !hitbox.is_hovered(window) {
                         return;
                     }
                     let hit = pressed.read(cx).hit_test(press.position);
-                    if let Some(row) = hit.filter(|hit| !hit.spacer).and_then(|hit| hit.row) {
-                        cx.stop_propagation();
-                        window.prevent_default();
-                        let click = GutterClick {
-                            document,
-                            line: row + 1,
-                            revision,
-                        };
-                        let _ = target.update(cx, |this, cx| {
-                            this.platform.gutter_click(click);
-                            this.after_change(window, cx);
-                        });
+                    let Some(row) = hit.filter(|hit| !hit.spacer).and_then(|hit| hit.row) else {
+                        return;
+                    };
+                    let click = GutterClick {
+                        document,
+                        line: row + 1,
+                        revision,
+                    };
+                    let has_menu = |kind: &str| menus.iter().any(|menu| menu.kind == kind);
+                    let mark = (known.iter())
+                        .filter(|mark| mark.mark.line == click.line && has_menu(&mark.mark.kind))
+                        .max_by_key(|mark| is_disc(mark.mark.shape));
+                    match (press.button, mark) {
+                        (MouseButton::Left, _) => {
+                            let _ = target.update(cx, |this, cx| {
+                                this.platform.gutter_click(click);
+                                this.after_change(window, cx);
+                            });
+                        }
+                        (MouseButton::Right, Some(mark)) => {
+                            let menu = MenuContext::Gutter(mark.mark.kind.clone());
+                            let origin = Some(MenuOrigin::Gutter(click));
+                            let _ = target.update(cx, |this, cx| {
+                                this.open_context_menu(menu, press.position, origin, window, cx);
+                            });
+                        }
+                        _ => return,
                     }
+                    cx.stop_propagation();
+                    window.prevent_default();
                 });
             },
         )
@@ -407,6 +421,10 @@ fn about_line(id: String, text: String) -> AnyElement {
         .into_any_element()
 }
 
+fn is_disc(shape: GutterShape) -> bool {
+    matches!(shape, GutterShape::Disc | GutterShape::RuledDisc)
+}
+
 /// Paints a disc, or an arrow that points at the text. A muted disc is hollow.
 fn paint_sign(
     shape: GutterShape,
@@ -417,13 +435,20 @@ fn paint_sign(
 ) {
     let color = mark_color(tone, cx);
     let bounds = Bounds::centered_at(center, size(px(SIGN), px(SIGN)));
-    if shape == GutterShape::Disc {
-        let disc = if tone == Tone::Muted {
-            outline(bounds, color, BorderStyle::Solid).border_widths(px(1.5))
+    if is_disc(shape) {
+        let (disc, ink) = if tone == Tone::Muted {
+            let ring = outline(bounds, color, BorderStyle::Solid);
+            (ring.border_widths(px(1.5)), color)
         } else {
-            gpui::fill(bounds, color)
+            (gpui::fill(bounds, color), cx.theme().background)
         };
         window.paint_quad(disc.corner_radii(px(SIGN / 2.)));
+        for y in [-1.5, 1.5] {
+            if shape == GutterShape::RuledDisc {
+                let rule = Bounds::centered_at(center + point(px(0.), px(y)), size(px(5.), px(1.)));
+                window.paint_quad(gpui::fill(rule, ink));
+            }
+        }
         return;
     }
     let at = |x: f32, y: f32| bounds.origin + point(px(SIGN * x), px(SIGN * y));

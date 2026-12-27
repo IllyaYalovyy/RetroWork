@@ -1,25 +1,24 @@
 //! Workbench contributions for inspecting and interacting with a debug session.
 
-use std::{cell::RefCell, path::PathBuf, rc::Rc};
+use std::rc::Rc;
 
 use retrowork_platform::{
-    ActivationContext, ActivationError, CommandContext, CommandDefinition, CommandError, CommandId,
-    DocumentId, FocusTarget, InputModel, MenuId, ProfileSpec, Shell, TextLog, TextModel, TreeModel,
-    TreeNode, ViewContent, ViewEvent, ViewId, ViewLocation, ViewProvider,
+    ActivationContext, ActivationError, CommandContext, CommandError, CommandId, FocusTarget,
+    InputModel, MenuId, ProfileSpec, Shell, TextLog, TextModel, TreeModel, ViewContent, ViewEvent,
+    ViewId, ViewLocation, ViewProvider,
 };
 
 use super::{
     BUTTONS, Debugger, MENU, STOP,
     inspection::StackRow,
     panes::{Pane, expression},
-    session::{Phase, Rule, Session},
+    session::{Phase, Session},
 };
 
 const STACK: &str = "rust.debug.stack";
 pub(super) const VARIABLES: &str = "rust.debug.variables";
 pub(super) const WATCHES: &str = "rust.debug.watches";
 const CONSOLE: &str = "rust.debug.console";
-const BREAKPOINT: &str = "rust.debug.breakpoint-options";
 
 #[derive(Clone, Copy)]
 enum Panel {
@@ -27,52 +26,15 @@ enum Panel {
     Variables,
     Watches,
     Console,
-    Breakpoint,
 }
 
 struct View {
     debugger: Rc<Debugger>,
     panel: Panel,
-    breakpoint: Rc<RefCell<Option<BreakpointEdit>>>,
-}
-
-#[derive(Clone)]
-struct BreakpointEdit {
-    generation: u64,
-    document: DocumentId,
-    revision: u64,
-    root: PathBuf,
-    file: PathBuf,
-    line: usize,
-    rule: Option<Rule>,
-}
-
-impl View {
-    fn breakpoint(&self, shell: &Shell) -> Option<BreakpointEdit> {
-        let edit = self.breakpoint.borrow();
-        let edit = edit.as_ref()?;
-        let source = shell.document(edit.document)?.provider.session()?;
-        if source.path() != edit.file || source.revision() != edit.revision {
-            return None;
-        }
-        if edit.generation != self.debugger.generation.get()
-            || !self
-                .debugger
-                .breakpoints
-                .borrow()
-                .saved
-                .get(&edit.root)
-                .and_then(|lines| lines.get(&edit.file))
-                .is_some_and(|lines| lines.contains(&edit.line))
-        {
-            return None;
-        }
-        Some(edit.clone())
-    }
 }
 
 impl ViewProvider for View {
-    fn content(&self, shell: &Shell) -> ViewContent {
+    fn content(&self, _: &Shell) -> ViewContent {
         let active = self.debugger.session.borrow();
         let session = active
             .as_ref()
@@ -115,37 +77,6 @@ impl ViewProvider for View {
                         .map(|_| input("Evaluate in selected frame and press Enter")),
                 )
             }
-            Panel::Breakpoint => {
-                let mut model = TreeModel {
-                    empty_hint: "Breakpoint options are unavailable".into(),
-                    ..TreeModel::default()
-                };
-                if let (Some(session), Some(edit)) = (session, self.breakpoint(shell)) {
-                    for (rule, supported, id, title) in [
-                        (
-                            Rule::Condition,
-                            session.conditional,
-                            "condition",
-                            "Condition",
-                        ),
-                        (Rule::Hit, session.hit_conditional, "hit", "Hit count"),
-                    ] {
-                        if supported {
-                            let current =
-                                session.rule(&edit.file, edit.line, rule).unwrap_or("None");
-                            model
-                                .roots
-                                .push(TreeNode::leaf(id, format!("{title}: {current}")));
-                            if edit.rule == Some(rule) {
-                                model.selected = Some(id.into());
-                                model.input =
-                                    Some(input("Enter a value, or submit an empty field to clear"));
-                            }
-                        }
-                    }
-                }
-                ViewContent::Tree(model)
-            }
         }
     }
 
@@ -156,7 +87,7 @@ impl ViewProvider for View {
                 ViewEvent::InputSubmitted(text) => return self.debugger.watch(&text, cx),
                 event => return self.debugger.row_event(Pane::Watches, event, cx),
             },
-            Panel::Stack | Panel::Console | Panel::Breakpoint => {}
+            Panel::Stack | Panel::Console => {}
         }
         let mut active = self.debugger.session.borrow_mut();
         let Some(session) = active
@@ -203,40 +134,6 @@ impl ViewProvider for View {
                 retrowork_editor::open_source(cx.shell, &path, point);
                 cx.shell.request_focus(FocusTarget::DocumentEditor);
             }
-            (Panel::Breakpoint, ViewEvent::TreeSelect(id)) => {
-                let rule = match id.as_str() {
-                    "condition" if session.conditional => Rule::Condition,
-                    "hit" if session.hit_conditional => Rule::Hit,
-                    _ => return Ok(()),
-                };
-                if let Some(edit) = self.breakpoint.borrow_mut().as_mut() {
-                    edit.rule = Some(rule);
-                }
-            }
-            (Panel::Breakpoint, ViewEvent::InputSubmitted(text)) => {
-                let Some(edit) = self.breakpoint(cx.shell) else {
-                    return Ok(());
-                };
-                let Some(rule) = edit.rule.filter(|rule| match rule {
-                    Rule::Condition => session.conditional,
-                    Rule::Hit => session.hit_conditional,
-                }) else {
-                    return Ok(());
-                };
-                let value = if text.trim().is_empty() {
-                    None
-                } else {
-                    Some(expression(&text)?.to_owned())
-                };
-                session.set_rule(edit.file, edit.line, rule, value);
-                cx.shell.trace_mut().record(
-                    "debug.breakpoint.rule",
-                    match rule {
-                        Rule::Condition => "condition",
-                        Rule::Hit => "hit count",
-                    },
-                );
-            }
             _ => {}
         }
         Ok(())
@@ -250,42 +147,6 @@ fn input(revision: u64, placeholder: &str) -> InputModel {
         clear_on_submit: true,
         ..InputModel::default()
     }
-}
-
-fn breakpoint_target(debugger: &Debugger, shell: &Shell) -> Result<BreakpointEdit, String> {
-    let active = debugger.session.borrow();
-    let session = active
-        .as_ref()
-        .filter(|session| session.phase != Phase::Stopping)
-        .ok_or("start a debug session first")?;
-    if !session.conditional && !session.hit_conditional {
-        return Err("the adapter does not support breakpoint options".into());
-    }
-    let click = super::toggle_target(shell, &debugger.workspace)?;
-    let file = shell
-        .document(click.document)
-        .and_then(|doc| doc.provider.session())
-        .ok_or("open the breakpoint's source first")?
-        .path();
-    if !debugger
-        .breakpoints
-        .borrow()
-        .saved
-        .get(&session.root)
-        .and_then(|files| files.get(&file))
-        .is_some_and(|lines| lines.contains(&click.line))
-    {
-        return Err("place the cursor on a breakpoint in the debug project".into());
-    }
-    Ok(BreakpointEdit {
-        generation: debugger.generation.get(),
-        document: click.document,
-        revision: click.revision,
-        root: session.root.clone(),
-        file,
-        line: click.line,
-        rule: None,
-    })
 }
 
 /// The arrangement while a program is debugged: its values beside the text, the
@@ -307,99 +168,38 @@ pub(super) fn contribute(
     cx: &mut ActivationContext<'_>,
     debugger: &Rc<Debugger>,
 ) -> Result<(), ActivationError> {
-    let breakpoint = Rc::new(RefCell::new(None));
-    // Keep the existing bottom dock tabs ahead of the debugger views.
-    for (view_order, (panel, id, item, title, location, menu_order)) in (70..).zip([
-        (
-            Panel::Stack,
-            STACK,
-            "stack",
-            "Call Stack",
-            ViewLocation::Bottom,
-            300,
-        ),
-        (
-            Panel::Variables,
-            VARIABLES,
-            "variables",
-            "Variables",
-            ViewLocation::Bottom,
-            301,
-        ),
-        (
-            Panel::Watches,
-            WATCHES,
-            "watches",
-            "Watches",
-            ViewLocation::Bottom,
-            302,
-        ),
-        (
-            Panel::Console,
-            CONSOLE,
-            "console",
-            "Debug Console",
-            ViewLocation::Bottom,
-            303,
-        ),
-        (
-            Panel::Breakpoint,
-            BREAKPOINT,
-            "breakpoint-options",
-            "Breakpoint Options…",
-            ViewLocation::Dialog,
-            201,
-        ),
+    // Behind the panes that the bottom dock shows without a debugger.
+    for (view_order, (panel, id, item, title, menu_order)) in (70..).zip([
+        (Panel::Stack, STACK, "stack", "Call Stack", 300),
+        (Panel::Variables, VARIABLES, "variables", "Variables", 301),
+        (Panel::Watches, WATCHES, "watches", "Watches", 302),
+        (Panel::Console, CONSOLE, "console", "Debug Console", 303),
     ]) {
         let view = ViewId::literal(id);
-        let command = CommandId::literal(id);
+        let provider = View {
+            debugger: debugger.clone(),
+            panel,
+        };
         cx.view(
             view.clone(),
             title,
-            location,
+            ViewLocation::Bottom,
             view_order,
-            Rc::new(View {
-                debugger: debugger.clone(),
-                panel,
-                breakpoint: breakpoint.clone(),
-            }),
+            Rc::new(provider),
         )?;
-        if location != ViewLocation::Dialog {
-            cx.view_on_demand(&view)?;
-        }
-        let debugger = debugger.clone();
-        let edit = breakpoint.clone();
+        cx.view_on_demand(&view)?;
         let title = if matches!(panel, Panel::Stack) {
             "Threads and Call Stack"
         } else {
             title
         };
-        let mut definition = CommandDefinition::new(command.clone(), title, {
-            let debugger = debugger.clone();
-            move |cx| {
-                if matches!(panel, Panel::Breakpoint) {
-                    edit.replace(Some(
-                        breakpoint_target(&debugger, cx.shell).map_err(CommandError::failed)?,
-                    ));
-                }
-                cx.shell.show_view(view.clone());
-                Ok(())
-            }
-        });
-        if matches!(panel, Panel::Breakpoint) {
-            definition = definition
-                .available_when(move |shell, _, _| breakpoint_target(&debugger, shell).map(drop))
-                .hide_when_unavailable();
-        }
-        cx.register_command(definition)?;
-        cx.menu_item(
-            MenuId::literal(MENU),
-            item,
-            title,
-            command,
-            None,
-            menu_order,
-        )?;
+        let command = CommandId::literal(id);
+        cx.command(command.clone(), title, move |cx| {
+            cx.shell.show_view(view.clone());
+            Ok(())
+        })?;
+        let menu = MenuId::literal(MENU);
+        cx.menu_item(menu, item, title, command, None, menu_order)?;
     }
     Ok(())
 }

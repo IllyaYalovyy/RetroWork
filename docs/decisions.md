@@ -269,7 +269,9 @@ Use [dap 0.4.1-alpha1](https://docs.rs/dap/0.4.1-alpha1/dap/)
 (MIT or Apache-2.0) with its `client` feature. It serializes client
 requests and deserializes adapter responses and events, including the
 initialize capabilities. Its request type omits the shared message
-discriminator, so the transport supplies it at the wire boundary.
+discriminator, so the transport supplies it at the wire boundary. It also
+corrects the names of a breakpoint's hit condition and message, which the library
+writes otherwise than the protocol has them.
 `emmy_dap_types` would duplicate the types used here. Reuse the platform
 process runner and the language client's Content-Length framing rather
 than introduce an additional transport dependency.
@@ -295,19 +297,32 @@ printers of the toolchain, because these are not enough for the panes:
   4.7 seconds at every stop. The script reads items when they are asked for and
   reads the slots of a hash map in blocks, which takes 20 milliseconds.
 - GDB reports no variables at all when one of them, not set yet, cannot be read.
-- GDB cannot evaluate an index into a vector or a map.
+- GDB cannot evaluate an index into a vector or a map, a comparison with a string
+  or a variant, or a method such as `len()`, of which a program seldom has a copy
+  that GDB could call. The script replaces these parts by their values and leaves
+  the rest of an expression to GDB.
 
-A second script (`debugger/steps.py`) decides which GDB commands one step takes:
+A second script (`debugger/breakpoints.py`) decides when a breakpoint counts. Rust
+compiles a `println!`, the head of a loop or a line with closures to several pieces
+of code. GDB stops, checks the condition and counts at each of them.
 
-- Rust compiles a `println!` or the head of a loop to several pieces of code, and
-  a breakpoint there stops at each of them, as if a step or Continue had done
-  nothing. The other pieces are off until the program has left the line.
+- The line counts once each time the program comes to it. The script finds that out
+  by the pieces where the same call of a function has been before.
+- A condition can name the variable of a closure, although the line begins outside
+  of it. The place where the name is unknown is left out.
+- GDB turns off a condition with an unknown name without a word when it was set
+  before the start. The script stops the program and reports the reason.
+- GDB writes the values of a message as addresses and types. The script uses the
+  printers of the panes, and sends the parts so that the plugin shortens the names.
+
+A third one (`debugger/steps.py`) decides which GDB commands one step takes:
+
 - `skip` keeps steps out of the standard library, since most lines of Rust call
   it, for example to dereference an `Rc`.
 - GDB leaves a closure into the library that has called it. The script goes on to
   the next closure of the same function, or finishes the library's functions.
 
-Both scripts replace functions of GDB's Python code for the protocol, which has no
+The scripts replace functions of GDB's Python code for the protocol, which has no
 settings for this. Where GDB has other functions there, a script fails to load
 and GDB works in its own way.
 

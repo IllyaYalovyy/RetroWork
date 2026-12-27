@@ -24,9 +24,9 @@ use retrowork_language_server::{
 };
 use retrowork_platform::workspace_edit::PreviewDecision;
 use retrowork_platform::{
-    ActivationContext, ActivationError, CommandError, CommandId, DocumentId, DocumentKind, Module,
-    ModuleManifest, PathRequest, Platform, RowKind, Severity, SourceChoiceEvent, TextPoint,
-    ViewContent, ViewEvent, ViewId, ViewTarget,
+    ActivationContext, ActivationError, CommandError, CommandId, DocumentId, DocumentKind,
+    FieldInput, Module, ModuleManifest, PathRequest, Platform, RowKind, Severity,
+    SourceChoiceEvent, TextPoint, Tone, ViewContent, ViewEvent, ViewId, ViewTarget,
     document_session::{DocumentSession, SourceEvent},
     nodes_to,
     task::{Captured, OutputLine, ProcessSpec},
@@ -4552,6 +4552,28 @@ fn debug_launch_waits_after_an_unresolved_save_conflict_and_can_retry() {
     debug_status(&mut platform, "debug.ended", "exited with status 2", mark);
 }
 
+/// The change of a field in a form.
+fn field(name: &str, text: &str) -> ViewEvent {
+    ViewEvent::FieldChanged(name.into(), FieldInput::Text(text.into()))
+}
+
+/// Sets what the breakpoint on `line` does, and puts one there first if there is
+/// none.
+fn set_breakpoint(platform: &mut Platform, id: DocumentId, line: usize, rules: &[(&str, &str)]) {
+    let source = platform.shell().document(id).unwrap().provider.session();
+    let click = retrowork_platform::GutterClick {
+        document: id,
+        line,
+        revision: source.unwrap().revision(),
+    };
+    let edit = CommandId::literal("rust.debug.edit-breakpoint");
+    platform.execute(&edit, Some(&json!(click))).unwrap();
+    let pane = ViewTarget::View(ViewId::literal("rust.debug.breakpoints"));
+    for (name, text) in rules {
+        platform.view_event(&pane, field(name, text)).unwrap();
+    }
+}
+
 #[test]
 fn debug_breakpoint_follows_edits_and_reopens_from_local_state() {
     let fixture = debug_fixture();
@@ -4592,22 +4614,29 @@ fn debug_breakpoint_follows_edits_and_reopens_from_local_state() {
         .provider
         .session()
         .unwrap();
-    first.gutter_click(retrowork_platform::GutterClick {
-        document: id,
-        revision: source.revision(),
-        line: 13,
-    });
+    set_breakpoint(&mut first, id, 13, &[("condition", "total > 5")]);
     source.edit(format!("// Insert a line\n{}", fs::read_to_string(&file).unwrap()).into());
     debug_command(&mut first, retrowork_editor::COMMAND_SAVE);
     settle(&mut first, "the source reaches disk", |_| {
         !source.status().dirty
     });
-    assert!(
-        source
-            .gutter_marks()
-            .iter()
-            .any(|mark| mark.mark.kind == "breakpoint" && mark.mark.line == 14)
-    );
+    let marked = |source: &DocumentSession, line| {
+        let marks = source.gutter_marks();
+        let mut marks = marks.iter().filter(|mark| mark.mark.kind == "breakpoint");
+        let found = marks.find(|mark| mark.mark.line == line);
+        found.map(|mark| mark.mark.description.clone())
+    };
+    let expected = Some("Breakpoint if total > 5".to_owned());
+    assert_eq!(marked(&source, 14), expected);
+    // One that was removed by mistake comes back as it was.
+    for kept in [None, expected.clone()] {
+        first.gutter_click(retrowork_platform::GutterClick {
+            document: id,
+            revision: source.revision(),
+            line: 14,
+        });
+        assert_eq!(marked(&source, 14), kept);
+    }
     first
         .begin_shutdown()
         .unwrap()
@@ -4625,12 +4654,7 @@ fn debug_breakpoint_follows_edits_and_reopens_from_local_state() {
         .provider
         .session()
         .unwrap();
-    assert!(
-        session
-            .gutter_marks()
-            .iter()
-            .any(|mark| mark.mark.line == 14 && mark.mark.description == "Breakpoint")
-    );
+    assert_eq!(marked(&session, 14), expected);
 }
 
 #[test]
@@ -4975,6 +4999,108 @@ fn main() {
     }
     debug_command(&mut platform, over);
     debug_status(&mut platform, "debug.ended", "exited with status 0", 0);
+}
+
+#[test]
+fn gdb_breakpoints_check_conditions_count_and_write_messages() {
+    let fixture = debug_fixture();
+    let root = fixture.path();
+    let file = root.join("src/main.rs");
+    fs::write(
+        &file,
+        r#"fn main() {
+    let items = [("ant", 1), ("bee", 2), ("cat", 3), ("dog", 4)];
+    let mut sum = Some(0);
+    for (_, price) in items {
+        sum = sum.map(|total| total + price);
+    }
+    let words: Vec<String> = items.iter().map(|item| item.0.to_uppercase()).collect();
+    for word in &words {
+        println!("{word}");
+    }
+    println!("{sum:?}");
+}
+"#,
+    )
+    .unwrap();
+    let mut platform = platform();
+    open_debug_project(&mut platform, root);
+    let id = open(&mut platform, &file);
+    for (line, rules) in [
+        (5, &[("message", "{price} on {sum:?}")][..]),
+        // The line has another place, where there is no such variable.
+        (7, &[("condition", "item.1 == 3")]),
+        (9, &[("condition", "word != \"BEE\""), ("skip", "1")]),
+        (11, &[("condition", "count > 1")]),
+    ] {
+        set_breakpoint(&mut platform, id, line, rules);
+    }
+    let mut mark = 0;
+    for (command, line) in [
+        ("rust.debug", 7),
+        // The first word was skipped and the second one does not count.
+        ("rust.debug.continue", 9),
+        ("rust.debug.continue", 9),
+        // There is no such variable, which the user has to know.
+        ("rust.debug.continue", 11),
+    ] {
+        debug_command(&mut platform, command);
+        let place = format!("main.rs:{line}");
+        debug_status(&mut platform, "debug.location", &place, mark);
+        mark = platform.shell().trace().last_seq();
+    }
+    let view = |platform: &Platform, name| {
+        let content = platform.view_content(&ViewId::literal(name));
+        content.expect("a view of the debugger")
+    };
+    let ViewContent::InputText(console, _) = view(&platform, "rust.debug.console") else {
+        panic!("the console has text");
+    };
+    let written: Vec<_> = (console.lines.iter())
+        .filter(|line| line.tone != Tone::Normal)
+        .map(|line| (&*line.text, line.tone))
+        .collect();
+    let reason = "No symbol 'count' in current context";
+    let refused = format!("The condition count > 1 cannot be checked: {reason}");
+    assert_eq!(
+        written,
+        [
+            ("1 on Some(0)", Tone::Info),
+            ("2 on Some(1)", Tone::Info),
+            ("3 on Some(3)", Tone::Info),
+            ("4 on Some(6)", Tone::Info),
+            (&refused, Tone::Warning),
+        ]
+    );
+    let ViewContent::TreeForm(list, form) = view(&platform, "rust.debug.breakpoints") else {
+        panic!("the breakpoints have a list and a form");
+    };
+    let rows: Vec<_> = list
+        .roots
+        .iter()
+        .map(|row| (&*row.label, row.detail.as_deref()))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("src/main.rs:5", Some("writes “{price} on {sum:?}”")),
+            ("src/main.rs:7", Some("if item.1 == 3")),
+            ("src/main.rs:9", Some("if word != \"BEE\", skips the first")),
+            ("src/main.rs:11", Some("if count > 1")),
+        ]
+    );
+    let problem = format!("The debugger cannot use it: {reason}");
+    assert_eq!(form.problem, Some(problem));
+
+    // Without its condition the last one stops the program each time.
+    platform
+        .view_event(
+            &ViewTarget::View(ViewId::literal("rust.debug.breakpoints")),
+            field("condition", ""),
+        )
+        .unwrap();
+    debug_command(&mut platform, "rust.debug.continue");
+    debug_status(&mut platform, "debug.ended", "exited with status 0", mark);
 }
 
 #[test]
@@ -5695,7 +5821,7 @@ while True:
     let variables = ViewId::literal("rust.debug.variables");
     let watches = ViewId::literal("rust.debug.watches");
     let console = ViewId::literal("rust.debug.console");
-    let rules = ViewId::literal("rust.debug.breakpoint-options");
+    let breakpoints = ViewId::literal("rust.debug.breakpoints");
     let send = |platform: &mut Platform, view: &ViewId, event| {
         platform
             .view_event(&ViewTarget::View(view.clone()), event)
@@ -5781,25 +5907,16 @@ while True:
     });
 
     debug_command(&mut platform, "rust.breakpoint");
-    debug_command(&mut platform, "rust.debug.breakpoint-options");
+    send(&mut platform, &breakpoints, field("condition", "sample"));
+    settle(&mut platform, "the condition reaches the adapter", |p| {
+        has_console(p, "condition delivered")
+    });
+    // The adapter is not asked for what it cannot do.
+    send(&mut platform, &breakpoints, field("skip", "2"));
+    let problem = "This debugger cannot count how often a breakpoint is passed.";
     assert!(
-        matches!(platform.view_content(&rules), Some(ViewContent::Tree(model))
-        if model.roots.len() == 1 && model.roots[0].id == "condition")
-    );
-    send(
-        &mut platform,
-        &rules,
-        ViewEvent::TreeSelect("condition".into()),
-    );
-    send(
-        &mut platform,
-        &rules,
-        ViewEvent::InputSubmitted("sample".into()),
-    );
-    settle(
-        &mut platform,
-        "the capability-gated rule reaches the adapter",
-        |p| has_console(p, "condition delivered"),
+        matches!(platform.view_content(&breakpoints), Some(ViewContent::TreeForm(_, form))
+            if form.problem.as_deref() == Some(problem))
     );
 
     settle(&mut platform, "reselected main frame variables", |p| {

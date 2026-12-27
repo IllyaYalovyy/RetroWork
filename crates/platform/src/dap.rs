@@ -29,6 +29,23 @@ pub enum Update {
     Closed(String),
 }
 
+/// Gives the rules of line breakpoints in `request` the names of the protocol,
+/// which the library's type does not have. An adapter leaves out unknown ones.
+fn name_as_the_protocol(request: &mut Value) {
+    let breakpoints = request.pointer_mut("/arguments/breakpoints");
+    let breakpoints = breakpoints.and_then(Value::as_array_mut).into_iter();
+    for breakpoint in breakpoints.flatten().filter_map(Value::as_object_mut) {
+        for (name, known) in [
+            ("hit_condition", "hitCondition"),
+            ("log_message", "logMessage"),
+        ] {
+            if let Some(value) = breakpoint.remove(name) {
+                breakpoint.insert(known.into(), value);
+            }
+        }
+    }
+}
+
 /// A connection that owns the adapter process. Dropping it requests teardown.
 /// The reader waits for cleanup and the writer sends requests in order.
 pub struct Client {
@@ -62,6 +79,7 @@ impl Client {
                         .map_err(std::io::Error::from)
                         .and_then(|mut message| {
                             message["type"] = json!("request");
+                            name_as_the_protocol(&mut message);
                             if let Some(arguments) = message["arguments"].as_object_mut() {
                                 arguments.retain(|_, value| !value.is_null());
                             }

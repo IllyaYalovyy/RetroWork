@@ -44,6 +44,8 @@ pub enum GutterShape {
     Shade,
     /// A disc, for something the user put on the line. Hollow if muted.
     Disc,
+    /// The same with two lines in it, for something that counts only sometimes.
+    RuledDisc,
     /// An arrow at the line, which stands out as a whole: where a program is.
     Arrow,
     /// A button with this icon of the front end's catalog, for something that
@@ -74,6 +76,9 @@ pub struct PlacedGutterMark {
     pub mark: GutterMark,
     /// The visual emphasis selected by the owning plugin.
     pub tone: Tone,
+    /// Names the mark while its document is open, wherever edits move it. The
+    /// marks of a snapshot, which an edit removes, have none.
+    pub anchor: Option<u64>,
 }
 
 /// A click on a source gutter line.
@@ -304,6 +309,7 @@ impl GutterMarks {
                         owner: owner.clone(),
                         mark: anchor.mark.clone(),
                         tone: anchor.tone,
+                        anchor: Some(anchor.id),
                     })
             })
             .chain(self.snapshots.iter().flat_map(|(owner, marks)| {
@@ -311,6 +317,7 @@ impl GutterMarks {
                     owner: owner.clone(),
                     mark: mark.clone(),
                     tone: *tone,
+                    anchor: None,
                 })
             }))
             .collect();
