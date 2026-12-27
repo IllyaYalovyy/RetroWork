@@ -1088,6 +1088,8 @@ fn problems_are_gone_through_from_the_editor() {
         place("main.src", 3),
     ] {
         assert_eq!(go(&mut platform, "next"), expected);
+        // Files that are only looked at take turns in one tab.
+        assert_eq!(platform.shell().documents().len(), 1);
     }
     assert_eq!(go(&mut platform, "previous"), place("main.src", 4));
 

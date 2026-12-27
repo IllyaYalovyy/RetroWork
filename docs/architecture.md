@@ -805,11 +805,12 @@ list when it quits normally.
 Open Folder and Close Project, portable project configuration, the logical Projects tree, the standard actions Build, Run,
 Test and Stop, one running task at a time, Build Output with the task's
 state, and Problems, which also lists the diagnostics on open documents'
-editing sessions, errors first. Selecting a diagnostic or a target opens its file through
-the Editor module's `open_source`, the only part of the editor that Projects
-uses. Problems is a `ViewContent::TableText`: the list, and beside it (below
-it in a narrow dock) everything about the chosen problem. That text comes from
-the `DiagnosticDetails` that a tool attaches to each diagnostic when it parses
+editing sessions, errors first. Selecting a diagnostic shows its place through
+the Editor module's `look_at_source`, in a tab that the next one takes over.
+Opening a diagnostic or a target uses `open_source`. Problems is a
+`ViewContent::TableText`: the list, and beside it (below it in a narrow dock)
+everything about the chosen problem. That text comes from the
+`DiagnosticDetails` that a tool attaches to each diagnostic when it parses
 the report: Cargo keeps rustc's code and its explanation, span labels, child
 notes and help with their suggestions, and rendered text; the Language
 Servers module keeps the code, its explanation link and the related

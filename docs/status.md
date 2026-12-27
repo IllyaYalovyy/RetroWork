@@ -1438,10 +1438,10 @@ Below it are links to the other places it names and the explanation of the code.
 
 Problems lists errors, then warnings, then notes, each in reported order. What
 several tools report about the same line is listed once. The arrow keys
-move through the list and open each place while the keyboard stays there; Enter
-or a double click goes on in the editor. The choice is kept by project,
-severity, message, code and place, so a refresh keeps it on the same problem
-without opening its file again, and a problem that only moved is still found.
+move through the list and show each place in a preview tab while the keyboard
+stays there; Enter or a double click goes on in the editor. The choice is kept by
+project, severity, message, code and place, so a refresh keeps it on the same
+problem without opening its file again, and a problem that only moved is still found.
 Once it is gone, the problem that took its row is shown. A caret moved to a line
 with a problem chooses it; typing does not change the choice.
 

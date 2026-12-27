@@ -740,8 +740,8 @@ with their titles below, or as titles alone; the choice is kept with the
 session. Tabs of files with the same name also show the folders that tell
 them apart, such as `alpha/src`. *Build Output* streams the tool's output with its state;
 *Problems* lists errors first, then warnings and notes, and comes to the
-front when a build fails. Selecting a problem opens the file at that line and
-shows everything the compiler said about it beside the list: its text line for
+front when a build fails. Selecting a problem shows its line in a preview tab and
+everything the compiler said about it beside the list: its text line for
 line and in colour, links to the other places it names, and the explanation of
 its error code. The text can be selected and copied. Double-click a problem or
 press `Enter` to go on in the editor.

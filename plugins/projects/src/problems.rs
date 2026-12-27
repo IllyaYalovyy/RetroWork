@@ -14,7 +14,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use retrowork_editor::MENU_GO;
+use retrowork_editor::{MENU_GO, look_at_source, open_source};
 use retrowork_platform::{
     DesktopRequest, DocumentId, FocusTarget, MarkdownModel, StatusAction, StatusLabel, StatusPart,
     core::MENU_VIEW,
@@ -79,6 +79,9 @@ pub(super) struct Choice {
     /// Where it was in the list.
     row: usize,
 }
+
+/// How the editor shows a place: for a look, or to work there.
+type GoTo = fn(&mut Shell, &Path, TextPoint);
 
 /// What the choice and the caret mean for the list.
 #[derive(Default)]
@@ -606,9 +609,14 @@ impl ProjectWorkspace {
     }
 
     /// Chooses the problem in the row that `pick` finds for the list and its
-    /// current problem, and opens its place in the editor. A problem without a
+    /// current problem, and shows its place with `go`. A problem without a
     /// place has nothing to show but its text.
-    fn open_problem(&self, shell: &mut Shell, pick: impl FnOnce(&[Problem], Current) -> usize) {
+    fn show_problem(
+        &self,
+        shell: &mut Shell,
+        go: GoTo,
+        pick: impl FnOnce(&[Problem], Current) -> usize,
+    ) {
         let files = open_files(shell);
         let choice = {
             let state = self.state.borrow();
@@ -623,13 +631,13 @@ impl ProjectWorkspace {
         let place = choice.place.clone();
         self.state.borrow_mut().active.chosen_problem.choice = Some(choice);
         match place {
-            Some(place) => self.open_place(place, shell),
+            Some(place) => self.go_to(place, go, shell),
             None => shell.show_view(ViewId::literal(VIEW_PROBLEMS)),
         }
     }
 
-    fn open_place(&self, (file, point): Place, shell: &mut Shell) {
-        retrowork_editor::open_source(shell, &file, point);
+    fn go_to(&self, (file, point): Place, go: GoTo, shell: &mut Shell) {
+        go(shell, &file, point);
         let chosen = &mut self.state.borrow_mut().active.chosen_problem;
         chosen.opened = Some((file, point));
         chosen.fix = None;
@@ -638,7 +646,7 @@ impl ProjectWorkspace {
     /// Goes to the problem after the current one, or to the one before it,
     /// round the ends of the list.
     fn step(&self, forward: bool, cx: &mut CommandContext<'_>) {
-        self.open_problem(cx.shell, |problems, current| {
+        self.show_problem(cx.shell, look_at_source, |problems, current| {
             let count = problems.len();
             match (forward, current.visited) {
                 (true, true) => (current.row + 1) % count,
@@ -767,7 +775,7 @@ impl ProjectWorkspace {
             let fix = (number.parse().ok())
                 .and_then(|it: usize| self.current_fixes(shell).get(it).cloned());
             if let Some(fix) = fix {
-                self.open_problem(shell, |_, current| current.row);
+                self.show_problem(shell, open_source, |_, current| current.row);
                 self.state.borrow_mut().active.chosen_problem.fix = Some(fix.title);
                 shell.request_focus(FocusTarget::DocumentEditor);
             }
@@ -791,7 +799,7 @@ impl ProjectWorkspace {
                 })
         };
         if let Some(place) = place {
-            self.open_place(place, shell);
+            self.go_to(place, open_source, shell);
             shell.request_focus(FocusTarget::DocumentEditor);
         }
     }
@@ -831,13 +839,15 @@ impl ViewProvider for ProblemsView {
         ViewContent::TableText(table, text.unwrap_or_default())
     }
 
-    /// Choosing a row opens its place and keeps the keyboard in the list.
+    /// Choosing a row shows its place and keeps the keyboard in the list.
     /// Opening the row goes on in the editor.
     fn handle(&self, event: ViewEvent, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
         match event {
-            ViewEvent::RowSelect(row) => self.0.open_problem(cx.shell, |_, _| row),
+            ViewEvent::RowSelect(row) => {
+                self.0.show_problem(cx.shell, look_at_source, |_, _| row);
+            }
             ViewEvent::RowActivate(row) => {
-                self.0.open_problem(cx.shell, |_, _| row);
+                self.0.show_problem(cx.shell, open_source, |_, _| row);
                 cx.shell.request_focus(FocusTarget::DocumentEditor);
             }
             ViewEvent::OpenLink(link) => self.0.follow_link(&link, cx.shell),
