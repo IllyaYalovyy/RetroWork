@@ -67,19 +67,14 @@ impl Workbench {
                 .upgrade()
                 .is_some_and(|this| this.read(cx).automation_enabled);
             let close_id = format!("dialog.{view}.close");
-            // Returns whether the dialog closes.
             let leave = Rc::new({
                 let (owner, view) = (owner.clone(), view.clone());
                 move |window: &mut Window, cx: &mut App| {
-                    let left = owner.update(cx, |this, cx| {
-                        let target = ViewTarget::View(view.clone());
-                        let left = this.send_texts(&target, window, cx);
-                        if left {
+                    let _ = owner.update(cx, |this, cx| {
+                        if this.send_texts(&ViewTarget::View(view.clone()), window, cx) {
                             this.close_dialog_view(window, cx);
                         }
-                        left
                     });
-                    left.unwrap_or(true)
                 }
             });
             let [close, cancel, enter] = [(); 3].map(|()| Rc::clone(&leave));
@@ -87,11 +82,7 @@ impl Workbench {
                 .label("Close")
                 .small()
                 .track_focus(&close_button)
-                .on_click(move |_, window, cx| {
-                    if close(window, cx) {
-                        window.close_dialog(cx);
-                    }
-                });
+                .on_click(move |_, window, cx| close(window, cx));
             let footer = DialogFooter::new().child(
                 div()
                     .relative()
@@ -117,13 +108,20 @@ impl Workbench {
                 .when(automation, |dialog| {
                     dialog.child(crate::semantics::frame_marker(&frame))
                 })
-                .on_ok(move |_, window, cx| close_button.is_focused(window) && enter(window, cx))
-                .on_cancel(move |_, window, cx| cancel(window, cx))
+                .on_ok(move |_, window, cx| {
+                    if close_button.is_focused(window) {
+                        enter(window, cx);
+                    }
+                    false
+                })
+                .on_cancel(move |_, window, cx| {
+                    cancel(window, cx);
+                    false
+                })
         });
     }
 
-    /// Tells the platform the dialog closed and lets the library finish
-    /// dismissal before another dialog can open.
+    /// Closes the dialog and the view in it, if there is one.
     pub(super) fn close_dialog_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.dialog_open {
             return;
@@ -134,6 +132,13 @@ impl Workbench {
             self.forget_form(&view);
         }
         self.platform.close_dialog();
+        self.leave_dialog(window, cx);
+    }
+
+    /// Closes the dialog, which gives the keyboard back to what had it at once. The
+    /// library would take a moment for that. Another dialog can open in the next frame.
+    pub(super) fn leave_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.close_dialog(cx);
         let owner = cx.weak_entity();
         window.on_next_frame(move |window, cx| {
             let _ = owner.update(cx, |this, cx| {

@@ -59,7 +59,6 @@ impl Workbench {
                                 .track_focus(&focus)
                                 .when(restore, |button| button.primary())
                                 .on_click(move |_, window, cx| {
-                                    window.close_dialog(cx);
                                     let _ = owner.update(cx, |this, cx| {
                                         this.finish_recovery(restore, window, cx)
                                     });
@@ -93,18 +92,19 @@ impl Workbench {
                 })
                 .on_cancel(move |_, window, cx| {
                     let _ = cancel.update(cx, |this, cx| this.finish_recovery(true, window, cx));
-                    true
+                    false
                 })
                 .on_ok(move |_, window, cx| {
                     let restore = !discard.is_focused(window);
                     let _ = enter.update(cx, |this, cx| this.finish_recovery(restore, window, cx));
-                    true
+                    false
                 })
         });
         first.focus(window, cx);
     }
 
-    /// Lets the library finish dismissal before another dialog can open.
+    /// Closes the dialog, does what was chosen and goes on with what could not be
+    /// restored.
     fn finish_recovery(&mut self, restore: bool, window: &mut Window, cx: &mut Context<Self>) {
         if !self.dialog_open {
             return;
@@ -118,15 +118,11 @@ impl Workbench {
             },
         );
         self.platform.answer_recovery(restore);
+        self.leave_dialog(window, cx);
         let owner = cx.weak_entity();
         window.on_next_frame(move |window, cx| {
-            let _ = owner.update(cx, |this, cx| {
-                this.dialog_open = false;
-                this.after_change(window, cx);
-                this.offer_refused_drafts(window, cx);
-            });
+            let _ = owner.update(cx, |this, cx| this.offer_refused_drafts(window, cx));
         });
-        cx.notify();
     }
 
     /// Lists the recovered changes that could not be restored because their

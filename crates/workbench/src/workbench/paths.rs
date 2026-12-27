@@ -114,10 +114,7 @@ impl Workbench {
                                     .small()
                                     .when(agree, |button| button.primary())
                                     .when(!agree, |button| button.track_focus(&cancel_button))
-                                    .on_click(move |_, window, cx| {
-                                        window.close_dialog(cx);
-                                        answer(window, cx);
-                                    }),
+                                    .on_click(move |_, window, cx| answer(window, cx)),
                             )
                             .child(Probe::new(id, Role::Button, label).element(&frame))
                     }),
@@ -153,7 +150,7 @@ impl Workbench {
                     })
                     .on_cancel(move |_, window, cx| {
                         cancel(window, cx);
-                        true
+                        false
                     })
                     .on_ok(move |_, window, cx| {
                         if cancel_button.is_focused(window) {
@@ -161,7 +158,7 @@ impl Workbench {
                         } else {
                             confirm(window, cx);
                         }
-                        true
+                        false
                     })
             }
         });

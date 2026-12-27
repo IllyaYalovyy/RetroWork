@@ -514,9 +514,10 @@ impl Workbench {
         // was given.
         editor.pending_scroll = None;
         // Only the active document takes the keyboard, in the group with the
-        // focus.
+        // focus, and never from a dialog.
         let shell = self.platform.shell();
-        let focused = shell.editor_groups().focused().id() == place.group
+        let focused = !self.dialog_open
+            && shell.editor_groups().focused().id() == place.group
             && (shell.active_document()).is_some_and(|document| document.id == id);
         // The editor with the history shows where a command moved the caret.
         if !live {
@@ -1794,6 +1795,45 @@ mod tests {
             editor.input.read(cx).selected_range()
         });
         assert_eq!(selected, 6..9);
+    }
+
+    /// A question has the keyboard, also when a tool changes the text behind it, and
+    /// gives it back as soon as it is answered.
+    #[gpui::test]
+    fn a_question_has_the_keyboard(cx: &mut TestAppContext) {
+        let (window, workbench, session) = open_editable_source(cx, "question", "old\n");
+        draw(cx, window);
+        let request = retrowork_platform::NameRequest {
+            kind: "test",
+            title: "Name".into(),
+            detail: String::new(),
+            confirm: "OK",
+            name: "name".into(),
+            selected: retrowork_platform::NamePart::All,
+            problem: None,
+            command: CommandId::literal("output.clear"),
+            args: Default::default(),
+        };
+        cx.update_window(window, |_, window, cx| {
+            workbench.update(cx, |workbench, cx| {
+                let shell = workbench.platform.shell_mut();
+                shell.request_focus(FocusTarget::DocumentEditor);
+                shell.ask_name(request);
+                workbench.after_change(window, cx);
+            });
+        })
+        .unwrap();
+        for (text, typed) in [("old\n", "x"), ("new\n", "y")] {
+            (session.replace_selecting(session.revision(), text.into(), 0..0)).unwrap();
+            draw(cx, window);
+            draw(cx, window);
+            cx.simulate_keystrokes(window, typed);
+            draw(cx, window);
+            assert_eq!(session.text(), text);
+        }
+        cx.simulate_keystrokes(window, "enter z");
+        draw(cx, window);
+        assert_eq!(session.text(), "znew\n");
     }
 
     /// The text of a tool changes only the lines that differ: the caret stays

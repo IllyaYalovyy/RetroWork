@@ -821,7 +821,6 @@ impl Workbench {
                 if self.chooser.is_some() {
                     self.close_chooser(window, cx);
                 } else if self.dialog_view {
-                    window.close_dialog(cx);
                     self.close_dialog_view(window, cx);
                 }
             }
@@ -836,9 +835,6 @@ impl Workbench {
                 self.begin_quit(window, cx);
             }
             return;
-        }
-        if let Some(request) = self.platform.shell_mut().take_path_request() {
-            self.choose_path(request, window, cx);
         }
         match self.platform.shell_mut().take_desktop_request() {
             Some(DesktopRequest::Open(path)) => {
@@ -975,6 +971,10 @@ impl Workbench {
         }
         if let Some((document, field)) = entered {
             self.enter_form_field(document, field, window, cx);
+        }
+        // A question takes the keyboard from whatever else got it.
+        if let Some(request) = self.platform.shell_mut().take_path_request() {
+            self.choose_path(request, window, cx);
         }
         if let Some(confirmation) = self.platform.shell_mut().take_confirmation() {
             self.ask(confirmation, window, cx);

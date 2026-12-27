@@ -125,7 +125,6 @@ impl Workbench {
                         .track_focus(focus)
                         .when(answer == question.enter, |button| button.primary())
                         .on_click(move |_, window, cx| {
-                            window.close_dialog(cx);
                             let _ = owner.update(cx, |this, cx| {
                                 this.answer(&confirmation, answer, window, cx)
                             });
@@ -169,7 +168,7 @@ impl Workbench {
                     let _ = owner.update(cx, |this, cx| {
                         this.answer(confirmation, Answer::Cancel, window, cx)
                     });
-                    true
+                    false
                 })
                 .on_ok(move |_, window, cx| {
                     let (owner, confirmation) = &enter;
@@ -178,7 +177,7 @@ impl Workbench {
                         .map_or(on_enter, |((answer, ..), _)| *answer);
                     let _ =
                         owner.update(cx, |this, cx| this.answer(confirmation, answer, window, cx));
-                    true
+                    false
                 })
         });
         if let Some(first) = first {
@@ -186,7 +185,7 @@ impl Workbench {
         }
     }
 
-    /// Lets the library finish dismissal before another question can open.
+    /// Closes the dialog of the question and does what was answered.
     fn answer(
         &mut self,
         confirmation: &Confirmation,
@@ -210,14 +209,7 @@ impl Workbench {
             Answer::Save => self.platform.save_and_close(confirmation),
             _ => (self.platform).answer_confirmation(confirmation, answer == Answer::Agree),
         }
-        let owner = cx.weak_entity();
-        window.on_next_frame(move |window, cx| {
-            let _ = owner.update(cx, |this, cx| {
-                this.dialog_open = false;
-                this.after_change(window, cx);
-            });
-        });
-        cx.notify();
+        self.leave_dialog(window, cx);
     }
 }
 

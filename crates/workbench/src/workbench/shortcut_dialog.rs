@@ -324,7 +324,6 @@ impl Workbench {
     /// Closes the dialog, which gives the keyboard back to what had it.
     fn finish_shortcut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.shortcut_dialog = None;
-        window.close_dialog(cx);
         (self.platform.shell_mut().trace_mut()).record("dialog.closed", DIALOG);
         self.close_dialog_view(window, cx);
     }
