@@ -2369,6 +2369,37 @@ fn a_saved_file_has_the_line_ends_that_its_project_asks_for() {
 }
 
 #[test]
+fn a_file_is_saved_when_the_user_leaves_it_if_they_want_that() {
+    let folder = tempfile::tempdir().unwrap();
+    let [settings, one, two] = ["settings.toml", "one.txt", "two.txt"]
+        .map(|name| folder.path().canonicalize().unwrap().join(name));
+    fs::write(&settings, "[editor]\nauto-save = \"leaving\"\n").unwrap();
+    fs::write(&one, "1\n").unwrap();
+    fs::write(&two, "2\n").unwrap();
+    let mut platform = Platform::builder()
+        .module(EditorModule)
+        .user_settings(&settings)
+        .build();
+    let first = open_source(&mut platform, &one);
+    replace_text(&mut platform, first, "one\n");
+    platform.flush_requests().unwrap();
+    assert!(session_of(&platform, first).status().dirty);
+
+    // Going to another file saves this one, and going to another window that one.
+    let second = open_source(&mut platform, &two);
+    settle(&mut platform, "the first file is saved", |platform| {
+        !session_of(platform, first).status().dirty
+    });
+    assert_eq!(fs::read_to_string(&one).unwrap(), "one\n");
+    replace_text(&mut platform, second, "two\n");
+    platform.window_activated(false);
+    settle(&mut platform, "the second file is saved", |platform| {
+        !session_of(platform, second).status().dirty
+    });
+    assert_eq!(fs::read_to_string(&two).unwrap(), "two\n");
+}
+
+#[test]
 fn the_edit_menu_starts_with_undo_and_the_clipboard() {
     let platform = platform();
     let contributions = platform.contributions();

@@ -545,6 +545,8 @@ pub struct Shell {
     view_contexts: BTreeMap<ViewLocation, NativeValue>,
     layout: DockLayout,
     window_size: Option<WindowSize>,
+    /// Whether the user works in the window, not in another one.
+    pub(crate) window_active: bool,
     pub(crate) profiles: Profiles,
     status: Status,
     output: Rc<OutputLog>,
@@ -600,6 +602,7 @@ impl Default for Shell {
             view_contexts: BTreeMap::new(),
             layout: DockLayout::default(),
             window_size: None,
+            window_active: true,
             profiles: Profiles::default(),
             status: Status {
                 text: "Ready".to_owned(),
@@ -997,6 +1000,12 @@ impl Shell {
         } else {
             self.documents[index].provider.can_close()
         }
+    }
+
+    /// Whether the user works in the window of the application. True until the
+    /// front end reports that another one took over.
+    pub fn is_window_active(&self) -> bool {
+        self.window_active
     }
 
     /// The status bar text.

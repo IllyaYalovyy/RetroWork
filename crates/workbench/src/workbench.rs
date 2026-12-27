@@ -395,7 +395,11 @@ impl Workbench {
         });
         let focus_lost = cx.on_focus_lost(window, Self::return_keyboard);
         let resizes = cx.observe_window_bounds(window, Self::follow_window);
-        let activation = cx.observe_window_activation(window, Self::release_modifiers);
+        let activation = cx.observe_window_activation(window, |this, window, cx| {
+            this.release_modifiers(window, cx);
+            this.platform.window_activated(window.is_window_active());
+            this.after_change(window, cx);
+        });
         let subscriptions = vec![
             filter_edits,
             keystrokes,

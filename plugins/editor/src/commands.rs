@@ -16,7 +16,7 @@ use retrowork_platform::{
     CloseError, CommandContext, CommandError, CommandId, Document, DocumentId, FocusTarget,
     LineCommand, LineEdit, NativeValue, NewPathRequest, SavePathRequest, SettingSource, Settings,
     Shell, SourceModel, Tone, ViewContent, ViewEvent,
-    document_session::{DocumentSession, SourceEvent},
+    document_session::{DocumentSession, SaveStatus, SourceEvent},
 };
 use std::path::{Path, PathBuf};
 
@@ -157,19 +157,43 @@ pub(crate) fn save_target(
 }
 
 /// Finds dirty sources without an outstanding write, including background tabs.
-fn pending_sources(shell: &Shell) -> impl Iterator<Item = &Document> {
-    shell.documents().iter().filter(|document| {
+fn pending_sources(shell: &Shell) -> impl Iterator<Item = (&Document, SaveStatus)> {
+    shell.documents().iter().filter_map(|document| {
         if document.kind.as_str() != DOCUMENT_SOURCE {
-            return false;
+            return None;
         }
         let ViewContent::Source(model) = document.provider.content(shell) else {
-            return false;
+            return None;
         };
-        model.editing.is_some_and(|session| {
-            let status = session.status();
-            status.dirty && !status.saving
-        })
+        let status = model.editing?.status();
+        (status.dirty && !status.saving).then_some((document, status))
     })
+}
+
+/// Starts to save the pending sources that are `wanted`, and returns why some of
+/// them cannot be saved. Accepted writes finish later.
+pub(crate) fn save_sources(
+    cx: &mut CommandContext<'_>,
+    wanted: impl Fn(DocumentId, &SaveStatus) -> bool,
+) -> Vec<String> {
+    let sources: Vec<_> = pending_sources(cx.shell)
+        .filter(|(document, status)| wanted(document.id, status))
+        .map(|(document, _)| {
+            let resource = document.resource.clone();
+            (document.id, resource, document.provider.clone())
+        })
+        .collect();
+    let mut problems = Vec::new();
+    for (document, resource, provider) in sources {
+        let event = SourceEvent::SaveDocument {
+            document,
+            through: Vec::new(),
+        };
+        if let Err(error) = provider.handle(event.into(), cx) {
+            problems.push(format!("Cannot save {resource}: {error}"));
+        }
+    }
+    problems
 }
 
 /// Save All is available even when the active tab is not an editable source.
@@ -183,34 +207,16 @@ pub(crate) fn can_save_all(shell: &Shell) -> Result<(), String> {
 /// Attempts every pending source independently without changing the active tab.
 /// Admission failures are reported individually; accepted writes finish asynchronously.
 pub(crate) fn save_all(cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
-    let sources: Vec<_> = pending_sources(cx.shell)
-        .map(|document| {
-            (
-                document.id,
-                document.resource.clone(),
-                document.provider.clone(),
-            )
-        })
-        .collect();
-    let mut rejected = false;
-    for (document, resource, provider) in sources {
-        let event = SourceEvent::SaveDocument {
-            document,
-            through: Vec::new(),
-        };
-        if let Err(error) = provider.handle(event.into(), cx) {
-            rejected = true;
-            cx.shell
-                .output()
-                .append(format!("Cannot save {resource}: {error}"), Tone::Error);
-        }
+    let problems = save_sources(cx, |_, _| true);
+    if problems.is_empty() {
+        return Ok(());
     }
-    if rejected {
-        return Err(CommandError::failed(
-            "Some saves could not start; see Output",
-        ));
+    for problem in problems {
+        cx.shell.output().append(problem, Tone::Error);
     }
-    Ok(())
+    Err(CommandError::failed(
+        "Some saves could not start; see Output",
+    ))
 }
 
 /// Opens the system Save As picker or handles its response for the original document.

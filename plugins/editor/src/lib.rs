@@ -62,6 +62,7 @@
 //! Language adapters register file extensions and editing rules with
 //! [`SourceLanguages`].
 
+mod auto_save;
 mod commands;
 mod document;
 mod file_config;
@@ -297,6 +298,7 @@ impl Module for EditorModule {
         cx.provide(Rc::new(DefaultStyle(rules_of.clone())))?;
         let history = Rc::new(history::History::default());
         cx.observe_documents(history.clone());
+        cx.observe_documents(Rc::new(auto_save::Saver::new(settings.auto_save.clone())));
         let factory = Rc::new(
             document::SourceFactory::new(rules_of, Rc::clone(&history), Rc::clone(&languages))
                 .map_err(|error| ActivationError::new(error.to_string()))?,

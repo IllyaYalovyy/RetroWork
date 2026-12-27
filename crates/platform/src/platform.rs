@@ -1157,6 +1157,15 @@ impl Platform {
         }
     }
 
+    /// Lets the modules know whether the user works in the window or in another
+    /// one. Called by the front end when that changes.
+    pub fn window_activated(&mut self, is_active: bool) {
+        self.shell.window_active = is_active;
+        if !self.shutting_down.get() {
+            self.save_if_changed();
+        }
+    }
+
     /// Gives `group` the focus and brings `id` to its front, as a click on the
     /// tab does, and saves state. Closed groups and documents have no effect.
     pub fn activate_tab(&mut self, group: GroupId, id: DocumentId) {

@@ -1058,6 +1058,9 @@ with a line break. RetroWork does so when an `.editorconfig` asks for it
 `"all"`) and `editor.final-line-break` decide. The change is one step for Undo.
 Building, running and staging save a file exactly as it is.
 
+With `editor.auto-save = "leaving"` a changed file is saved when you go to another
+file or window.
+
 New project actions use the active *build configuration*. Cargo projects start
 with Debug and Release; the *Build Configuration* selector on the toolbar and
 the Run menu switch between them. A build configuration holds the Cargo

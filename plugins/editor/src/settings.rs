@@ -8,6 +8,7 @@ use retrowork_platform::{
 };
 
 use crate::{
+    auto_save::AutoSave,
     file_config::{FileConfig, MAX_WIDTH},
     line_ends::{LineEnds, Trimmed},
 };
@@ -39,13 +40,14 @@ pub(crate) struct EditorSettings {
     pub(crate) indent_guides: Setting<bool>,
     trimmed: Setting<Trimmed>,
     final_break: Setting<bool>,
+    pub(crate) auto_save: Setting<AutoSave>,
 }
 
 impl EditorSettings {
     /// Registers `editor.font-family`, `editor.font-size`, `editor.tab-width`,
     /// `editor.insert-spaces`, `editor.soft-wrap`, `editor.show-whitespace`,
-    /// `editor.indent-guides`, `editor.trim-line-ends` and
-    /// `editor.final-line-break`.
+    /// `editor.indent-guides`, `editor.trim-line-ends`,
+    /// `editor.final-line-break` and `editor.auto-save`.
     pub(crate) fn register(cx: &mut ActivationContext<'_>) -> Result<Self, ActivationError> {
         let font = SettingDefinition::new(
             "editor.font-family",
@@ -120,6 +122,16 @@ impl EditorSettings {
              `insert_final_newline` in an .editorconfig for the file takes \
              precedence.",
         );
+        let auto_save = SettingDefinition::new(
+            "editor.auto-save",
+            AutoSave::default(),
+            "When changed files are saved without a command. A file with a conflict \
+             is left to you.",
+        )
+        .one_of([
+            (AutoSave::Never, "Never"),
+            (AutoSave::Leaving, "When I go to another file or window"),
+        ]);
         Ok(Self {
             font_family: cx.setting(font)?,
             font_size: cx.setting(size)?,
@@ -130,6 +142,7 @@ impl EditorSettings {
             indent_guides: cx.setting(guides)?,
             trimmed: cx.setting(trimmed)?,
             final_break: cx.setting(final_break)?,
+            auto_save: cx.setting(auto_save)?,
         })
     }
 
