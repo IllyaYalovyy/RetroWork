@@ -861,7 +861,9 @@ does not keep all values.
 
 In **Watches**, enter an expression and press Enter, or choose **Add to
 Watches** in the context menu of the editor for the expression at the caret.
-An index works for collections too: `tokens[2].kind` or `counts["fox"]`.
+An index works for collections too, as in `tokens[2].kind` or `counts["fox"]`.
+So do the comparison with a text or with a variant, `kind == Kind::Word`, and
+`len()`, `is_empty()`, `is_some()`, `is_none()`, `is_ok()` and `is_err()`.
 **F2** or Enter changes the expression of a watch and **Delete** removes it.
 Watches evaluate in the selected frame at each stop and are kept for the next
 session and the next start. They never call a function of the program.

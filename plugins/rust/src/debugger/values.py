@@ -51,6 +51,10 @@ class Text(Line):
         super().__init__(value)
         self._printer = printer
 
+    def length(self):
+        """Its bytes, if the printer counts them."""
+        return getattr(self._printer, "_length", None)
+
     def _text(self):
         return str(self._printer.to_string())
 
@@ -103,6 +107,9 @@ class Items(Line):
             self._find(1000)
             return len(self._found)
         return int(size[1]) * (2 if self.is_map else 1)
+
+    def length(self):
+        return self.count() // (2 if self.is_map else 1)
 
     def num_children(self):
         try:
@@ -232,20 +239,24 @@ def show(value):
 
 
 def show_struct(value):
-    inner = value
     fields = fields_of(value.type)
-    names = [field.name for field in fields]
-    if names == ["pointer", "vtable"]:
+    if [field.name for field in fields] == ["pointer", "vtable"]:
         try:
             gdb.set_convenience_variable("object", value)
             return gdb.printing.make_visualizer(evaluate("*$object"))
         except gdb.error:
             return Fields(value, value)
-    # An enum has one field, which is the variant.
-    if len(fields) == 1 and fields[0].type.name == f"{value.type.name}::{names[0]}":
-        inner = value[fields[0]]
-        fields = fields_of(inner.type)
-    return Fields(value, inner) if fields else Line(value)
+    variant = variant_of(value.type.strip_typedefs())
+    inner = value if variant is None else value[variant]
+    return Fields(value, inner) if fields_of(inner.type) else Line(value)
+
+
+def variant_of(kind):
+    """The only field of an enum, which is the variant that a value has."""
+    fields = fields_of(kind)
+    if len(fields) == 1 and fields[0].type.name == f"{kind.name}::{fields[0].name}":
+        return fields[0]
+    return None
 
 
 def variable_or_void(variable):
@@ -257,28 +268,72 @@ def variable_or_void(variable):
         return evaluate("$unreadable")
 
 
-# A name with an index in which there is no other one.
-INDEXED = re.compile(r"((?:[\w$.]|::)+)\[([^\[\]]+)\]")
+# What a program does with a name and GDB refuses. A name has the fields and the
+# path before it, as in `self.tokens`. Each pattern finds literals as well, so that
+# it does not look for names in them.
+TEXT = r'"(?:[^"\\]|\\.)*"'
+LITERAL = rf"{TEXT}|'(?:[^'\\]|\\.)'"
+NAME = r"((?:[\w$.]|::)+)"
+NUMBERED = re.compile(LITERAL + r"|((?:[\w$.]|::)*[A-Za-z_$][\w$]*)\.(\d+)")
+INDEXED = re.compile(rf"{LITERAL}|{NAME}\[([^\[\]]+)\]")
+METHOD = r"len|is_empty|is_some|is_none|is_ok|is_err"
+ASKED = re.compile(rf"{LITERAL}|{NAME}\.({METHOD})\(\)")
+VARIANT = r"(?:\w+::)*[A-Z]\w*\b(?![(<{:])"
+COMPARED = re.compile(rf"{LITERAL}|\**{NAME}\s*([=!]=)\s*&?({TEXT}|{VARIANT})")
+# The variants that the methods ask for.
+VARIANTS = {"is_some": "Some", "is_none": "None", "is_ok": "Ok", "is_err": "Err"}
+# A name that `name_place` gives.
+PLACE = re.compile(r"\$place\d+")
 
 
-def evaluate_with_items(text, *args, **options):
-    """Evaluates `text`. GDB itself refuses the index in `tokens[2].kind` when
-    `tokens` is a vector, and the one in `counts["fox"]`."""
-    number = 0
-    while found := INDEXED.search(text):
-        number += 1
-        gdb.set_convenience_variable(f"item{number}", item(found[1], found[2]))
-        text = f"{text[:found.start()]}$item{number}{text[found.end():]}"
-    return evaluate(text, *args, **options)
+def evaluate_as_rust(text, *args, **options):
+    """Evaluates `text` as Rust does. The parts that GDB refuses are replaced by
+    their values, so that it understands the rest."""
+    places = 0
+    while found := first(NUMBERED, text) or first(INDEXED, text):
+        places += 1
+        part = field if found.re is NUMBERED else item
+        name = name_place(part(found[1], found[2]), places)
+        text = f"{text[:found.start()]}{name}{text[found.end():]}"
+    for pattern, says in (ASKED, answer), (COMPARED, compare):
+        text = pattern.sub(lambda found: says(found) if found[1] else found[0], text)
+    return read(text, *args, **options)
+
+
+def first(pattern, text):
+    return next((found for found in pattern.finditer(text) if found[1]), None)
+
+
+def name_place(value, number):
+    """A name by which an expression can read `value` and assign to it."""
+    if value.address is None:
+        gdb.set_convenience_variable(f"value{number}", value)
+        return f"$value{number}"
+    gdb.set_convenience_variable(f"place{number}", value.address)
+    return f"$place{number}"
+
+
+def read(text, *args, **options):
+    """Evaluates `text`, in which a name of a place stands for what is there."""
+    return evaluate(PLACE.sub(r"(*\g<0>)", text), *args, **options)
+
+
+def field(owner, number):
+    """The field `number` of the expression `owner`, also through references."""
+    printer = show(read(owner))
+    for name, value in printer.children() if isinstance(printer, Fields) else ():
+        if name == number:
+            return value
+    raise gdb.error(f"{owner} has no field {number}")
 
 
 def item(collection, index):
     """The item of `collection` at `index`, which are expressions."""
-    printer = show(evaluate(collection))
+    printer = show(read(collection))
     if not isinstance(printer, Items):
-        return evaluate(f"{collection}[{index}]")
+        return read(f"{collection}[{index}]")
     # GDB would call a function of the program to make a string.
-    wanted = index if index.startswith('"') else evaluate(index)
+    wanted = index if index.startswith('"') else read(index)
     if printer.is_map:
         entries = printer.children()
         # The program waits meanwhile, and this is done at each stop.
@@ -290,9 +345,54 @@ def item(collection, index):
     raise gdb.error(f"{collection} has no item {wanted}")
 
 
+def answer(found):
+    """What a method of the standard library says. The program itself seldom has
+    a function for it that GDB could call."""
+    value, method = read(found[1]), found[2]
+    if method in VARIANTS:
+        says = is_variant(value, VARIANTS[method])
+    else:
+        printer = show(value)
+        says = printer.length() if isinstance(printer, (Items, Text)) else None
+        if method == "is_empty" and says is not None:
+            says = says == 0
+    return found[0] if says is None else str(says).lower()
+
+
+def compare(found):
+    """Compares with a string or with a variant that has no fields."""
+    value, sign, other = read(found[1]), found[2], found[3]
+    if other.startswith('"'):
+        printer = show(value)
+        same = printer is not None and str(printer.to_string()) == other
+    else:
+        same = is_variant(value, last_name(other))
+    return found[0] if same is None else str(same == (sign == "==")).lower()
+
+
+def is_variant(value, name):
+    """Whether an enum has the variant `name` now. None when it can have no such
+    variant or is something else."""
+    while (target := target_of(value)) is not None:
+        value = target
+    kind = value.type.strip_typedefs()
+    if kind.code == gdb.TYPE_CODE_ENUM:
+        has, variants = last_name(str(value)), kind.fields()
+    elif variant := variant_of(kind):
+        # The type of the value has only the variant that it has now.
+        has, variants = variant.name, fields_of(gdb.lookup_type(kind.name))
+    else:
+        return None
+    return has == name if name in [last_name(it.name) for it in variants] else None
+
+
+def last_name(path):
+    return path.rpartition("::")[2]
+
+
 gdb.pretty_printers.append(show_in_line)
 gdb.default_visualizer = show
-gdb.parse_and_eval = evaluate_with_items
+gdb.parse_and_eval = evaluate_as_rust
 SymValueWrapper.value = variable_or_void
 try:
     import gdb_lookup

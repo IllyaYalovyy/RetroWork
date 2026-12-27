@@ -357,7 +357,7 @@ impl Session {
                 }
                 Pending::Console => {
                     self.console
-                        .evaluation(&format!("Error: {message}"), Tone::Error);
+                        .add_line(&format!("Error: {message}"), Tone::Error);
                     Ok(Effect::None)
                 }
                 Pending::Disconnect => {
@@ -448,16 +448,11 @@ impl Session {
                 let fetch = (self.panes.watches.borrow_mut()).show(number, Ok(reading(result)));
                 self.fetch(Pane::Watches, fetch);
             }
-            // Other values may be new too, such as those of the watches.
-            (Pending::SetValue, _) => {
-                if let Some(frame) = self.inspection.frame {
-                    self.keep();
-                    self.inspect(frame, self.panes.texts())?;
-                }
-            }
+            (Pending::SetValue, _) => self.read_again()?,
             (Pending::Console, Some(ResponseBody::Evaluate(result))) => {
                 let result = reading(result).summary();
-                self.console.evaluation(&result, Tone::Normal);
+                self.console.add_line(&result, Tone::Normal);
+                self.read_again()?;
             }
             _ => {}
         }
@@ -867,6 +862,16 @@ impl Session {
         }
     }
 
+    /// Reads the values again after one of them may have changed. Others can
+    /// depend on it, such as those of the watches.
+    fn read_again(&mut self) -> Result<(), String> {
+        let Some(frame) = self.inspection.frame else {
+            return Ok(());
+        };
+        self.keep();
+        self.inspect(frame, self.panes.texts())
+    }
+
     /// Opens or closes the row `id` of `pane`, or shows more of its values.
     pub(super) fn toggle(&mut self, pane: Pane, id: &str) {
         let fetch = self.panes.with(pane, |values| values.toggle(id));
@@ -903,7 +908,7 @@ impl Session {
             Pending::Console,
         )?;
         self.console
-            .evaluation(&format!("> {expression}"), Tone::Info);
+            .add_line(&format!("> {expression}"), Tone::Info);
         Ok(())
     }
 

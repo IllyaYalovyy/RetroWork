@@ -95,8 +95,9 @@ impl Console {
         }
     }
 
-    /// Records an evaluation prompt, result or error independently of output fragments.
-    pub(super) fn evaluation(&mut self, text: &str, tone: Tone) {
+    /// Adds a line of its own, such as an evaluated expression or the message of
+    /// a breakpoint, whatever the streams have not ended yet.
+    pub(super) fn add_line(&mut self, text: &str, tone: Tone) {
         self.lines.push(TextLine::new(bounded(text), tone));
     }
 

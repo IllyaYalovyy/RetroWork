@@ -5090,16 +5090,34 @@ fn main() {
     platform
         .execute(&CommandId::literal("rust.debug.watch"), Some(&pane))
         .unwrap();
-    for text in ["bytes[999999]", "tokens[1].kind", "bytes[1000000]"] {
+    for text in [
+        "bytes[999999]",
+        "tokens[1].kind",
+        "bytes[1000000]",
+        "last.kind == Kind::Word",
+        "first.is_some() && *first.0 == 7",
+        "tokens.len() + last.text.len()",
+    ] {
         send(
             &mut platform,
             watches,
             ViewEvent::InputSubmitted(text.into()),
         );
     }
+    let mut expected = vec!["2", "7", "Sign{symbol: '-'}", "bytes has no item 1000000"];
+    expected.extend(["false", "true", "4"]);
+    let watched =
+        |platform: &Platform| -> Vec<_> { rows(platform, watches).into_values().collect() };
     settle(&mut platform, "the watches", |platform| {
-        let shown: Vec<_> = rows(platform, watches).into_values().collect();
-        shown == ["2", "7", "Sign{symbol: '-'}", "bytes has no item 1000000"]
+        watched(platform) == expected
+    });
+
+    // An item can be changed, which the watches show at once.
+    let assignment = ViewEvent::InputSubmitted("bytes[999999] = 9".into());
+    send(&mut platform, "rust.debug.console", assignment);
+    expected[1] = "9";
+    settle(&mut platform, "the new value", |platform| {
+        watched(platform) == expected
     });
     debug_command(&mut platform, "rust.debug.stop");
     debug_status(&mut platform, "debug.ended", "Debugging stopped", 0);
