@@ -673,7 +673,8 @@ struct Tracked {
     uri: Option<Uri>,
     /// The process that received the text, or 0 before any did.
     generation: u64,
-    /// The last version sent. Versions only grow.
+    /// The number of the text that was sent last, or 0 before any was. It never
+    /// gets smaller, and stays when the same text is opened again.
     version: i32,
     /// The session revision of the text that was sent.
     revision: u64,
@@ -2380,7 +2381,10 @@ impl LanguageServers {
             return;
         }
         let revision = session.revision();
-        let version = tracked.version + 1;
+        // A server can get the same text once more while it answers a question.
+        // With the same number, the answer still fits.
+        let same = tracked.version > 0 && tracked.revision == revision;
+        let version = tracked.version + i32::from(!same);
         let opened = tracked.generation != server.generation;
         let dirty = session.status().dirty;
         let message = if opened {

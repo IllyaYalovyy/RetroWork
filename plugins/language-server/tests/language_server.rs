@@ -1187,7 +1187,7 @@ fn restarting_ends_waiting_requests_and_reopens_documents_in_a_new_process() {
         ["initialize", "initialized", "textDocument/didOpen"]
     );
     let reopened = &processes[1][2];
-    assert_eq!(reopened["params"]["textDocument"]["version"], 3);
+    assert_eq!(reopened["params"]["textDocument"]["version"], 2);
     assert_eq!(reopened["params"]["textDocument"]["text"], "changed");
     assert_eq!(servers(&platform).servers()[0].restarts, 1);
 
@@ -1196,7 +1196,7 @@ fn restarting_ends_waiting_requests_and_reopens_documents_in_a_new_process() {
     edit(&mut platform, id, "again");
     settle_log(&mut platform, &project, "the next change", |log| {
         log.iter()
-            .any(|message| message["params"]["textDocument"]["version"] == 4)
+            .any(|message| message["params"]["textDocument"]["version"] == 3)
     });
     assert_eq!(replies.borrow().len(), 2);
     assert!(project.received_of("$/cancelRequest").is_empty());
@@ -2368,7 +2368,7 @@ fn stale_or_foreign_diagnostics_are_dropped() {
     settle(&mut platform, "the new process is ready", |platform| {
         state(platform) == Some(ServerState::Ready)
     });
-    publish(&mut platform, id, params(json!(3), "after restart"));
+    publish(&mut platform, id, params(json!(2), "after restart"));
     assert_eq!(shown(&platform, id), ["error 1:2-1:3 after restart (fake)"]);
 
     // Saved under a new name, the document drops the diagnostics of its old
@@ -6161,6 +6161,46 @@ fn code_actions_encode_the_selected_range_and_discard_a_delayed_answer_after_edi
         assert_eq!(session.selection(), None);
         assert_eq!(assistance_requests(&project), 1);
     }
+}
+
+#[test]
+fn a_code_action_applies_after_the_same_text_was_opened_again() {
+    const METHOD: &str = "textDocument/codeAction";
+    const OPEN: &str = "textDocument/didOpen";
+    let project = Project::new();
+    fs::write(project.file("main.fake"), "one bad").unwrap();
+    let mut platform = project.platform(&["--keep-answers"]);
+    let id = open_ready(&mut platform, &project);
+    let session = session(&platform, id).unwrap();
+    let wait_for = |platform: &mut Platform, method: &str, count: usize| {
+        settle(platform, method, |_| {
+            project.received_of(method).len() == count
+        });
+        project.received_of(method)[count - 1].clone()
+    };
+    session.set_cursor(TextPoint::new(1, 6));
+    execute(&mut platform, COMMAND_CODE_ACTIONS);
+    let asked = wait_for(&mut platform, METHOD, 1)["id"].clone();
+
+    // At the end of its work the server gets its documents once more, and gives
+    // up on what it was asked before.
+    let at_rest = json!({ "health": "ok", "quiescent": true, "message": null });
+    server_control(&mut platform, id, "fake/server-status", at_rest);
+    let opened = wait_for(&mut platform, OPEN, 2)["params"]["textDocument"].clone();
+    assert_eq!(opened["text"], "one bad");
+    let interrupted = json!({ "id": asked, "errorCode": -32801, "error": "content modified" });
+    server_control(&mut platform, id, "fake/reply", interrupted);
+    assert_eq!(wait_for(&mut platform, METHOD, 2)["id"], asked);
+    let edit = json!({
+        "textDocument": { "uri": opened["uri"], "version": opened["version"] },
+        "edits": [replace_at(4, 7, "good")],
+    });
+    let action = json!({ "title": "Fix bad", "edit": { "documentChanges": [edit] } });
+    let answer = json!({ "id": asked, "result": [action] });
+    server_control(&mut platform, id, "fake/reply", answer);
+    assert_eq!(offered(&platform), ["Fix bad"]);
+    pick_code_action(&mut platform, 0).unwrap();
+    assert_eq!(session.text(), "one good");
 }
 
 #[test]

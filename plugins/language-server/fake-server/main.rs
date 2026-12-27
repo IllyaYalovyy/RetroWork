@@ -47,6 +47,7 @@
 //!   then write this process's PID;
 //! - `--answers FILE`: the answers to navigation and assistance requests;
 //! - `--defer-answers`: hold those answers like `fake/held`;
+//! - `--keep-answers`: hold those answers until `fake/reply` releases them;
 //! - `--hold-completion-resolve FILE`: defer completion resolution while
 //!   FILE exists and release the answer on the next document change;
 //! - `--progress-until FILE`: report work until FILE exists, checked on input;
@@ -93,6 +94,7 @@ struct Options {
     answers: Option<String>,
     capabilities: Option<Value>,
     defer_answers: bool,
+    keep_answers: bool,
     hold_completion_resolve: Option<String>,
     progress_until: Option<String>,
     hold_definitions: Option<String>,
@@ -141,6 +143,7 @@ fn options() -> Options {
                 options.capabilities = Some(serde_json::from_str(&args.next().unwrap()).unwrap());
             }
             "--defer-answers" => options.defer_answers = true,
+            "--keep-answers" => options.keep_answers = true,
             "--hold-completion-resolve" => options.hold_completion_resolve = args.next(),
             "--progress-until" => options.progress_until = args.next(),
             "--hold-definitions" => options.hold_definitions = args.next(),
@@ -478,7 +481,10 @@ fn main() {
                     let query = request.params["query"].as_str().unwrap_or_default();
                     send(Response::new_ok(request.id, &answers[query]));
                 }
-                method if SCRIPTED.contains(&method) && options.defer_answers => {
+                method
+                    if SCRIPTED.contains(&method)
+                        && (options.defer_answers || options.keep_answers) =>
+                {
                     deferred.push((request.id, request.method));
                 }
                 method if SCRIPTED.contains(&method) => send(Response::new_ok(
@@ -545,10 +551,11 @@ fn main() {
                     }
                     // These requests let tests release replies out of order.
                     for (id, method) in deferred.extract_if(.., |(_, method)| {
-                        !matches!(
-                            method.as_str(),
-                            "textDocument/semanticTokens/full" | "textDocument/documentSymbol"
-                        )
+                        !options.keep_answers
+                            && !matches!(
+                                method.as_str(),
+                                "textDocument/semanticTokens/full" | "textDocument/documentSymbol"
+                            )
                     }) {
                         send(Response::new_ok(id, navigation_answer(&options, &method)));
                     }

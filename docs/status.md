@@ -548,9 +548,10 @@ to closed files, but the marks of such a file are right when it is opened.
   configuration. One server starts at the Cargo workspace root for the first
   Rust file and serves all open packages there. Standalone packages and
   nested workspaces have separate servers. Servers receive
-  the full text of every open, edited, renamed and closed document with
-  growing versions, and are restarted from Tools > Restart Language Servers. One
-  that crashes starts again by itself, up to three times within three minutes.
+  the full text of every open, edited, renamed and closed document with a
+  version that grows with each change, and are restarted from Tools > Restart
+  Language Servers. One that crashes starts again by itself, up to three times
+  within three minutes.
   Queues and waiting requests are bounded; crashes, start failures and stuck
   servers are reported with the reason and the way to recover.
 - **Code > Expand Macro** (Ctrl+Alt+M) displays rust-analyzer's recursive
