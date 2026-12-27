@@ -72,7 +72,8 @@ impl Module for TestWriterModule {
             CommandDefinition::new(write.clone(), TITLE, move |cx| {
                 writer.write(cx.shell).map_err(CommandError::failed)
             })
-            .available_when(move |shell, _, _| known.can_write(shell)),
+            .available_when(move |shell, _, _| known.can_write(shell))
+            .in_context_when_available(),
         )?;
         cx.command_keywords(&write, &["assistant", "ai", "claude", "unit", "generate"])?;
         cx.key_binding("ctrl-alt-w", write.clone(), None)?;

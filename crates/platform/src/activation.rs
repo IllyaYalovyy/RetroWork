@@ -279,6 +279,7 @@ impl<'a> ActivationContext<'a> {
                 requires_arguments: definition.requires_arguments,
                 choice_changers: definition.choice_changers,
                 hide_when_unavailable: definition.hide_when_unavailable,
+                fit: definition.fit,
                 relevance: definition.relevance,
                 keywords: &[],
             },

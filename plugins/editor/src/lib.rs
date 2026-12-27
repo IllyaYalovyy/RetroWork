@@ -606,7 +606,8 @@ fn register_editing(cx: &mut ActivationContext<'_>) -> Result<(), ActivationErro
             CommandDefinition::new(command.clone(), title, move |cx| {
                 commands::run_line_command(cx, resolve)
             })
-            .available_when(move |shell, _, _| resolve(shell).map(|_| ())),
+            .available_when(move |shell, _, _| resolve(shell).map(|_| ()))
+            .in_context_when_available(),
         )?;
         cx.menu_item(edit.clone(), item, title, command.clone(), None, order)?;
         match id {

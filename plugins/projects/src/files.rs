@@ -141,25 +141,40 @@ impl ProjectWorkspace {
     /// of a module or a build target, or the folder of a package or a project.
     /// There is none for dependencies, whose code is not the user's.
     pub fn highlighted_path(&self) -> Option<PathBuf> {
+        self.highlighted_place().map(|(path, _)| path)
+    }
+
+    /// The folder of [`Self::highlighted_path`], or the one with the file there.
+    pub(super) fn highlighted_folder(&self) -> Option<PathBuf> {
+        let (path, is_folder) = self.highlighted_place()?;
+        if is_folder {
+            Some(path)
+        } else {
+            path.parent().map(Path::to_owned)
+        }
+    }
+
+    /// The [`Self::highlighted_path`], and whether it is a folder.
+    fn highlighted_place(&self) -> Option<(PathBuf, bool)> {
         if let Ok(item) = self.item() {
-            return Some(item.path);
+            return Some((item.path, item.is_folder));
         }
         let state = self.state.borrow();
         let (session, local) = state.highlighted_item()?;
         let project = &session.current.as_ref()?.project;
         if local == PROJECT_NODE {
-            return Some(project.root.clone());
+            return Some((project.root.clone(), true));
         }
         if let Some(unit) = project
             .units
             .iter()
             .find(|unit| unit_node(&unit.id) == local)
         {
-            return unit.manifest.parent().map(Path::to_owned);
+            return Some((unit.manifest.parent()?.to_owned(), true));
         }
         match packages::dependency(project, local) {
             Some(_) => None,
-            None => self.row_file(session, local),
+            None => Some((self.row_file(session, local)?, false)),
         }
     }
 

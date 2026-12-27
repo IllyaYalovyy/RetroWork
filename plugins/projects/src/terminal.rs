@@ -51,7 +51,8 @@ pub(super) fn contribute(
                 .get::<ProjectWorkspace>()
                 .ok_or("Project service unavailable")?;
             workspace.selected_shell_place(args).map(drop)
-        }),
+        })
+        .in_context_when_available(),
     )?;
     cx.menu_item(menu, "open-in-terminal", TITLE, command.clone(), None, 200)?;
     for context in [context, MenuContext::TreeNode(ViewId::literal(VIEW_FILES))] {
@@ -155,22 +156,6 @@ fn from_tree(args: Option<&serde_json::Value>) -> bool {
         == Some(true)
 }
 
-fn terminal_directory(session: &Session, tree: bool) -> Result<&Path, String> {
-    let current = session.current.as_ref().ok_or("Open a project first")?;
-    let local = session
-        .selected
-        .as_deref()
-        .and_then(|node| node.split_once('/'))
-        .map(|(_, local)| local);
-    if let Some(path) = local.and_then(|id| session.navigation.directory(id)) {
-        return Ok(path);
-    }
-    if tree && local != Some(PROJECT_NODE) {
-        return Err("Select a project or a directory".into());
-    }
-    Ok(&current.project.root)
-}
-
 impl Session {
     pub(super) fn shell_place(&self, folder: PathBuf) -> ShellPlace {
         let current = self.current.as_ref();
@@ -205,13 +190,24 @@ impl ProjectWorkspace {
 
     /// The place for a shell where the user is in the project trees: the selected
     /// folder, or else the one of the project. If `args` say that the user chose
-    /// this for an item of a tree, that item has to be one of the two.
+    /// this for a row of a tree, it is the folder of that row or of its file.
     pub fn selected_shell_place(
         &self,
         args: Option<&serde_json::Value>,
     ) -> Result<ShellPlace, String> {
-        let session = &self.state.borrow().active;
-        let folder = terminal_directory(session, from_tree(args))?.to_owned();
+        let state = self.state.borrow();
+        if from_tree(args) {
+            let folder = self.highlighted_folder();
+            let row = state.highlighted_item();
+            let (folder, (session, _)) = folder.zip(row).ok_or("Select a file or folder")?;
+            return Ok(session.shell_place(folder));
+        }
+        let session = &state.active;
+        let project = session.current.as_ref().ok_or("Open a project first")?;
+        let selected = (session.selected.as_deref())
+            .and_then(|row| row.split_once('/'))
+            .and_then(|(_, local)| session.navigation.directory(local));
+        let folder = selected.unwrap_or(&project.project.root).to_owned();
         Ok(session.shell_place(folder))
     }
 

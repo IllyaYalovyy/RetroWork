@@ -198,6 +198,11 @@ impl Navigation {
         }
     }
 
+    /// Whether this search could work in the active document once its server is ready.
+    pub(crate) fn is_served(&self, shell: &Shell, query: Query) -> bool {
+        served(&self.servers, shell, query.method()).is_ok()
+    }
+
     /// Cancels the pending request and file reads before replacing their results.
     fn begin_search(&self) -> u64 {
         if let Some(previous) = self.pending.take() {
@@ -896,6 +901,18 @@ pub(crate) fn available(
     servers
         .check(document, method)
         .map_err(|error| error.to_string())
+}
+
+/// Explains why no server will ever answer this request about the active document.
+/// One that only starts or that failed is no reason.
+pub(crate) fn served(servers: &LanguageServers, shell: &Shell, method: &str) -> Result<(), String> {
+    let (document, _) = active_session(shell).map_err(|error| error.to_string())?;
+    match servers.check(document, method) {
+        Err(error @ (RequestError::NotServed | RequestError::Unsupported { .. })) => {
+            Err(error.to_string())
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Lists what was found last; selecting a row shows its place.

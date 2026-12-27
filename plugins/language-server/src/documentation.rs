@@ -32,7 +32,7 @@ pub(crate) use self::page::{document, fenced};
 use crate::{
     COMMAND_DOCUMENTATION, COMMAND_PIN_DOCUMENTATION, COMMAND_SIGNATURE, CONTEXT_CODE_ORDER,
     LanguageServers, MENU_CODE, RequestError, RequestHandle, VIEW_DOCUMENTATION as VIEW,
-    servers::path_of, source::Source, text,
+    navigation::served, servers::path_of, source::Source, text,
 };
 
 /// How long the caret rests before the server is asked about its place.
@@ -68,13 +68,14 @@ pub(crate) fn contribute(
         documentation.clone(),
     )?;
     cx.view_on_demand(&view)?;
-    for (order, id, title, item, key) in [
+    for (order, id, title, item, key, method) in [
         (
             1,
             COMMAND_SIGNATURE,
             "Signature Help",
             "signature",
             "ctrl-shift-space",
+            SignatureHelpRequest::METHOD,
         ),
         (
             2,
@@ -82,14 +83,20 @@ pub(crate) fn contribute(
             "Show Documentation",
             "documentation",
             "ctrl-alt-d",
+            HoverRequest::METHOD,
         ),
     ] {
-        let shown = documentation.clone();
+        let (shown, servers) = (documentation.clone(), Rc::clone(&documentation.servers));
         let command = CommandId::literal(id);
-        cx.command(command.clone(), title, move |cx| {
-            shown.show(cx.shell);
-            Ok(())
-        })?;
+        cx.register_command(
+            CommandDefinition::new(command.clone(), title, move |cx| {
+                shown.show(cx.shell);
+                Ok(())
+            })
+            // While the server starts or loads, the pane waits for it.
+            .available_when(move |shell, _, _| served(&servers, shell, method))
+            .in_context_when_available(),
+        )?;
         cx.menu_item(
             MenuId::literal(MENU_CODE),
             item,

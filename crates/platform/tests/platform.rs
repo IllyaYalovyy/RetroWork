@@ -4,8 +4,8 @@
 use std::{cell::RefCell, fs, rc::Rc, time::Duration};
 
 use retrowork_platform::{
-    ActivationContext, ActivationError, CommandContext, CommandError, CommandId, Dependency,
-    DocumentFactory, DocumentKind, Extension, MenuContext, MenuId, Module, ModuleId,
+    ActivationContext, ActivationError, CommandContext, CommandDefinition, CommandError, CommandId,
+    Dependency, DocumentFactory, DocumentKind, Extension, MenuContext, MenuId, Module, ModuleId,
     ModuleManifest, ModuleState, NamePart, NameRequest, OpenedDocument, PathRequest, Platform,
     RejectReason, SessionState, Shell, SplitAxis, StateStore, TextModel, ViewContent, ViewEvent,
     ViewId, ViewLocation, ViewProvider, ViewTarget,
@@ -292,6 +292,41 @@ fn a_menu_opens_from_a_row_of_a_registered_one() {
         .iter()
         .find(|entry| entry.command == command("owner.run"));
     assert_eq!(run.unwrap().path(), "Tools › Inner › Run");
+}
+
+#[test]
+fn a_context_menu_leaves_out_what_does_not_belong_there() {
+    let platform = Platform::builder()
+        .module(module("owner", &[], |cx| {
+            for (id, reason) in [
+                ("owner.starting", "It is starting"),
+                ("owner.never", "Not in a text"),
+            ] {
+                cx.register_command(
+                    CommandDefinition::new(command(id), "Run", |_| Ok(()))
+                        .available_when(move |_, _, _| Err(reason.into()))
+                        .in_context_when(move |_, _, _| id == "owner.starting"),
+                )?;
+            }
+            cx.register_command(
+                CommandDefinition::new(command("owner.at"), "Run Here", |_| Ok(()))
+                    .available_when(|_, _, args| match args {
+                        Some(_) => Ok(()),
+                        None => Err("Nowhere".into()),
+                    })
+                    .in_context_when_available(),
+            )
+        }))
+        .build();
+    let omitted = |id: &'static str, args: Option<&Value>| {
+        let refused = platform.command_disabled_reason(&command(id), args);
+        assert!(!platform.command_hidden(&command(id), refused.is_some()));
+        platform.command_hidden_in_context(&command(id), args, refused.is_some())
+    };
+    assert!(!omitted("owner.starting", None));
+    assert!(omitted("owner.never", None));
+    assert!(omitted("owner.at", None));
+    assert!(!omitted("owner.at", Some(&Value::Null)));
 }
 
 #[test]

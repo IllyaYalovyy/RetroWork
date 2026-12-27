@@ -534,15 +534,21 @@ without it, so it is not offered there.
 
 ### Context menus
 
-`ActivationContext::context_menu_item` adds an existing command to the
-context menu of a `MenuContext`: `Editor` (the text of a source document),
+`ActivationContext::context_menu_item` adds an existing command to the context
+menu of a `MenuContext`: `Editor` (the text of a source document),
 `TreeNode(view)` (a node of a docked tree view) or `ListRow(view)` (a row of a
 docked table view). An item has an id unique in its context, a title, the
 command with its arguments and an order; there is no menu-specific command
 logic. The command's availability rule decides whether the item is enabled,
-and a disabled item carries the rule's reason. Activation rejects an item
-whose command or view belongs to a module that is not the item's owner, the
-core or a declared dependency, and an id used twice in one context.
+and a disabled item carries the rule's reason. A command that has nothing to
+do with the place is left out of context menus and stays in the menu bar:
+`CommandDefinition::in_context_when` asks whether it belongs there, and
+`in_context_when_available` leaves it out whenever its availability rule
+refuses it. The commands of a language server are left out where no server
+will answer them, but stay with the reason while the server starts or after it
+failed. Activation rejects an item whose command or view belongs to a module
+that is not the item's owner, the core or a declared dependency, and an id
+used twice in one context.
 
 The workbench shows the items in the popup of the other menus, with a line
 between the hundreds of their order. An item of a tree can have a key

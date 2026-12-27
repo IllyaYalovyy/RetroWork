@@ -68,15 +68,35 @@ impl Git {
         cx: &mut ActivationContext<'_>,
     ) -> Result<(), ActivationError> {
         let id = CommandId::literal(COMMAND);
-        let (git, asked) = (Rc::clone(self), Rc::clone(self));
+        let (git, asked, marked) = (Rc::clone(self), Rc::clone(self), Rc::clone(self));
         let command = CommandDefinition::new(id.clone(), TITLE, move |cx| git.repeat_change(cx))
             .available_when(move |shell, _, _| {
                 (Example::at_caret(&asked, shell).map(drop))
                     .ok_or_else(|| "No module can repeat changes in this file".into())
-            });
+            })
+            .in_context_when(move |shell, _, _| marked.may_be_at_change(shell));
         cx.register_command(command.hide_when_unavailable())?;
         cx.command_keywords(&id, &["refactor", "rule", "pattern", "replace"])?;
         cx.context_menu_item(MenuContext::Editor, "repeat-change", TITLE, id, None, 310)
+    }
+
+    /// Whether the caret may be in a changed line. The marks beside the text tell,
+    /// once they are there for all of it.
+    fn may_be_at_change(&self, shell: &Shell) -> bool {
+        let example = Example::at_caret(self, shell);
+        let document = shell.active_document();
+        let session = document.and_then(|document| document.provider.session());
+        let (Some(example), Some(document), Some(session)) = (example, document, session) else {
+            return false;
+        };
+        let marks = session.gutter_marks();
+        let kinds = [Kind::Added, Kind::Modified].map(review::mark_kind);
+        example.base.is_some()
+            || self.compared.get() != Some((document.id, session.revision()))
+            || marks.len() >= MAX_GUTTER_MARKS
+            || (marks.iter()).any(|placed| {
+                placed.mark.line == example.line + 1 && kinds.contains(&placed.mark.kind)
+            })
     }
 
     /// Makes a rule from the change at the caret and lets the user see it.

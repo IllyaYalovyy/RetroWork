@@ -43,7 +43,7 @@ use crate::{
     COMMAND_RENAME, LanguageServers, RequestError, RequestHandle, VIEW_ASSIST, answers,
     answers::{Choice, Choices},
     edits::{self, DiskSnapshot, EditError, FileEdit, Known, Operation},
-    navigation::{active_session, available},
+    navigation::{active_session, available, served},
     servers::{OrganizeImports, file_name},
     text::{self, Encoding},
 };
@@ -414,6 +414,12 @@ impl Assist {
             }
         }
         Ok(())
+    }
+
+    /// Whether `action` could work in the active document once its server is ready.
+    pub(crate) fn is_served(&self, shell: &Shell, action: Action) -> bool {
+        active_session(shell).is_ok_and(|(_, session)| !session.is_read_only())
+            && served(&self.servers, shell, action.method()).is_ok()
     }
 
     fn idle(&self) -> Result<(), String> {

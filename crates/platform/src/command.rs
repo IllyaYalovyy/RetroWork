@@ -229,6 +229,10 @@ pub type CommandChecked = Rc<dyn Fn(&Shell) -> bool>;
 /// menus, so it must be cheap.
 pub type CommandRelevance = Rc<dyn Fn(&Shell, &ServiceAccess<'_>) -> bool>;
 
+/// Whether a command with these arguments has something to do with the place that a
+/// context menu is about. Called while rendering menus, so it must be cheap.
+pub type CommandFit = Rc<dyn Fn(&Shell, &ServiceAccess<'_>, Option<&Value>) -> bool>;
+
 /// One command registration, including its execution and availability policy.
 pub struct CommandDefinition {
     pub(crate) id: CommandId,
@@ -241,6 +245,7 @@ pub struct CommandDefinition {
     pub(crate) choice_changers: Vec<CommandId>,
     pub(crate) requires_arguments: bool,
     pub(crate) hide_when_unavailable: bool,
+    pub(crate) fit: Option<CommandFit>,
     pub(crate) relevance: Option<CommandRelevance>,
 }
 impl CommandDefinition {
@@ -261,6 +266,7 @@ impl CommandDefinition {
             choice_changers: Vec::new(),
             requires_arguments: false,
             hide_when_unavailable: false,
+            fit: None,
             relevance: None,
         }
     }
@@ -281,6 +287,24 @@ impl CommandDefinition {
     /// Omits this command's menu item when its availability check refuses it.
     pub fn hide_when_unavailable(mut self) -> Self {
         self.hide_when_unavailable = true;
+        self
+    }
+    /// Omits this command from context menus unless `fits` says that it has something
+    /// to do with the place there. The menu bar shows it, with the reason if it
+    /// cannot run.
+    pub fn in_context_when(
+        mut self,
+        fits: impl Fn(&Shell, &ServiceAccess<'_>, Option<&Value>) -> bool + 'static,
+    ) -> Self {
+        self.fit = Some(Rc::new(fits));
+        self
+    }
+    /// Omits this command from context menus while the availability check given before
+    /// refuses it. For a check that refuses only what will never work there.
+    pub fn in_context_when_available(mut self) -> Self {
+        self.fit = (self.availability.clone()).map(|check| -> CommandFit {
+            Rc::new(move |shell, services, args| check(shell, services, args).is_ok())
+        });
         self
     }
     /// Omits this command's menu items while `is_relevant` says that it is about
@@ -337,5 +361,6 @@ pub(crate) struct RegisteredCommand {
     pub(crate) choice_changers: Vec<CommandId>,
     pub(crate) requires_arguments: bool,
     pub(crate) hide_when_unavailable: bool,
+    pub(crate) fit: Option<CommandFit>,
     pub(crate) relevance: Option<CommandRelevance>,
 }

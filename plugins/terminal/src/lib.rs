@@ -181,7 +181,8 @@ fn contribute_commands(
             "Open in Terminal",
             handler(Terminals::open_selected),
         )
-        .available_when(move |_, _, args| places.can_open_selected(args)),
+        .available_when(move |_, _, args| places.can_open_selected(args))
+        .in_context_when_available(),
     )?;
     cx.key_binding("alt-shift-t", open.clone(), None)?;
     for tree in [

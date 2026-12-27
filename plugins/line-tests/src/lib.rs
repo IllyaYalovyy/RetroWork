@@ -59,7 +59,8 @@ impl Module for LineTestsModule {
         let (known, shown) = (Rc::clone(&finder), Rc::clone(&finder));
         cx.register_command(
             CommandDefinition::new(show.clone(), TITLE, move |cx| shown.show(cx))
-                .available_when(move |shell, _, _| known.can_show(shell)),
+                .available_when(move |shell, _, _| known.can_show(shell))
+                .in_context_when_available(),
         )?;
         cx.command_keywords(&show, &["coverage", "covering", "which tests"])?;
         cx.key_binding("alt-shift-f5", show.clone(), None)?;

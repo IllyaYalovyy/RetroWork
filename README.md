@@ -723,10 +723,10 @@ and keyboard navigation.
 **View > Terminal** (**Ctrl+`**) shows your shell in the bottom dock and gives it
 the keyboard; there the same keys go back to the editor. It starts in the folder
 of the active project. **Open in Terminal** (**Alt+Shift+T**, also in the menu of
-Projects and Files) starts one in the selected folder, and **Ctrl+Shift+`**
-another one beside it. Several terminals have tabs. Cargo shells start with
-the workspace's resolved Rust toolchain; build and run configuration variables
-are excluded.
+Projects and Files) starts one in the selected folder, or from the menu of a file
+in the folder with that file, and **Ctrl+Shift+`** another one beside it. Several
+terminals have tabs. Cargo shells start with the workspace's resolved Rust
+toolchain; build and run configuration variables are excluded.
 
 Programs in the terminal get what you type, also a letter with Ctrl or Alt. The IDE
 keeps combinations of two of Ctrl, Alt and Shift, and the function keys unless
@@ -1027,18 +1027,19 @@ Right-click for the actions that apply where you click. A node in Projects
 offers Open (for files and targets with a source), Build, Run, Test and Close
 Project; a test in *Test Results* offers Rerun Tests and Rerun Failed Tests; a
 row of *Language Servers* offers Restart Language Server, which restarts only
-that server; the editor offers Cut, Copy and Paste, the Code menu's commands
-and the Go menu's except Back and Forward. The right-click first selects the
-node or row under the pointer, and in the editor moves the cursor to the
-clicked place. A right-click inside a selection keeps the selection for Cut
-and Copy, while the Go and Code commands still act on the word you clicked.
-Cut and Copy are disabled while nothing is selected. Items that cannot run are
-shown disabled, with the reason beside them. The `Menu` key or `Shift+F10`
-opens the menu of the editor while it has the keyboard, and otherwise of the
-node or row selected in the tree or list you clicked last. `Escape` or a click
-outside closes a menu without running anything. Run keeps running the target
-of the active run configuration when one is chosen. Log tables have no context
-menu.
+that server; the editor offers Cut, Copy and Paste, and what else can be done
+with the text there, such as going to a definition, renaming or showing the
+history. The right-click first selects the node or row under the pointer, and
+in the editor moves the cursor to the clicked place. A right-click inside a
+selection keeps the selection for Cut and Copy, while the Go and Code commands
+still act on the word you clicked. What has nothing to do with the place, such
+as Go to Definition in a plain text, is only in the menu bar, with the reason
+why it cannot run. Other items that cannot run just now are shown disabled,
+with the reason beside them. The `Menu` key or `Shift+F10` opens the menu of
+the editor while it has the keyboard, and otherwise of the node or row
+selected in the tree or list you clicked last. `Escape` or a click outside
+closes a menu without running anything. Run keeps running the target of the
+active run configuration when one is chosen. Log tables have no context menu.
 
 **File > Settings…** (`Ctrl+,`) shows every setting with a control that changes
 it. Type words into the field at the top left to find a setting by its name or

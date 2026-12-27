@@ -478,19 +478,19 @@ to closed files, but the marks of such a file are right when it is opened.
   that cannot run are shown with their reason and are refused. Commands can be
   pinned to the top, hidden and given another shortcut there, and the ones run
   last come first. See [Command palette](#command-palette).
-- Right-clicking a node in Projects, a test in Test Results, a row of
-  Language Servers or a place in the editor opens a context menu of the
-  commands that apply there: Open (files and targets with a source), Build,
-  Run, Test and Close Project; Rerun Tests and Rerun Failed Tests; Restart
-  Language Server, for that server only; Cut, Copy, Paste and every language
-  command of the Go and Code menus. Modules contribute existing commands to a named context, and
-  each command's availability rule enables or disables its item; Cut and Copy
-  are disabled while no text is selected. The right-click selects the item
-  under the pointer, or moves the editor's cursor there, before the menu
-  opens; inside a selection the selection stays and the Go and Code commands
-  act on the clicked word. The Menu key and Shift+F10 open the menu from the
-  keyboard; Escape closes it without running anything. See
-  [Context menus](#context-menus).
+- Right-clicking a node in Projects, a test in Test Results, a row of Language
+  Servers or a place in the editor opens a context menu of the commands that
+  apply there: Open (files and targets with a source), Build, Run, Test and
+  Close Project; Rerun Tests and Rerun Failed Tests; Restart Language Server,
+  for that server only; Cut, Copy, Paste and the main language commands of the
+  Go and Code menus. Modules contribute existing commands to a named context,
+  and each command's availability rule enables or disables its item; what does
+  not belong to the place is left out. The right-click selects the item under
+  the pointer, or moves the editor's cursor there, before the menu opens;
+  inside a selection the selection stays and the Go and Code commands act on
+  the clicked word. The Menu key and Shift+F10 open the menu from the
+  keyboard; Escape closes it without running anything. See [Context
+  menus](#context-menus).
 - Settings are typed values that modules register with the platform, with a
   default and a description. They are read from the user settings file
   (`--settings`, by default `$XDG_CONFIG_HOME/retrowork-demo/settings.toml`)
@@ -1750,22 +1750,23 @@ Modules add existing commands to the context menu of a named context with
 `MenuContext::TreeNode(view)` or `MenuContext::ListRow(view)`. Items run the
 command as a menu bar item does; nothing about a command is written again for
 its menu item. The command's availability rule decides whether the item is
-enabled, and a disabled item records the rule's reason. Activation rejects an
-item whose command or view belongs to a module that is not a declared
-dependency, an unknown view or command, and an id used twice in a context.
-The workbench shows the menus in the `PopupMenu` of the component library's
-`menu` module.
+enabled, and a disabled item records the rule's reason. What has nothing to do
+with the place is left out, such as Go to Definition in a file that no
+language server analyses. Activation rejects an item whose command or view
+belongs to a module that is not a declared dependency, an unknown view or
+command, and an id used twice in a context. The workbench shows the menus in
+the `PopupMenu` of the component library's `menu` module.
 
-- **Contributions.** Projects: Open, Build, Run, Test and Close Project on
-  its tree; Rerun Tests and Rerun Failed Tests on Test Results. Language
-  Servers: every Go and Code command in the editor, after the Editor module's
-  Cut, Copy and Paste, and Restart Language Server on its rows. Open is the
-  new command `projects.open-item`, which opens the selected file or target
-  source and is disabled for folders, packages and the project; double-click
-  opens through the same code. Cut, Copy and Paste are the new commands
+- **Contributions.** Projects: Open, Build, Run, Test and Close Project on its
+  tree; Rerun Tests and Rerun Failed Tests on Test Results. Language Servers:
+  the main Go and Code commands in the editor, after the Editor module's Cut,
+  Copy and Paste, and Restart Language Server on its rows. Open is the new
+  command `projects.open-item`, which opens the selected file or target source
+  and is disabled for folders, packages and the project; double-click opens
+  through the same code. Cut, Copy and Paste are the new commands
   `editor.cut`, `editor.copy` and `editor.paste`; they send the actions that
-  Ctrl+X, Ctrl+C and Ctrl+V send. Copy also works in a read-only source, Cut and
-  Paste do not. Restart Language Server is the new command
+  Ctrl+X, Ctrl+C and Ctrl+V send. Copy also works in a read-only source, Cut
+  and Paste do not. Restart Language Server is the new command
   `language-server.restart-server`: it restarts only the server selected in
   the Language Servers view, which now keeps its selection by server name and
   folder, and ends only that server's waiting requests; Tools > Restart

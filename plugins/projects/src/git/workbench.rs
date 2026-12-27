@@ -189,6 +189,8 @@ pub(crate) struct Git {
     source_error: RefCell<Option<String>>,
     /// The file that each open document's marks are about.
     marked: RefCell<BTreeMap<DocumentId, PathBuf>>,
+    /// The document with the newest marks, and the revision they were read for.
+    compared: Cell<Option<(DocumentId, u64)>>,
     reviews: review::Reviews,
     ignores_whitespace: Setting<bool>,
     marks: Arc<Marks>,
@@ -227,6 +229,7 @@ impl Git {
             source: RefCell::default(),
             source_error: RefCell::default(),
             marked: RefCell::default(),
+            compared: Cell::default(),
             reviews: review::Reviews::default(),
             ignores_whitespace,
             marks: Arc::new(Marks::new(reviewed)),
@@ -433,6 +436,7 @@ impl Git {
             return;
         }
         *self.source_error.borrow_mut() = result.as_ref().err().cloned();
+        self.compared.set(Some((source.document, source.revision)));
         Self::show_marks(
             source.document,
             source.revision,

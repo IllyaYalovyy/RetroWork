@@ -5559,6 +5559,14 @@ fn a_change_at_the_caret_becomes_a_rule_for_other_code() {
     open(&mut platform, &root);
     let session = editor_session(&mut platform, &main);
     session.edit("one\n2\nthree\n4\n5\n".into());
+    let is_in_menu = |platform: &Platform, line| {
+        session.set_cursor(TextPoint::new(line, 1));
+        !platform.command_hidden_in_context(&command("git.repeat-change"), None, false)
+    };
+    settle(&mut platform, "the changed lines are marked", |platform| {
+        !is_in_menu(platform, 3)
+    });
+    assert!(is_in_menu(&platform, 2));
     let repeat = |platform: &mut Platform, line| {
         session.set_cursor(TextPoint::new(line, 1));
         platform.shell_mut().set_status("");

@@ -172,7 +172,8 @@ fn contribute_commands(
     let can_add = Rc::clone(comments);
     cx.register_command(
         CommandDefinition::new(add.clone(), "Add Comment to Lines", handler(Comments::add))
-            .available_when(move |shell, _, _| can_add.can_add(shell)),
+            .available_when(move |shell, _, _| can_add.can_add(shell))
+            .in_context_when_available(),
     )?;
     cx.command_keywords(&add, &["note", "remark", "annotate", "reply"])?;
     cx.key_binding("ctrl-alt-c", add.clone(), None)?;
@@ -211,7 +212,11 @@ fn contribute_commands(
         ),
     ] {
         let id = CommandId::literal(id);
-        cx.command(id.clone(), title, handler(run))?;
+        let known = Rc::clone(comments);
+        cx.register_command(
+            CommandDefinition::new(id.clone(), title, handler(run))
+                .available_when(move |shell, _, _| known.can_step(shell)),
+        )?;
         cx.key_binding(key, id.clone(), None)?;
         cx.menu_item(MenuId::literal(MENU_GO), item, title, id, None, 400)?;
     }
@@ -290,7 +295,8 @@ fn contribute_reviews(
         CommandDefinition::new(code.clone(), title, move |cx| {
             asked.choose_code(in_tree(cx.args), cx.shell)
         })
-        .available_when(move |shell, _, args| known.can_choose_code(in_tree(args), shell)),
+        .available_when(move |shell, _, args| known.can_choose_code(in_tree(args), shell))
+        .in_context_when_available(),
     )?;
     let words = &[
         "claude", "ai", "check", "audit", "file", "module", "folder", "project",

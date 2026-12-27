@@ -402,24 +402,40 @@ fn a_terminal_closes_with_its_shell_and_asks_while_a_program_runs() {
 #[test]
 fn a_terminal_opens_in_the_folder_that_is_selected() {
     let mut app = App::new("/bin/sh");
-    let id = app
-        .platform
-        .view_content(&ViewId::literal(retrowork_projects::VIEW_FILES));
-    let Some(ViewContent::Tree(tree)) = id else {
-        panic!("a tree")
+    let view = ViewId::literal(retrowork_projects::VIEW_FILES);
+    let files = ViewTarget::View(view.clone());
+    let row = |platform: &Platform, name: &str| {
+        let Some(ViewContent::Tree(tree)) = platform.view_content(&view) else {
+            panic!("a tree")
+        };
+        let mut rows = tree.visible().into_iter();
+        let row = rows.find(|(_, node)| node.label == name);
+        row.map(|(_, node)| node.id.clone())
     };
-    let folder = (tree.visible().into_iter())
-        .find(|(_, node)| node.label == "notes")
-        .map(|(_, node)| node.id.clone())
-        .expect("the folder is listed");
-    let files = ViewTarget::View(ViewId::literal(retrowork_projects::VIEW_FILES));
+    let folder = row(&app.platform, "notes").expect("the folder is listed");
     app.platform
-        .view_event(&files, ViewEvent::TreeSelect(folder))
+        .view_event(&files, ViewEvent::TreeSelect(folder.clone()))
         .unwrap();
     app.run(COMMAND_OPEN_HERE);
     let screen = app.shell();
     assert_eq!(screen.folder(), Some(app.root.join("notes")));
     assert_eq!(model(&app.platform).tabs[0].folder, "notes");
+
+    // From the menu of a file it is the folder with the file.
+    app.platform
+        .view_event(&files, ViewEvent::TreeToggle(folder))
+        .unwrap();
+    let file = app.until("file", |platform| row(platform, "one.txt"));
+    app.platform
+        .view_event(&files, ViewEvent::TreeSelect(file))
+        .unwrap();
+    let from_menu = json!({ "tree": true });
+    app.platform
+        .execute(&CommandId::literal(COMMAND_OPEN_HERE), Some(&from_menu))
+        .unwrap();
+    assert_eq!(model(&app.platform).tabs.len(), 2);
+    let screen = app.shell();
+    assert_eq!(screen.folder(), Some(app.root.join("notes")));
 }
 
 #[test]

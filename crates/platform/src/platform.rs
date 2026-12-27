@@ -593,6 +593,22 @@ impl Platform {
         !is_relevant || is_refused && command.hide_when_unavailable
     }
 
+    /// Whether a context menu should omit `command` with `args` now. `is_refused` says
+    /// whether its availability check refuses it.
+    pub fn command_hidden_in_context(
+        &self,
+        command: &CommandId,
+        args: Option<&Value>,
+        is_refused: bool,
+    ) -> bool {
+        let known = self.contributions.commands.get(command);
+        let fits = known.is_none_or(|command| {
+            let services = self.services.access(Some(&command.spec.owner));
+            (command.fit.as_ref()).is_none_or(|fits| fits(&self.shell, &services, args))
+        });
+        !fits || self.command_hidden(command, is_refused)
+    }
+
     /// The commands that change what `command` chooses from, without those that
     /// are hidden now.
     pub fn choice_changers(&self, command: &CommandId) -> Vec<&CommandSpec> {

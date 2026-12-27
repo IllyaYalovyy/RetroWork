@@ -343,6 +343,12 @@ fn unusual_files_are_edited_shown_or_handed_on(cx: &mut TestAppContext) {
     ui.expect_text("doc.source", "café").unwrap();
     ui.expect_text_contains("doc.notice", "windows-1252")
         .unwrap();
+    // The menu has only what can be done with such a text.
+    ui.right_click("doc.source").unwrap();
+    ui.expect_present("context.editor.copy").unwrap();
+    ui.expect_absent("context.editor.paste").unwrap();
+    ui.expect_absent("context.editor.definition").unwrap();
+    ui.press("escape").unwrap();
     ui.click(&row("logo.png")).unwrap();
     ui.expect_text("doc.refusal", "Cannot open logo.png: it is not text")
         .unwrap();

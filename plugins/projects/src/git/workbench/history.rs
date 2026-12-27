@@ -332,7 +332,8 @@ impl Git {
                 git.show_history(subjects.map_err(CommandError::failed)?, cx)
             });
             let command = command
-                .available_when(move |shell, _, args| subjects(&asked, shell, args).map(drop));
+                .available_when(move |shell, _, args| subjects(&asked, shell, args).map(drop))
+                .in_context_when_available();
             cx.register_command(command)?;
             cx.command_keywords(&id, &["log", "commits", "author"])?;
         }
@@ -474,8 +475,10 @@ impl Git {
     /// The history of the selected lines, or of the line of the caret.
     fn line_history(&self, shell: &Shell, _: Option<&Value>) -> Result<Vec<Subject>, String> {
         let mut subjects = self.file_history(shell, None)?;
-        let session = (shell.active_document()).and_then(|document| document.provider.session());
-        if let (Some(session), Some(file)) = (session, subjects.last()) {
+        let session = (shell.active_document())
+            .and_then(|document| document.provider.session())
+            .ok_or("Only the lines of a file that can be edited have a history")?;
+        if let Some(file) = subjects.last() {
             let line = session.cursor().line;
             let rows = session.selected_rows().unwrap_or(line - 1..line);
             let lines = Subject {

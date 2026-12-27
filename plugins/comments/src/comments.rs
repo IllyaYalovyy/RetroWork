@@ -191,6 +191,9 @@ struct SavedDraft {
     text: String,
 }
 
+/// A document, the caret's row in it, and its open comments by their first rows.
+type OpenComments<'a> = (&'a Open, usize, Vec<(usize, &'a ThreadId)>);
+
 /// The lines of the active document that the user points at.
 struct Target {
     document: DocumentId,
@@ -209,6 +212,26 @@ impl State {
 
     fn thread(&self, id: &ThreadId) -> Option<&Thread> {
         self.kept.values().find_map(|kept| kept.threads.get(id))
+    }
+
+    /// The active document, the caret's row there, and the open comments on it with
+    /// their first rows, in order. Fails if there are none.
+    fn open_comments(&self, shell: &Shell) -> Result<OpenComments<'_>, &'static str> {
+        let (open, session) = (shell.active_document())
+            .and_then(|document| {
+                let open = self.documents.get(&document.id)?;
+                Some((open, document.provider.analysis_session()?))
+            })
+            .ok_or("Open a file to go to its comments")?;
+        let mut places: Vec<_> = (open.places.iter())
+            .filter(|(id, _)| self.thread(id).is_some_and(|thread| !thread.resolved))
+            .filter_map(|(id, place)| Some((place.rows()?.start, id)))
+            .collect();
+        if places.is_empty() {
+            return Err("This file has no open comments");
+        }
+        places.sort();
+        Ok((open, session.cursor().line - 1, places))
     }
 
     /// A changed file with the text that its editor has, and whether the file
@@ -1062,30 +1085,22 @@ impl Comments {
         Ok(())
     }
 
+    /// Why there is no comment to go to in the active document.
+    pub(crate) fn can_step(&self, shell: &Shell) -> Result<(), String> {
+        Ok(self.state.borrow().open_comments(shell).map(drop)?)
+    }
+
     /// Goes to the next comment of the active document after the caret, or to
     /// the previous one before it. After the last comes the first.
     pub(crate) fn step(&self, forward: bool, shell: &mut Shell) -> Result<(), CommandError> {
         let state = self.state.borrow();
-        let open = (shell.active_document())
-            .and_then(|document| Some((document, state.documents.get(&document.id)?)));
-        let caret = open.and_then(|(document, _)| document.provider.analysis_session());
-        let (Some((_, open)), Some(session)) = (open, caret) else {
-            return Err(CommandError::failed("Open a file to go to its comments"));
-        };
-        let row = session.cursor().line - 1;
-        let mut places: Vec<_> = (open.places.iter())
-            .filter(|(id, _)| state.thread(id).is_some_and(|thread| !thread.resolved))
-            .filter_map(|(id, place)| Some((place.rows()?.start, id)))
-            .collect();
-        places.sort();
+        let (open, row, places) = state.open_comments(shell).map_err(CommandError::failed)?;
         let found = if forward {
             (places.iter().find(|(start, _)| *start > row)).or(places.first())
         } else {
             (places.iter().rev().find(|(start, _)| *start < row)).or(places.last())
         };
-        let Some((_, id)) = found else {
-            return Err(CommandError::failed("This file has no open comments"));
-        };
+        let (_, id) = found.expect("there is an open comment");
         go(open, id, shell);
         shell.show_view(ViewId::literal(VIEW_COMMENTS));
         Ok(())

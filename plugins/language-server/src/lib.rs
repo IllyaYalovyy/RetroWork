@@ -523,12 +523,14 @@ fn activate_navigation(
     ];
     for (index, (order, query, id, item, key)) in commands.into_iter().enumerate() {
         let (searcher, checker) = (Rc::clone(&navigation), Rc::clone(&navigation));
+        let served = Rc::clone(&navigation);
         let title = query.title();
         cx.register_command(
             CommandDefinition::new(CommandId::literal(id), title, move |cx| {
                 searcher.search(query, cx)
             })
-            .available_when(move |shell, _, _| checker.available(shell, query)),
+            .available_when(move |shell, _, _| checker.available(shell, query))
+            .in_context_when(move |shell, _, _| served.is_served(shell, query)),
         )?;
         cx.menu_item(
             MenuId::literal(MENU_GO),
@@ -598,12 +600,14 @@ fn activate_assist(
     ];
     for (order, action, id, item, key) in commands {
         let (runner, checker) = (Rc::clone(&assist), Rc::clone(&assist));
+        let served = Rc::clone(&assist);
         let title = action.title();
         cx.register_command(
             CommandDefinition::new(CommandId::literal(id), title, move |cx| {
                 runner.run(action, cx)
             })
-            .available_when(move |shell, _, _| checker.available(shell, action)),
+            .available_when(move |shell, _, _| checker.available(shell, action))
+            .in_context_when(move |shell, _, _| served.is_served(shell, action)),
         )?;
         cx.menu_item(
             MenuId::literal(MENU_CODE),
@@ -666,7 +670,8 @@ fn activate_assist(
             "Undo Language Edit",
             move |cx| undoer.undo(cx),
         )
-        .available_when(move |_, _, _| checker.can_undo()),
+        .available_when(move |_, _, _| checker.can_undo())
+        .in_context_when_available(),
     )?;
     cx.menu_item(
         MenuId::literal(MENU_CODE),

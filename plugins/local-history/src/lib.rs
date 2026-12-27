@@ -116,7 +116,9 @@ fn contribute(
         cx.shell.open_document(kind, file.to_string_lossy());
         Ok(())
     });
-    let command = command.available_when(move |shell, _, args| asked.file(shell, args).map(drop));
+    let command = command
+        .available_when(move |shell, _, args| asked.file(shell, args).map(drop))
+        .in_context_when_available();
     cx.register_command(command)?;
     cx.command_keywords(
         &show,

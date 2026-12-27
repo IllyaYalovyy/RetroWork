@@ -746,7 +746,11 @@ impl Workbench {
                 let disabled = self
                     .platform
                     .command_disabled_reason(&item.command, args.as_ref());
-                if (self.platform).command_hidden(&item.command, disabled.is_some()) {
+                if self.platform.command_hidden_in_context(
+                    &item.command,
+                    args.as_ref(),
+                    disabled.is_some(),
+                ) {
                     return Vec::new();
                 }
                 vec![MenuRow {
