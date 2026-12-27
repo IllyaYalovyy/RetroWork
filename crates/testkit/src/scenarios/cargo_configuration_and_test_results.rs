@@ -226,7 +226,7 @@ pub fn configure_cargo_and_inspect_tests(ui: &mut Ui<'_>) -> Outcome {
             ("ui.activate", "toolbar.projects.test"),
             (
                 "task.started",
-                "cargo test -p checks --release --features=checks/fixed --message-format=json-diagnostic-rendered-ansi --color=always",
+                "cargo test -p checks --release --features=checks/fixed --no-fail-fast --message-format=json-diagnostic-rendered-ansi --color=always",
             ),
         ],
     )?;

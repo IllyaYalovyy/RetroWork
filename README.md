@@ -1073,11 +1073,15 @@ icon for its state. Failures come first, with their reason in the row, and
 what the first one printed is beside the list. Select another test to see its
 output, or the run to see everything the tools printed. `Enter` or a double
 click opens the place of the failure, or the test itself. Programs whose tests
-all passed stay closed, and those without tests are left out. Type to find a
-test by its name. Rerun Tests (`Shift+F6`) repeats the selected test, program
-or the whole run, and Rerun Failed Tests (`Ctrl+Shift+F6`) the failures, in
-the same package and with the same arguments and run configuration. Both are
-buttons beside the pane's tabs, too, and each row has one.
+all passed stay closed, and those without tests are left out. All programs
+run, also after one of them failed. Type to find a test by its name. Rerun
+Tests (`Shift+F6`) repeats the selected test, program or the whole run, and
+Rerun Failed Tests (`Ctrl+Shift+F6`) the failures, in the same package and
+with the same arguments and run configuration. Both are buttons beside the
+pane's tabs, too, and each row has one.
+
+The icon beside a test in the editor runs or debugs it. It also shows how the test
+ended when it ran last: with a check mark, or with a red cross after a failure.
 
 **Run > Run at Cursor** (`Ctrl+Shift+F10`) and **Test at Cursor** use
 rust-analyzer to run the innermost test function, test module or `main`

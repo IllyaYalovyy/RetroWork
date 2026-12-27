@@ -548,6 +548,8 @@ pub enum TestEvent {
     /// The counts the suite reported itself, which the listed results must match,
     /// and how long it took, when the tool tells.
     Summary(TestCounts, Option<Duration>),
+    /// Every suite of the run is over, although tests failed.
+    AllRan,
 }
 
 /// Source scope resolved by a language adapter.

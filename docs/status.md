@@ -1204,6 +1204,9 @@ brings the default back.
   modules in its name from the main file of the suite's target to the
   function, also in text that is not saved. A test that a macro makes opens
   the function that it was made of.
+- **No missing suites.** A test run of a project or package goes on after a
+  suite failed (`--no-fail-fast`). Cargo stops there without it, and the
+  results then lack the later suites.
 - **Honest gaps.** Suites with no recognized results say so; a suite whose own
   summary differs from the recognized results, announced tests without a
   result, and stopped runs are labelled.

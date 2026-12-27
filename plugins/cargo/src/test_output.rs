@@ -19,10 +19,20 @@ pub(crate) fn event(project: &Project, line: &OutputLine) -> Option<TestEvent> {
     if line.truncated {
         return None;
     }
+    if is_end(&line.text) {
+        return Some(TestEvent::AllRan);
+    }
     suite(project, &line.text).or_else(|| match line.stream {
         Stream::Stdout => harness(project, &line.text),
         Stream::Stderr => None,
     })
+}
+
+/// Whether Cargo says which targets failed, as in `error: 2 targets failed:`.
+/// It does so once it has run all of them.
+fn is_end(text: &str) -> bool {
+    let counted = (text.strip_prefix("error: ")).and_then(|rest| rest.strip_suffix(" failed:"));
+    counted.is_some_and(|counted| counted == "1 target" || counted.ends_with(" targets"))
 }
 
 /// Whether `name` is a documentation test, such as
@@ -408,6 +418,9 @@ mod tests {
                 )),
             ),
             ("test result: odd", None),
+            ("error: 1 target failed:", Some(TestEvent::AllRan)),
+            ("error: 12 targets failed:", Some(TestEvent::AllRan)),
+            ("error: test failed, to rerun pass `-p app --lib`", None),
             ("Hello, RetroWork!", None),
         ];
         for (line, expected) in cases {

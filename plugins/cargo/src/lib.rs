@@ -61,6 +61,9 @@ const CARGO: &str = "cargo";
 /// terminal.
 const MESSAGE_FORMAT: &str = "--message-format=json-diagnostic-rendered-ansi";
 const COLOR: &str = "--color=always";
+/// Goes on with the other test programs after one that failed, so that no
+/// result is missing.
+const KEEP_TESTING: &str = "--no-fail-fast";
 
 /// Resolve from the local Cargo cache without creating or changing a lockfile.
 pub const LOCKED_METADATA_ARGS: [&str; 2] = ["--offline", "--locked"];
@@ -1002,6 +1005,10 @@ impl ProjectProvider for CargoProvider {
                 }
             }
             args.extend(settings.options());
+            let several = !matches!(scope, Scope::Target { .. });
+            if *action == ActionId::TEST && several && !args.iter().any(|arg| arg == KEEP_TESTING) {
+                args.push(KEEP_TESTING.into());
+            }
             if !coverage && !in_terminal {
                 args.push(MESSAGE_FORMAT.into());
             }
@@ -1736,10 +1743,10 @@ mod tests {
         // its test profile.
         let debug = configuration(json!({"profile": "dev"}));
         let spec = plan(&ActionId::TEST, &Scope::Project, &[], Some(&debug)).unwrap();
-        assert_eq!(spec.args, expect(&["test", "--profile=dev"]));
+        assert_eq!(spec.args, expect(&["test", "--profile=dev", KEEP_TESTING]));
         let unset = configuration(json!({}));
         let spec = plan(&ActionId::TEST, &Scope::Project, &[], Some(&unset)).unwrap();
-        assert_eq!(spec.args, expect(&["test"]));
+        assert_eq!(spec.args, expect(&["test", KEEP_TESTING]));
         // A program that runs elsewhere names the workspace manifest.
         let host = json!({ "host": "x86_64-unknown-linux-gnu" });
         let elsewhere = Request {
@@ -1781,7 +1788,7 @@ mod tests {
         assert_eq!(tested.cwd, Path::new("/work"));
         assert_eq!(
             tested.args,
-            expect(&["test"])
+            expect(&["test", KEEP_TESTING])
                 .into_iter()
                 .chain([
                     "--target=x86_64-unknown-linux-gnu".to_owned(),
@@ -2211,7 +2218,7 @@ mod tests {
         );
         assert_eq!(
             args(ActionId::TEST, Scope::Project).unwrap(),
-            expect(&["test"])
+            expect(&["test", KEEP_TESTING])
         );
         assert_eq!(
             args(ActionId::RUN, Scope::Project).unwrap(),
@@ -2224,7 +2231,7 @@ mod tests {
         let units = |names: &[&str]| Scope::Units(names.iter().map(ToString::to_string).collect());
         assert_eq!(
             args(ActionId::TEST, units(&["app"])).unwrap(),
-            expect(&["test", "-p", "app"])
+            expect(&["test", "-p", "app", KEEP_TESTING])
         );
         assert_eq!(
             args(ActionId::TEST, units(&["app", "ghost"])).unwrap_err(),

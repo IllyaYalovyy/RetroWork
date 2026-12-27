@@ -2040,7 +2040,7 @@ fn build_configurations_shape_every_cargo_action() {
         lines[..2],
         [
             "Configuration: Release",
-            "> CARGO_NET_OFFLINE=true cargo test -p checks --release --features=checks/fixed --offline"
+            "> CARGO_NET_OFFLINE=true cargo test -p checks --release --features=checks/fixed --offline --no-fail-fast"
         ]
     );
     let config = fs::read_to_string(root.join(".retrowork/project.toml")).unwrap();
@@ -2208,7 +2208,7 @@ fn test_results_list_each_test_with_output_place_and_rerun() {
     assert!(header.starts_with("Test checks: failed"), "{header}");
     assert_eq!(
         lines[1],
-        "> CARGO_NET_OFFLINE=true cargo test -p checks --profile=dev"
+        "> CARGO_NET_OFFLINE=true cargo test -p checks --profile=dev --no-fail-fast"
     );
     assert_eq!(
         results(&platform),
@@ -2385,9 +2385,8 @@ fn reruns_run_only_the_chosen_target_or_explain_why_they_cannot() {
         ]
     );
 
-    // beta's failing `smoke` cannot be told apart from alpha's
-    // `tests/checks.rs`, and the failed run may have skipped suites, so the
-    // name alone could run other `smoke` tests too.
+    // The run of beta's failing `smoke` cannot be told apart from alpha's
+    // `tests/checks.rs`, and the name alone would run other `smoke` tests too.
     let (header, _) = act(&mut platform, COMMAND_TEST);
     assert!(header.starts_with("Test test-names: failed"), "{header}");
     let before = results(&platform);
@@ -2395,13 +2394,32 @@ fn reruns_run_only_the_chosen_target_or_explain_why_they_cannot() {
         .execute(&CommandId::literal(COMMAND_RERUN_FAILED), None)
         .unwrap_err();
     assert!(
-        error.to_string().contains(
-            "cannot rerun only the chosen tests: the run did not finish every suite, so smoke could also run in a suite that reported nothing"
-        ),
+        error
+            .to_string()
+            .contains("cannot rerun only the chosen tests: smoke in checks would run too"),
         "{error}"
     );
     assert!(!workspace(&platform).is_running());
     assert_eq!(results(&platform), before);
+
+    // The suites after a failed one run too, and failures of several suites
+    // rerun together.
+    for (file, name) in [
+        ("alpha/tests/first.rs", "early"),
+        ("beta/tests/checks.rs", "late"),
+    ] {
+        let test = format!("#[test]\nfn {name}() {{\n    panic!();\n}}\n");
+        fs::write(root.join(file), test).unwrap();
+    }
+    act(&mut platform, COMMAND_TEST);
+    let both = "Test test-names: 2 failed, 2 passed [failed]";
+    assert_eq!(results(&platform)[0], both);
+    let (command, rows) = rerun(&mut platform, COMMAND_RERUN_FAILED);
+    assert_eq!(
+        command,
+        "> CARGO_NET_OFFLINE=true cargo test --profile=dev --no-fail-fast -- early late --exact"
+    );
+    assert_eq!(rows[0], "Test test-names: 2 failed [failed]");
 }
 
 #[test]

@@ -308,6 +308,8 @@ pub(crate) struct TestRun {
     awaits_reason: bool,
     /// How the run ended and how long it took.
     ended: Option<(TaskOutcome, Duration)>,
+    /// Whether the tool said that a run with failed tests left out no suite.
+    all_ran: bool,
     dropped_tests: usize,
     /// The row that the user chose.
     pub(crate) selected: Option<String>,
@@ -333,6 +335,7 @@ impl TestRun {
             held: None,
             awaits_reason: false,
             ended: None,
+            all_ran: false,
             dropped_tests: 0,
             selected: None,
             opened: BTreeMap::new(),
@@ -537,6 +540,7 @@ impl TestRun {
                     suite.debug_scope.clone_from(target);
                 }
                 self.suites.push(suite);
+                self.all_ran = false;
             }
             TestEvent::Executable { path, scope } => {
                 let full = self.executables.len() >= MAX_TESTS;
@@ -583,6 +587,7 @@ impl TestRun {
             // for sure which test failed there.
             TestEvent::Panicked { .. } => {}
             TestEvent::Summary(counts, time) => self.suite().report(counts, time),
+            TestEvent::AllRan => self.all_ran = true,
         }
     }
 
@@ -718,8 +723,8 @@ impl TestRun {
     /// rerun in that suite's scope. Exact batches share their planned
     /// target and never repeat a name. Otherwise the names select tests in
     /// every suite of the run, so that is safe only when the run finished
-    /// every suite, which a successful exit shows, and no chosen name also
-    /// belongs to a test that was not chosen.
+    /// every suite, which a successful exit or the tool tells, and no chosen
+    /// name also belongs to a test that was not chosen.
     fn isolate(&self, chosen: &[(usize, usize)]) -> Result<Again, String> {
         let mut seen = HashSet::new();
         let tests: Vec<String> = (chosen.iter())
@@ -740,7 +745,11 @@ impl TestRun {
         {
             return Ok(Again::Tests(scope.clone(), tests));
         }
-        if self.outcome() != Some(&TaskOutcome::Exited(0)) {
+        let is_complete = match self.outcome() {
+            Some(TaskOutcome::Exited(code)) => *code == 0 || self.all_ran,
+            _ => false,
+        };
+        if !is_complete {
             return Err(format!(
                 "cannot rerun only the chosen tests: the run did not finish every suite, so {} could also run in a suite that reported nothing",
                 tests[0]
@@ -1765,6 +1774,27 @@ mod tests {
             run.rerun(true),
             Ok(Again::Tests(scoped, vec!["smoke".into()]))
         );
+    }
+
+    #[test]
+    fn failures_of_several_suites_rerun_together_when_every_suite_ran() {
+        let failed = |all_ran: bool| {
+            let mut run = run();
+            for (name, test) in [("first", "smoke"), ("second", "late")] {
+                event(&mut run, suite(name));
+                event(&mut run, finished(test, TestOutcome::Failed));
+                // The output of a test can look like this line.
+                event(&mut run, TestEvent::AllRan);
+            }
+            if !all_ran {
+                event(&mut run, suite("third"));
+            }
+            finish(&mut run, TaskOutcome::Exited(101));
+            run.rerun(true)
+        };
+        let both = vec!["smoke".into(), "late".into()];
+        assert_eq!(failed(true), Ok(Again::Tests(Scope::Project, both)));
+        assert!(failed(false).is_err());
     }
 
     #[test]
