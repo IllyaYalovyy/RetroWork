@@ -45,8 +45,8 @@ use gpui::component::{
     },
 };
 use retrowork_platform::{
-    DocumentId, EditorGroup, GroupId, Indentation, Reveal, Severity, SourceLanguages, SourceModel,
-    TextPoint,
+    DocumentId, EditorGroup, GroupId, Indentation, LineBreak, Reveal, Severity, SourceLanguages,
+    SourceModel, TextPoint,
     brackets::{MAX_SCANNED_BYTES, matching_bracket},
     document_session::{
         Diagnostic, DocumentSession, Occurrence, SemanticColor, SemanticHighlighting, SemanticKind,
@@ -57,6 +57,9 @@ use std::{cmp::Reverse, sync::Arc};
 
 /// How long the caret stays in place before the modules are told.
 const CARET_REST: Duration = Duration::from_millis(100);
+/// The largest text that is compared with the one it takes the place of. With more
+/// lines this would delay a frame.
+const MOST_COMPARED: usize = 4 << 20;
 
 /// Where a view of a document is: in an editor group, as the front tab or as
 /// one of the files of the review in front.
@@ -162,6 +165,7 @@ pub(super) struct CaretStatus {
     pub(super) language_detail: String,
     pub(super) indentation: String,
     pub(super) indentation_detail: String,
+    pub(super) line_break: LineBreak,
     pub(super) read_only: bool,
 }
 
@@ -499,16 +503,20 @@ impl Workbench {
             editor.brackets.cursor = None;
         }
         if !Arc::ptr_eq(&editor.text, &model.text) {
-            let text = (model.editing.as_ref())
-                .map_or_else(|| Rope::from(&*model.text), |session| session.text());
-            if editor.input.read(cx).text().len() == 0 {
-                (editor.input).update(cx, |input, cx| {
-                    input.set_value(text.to_string(), window, cx)
-                });
+            let view = (editor.input.read(cx).text().len() > 0).then(|| editor.view_state(cx));
+            if view.is_none() || model.text.len() > MOST_COMPARED {
+                let text: gpui::SharedString = match &model.editing {
+                    Some(session) => session.text().to_string().into(),
+                    None => Arc::clone(&model.text).into(),
+                };
+                (editor.input).update(cx, |input, cx| input.set_value(text, window, cx));
                 editor.brackets.cursor = None;
+                copied = copied.or(view);
             } else if live {
                 // The file changed on disk. An undo brings the last text back, and
                 // the mirror follows this edit.
+                let text = (model.editing.as_ref())
+                    .map_or_else(|| Rope::from(&*model.text), |session| session.text());
                 editor.show_text(&text, None, None, window, cx);
             }
             editor.text = model.text.clone();
@@ -691,6 +699,7 @@ impl Workbench {
             if let Some(language) = language {
                 area = keys::language_keys(area, &input, language, model.style.continue_comments);
             }
+            area = keys::line_break_keys(area, &input);
         }
         area.when_some(definition, |div, (command, _)| {
             let input = input.clone();
@@ -762,6 +771,9 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if !model.actions.is_empty() {
+            return self.render_refusal(&view, &model, cx);
+        }
         let mut source = self.sync_source(&view, &model, window, cx);
         let area = self.source_area(&view, &model, &mut source, None, window, cx);
         let crumbs = self.render_crumbs(&view, &model, cx);
@@ -780,6 +792,37 @@ impl Workbench {
             .children(bar)
             .child(div().relative().flex_1().min_h_0().child(area).child(state))
             .children(notice)
+            .into_any_element()
+    }
+
+    /// Why the file of `view` is not shown and what may help, in place of its text.
+    fn render_refusal(
+        &mut self,
+        view: &DocumentView,
+        model: &SourceModel,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        // It was there while the file was read.
+        self.source_editors.remove(&view.document);
+        self.mirrors.remove(&view.document);
+        let id = format!("{}.refusal", view.prefix);
+        let reason = render::compact_paths(&model.message).into_owned();
+        let target = ViewTarget::Document(view.document);
+        let buttons = self.form_buttons(&id, &target, &model.actions, cx);
+        div()
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .px_2()
+            .text_center()
+            .text_color(text_muted())
+            .child(reason.clone())
+            .children(buttons)
+            .child(Probe::new(id, Role::Text, reason).element(&self.frame))
             .into_any_element()
     }
 
@@ -836,6 +879,7 @@ impl Workbench {
             language,
             indentation: format!("{kind}: {}", indentation.width),
             indentation_detail: format!("Indentation: {indentation}"),
+            line_break: LineBreak::of_rope(state.text()),
             read_only: document.provider.session().is_none(),
         })
     }
@@ -1235,6 +1279,7 @@ mod tests {
                 editing: None,
                 reveal: None,
                 message: String::new(),
+                actions: Vec::new(),
                 language: Some("rust"),
                 style: Default::default(),
             })
@@ -1344,6 +1389,7 @@ mod tests {
                 editing: Some(self.0.clone()),
                 reveal: self.2.get(),
                 message: String::new(),
+                actions: Vec::new(),
                 language: None,
                 style: Default::default(),
             })
@@ -1844,6 +1890,35 @@ mod tests {
         }
     }
 
+    /// Enter and Paste add the line breaks that the text has, at every caret and in one
+    /// step for Undo.
+    #[gpui::test]
+    fn new_lines_end_like_the_others(cx: &mut TestAppContext) {
+        let (window, workbench, session) = open_editable_source(cx, "breaks", "one\r\n  two\r\n");
+        let editor = workbench.read_with(cx, |workbench, _| {
+            let editor = workbench.source_editors.values().next().unwrap();
+            editor.input.clone()
+        });
+        cx.update_window(window, |_, window, cx| {
+            editor.update(cx, |editor, cx| editor.focus(window, cx));
+        })
+        .unwrap();
+        let text = || session.text().to_string();
+        cx.simulate_keystrokes(window, "down end enter z");
+        assert_eq!(text(), "one\r\n  two\r\n  z\r\n");
+        cx.simulate_keystrokes(window, "ctrl-z ctrl-z");
+        assert_eq!(text(), "one\r\n  two\r\n");
+
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("a\nb\n".into()));
+        editor.update(cx, |editor, cx| {
+            editor.set_selections(vec![(0..0, false), (5..5, false)], cx);
+        });
+        cx.simulate_keystrokes(window, "ctrl-v z");
+        assert_eq!(text(), "a\r\nb\r\nzone\r\na\r\nb\r\nz  two\r\n");
+        cx.simulate_keystrokes(window, "ctrl-z ctrl-z");
+        assert_eq!(text(), "one\r\n  two\r\n");
+    }
+
     /// A question has the keyboard, also when a tool changes the text behind it, and
     /// gives it back as soon as it is answered.
     #[gpui::test]
@@ -1985,6 +2060,7 @@ mod tests {
                 editing: None,
                 reveal: None,
                 message: String::new(),
+                actions: Vec::new(),
                 language: self.1.get(),
                 style: Default::default(),
             })

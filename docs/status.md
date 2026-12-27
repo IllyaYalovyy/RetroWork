@@ -881,7 +881,7 @@ to closed files, but the marks of such a file are right when it is opened.
 - **What is skipped.** A missing, non-regular or unreadable file and a folder
   that is gone or has no configuration are skipped and named in Output. A
   reopened file whose first load fails, for example because it is no longer
-  UTF-8 or exceeds the 4 MiB limit, is closed when the load reports, named in
+  text or exceeds the 64 MiB limit, is closed when the load reports, named in
   Output with the reason, left out of the next saved session, and taken off
   the restored count in the status; a neighbouring tab becomes active. A file
   opened by hand that fails to load keeps its tab and shows why. Stop
@@ -1863,7 +1863,9 @@ bracket. The line comment is the only comment form; there is no block comment
 toggle, and a doc comment `///` counts as a comment, so toggling it leaves `/`. Outdent removes one whole level only from a line that starts with one,
 and Indent also indents blank lines, as the editor component does. Line
 commands use the main selection; extra cursors are left alone. A line break is
-`\n` or `\r\n`, and a break a command adds is the first one the text uses.
+`\n` or `\r\n`, and a break a command adds is the first one the text uses. The
+editor component itself adds only `\n`; Enter and Paste in a text with `\r\n` are
+corrected as a part of the same step for Undo.
 Alt+Shift+Left and Right no longer select by word. The shortcuts take the key even where the
 command is unavailable (a read-only source), which then reports why in the
 status bar.

@@ -1099,6 +1099,18 @@ with a line break. RetroWork does so when an `.editorconfig` asks for it
 `"all"`) and `editor.final-line-break` decide. The change is one step for Undo.
 Building, running and staging save a file exactly as it is.
 
+A file keeps its line breaks. When the first line ends with CRLF, as on Windows, so do
+the lines that you add or paste, and the status bar shows `CRLF`. A click there, or
+**Edit > Line Breaks**, changes all lines of the file to LF or CRLF in one step for
+Undo. `end_of_line` in an `.editorconfig` sets the line breaks of the whole file when it
+is saved.
+
+A file over 4 MiB, or one that is not UTF-8, opens read-only, and the line below the
+text says why. One over 4 MiB has no colours, does not wrap and is not analysed. Such a
+file is not followed on disk: **File > Reload from Disk** shows later changes. In place
+of a file over 64 MiB, or of one that is no text, such as a picture, a button opens it in
+the application that the desktop uses for it.
+
 With `editor.auto-save = "leaving"` a changed file is saved when you go to another
 file or window.
 
@@ -1526,7 +1538,7 @@ and identify the affected path in Output. Saves are independent, so a failure
 does not stop other documents from saving.
 Tabs with unsaved changes show `*`. Closing one, or the application, offers to
 save it: Enter saves, Escape goes back to the text, and **Don't Save** gives the
-changes up. Saves in progress must finish first. Read-only files remain viewable.
+changes up. Saves in progress must finish first.
 Build, Run, Test and Debug save the files of the project that you changed. To
 be asked first, set `ask-before-saving = true` inside `[projects]`.
 Saves preserve supported Unix ownership and permissions, plus ACLs and
@@ -1654,7 +1666,7 @@ bracket next to the cursor and its partner get a background; brackets in
 comments, strings and character literals do not count, and a document over
 1 MiB is not scanned. See [docs/status.md](docs/status.md).
 
-**File → Reload from Disk** rereads an editable source without closing its tab.
+**File → Reload from Disk** reads a file again without closing its tab.
 Unsaved edits require explicit discard confirmation. A successful reload adopts
 the disk contents as the saved baseline, and Undo brings the last text back. The
 caret and the lines on the screen stay where they are in the text. Failed reads
@@ -1666,7 +1678,8 @@ without unsaved edits shows the new contents, noted in Output, in the same way a
 after Reload from Disk. A document with unsaved edits keeps its text and shows
 *Conflict: file changed on disk* (or *deleted on disk*) until you reload from disk
 or save. Saving over a conflict is refused. Your own saves are not reported as
-changes. Read-only files follow the disk too. Watching ends when the tab closes.
+changes. Files that you may not write follow the disk, too. Watching ends when the tab
+closes.
 If the system cannot watch a file, Output says so and that file is not monitored.
 
 ## Keyboard shortcuts

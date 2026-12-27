@@ -14,6 +14,12 @@ use std::{
 use ropey::Rope;
 use sha2::{Digest as _, Sha256};
 
+use crate::words::size;
+
+mod view;
+
+pub use view::FileView;
+
 /// A file operation that could not complete. Failed saves retain the loaded baseline.
 #[derive(Debug, thiserror::Error)]
 pub enum FileError {
@@ -29,12 +35,15 @@ pub enum FileError {
     #[error("not a regular file")]
     /// The path is not a regular file, such as a device or pipe.
     NotRegular,
-    #[error("text exceeds the {0} byte limit")]
+    #[error("the text is larger than {}", size(*.0))]
     /// The text is larger than the limit; holds the limit in bytes.
     TooLarge(u64),
     #[error("file is not UTF-8 text")]
     /// The bytes are not valid UTF-8.
     InvalidUtf8,
+    #[error("it is not text")]
+    /// The bytes are not text in any encoding.
+    NotText,
     #[error("file changed on disk; reload or resolve the conflict before saving")]
     /// The file on disk differs from the text this document was loaded from.
     Conflict,
@@ -1286,6 +1295,18 @@ fn read_with(
     limit: u64,
     budget: Option<&mut u64>,
 ) -> Result<(Arc<str>, File, Metadata), FileError> {
+    let (bytes, file, metadata) = read_bytes(path, limit, budget)?;
+    let text = String::from_utf8(bytes).map_err(|_| FileError::InvalidUtf8)?;
+    Ok((Arc::from(text), file, metadata))
+}
+
+/// Reads at most `limit` bytes and what is left of the `budget`, from which it takes
+/// what was read.
+fn read_bytes(
+    path: &Path,
+    limit: u64,
+    budget: Option<&mut u64>,
+) -> Result<(Vec<u8>, File, Metadata), FileError> {
     let (file, metadata) = open_regular(path).map_err(|error| match error {
         FileError::Directory | FileError::SymbolicLink => FileError::NotRegular,
         other => other,
@@ -1313,8 +1334,7 @@ fn read_with(
     if bytes.len() as u64 > limit {
         return Err(FileError::TooLarge(limit));
     }
-    let text = String::from_utf8(bytes).map_err(|_| FileError::InvalidUtf8)?;
-    Ok((Arc::from(text), file, metadata))
+    Ok((bytes, file, metadata))
 }
 
 /// The SHA-256 of `text`, in lowercase hex. Equal digests mean equal text.

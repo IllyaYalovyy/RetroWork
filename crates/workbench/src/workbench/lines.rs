@@ -23,7 +23,9 @@ use gpui::{
         RopeExt as _, SelectAll, Undo,
     },
 };
-use retrowork_platform::{FoldCommand, LineCommand, LineEdit, NewCaret, places_like, word_at};
+use retrowork_platform::{
+    FoldCommand, LineBreak, LineCommand, LineEdit, NewCaret, places_like, word_at,
+};
 
 /// Most carets that one command makes. Each edit goes to every one of them.
 const MAX_CARETS: usize = 1000;
@@ -209,6 +211,7 @@ pub(super) fn paste_lines(input: &Entity<EditorState>, window: &mut Window, cx: 
         }
         let line = editor.text().offset_to_point(caret.start).row;
         let start = editor.text().line_start_offset(line);
+        let lines = LineBreak::of_rope(editor.text()).apply(&lines).into_owned();
         let caret = caret.start + lines.len();
         sources::exchange(editor, start..start, lines, window, cx);
         editor.set_selected_range(caret..caret, cx);
@@ -311,7 +314,12 @@ fn select_all_matches(
 }
 
 /// Runs the editor component's `action` on `editor`.
-fn dispatch(action: &dyn Action, editor: &Entity<EditorState>, window: &mut Window, cx: &mut App) {
+pub(super) fn dispatch(
+    action: &dyn Action,
+    editor: &Entity<EditorState>,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let focus = editor.read(cx).focus_handle(cx);
     focus.dispatch_action(action, window, cx);
 }

@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use gpui::component::Sizable as _;
 use retrowork_platform::{
-    FocusTarget, StatusAction, StatusLabel, StatusPart, StatusProgress, Tone,
+    FocusTarget, LineBreak, MENU_LINE_BREAKS, MenuId, StatusAction, StatusLabel, StatusPart,
+    StatusProgress, Tone,
     core::{COMMAND_LIST_MODULES, COMMAND_SHOW_OUTPUT},
 };
 
@@ -145,7 +146,8 @@ impl Workbench {
     }
 
     /// Where the caret is in the text the user works on, and how that text is
-    /// written. A click on the place asks for the line to go to.
+    /// written. A click on the place asks for the line to go to, and one on the line
+    /// breaks of Windows for others.
     fn render_caret_status(&self, cx: &mut Context<Self>) -> Vec<Stateful<Div>> {
         let Some(caret) = self.caret_status(cx) else {
             return Vec::new();
@@ -177,8 +179,24 @@ impl Workbench {
             &caret.indentation,
             &caret.indentation_detail,
         );
+        let line_break = (caret.line_break == LineBreak::Windows).then(|| {
+            let id = "status.line-breaks";
+            let tip = "The lines end with CRLF, as on Windows. Click to change that.";
+            let menu = StatusAction::Menu(MenuId::literal(MENU_LINE_BREAKS));
+            // The tooltip would cover the menu.
+            let open = self.label_menu_open(id);
+            let piece = self
+                .status_piece(id, (!open).then(|| tip.to_owned()))
+                .text_color(text_muted())
+                .when(open, |piece| piece.bg(hover()))
+                .child(caret.line_break.name());
+            status_action(piece, id.to_owned(), menu, cx)
+                .child(Probe::new(id, Role::Menu, caret.line_break.name()).element(&self.frame))
+        });
         (read_only.into_iter())
-            .chain([place, indentation, language])
+            .chain([place, indentation])
+            .chain(line_break)
+            .chain([language])
             .collect()
     }
 

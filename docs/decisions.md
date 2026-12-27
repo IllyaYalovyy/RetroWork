@@ -1946,6 +1946,22 @@ and does not write it again.
 makes the part of a folder's name that tells files of the same name apart, and `chrono`
 shows local times. All three were in use before.
 
+## Line breaks and encodings
+
+**Decision.** The text in the editor is the text of the file, with its `\r\n`. Only the
+places that add a line follow the first line break of the text.
+
+**Why not `\n` alone in the editor.** The language server, breakpoints, comments, the
+review and Git all count bytes or compare texts, and each would have to translate
+between two texts. A file with both kinds of line breaks would also change as a whole
+with the first save.
+
+**Why only UTF-8 files can be edited.** Everything that works with a file, from the
+compiler to the search, reads UTF-8. A file in another encoding is shown, so that it can
+be read. `encoding_rs`, which `ripgrep`'s libraries bring along, decodes it. There is no
+certain way to tell the encodings of one byte per letter apart, and a wrong guess would
+damage the file when it is saved.
+
 ## Trials
 
 **Decision.** Tools can run as if some files had other contents. A trial covers

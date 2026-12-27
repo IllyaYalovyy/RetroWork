@@ -184,6 +184,7 @@ fn editing_preserves_undo_blocks_dirty_close_and_keeps_edits_through_disk_confli
                 serial: 1,
             }),
             message: String::new(),
+            actions: Vec::new(),
             language: None,
             style: Default::default(),
         };
@@ -262,6 +263,7 @@ fn editing_preserves_undo_blocks_dirty_close_and_keeps_edits_through_disk_confli
             serial: 1,
         }),
         message: String::new(),
+        actions: Vec::new(),
         language: None,
         style: Default::default(),
     };

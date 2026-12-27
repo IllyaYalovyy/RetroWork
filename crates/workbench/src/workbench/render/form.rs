@@ -331,7 +331,7 @@ impl Workbench {
     }
 
     /// Buttons of a view that send [`ViewEvent::InputAction`] without a text.
-    pub(super) fn form_buttons(
+    pub(in crate::workbench) fn form_buttons(
         &self,
         prefix: &str,
         target: &ViewTarget,

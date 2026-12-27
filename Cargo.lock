@@ -7690,6 +7690,7 @@ dependencies = [
  "anstyle",
  "crossbeam-channel",
  "dap",
+ "encoding_rs",
  "gix-imara-diff",
  "notify 8.2.2",
  "nucleo",

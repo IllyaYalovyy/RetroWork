@@ -426,6 +426,7 @@ fn document_filter_submission_keeps_workbench_shortcuts_working(cx: &mut TestApp
                     text: std::sync::Arc::from(self.0.borrow().as_str()),
                     reveal: None,
                     message: String::new(),
+                    actions: Vec::new(),
                     language: None,
                     style: Default::default(),
                 });

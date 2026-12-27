@@ -181,6 +181,7 @@ impl EditorSettings {
             line_ends: file.line_ends(LineEnds {
                 trimmed: self.trimmed.get(),
                 final_break: self.final_break.get(),
+                line_break: None,
             }),
         })
     }

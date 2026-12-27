@@ -1,9 +1,10 @@
 //! Keys and a mouse button that mean more in code than in running text.
 //!
 //! To the editor component `self.lines.iter()` is one word, Home always goes to
-//! the very start of a line, Cut and Copy need a selection, and a bracket replaces
-//! what is selected. Most of these keys are actions of the component, which are
-//! answered here before they reach it. So their bindings stay the component's.
+//! the very start of a line, Cut and Copy need a selection, a bracket replaces
+//! what is selected, and Enter ends a line with `\n` in every file. Most of these
+//! keys are actions of the component, which are answered here before they reach it.
+//! So their bindings stay the component's.
 //!
 //! The listeners do not use the workbench, because its commands send the same
 //! actions while it is in use.
@@ -14,12 +15,13 @@ use gpui::{
     component::input::{
         Copy, Cut, DeleteToNextWordEnd, DeleteToPreviousWordStart, Enter, Indent, IndentInline,
         InputHitArea, MoveHome, MoveToNextWord, MoveToPreviousWord, Outdent, OutdentInline, Paste,
-        SelectToNextWordEnd, SelectToPreviousWordStart, SelectToStartOfLine,
+        SelectToNextWordEnd, SelectToPreviousWordStart, SelectToStartOfLine, Undo,
     },
     point,
 };
-use lines::{copy_lines, paste_lines, shift_lines};
-use retrowork_platform::{SourceLanguage, next_comment_line, steps};
+use lines::{copy_lines, dispatch, paste_lines, shift_lines};
+use retrowork_platform::{LineBreak, SourceLanguage, next_comment_line, steps};
+use std::{borrow::Cow, cell::Cell};
 
 /// What stays free beside a caret that comes into view.
 const CARET_MARGIN: f32 = 16.;
@@ -104,6 +106,79 @@ pub(super) fn language_keys(
             cx.stop_propagation();
         }
     })
+}
+
+/// Answers Enter and Paste in `area`, which holds `input`, where the component would
+/// add other line breaks than the text has.
+pub(super) fn line_break_keys(area: Div, input: &Entity<EditorState>) -> Div {
+    let area = adding_lines::<Enter>(area, input, |_| false);
+    adding_lines::<Paste>(area, input, |cx| {
+        let pasted = cx.read_from_clipboard().and_then(|item| item.text());
+        pasted.is_some_and(|text| text.contains('\r'))
+    })
+}
+
+/// Lets the component answer the action `A` in `area`, which holds `input`, and then
+/// ends the lines that this added like the others in the text. The component adds
+/// `\n` or, if this `adds_others`, any line break.
+fn adding_lines<A: Action>(
+    area: Div,
+    input: &Entity<EditorState>,
+    adds_others: fn(&App) -> bool,
+) -> Div {
+    // What the component is asked to do comes here first, too.
+    let is_asked = Cell::new(false);
+    answer(area, input, move |action: &A, input, window, cx| {
+        let line_break = LineBreak::of_rope(input.read(cx).text());
+        if is_asked.get() || line_break == LineBreak::Unix && !adds_others(cx) {
+            return false;
+        }
+        let editor = input.read(cx);
+        let (old, selected) = (editor.text().clone(), editor.selections());
+        is_asked.set(true);
+        dispatch(action, input, window, cx);
+        is_asked.set(false);
+        end_added_lines(input, &old, &selected, line_break, window, cx);
+        true
+    })
+}
+
+/// Gives the line breaks that the last edit of `input` added the form of
+/// `line_break`, as a part of that edit. It replaced what was `selected` in `old`.
+fn end_added_lines(
+    input: &Entity<EditorState>,
+    old: &Rope,
+    selected: &[(Range<usize>, bool)],
+    line_break: LineBreak,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let editor = input.read(cx);
+    let text = editor.text().clone();
+    let start = (selected.iter().map(|(range, _)| range.start).min()).unwrap_or_default();
+    let end = (selected.iter().map(|(range, _)| range.end).max()).unwrap_or_default();
+    let added = text.slice(start..(text.len() + end).saturating_sub(old.len()).max(start));
+    let added = added.to_string();
+    let Cow::Owned(ended) = line_break.apply(&added) else {
+        return;
+    };
+    if text == *old {
+        return;
+    }
+    let moved = |offset: usize| match added.get(..offset.saturating_sub(start)) {
+        Some(before) if offset >= start => start + line_break.apply(before).len(),
+        _ => offset,
+    };
+    let carets = editor.selections().into_iter();
+    let carets = carets
+        .map(|(range, reversed)| (moved(range.start)..moved(range.end), reversed))
+        .collect();
+    // Undo takes back the edit as a whole only if it is a single one.
+    dispatch(&Undo, input, window, cx);
+    input.update(cx, |editor, cx| {
+        exchange(editor, start..end, ended, window, cx);
+        editor.set_selections(carets, cx);
+    });
 }
 
 impl Workbench {
@@ -330,6 +405,7 @@ fn insert_at(
         && editor.is_editable()
     {
         editor.focus(window, cx);
+        let text = LineBreak::of_rope(editor.text()).apply(&text).into_owned();
         exchange(editor, offset..offset, text, window, cx);
     }
 }

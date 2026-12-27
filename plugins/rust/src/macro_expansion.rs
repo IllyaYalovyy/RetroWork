@@ -88,6 +88,7 @@ impl ViewProvider for Snapshot {
             editing: None,
             reveal: None,
             message: message.into(),
+            actions: Vec::new(),
             language: (!self.report).then_some("rust"),
             style: Default::default(),
         })

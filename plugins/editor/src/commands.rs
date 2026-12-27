@@ -14,8 +14,8 @@ use crate::{
 };
 use retrowork_platform::{
     CloseError, CommandContext, CommandError, CommandId, Document, DocumentId, FocusTarget,
-    LineCommand, LineEdit, NativeValue, NewPathRequest, SavePathRequest, SettingSource, Settings,
-    Shell, SourceModel, Tone, ViewContent, ViewEvent,
+    LineBreak, LineCommand, LineEdit, NativeValue, NewPathRequest, SavePathRequest, SettingSource,
+    Settings, Shell, SourceModel, Tone, ViewContent, ViewEvent,
     document_session::{DocumentSession, SaveStatus, SourceEvent},
 };
 use std::path::{Path, PathBuf};
@@ -116,7 +116,7 @@ pub(crate) fn can_save(shell: &Shell, args: Option<&serde_json::Value>) -> Resul
 
 /// Requests a disk reload without applying discard consent to another tab.
 pub(crate) fn reload(cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
-    let (document, _) = save_target(cx.shell, cx.args).map_err(CommandError::failed)?;
+    let document = reload_target(cx.shell, cx.args).map_err(CommandError::failed)?;
     cx.shell
         .discard_then(
             document,
@@ -125,11 +125,40 @@ pub(crate) fn reload(cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
         .map_err(CommandError::failed)
 }
 
+/// The source that Reload reads again. It may be one that cannot be edited, or not be
+/// read at all until now.
+pub(crate) fn reload_target(
+    shell: &Shell,
+    args: Option<&serde_json::Value>,
+) -> Result<DocumentId, String> {
+    let (document, _) = source_target(shell, args)?;
+    if document.provider.loaded().is_none() {
+        return Err("Source is not loaded".into());
+    }
+    Ok(document.id)
+}
+
 /// Validates a source target, including a captured system-picker response.
 pub(crate) fn save_target(
     shell: &Shell,
     args: Option<&serde_json::Value>,
 ) -> Result<(DocumentId, DocumentSession), String> {
+    let (document, model) = source_target(shell, args)?;
+    let session = model.editing.ok_or_else(|| {
+        if model.message.is_empty() {
+            "Source is not editable".into()
+        } else {
+            model.message
+        }
+    })?;
+    Ok((document.id, session))
+}
+
+/// The active source, or the one that a `document` argument names, unless it is busy.
+fn source_target<'a>(
+    shell: &'a Shell,
+    args: Option<&serde_json::Value>,
+) -> Result<(&'a Document, SourceModel), String> {
     let document = if let Some(id) = args.and_then(|args| args.get("document")) {
         let id = serde_json::from_value(id.clone()).map_err(|_| "Invalid document identity")?;
         shell.document(id)
@@ -143,17 +172,10 @@ pub(crate) fn save_target(
     if let Err(CloseError::Blocked(reason)) = document.provider.can_close() {
         return Err(reason);
     }
-    let ViewContent::Source(model) = document.provider.content(shell) else {
-        return Err("Source is not loaded".into());
-    };
-    let session = model.editing.ok_or_else(|| {
-        if model.message.is_empty() {
-            "Source is not editable".into()
-        } else {
-            model.message
-        }
-    })?;
-    Ok((document.id, session))
+    match document.provider.content(shell) {
+        ViewContent::Source(model) => Ok((document, model)),
+        _ => Err("Source is not loaded".into()),
+    }
 }
 
 /// Finds dirty sources without an outstanding write, including background tabs.
@@ -359,6 +381,12 @@ pub(crate) fn in_source(shell: &Shell) -> Result<(), String> {
 /// The other line commands need only an editable source.
 pub(crate) fn line_edit(shell: &Shell, command: LineCommand) -> Result<LineCommand, String> {
     editable_source(shell).map(|_| command)
+}
+
+/// What ends the lines of the active source, once it is loaded.
+pub(crate) fn line_break(shell: &Shell) -> Option<LineBreak> {
+    let session = shell.active_document()?.provider.analysis_session()?;
+    Some(LineBreak::of_rope(&session.text()))
 }
 
 /// Asks the front end for the line command that `resolve` allows now.

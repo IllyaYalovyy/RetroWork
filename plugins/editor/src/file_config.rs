@@ -22,9 +22,9 @@ use std::{
 
 use ec4rs::{
     ConfigParser, Properties, PropertiesSource as _,
-    property::{FinalNewline, IndentSize, IndentStyle, TabWidth, TrimTrailingWs},
+    property::{EndOfLine, FinalNewline, IndentSize, IndentStyle, TabWidth, TrimTrailingWs},
 };
-use retrowork_platform::{Indentation, IndentationOrigin};
+use retrowork_platform::{Indentation, IndentationOrigin, LineBreak};
 
 use crate::line_ends::{LineEnds, Trimmed};
 
@@ -53,6 +53,7 @@ pub(crate) struct FileConfig {
     origin: Option<IndentationOrigin>,
     trims_lines: Option<bool>,
     final_break: Option<bool>,
+    line_break: Option<LineBreak>,
     /// Why a configuration file was ignored, one line each.
     pub(crate) problems: Vec<String>,
 }
@@ -79,6 +80,11 @@ impl FileConfig {
         if let Ok(FinalNewline::Value(ends)) = properties.get() {
             found.final_break = Some(ends);
         }
+        found.line_break = match properties.get() {
+            Ok(EndOfLine::Lf) => Some(LineBreak::Unix),
+            Ok(EndOfLine::CrLf) => Some(LineBreak::Windows),
+            _ => None,
+        };
         if path.extension().is_some_and(|extension| extension == "rs") {
             found.read_rustfmt(path);
         }
@@ -151,6 +157,7 @@ impl FileConfig {
         LineEnds {
             trimmed: self.trims_lines.map_or(settings.trimmed, trimmed),
             final_break: self.final_break.unwrap_or(settings.final_break),
+            line_break: self.line_break.or(settings.line_break),
         }
     }
 
@@ -301,20 +308,23 @@ mod tests {
         fs::write(
             folder.path().join(".editorconfig"),
             "root = true\n[*]\ntrim_trailing_whitespace = true\n\
-             [*.md]\ntrim_trailing_whitespace = false\ninsert_final_newline = true\n",
+             [*.md]\ntrim_trailing_whitespace = false\ninsert_final_newline = true\n\
+             end_of_line = crlf\n",
         )
         .unwrap();
         let settings = LineEnds {
             trimmed: Trimmed::Edited,
-            final_break: false,
+            ..LineEnds::default()
         };
         let ends = |file| FileConfig::read(&folder.path().join(file)).line_ends(settings);
-        let expected = |trimmed, final_break| LineEnds {
+        let expected = |trimmed, final_break, line_break| LineEnds {
             trimmed,
             final_break,
+            line_break,
         };
-        assert_eq!(ends("a.rs"), expected(Trimmed::All, false));
-        assert_eq!(ends("a.md"), expected(Trimmed::None, true));
+        assert_eq!(ends("a.rs"), expected(Trimmed::All, false, None));
+        let windows = Some(LineBreak::Windows);
+        assert_eq!(ends("a.md"), expected(Trimmed::None, true, windows));
         assert_eq!(FileConfig::default().line_ends(settings), settings);
     }
 

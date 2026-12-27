@@ -60,6 +60,7 @@ pub mod groups;
 mod gutter;
 pub mod id;
 pub mod layout;
+mod line_breaks;
 pub mod line_edit;
 mod markdown;
 pub use markdown::markdown_text;
@@ -95,7 +96,7 @@ mod text_log;
 pub mod text_search;
 pub mod trial;
 mod words;
-pub use words::{ago, counted};
+pub use words::{ago, counted, size};
 pub mod workspace_edit;
 mod workspace_recovery;
 
@@ -117,6 +118,7 @@ pub use gutter::{
 };
 pub use id::{CommandId, DocumentKind, IdError, MenuId, ModuleId, ViewId};
 pub use layout::{DockLayout, DockState};
+pub use line_breaks::{LineBreak, MENU_LINE_BREAKS};
 pub use line_edit::{
     FoldCommand, LineCommand, LineEdit, NewCaret, TextChange, next_comment_line, places_like,
     word_at,

@@ -18,9 +18,10 @@ use retrowork_editor::{
     SourceLanguages,
 };
 use retrowork_platform::{
-    ActivationContext, ActivationError, CommandError, CommandId, Dependency, DocumentId,
-    DocumentKind, FocusTarget, Indentation, IndentationOrigin, LineCommand, LineEdit, MenuContext,
-    MenuId, Module, ModuleManifest, Platform, TextPoint, ViewContent, ViewTarget,
+    ActivationContext, ActivationError, CommandError, CommandId, Dependency, DesktopRequest,
+    DocumentId, DocumentKind, FocusTarget, Indentation, IndentationOrigin, LineCommand, LineEdit,
+    MenuContext, MenuId, Module, ModuleManifest, Platform, SourceModel, TextPoint, ViewContent,
+    ViewEvent, ViewTarget,
     document_session::{DocumentSession, SourceEvent},
 };
 
@@ -100,6 +101,14 @@ fn settle(platform: &mut Platform, what: &str, condition: impl Fn(&Platform) -> 
 
 fn execute(platform: &mut Platform, id: &str) -> Result<(), CommandError> {
     platform.execute(&command(id), None)
+}
+
+/// What the source `id` shows.
+fn source_model(platform: &Platform, id: DocumentId) -> SourceModel {
+    match platform.document_content(id) {
+        Some(ViewContent::Source(model)) => model,
+        _ => panic!("the document is no source"),
+    }
 }
 
 #[test]
@@ -1405,7 +1414,7 @@ fn changed_unwritable_or_missing_files_never_lose_recovered_text() {
         &platform,
         "is read-only. They are kept for the next start."
     ));
-    assert!(output_mentions(&platform, "cannot open"));
+    assert!(output_mentions(&platform, "Cannot open"));
     platform.activate_document(stale);
     let error = execute(&mut platform, retrowork_editor::COMMAND_SAVE).unwrap_err();
     assert!(error.to_string().contains("Save As or Reload"), "{error}");
@@ -2111,12 +2120,9 @@ fn a_restored_source_that_fails_to_load_is_closed_and_named() {
     let tool_id = platform.shell().documents()[1].id;
     platform.activate_document(tool_id);
     drop(platform);
-    fs::write(&tool, [0xff, 0xfe, b'\n']).unwrap();
-    fs::write(
-        &large,
-        "x".repeat(retrowork_editor::MAX_SOURCE_BYTES as usize + 1),
-    )
-    .unwrap();
+    fs::write(&tool, [0xff, 0, b'\n']).unwrap();
+    let size = (64 << 20) + 1;
+    fs::File::create(&large).unwrap().set_len(size).unwrap();
 
     let mut platform = restoring_platform(&state);
     settle(&mut platform, "the failed sources are closed", |p| {
@@ -2128,7 +2134,7 @@ fn a_restored_source_that_fails_to_load_is_closed_and_named() {
         main.to_str().unwrap(),
         "a neighbour of the closed active tab is active"
     );
-    for (path, reason) in [(&tool, "not UTF-8"), (&large, "byte limit")] {
+    for (path, reason) in [(&tool, "not text"), (&large, "larger than 64 MiB")] {
         let prefix = format!("Could not reopen projects.source `{}`: ", path.display());
         assert!(
             (platform.shell().output().lines().iter())
@@ -2146,14 +2152,69 @@ fn a_restored_source_that_fails_to_load_is_closed_and_named() {
     drop(platform);
     assert_eq!(saved_resources(&state), [main.to_str().unwrap()]);
 
-    // A file opened by hand keeps its tab and shows why it cannot load.
+    // A file opened by hand keeps its tab, shows why it cannot load, and offers
+    // another program or, if it is gone, another try.
     let mut platform = restoring_platform(&state);
     let id = open_source(&mut platform, &tool);
-    let Some(ViewContent::Source(model)) = platform.document_content(id) else {
-        panic!("source")
+    let mut press_button = |message: &str| {
+        let model = source_model(&platform, id);
+        assert!(model.message.contains(message), "{}", model.message);
+        let pressed = ViewEvent::InputAction {
+            action: model.actions[0].id.into(),
+            text: String::new(),
+        };
+        let target = ViewTarget::Document(id);
+        platform.view_event(&target, pressed).unwrap();
+        platform.shell_mut().take_desktop_request()
     };
-    assert!(model.message.contains("not UTF-8"), "{}", model.message);
+    let opened = press_button("not text");
+    assert_eq!(opened, Some(DesktopRequest::Open(tool.clone())));
     assert_eq!(platform.shell().documents().len(), 2);
+
+    fs::remove_file(&tool).unwrap();
+    execute(&mut platform, retrowork_editor::COMMAND_RELOAD).unwrap();
+    settle(&mut platform, "the file is missing", |p| {
+        source_model(p, id).message.contains("No such file")
+    });
+    fs::write(&tool, "again").unwrap();
+    let target = ViewTarget::Document(id);
+    let pressed = ViewEvent::InputAction {
+        action: source_model(&platform, id).actions[0].id.into(),
+        text: String::new(),
+    };
+    platform.view_event(&target, pressed).unwrap();
+    settle(&mut platform, "the file is there again", |p| {
+        source_model(p, id).editing.is_some()
+    });
+    assert!(source_model(&platform, id).actions.is_empty());
+}
+
+/// A file that is not UTF-8 or too large to edit is shown, and read again only when
+/// the user asks for it.
+#[test]
+fn a_file_that_cannot_be_edited_is_shown() {
+    let directory = sources();
+    let file = directory.path().join("notes.rs");
+    fs::write(&file, b"caf\xe9\n").unwrap();
+    let mut platform = platform_with_rust_rules();
+    let id = open_source(&mut platform, &file);
+    let model = source_model(&platform, id);
+    assert_eq!((&*model.text, model.language), ("café\n", Some("rust")));
+    assert!(model.editing.is_none() && model.actions.is_empty());
+    assert!(model.message.contains("windows-1252"), "{}", model.message);
+
+    let large = "x".repeat(retrowork_editor::MAX_SOURCE_BYTES as usize + 1);
+    for (text, message) in [(&*large, "larger than 4 MiB"), ("fine", "")] {
+        fs::write(&file, text).unwrap();
+        execute(&mut platform, retrowork_editor::COMMAND_RELOAD).unwrap();
+        settle(&mut platform, "the file is read again", |platform| {
+            &*source_model(platform, id).text == text
+        });
+        let model = source_model(&platform, id);
+        assert_eq!(model.editing.is_some(), text == "fine");
+        assert_eq!(model.language.is_some(), text == "fine");
+        assert!(model.message.contains(message), "{}", model.message);
+    }
 }
 
 #[test]

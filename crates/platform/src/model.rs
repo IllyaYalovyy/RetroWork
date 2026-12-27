@@ -688,6 +688,9 @@ pub struct SourceModel {
     pub reveal: Option<Reveal>,
     /// Status message shown with the document; empty for none.
     pub message: String,
+    /// What the user can do about a file that cannot be shown, as `message` explains.
+    /// Empty while there is a text.
+    pub actions: Vec<InputAction>,
     /// Language used for highlighting and editing rules. `None` shows plain text.
     pub language: Option<&'static str>,
     /// The font and indentation the editor uses.

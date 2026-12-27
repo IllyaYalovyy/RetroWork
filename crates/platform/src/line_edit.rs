@@ -1,6 +1,7 @@
 //! Commands on the text of a source: toggling comments, duplicating, moving,
-//! joining, sorting and deleting lines, going on with a comment, deciding the
-//! conflicts of a merge, and what the editor component does itself.
+//! joining, sorting and deleting lines, changing what ends them, going on with a
+//! comment, deciding the conflicts of a merge, and what the editor component does
+//! itself.
 //!
 //! Undoing, selecting everything, indenting, outdenting, the clipboard, folding
 //! and several carets are the component's own, so they are only named here. Each
@@ -12,11 +13,14 @@
 //! at the start of a line does not include that line. A line break is `\n` or
 //! `\r\n`; a break that a command adds is the first one the text uses.
 
-use std::ops::Range;
+use std::{borrow::Cow, ops::Range};
 
 use ropey::{LineType, Rope};
 
-use crate::changes::{Version, conflicts, settle};
+use crate::{
+    LineBreak,
+    changes::{Version, conflicts, settle},
+};
 
 /// A command the front end carries out in the active source's editor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,6 +107,8 @@ pub enum LineEdit {
     Sort,
     /// Decides the conflicts that a merge left in the lines.
     Settle(Version),
+    /// Ends all lines of the text with this break.
+    EndWith(LineBreak),
 }
 
 pub(crate) fn is_in_word(letter: char) -> bool {
@@ -171,6 +177,7 @@ impl LineEdit {
             LineEdit::Join(comment) => join(text, &lines, comment),
             LineEdit::Sort => sort(text, &lines),
             LineEdit::Settle(version) => settle_lines(text, &lines, version),
+            LineEdit::EndWith(line_break) => end_lines(text, line_break, &selection),
         }
     }
 }
@@ -235,14 +242,6 @@ fn break_len_before(text: &str, start: usize) -> usize {
         2
     } else {
         1
-    }
-}
-
-/// The break that commands add: the first one in `text`.
-fn line_break(text: &str) -> &'static str {
-    match text.find('\n') {
-        Some(index) if index > 0 && text.as_bytes()[index - 1] == b'\r' => "\r\n",
-        _ => "\n",
     }
 }
 
@@ -384,7 +383,7 @@ fn shifted(splices: &[Splice], offset: usize, sticky: bool) -> usize {
 
 fn duplicate(text: &str, lines: &Lines, selection: &Range<usize>) -> TextChange {
     let block = &text[lines.start..lines.end];
-    let line_break = line_break(text);
+    let line_break = LineBreak::of(text).as_str();
     let shift = block.len() + line_break.len();
     TextChange {
         range: lines.end..lines.end,
@@ -541,13 +540,29 @@ fn sort(text: &str, lines: &Lines) -> Result<TextChange, &'static str> {
         return Err("Select the lines to sort");
     }
     sorted.sort_by_cached_key(|line| line.to_lowercase());
-    let replacement = sorted.join(line_break(text));
+    let replacement = sorted.join(LineBreak::of(text).as_str());
     if replacement == block {
         return Err("The lines are in order already");
     }
     Ok(TextChange {
         range: lines.start..lines.end,
         selection: lines.start..lines.start + replacement.len(),
+        replacement,
+    })
+}
+
+fn end_lines(
+    text: &str,
+    line_break: LineBreak,
+    selection: &Range<usize>,
+) -> Result<TextChange, &'static str> {
+    let Cow::Owned(replacement) = line_break.apply(text) else {
+        return Err("All lines end like this already");
+    };
+    let moved = |offset| line_break.apply(&text[..offset]).len();
+    Ok(TextChange {
+        range: 0..text.len(),
+        selection: moved(selection.start)..moved(selection.end),
         replacement,
     })
 }
@@ -607,7 +622,7 @@ pub fn next_comment_line(text: &Rope, at: usize, comment: &str) -> Option<(Range
     };
     let first = start + before.trim_end().len();
     let last = at + indentation(after).len();
-    let line_break = line_break(&line_at(0)?);
+    let line_break = LineBreak::of_rope(text).as_str();
     Some((first..last, format!("{line_break}{indent}{token}{gap}")))
 }
 
@@ -732,6 +747,17 @@ mod tests {
         assert!(places_like(text, &(4..4)).is_empty());
         let last = word_at(text, text.len()).unwrap();
         assert_eq!(&text[last], "naïve_name");
+    }
+
+    #[test]
+    fn all_lines_get_the_line_break_that_is_asked_for() {
+        let windows = LineEdit::EndWith(LineBreak::Windows);
+        let unix = LineEdit::EndWith(LineBreak::Unix);
+        let mixed = "one\n[two\r\nth]ree\n";
+        let all = "one\r\n[two\r\nth]ree\r\n";
+        assert_eq!(run(windows, mixed).unwrap(), all);
+        assert_eq!(run(unix, all).unwrap(), "one\n[two\nth]ree\n");
+        assert!(run(windows, all).is_err());
     }
 
     #[test]

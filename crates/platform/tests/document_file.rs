@@ -340,7 +340,7 @@ fn disk_reads_classify_what_the_path_holds() {
     let Disk::Unreadable(reason, _) = Disk::read(&path, 3) else {
         panic!("a file over the limit is unreadable")
     };
-    assert!(reason.contains("byte limit"));
+    assert!(reason.contains("larger than"));
     assert!(matches!(
         Disk::read(directory.path(), 16),
         Disk::Unreadable(..)

@@ -80,6 +80,7 @@ cargo-platform = "0.3"
 ra_ap_syntax = "=0.0.370"
 # Reads `.editorconfig` files for the indentation of a source file.
 ec4rs = "1.2"
+encoding_rs = "0.8.44"
 crossbeam-channel = "0.5"
 futures = "0.3.34"
 # Debug Adapter Protocol message types for the client direction.

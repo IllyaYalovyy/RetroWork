@@ -1102,7 +1102,9 @@ Availability is a cheap, side-effect-free provider query. Invocation planning
 runs only when executing an action and validates the scope again.
 
 Source loading uses the platform's `DocumentFile` for bounded UTF-8 reads and
-shares immutable `Arc<str>` text with the UI. `DocumentFile` also offers
+shares immutable `Arc<str>` text with the UI. What this refuses because of its size or
+encoding is read as a `FileView` of up to 64 MiB: a text that is shown without an
+editing session, so nothing can save, analyse or follow it. `DocumentFile` also offers
 conflict-checked atomic replacement through `tempfile`; it does not own editor
 undo or recovery. The Editor plugin submits saves to its file worker, and a
 shared `notify` watcher tells that worker which open files changed outside the
@@ -2581,7 +2583,7 @@ restoring any number of tabs never finds the loader busy. An ordinary open is
 refused as busy while 16 first loads wait, and adding a load first drops those
 of closed documents. The platform follows each reopened document through
 `ViewProvider::loaded` until its first load reports. One that failed, such as
-a file that is no longer UTF-8 or has grown past the size limit, is closed at
+a file that is gone or has grown past the size limit, is closed at
 the end of that turn, named in Output and taken off the restored count, so it
 is not saved again. A document the user opens keeps its tab and shows the
 reason instead. A source document saves its cursor; until its file has loaded it

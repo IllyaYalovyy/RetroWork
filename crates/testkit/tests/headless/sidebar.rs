@@ -309,6 +309,49 @@ fn the_line_above_a_text_leads_around(cx: &mut TestAppContext) {
     assert_eq!(title.as_deref(), Some("c.txt — shop"));
 }
 
+/// New lines end like those of the file, a file in another encoding is shown, and one
+/// that is no text goes to another program.
+#[gpui::test]
+fn unusual_files_are_edited_shown_or_handed_on(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().canonicalize().unwrap();
+    for (name, bytes) in [
+        ("windows.txt", &b"one\r\ntwo\r\n"[..]),
+        ("prices.csv", b"caf\xe9\n"),
+        ("logo.png", b"\x89PNG\0"),
+    ] {
+        fs::write(root.join(name), bytes).unwrap();
+    }
+    let mut driver = project_window(cx, &root);
+    let mut ui = Ui::new(&mut driver);
+    ui.double_click(&row("windows.txt")).unwrap();
+    ui.expect_text("status.line-breaks", "CRLF").unwrap();
+    ui.press("end").unwrap();
+    ui.press("enter").unwrap();
+    ui.type_text("new").unwrap();
+    ui.press("ctrl-s").unwrap();
+    ui.expect_file("windows.txt", "one\r\nnew\r\ntwo\r\n")
+        .unwrap();
+    ui.click("status.line-breaks").unwrap();
+    ui.click("menu.line-breaks.lf").unwrap();
+    ui.expect_absent("status.line-breaks").unwrap();
+    ui.expect_text("status.position", "Ln 2, Col 4").unwrap();
+    ui.press("ctrl-s").unwrap();
+    ui.expect_file("windows.txt", "one\nnew\ntwo\n").unwrap();
+
+    ui.click(&row("prices.csv")).unwrap();
+    ui.expect_text("doc.source", "café").unwrap();
+    ui.expect_text_contains("doc.notice", "windows-1252")
+        .unwrap();
+    ui.click(&row("logo.png")).unwrap();
+    ui.expect_text("doc.refusal", "Cannot open logo.png: it is not text")
+        .unwrap();
+    ui.expect_absent("status.position").unwrap();
+    ui.click("doc.refusal.button.open-outside").unwrap();
+    let opened = driver.cx.opened_url().unwrap();
+    assert!(opened.ends_with("/logo.png"), "{opened}");
+}
+
 #[gpui::test]
 fn a_discarded_change_comes_back_from_the_local_history(cx: &mut TestAppContext) {
     let folder = tempfile::tempdir().unwrap();

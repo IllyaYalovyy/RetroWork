@@ -16,6 +16,14 @@ pub fn counted(count: usize, noun: &str) -> String {
     format!("{number} {noun}{plural}")
 }
 
+/// An amount of `bytes`, in whole MiB if it is as much.
+pub fn size(bytes: u64) -> String {
+    match bytes >> 20 {
+        0 => counted(bytes as usize, "byte"),
+        mebibytes => format!("{mebibytes} MiB"),
+    }
+}
+
 /// How many `seconds` ago something was, in the largest unit that says it well,
 /// such as `3 days ago`.
 pub fn ago(seconds: i64) -> String {
@@ -48,7 +56,8 @@ mod tests {
             told.map(|(count, noun)| counted(count, noun)),
             ["0 files", "1 match", "2 matches", "1,204 lines"]
         );
-        assert_eq!(counted(1_234_567, "byte"), "1,234,567 bytes");
+        assert_eq!(size(1_023_567), "1,023,567 bytes");
+        assert_eq!(size(4 << 20), "4 MiB");
     }
 
     #[test]

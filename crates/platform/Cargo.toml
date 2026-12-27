@@ -15,6 +15,8 @@ anstream = { workspace = true }
 anstyle = { workspace = true }
 crossbeam-channel = { workspace = true }
 dap = { workspace = true }
+# Reads files that are not UTF-8.
+encoding_rs = { workspace = true }
 gix-imara-diff = { workspace = true }
 # Watches the settings files for changes.
 notify = { workspace = true }

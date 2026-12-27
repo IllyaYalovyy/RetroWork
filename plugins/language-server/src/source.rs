@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use retrowork_platform::{Document, DocumentId, Shell, document_session::DocumentSession};
+use retrowork_platform::{DocumentId, Shell, document_session::DocumentSession};
 
 use crate::{LanguageServers, RequestError, navigation::active_session};
 
@@ -28,9 +28,10 @@ impl Source {
     ) -> Result<(Self, DocumentSession), String> {
         const WAITING: &str = "Waiting for language analysis…";
         let (document, session) = active_session(shell).map_err(|_| {
-            // A file has no text before it is read.
-            match shell.active_document().and_then(Document::backing_file) {
-                Some(_) => WAITING.to_owned(),
+            let document = shell.active_document();
+            match document.filter(|document| document.backing_file().is_some()) {
+                Some(document) if document.provider.loaded().is_none() => WAITING.to_owned(),
+                Some(_) => "This file is not analysed".into(),
                 None => format!("Open a source file to see {purpose}"),
             }
         })?;

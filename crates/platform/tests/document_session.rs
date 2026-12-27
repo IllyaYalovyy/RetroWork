@@ -149,7 +149,7 @@ fn oversized_edits_remain_available_after_a_save_failure() {
     session.edit(Rope::from("x".repeat(129)));
     session.save().unwrap().run();
     assert!(session.status().dirty);
-    assert!(session.status().error.unwrap().contains("byte limit"));
+    assert!(session.status().error.unwrap().contains("larger than"));
     assert_eq!(session.text().len(), 129);
     assert_eq!(
         fs::read_to_string(directory.path().join("source.rs")).unwrap(),
@@ -384,7 +384,7 @@ fn deleted_and_unreadable_files_are_flagged_and_a_returning_file_resolves_them()
     let Observed::Flagged(ExternalChange::Unreadable(reason)) = observe(&session) else {
         panic!("an oversized file cannot be loaded")
     };
-    assert!(reason.contains("byte limit"));
+    assert!(reason.contains("larger than"));
     assert!(
         session
             .status()

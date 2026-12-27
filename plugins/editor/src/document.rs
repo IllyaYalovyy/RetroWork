@@ -2,21 +2,23 @@
 //! reads, watches and saves their files off the UI thread.
 
 use crate::{
-    DOCUMENT_SOURCE, MAX_SOURCE_BYTES, SaveFormatters, SourceLanguage, SourceLanguages,
+    DOCUMENT_SOURCE, MAX_SOURCE_BYTES, MAX_VIEW_BYTES, SaveFormatters, SourceLanguage,
+    SourceLanguages, commands,
     file_config::{FileConfig, is_config_file},
     history::History,
     settings::{FileRules, RulesOf},
     watch::{Pending, Watch, Watches},
 };
 use retrowork_platform::{
-    CommandContext, CommandError, DocumentFactory, DocumentId, Inbox, ModuleResource, NativeValue,
-    OpenedDocument, Question, ResourceChange, Reveal, Shell, SourceModel, TextPoint, Tone,
-    ViewContent, ViewEvent, ViewProvider,
-    document_file::{self, Destination, Disk, DocumentFile, FileIdentity},
+    CommandContext, CommandError, DesktopRequest, DocumentFactory, DocumentId, Inbox, InputAction,
+    ModuleResource, NativeValue, OpenedDocument, Question, ResourceChange, Reveal, Shell,
+    SourceModel, TextPoint, Tone, ViewContent, ViewEvent, ViewProvider,
+    document_file::{self, Destination, Disk, DocumentFile, FileError, FileIdentity, FileView},
     document_session::{
         DocumentSession, ExternalChange, Observed, RecoveryOutcome, SaveTask, SourceEvent, Unsaved,
     },
     recovery::RecoveredText,
+    size,
 };
 use ropey::Rope;
 use serde_json::{Value, json};
@@ -40,8 +42,54 @@ const READ_ONLY: &str = "Read-only file";
 
 /// Shown until the first read of the file finishes.
 const LOADING: &str = "Loading source…";
+/// The button of a file that is not shown for reading it once more.
+const TRY_AGAIN: &str = "try-again";
+/// The button that opens such a file in another program.
+const OPEN_OUTSIDE: &str = "open-outside";
 
-type Loaded = Result<DocumentFile, String>;
+/// What was read of a file.
+#[derive(Debug)]
+enum Opened {
+    /// A text that can be edited if the system allows it.
+    File(DocumentFile),
+    /// One that is only shown.
+    View(FileView),
+}
+
+impl Opened {
+    fn path(&self) -> &Path {
+        match self {
+            Self::File(file) => file.path(),
+            Self::View(view) => &view.path,
+        }
+    }
+
+    fn file_identity(&self) -> Option<FileIdentity> {
+        match self {
+            Self::File(file) => file.file_identity(),
+            Self::View(view) => view.identity,
+        }
+    }
+}
+
+/// Why a file is not shown.
+#[derive(Debug)]
+struct Refusal {
+    reason: String,
+    /// Whether another program may show it.
+    is_foreign: bool,
+}
+
+impl From<String> for Refusal {
+    fn from(reason: String) -> Self {
+        Self {
+            reason,
+            is_foreign: false,
+        }
+    }
+}
+
+type Loaded = Result<Opened, Refusal>;
 type Delivery = Mutex<Option<Loaded>>;
 
 /// One pending load. A closed document makes its delivery unreachable.
@@ -893,16 +941,30 @@ pub(crate) fn check_file(resource: &str) -> Result<(), String> {
 /// symlink while the load was queued, so the document never edits a file other
 /// than the one it is keyed by.
 fn read_file(path: &Path) -> Loaded {
-    let file = DocumentFile::open(path, MAX_SOURCE_BYTES)
-        .map_err(|error| format!("cannot open {}: {error}", path.display()))?;
-    if file.path() != path {
-        return Err(format!(
-            "cannot open {}: it now resolves to {}",
-            path.display(),
-            file.path().display()
-        ));
+    let opened = match DocumentFile::open(path, MAX_SOURCE_BYTES) {
+        Err(FileError::TooLarge(_) | FileError::InvalidUtf8) => {
+            FileView::read(path, MAX_VIEW_BYTES).map(Opened::View)
+        }
+        file => file.map(Opened::File),
+    };
+    let opened = opened.map_err(|error| Refusal {
+        reason: format!("Cannot open {}: {error}", path.display()),
+        is_foreign: matches!(error, FileError::TooLarge(_) | FileError::NotText),
+    })?;
+    if opened.path() != path {
+        let found = opened.path().display();
+        let reason = format!("Cannot open {}: it now resolves to {found}", path.display());
+        return Err(reason.into());
     }
-    Ok(file)
+    Ok(opened)
+}
+
+/// Why the file of `view` is only shown.
+fn why_shown(view: &FileView) -> String {
+    match view.encoding {
+        Some(encoding) => format!("its text is {encoding}"),
+        None => format!("it is larger than {}", size(MAX_SOURCE_BYTES)),
+    }
 }
 
 /// Keeps a document's file watched and holds the observation waiting to be applied.
@@ -998,6 +1060,11 @@ struct SourceDocument {
     monitor: Monitor,
     /// The resolved path of the loaded file, for documents that cannot be edited.
     path: RefCell<Option<PathBuf>>,
+    /// Whether the file is shown as it was read, although it could not be edited. It
+    /// is not followed on disk.
+    is_view: Cell<bool>,
+    /// Whether the file is not shown, but another program may do so.
+    is_foreign: Cell<bool>,
     /// Text from an interrupted session, waiting for the file to load.
     recovered: RefCell<Option<RecoveredText>>,
     /// Where the cursor goes once the text is loaded and a session holds it.
@@ -1028,6 +1095,8 @@ impl SourceDocument {
             sender,
             monitor,
             path: RefCell::new(None),
+            is_view: Cell::new(false),
+            is_foreign: Cell::new(false),
             recovered: RefCell::new(None),
             wanted_cursor: Cell::new(None),
         }
@@ -1039,14 +1108,21 @@ impl SourceDocument {
     fn apply_delivery(&self, shell: &Shell) -> Option<PathBuf> {
         if let Some(result) = self.delivery.lock().unwrap().take() {
             self.config.take();
+            self.pending.set(None);
             if let Some(revision) = self.reload_revision.take() {
-                self.pending.set(None);
                 let session = self
                     .editing
                     .borrow()
                     .clone()
                     .expect("reload owns an editing session");
-                let result = result.and_then(|file| {
+                let result = result.map_err(|refusal| refusal.reason);
+                let result = result.and_then(|opened| {
+                    let file = match opened {
+                        Opened::File(file) => file,
+                        Opened::View(view) => {
+                            return Err(format!("{}, so it cannot be edited", why_shown(&view)));
+                        }
+                    };
                     let text = file.text();
                     let changed = session.reload(file, revision)?;
                     *self.text.borrow_mut() = text;
@@ -1066,16 +1142,29 @@ impl SourceDocument {
                     }
                 }
             } else {
-                let result = result.and_then(|file| {
-                    if let Some(reason) =
-                        shell.file_reservation_reason(file.path(), file.file_identity())
-                    {
-                        return Err(format!("Cannot open {}: {reason}", file.path().display()));
+                let result = result.and_then(|opened| {
+                    let path = opened.path();
+                    match shell.file_reservation_reason(path, opened.file_identity()) {
+                        Some(reason) => {
+                            Err(format!("Cannot open {}: {reason}", path.display()).into())
+                        }
+                        None => Ok(opened),
                     }
-                    Ok(file)
                 });
+                self.is_view.set(matches!(result, Ok(Opened::View(_))));
+                self.is_foreign
+                    .set(matches!(&result, Err(refusal) if refusal.is_foreign));
                 match result {
-                    Ok(file) => {
+                    Ok(Opened::View(view)) => {
+                        *self.hint.borrow_mut() = format!(
+                            "{READ_ONLY}: {}. Reload from Disk shows later changes.",
+                            why_shown(&view)
+                        );
+                        self.file_identity.set(view.identity);
+                        *self.text.borrow_mut() = view.text;
+                        *self.path.borrow_mut() = Some(view.path);
+                    }
+                    Ok(Opened::File(file)) => {
                         self.file_identity.set(file.file_identity());
                         *self.text.borrow_mut() = file.text();
                         let dependency = shell.is_read_only_source(file.path());
@@ -1092,9 +1181,9 @@ impl SourceDocument {
                             *self.hint.borrow_mut() = String::new();
                         }
                     }
-                    Err(error) => {
+                    Err(refusal) => {
                         self.file_identity.set(None);
-                        *self.hint.borrow_mut() = error;
+                        *self.hint.borrow_mut() = refusal.reason;
                     }
                 }
             }
@@ -1116,12 +1205,16 @@ impl ViewProvider for SourceDocument {
             .as_ref()
             .map(DocumentSession::path)
             .or_else(|| self.path.borrow().clone());
-        let language = (path.as_deref()).and_then(|path| self.languages.for_file(path, &lines));
+        let is_large = lines.len() as u64 > MAX_SOURCE_BYTES;
+        let language = (path.as_deref().filter(|_| !is_large))
+            .and_then(|path| self.languages.for_file(path, &lines));
+        let rules = self.rules(path.as_deref(), language.as_deref(), shell);
+        let mut style = rules.style;
+        // Counting the rows of a large text would delay the first look at it.
+        style.soft_wrap &= !is_large;
         ViewContent::Source(SourceModel {
             language: language.as_ref().map(|language| language.name),
-            style: self
-                .rules(path.as_deref(), language.as_deref(), shell)
-                .style,
+            style,
             text: lines,
             editing: self.session(),
             reveal: self.reveal.get(),
@@ -1130,6 +1223,7 @@ impl ViewProvider for SourceDocument {
             } else {
                 self.hint.borrow().clone()
             },
+            actions: self.remedy().into_iter().collect(),
         })
     }
     fn session(&self) -> Option<DocumentSession> {
@@ -1188,6 +1282,14 @@ impl ViewProvider for SourceDocument {
             self.history.jumped(cx.shell, point, false);
             if let Some(point) = point {
                 self.reveal_at(point);
+            }
+        } else if let ViewEvent::InputAction { action, .. } = event {
+            if action == TRY_AGAIN {
+                return commands::reload(cx);
+            }
+            let file = (cx.shell.front_document()).and_then(|document| document.backing_file());
+            if let Some(file) = file.map(Path::to_owned) {
+                cx.shell.ask_desktop(DesktopRequest::Open(file));
             }
         } else if let ViewEvent::Native(event) = event {
             if let Some(crate::SearchJump(point)) = event.get::<crate::SearchJump>() {
@@ -1507,7 +1609,9 @@ impl SourceDocument {
         if let Some(session) = self.editing.borrow().as_ref() {
             self.monitor
                 .follow(&session.path(), session.baseline(), shell);
-        } else if let Some(path) = self.path.borrow().as_deref() {
+        } else if let Some(path) = self.path.borrow().as_deref()
+            && !self.is_view.get()
+        {
             self.monitor.follow(path, Arc::default(), shell);
         }
     }
@@ -1535,6 +1639,7 @@ impl SourceDocument {
         }
         let outcome = match editing {
             Some(session) => session.observe(observation.disk, observation.baseline),
+            None if self.is_view.get() => return,
             None => self.observe_read_only(observation.disk),
         };
         let path = self.monitor.path.borrow().clone().unwrap_or_default();
@@ -1612,6 +1717,21 @@ impl SourceDocument {
         Observed::Flagged(change)
     }
 
+    /// What may help while the file cannot be shown.
+    fn remedy(&self) -> Option<InputAction> {
+        let is_refused = matches!(self.loaded(), Some(Err(_)));
+        let (id, label) = if self.is_foreign.get() {
+            (OPEN_OUTSIDE, "Open in Default Application")
+        } else {
+            (TRY_AGAIN, "Try Again")
+        };
+        is_refused.then(|| InputAction {
+            id,
+            label: label.into(),
+            enabled: self.pending.get().is_none(),
+        })
+    }
+
     /// Retains the current buffer until a bounded worker read succeeds for this revision.
     fn reload(
         &self,
@@ -1621,31 +1741,37 @@ impl SourceDocument {
         if let Some(reason) = self.pending.get() {
             return Err(CommandError::failed(reason));
         }
-        let session = self
-            .editing
-            .borrow()
-            .clone()
-            .ok_or_else(|| CommandError::failed("Source is not editable"))?;
-        check_workspace_reservation(&session, cx.shell)?;
-        if session.removed_by_edit() {
-            return Err(CommandError::failed(
-                "This source was deleted. Use Undo Language Edit or Save As",
-            ));
+        let session = self.editing.borrow().clone();
+        if let Some(session) = &session {
+            check_workspace_reservation(session, cx.shell)?;
+            if session.removed_by_edit() {
+                return Err(CommandError::failed(
+                    "This source was deleted. Use Undo Language Edit or Save As",
+                ));
+            }
+            if session.status().saving {
+                return Err(CommandError::failed("A save is still running"));
+            }
         }
-        if session.status().saving {
-            return Err(CommandError::failed("A save is still running"));
-        }
+        let path = match &session {
+            Some(session) => session.path(),
+            None => (cx.shell.document(document))
+                .and_then(|document| document.backing_file())
+                .map(Path::to_owned)
+                .ok_or_else(|| CommandError::failed("Document is closed"))?,
+        };
         self.sender
             .upgrade()
             .ok_or_else(|| CommandError::failed("Source worker is closed"))?
             .try_send(Job::Load(Load {
                 document: Some(document),
-                path: session.path(),
+                path,
                 delivery: Arc::downgrade(&self.delivery),
                 inbox: cx.services.inbox(),
             }))
             .map_err(|_| CommandError::failed("Source worker is busy; retry Reload"))?;
-        self.reload_revision.set(Some(session.revision()));
+        self.reload_revision
+            .set(session.map(|session| session.revision()));
         self.pending.set(Some("Reloading source"));
         *self.hint.borrow_mut() = "Reloading source…".into();
         Ok(())
@@ -1941,6 +2067,7 @@ mod tests {
         assert!(
             read_file(path)
                 .unwrap_err()
+                .reason
                 .contains(&*path.to_string_lossy())
         );
     }
@@ -1956,7 +2083,7 @@ mod tests {
 
         fs::remove_file(&admitted).unwrap();
         std::os::unix::fs::symlink(&other, &admitted).unwrap();
-        let error = read_file(&admitted).unwrap_err();
+        let error = read_file(&admitted).unwrap_err().reason;
         assert!(error.contains("now resolves to"), "{error}");
 
         let document = SourceDocument::new(

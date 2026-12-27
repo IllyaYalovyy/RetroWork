@@ -79,9 +79,9 @@ use std::{path::Path, rc::Rc};
 use history::Direction;
 
 use retrowork_platform::{
-    ActivationContext, ActivationError, CommandDefinition, CommandId, DocumentKind, LineCommand,
-    LineEdit, MenuContext, MenuId, Module, ModuleManifest, Shell, TextPoint, ViewEvent,
-    core::MENU_FILE,
+    ActivationContext, ActivationError, CommandDefinition, CommandId, DocumentKind, LineBreak,
+    LineCommand, LineEdit, MENU_LINE_BREAKS, MenuContext, MenuId, Module, ModuleManifest, Shell,
+    TextPoint, ViewEvent, core::MENU_FILE,
 };
 use semver::Version;
 
@@ -145,6 +145,10 @@ pub const COMMAND_DELETE_LINE: &str = "editor.delete-line";
 pub const COMMAND_JOIN_LINES: &str = "editor.join-lines";
 /// Puts the selected lines into the order of their texts.
 pub const COMMAND_SORT_LINES: &str = "editor.sort-lines";
+/// Ends all lines of the active source with `\n`.
+pub const COMMAND_USE_LF: &str = "editor.use-lf";
+/// Ends all lines of the active source with `\r\n`.
+pub const COMMAND_USE_CRLF: &str = "editor.use-crlf";
 
 /// Takes back the last change of the active source.
 pub const COMMAND_UNDO: &str = "editor.undo";
@@ -183,6 +187,9 @@ pub const COMMAND_FORWARD: &str = "editor.forward";
 
 /// Largest file opened or saved, in bytes.
 pub const MAX_SOURCE_BYTES: u64 = 4 * 1024 * 1024;
+/// The largest file that is shown at all. One over [`MAX_SOURCE_BYTES`] can only be
+/// read, and is plain text.
+const MAX_VIEW_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Navigates to `point` of `path`: goes to it in the document in front when
 /// that one shows the file, such as a review, and else opens the file in a tab
@@ -338,7 +345,7 @@ impl Module for EditorModule {
                 "Reload from Disk",
                 commands::reload,
             )
-            .available_when(|shell, _, args| commands::save_target(shell, args).map(|_| ())),
+            .available_when(|shell, _, args| commands::reload_target(shell, args).map(drop)),
         ];
         for definition in commands {
             cx.register_command(definition)?;
@@ -349,6 +356,7 @@ impl Module for EditorModule {
         // The first shortcut of a command is the one that menus show.
         cx.key_binding("ctrl-/", CommandId::literal(COMMAND_TOGGLE_COMMENT), None)?;
         register_line_commands(cx, &languages)?;
+        register_line_breaks(cx)?;
         register_editing(cx)?;
         text_view::contribute(cx, &settings)?;
         for (command, words) in [
@@ -360,6 +368,11 @@ impl Module for EditorModule {
             (COMMAND_DUPLICATE_LINE, &["copy line"] as &[_]),
             (COMMAND_DELETE_LINE, &["remove line"] as &[_]),
             (COMMAND_SORT_LINES, &["order", "alphabet"] as &[_]),
+            (COMMAND_USE_LF, &["line endings", "eol", "unix"] as &[_]),
+            (
+                COMMAND_USE_CRLF,
+                &["line endings", "eol", "windows"] as &[_],
+            ),
             (
                 COMMAND_EXPAND_SELECTION,
                 &["extend selection", "select word", "select block"] as &[_],
@@ -722,6 +735,37 @@ fn register_line_commands(
         if !key.is_empty() {
             cx.key_binding(key, command, None)?;
         }
+    }
+    Ok(())
+}
+
+/// Adds the commands that change what ends the lines of the active source, in a menu
+/// that the status bar can open, too.
+fn register_line_breaks(cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+    let menu = MenuId::literal(MENU_LINE_BREAKS);
+    cx.submenu(menu.clone(), "Line Breaks", MenuId::literal(MENU_EDIT), 302)?;
+    let commands = [
+        (COMMAND_USE_LF, "lf", "LF (Linux, macOS)", LineBreak::Unix),
+        (
+            COMMAND_USE_CRLF,
+            "crlf",
+            "CRLF (Windows)",
+            LineBreak::Windows,
+        ),
+    ];
+    for (order, (id, item, title, line_break)) in (0..).zip(commands) {
+        let command = CommandId::literal(id);
+        let edit = LineCommand::Edit(LineEdit::EndWith(line_break));
+        cx.register_command(
+            CommandDefinition::new(
+                command.clone(),
+                format!("Use {} Line Breaks", line_break.name()),
+                move |cx| commands::run_line_command(cx, |shell| commands::line_edit(shell, edit)),
+            )
+            .available_when(move |shell, _, _| commands::line_edit(shell, edit).map(drop))
+            .checked_when(move |shell| commands::line_break(shell) == Some(line_break)),
+        )?;
+        cx.menu_item(menu.clone(), item, title, command, None, order)?;
     }
     Ok(())
 }
