@@ -42,6 +42,12 @@ fn main() -> ExitCode {
         }
     }
 
+    // The toolkit would go on with a window that nobody can see.
+    #[cfg(target_os = "linux")]
+    if gpui::guess_compositor() == "headless" {
+        eprintln!("retrowork: there is no display; WAYLAND_DISPLAY and DISPLAY are not set");
+        return ExitCode::FAILURE;
+    }
     let application = gpui::application().with_assets(gpui::assets::AllAssets);
     application.run(move |cx| {
         retrowork_workbench::init(cx);
