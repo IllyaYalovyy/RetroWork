@@ -567,9 +567,8 @@ impl Session {
                 if matches!(event.category, Some(OutputEventCategory::Telemetry)) {
                     return Ok(Effect::None);
                 }
-                let output = bounded(&event.output);
                 if self.phase == Phase::Starting {
-                    self.last_output = Some(output.trim().into());
+                    self.last_output = Some(bounded(&event.output).trim().into());
                 }
                 // Until the program is there, an adapter writes about itself, such as
                 // that it does not know the places of the breakpoints yet.
@@ -581,9 +580,6 @@ impl Session {
                     return Ok(Effect::None);
                 }
                 self.console.output(event.category, &event.output);
-                if !output.trim().is_empty() {
-                    cx.shell.output().append(output, Tone::Normal);
-                }
             }
             _ => {}
         }
