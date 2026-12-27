@@ -2,8 +2,10 @@
 
 This is the intended product scope, not a list of completed features. Current
 implementation and evidence are tracked in [status](status.md). Rust is the
-first complete language experience. Keep the platform reusable for other
-languages, but defer new Go, Java, Maven and Gradle implementations.
+first complete language experience and Go is the second. Go is built now, because
+with a single language the interface and the plugin contracts come to fit only
+that one. Shared code names no language, and what only one language has comes from
+its plugin. Java, Maven and Gradle implementations stay deferred.
 
 ## After the Rust MVP
 
@@ -351,7 +353,7 @@ credential services. GitHub must not be required for local Git or change review.
   targets and WebAssembly workflows. Reuse existing remote/debug/build tooling;
   these are not blockers for the first complete local Rust IDE.
 - Useful companion-file support for TOML, Markdown, JSON and build/configuration
-  files. Full support for other programming languages follows the Rust milestone.
+  files. Full support for programming languages other than Rust and Go comes later.
 
 ## Reliability, performance and acceptance
 
