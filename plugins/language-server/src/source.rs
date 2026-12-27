@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use retrowork_platform::{DocumentId, Shell, document_session::DocumentSession};
+use retrowork_platform::{Document, DocumentId, Shell, document_session::DocumentSession};
 
 use crate::{LanguageServers, RequestError, navigation::active_session};
 
@@ -26,19 +26,19 @@ impl Source {
         method: &str,
         purpose: &str,
     ) -> Result<(Self, DocumentSession), String> {
-        const UNSERVED: &str = "No language server";
+        const WAITING: &str = "Waiting for language analysis…";
         let (document, session) = active_session(shell).map_err(|_| {
-            if shell.active_document().is_some() {
-                UNSERVED.to_owned()
-            } else {
-                format!("Open a source file to see {purpose}")
+            // A file has no text before it is read.
+            match shell.active_document().and_then(Document::backing_file) {
+                Some(_) => WAITING.to_owned(),
+                None => format!("Open a source file to see {purpose}"),
             }
         })?;
         let epoch = servers
             .analysis_epoch(document, method)
             .map_err(|error| match error {
-                RequestError::NotServed => UNSERVED.into(),
-                RequestError::Loading(_) => "Waiting for language analysis…".into(),
+                RequestError::NotServed => "No language server".into(),
+                RequestError::Loading(_) => WAITING.into(),
                 RequestError::Unsupported { .. } => {
                     format!("This language server does not provide {purpose}")
                 }
