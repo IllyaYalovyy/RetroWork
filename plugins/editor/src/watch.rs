@@ -6,6 +6,10 @@
 //! affected document, so memory use and work stay bounded by the number of open
 //! documents however many events arrive.
 //!
+//! Many tools empty a file before they write it. A flagged file is therefore
+//! read only after nothing touched it for a moment, or its document would show
+//! the empty text in between and lose the place of the caret.
+//!
 //! A watched directory can be removed or moved, and the notify queue can
 //! overflow. The operating system's watch is then gone or misdirected, so the
 //! registry marks directories stale and the reading worker watches them again
@@ -26,17 +30,55 @@ use std::{
     path::{Path, PathBuf},
     rc::{Rc, Weak},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::{Duration, Instant},
 };
+
+/// How long nothing may touch a changed file before it is read.
+const QUIET: Duration = Duration::from_millis(50);
+/// A file that something writes all the time is read this long after its first
+/// change at the latest.
+const PATIENCE: Duration = Duration::from_secs(1);
+/// How long the worker waits before it tries again to watch a recreated directory.
+const RECOVERY_PAUSE: Duration = Duration::from_secs(1);
 
 /// Wakes the worker that reads changed files. May be called from any thread.
 pub(crate) type Wake = Arc<dyn Fn() + Send + Sync>;
+
+/// The flag of a file that has to be read again.
+#[derive(Clone, Copy)]
+struct Change {
+    since: Instant,
+    /// When to read the file, unless something touches it again before.
+    due: Instant,
+}
 
 /// One watched file and what its reader needs to deliver a result.
 struct Entry<T> {
     path: PathBuf,
     directory: PathBuf,
     target: T,
-    changed: bool,
+    changed: Option<Change>,
+}
+
+impl<T> Entry<T> {
+    /// Notes that something touched the file, which may still be writing it.
+    fn touch(&mut self, now: Instant) {
+        let since = self.changed.map_or(now, |change| change.since);
+        let due = (now + QUIET).min(since + PATIENCE);
+        self.changed = Some(Change { since, due });
+    }
+
+    /// Asks for the file to be read, at once unless something just touched it.
+    fn request(&mut self, now: Instant) {
+        self.changed.get_or_insert(Change {
+            since: now,
+            due: now,
+        });
+    }
+
+    fn is_due(&self, now: Instant) -> bool {
+        self.changed.is_some_and(|change| change.due <= now)
+    }
 }
 
 /// A watched directory and the files that depend on it.
@@ -108,6 +150,7 @@ impl<T> Registry<T> {
                 }
             }
         }
+        let now = Instant::now();
         for entry in self.entries.values_mut() {
             let touched = lost
                 || event.as_ref().is_some_and(|event| {
@@ -116,7 +159,9 @@ impl<T> Registry<T> {
                         .iter()
                         .any(|path| *path == entry.path || *path == entry.directory)
                 });
-            entry.changed |= touched;
+            if touched {
+                entry.touch(now);
+            }
             marked |= touched;
         }
         marked
@@ -141,8 +186,11 @@ impl<T> Registry<T> {
             return;
         }
         state.stale = false;
+        let now = Instant::now();
         for entry in self.entries.values_mut() {
-            entry.changed |= entry.directory == directory;
+            if entry.directory == directory {
+                entry.request(now);
+            }
         }
     }
 }
@@ -219,18 +267,17 @@ impl<T> Watches<T> {
             }
             lock(&self.registry).recovered(&directory, generation);
         }
+        let mut entry = Entry {
+            path: path.to_owned(),
+            directory,
+            target,
+            changed: None,
+        };
+        entry.request(Instant::now());
         let mut registry = lock(&self.registry);
         let id = registry.next_id;
         registry.next_id += 1;
-        registry.entries.insert(
-            id,
-            Entry {
-                path: path.to_owned(),
-                directory,
-                target,
-                changed: true,
-            },
-        );
+        registry.entries.insert(id, entry);
         drop(registry);
         (self.wake)();
         Ok(Watch {
@@ -249,7 +296,7 @@ impl<T> Watches<T> {
 
     fn flag(&self, id: u64) {
         if let Some(entry) = lock(&self.registry).entries.get_mut(&id) {
-            entry.changed = true;
+            entry.request(Instant::now());
             (self.wake)();
         }
     }
@@ -303,9 +350,9 @@ impl<T> Drop for Watch<T> {
 }
 
 impl<T: Clone> Pending<T> {
-    /// Returns each flagged file once, with its target, and clears the flags.
-    /// First tries to watch stale directories again; the files of one that
-    /// succeeds are returned too.
+    /// Returns each flagged file that nothing touched for a moment, with its
+    /// target, and clears its flag. First tries to watch stale directories
+    /// again; the files of one that succeeds are flagged too.
     pub(crate) fn take(&self) -> Vec<(PathBuf, T)> {
         self.take_after_listing(|| {})
     }
@@ -330,21 +377,32 @@ impl<T: Clone> Pending<T> {
                 lock(&self.registry).recovered(&directory, generation);
             }
         }
-        lock(&self.registry)
-            .entries
-            .values_mut()
-            .filter_map(|entry| {
-                std::mem::take(&mut entry.changed)
-                    .then(|| (entry.path.clone(), entry.target.clone()))
-            })
-            .collect()
+        let now = Instant::now();
+        let mut registry = lock(&self.registry);
+        let entries = registry.entries.values_mut();
+        let due = entries.filter(|entry| entry.is_due(now)).map(|entry| {
+            entry.changed = None;
+            (entry.path.clone(), entry.target.clone())
+        });
+        due.collect()
     }
 }
 
 impl<T> Pending<T> {
-    /// Whether a directory still waits to be watched again, so that the worker
-    /// should call [`Pending::take`] again after a pause.
-    pub(crate) fn is_recovering(&self) -> bool {
+    /// How long the worker should wait at most before it calls [`Pending::take`]
+    /// again: until a flagged file can be read, or for a pause while a directory
+    /// waits to be watched again.
+    pub(crate) fn wait(&self) -> Option<Duration> {
+        let retry = self.is_recovering().then_some(RECOVERY_PAUSE);
+        let registry = lock(&self.registry);
+        let changes = registry.entries.values().filter_map(|entry| entry.changed);
+        let now = Instant::now();
+        let waits = changes.map(|change| change.due.saturating_duration_since(now));
+        waits.chain(retry).min()
+    }
+
+    /// Whether a directory still waits to be watched again.
+    fn is_recovering(&self) -> bool {
         lock(&self.registry)
             .directories
             .values()
@@ -356,7 +414,7 @@ impl<T> Pending<T> {
 mod tests {
     use super::*;
     use notify::event::{AccessKind, CreateKind};
-    use std::{fs, sync::mpsc, time::Duration};
+    use std::{fs, sync::mpsc, thread::sleep};
 
     fn watches() -> (Rc<Watches<u8>>, mpsc::Receiver<()>) {
         let (sender, wakes) = mpsc::channel();
@@ -369,14 +427,22 @@ mod tests {
 
     /// Waits for the watcher to flag something and returns the flagged files.
     fn flagged(pending: &Pending<u8>, wakes: &mpsc::Receiver<()>) -> Vec<(PathBuf, u8)> {
+        wakes
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the watcher reports the change");
+        taken_eventually(pending)
+    }
+
+    /// Calls `take` until it returns files, as the worker does.
+    fn taken_eventually(pending: &Pending<u8>) -> Vec<(PathBuf, u8)> {
+        let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let found = pending.take();
             if !found.is_empty() {
                 return found;
             }
-            wakes
-                .recv_timeout(Duration::from_secs(10))
-                .expect("the watcher reports the change");
+            assert!(Instant::now() < deadline, "nothing was flagged");
+            sleep(Duration::from_millis(20));
         }
     }
 
@@ -384,6 +450,28 @@ mod tests {
     fn quiet(pending: &Pending<u8>, wakes: &mpsc::Receiver<()>) {
         while wakes.recv_timeout(Duration::from_millis(200)).is_ok() {}
         pending.take();
+    }
+
+    #[test]
+    fn a_file_is_read_after_its_writer_has_finished() {
+        let start = Instant::now();
+        let mut entry = Entry {
+            path: "/d/a.rs".into(),
+            directory: "/d".into(),
+            target: 0u8,
+            changed: None,
+        };
+        entry.touch(start);
+        assert!(!entry.is_due(start));
+        entry.touch(start + QUIET / 2);
+        entry.request(start + QUIET / 2);
+        assert!(!entry.is_due(start + QUIET));
+        assert!(entry.is_due(start + QUIET * 2));
+        // A file that something writes all the time is shown now and then.
+        for step in 0..100 {
+            entry.touch(start + QUIET / 2 * step);
+        }
+        assert!(entry.is_due(start + PATIENCE));
     }
 
     #[test]
@@ -478,7 +566,7 @@ mod tests {
                 path: "/d/a.rs".into(),
                 directory: "/d".into(),
                 target: 0u8,
-                changed: false,
+                changed: None,
             },
         );
         let access = Event::new(EventKind::Access(AccessKind::Any)).add_path("/d/a.rs".into());
@@ -488,9 +576,9 @@ mod tests {
         let directory =
             Event::new(EventKind::Remove(notify::event::RemoveKind::Folder)).add_path("/d".into());
         assert!(registry.mark(Ok(directory)));
-        registry.entries.get_mut(&0).unwrap().changed = false;
+        registry.entries.get_mut(&0).unwrap().changed = None;
         assert!(registry.mark(Err(notify::Error::generic("events were lost"))));
-        assert!(registry.entries[&0].changed);
+        assert!(registry.entries[&0].changed.is_some());
     }
 
     fn overflow() -> Event {
@@ -514,6 +602,7 @@ mod tests {
             .collect();
         quiet(&pending, &wakes);
         assert!(lock(&watches.registry).mark(Ok(overflow())));
+        sleep(QUIET);
         let targets: Vec<_> = {
             let mut found = pending.take();
             found.sort_by_key(|(_, target)| *target);
@@ -556,19 +645,6 @@ mod tests {
         registry.directories.remove(&directory);
         registry.recovered(&directory, 1);
         assert!(registry.directories.is_empty());
-    }
-
-    /// Calls `take` until it returns files, as the worker does while recovering.
-    fn taken_eventually(pending: &Pending<u8>) -> Vec<(PathBuf, u8)> {
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            let found = pending.take();
-            if !found.is_empty() {
-                return found;
-            }
-            assert!(std::time::Instant::now() < deadline, "nothing was flagged");
-            std::thread::sleep(Duration::from_millis(20));
-        }
     }
 
     #[test]
@@ -625,6 +701,7 @@ mod tests {
         fs::create_dir(&directory).unwrap();
         let _two = watches.watch(&second, 2).unwrap();
         assert!(!pending.is_recovering());
+        sleep(QUIET);
         let mut files = pending.take();
         files.sort_by_key(|(_, target)| *target);
         assert_eq!(files, [(first, 1), (second, 2)]);

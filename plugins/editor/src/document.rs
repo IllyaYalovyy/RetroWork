@@ -35,9 +35,6 @@ use std::{
     time::Duration,
 };
 
-/// How long the worker waits before it tries again to watch a recreated directory.
-const RECOVERY_PAUSE: Duration = Duration::from_secs(1);
-
 /// Shown for files that cannot be written.
 const READ_ONLY: &str = "Read-only file";
 
@@ -453,11 +450,11 @@ fn admit(
 }
 
 /// The worker's next job: one already in the bounded queue, then the oldest
-/// waiting first load, otherwise the next job to arrive.
+/// waiting first load, otherwise the next job to arrive within `wait`.
 fn take_job(
     receiver: &mpsc::Receiver<Job>,
     loads: &Mutex<VecDeque<Load>>,
-    recovering: bool,
+    wait: Option<Duration>,
 ) -> Result<Job, mpsc::RecvTimeoutError> {
     match receiver.try_recv() {
         Ok(job) => return Ok(job),
@@ -469,7 +466,10 @@ fn take_job(
     if let Some(load) = loads.lock().unwrap().pop_front() {
         return Ok(Job::Load(load));
     }
-    next_job(receiver, recovering)
+    match wait {
+        Some(wait) => receiver.recv_timeout(wait),
+        None => (receiver.recv()).map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+    }
 }
 
 /// Serializes reads and saves through a bounded queue without blocking the UI.
@@ -541,21 +541,6 @@ fn broadcast<T: Clone + std::fmt::Debug + PartialEq + 'static>(
     }
 }
 
-/// Waits for the next job. While a directory waits to be watched again the wait
-/// is bounded, so the worker can retry.
-fn next_job(
-    receiver: &mpsc::Receiver<Job>,
-    recovering: bool,
-) -> Result<Job, mpsc::RecvTimeoutError> {
-    if recovering {
-        receiver.recv_timeout(RECOVERY_PAUSE)
-    } else {
-        receiver
-            .recv()
-            .map_err(|_| mpsc::RecvTimeoutError::Disconnected)
-    }
-}
-
 impl SourceFactory {
     /// Queues an exclusive empty-file creation, then opens it through the editor.
     pub(crate) fn create(
@@ -604,8 +589,8 @@ impl SourceFactory {
                     if let Some(pending) = &pending {
                         report_changes(pending, &worker_cancelled, notify_sources);
                     }
-                    let recovering = pending.as_ref().is_some_and(Pending::is_recovering);
-                    let job = match take_job(&receiver, &worker_loads, recovering) {
+                    let wait = pending.as_ref().and_then(Pending::wait);
+                    let job = match take_job(&receiver, &worker_loads, wait) {
                         Ok(job) => job,
                         Err(mpsc::RecvTimeoutError::Timeout) => continue,
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -1905,15 +1890,15 @@ mod tests {
             Ok(_) => "another job".into(),
             Err(error) => format!("{error:?}"),
         };
-        assert_eq!(taken(take_job(&receiver, &loads, false)), "prepare /new.rs");
+        assert_eq!(taken(take_job(&receiver, &loads, None)), "prepare /new.rs");
         for n in 0..3 {
             assert_eq!(
-                taken(take_job(&receiver, &loads, false)),
+                taken(take_job(&receiver, &loads, None)),
                 format!("load /{n}.rs")
             );
         }
         drop(sender);
-        assert_eq!(taken(take_job(&receiver, &loads, false)), "Disconnected");
+        assert_eq!(taken(take_job(&receiver, &loads, None)), "Disconnected");
     }
 
     #[test]
@@ -2146,19 +2131,22 @@ mod tests {
             document.monitor.recheck();
         }
 
-        report_in_worker(&pending, &AtomicBool::new(false));
-        assert_eq!(
-            drain(&mut platform),
-            1,
-            "one callback serves the whole batch"
-        );
-        for (number, document) in documents.borrow().iter().enumerate() {
+        let is_applied = |(number, document): (usize, &Rc<SourceDocument>)| {
             let session = document.editing.borrow().clone().unwrap();
-            assert_eq!(session.text(), format!("contents {number}"));
+            session.text() == format!("contents {number}")
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !documents.borrow().iter().enumerate().all(is_applied) {
             assert!(
-                document.monitor.take().is_none(),
-                "each observation was applied"
+                std::time::Instant::now() < deadline,
+                "every document shows its file"
             );
+            report_in_worker(&pending, &AtomicBool::new(false));
+            assert!(
+                drain(&mut platform) <= 1,
+                "one callback serves the whole batch"
+            );
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 
