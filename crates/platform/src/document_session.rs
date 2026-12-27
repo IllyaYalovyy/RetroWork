@@ -60,6 +60,15 @@ pub enum SemanticHighlighting {
     Reduced,
 }
 
+/// A place in the text that has to do with the name at the caret.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Occurrence {
+    /// The bytes of the document text.
+    pub range: Range<usize>,
+    /// Whether the value gets a new content there.
+    pub writes: bool,
+}
+
 /// Typed interactions shared by source providers and their editor views.
 #[derive(Clone, Debug, PartialEq)]
 pub enum SourceEvent {
@@ -294,6 +303,7 @@ struct State {
     selection: Option<Range<usize>>,
     diagnostics: Diagnostics,
     semantic_highlighting: Option<(u64, SemanticHighlighting)>,
+    occurrences: Option<(u64, Rc<[Occurrence]>)>,
     gutter: GutterMarks,
     tints: BTreeMap<ModuleId, Tints>,
 }
@@ -429,6 +439,7 @@ impl DocumentSession {
             selection: None,
             diagnostics: Diagnostics::default(),
             semantic_highlighting: None,
+            occurrences: None,
             gutter: GutterMarks::default(),
             tints: BTreeMap::new(),
         })))
@@ -1099,6 +1110,20 @@ impl DocumentSession {
         if styles.is_none() || revision == state.revision {
             state.semantic_highlighting = styles.map(|styles| (revision, styles));
         }
+    }
+
+    /// The places to mark for the name at the caret, unless the text was edited
+    /// since they were found.
+    pub fn occurrences(&self) -> Option<Rc<[Occurrence]>> {
+        let state = self.0.borrow();
+        let (revision, places) = state.occurrences.as_ref()?;
+        (*revision == state.revision).then(|| places.clone())
+    }
+
+    /// Marks `places` of the text with this `revision`, or none.
+    pub fn set_occurrences(&self, revision: u64, places: Vec<Occurrence>) {
+        let marked = (!places.is_empty()).then(|| (revision, places.into()));
+        self.0.borrow_mut().occurrences = marked;
     }
 
     /// What the analysis of the edited text found.

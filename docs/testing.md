@@ -208,6 +208,7 @@ the headless driver advances its clock by the tooltip delay. Ids:
 | `shortcut.save`, `shortcut.cancel`, `shortcut.remove`, `shortcut.default` | buttons of the shortcut dialog |
 | `doc.shortcut-search`, `doc.shortcut.<entry>` | search field and a row of Keyboard Shortcuts; a row's value is the shortcut in each scope |
 | `doc.caret` | caret of the active source, where a right-click on that place aims |
+| `doc.occurrences` | first 32 places marked for the name at the caret as `line:column`, followed by `writes` where its value changes |
 | `toolbar.<item>` | toolbar button or selector; a button's value says what it would start, a selector's is its choice |
 | `toolbar.<item>.tooltip`, `toolbar.<item>.unavailable` | shown tooltip; why the selected choice cannot run |
 | `toolbar.profile` | selector of the profile, at the right end of the toolbar |

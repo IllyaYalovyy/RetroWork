@@ -19,15 +19,15 @@ use lsp_types::{
     CodeActionKindLiteralSupport, CodeActionLiteralSupport, CompletionClientCapabilities,
     CompletionItemCapability, CompletionItemCapabilityResolveSupport, CompletionItemTag,
     DiagnosticSeverity, DidCloseTextDocumentParams, DocumentDiagnosticParams,
-    DocumentDiagnosticReport, DocumentSymbolClientCapabilities, GeneralClientCapabilities,
-    GotoCapability, HoverClientCapabilities, InitializeParams, InitializeResult, InitializedParams,
-    InsertTextMode, InsertTextModeSupport, MarkupKind, NumberOrString,
-    ParameterInformationSettings, PublishDiagnosticsClientCapabilities, PublishDiagnosticsParams,
-    ReferenceClientCapabilities, RenameClientCapabilities, SignatureHelpClientCapabilities,
-    SignatureInformationSettings, TagSupport, TextDocumentClientCapabilities,
-    TextDocumentIdentifier, TextDocumentSyncCapability, TextDocumentSyncClientCapabilities,
-    TextDocumentSyncKind, Uri, WorkspaceClientCapabilities, WorkspaceEditClientCapabilities,
-    WorkspaceFolder,
+    DocumentDiagnosticReport, DocumentHighlightClientCapabilities,
+    DocumentSymbolClientCapabilities, GeneralClientCapabilities, GotoCapability,
+    HoverClientCapabilities, InitializeParams, InitializeResult, InitializedParams, InsertTextMode,
+    InsertTextModeSupport, MarkupKind, NumberOrString, ParameterInformationSettings,
+    PublishDiagnosticsClientCapabilities, PublishDiagnosticsParams, ReferenceClientCapabilities,
+    RenameClientCapabilities, SignatureHelpClientCapabilities, SignatureInformationSettings,
+    TagSupport, TextDocumentClientCapabilities, TextDocumentIdentifier, TextDocumentSyncCapability,
+    TextDocumentSyncClientCapabilities, TextDocumentSyncKind, Uri, WorkspaceClientCapabilities,
+    WorkspaceEditClientCapabilities, WorkspaceFolder,
     notification::{Cancel, DidCloseTextDocument, Initialized, Notification as _},
     request::{
         CallHierarchyIncomingCalls, DocumentDiagnosticRequest, GotoImplementation, Initialize,
@@ -446,6 +446,10 @@ impl Server {
             ),
             References::METHOD => matches!(
                 caps.references_provider,
+                Some(OneOf::Left(true) | OneOf::Right(_))
+            ),
+            DocumentHighlightRequest::METHOD => matches!(
+                caps.document_highlight_provider,
                 Some(OneOf::Left(true) | OneOf::Right(_))
             ),
             DocumentDiagnosticRequest::METHOD => caps.diagnostic_provider.is_some(),
@@ -2983,6 +2987,9 @@ fn initialize_params(root: &Path, root_uri: Uri, options: Value) -> InitializePa
                     dynamic_registration: Some(false),
                 }),
                 references: Some(ReferenceClientCapabilities {
+                    dynamic_registration: Some(false),
+                }),
+                document_highlight: Some(DocumentHighlightClientCapabilities {
                     dynamic_registration: Some(false),
                 }),
                 document_symbol: Some(DocumentSymbolClientCapabilities {

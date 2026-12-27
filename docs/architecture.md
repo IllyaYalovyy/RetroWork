@@ -2058,6 +2058,17 @@ as for oversized sources. Full responses share the language client's
 existing message size limit, bounded queues and cancellation. The editor
 uses syntax colors while waiting and whenever semantic analysis is unavailable.
 
+### Occurrences of the name at the caret
+
+Once the caret of the active source has rested for 150 ms, the Language Servers
+module asks for the places that mention the same name, with
+`textDocument/documentHighlight`. `DocumentSession::set_occurrences` keeps at most
+1,000 of them with the revision that they were found in, and `occurrences` returns
+them only for that revision. While the caret goes from one of them to another,
+nothing is asked again. A failed request leaves the text without marks and says
+nothing. Every view of the document draws them behind the text and in the middle
+lane of the scroll bar, also in a review.
+
 ### Formatting
 
 The Language Servers module sends `textDocument/formatting` or

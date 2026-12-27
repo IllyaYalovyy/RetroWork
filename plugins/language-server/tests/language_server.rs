@@ -1667,6 +1667,69 @@ fn semantic_colors_debounce_cancel_and_follow_only_the_active_revision() {
 }
 
 #[test]
+fn the_name_at_the_caret_is_marked_where_the_file_mentions_it() {
+    const METHOD: &str = "textDocument/documentHighlight";
+    let project = Project::new();
+    fs::write(project.file("main.fake"), "😀 one two one").unwrap();
+    let nothing = json!({ METHOD: null });
+    let place = |start: u32, kind: u32| {
+        let at = |character: u32| json!({ "line": 0, "character": character });
+        json!({ "range": { "start": at(start), "end": at(start + 3) }, "kind": kind })
+    };
+    let answers = json!({ METHOD: [place(11, 2), place(3, 3)] });
+    let mut platform = project.platform(&[
+        "--answers",
+        &answering(&project, &nothing)[1],
+        "--capabilities",
+        r#"{"documentHighlightProvider":true}"#,
+    ]);
+    let id = open_ready(&mut platform, &project);
+    let session = session(&platform, id).unwrap();
+    let marked = || {
+        let places = session.occurrences();
+        let places = places.iter().flat_map(|places| places.iter());
+        let places = places.map(|place| (place.range.clone(), place.writes));
+        places.collect::<Vec<_>>()
+    };
+    let move_to = |platform: &mut Platform, column| {
+        session.set_cursor(TextPoint::new(1, column));
+        platform.flush_requests().unwrap();
+    };
+    let wait_for_questions = |platform: &mut Platform, count: usize| {
+        settle_log(platform, &project, "a name is asked about", |log| {
+            log.iter().filter(|entry| entry["method"] == METHOD).count() == count
+        });
+        // The server answers in order, so the answer about the name is there too.
+        server_control(platform, id, "fake/echo", Value::Null);
+    };
+    wait_for_questions(&mut platform, 1);
+    assert_eq!(marked(), []);
+
+    answering(&project, &answers);
+    move_to(&mut platform, 4);
+    wait_for_questions(&mut platform, 2);
+    let both = [(5..8, true), (13..16, false)];
+    assert_eq!(marked(), both);
+    let question = &project.received_of(METHOD)[1]["params"];
+    assert_eq!(question["position"], json!({ "line": 0, "character": 4 }));
+
+    // They are right for the other place too, so nothing is asked about it.
+    move_to(&mut platform, 14);
+    assert_eq!(marked(), both);
+    answering(&project, &nothing);
+    move_to(&mut platform, 8);
+    assert_eq!(marked(), []);
+    wait_for_questions(&mut platform, 3);
+
+    answering(&project, &answers);
+    move_to(&mut platform, 12);
+    wait_for_questions(&mut platform, 4);
+    assert_eq!(marked(), both);
+    edit(&mut platform, id, "😀 one two one!");
+    assert_eq!(marked(), [], "the marks belong to the text before the edit");
+}
+
+#[test]
 fn requests_are_refused_with_a_reason() {
     let project = Project::new();
     let replies = Replies::default();

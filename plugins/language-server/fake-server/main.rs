@@ -164,6 +164,7 @@ const SCRIPTED: &[&str] = &[
     "callHierarchy/outgoingCalls",
     "workspace/symbol",
     "textDocument/references",
+    "textDocument/documentHighlight",
     "textDocument/documentSymbol",
     "textDocument/completion",
     "completionItem/resolve",

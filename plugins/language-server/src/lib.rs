@@ -52,6 +52,7 @@ mod edits;
 mod files;
 mod formatting;
 mod navigation;
+mod occurrences;
 mod outline;
 mod progress;
 mod roots;
@@ -285,6 +286,7 @@ fn activate(cx: &mut ActivationContext<'_>, files: FileWorker) -> Result<(), Act
     cx.manage(servers.clone());
     cx.observe_documents(servers.clone());
     semantic::contribute(cx, &servers)?;
+    occurrences::contribute(cx, &servers)?;
     outline::contribute(cx, Rc::clone(&servers))?;
     let status = Rc::clone(&servers);
     let show = CommandId::literal("language-server.show-status");

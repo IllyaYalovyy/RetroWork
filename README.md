@@ -206,6 +206,10 @@ Switch off **Semantic Highlighting** in **File > Settings** to use syntax colors
 alone. The editor
 status line reports when semantic highlighting reaches its file or token limit.
 
+When the caret rests on a name, the places where the file mentions it get a light
+background and marks along the scroll bar. Places that change its value stand out
+more. **Mark Occurrences** in **File > Settings** switches this off.
+
 The other files of a project have syntax colors too: TOML (also `Cargo.lock`),
 YAML, JSON, Markdown, HTML, XML, shell scripts, makefiles, Dockerfiles and
 patches. They are recognized by name, by extension or, for scripts, by a first

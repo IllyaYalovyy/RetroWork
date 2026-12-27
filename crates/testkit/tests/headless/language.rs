@@ -433,6 +433,13 @@ fn the_missing_fields_of_a_value_are_added_with_a_key(cx: &mut TestAppContext) {
         "Nothing is missing in Order",
     )
     .unwrap();
+
+    // The name at the caret is marked wherever the file mentions it.
+    ui.press("ctrl-home").unwrap();
+    ui.press_repeatedly("right", 8).unwrap();
+    // The caret rests.
+    (driver.cx.executor()).advance_clock(Duration::from_millis(500));
+    (Ui::new(&mut driver).expect_text("doc.occurrences", "1:8 8:17")).unwrap();
 }
 
 /// While a function is begun, the pane lists one of the project that is much like

@@ -15,6 +15,7 @@ mod definition;
 mod exchange;
 mod gutter;
 mod mirror;
+mod occurrences;
 mod semantic;
 mod tints;
 
@@ -44,7 +45,8 @@ use retrowork_platform::{
     TextPoint,
     brackets::{MAX_SCANNED_BYTES, matching_bracket},
     document_session::{
-        Diagnostic, DocumentSession, SemanticColor, SemanticHighlighting, SemanticKind, SourceEdit,
+        Diagnostic, DocumentSession, Occurrence, SemanticColor, SemanticHighlighting, SemanticKind,
+        SourceEdit,
     },
 };
 use std::{cmp::Reverse, sync::Arc};
@@ -97,6 +99,8 @@ pub(super) struct SourceEditor {
     gutter: Option<gutter::SourceGutter>,
     /// The lines that plugins set apart, once there were any.
     tints: Option<tints::Tinted>,
+    /// The marks of the name at the caret, once there were any.
+    occurrences: Option<occurrences::Occurrences>,
     /// A scroll position given to the editor since it was last drawn. The
     /// component applies it only when it lays the editor out, and reports the
     /// old one until then.
@@ -137,6 +141,8 @@ pub(super) struct SyncedSource {
     brackets: String,
     /// Which lines are tinted.
     tints: String,
+    /// Which places are marked for the name at the caret.
+    occurrences: String,
 }
 
 /// What the status bar says about the text the user works on.
@@ -259,6 +265,7 @@ impl Workbench {
             brackets: BracketMatch::default(),
             gutter: None,
             tints: None,
+            occurrences: None,
             pending_scroll: None,
             other_views: Vec::new(),
             dressing: None,
@@ -575,6 +582,7 @@ impl Workbench {
             .and_then(|document| document.provider.analysis_session());
         (editor.semantic).show(&editor.input, semantic.as_ref(), cx);
         let tints = editor.show_tints(semantic.as_ref(), cx);
+        let occurrences = editor.show_occurrences(semantic.as_ref(), cx);
         // A review shows the changes itself, and its texts have to stay level.
         let marked = model
             .editing
@@ -627,6 +635,7 @@ impl Workbench {
             gutter,
             brackets,
             tints,
+            occurrences,
         }
     }
 
@@ -950,6 +959,11 @@ impl Workbench {
                 source.brackets.clone(),
             ))
             .child(fact("tints", "Tinted lines", source.tints.clone()))
+            .child(fact(
+                "occurrences",
+                "Marked occurrences",
+                source.occurrences.clone(),
+            ))
             .into_any_element()
     }
 }
@@ -965,6 +979,21 @@ impl SourceEditor {
         let tinted = (self.tints).get_or_insert_with(|| tints::Tinted::new(&self.input, cx));
         tinted.show(tints, &self.input, cx);
         tinted.describe()
+    }
+
+    /// Marks where the name at the caret is mentioned in the text of `session`,
+    /// and returns the first places in words.
+    fn show_occurrences(&mut self, session: Option<&DocumentSession>, cx: &mut App) -> String {
+        // The matches of a search are marked instead while its bar is open.
+        let is_searching = self.bar.as_ref().is_some_and(SearchBar::is_searching);
+        let places = (session.filter(|_| !is_searching)).and_then(DocumentSession::occurrences);
+        if places.is_none() && self.occurrences.is_none() {
+            return String::new();
+        }
+        let marks = (self.occurrences)
+            .get_or_insert_with(|| occurrences::Occurrences::new(&self.input, cx));
+        marks.show(places, cx);
+        marks.describe(self.input.read(cx).text())
     }
 
     /// Marks the bracket at the cursor and its partner when enabled, and

@@ -12,7 +12,7 @@ use crate::{LanguageServers, RequestError, navigation::active_session};
 pub(crate) struct Source {
     pub(crate) document: DocumentId,
     pub(crate) path: PathBuf,
-    revision: u64,
+    pub(crate) revision: u64,
     epoch: (u64, u64),
 }
 

@@ -526,6 +526,12 @@ to closed files, but the marks of such a file are right when it is opened.
   pending work. The live `editor.semantic-highlighting` setting defaults to
   `true`. Sources over 256 KiB or results over 16,384 tokens use syntax colors
   with a limit message on the editor status line.
+- When the caret rests on a name, the server says where the file mentions it. The
+  editor fills those places lightly, the ones that change a value more strongly,
+  and marks them along the scroll bar. The marks stay while the caret goes from
+  one of the places to another. An edit, another name or a selection over several
+  lines takes them away. The live `editor.mark-occurrences` setting defaults to
+  `true`.
 - Rust sources in Cargo projects are analysed by rust-analyzer through the
   Language Servers module (`plugins/language-server`), a reusable client built
   on `lsp-server` and `lsp-types`; `plugins/rust` holds all rust-analyzer
