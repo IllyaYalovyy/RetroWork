@@ -673,6 +673,7 @@ pub struct TextModel {
     /// Where the files are that the text names. The user can go to a place in
     /// one of them, such as `src/main.rs:12:5`, which is reported as
     /// [`ViewEvent::OpenPlace`]. Without a folder, places are ordinary text.
+    /// Addresses of web pages always lead to the browser.
     pub folder: Option<PathBuf>,
 }
 

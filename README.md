@@ -738,7 +738,8 @@ say what they would start, such as `Run bin app (app, workspace) with Debug (F6)
 View > Toolbar shows the buttons as icons with tooltips, the default, as icons
 with their titles below, or as titles alone; the choice is kept with the
 session. Tabs of files with the same name also show the folders that tell
-them apart, such as `alpha/src`. *Build Output* streams the tool's output with its state;
+them apart, such as `alpha/src`. *Build Output* streams the tool's output with its state.
+A click on a place in a file or on a web address in it goes there;
 *Problems* lists errors first, then warnings and notes, and comes to the
 front when a build fails. Selecting a problem shows its line in a preview tab and
 everything the compiler said about it beside the list: its text line for

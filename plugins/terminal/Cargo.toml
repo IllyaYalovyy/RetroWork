@@ -8,7 +8,6 @@ publish.workspace = true
 
 [dependencies]
 alacritty_terminal = { workspace = true }
-regex = { workspace = true }
 retrowork-editor = { workspace = true }
 retrowork-platform = { workspace = true }
 retrowork-projects = { workspace = true }

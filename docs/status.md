@@ -1419,8 +1419,8 @@ server and About show their lines in an editor that takes no typing. Text can be
 selected and copied with the mouse, the keyboard and the context menu, scrolled
 sideways and searched with Ctrl+F. Cargo, rustc and the program that runs give
 the text its colours. A place in a file of the project, such as
-`src/main.rs:12:5`, is underlined. A click opens it, and Enter opens the one at
-the caret or the first in its line.
+`src/main.rs:12:5`, is underlined, and so is the address of a web page. A click
+opens it, and Enter opens the one at the caret or the first in its line.
 
 New lines scroll into view while the end of the text is visible, unless the user
 is at work above it. Ctrl+4 gives the keyboard to Output, and Escape gives it

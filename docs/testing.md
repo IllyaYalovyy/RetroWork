@@ -235,7 +235,7 @@ the headless driver advances its clock by the tooltip delay. Ids:
 | `view.terminal.screen`, `….link.<n>` | the terminal in front, valued with the text on its screen; a place in a file or a web address in it |
 | `view.terminal.tab.<id>`, `….tab.<id>.close` | tab of a terminal and its close button |
 | `view.terminal.message`, `….retry` | why the shell does not run, and the button that starts it again |
-| `view.<view>.place.<n>.<k>` | button on the `k`th place in a file that line `n` of a text names |
+| `view.<view>.place.<n>.<k>` | button on the `k`th place that line `n` of a text names: those in files, then web addresses |
 | `view.<view>.find.<part>` | search bar of a text, with the parts of `doc.find` but for replacing |
 | `source.choices`, `.row.<n>`, `.text`, `.empty` | list at the caret, a row in it valued with the type of the name, the documentation of the selected row, and what is said instead of rows |
 | `view.<view>.header`, `view.<view>.text` | line above a text that does not scroll; formatted text, valued with its first 4000 characters as Markdown |

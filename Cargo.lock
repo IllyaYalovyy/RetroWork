@@ -7742,7 +7742,6 @@ name = "retrowork-terminal"
 version = "0.8.7"
 dependencies = [
  "alacritty_terminal",
- "regex",
  "retrowork-editor",
  "retrowork-platform",
  "retrowork-projects",

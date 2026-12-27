@@ -1,4 +1,5 @@
-//! Places in files that a text names, such as `src/main.rs:12:5`.
+//! Places in files that a text names, such as `src/main.rs:12:5`, and addresses
+//! of web pages.
 
 use std::{ops::Range, sync::LazyLock};
 
@@ -10,6 +11,10 @@ use crate::TextPoint;
 static PLACE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"[^\s:"'`()\[\]{}<>|,;=]+:[0-9]+(?::[0-9]+)?"#).expect("a valid pattern")
 });
+
+/// An address up to a character that seldom is in one.
+static ADDRESS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"https?://[^\s"'`<>\[\]{}|\\^]+"#).expect("a valid pattern"));
 
 /// Takes `main.rs:12` or `main.rs:12:5` apart into the name and the place in
 /// the file, also as the compiler prints it after an arrow.
@@ -31,6 +36,15 @@ pub fn name_and_place(text: &str) -> (&str, Option<TextPoint>) {
 /// place in it. Whether there is such a file is for the caller to find out.
 pub fn places_in(line: &str) -> impl Iterator<Item = Range<usize>> {
     PLACE.find_iter(line).map(|found| found.range())
+}
+
+/// The bytes of the web addresses in `line`, without the punctuation of the
+/// sentence they are in.
+pub fn addresses_in(line: &str) -> impl Iterator<Item = Range<usize>> {
+    ADDRESS.find_iter(line).map(|found| {
+        let address = (found.as_str()).trim_end_matches(['.', ',', ';', ':', '!', '?', ')']);
+        found.start()..found.start() + address.len()
+    })
 }
 
 #[cfg(test)]

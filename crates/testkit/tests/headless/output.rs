@@ -7,7 +7,7 @@ use std::cell::RefCell;
 
 const PRINT: &str = "ctrl-alt-shift-y";
 const LINES: &str = "view.test.printer.lines";
-const ERROR: &str = "error at note.txt:2:5";
+const ERROR: &str = "error at note.txt:2:5, see https://example.invalid/e1.";
 
 /// A view of lines that a command prints.
 struct Printer {
@@ -51,7 +51,7 @@ impl Module for PrinterModule {
         let command = CommandId::literal("test.printer.print");
         cx.command(command.clone(), "Print Lines", move |cx| {
             let numbered = (0..60).map(|n| TextLine::new(format!("line {n}"), Tone::Normal));
-            let error = TextLine::styled("\x1b[31merror\x1b[0m at note.txt:2:5");
+            let error = TextLine::styled(&ERROR.replace("error", "\x1b[31merror\x1b[0m"));
             lines.borrow_mut().extend(numbered.chain(error));
             cx.shell.show_view(view.clone());
             Ok(())
@@ -83,8 +83,12 @@ fn printed_lines_are_copied_searched_and_followed_to_their_places(cx: &mut TestA
     ui.click("view.test.printer.place.60.0").unwrap();
     ui.type_text("x").unwrap();
     ui.expect_text("doc.source", "two xwords").unwrap();
+    ui.click("view.test.printer.place.60.1").unwrap();
+    let page = driver.cx.opened_url();
+    assert_eq!(page.as_deref(), Some("https://example.invalid/e1"));
 
     // Lines are selected with the keyboard and copied from the menu.
+    let mut ui = Ui::new(&mut driver);
     ui.click(&line(59)).unwrap();
     ui.press("shift-home").unwrap();
     ui.expect_text(LINES, "line 59").unwrap();

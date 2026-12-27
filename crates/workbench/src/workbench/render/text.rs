@@ -19,7 +19,7 @@ use gpui::{
 };
 use retrowork_platform::{
     FocusedText, MenuContext, TextLine, TextPoint,
-    places::{name_and_place, places_in},
+    places::{addresses_in, name_and_place, places_in},
 };
 use std::path::PathBuf;
 
@@ -54,7 +54,7 @@ pub(in crate::workbench) struct ShownText {
     colors: TextDecorationCollection,
     /// The rows that have their colours, and the theme these are for.
     colored: Option<(Range<usize>, ThemeMode)>,
-    /// The places in files that these rows name.
+    /// The places that these rows name.
     places: Rc<[Place]>,
     /// Where the files are that the text names.
     folder: Option<PathBuf>,
@@ -72,7 +72,7 @@ struct Growth {
     added: String,
 }
 
-/// A place in a file that a line of text names.
+/// A place in a file or a web page that a line of text names.
 #[derive(Clone)]
 struct Place {
     row: usize,
@@ -80,8 +80,13 @@ struct Place {
     number: usize,
     /// The bytes of the whole text that name the place.
     range: Range<usize>,
-    file: PathBuf,
-    point: TextPoint,
+    target: Target,
+}
+
+#[derive(Clone)]
+enum Target {
+    File(PathBuf, TextPoint),
+    Page(String),
 }
 
 impl ShownText {
@@ -283,7 +288,7 @@ impl ShownText {
     }
 
     /// Gives `rows` and the ones around them their colours, unless they have
-    /// them. Also finds the places in files that these name.
+    /// them. Also finds the places that these name.
     fn color(&mut self, model: &TextModel, rows: Range<usize>, is_new: bool, cx: &mut App) {
         let mode = cx.theme().mode;
         let has_colors = (self.colored.as_ref()).is_some_and(|(colored, theme)| {
@@ -320,25 +325,26 @@ impl ShownText {
         self.colored = Some((rows, mode));
     }
 
-    /// The places in files that `text` names, which is the line `row` and
-    /// starts at the byte `start` of the whole text.
+    /// The places that `text` names, which is the line `row` and starts at the
+    /// byte `start` of the whole text.
     fn places(&mut self, row: usize, start: usize, text: &str) -> Vec<Place> {
-        let Some(folder) = &self.folder else {
-            return Vec::new();
-        };
-        let found = places_in(text).filter_map(|part| {
+        let folder = self.folder.as_ref();
+        let files = places_in(text).filter_map(|part| {
             let (name, point) = name_and_place(&text[part.clone()]);
-            let file = folder.join(name);
+            let file = folder?.join(name);
             let is_file = (self.files.entry(name.to_owned())).or_insert_with(|| file.is_file());
-            is_file.then_some((start + part.start..start + part.end, file, point?))
+            is_file.then_some((part, Target::File(file, point?)))
         });
-        (found.enumerate())
-            .map(|(number, (range, file, point))| Place {
+        let pages = addresses_in(text).map(|part| {
+            let address = text[part.clone()].to_owned();
+            (part, Target::Page(address))
+        });
+        (files.chain(pages).enumerate())
+            .map(|(number, (part, target))| Place {
                 row,
                 number,
-                range,
-                file,
-                point,
+                range: start + part.start..start + part.end,
+                target,
             })
             .collect()
     }
@@ -494,8 +500,8 @@ impl Workbench {
             .into_any_element()
     }
 
-    /// What lies over the lines of `text`: a button on each place in a file,
-    /// and what automation sees of the lines.
+    /// What lies over the lines of `text`: a button on each place, and what
+    /// automation sees of the lines.
     fn over_lines(
         &self,
         prefix: &str,
@@ -584,6 +590,7 @@ impl Workbench {
         }
     }
 
+    /// Shows a web page in the browser. The view shows a place in a file.
     fn open_place(
         &mut self,
         prefix: &str,
@@ -591,10 +598,19 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(target) = self.texts.get(prefix).map(|text| text.target.clone()) {
-            self.activated(&place.id(prefix));
-            let event = ViewEvent::OpenPlace(place.file.clone(), place.point);
-            self.view_event(&target, event, window, cx);
+        let Some(view) = self.texts.get(prefix).map(|text| text.target.clone()) else {
+            return;
+        };
+        self.activated(&place.id(prefix));
+        match place.target.clone() {
+            Target::File(file, point) => {
+                self.view_event(&view, ViewEvent::OpenPlace(file, point), window, cx);
+            }
+            Target::Page(address) => {
+                let shell = self.platform.shell_mut();
+                shell.ask_desktop(DesktopRequest::Browse(address));
+                self.after_change(window, cx);
+            }
         }
     }
 

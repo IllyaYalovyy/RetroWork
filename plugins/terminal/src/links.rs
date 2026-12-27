@@ -4,13 +4,11 @@ use std::{
     collections::HashMap,
     ops::Range,
     path::{Path, PathBuf},
-    sync::LazyLock,
 };
 
-use regex::Regex;
 use retrowork_platform::{
     TextPoint,
-    places::{name_and_place, places_in},
+    places::{addresses_in, name_and_place, places_in},
 };
 
 use crate::picture::{Picture, Written};
@@ -20,10 +18,6 @@ const MOST_NAMES: usize = 1000;
 
 /// How many folders above the one of the shell a file is looked for in.
 const FOLDERS_ABOVE: usize = 8;
-
-/// An address of a web page, up to a character that seldom is in one.
-static ADDRESS: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"https?://[^\s"'`<>\[\]{}|\\^]+"#).expect("a valid pattern"));
 
 /// Something on the screen that a click opens.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -72,12 +66,9 @@ impl Links {
         }
         let mut links = Vec::new();
         for line in &picture.lines {
-            for found in ADDRESS.find_iter(&line.text) {
-                let address = found
-                    .as_str()
-                    .trim_end_matches(['.', ',', ';', ':', '!', '?', ')']);
-                let part = found.start()..found.start() + address.len();
-                links.push(line.link(part, Target::Page(address.to_owned())));
+            for part in addresses_in(&line.text) {
+                let address = line.text[part.clone()].to_owned();
+                links.push(line.link(part, Target::Page(address)));
             }
             for part in places_in(&line.text) {
                 let (name, point) = name_and_place(&line.text[part.clone()]);
