@@ -227,8 +227,12 @@ to closed files, but the marks of such a file are right when it is opened.
 - The Git menu and branch indicator target the active project's worktree.
   The branch picker filters local and remote-tracking branches. New Branch
   creates and switches at HEAD. Merge Branch and Rebase Onto take one of these
-  branches, too. Fetch, fast-forward Pull and Push use
+  branches, too. Fetch, Pull and Push use
   native Git, with cancellable execution and diagnostics in Git Output.
+  The indicator and a bar above the changed files tell how many commits wait to be
+  pushed or pulled. Push makes a remote branch for a new one, and asks before it
+  replaces commits there, for example after a rebase. Pull offers a rebase when both
+  sides have commits.
   Save worktree buffers before switching or pulling. Open clean buffers follow
   disk changes. Stash and Pop handle the latest stash of tracked changes.
   The indicator reports what waits for the user, such as a merge or a rebase.

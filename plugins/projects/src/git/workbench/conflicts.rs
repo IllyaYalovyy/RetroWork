@@ -452,11 +452,7 @@ fn ask_to_replace(
             agree,
             enter: retrowork_platform::Answer::Cancel,
         },
-        move |cx| {
-            let git = (cx.services.get::<Git>())
-                .ok_or_else(|| CommandError::failed("Git service unavailable"))?;
-            git.write_side(target, theirs, cx)
-        },
+        move |cx| Git::service(cx)?.write_side(target, theirs, cx),
     )
     .map_err(CommandError::failed)
 }

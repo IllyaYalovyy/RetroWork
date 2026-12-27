@@ -435,22 +435,33 @@ Cancellation leaves any changes Git already published in place.
 
 Switch protects ignored paths and does not allow Git to guess the branch.
 Selecting a remote ref asks Git to create a local tracking branch. New Branch
-creates and switches at HEAD. Merge Branch and Rebase Onto choose from the same
-list without the current branch, and never stash changes by themselves. A merge
-calls the branch by its short name, which Git puts into the message of the commit,
-or by the full one if a tag has that name, too. Pull explicitly fetches the configured
-upstream into a temporary worktree ref unique to that operation. It resolves
-the commit before deleting the ref and merges that commit in fast-forward-only
-mode. A competing fetch can update its own refs during this process. The
-temporary ref is also removed after a failed or cancelled fetch. The fetch
-fails if the branch was deleted, even when the cached
-remote-tracking ref still exists. The merge protects
-local ignored paths and skips autostash. A refused or cancelled
-pull may leave remote-tracking refs updated by the fetch.
-Push follows the user's configured push remote and refspec, including Git's
-upstream requirements. Stash saves tracked changes and Pop applies the latest
-stash. There is no remote editor or interactive terminal. Use configured credential
-helpers, SSH agents or askpass programs for authentication.
+creates and switches at HEAD. Merge Branch and Rebase Onto choose from the
+same list without the current branch, and never stash changes by themselves. A
+merge calls the branch by its short name, which Git puts into the message of
+the commit, or by the full one if a tag has that name, too. Pull explicitly
+fetches the configured upstream into a temporary worktree ref unique to that
+operation. It resolves the commit before deleting the ref and merges that
+commit in fast-forward-only mode. If both sides have commits, it asks for a
+rebase onto the remote branch, or does what `pull.rebase` says. A competing
+fetch can update its own refs during this process. The temporary ref is also
+removed after a failed or cancelled fetch. The fetch fails if the branch was
+deleted, even when the cached remote-tracking ref still exists. The merge
+protects local ignored paths and skips autostash. A refused or cancelled pull
+may leave remote-tracking refs updated by the fetch. Push follows the user's
+configured push remote and refspec. A branch without an upstream gets one
+through `push.autoSetupRemote`.
+
+The worker that reads the status also compares the branch with its
+remote-tracking ref, up to 1,000 commits on each side, and again only when one
+of them has moved. A commit that only the remote side has counts as rewritten
+if a commit here has the same author and time of writing, or if one here has
+exactly the files of the remote branch. The others are the ones to pull.
+Before a push replaces commits, a question names them, and
+`--force-with-lease` with the commit that was compared makes Git refuse if the
+remote branch has moved. Stash saves tracked changes and Pop applies the
+latest stash. There is no remote editor or interactive terminal. Use
+configured credential helpers, SSH agents or askpass programs for
+authentication.
 
 Before a worktree update, Projects refuses unsaved and saving editor
 sessions and reserves clean open files until the process exits. The existing

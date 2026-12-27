@@ -541,10 +541,21 @@ tracking branch. **New Branch** creates and checks out a branch at HEAD.
 **Merge Branch** brings what another branch has into yours. **Rebase Onto** puts
 the commits of your branch on top of another one.
 
-**Fetch**, **Pull** and **Push** use native Git with the repository's
-configured remotes, credential helpers and SSH. Pull accepts fast-forwards
-and reports divergence. Git Output shows progress, exit status and errors, and
-comes to the front when one of them fails.
+**Fetch**, **Pull** and **Push** (Ctrl+Shift+K) use native Git with the repository's
+configured remotes, credential helpers and SSH. The status bar shows beside the
+branch how many commits wait to be pushed (↑) and, as of the last fetch, to be
+pulled (↓). Git > Changes has a button for each.
+
+- Push gives a new branch a remote one with the same name. If someone else has
+  pushed before you, it offers to pull first.
+- After a rebase or an amend, the remote branch still has your commits as they were.
+  Push asks before it replaces them, and names those that you do not have. It
+  replaces nothing if someone else has pushed since the last fetch.
+- Pull moves your branch forward. If both sides have new commits, it offers to
+  rebase yours. `pull.rebase` in the settings of Git answers that for good.
+
+Git Output shows progress, exit status and errors, and comes to the front when
+something fails.
 Use **Cancel Git Task** to stop a running command. Git has no terminal in the
 workbench, so authentication needs an agent, helper or askpass program.
 

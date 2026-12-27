@@ -224,6 +224,8 @@ Read the per-worktree metadata
 location from native Git, and reuse gix only for listing branches in this
 workflow. Its reference iterator reads loose and packed refs without parsing
 command output. No additional Git library or external tool is required.
+gix also counts the commits to push and to pull, because that runs with every
+reading of the status and must not start a process each time.
 
 ## Editable change review
 

@@ -521,10 +521,7 @@ impl Git {
                 enter: retrowork_platform::Answer::Cancel,
             },
             move |cx| {
-                let git = cx
-                    .services
-                    .get::<Git>()
-                    .ok_or_else(|| CommandError::failed("Git service unavailable"))?;
+                let git = Git::service(cx)?;
                 let task = git.actions.write_task.clone();
                 let write = {
                     let target = target.clone();

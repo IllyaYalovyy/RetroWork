@@ -36,6 +36,7 @@ use super::{
     mutation::Target,
     repository::{self, FileStatus, Kind, Status},
     review::{Reader, Snapshot, Wanted},
+    upstream::{Upstream, commits, number},
 };
 use crate::*;
 
@@ -75,10 +76,20 @@ struct Repositories {
     worktrees: BTreeMap<PathBuf, Result<Status, String>>,
     /// What Git left to the user in each worktree.
     merges: BTreeMap<PathBuf, Result<Option<Arc<Merge>>, String>>,
+    /// How the branch of each worktree differs from the remote one, or why it cannot
+    /// be pushed.
+    upstreams: BTreeMap<PathBuf, Result<Arc<Upstream>, &'static str>>,
 }
 
 impl Repositories {
+    /// Reads the worktrees of `projects`, without the remote side of their branches.
     fn read(projects: &[PathBuf]) -> Self {
+        Self::read_after(projects, None)
+    }
+
+    /// Reads the worktrees of `projects`, with the remote side as well if there is
+    /// what was read `before`.
+    fn read_after(projects: &[PathBuf], before: Option<&Self>) -> Self {
         let mut result = Self::default();
         for project in projects {
             let repository = repository::discover(project)
@@ -92,6 +103,16 @@ impl Repositories {
                             let merge = merge::read(&repo, status.as_ref().ok());
                             let merge = merge.map(|merge| merge.map(Arc::new));
                             result.merges.insert(root.clone(), merge);
+                            let upstream = before.and_then(|before| {
+                                let known = before.upstreams.get(&root);
+                                let known = known.and_then(|known| known.as_deref().ok());
+                                // Nothing else depends on it, so an error is no matter.
+                                Upstream::read(&repo, known).ok()
+                            });
+                            if let Some(upstream) = upstream {
+                                let upstream = upstream.map(Arc::new);
+                                result.upstreams.insert(root.clone(), upstream);
+                            }
                             status
                         });
                         root
@@ -117,6 +138,10 @@ impl Repositories {
 
     fn merge(&self, root: &Path) -> Option<&Arc<Merge>> {
         self.merges.get(root)?.as_ref().ok()?.as_ref()
+    }
+
+    fn upstream(&self, root: &Path) -> Option<&Arc<Upstream>> {
+        self.upstreams.get(root)?.as_ref().ok()
     }
 
     fn status_for_project(&self, project: &Path) -> Option<Result<&Status, &str>> {
@@ -243,9 +268,14 @@ impl Git {
         }
     }
 
-    /// The branch of the active project, with any operation in progress.
-    /// Limits, omitted filters and gutter errors are warnings with their
-    /// explanation in the detail.
+    /// The service in a command that was asked for before.
+    fn service(cx: &CommandContext<'_>) -> Result<Rc<Self>, CommandError> {
+        (cx.services.get::<Self>()).ok_or_else(|| CommandError::failed("Git service unavailable"))
+    }
+
+    /// The branch of the active project, with any operation in progress and the
+    /// number of commits to push and to pull. Limits, omitted filters and gutter
+    /// errors are warnings with their explanation in the detail.
     fn status_label(&self) -> Option<StatusLabel> {
         let repos = self.repositories.borrow();
         let project = self.workspace.project();
@@ -256,10 +286,10 @@ impl Git {
         let gutter = gutter.as_ref().map(|error| format!("Gutter: {error}"));
         let label = match status {
             Some(Ok(status)) => {
-                let merge = project
+                let root = project
                     .as_ref()
-                    .and_then(|project| repos.projects.get(&project.root)?.as_ref().ok()?.as_ref())
-                    .and_then(|root| repos.merges.get(root));
+                    .and_then(|project| repos.projects.get(&project.root)?.as_ref().ok()?.as_ref());
+                let merge = root.and_then(|root| repos.merges.get(root));
                 let (merge, operation) = match merge {
                     Some(Ok(Some(merge))) => (Some(&**merge), format!(" · {}", merge.label())),
                     Some(Err(_)) => (None, " · Repository state unavailable".to_owned()),
@@ -268,6 +298,22 @@ impl Git {
                 let shown = format!("{}{operation}", merge::branch_name(status, merge));
                 let mut label = StatusLabel::new(format!("Git: {shown}"));
                 label.parts = vec![StatusPart::icon("git-branch", shown, Tone::Muted)];
+                let mut waiting = Vec::new();
+                if let Some(upstream) = root.and_then(|root| repos.upstream(root)) {
+                    let (push, pull) = (upstream.apart.here, upstream.apart.new.len());
+                    for (icon, sign, count, what) in [
+                        ("arrow-up", '\u{2191}', push, "push to"),
+                        ("arrow-down", '\u{2193}', pull, "pull from"),
+                    ] {
+                        if count > 0 {
+                            let shown = number(count);
+                            label.text.push_str(&format!(" {sign}{shown}"));
+                            (label.parts).push(StatusPart::icon(icon, shown, Tone::Muted));
+                            let commits = commits(count);
+                            waiting.push(format!("{commits} to {what} {}", upstream.label()));
+                        }
+                    }
+                }
                 let warnings = [
                     status.limited.then(|| "Status limit reached".to_owned()),
                     filter_warning(status),
@@ -283,7 +329,8 @@ impl Git {
                     count => format!("{count} changed files"),
                 });
                 let title = merge.map(|merge| merge.title.clone());
-                let detail: Vec<_> = title.into_iter().chain(changed).chain(warnings).collect();
+                let detail = title.into_iter().chain(changed).chain(waiting);
+                let detail: Vec<_> = detail.chain(warnings).collect();
                 label.detail = Some(detail.join("\n"));
                 label
             }
@@ -602,7 +649,8 @@ fn run(request: Arc<Mutex<Request>>, wake: Receiver<()>, inbox: &Inbox, marks: &
             }
         }
         if poll || current.projects != last.projects {
-            let fresh = Arc::new(Repositories::read(&current.projects));
+            let fresh = Repositories::read_after(&current.projects, Some(&repositories));
+            let fresh = Arc::new(fresh);
             next_poll = Instant::now() + POLL;
             if repositories != fresh
                 || (published && current.projects != last.projects)

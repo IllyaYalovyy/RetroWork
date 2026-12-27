@@ -9,6 +9,7 @@ mod merge;
 mod mutation;
 mod repository;
 mod review;
+mod upstream;
 mod without;
 mod workbench;
 

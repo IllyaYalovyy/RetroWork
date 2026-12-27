@@ -105,20 +105,20 @@ pub(super) fn short(name: &str) -> &str {
 }
 
 /// The last commit of the branch with this full name.
-fn tip(repo: &gix::Repository, name: &str) -> Option<ObjectId> {
+pub(super) fn tip(repo: &gix::Repository, name: &str) -> Option<ObjectId> {
     let mut reference = repo.try_find_reference(name).ok()??;
     Some(reference.peel_to_id().ok()?.detach())
 }
 
 /// The full name of the remote branch that a local one follows.
-fn followed(repo: &gix::Repository, name: &str) -> Option<String> {
+pub(super) fn followed(repo: &gix::Repository, name: &str) -> Option<String> {
     let name = FullName::try_from(name).ok()?;
     let followed = repo.branch_remote_tracking_ref_name(name.as_ref(), Direction::Fetch)?;
     Some(followed.ok()?.as_bstr().to_string())
 }
 
 /// The full name of the branch that the others leave and return to.
-fn main_branch(repo: &gix::Repository) -> Option<String> {
+pub(super) fn main_branch(repo: &gix::Repository) -> Option<String> {
     let remote = (repo.try_find_reference("refs/remotes/origin/HEAD").ok()).flatten();
     let named = remote.and_then(|head| match head.target() {
         TargetRef::Symbolic(name) => {
@@ -158,6 +158,7 @@ fn usual(repo: &gix::Repository) -> Vec<Since> {
 }
 
 /// What tells a commit from others.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Title {
     pub(super) id: String,
     pub(super) day: String,

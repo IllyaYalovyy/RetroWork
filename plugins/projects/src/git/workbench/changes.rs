@@ -332,7 +332,7 @@ impl ViewProvider for Git {
             roots,
             selected,
             follows,
-            bar: self.merge_bar(),
+            bar: self.merge_bar().or_else(|| self.sync_bar()),
             input: self.commit_input(),
             empty_hint: self.no_worktree().into(),
             ..TreeModel::default()
@@ -348,6 +348,9 @@ impl ViewProvider for Git {
             ViewEvent::InputSubmitted(text) => return self.commit(false, &text, cx),
             ViewEvent::InputAction { action, text } => {
                 if let Some(operation) = Operation::of(&action) {
+                    if !operation.ends_merge() {
+                        return self.sync_command(operation, cx);
+                    }
                     let root = (self.commit_root())
                         .ok_or_else(|| CommandError::failed("Select a Git worktree"))?;
                     return self.end_merge(operation, root, cx);

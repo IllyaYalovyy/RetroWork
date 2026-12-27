@@ -2,8 +2,10 @@
 
 use std::cell::Cell;
 
+use gix::{ObjectId, bstr::ByteSlice as _, config::Boolean};
 use retrowork_platform::{
-    FocusTarget, InputAction, InputModel, Question, counted, review::left_to_merge,
+    Answer, BarModel, FocusTarget, InputAction, InputModel, Question, counted,
+    review::left_to_merge,
 };
 
 use super::{
@@ -11,7 +13,12 @@ use super::{
     review::open_at_conflict,
     *,
 };
-use crate::git::{comparison::short, merge::InProgress, mutation};
+use crate::git::{
+    comparison::short,
+    merge::InProgress,
+    mutation,
+    upstream::{Apart, Followed},
+};
 
 const OUTPUT: &str = "git.output";
 const SWITCH: &str = "git.switch-branch";
@@ -19,10 +26,17 @@ const NEW: &str = "git.new-branch";
 const MERGE: &str = "git.merge-branch";
 const REBASE: &str = "git.rebase";
 const COMMIT: &str = "git.commit";
+const PULL: &str = "git.pull";
+const PUSH: &str = "git.push";
 pub(super) const CONTINUE: &str = "git.continue";
 pub(super) const ABORT: &str = "git.abort";
 const MAX_BRANCHES: usize = 10_000;
 const MAX_MATCHES: usize = 100;
+/// The most commits that a question names.
+const MAX_NAMED: usize = 8;
+/// What Git writes behind a branch that it does not push, because the remote one has
+/// commits that were not fetched yet.
+const UNFETCHED: &str = "(fetch first)";
 const NOTHING_WAITS: &str = "No merge or rebase in progress";
 
 fn git_query<const N: usize>(root: &Path, args: [&str; N]) -> Result<Vec<u8>, String> {
@@ -56,14 +70,73 @@ impl PullSource {
     }
 
     /// Runs after Git exits, even if the fetch failed or was cancelled after publishing its ref.
-    fn finish_fetch(
-        &self,
-        root: &Path,
-        fetched: bool,
-    ) -> Result<Option<task::ProcessSpec>, String> {
-        let merge = fetched.then(|| pull_merge(root, self)).transpose();
+    fn finish_fetch(&self, root: &Path, fetched: bool) -> Result<Next, String> {
+        let next = if fetched {
+            pull_merge(root, self)
+        } else {
+            Ok(Next::Nothing)
+        };
         self.remove(root)?;
-        merge
+        next
+    }
+}
+
+/// What follows the first step of an operation.
+enum Next {
+    Nothing,
+    Run(task::ProcessSpec),
+    Join(Box<Fork>),
+}
+
+/// The two sides of a pull that both have commits of their own.
+struct Fork {
+    /// The remote side as Git knows it, and as the user does.
+    with: String,
+    label: String,
+    apart: Apart,
+    /// How the settings of Git join them.
+    join: Option<Operation>,
+}
+
+impl Fork {
+    /// Compares the branch of a pull with `there`, the last commit that it fetched.
+    /// Returns `None` if one side has all commits. Performs repository I/O.
+    fn read(root: &Path, branch: &str, there: &str) -> gix::Result<Option<Self>> {
+        let repo = repository::discover(root)?.filter(|repo| repo.workdir() == Some(root));
+        let Some(repo) = repo else {
+            return Ok(None);
+        };
+        let head = repo.head()?;
+        let (Some(name), Some(here)) = (head.referent_name(), head.id()) else {
+            return Ok(None);
+        };
+        let there = ObjectId::from_hex(there.as_bytes()).map_err(gix::Error::from_error)?;
+        let apart = Apart::read(&repo, here.detach(), Some(there))?;
+        if apart.here == 0 || apart.there == 0 {
+            return Ok(None);
+        }
+        let followed = Followed::read(&repo, name);
+        let label =
+            (followed.as_ref()).map_or("the remote branch", |(followed, _)| followed.label());
+        let label = label.to_owned();
+        // A merge names what it merges in its message.
+        let with = (followed.filter(|(_, tip)| *tip == there))
+            .map_or_else(|| there.to_string(), |(followed, _)| followed.name);
+        let config = repo.config_snapshot();
+        let own = config.string(&*format!("branch.{}.rebase", short(branch)));
+        let join = own.or_else(|| config.string("pull.rebase")).map(|way| {
+            // Other values than these name kinds of a rebase.
+            match Boolean::try_from(way.as_bstr()) {
+                Ok(way) if !way.is_true() => Operation::Merge,
+                _ => Operation::Rebase,
+            }
+        });
+        Ok(Some(Self {
+            with,
+            label,
+            apart,
+            join,
+        }))
     }
 }
 
@@ -122,8 +195,9 @@ fn pull_fetch(root: &Path) -> Result<(task::ProcessSpec, PullSource), String> {
     ))
 }
 
-/// Resolves the fetched commit before removing the temporary ref.
-fn pull_merge(root: &Path, source: &PullSource) -> Result<task::ProcessSpec, String> {
+/// Resolves the fetched commit before removing the temporary ref. The branch moves to
+/// it if it has no commits of its own.
+fn pull_merge(root: &Path, source: &PullSource) -> Result<Next, String> {
     if current_branch(root)? != source.branch {
         return Err("The current branch changed during Pull".into());
     }
@@ -138,6 +212,11 @@ fn pull_merge(root: &Path, source: &PullSource) -> Result<task::ProcessSpec, Str
     let oid = std::str::from_utf8(&output)
         .map_err(|_| "Git returned an invalid commit ID")?
         .trim_end_matches('\n');
+    let fork = Fork::read(root, &source.branch, oid)
+        .map_err(|error| format!("Cannot compare the fetched commits: {error}"))?;
+    if let Some(fork) = fork {
+        return Ok(Next::Join(Box::new(fork)));
+    }
     // Native pull does not forward the ignored-file overwrite guard to merge.
     let mut merge = mutation::git(root).args([
         "-c",
@@ -150,7 +229,7 @@ fn pull_merge(root: &Path, source: &PullSource) -> Result<task::ProcessSpec, Str
         oid,
     ]);
     merge.merge_output = true;
-    Ok(merge)
+    Ok(Next::Run(merge))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -209,7 +288,7 @@ impl Operation {
     }
 
     /// Whether it goes on with what waits for the user, or gives it up.
-    fn ends_merge(self) -> bool {
+    pub(super) fn ends_merge(self) -> bool {
         matches!(self, Self::Continue | Self::Skip | Self::Abort)
     }
 
@@ -259,7 +338,10 @@ impl Operation {
             }
             Self::Fetch => vec!["fetch"],
             Self::Pull => vec!["pull"],
-            Self::Push => vec!["push"],
+            // A new branch gets one of the same name in the remote repository.
+            Self::Push => (["-c", "push.autoSetupRemote=true", "push"].into_iter())
+                .chain(name)
+                .collect(),
             Self::Stash => vec!["stash", "push"],
             Self::Pop => vec!["stash", "pop"],
             Self::Continue | Self::Skip | Self::Abort => vec![
@@ -440,7 +522,8 @@ impl Git {
             let title = label.trim_start_matches("Git ");
             cx.menu_item(MenuId::literal(MENU_GIT), name, title, id, None, order)?;
         }
-        cx.key_binding("ctrl-alt-b", CommandId::literal("git.switch-branch"), None)?;
+        cx.key_binding("ctrl-alt-b", CommandId::literal(SWITCH), None)?;
+        cx.key_binding("ctrl-shift-k", CommandId::literal(PUSH), None)?;
         self.contribute_commit(cx)?;
         for (command, words) in [
             (COMMIT, &["check in"] as &[_]),
@@ -448,8 +531,8 @@ impl Git {
             (NEW, &["create branch"] as &[_]),
             (MERGE, &["combine"] as &[_]),
             (REBASE, &["branch"] as &[_]),
-            ("git.pull", &["update"] as &[_]),
-            ("git.push", &["upload"] as &[_]),
+            (PULL, &["update"] as &[_]),
+            (PUSH, &["upload", "publish"] as &[_]),
             (CONTINUE, &["merge", "rebase", "finish"] as &[_]),
             ("git.skip", &["rebase"] as &[_]),
             (ABORT, &["merge", "rebase", "cancel"] as &[_]),
@@ -580,13 +663,70 @@ impl Git {
             Operation::Cancel => Err(CommandError::failed("No Git task is running")),
             _ => {
                 self.idle()?;
-                self.sync_state(&self.root_for(op, shell)?, op)?;
-                Ok(())
+                let root = self.root_for(op, shell)?;
+                self.sync_state(&root, op)?;
+                match self.remote_refusal(op, &root) {
+                    Some(reason) => Err(CommandError::failed(reason)),
+                    None => Ok(()),
+                }
             }
         }
     }
 
-    fn sync_command(&self, op: Operation, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
+    /// Why Push or Pull would do nothing for the branch in the worktree at `root`.
+    fn remote_refusal(&self, op: Operation, root: &Path) -> Option<String> {
+        let repos = self.repositories.borrow();
+        let upstream = repos.upstreams.get(root)?;
+        match (op, upstream) {
+            (Operation::Push | Operation::Pull, Err(reason)) => Some((*reason).to_owned()),
+            (Operation::Pull, Ok(upstream)) if upstream.follows.is_none() => {
+                Some("The branch is only here. Push makes a remote one".to_owned())
+            }
+            (Operation::Push, Ok(upstream)) => {
+                let (apart, label) = (&upstream.apart, upstream.label());
+                (apart.here == 0 && apart.there > 0)
+                    .then(|| format!("Nothing to push: {label} has {} more", commits(apart.there)))
+            }
+            _ => None,
+        }
+    }
+
+    /// Leads to the commits that wait to be pushed or pulled, in the worktree that
+    /// Changes is about.
+    pub(super) fn sync_bar(&self) -> Option<BarModel> {
+        let root = self.commit_root()?;
+        // Both commands are about the active project.
+        self.sync_root().ok().filter(|active| *active == root)?;
+        let repos = self.repositories.borrow();
+        let Apart { here, there, new } = &repos.upstream(&root)?.apart;
+        let is_idle = self.idle().is_ok();
+        let action = |id, verb: &str, count: usize, more: &str| {
+            let noun = if count == 1 { "Commit" } else { "Commits" };
+            InputAction {
+                id,
+                label: format!("{verb} {} {noun}{more}", number(count)),
+                enabled: is_idle,
+            }
+        };
+        let mut actions = Vec::new();
+        if !new.is_empty() {
+            actions.push(action(PULL, "Pull", new.len(), ""));
+        }
+        if *here > 0 {
+            let asks = if *there > 0 { "…" } else { "" };
+            actions.push(action(PUSH, "Push", *here, asks));
+        }
+        (!actions.is_empty()).then(|| BarModel {
+            actions,
+            ..BarModel::default()
+        })
+    }
+
+    pub(super) fn sync_command(
+        &self,
+        op: Operation,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<(), CommandError> {
         self.sync_available(op, cx.shell)?;
         match op {
             Operation::Output => cx.shell.show_view(ViewId::literal(OUTPUT)),
@@ -617,9 +757,100 @@ impl Git {
                 cx.shell.set_status("Reading Git branches…");
             }
             _ if op.ends_merge() => self.end_merge(op, self.root_for(op, cx.shell)?, cx)?,
+            Operation::Push => self.push(&self.sync_root()?, cx)?,
             _ => self.start_sync(op, &self.sync_root()?, None, cx)?,
         }
         Ok(())
+    }
+
+    /// Pushes the branch in the worktree at `root`. If the remote one has commits that
+    /// this one has not, it asks before it replaces them.
+    fn push(&self, root: &Path, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
+        let upstream = self.repositories.borrow().upstream(root).cloned();
+        let replaced = upstream.as_ref().and_then(|upstream| {
+            let tip = upstream.ends.1.filter(|_| upstream.apart.there > 0)?;
+            Some((&upstream.apart, upstream.follows.as_ref()?, tip))
+        });
+        let Some((apart, follows, tip)) = replaced else {
+            return self.start_sync(Operation::Push, root, None, cx);
+        };
+        let label = follows.label();
+        let detail = if apart.new.is_empty() {
+            format!(
+                "You rebased or amended commits that are in {label} already. Push puts your {} in \
+                 the place of {} there. Nothing is lost.",
+                commits(apart.here),
+                commits(apart.there)
+            )
+        } else {
+            let named = (apart.new.iter().take(MAX_NAMED))
+                .map(|commit| format!("{} {}", commit.id, commit.subject));
+            let more = apart.new.len().saturating_sub(MAX_NAMED);
+            let more = (more > 0).then(|| format!("and {} more", commits(more)));
+            let named: Vec<_> = named.chain(more).collect();
+            format!(
+                "Push removes {} from {label} that your branch does not have:\n\n{}\n\nTo keep \
+                 what is there, cancel and use Pull.",
+                commits(apart.new.len()),
+                named.join("\n")
+            )
+        };
+        let question = Question {
+            kind: "git-replace",
+            title: format!("Replace the commits of {label}?"),
+            detail,
+            agree: "Replace",
+            enter: Answer::Cancel,
+        };
+        // Git refuses if someone else has pushed since.
+        let lease = format!("--force-with-lease={}:{tip}", follows.there);
+        let root = root.to_owned();
+        cx.confirm_action(question, move |cx| {
+            Git::service(cx)?.start_sync(Operation::Push, &root, Some(&lease), cx)
+        })
+        .map_err(CommandError::failed)
+    }
+
+    /// Ends a pull whose sides both have commits, as Git's settings tell or else as the
+    /// user answers.
+    fn join(&self, root: PathBuf, fork: Fork, cx: &mut CommandContext<'_>) {
+        let Fork {
+            with,
+            label,
+            apart,
+            join,
+        } = fork;
+        if apart.new.is_empty() {
+            let message = format!("{label} has nothing new. You rebased or amended its commits");
+            return self.finish_sync(message, Tone::Warning, cx);
+        }
+        let new = commits(apart.there);
+        self.finish_sync(format!("Fetched {new} of {label}"), Tone::Info, cx);
+        let started = match join {
+            Some(join) => {
+                (self.start_sync(join, &root, Some(&with), cx)).map_err(|error| error.to_string())
+            }
+            None => {
+                let question = Question {
+                    kind: "git-pull",
+                    title: format!("Rebase onto {label}?"),
+                    detail: format!(
+                        "{label} has {new} that you do not have, and you have {} of your own. \
+                         Rebase puts yours on top.\n\nTo join both with a merge commit instead, \
+                         cancel and use Merge Branch.",
+                        commits(apart.here)
+                    ),
+                    agree: "Rebase",
+                    enter: Answer::Agree,
+                };
+                cx.confirm_action(question, move |cx| {
+                    Git::service(cx)?.start_sync(Operation::Rebase, &root, Some(&with), cx)
+                })
+            }
+        };
+        if let Err(error) = started {
+            cx.shell.set_status(error);
+        }
     }
 
     /// Goes on with what waits for the user in the worktree at `root`, or gives it up.
@@ -665,12 +896,10 @@ impl Git {
             title,
             detail,
             agree,
-            enter: retrowork_platform::Answer::Cancel,
+            enter: Answer::Cancel,
         };
         cx.confirm_action(question, move |cx| {
-            let git = cx.services.get::<Git>();
-            let git = git.ok_or_else(|| CommandError::failed("Git service unavailable"))?;
-            git.start_sync(op, &root, None, cx)
+            Git::service(cx)?.start_sync(op, &root, None, cx)
         })
         .map_err(CommandError::failed)
     }
@@ -730,6 +959,7 @@ impl Git {
         // Nobody could type into one, so messages stay as they are.
         spec.env.insert("GIT_EDITOR".into(), ":".into());
         let action = match branch {
+            _ if op == Operation::Push => "Git push".to_owned(),
             Some(name) => {
                 let verb = match op {
                     Operation::New => "new branch",
@@ -797,7 +1027,7 @@ impl Git {
         &self,
         spec: task::ProcessSpec,
         pull: Option<PullSource>,
-        lease: Option<Arc<()>>,
+        mut lease: Option<Arc<()>>,
         action: Action,
         cx: &mut CommandContext<'_>,
     ) {
@@ -818,8 +1048,9 @@ impl Git {
                 }),
                 TaskEvent::Finished { outcome, .. } => {
                     let action = action.clone();
-                    let lease = lease.clone();
-                    let integrate = fetch.as_deref().map_or(Ok(None), |source| {
+                    // Only the next command holds the files, not this thread as well.
+                    let lease = lease.take();
+                    let next = fetch.as_deref().map_or(Ok(Next::Nothing), |source| {
                         source.finish_fetch(&root, outcome.succeeded())
                     });
                     let conflicts = if outcome.succeeded() || !action.merges {
@@ -836,7 +1067,7 @@ impl Git {
                     };
                     Box::new(move |cx| {
                         if let Some(git) = cx.services.get::<Git>() {
-                            git.sync_stage_finished(integrate, lease, action, ended, cx);
+                            git.sync_stage_finished(next, lease, action, ended, cx);
                         }
                     })
                 }
@@ -895,20 +1126,25 @@ impl Git {
 
     fn sync_stage_finished(
         &self,
-        integrate: Result<Option<task::ProcessSpec>, String>,
+        next: Result<Next, String>,
         lease: Option<Arc<()>>,
         action: Action,
         ended: Ended,
         cx: &mut CommandContext<'_>,
     ) {
         let mut outcome = ended.outcome;
-        match integrate {
-            Ok(Some(spec)) if !self.sync.cancelled.get() => {
+        match next {
+            Ok(Next::Nothing) => {}
+            Ok(_) if self.sync.cancelled.get() => outcome = TaskOutcome::Cancelled,
+            Ok(Next::Run(spec)) => {
                 self.launch_sync(spec, None, lease, action, cx);
                 return;
             }
-            Ok(Some(_)) => outcome = TaskOutcome::Cancelled,
-            Ok(None) => {}
+            Ok(Next::Join(fork)) => {
+                drop(lease);
+                self.join(ended.root, *fork, cx);
+                return;
+            }
             Err(error) => {
                 drop(lease);
                 let message = format!("{} failed: {error}", action.label);
@@ -920,8 +1156,12 @@ impl Git {
             self.end_review_of_file(&ended.root, cx.shell);
         }
         drop(lease);
+        let is_behind = |line: &TextLine| line.text.trim_end().ends_with(UNFETCHED);
         let (result, tone) = match outcome {
             TaskOutcome::Exited(0) => ("completed".into(), Tone::Info),
+            TaskOutcome::Exited(_) if self.sync.output.borrow().iter().any(is_behind) => {
+                return self.pull_first(ended.root, cx);
+            }
             TaskOutcome::Exited(_) if ended.conflicts > 0 => {
                 // The user goes on there.
                 cx.shell.show_view(ViewId::literal(VIEW));
@@ -934,6 +1174,26 @@ impl Git {
             TaskOutcome::Signalled(signal) => (format!("failed (signal {signal})"), Tone::Error),
         };
         self.finish_sync(format!("{} {result}", action.label), tone, cx);
+    }
+
+    /// Offers a pull after a push that would have lost commits of someone else.
+    fn pull_first(&self, root: PathBuf, cx: &mut CommandContext<'_>) {
+        self.finish_sync("Git push refused".into(), Tone::Warning, cx);
+        let question = Question {
+            kind: "git-pull-first",
+            title: "Pull first?".into(),
+            detail: "The remote branch has commits that you do not have, so Git refused the \
+                     push. Pull gets them, and then you can push again."
+                .into(),
+            agree: "Pull",
+            enter: Answer::Agree,
+        };
+        let asked = cx.confirm_action(question, move |cx| {
+            Git::service(cx)?.start_sync(Operation::Pull, &root, None, cx)
+        });
+        if let Err(error) = asked {
+            cx.shell.set_status(error);
+        }
     }
 
     /// Only what failed brings the text of Git to the front. The status bar tells
@@ -1115,8 +1375,12 @@ impl ViewProvider for SyncView {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        super::tests::{await_git, changes_rows, platform, send},
+        *,
+    };
     use crate::git::repository::tests::{git, init};
+    use retrowork_platform::Platform;
     use std::fs;
 
     #[test]
@@ -1156,7 +1420,8 @@ mod tests {
             git_query(&root, ["rev-parse", "--verify", &interrupted.reference]).unwrap(),
             upstream
         );
-        assert!(interrupted.finish_fetch(&root, false).unwrap().is_none());
+        let next = interrupted.finish_fetch(&root, false);
+        assert!(matches!(next, Ok(Next::Nothing)));
         assert!(git_query(&root, ["rev-parse", "--verify", &interrupted.reference]).is_err());
         assert_eq!(git_query(&root, ["rev-parse", "HEAD"]).unwrap(), base);
 
@@ -1174,10 +1439,122 @@ mod tests {
         );
         assert_ne!(upstream, other);
 
-        let merge = source.finish_fetch(&root, true).unwrap().unwrap();
+        let Ok(Next::Run(merge)) = source.finish_fetch(&root, true) else {
+            panic!("the branch can move to the fetched commit");
+        };
         assert!(git_query(&root, ["rev-parse", "--verify", &source.reference]).is_err());
         run(&merge);
         assert_eq!(git_query(&root, ["rev-parse", "HEAD"]).unwrap(), upstream);
+    }
+
+    /// The buttons above the changed files.
+    fn waiting(platform: &Platform) -> Vec<String> {
+        let bar = changes_rows(platform).bar.unwrap_or_default();
+        let ready = bar.actions.into_iter().filter(|action| action.enabled);
+        ready.map(|action| action.label).collect()
+    }
+
+    /// Presses the button of `command` above the changed files once it is `label`.
+    fn press(platform: &mut Platform, command: &str, label: &str) {
+        await_git(platform, |platform| {
+            waiting(platform).iter().any(|waiting| waiting == label)
+        });
+        let (action, text) = (command.to_owned(), String::new());
+        send(platform, ViewEvent::InputAction { action, text }).unwrap();
+        platform.flush_requests().unwrap();
+    }
+
+    /// Waits for a question, answers it, and returns what it said.
+    fn answer(platform: &mut Platform, agreed: bool) -> String {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let question = loop {
+            if let Some(question) = platform.shell_mut().take_confirmation() {
+                break question;
+            }
+            assert!(Instant::now() < deadline, "{}", platform.shell().status());
+            platform.wait(Duration::from_millis(50));
+            platform.pump();
+        };
+        platform.answer_confirmation(&question, agreed);
+        question.question().detail.clone()
+    }
+
+    /// Waits until there is nothing to push and nothing to pull.
+    fn await_even(platform: &mut Platform) {
+        await_git(platform, |platform| changes_rows(platform).bar.is_none());
+    }
+
+    #[test]
+    fn commits_that_wait_are_pushed_and_pulled_without_losing_any() {
+        let directory = tempfile::tempdir().unwrap();
+        let folder = directory.path().canonicalize().unwrap();
+        let [hub, root, other] = ["hub", "root", "other"].map(|name| folder.join(name));
+        fs::create_dir(&hub).unwrap();
+        git(&hub, &["init", "-q", "--bare", "-b", "main"]);
+        let clone = |to: &Path| {
+            git(
+                &folder,
+                &["clone", "-q", hub.to_str().unwrap(), to.to_str().unwrap()],
+            );
+            for (key, value) in [("user.name", "T"), ("user.email", "t@example.com")] {
+                git(to, &["config", key, value]);
+            }
+            git(to, &["config", "commit.gpgsign", "false"]);
+        };
+        let commit = |root: &Path, name: &str| {
+            fs::write(root.join(name), name).unwrap();
+            git(root, &["add", name]);
+            let author = format!("--author=T <{}>", root.display());
+            git(root, &["commit", "-q", "-m", name, &author]);
+        };
+        let tip = |root: &Path, name: &str| git_query(root, ["rev-parse", name]).unwrap();
+        let pushed = || fs::read(hub.join("refs/heads/topic")).unwrap();
+        clone(&root);
+        // Opening a folder as a project gives it a configuration.
+        fs::write(root.join(".git/info/exclude"), ".retrowork\n").unwrap();
+        commit(&root, "base");
+        git(&root, &["push", "-q", "-u", "origin", "HEAD:main"]);
+        git(&root, &["switch", "-q", "-c", "topic"]);
+        commit(&root, "one");
+
+        let mut platform = platform();
+        let open = CommandId::literal(crate::COMMAND_OPEN);
+        let project = serde_json::json!({ "directory": root });
+        platform.execute(&open, Some(&project)).unwrap();
+        // The new branch gets one with the same name there.
+        press(&mut platform, PUSH, "Push 1 Commit");
+        await_even(&mut platform);
+        assert_eq!(pushed(), tip(&root, "topic"));
+
+        // The amended commit takes the place of the one before.
+        git(&root, &["commit", "-q", "--amend", "-m", "One"]);
+        press(&mut platform, PUSH, "Push 1 Commit…");
+        assert!(answer(&mut platform, true).ends_with("Nothing is lost."));
+        await_even(&mut platform);
+        assert_eq!(pushed(), tip(&root, "topic"));
+
+        // Someone else pushes to the branch as well.
+        clone(&other);
+        git(&other, &["switch", "-q", "topic"]);
+        commit(&other, "two");
+        git(&other, &["push", "-q"]);
+        commit(&root, "three");
+        press(&mut platform, PUSH, "Push 1 Commit");
+        assert!(answer(&mut platform, true).contains("Git refused the push"));
+        assert!(answer(&mut platform, false).contains("1 commit of your own"));
+        press(&mut platform, PUSH, "Push 1 Commit…");
+        let lost = answer(&mut platform, false);
+        assert!(
+            lost.starts_with("Push removes 1 commit from origin/topic"),
+            "{lost}"
+        );
+        assert!(lost.contains(" two\n"), "{lost}");
+        press(&mut platform, PULL, "Pull 1 Commit");
+        assert!(answer(&mut platform, true).contains("1 commit of your own"));
+        press(&mut platform, PUSH, "Push 1 Commit");
+        assert_eq!(tip(&root, "topic~1"), tip(&other, "topic"));
+        await_even(&mut platform);
+        assert_eq!(pushed(), tip(&root, "topic"));
     }
 
     #[test]
