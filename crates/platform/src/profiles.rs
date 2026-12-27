@@ -59,7 +59,8 @@ pub struct ProfileSpec {
     /// The profile comes into use when this command becomes possible, and the
     /// one before returns when it no longer is.
     pub during: Option<CommandId>,
-    /// The views that keep their tab in the profile that returns.
+    /// The views that keep their tab in the profile that returns. One that is in
+    /// front then stays there.
     pub kept: Vec<ViewId>,
 }
 
@@ -102,7 +103,8 @@ impl ProfileSpec {
         self
     }
 
-    /// Leaves the tab of `view` in the profile that returns.
+    /// Leaves the tab of `view` in the profile that returns, in front if it is
+    /// there then.
     pub fn keep(mut self, view: ViewId) -> Self {
         self.kept.push(view);
         self
@@ -361,10 +363,14 @@ impl Shell {
                 .map_or_else(Vec::new, |spec| spec.kept.clone());
             let kept: Vec<_> = (kept.into_iter())
                 .filter(|view| self.has_view_tab(view))
+                .map(|view| (self.is_view_shown(view.as_str()), view))
                 .collect();
             self.use_profile(&before, |_| Arrangement::default());
-            for view in kept {
-                self.open_view_tab(&view);
+            for (is_shown, view) in kept {
+                match self.dock_of(&view).filter(|_| is_shown) {
+                    Some(dock) => self.set_active_view(dock, view),
+                    None => self.open_view_tab(&view),
+                }
             }
         }
     }

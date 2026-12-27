@@ -144,7 +144,8 @@ fn a_profile_comes_with_its_work_and_gives_way_when_that_ends() {
     assert_eq!(seen(&platform), "job: [output] | values [console] | job");
     going_on.set(false);
     platform.caret_rested();
-    assert_eq!(seen(&platform), "editing: [output] console |  | ");
+    // What was in front when the work ended still is.
+    assert_eq!(seen(&platform), "editing: output [console] |  | ");
 
     // A profile that the user chose meanwhile stays.
     going_on.set(true);
