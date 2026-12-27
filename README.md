@@ -823,7 +823,8 @@ What a build, a run, a test or a check found is underlined in the editor too,
 and moves with its text as you type, so the next problem is still found after
 the lines above it changed. Once you edit the text of a problem its underline
 goes, and the list shows it muted until the next build or check, or until an
-undo brings its text back.
+undo brings its text back. A problem of more than three lines, such as one about
+a whole file, is underlined only in its first line.
 
 ### Check, lint, clean and document Cargo projects
 

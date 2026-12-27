@@ -60,6 +60,8 @@ const CARET_REST: Duration = Duration::from_millis(100);
 /// The largest text that is compared with the one it takes the place of. With more
 /// lines this would delay a frame.
 const MOST_COMPARED: usize = 4 << 20;
+/// The most lines of a problem that is underlined as a whole.
+const UNDERLINED_LINES: usize = 3;
 
 /// Where a view of a document is: in an editor group, as the front tab or as
 /// one of the files of the review in front.
@@ -1201,10 +1203,11 @@ impl SourceEditor {
     }
 }
 
-/// The bytes of `text` to underline for `diagnostic`. A place without an
-/// extent, such as where a sign is missing, takes the character at it, or the
-/// one before it at the end of a line. Lines past the end of the text stand for
-/// its last line.
+/// The bytes of `text` to underline for `diagnostic`. Of a long one, such as about a
+/// whole file, only the first line is underlined, so that the text stays readable. A
+/// place without an extent, such as where a sign is missing, takes the character at
+/// it, or the one before it at the end of a line. Lines past the end of the text
+/// stand for its last line.
 fn underlined(text: &Rope, diagnostic: &Diagnostic) -> Range<usize> {
     let last = text.lines_len().saturating_sub(1) as u32;
     let offset = |point| {
@@ -1212,7 +1215,11 @@ fn underlined(text: &Rope, diagnostic: &Diagnostic) -> Range<usize> {
         position.line = position.line.min(last);
         text.position_to_offset(&position)
     };
-    let (start, end) = (offset(diagnostic.start), offset(diagnostic.end));
+    let (start, mut end) = (offset(diagnostic.start), offset(diagnostic.end));
+    let first = text.offset_to_point(start).row;
+    if text.offset_to_point(end).row >= first + UNDERLINED_LINES {
+        end = text.line_end_offset(first);
+    }
     if start < end {
         return start..end;
     }
@@ -1342,6 +1349,21 @@ mod tests {
     /// leaves a background parse pending.
     fn large_source() -> Arc<str> {
         Arc::from("fn item() -> &'static str { \"é\" }\n".repeat(10_000))
+    }
+
+    #[test]
+    fn a_long_problem_is_underlined_in_its_first_line() {
+        let text = Rope::from_str("fn one() {\n    two();\n    three();\n}\n");
+        let problem = |last: usize| Diagnostic {
+            start: TextPoint::new(1, 4),
+            end: TextPoint::new(last, 2),
+            severity: Severity::Note,
+            message: String::new(),
+            source: String::new(),
+            details: Default::default(),
+        };
+        let shown = [3, 4].map(|last| text.slice(underlined(&text, &problem(last))).to_string());
+        assert_eq!(shown, ["one() {\n    two();\n ", "one() {"]);
     }
 
     /// Only a bracket right before or after the cursor counts, also next to
