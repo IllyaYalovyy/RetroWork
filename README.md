@@ -885,7 +885,8 @@ Watches evaluate in the selected frame at each stop and are kept for the next
 session and the next start. They never call a function of the program.
 **Debug Console** shows what the program writes, until the next session starts,
 and evaluates expressions in that frame. An assignment such as `counts[0] = 5`
-changes the value in the program.
+changes the value in the program. When a program ends without a stop, the console
+names the breakpoints for which it has no code.
 
 **Edit > Find in Projects** (`Ctrl+Shift+F`) shows the **Search** pane with the
 keyboard in its text field. A text that is selected in the editor is already in

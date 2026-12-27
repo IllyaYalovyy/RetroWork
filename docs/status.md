@@ -272,7 +272,9 @@ to closed files, but the marks of such a file are right when it is opened.
   compare with texts and variants and ask for a length, reevaluate per frame at
   each stop and are saved with the session of the IDE. The bounded Debug Console
   shows program output, evaluates expressions in the selected frame and changes
-  values by assignments.
+  values by assignments, which the other panes show at once. It stays in front
+  when the session ends, and names the breakpoints without code when the program
+  never stopped.
 - With GDB, a line stops the program once each time the program comes to it, also
   when it has several places where a breakpoint stops. Steps stay out of the standard library, enter
   closures that it calls, and return from it to the project.

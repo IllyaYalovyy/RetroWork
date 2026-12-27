@@ -26,6 +26,8 @@ use super::{
 };
 
 const MAX_FRAMES: usize = 256;
+/// The most breakpoints that the end of a program names.
+const MOST_NAMED: usize = 8;
 /// The function that every panic calls, after its message is written, as older
 /// and newer compilers name it.
 const PANIC: [&str; 2] = ["rust_panic", "__rustc::rust_panic"];
@@ -142,6 +144,8 @@ pub(super) struct Session {
     pub(super) console: Console,
     started: bool,
     acknowledged: bool,
+    /// Whether the program has stopped anywhere.
+    stopped: bool,
     pub(super) last_output: Option<String>,
 }
 
@@ -199,6 +203,7 @@ impl Session {
             console: Console::default(),
             started: false,
             acknowledged: false,
+            stopped: false,
             last_output: None,
         };
         session.request(
@@ -460,12 +465,16 @@ impl Session {
     ) -> Result<Effect, String> {
         match event {
             Event::Exited(event) => {
+                self.explain_no_stop();
                 return Ok(Effect::Finished(format!(
                     "Debug program exited with status {}",
                     event.exit_code
                 )));
             }
-            Event::Terminated(_) => return Ok(Effect::Finished("Debug program terminated".into())),
+            Event::Terminated(_) => {
+                self.explain_no_stop();
+                return Ok(Effect::Finished("Debug program terminated".into()));
+            }
             _ if self.phase == Phase::Stopping => return Ok(Effect::None),
             Event::Initialized if self.initialized && !self.ready => {
                 self.ready = true;
@@ -513,6 +522,7 @@ impl Session {
                     .retain(|_, pending| !matches!(pending, Pending::Control(_)));
                 self.keep();
                 self.phase = Phase::Stopped;
+                self.stopped = true;
                 self.cursor = None;
                 let stepped = matches!(event.reason, StoppedEventReason::Step);
                 if !stepped {
@@ -1063,9 +1073,40 @@ impl Session {
         if let Some((_, reason)) = missing.iter().find(|(is_missing, _)| *is_missing) {
             return Some((*reason).into());
         }
-        let answer = self.verified.get(&(file.to_owned(), line))?;
-        let reason = answer.message.as_ref().filter(|_| !answer.verified)?;
-        Some(format!("The debugger cannot use it: {}", bounded(reason)))
+        let answer = (self.verified.get(&(file.to_owned(), line)))
+            .filter(|answer| !answer.verified && self.phase != Phase::Starting)?;
+        Some(match &answer.message {
+            Some(reason) => format!("The debugger cannot use it: {}", bounded(reason)),
+            None => "The debugger has found no code of the program in this line.".into(),
+        })
+    }
+
+    /// Says which breakpoints the program has no code for when it has ended
+    /// without a stop, as the marks in the editor tell that only while it runs.
+    fn explain_no_stop(&mut self) {
+        if self.stopped || self.phase == Phase::Stopping {
+            return;
+        }
+        let mut places: Vec<_> = (self.verified.iter())
+            .filter(|(_, answer)| !answer.verified)
+            .map(|((file, line), _)| {
+                let file = file.strip_prefix(&self.root).unwrap_or(file);
+                format!("{}:{line}", file.display())
+            })
+            .collect();
+        if places.is_empty() {
+            return;
+        }
+        let more = places.len().saturating_sub(MOST_NAMED);
+        places.truncate(MOST_NAMED);
+        let mut text = format!(
+            "The program did not stop. It has no code for the breakpoints at {}",
+            places.join(", ")
+        );
+        if more > 0 {
+            text.push_str(&format!(" and {more} more"));
+        }
+        self.console.add_line(&text, Tone::Warning);
     }
 
     pub(super) fn permits(&self, control: Control) -> bool {

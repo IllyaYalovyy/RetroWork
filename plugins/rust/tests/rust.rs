@@ -5150,6 +5150,31 @@ fn gdb_breakpoints_check_conditions_count_and_write_messages() {
         .unwrap();
     debug_command(&mut platform, "rust.debug.continue");
     debug_status(&mut platform, "debug.ended", "exited with status 0", mark);
+
+    // A program that never stops names the breakpoints that it has no code for.
+    let other = root.join("src/other.rs");
+    fs::write(&other, "fn unused() {}\n").unwrap();
+    debug_command(&mut platform, "rust.debug.remove-breakpoints");
+    let other = open(&mut platform, &other);
+    for (document, rules) in [(id, &[("message", "{sum:?}")][..]), (other, &[])] {
+        let line = if document == id { 5 } else { 1 };
+        set_breakpoint(&mut platform, document, line, rules);
+    }
+    let mark = platform.shell().trace().last_seq();
+    debug_command(&mut platform, "rust.debug");
+    debug_status(&mut platform, "debug.ended", "exited with status 0", mark);
+    let ViewContent::InputText(console, _) = view(&platform, "rust.debug.console") else {
+        panic!("the console has text");
+    };
+    let written: Vec<_> = (console.lines.iter())
+        .filter(|line| line.tone != Tone::Normal)
+        .map(|line| &*line.text)
+        .collect();
+    let missing = "The program did not stop. It has no code for the breakpoints at src/other.rs:1";
+    assert_eq!(
+        written,
+        ["Some(0)", "Some(1)", "Some(3)", "Some(6)", missing]
+    );
 }
 
 #[test]
