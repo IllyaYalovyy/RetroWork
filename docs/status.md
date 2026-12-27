@@ -338,8 +338,8 @@ to closed files, but the marks of such a file are right when it is opened.
   whose folder or configuration is gone. `--no-restore` starts with an empty
   window and keeps the recent projects. See [Session restore](#session-restore).
 - While no document is open, its place lists what to begin with, with the
-  shortcuts: Find File, Find in Projects, Review Changes, Open Folder, New
-  Project, the command palette, the settings and the recent projects that are
+  shortcuts: Find File, Find in Projects, Go to Symbol, Review Changes, Open Folder,
+  New Project, the command palette, the settings and the recent projects that are
   not open.
 - Save As replaces an existing file after **Replace _name_?** is answered with
   its button; Cancel, Escape and Enter keep both files. Targets that cannot be
@@ -732,7 +732,8 @@ to closed files, but the marks of such a file are right when it is opened.
   offers Definition, Declaration, Type Definition, Implementations, Call Hierarchy, References,
   and Document Symbols. Call Hierarchy lists direct incoming and outgoing
   calls. Ctrl+T opens a list over the window that finds functions, types
-  and other items of the workspace by a part of their name. Go and Code
+  and other items of the workspace by a part of their name, also before a file is
+  open. Go and Code
   actions use the server's advertised capabilities and give a disabled
   reason in menus and the palette. References and calls are listed as lines of
   code that follow later edits. A successful save in a Cargo workspace with
@@ -1549,10 +1550,10 @@ the pointer.
 ### Rust declarations, types, implementations, calls and workspace symbols
 
 Cursor navigation uses the active source's server and the existing Editor
-jumps and References view. The workspace search asks the originating
-server as the query changes, clears prior matches immediately and lists up
-to 1000 file locations. It requires a nonblank query and a source file
-served by the workspace to start. Call hierarchy lists direct peers for up
+jumps and References view. The workspace search asks the server of the source in
+front or of the active project as the query changes, and lists up to 1000 file
+locations. It needs no open file: it starts the server of the project, and asks
+again once that has read the project. Call hierarchy lists direct peers for up
 to eight prepared items, with at most 500 rows in each direction. Command
 availability reflects the current server's initialization response.
 

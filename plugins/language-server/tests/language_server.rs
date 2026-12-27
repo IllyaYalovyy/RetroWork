@@ -6616,9 +6616,94 @@ impl Module for FakeProjectHealth {
     }
 }
 
+/// A platform with projects whose sources the fake of `adapter` analyses.
+fn platform_with_projects(adapter: FakeAdapter) -> Platform {
+    Platform::builder()
+        .module(EditorModule)
+        .module(retrowork_projects::ProjectsModule::default())
+        .module(LanguageServerModule)
+        .module(adapter)
+        .module(FakeProjectHealth)
+        .build()
+}
+
+fn open_project(platform: &mut Platform, project: &Project) {
+    let projects = platform
+        .services()
+        .get::<retrowork_projects::ProjectWorkspace>()
+        .unwrap();
+    platform
+        .execute(
+            &CommandId::literal(retrowork_projects::COMMAND_OPEN),
+            Some(&json!({ "directory": project.root() })),
+        )
+        .unwrap();
+    settle(platform, "the project opens", |_| {
+        projects.project().is_some_and(|p| p.root == project.root())
+    });
+}
+
+/// The list starts the server of the project. It shows what that finds while it reads the
+/// project, and asks once more afterwards.
+#[test]
+fn symbols_of_a_project_are_found_without_an_open_file() {
+    let project = Project::new();
+    fs::write(project.file("main.fake"), "greet").unwrap();
+    let found = |names: &[&str]| {
+        let place = json!({ "uri": project.uri("main.fake"), "range": range(0, 1) });
+        let symbol = |name| json!({ "name": name, "kind": 12, "location": place });
+        json!({ "workspace/symbol": names.iter().map(symbol).collect::<Vec<_>>() })
+    };
+    let mut flags = answering(&project, &found(&[]));
+    flags.extend(["--progress-until".into(), "loaded".into()]);
+    let flags: Vec<_> = flags.iter().map(String::as_str).collect();
+    let mut adapter = project.adapter(FAKE, &flags, Duration::from_secs(20));
+    adapter.workspace_root = Some(fake_workspace_root);
+    let mut platform = platform_with_projects(adapter);
+    let command = CommandId::literal(COMMAND_WORKSPACE_SYMBOLS);
+    assert_eq!(
+        platform.command_disabled_reason(&command, None).as_deref(),
+        Some("No open project or file has a language server")
+    );
+    open_project(&mut platform, &project);
+    assert!(servers(&platform).servers().is_empty());
+
+    execute(&mut platform, COMMAND_WORKSPACE_SYMBOLS);
+    symbol_event(&mut platform, ViewEvent::FilterChanged("gr".into()));
+    // Enter waits for the first result.
+    symbol_event(&mut platform, ViewEvent::InputSubmitted("gr".into()));
+    settle_log(&mut platform, &project, "the server is asked", |log| {
+        log.iter()
+            .any(|message| message["method"] == "workspace/symbol")
+    });
+    settle(&mut platform, "the answer says nothing yet", |platform| {
+        symbol_list(platform).empty_hint == "fake is still reading the project"
+    });
+    assert!(symbol_list(&platform).busy);
+
+    // The fake tells that it is done once it gets the next request.
+    answering(&project, &found(&["greet"]));
+    fs::write(project.file("loaded"), "").unwrap();
+    symbol_event(&mut platform, ViewEvent::FilterChanged("gre".into()));
+    settle(&mut platform, "the whole project is searched", |platform| {
+        symbol_list(platform).summary == "1 symbol matching `gre`"
+    });
+    assert_eq!(project.received_of("workspace/symbol").len(), 3);
+    assert!(platform.shell().documents().is_empty());
+
+    symbol_event(&mut platform, ViewEvent::InputSubmitted("gre".into()));
+    settle(&mut platform, "the symbol is shown", |platform| {
+        let shown = platform.shell().active_document();
+        shown.is_some_and(|document| {
+            document.resource == project.file("main.fake").display().to_string()
+                && revealed(platform, document.id) == Some(TextPoint::new(1, 2))
+        })
+    });
+}
+
 #[test]
 fn other_project_progress_is_visible_while_the_selected_lookup_has_failed() {
-    use retrowork_projects::{COMMAND_OPEN, ProjectWorkspace, VIEW_HEALTH, config::ProjectConfig};
+    use retrowork_projects::{ProjectWorkspace, VIEW_HEALTH, config::ProjectConfig};
 
     let indexing = Project::new();
     let broken = Project::new();
@@ -6645,24 +6730,8 @@ fn other_project_progress_is_visible_while_the_selected_lookup_has_failed() {
         }
         fake_workspace_root(folder, command, cancellation)
     });
-    let mut platform = Platform::builder()
-        .module(EditorModule)
-        .module(retrowork_projects::ProjectsModule::default())
-        .module(LanguageServerModule)
-        .module(adapter)
-        .module(FakeProjectHealth)
-        .build();
+    let mut platform = platform_with_projects(adapter);
     let projects = platform.services().get::<ProjectWorkspace>().unwrap();
-    let open_project = |p: &mut Platform, project: &Project| {
-        p.execute(
-            &CommandId::literal(COMMAND_OPEN),
-            Some(&json!({ "directory": project.root() })),
-        )
-        .unwrap();
-        settle(p, "the project opens", |_| {
-            projects.project().is_some_and(|p| p.root == project.root())
-        });
-    };
     let status = |p: &Platform, expected| {
         p.contributions()
             .status_items(p.shell())

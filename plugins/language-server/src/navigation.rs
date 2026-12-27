@@ -7,7 +7,7 @@
 //! was asked, or else the file. From then on the list follows the edits (see
 //! [`retrowork_editor::found`]), so every result leads to its line.
 
-mod symbol_search;
+pub(crate) mod symbol_search;
 
 use std::{
     cell::{Cell, RefCell},
@@ -19,20 +19,19 @@ use std::{
 use lsp_types::{
     CallHierarchyIncomingCall, CallHierarchyIncomingCallsParams, CallHierarchyItem,
     CallHierarchyOutgoingCall, CallHierarchyOutgoingCallsParams, CallHierarchyPrepareParams,
-    GotoDefinitionParams, GotoDefinitionResponse, Location, OneOf, Position, Range,
-    ReferenceContext, ReferenceParams, TextDocumentIdentifier, TextDocumentPositionParams, Uri,
-    WorkspaceSymbolParams, WorkspaceSymbolResponse,
+    GotoDefinitionParams, GotoDefinitionResponse, Location, Position, Range, ReferenceContext,
+    ReferenceParams, TextDocumentIdentifier, TextDocumentPositionParams, Uri,
     request::{
         CallHierarchyIncomingCalls, CallHierarchyOutgoingCalls, CallHierarchyPrepare,
         GotoDeclaration, GotoDefinition, GotoImplementation, GotoTypeDefinition, References,
-        Request as _, WorkspaceSymbolRequest,
+        Request as _,
     },
 };
 use retrowork_editor::found::{FoundFile, FoundLine, FoundList, FoundLists, SeenText};
 use retrowork_platform::{
     BarModel, CodeMark, CommandContext, CommandError, DocumentId, DocumentObserver as _,
-    FocusTarget, Followed, NameKind, RowKind, Shell, TextPoint, Tone, TreeModel, ViewContent,
-    ViewEvent, ViewId, ViewProvider, document_session::DocumentSession,
+    FocusTarget, Followed, RowKind, Shell, TextPoint, Tone, TreeModel, ViewContent, ViewEvent,
+    ViewId, ViewProvider, document_session::DocumentSession,
 };
 use ropey::{LineType, Rope};
 use serde_json::Value;
@@ -40,14 +39,12 @@ use serde_json::Value;
 use crate::{
     LanguageServers, RequestError, RequestHandle, VIEW_LOCATIONS,
     files::{FileWorker, Looked},
-    outline::name_kind,
     servers::{file_name, path_of},
     symbols,
     text::{self, Encoding},
 };
 
 use symbol_search::SymbolSearch;
-pub(crate) use symbol_search::SymbolsView;
 
 /// Results listed at most; a server that answers with more has the rest
 /// ignored.
@@ -61,7 +58,6 @@ pub(crate) enum Query {
     TypeDefinition,
     Implementations,
     CallHierarchy,
-    WorkspaceSymbols,
     References,
     Symbols,
 }
@@ -74,13 +70,12 @@ impl Query {
             Self::TypeDefinition => GotoTypeDefinition::METHOD,
             Self::Implementations => GotoImplementation::METHOD,
             Self::CallHierarchy => CallHierarchyPrepare::METHOD,
-            Self::WorkspaceSymbols => WorkspaceSymbolRequest::METHOD,
             Self::References => References::METHOD,
             Self::Symbols => symbols::METHOD,
         }
     }
 
-    fn params(self, document: TextDocumentIdentifier, position: Position, subject: &str) -> Value {
+    fn params(self, document: TextDocumentIdentifier, position: Position) -> Value {
         let at = TextDocumentPositionParams {
             text_document: document.clone(),
             position,
@@ -96,10 +91,6 @@ impl Query {
             Self::CallHierarchy => serde_json::to_value(CallHierarchyPrepareParams {
                 text_document_position_params: at,
                 work_done_progress_params: Default::default(),
-            }),
-            Self::WorkspaceSymbols => serde_json::to_value(WorkspaceSymbolParams {
-                query: subject.to_owned(),
-                ..Default::default()
             }),
             Self::References => serde_json::to_value(ReferenceParams {
                 text_document_position: at,
@@ -122,7 +113,6 @@ impl Query {
             Self::TypeDefinition => "Go to Type Definition",
             Self::Implementations => "Go to Implementations",
             Self::CallHierarchy => "Show Call Hierarchy",
-            Self::WorkspaceSymbols => "Go to Symbol",
             Self::References => "Find References",
             Self::Symbols => "Document Symbols",
         }
@@ -136,7 +126,6 @@ impl Query {
             Self::TypeDefinition => ("type definition", "type definitions", "of"),
             Self::Implementations => ("implementation", "implementations", "of"),
             Self::CallHierarchy => ("call", "calls", "to or from"),
-            Self::WorkspaceSymbols => ("symbol", "symbols", "matching"),
             Self::References => ("reference", "references", "to"),
             Self::Symbols => ("symbol", "symbols", "in"),
         };
@@ -152,6 +141,13 @@ impl Query {
             MAX_RESULTS => format!("The first {count} {many}{about}"),
             count => format!("{count} {many}{about}"),
         }
+    }
+
+    /// Tells why there is no result.
+    fn report(self, error: &str, cx: &mut CommandContext<'_>) {
+        let message = format!("{}: {error}", self.title());
+        cx.shell.output().append(&message, Tone::Warning);
+        cx.shell.set_status(message);
     }
 }
 
@@ -192,10 +188,7 @@ impl Navigation {
 
     /// Why this search cannot run now, for command availability.
     pub(crate) fn available(&self, shell: &Shell, query: Query) -> Result<(), String> {
-        match query {
-            Query::WorkspaceSymbols => self.can_find_symbols(shell),
-            _ => available(&self.servers, shell, query.method()),
-        }
+        available(&self.servers, shell, query.method())
     }
 
     /// Whether this search could work in the active document once its server is ready.
@@ -214,16 +207,12 @@ impl Navigation {
         serial
     }
 
-    /// Starts a search from the cursor or a supplied definition position. The
-    /// search for symbols opens its list.
+    /// Starts a search from the cursor or a supplied definition position.
     pub(crate) fn search(
         self: &Rc<Self>,
         query: Query,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
-        if query == Query::WorkspaceSymbols {
-            return self.choose_symbol(cx);
-        }
         let (document, session) = active_session(cx.shell)?;
         let point = match cx.args.filter(|_| query == Query::Definition) {
             Some(args) => serde_json::from_value::<TextPoint>(args.clone())
@@ -253,12 +242,7 @@ impl Navigation {
         self.servers.documents_changed(cx.shell);
         let origin = session.path();
         let encoding = self.servers.encoding(document);
-        let position = if query == Query::WorkspaceSymbols {
-            Position::default()
-        } else {
-            text::position(&session.text(), point, encoding)
-        };
-        let params_subject = subject.clone();
+        let position = text::position(&session.text(), point, encoding);
         let status = format!("{}: asking about `{subject}`…", query.title());
         let root = self
             .servers
@@ -277,7 +261,7 @@ impl Navigation {
             root,
             encoding,
         };
-        let open = answer.open_documents(&self.servers, cx.shell);
+        let open = self.open_documents(answer.generation, cx.shell);
         let this = Rc::clone(self);
         let handle = self
             .servers
@@ -285,7 +269,7 @@ impl Navigation {
                 cx.shell,
                 document,
                 query.method(),
-                |identifier| query.params(identifier, position, &params_subject),
+                |identifier| query.params(identifier, position),
                 move |result, cx| {
                     if serial != this.serial.get() {
                         return;
@@ -300,10 +284,22 @@ impl Navigation {
             )
             .map_err(|error| CommandError::failed(error.to_string()))?;
         *self.pending.borrow_mut() = Some(handle);
-        if query != Query::WorkspaceSymbols {
-            cx.shell.set_status(status);
-        }
+        cx.shell.set_status(status);
         Ok(())
+    }
+
+    /// The texts of open documents that the process `generation` has, or that are the
+    /// ones of their files.
+    fn open_documents(&self, generation: Option<u64>, shell: &Shell) -> OpenDocuments {
+        let mut open = SeenText::of_open_documents(shell);
+        open.retain(|_, seen| {
+            let session = (shell.document(seen.document))
+                .and_then(|document| document.provider.analysis_session());
+            generation.is_some_and(|generation| {
+                (self.servers).has_text(generation, seen.document, seen.revision)
+            }) || session.is_some_and(|session| !session.status().dirty)
+        });
+        open
     }
 
     /// Reads the ordinary navigation replies and checks the files they name.
@@ -330,7 +326,7 @@ impl Navigation {
         let items = decode_reply(result, decode_list::<CallHierarchyItem>);
         match items {
             Ok(items) => self.next_calls(CallSearch::new(answer, open, items), cx),
-            Err(error) => self.report(answer.query, &error, cx),
+            Err(error) => answer.query.report(&error, cx),
         }
     }
 
@@ -339,7 +335,7 @@ impl Navigation {
     fn next_calls(self: &Rc<Self>, mut search: CallSearch, cx: &mut CommandContext<'_>) {
         let query = search.answer.query;
         if !search.answer.is_current(&self.servers, cx.shell) {
-            self.report(query, &RequestError::Outdated.to_string(), cx);
+            query.report(&RequestError::Outdated.to_string(), cx);
             return;
         }
         let Some((item, direction)) = search.remaining.pop_front() else {
@@ -364,31 +360,17 @@ impl Navigation {
                         search.extend(direction, places);
                         this.next_calls(search, cx);
                     }
-                    Err(error) => this.report(query, &error, cx),
+                    Err(error) => query.report(&error, cx),
                 }
             },
         );
         match request {
             Ok(handle) => *self.pending.borrow_mut() = Some(handle),
-            Err(error) => self.report(query, &error.to_string(), cx),
+            Err(error) => query.report(&error.to_string(), cx),
         }
     }
 
-    /// Reports an error. The list of symbols shows its own.
-    fn report(&self, query: Query, error: &str, cx: &mut CommandContext<'_>) {
-        if query == Query::WorkspaceSymbols {
-            if let Some(symbols) = self.symbols.borrow_mut().as_mut() {
-                symbols.fail(error.to_owned());
-            }
-            return;
-        }
-        let message = format!("{}: {error}", query.title());
-        cx.shell.output().append(&message, Tone::Warning);
-        cx.shell.set_status(message);
-    }
-
-    /// Has the worker read the lines of the results, and then shows them. The
-    /// list of symbols needs no lines.
+    /// Has the worker read the lines of the results, and then shows them.
     fn read_results(
         &self,
         answer: Answer,
@@ -396,23 +378,11 @@ impl Navigation {
         places: Result<Vec<Place>, String>,
         cx: &mut CommandContext<'_>,
     ) {
-        match places {
-            Err(error) => self.report(answer.query, &error, cx),
-            Ok(places) if answer.query == Query::WorkspaceSymbols => {
-                self.show_symbols(answer, open, places, cx);
-            }
-            Ok(places) => self.read_lines(answer, open, places, cx),
-        }
-    }
-
-    fn read_lines(
-        &self,
-        answer: Answer,
-        open: OpenDocuments,
-        places: Vec<Place>,
-        cx: &mut CommandContext<'_>,
-    ) {
         let query = answer.query;
+        let places = match places {
+            Ok(places) => places,
+            Err(error) => return query.report(&error, cx),
+        };
         let (encoding, inbox) = (answer.encoding, cx.services.inbox());
         let submitted = self.files.submit(
             by_file(places),
@@ -428,7 +398,7 @@ impl Navigation {
         );
         if let Err(error) = submitted {
             let error = format!("cannot read the files of the results: {error}");
-            self.report(query, &error, cx);
+            query.report(&error, cx);
         }
     }
 
@@ -440,16 +410,15 @@ impl Navigation {
             return;
         }
         let query = answer.query;
-        let is_symbol = query == Query::WorkspaceSymbols;
-        if !is_symbol && !answer.is_current(&self.servers, cx.shell) {
-            self.report(query, &RequestError::Outdated.to_string(), cx);
+        if !answer.is_current(&self.servers, cx.shell) {
+            query.report(&RequestError::Outdated.to_string(), cx);
             return;
         }
         let is_jump = matches!(
             query,
             Query::Definition | Query::Declaration | Query::TypeDefinition | Query::Implementations
         );
-        if (is_symbol || is_jump)
+        if is_jump
             && let [file] = files.as_slice()
             && file.lines.len() == 1
         {
@@ -745,22 +714,11 @@ struct Answer {
 /// It read every other file from the disk.
 type OpenDocuments = HashMap<PathBuf, SeenText>;
 
-/// What the server tells about a symbol of the workspace.
-#[derive(Clone, Debug)]
-struct FoundSymbol {
-    name: String,
-    kind: NameKind,
-    /// The module or type that has it, or nothing if the server does not say.
-    container: String,
-}
-
 /// A place as the server names it, with the path of its file URI.
 #[derive(Clone, Debug)]
 struct Place {
     path: PathBuf,
     range: Range,
-    /// Set in an answer of the symbol search.
-    symbol: Option<FoundSymbol>,
     /// The row above the files that belong together.
     group: &'static str,
     /// What to say behind its line.
@@ -772,15 +730,9 @@ impl Place {
         Self {
             path,
             range,
-            symbol: None,
             group: "",
             detail: None,
         }
-    }
-
-    /// The name of a result of the symbol search.
-    fn symbol_name(&self) -> &str {
-        self.symbol.as_ref().map_or("", |symbol| &symbol.name)
     }
 }
 
@@ -832,54 +784,9 @@ impl Answer {
                 .into_iter()
                 .map(|symbol| Place::new(symbol.path, symbol.selection))
                 .collect(),
-            Query::WorkspaceSymbols => {
-                let symbol = |name: String, kind, container: Option<String>, location: Location| {
-                    Some(Place {
-                        symbol: Some(FoundSymbol {
-                            name,
-                            kind: name_kind(kind),
-                            container: container.unwrap_or_default(),
-                        }),
-                        ..Place::new(path_of(&location.uri)?, location.range)
-                    })
-                };
-                let answer: Option<WorkspaceSymbolResponse> =
-                    serde_json::from_value(value).map_err(invalid)?;
-                match answer {
-                    None => Vec::new(),
-                    Some(WorkspaceSymbolResponse::Flat(symbols)) => (symbols.into_iter())
-                        .filter_map(|found| {
-                            symbol(found.name, found.kind, found.container_name, found.location)
-                        })
-                        .take(MAX_RESULTS)
-                        .collect(),
-                    Some(WorkspaceSymbolResponse::Nested(symbols)) => (symbols.into_iter())
-                        .filter_map(|found| {
-                            let OneOf::Left(location) = found.location else {
-                                return None;
-                            };
-                            symbol(found.name, found.kind, found.container_name, location)
-                        })
-                        .take(MAX_RESULTS)
-                        .collect(),
-                }
-            }
             Query::CallHierarchy => unreachable!("call hierarchy uses multiple replies"),
         };
         Ok(places)
-    }
-
-    /// The texts that the server has of open documents, or that are the ones of
-    /// their files.
-    fn open_documents(&self, servers: &LanguageServers, shell: &Shell) -> OpenDocuments {
-        let mut open = SeenText::of_open_documents(shell);
-        open.retain(|_, seen| {
-            let session = (shell.document(seen.document))
-                .and_then(|document| document.provider.analysis_session());
-            servers.has_text(self.document, seen.document, seen.revision)
-                || session.is_some_and(|session| !session.status().dirty)
-        });
-        open
     }
 }
 
@@ -1092,7 +999,7 @@ mod tests {
             };
             let reply = move |cx: &mut CommandContext<'_>| {
                 let navigation = cx.services.get::<Navigation>().unwrap();
-                let open = answer.open_documents(&navigation.servers, cx.shell);
+                let open = navigation.open_documents(answer.generation, cx.shell);
                 let loading = None;
                 let answered = crate::servers::Answered { value, loading };
                 navigation.answer(answer, open, Ok(answered), cx);

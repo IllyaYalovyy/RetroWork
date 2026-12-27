@@ -233,6 +233,30 @@ pub(crate) struct Answered {
 
 type Reply = Box<dyn FnOnce(Result<Answered, RequestError>, &mut CommandContext<'_>)>;
 type Finished = (Reply, Result<Answered, RequestError>);
+/// Closed files that a request needs open, with their exact texts, and the process that
+/// it is for.
+type Overlay = (u64, Vec<(PathBuf, ropey::Rope)>);
+
+/// Names a server: its adapter and the folder that it analyses.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ServerKey {
+    pub(crate) name: String,
+    root: PathBuf,
+}
+
+/// A server that can be asked. It differs from an earlier one if the server may give
+/// other answers now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Serving {
+    pub(crate) root: PathBuf,
+    pub(crate) encoding: Encoding,
+    /// The process.
+    pub(crate) generation: u64,
+    /// Whether it still reads the project, so that an answer may lack something.
+    pub(crate) is_loading: bool,
+    analysis_cycle: u64,
+    source_changes: u64,
+}
 
 /// A request that can be cancelled with [`LanguageServers::cancel`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -241,18 +265,25 @@ pub struct RequestHandle {
     id: i32,
 }
 
+/// What a server is asked.
+struct Question {
+    /// The document that it is about, with its path and its revision, unless it is about
+    /// the whole workspace.
+    document: Option<(DocumentId, PathBuf, u64)>,
+    method: String,
+    params: Value,
+    /// Whether the user does not wait for the answer.
+    background: bool,
+}
+
 enum Pending {
     Initialize,
     Request {
-        /// What the request is about: the document, its path and its revision.
-        document: (DocumentId, PathBuf, u64),
-        method: String,
-        params: Value,
+        question: Question,
         asked: Instant,
         /// How long the answer may take.
         limit: Duration,
         loading: bool,
-        background: bool,
         reply: Reply,
     },
 }
@@ -546,6 +577,82 @@ impl Server {
         result.is_ok()
     }
 
+    /// Sends the request `id` and keeps its `reply` until the answer comes. The files of
+    /// `overlay` are opened for it.
+    fn ask(
+        &mut self,
+        id: i32,
+        question: Question,
+        overlay: Option<Overlay>,
+        reply: Reply,
+        output: &OutputLog,
+    ) -> Result<RequestHandle, RequestError> {
+        let busy = RequestError::Busy(self.spec.name.clone());
+        if self.pending.len() >= MAX_PENDING_REQUESTS {
+            return Err(busy);
+        }
+        let Question { method, params, .. } = &question;
+        let request = lsp_server::Request::new(RequestId::from(id), method.clone(), params.clone());
+        let mut uris = Vec::new();
+        let outgoing = if let Some((generation, files)) = overlay {
+            if self.generation != generation {
+                return Err(RequestError::Outdated);
+            }
+            self.close_overlay();
+            if self.overlay.is_some() {
+                return Err(busy);
+            }
+            let mut messages = Vec::with_capacity(files.len() + 1);
+            for (path, text) in files {
+                let uri = file_uri(&path).ok_or(RequestError::NotServed)?;
+                uris.push(uri.clone());
+                messages.push(Outgoing::Open {
+                    uri,
+                    language: self.spec.language_id.clone(),
+                    version: crate::edits::OVERLAY_VERSION,
+                    text,
+                });
+            }
+            messages.push(Outgoing::Message(request.into()));
+            Outgoing::Batch(messages)
+        } else {
+            Outgoing::Message(request.into())
+        };
+        if !self.send(outgoing, output) {
+            return Err(busy);
+        }
+        if !uris.is_empty() {
+            self.overlay = Some((RequestId::from(id), uris));
+        }
+        let loading = self.progress.is_active() && method != DocumentDiagnosticRequest::METHOD;
+        let mut limit = if searches_project(method) {
+            SEARCH_TIMEOUT
+        } else if loading {
+            LOADING_REQUEST_TIMEOUT
+        } else {
+            REQUEST_TIMEOUT
+        };
+        if !self.answered.contains(method) {
+            limit = limit.max(self.spec.first_answer_timeout);
+        }
+        self.record(&format!("Sent {method} ({id})"));
+        self.pending.insert(
+            RequestId::from(id),
+            Pending::Request {
+                question,
+                asked: Instant::now(),
+                limit,
+                loading,
+                reply,
+            },
+        );
+        self.arm_deadline();
+        Ok(RequestHandle {
+            generation: self.generation,
+            id,
+        })
+    }
+
     fn record(&mut self, text: &str) {
         if self.trace.len() == MAX_TRACE_LINES {
             self.trace.pop_front();
@@ -573,13 +680,13 @@ impl Server {
         let now = Instant::now();
         for pending in self.pending.values_mut() {
             if let Pending::Request {
-                method,
+                question,
                 asked,
                 limit,
                 loading,
                 ..
             } = pending
-                && method != DocumentDiagnosticRequest::METHOD
+                && question.method != DocumentDiagnosticRequest::METHOD
                 && *asked + *limit > now
             {
                 *loading = true;
@@ -716,6 +823,27 @@ struct State {
 }
 
 impl State {
+    /// The server named by `key`, if it can be asked with `method` now.
+    fn ready(&self, key: &ServerKey, method: &str) -> Result<usize, RequestError> {
+        let found = self.servers.iter().position(|server| {
+            !server.retiring && server.spec.name == key.name && server.root == key.root
+        });
+        let Some(index) = found else {
+            // The one of an open project starts when it is wanted.
+            return Err(if self.open_projects.contains(&key.root) {
+                RequestError::Loading(key.name.clone())
+            } else {
+                RequestError::NotServed
+            });
+        };
+        let server = &self.servers[index];
+        if server.state != ServerState::Ready {
+            return Err(server.not_ready());
+        }
+        server.check_method(method)?;
+        Ok(index)
+    }
+
     /// Removes a reaped server and repairs links to the swapped row.
     fn remove_server(&mut self, index: usize) {
         self.servers.swap_remove(index);
@@ -1303,7 +1431,7 @@ impl LanguageServers {
         &self,
         shell: &Shell,
         target: (DocumentId, &str),
-        overlay: Option<(u64, Vec<(PathBuf, ropey::Rope)>)>,
+        overlay: Option<Overlay>,
         params: impl FnOnce(TextDocumentIdentifier) -> Value,
         reply: impl FnOnce(Result<Answered, RequestError>, &mut CommandContext<'_>) + 'static,
     ) -> Result<RequestHandle, RequestError> {
@@ -1314,7 +1442,7 @@ impl LanguageServers {
         &self,
         shell: &Shell,
         (document, method): (DocumentId, &str),
-        overlay: Option<(u64, Vec<(PathBuf, ropey::Rope)>)>,
+        overlay: Option<Overlay>,
         background: bool,
         params: impl FnOnce(TextDocumentIdentifier) -> Value,
         reply: impl FnOnce(Result<Answered, RequestError>, &mut CommandContext<'_>) + 'static,
@@ -1360,11 +1488,8 @@ impl LanguageServers {
             // The server only knows the text the document was opened with.
             return Err(RequestError::Outdated);
         }
-        // The text did not fit in the queue, or too many requests wait.
-        if tracked.generation != server.generation
-            || tracked.revision != revision
-            || server.pending.len() >= MAX_PENDING_REQUESTS
-        {
+        // The text did not fit in the queue.
+        if tracked.generation != server.generation || tracked.revision != revision {
             return Err(RequestError::Busy(server.spec.name.clone()));
         }
         if method == lsp_types::request::Completion::METHOD {
@@ -1384,73 +1509,88 @@ impl LanguageServers {
                 }
             }
         }
-        let path = tracked.path.clone();
-        let params = params(TextDocumentIdentifier { uri });
-        let request =
-            lsp_server::Request::new(RequestId::from(id), method.to_owned(), params.clone());
-        let mut uris = Vec::new();
-        let outgoing = if let Some((generation, files)) = overlay {
-            if server.generation != generation {
-                return Err(RequestError::Outdated);
-            }
-            server.close_overlay();
-            if server.overlay.is_some() {
-                return Err(RequestError::Busy(server.spec.name.clone()));
-            }
-            let mut messages = Vec::with_capacity(files.len() + 1);
-            for (path, text) in files {
-                let uri = file_uri(&path).ok_or(RequestError::NotServed)?;
-                uris.push(uri.clone());
-                messages.push(Outgoing::Open {
-                    uri,
-                    language: server.spec.language_id.clone(),
-                    version: crate::edits::OVERLAY_VERSION,
-                    text,
-                });
-            }
-            messages.push(Outgoing::Message(request.into()));
-            Outgoing::Batch(messages)
-        } else {
-            Outgoing::Message(request.into())
+        let question = Question {
+            document: Some((document, tracked.path.clone(), revision)),
+            method: method.to_owned(),
+            params: params(TextDocumentIdentifier { uri }),
+            background,
         };
-        if !server.send(outgoing, shell.output()) {
-            return Err(RequestError::Busy(server.spec.name.clone()));
-        }
-        if !uris.is_empty() {
-            server.overlay = Some((RequestId::from(id), uris));
-        }
-        let loading = server.progress.is_active() && method != DocumentDiagnosticRequest::METHOD;
-        let limit = if searches_project(method) {
-            SEARCH_TIMEOUT
-        } else if loading {
-            LOADING_REQUEST_TIMEOUT
-        } else {
-            REQUEST_TIMEOUT
-        };
-        let first = !server.answered.contains(method);
-        server.pending.insert(
-            RequestId::from(id),
-            Pending::Request {
-                document: (document, path, revision),
-                method: method.to_owned(),
-                params,
-                asked: Instant::now(),
-                limit: if first {
-                    limit.max(server.spec.first_answer_timeout)
-                } else {
-                    limit
-                },
-                loading,
-                background,
-                reply: Box::new(reply),
-            },
-        );
-        server.record(&format!("Sent {method} ({id})"));
-        server.arm_deadline();
-        Ok(RequestHandle {
-            generation: server.generation,
-            id,
+        server.ask(id, question, overlay, Box::new(reply), shell.output())
+    }
+
+    /// The server that analyses `document`, once its folder is known.
+    pub(crate) fn server_of(&self, document: DocumentId) -> Option<ServerKey> {
+        let state = self.state.borrow();
+        let server = state.servers.get(state.documents.get(&document)?.server?)?;
+        (!server.retiring).then(|| ServerKey {
+            name: server.spec.name.clone(),
+            root: server.root.clone(),
         })
+    }
+
+    /// The server for the code of the active project, if there is one. It need not run.
+    pub(crate) fn server_of_project(&self) -> Option<ServerKey> {
+        let (root, _) = self.projects().into_iter().next()?;
+        if !self.state.borrow().open_projects.contains(&root) {
+            return None;
+        }
+        // What lies beside the manifest belongs to the project. It need not be there.
+        let file = root.join("file");
+        let spec = (self.specs.values().into_iter())
+            .find(|spec| (spec.root)(&file).as_ref() == Some(&root))?;
+        Some(ServerKey {
+            name: spec.name.clone(),
+            root,
+        })
+    }
+
+    /// Starts the server named by `key`, which a file of an open project would start too.
+    pub(crate) fn start(&self, key: &ServerKey, shell: &Shell) {
+        let mut state = self.state.borrow_mut();
+        let spec = (self.specs.values().into_iter()).find(|spec| spec.name == key.name);
+        if let Some(spec) = spec
+            && !state.closed
+            && state.open_projects.contains(&key.root)
+        {
+            self.route(&mut state, spec, key.root.clone(), None, shell.output());
+        }
+    }
+
+    /// The server named by `key`, if it can be asked with `method` now.
+    /// [`RequestError::Loading`] also stands for one that has to be started.
+    pub(crate) fn serving(&self, key: &ServerKey, method: &str) -> Result<Serving, RequestError> {
+        let state = self.state.borrow();
+        let server = &state.servers[state.ready(key, method)?];
+        Ok(Serving {
+            root: server.root.clone(),
+            encoding: server.encoding,
+            generation: server.generation,
+            is_loading: server.indexing(),
+            analysis_cycle: server.analysis_cycle,
+            source_changes: server.source_changes,
+        })
+    }
+
+    /// Sends `method`, which is about the whole workspace, to the server named by `key`.
+    /// `reply` runs like that of [`Self::request`].
+    pub(crate) fn request_workspace(
+        &self,
+        shell: &Shell,
+        key: &ServerKey,
+        method: &str,
+        params: Value,
+        reply: impl FnOnce(Result<Answered, RequestError>, &mut CommandContext<'_>) + 'static,
+    ) -> Result<RequestHandle, RequestError> {
+        let mut state = self.state.borrow_mut();
+        let index = state.ready(key, method)?;
+        let id = next_request(&mut state);
+        let question = Question {
+            document: None,
+            method: method.to_owned(),
+            params,
+            background: false,
+        };
+        state.servers[index].ask(id, question, None, Box::new(reply), shell.output())
     }
 
     /// Why a request about `document` would be refused now. Busy servers
@@ -1549,21 +1689,12 @@ impl LanguageServers {
         );
     }
 
-    /// Whether the server of `origin` has the current text of `target`,
-    /// which is open with `revision`.
-    pub(crate) fn has_text(&self, origin: DocumentId, target: DocumentId, revision: u64) -> bool {
+    /// Whether the process `generation` has the current text of `document`, which is
+    /// open with `revision`.
+    pub(crate) fn has_text(&self, generation: u64, document: DocumentId, revision: u64) -> bool {
         let state = self.state.borrow();
-        let (Some(origin), Some(target)) =
-            (state.documents.get(&origin), state.documents.get(&target))
-        else {
-            return false;
-        };
-        let Some(server) = origin.server.and_then(|index| state.servers.get(index)) else {
-            return false;
-        };
-        target.server == origin.server
-            && target.generation == server.generation
-            && target.revision == revision
+        (state.documents.get(&document))
+            .is_some_and(|sent| sent.generation == generation && sent.revision == revision)
     }
 
     /// The open documents whose text the server of `origin` has, which an
@@ -2858,15 +2989,13 @@ fn answer(
             None
         }
         Pending::Request {
-            document,
-            method,
+            question,
             asked,
             loading,
-            background,
             reply,
             ..
         } => {
-            let result = if is_outdated(&document, shell) {
+            let result = if is_outdated(&question, shell) {
                 Err(RequestError::Outdated)
             } else {
                 response.response_result.map_err(|error| match error.code {
@@ -2877,6 +3006,9 @@ fn answer(
                     },
                 })
             };
+            let Question {
+                method, background, ..
+            } = question;
             if result.is_ok() {
                 server.answered.insert(method.clone());
             }
@@ -2903,9 +3035,11 @@ fn answer(
 
 /// Whether the text or the path of the document that a request is about is
 /// another one now. Save As keeps the revision, so the path is compared too.
-fn is_outdated((id, path, revision): &(DocumentId, PathBuf, u64), shell: &Shell) -> bool {
-    session_of(shell, *id)
-        .is_none_or(|session| session.revision() != *revision || session.path() != *path)
+fn is_outdated(question: &Question, shell: &Shell) -> bool {
+    (question.document.as_ref()).is_some_and(|(id, path, revision)| {
+        session_of(shell, *id)
+            .is_none_or(|session| session.revision() != *revision || session.path() != *path)
+    })
 }
 
 /// Sends a request once more if the server gave up on it because its own work
@@ -2922,12 +3056,8 @@ fn ask_again(
     let interrupted =
         (response.response_result.as_ref()).is_err_and(|error| error.code == INTERRUPTED);
     let again = match &pending {
-        Pending::Request {
-            document,
-            method,
-            params,
-            ..
-        } if interrupted && !is_outdated(document, shell) => {
+        Pending::Request { question, .. } if interrupted && !is_outdated(question, shell) => {
+            let Question { method, params, .. } = question;
             server.record(&format!("Sent {method} again ({})", response.id));
             lsp_server::Request::new(response.id.clone(), method.clone(), params.clone())
         }
@@ -2958,9 +3088,10 @@ fn request_deadline(server: &mut Server, shell: &mut Shell) -> Vec<Finished> {
     let mut replies = Vec::new();
     for id in expired {
         let Some(Pending::Request {
-            method,
+            question: Question {
+                method, background, ..
+            },
             limit,
-            background,
             reply,
             ..
         }) = server.pending.remove(&id)

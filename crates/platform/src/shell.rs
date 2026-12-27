@@ -1989,10 +1989,12 @@ impl Shell {
         self.active_views.get(&location)
     }
 
-    /// Whether `view` is in front in a dock that is shown.
+    /// Whether `view` is in front in a dock that is shown, or is the open dialog.
     pub fn is_view_shown(&self, view: &str) -> bool {
-        (self.active_views.iter())
-            .any(|(location, active)| active.as_str() == view && self.layout.is_visible(*location))
+        self.active_views.iter().any(|(&location, active)| {
+            active.as_str() == view
+                && (location == ViewLocation::Dialog || self.layout.is_visible(location))
+        })
     }
 
     /// Brings `view` to the front at `location`. Records `view.activated`

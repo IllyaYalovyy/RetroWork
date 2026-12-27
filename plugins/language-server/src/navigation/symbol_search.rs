@@ -1,30 +1,102 @@
 //! The list of Go to Symbol, which typing a part of a name narrows.
+//!
+//! The server of the active project answers, also when none of its files is open. It
+//! is started for that, and gets what was typed as soon as it is ready. While it reads
+//! the project it knows only a part of the symbols, so it is asked again afterwards.
 
-use std::{cmp::Reverse, collections::HashSet, path::PathBuf, rc::Rc};
+use std::{cmp::Reverse, collections::HashSet, iter, mem, path::Path, rc::Rc};
 
+use lsp_types::{
+    Location, OneOf, SymbolKind, WorkspaceSymbolParams, WorkspaceSymbolResponse,
+    request::{Request as _, WorkspaceSymbolRequest},
+};
 use nucleo::{
     Config, Matcher, Utf32Str,
     pattern::{Atom, AtomKind, CaseMatching, Normalization},
 };
+use retrowork_editor::{MENU_GO, found::FoundFile};
 use retrowork_platform::{
-    ChooserModel, ChooserRow, CommandContext, CommandError, DocumentId, RowKind, Shell, TextPoint,
-    ViewContent, ViewEvent, ViewId, ViewProvider, document_session::DocumentSession,
+    ActivationContext, ActivationError, ChooserModel, ChooserRow, CommandContext,
+    CommandDefinition, CommandError, CommandId, Document, DocumentObserver, MenuId, NameKind,
+    RowKind, Shell, ViewContent, ViewEvent, ViewId, ViewLocation, ViewProvider, core::MENU_START,
+    counted,
+};
+use serde_json::Value;
+
+use super::{
+    MAX_RESULTS, Navigation, OpenDocuments, Place, by_file, invalid, listed_from, read_file,
+};
+use crate::{
+    COMMAND_WORKSPACE_SYMBOLS, RequestError, VIEW_SYMBOLS,
+    outline::name_kind,
+    servers::{Answered, ServerKey, Serving, path_of},
 };
 
-use super::{Answer, Navigation, OpenDocuments, Place, Query, active_session, listed_from};
-use crate::{LanguageServers, VIEW_SYMBOLS};
+const TITLE: &str = "Go to Symbol";
+const METHOD: &str = WorkspaceSymbolRequest::METHOD;
 
-/// The list, with the source and the server that it was opened for.
+/// Contributes the list with its command.
+pub(crate) fn contribute(
+    cx: &mut ActivationContext<'_>,
+    navigation: &Rc<Navigation>,
+) -> Result<(), ActivationError> {
+    let view = Rc::new(SymbolsView(Rc::clone(navigation)));
+    cx.observe_documents(view.clone());
+    cx.view(
+        ViewId::literal(VIEW_SYMBOLS),
+        TITLE,
+        ViewLocation::Dialog,
+        0,
+        view,
+    )?;
+    let (opener, checker) = (Rc::clone(navigation), Rc::clone(navigation));
+    let command = CommandId::literal(COMMAND_WORKSPACE_SYMBOLS);
+    cx.register_command(
+        CommandDefinition::new(command.clone(), TITLE, move |cx| opener.choose_symbol(cx))
+            .available_when(move |shell, _, _| checker.symbol_server(shell).map(drop)),
+    )?;
+    for (menu, order) in [(MENU_GO, 101), (MENU_START, 1)] {
+        let menu = MenuId::literal(menu);
+        cx.menu_item(
+            menu,
+            "workspace-symbols",
+            TITLE,
+            command.clone(),
+            None,
+            order,
+        )?;
+    }
+    cx.key_binding("ctrl-t", command, None)
+}
+
+/// A symbol as the server names it.
+#[derive(Clone, Debug)]
+struct Symbol {
+    name: String,
+    kind: NameKind,
+    /// The module or type that has it, or nothing if the server does not say.
+    container: String,
+    place: Place,
+}
+
+/// The server that gave an answer, with the texts that it had of open documents.
+#[derive(Clone)]
+struct Source {
+    server: Serving,
+    open: OpenDocuments,
+}
+
+/// The list, with the server that it was opened for.
 pub(super) struct SymbolSearch {
-    document: DocumentId,
-    path: PathBuf,
-    generation: Option<u64>,
+    server: ServerKey,
     text: String,
-    /// What was found last, with its rows and what its places are about.
-    found: Vec<Place>,
+    /// The state in which the server was asked about this text last.
+    asked: Option<Serving>,
+    /// What was found last, with its rows.
+    found: Vec<Symbol>,
     rows: Rc<Vec<ChooserRow>>,
-    source: Option<(Answer, OpenDocuments)>,
-    /// Whether the answer for the typed name is still to come.
+    source: Option<Source>,
+    /// Whether the rows do not answer the text yet.
     busy: bool,
     /// Whether the first result opens when it comes.
     open_first: bool,
@@ -33,171 +105,287 @@ pub(super) struct SymbolSearch {
 }
 
 impl SymbolSearch {
-    /// Shows `reason` in place of the rows.
-    pub(super) fn fail(&mut self, reason: String) {
-        self.found.clear();
-        self.rows = Rc::default();
-        self.busy = false;
-        self.summary = reason;
-    }
-}
-
-/// The source whose server finds symbols: the one in front, or else another
-/// open one.
-fn asked_source(
-    servers: &LanguageServers,
-    shell: &Shell,
-) -> Result<(DocumentId, DocumentSession), String> {
-    let method = Query::WorkspaceSymbols.method();
-    let check = |document: DocumentId| {
-        servers
-            .check(document, method)
-            .map_err(|error| error.to_string())
-    };
-    let active = active_session(shell).map_err(|error| error.to_string());
-    let active = active.and_then(|(document, session)| {
-        check(document)?;
-        Ok((document, session))
-    });
-    active.or_else(|reason| {
-        (shell.documents().iter())
-            .find_map(|document| {
-                let session = document.provider.analysis_session()?;
-                check(document.id).ok()?;
-                Some((document.id, session))
-            })
-            .ok_or(reason)
-    })
-}
-
-impl Navigation {
-    pub(super) fn can_find_symbols(&self, shell: &Shell) -> Result<(), String> {
-        asked_source(&self.servers, shell).map(drop)
-    }
-
-    /// Opens the list without a name.
-    pub(super) fn choose_symbol(&self, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
-        let (document, session) =
-            asked_source(&self.servers, cx.shell).map_err(CommandError::failed)?;
-        self.begin_search();
-        *self.symbols.borrow_mut() = Some(SymbolSearch {
-            document,
-            path: session.path(),
-            generation: self.servers.generation(document),
+    fn new(server: ServerKey) -> Self {
+        Self {
+            server,
             text: String::new(),
+            asked: None,
             found: Vec::new(),
             rows: Rc::default(),
             source: None,
             busy: false,
             open_first: false,
             summary: String::new(),
-        });
+        }
+    }
+
+    /// The name to look for, or nothing.
+    fn name(&self) -> &str {
+        self.text.trim()
+    }
+
+    /// Shows `reason` in place of the rows.
+    fn fail(&mut self, reason: String) {
+        self.found.clear();
+        self.rows = Rc::default();
+        self.busy = false;
+        self.summary = reason;
+    }
+
+    /// Lets the answer wait until the server knows the project.
+    fn wait(&mut self) {
+        self.busy = !self.name().is_empty();
+        self.summary = self.reading();
+    }
+
+    fn reading(&self) -> String {
+        format!("{} is still reading the project", self.server.name)
+    }
+
+    /// Lists what was `found` for `name`, the best matches first.
+    fn show(&mut self, name: &str, found: Vec<Symbol>, source: Source, is_partial: bool) {
+        let files = found.iter().map(|symbol| &*symbol.place.path);
+        let base = listed_from(&source.server.root, files).to_owned();
+        let is_cut = found.len() == MAX_RESULTS;
+        let (found, rows): (Vec<_>, Vec<_>) = (ranked(name, found).into_iter())
+            .map(|(symbol, letters)| {
+                let row = row(&symbol, letters, &base);
+                (symbol, row)
+            })
+            .unzip();
+        let count = match found.len() {
+            0 => "No symbols".to_owned(),
+            count if is_cut => format!("The first {}", counted(count, "symbol")),
+            count => counted(count, "symbol"),
+        };
+        self.summary = format!("{count} matching `{name}`");
+        if is_partial {
+            self.summary = format!("{}; {}", self.summary, self.reading());
+        }
+        self.found = found;
+        self.rows = Rc::new(rows);
+        self.source = Some(source);
+        self.busy = false;
+    }
+}
+
+impl Navigation {
+    /// The server that finds symbols: the one of the source in front, or of the active
+    /// project, or else of another open source. It need not run yet.
+    fn symbol_server(&self, shell: &Shell) -> Result<ServerKey, String> {
+        let of = |document: &Document| self.servers.server_of(document.id);
+        let servers = (shell.active_document().and_then(of).into_iter())
+            .chain(iter::once_with(|| self.servers.server_of_project()).flatten())
+            .chain(shell.documents().iter().filter_map(of));
+        let mut reason = None;
+        for server in servers {
+            match self.servers.serving(&server, METHOD) {
+                Ok(_) | Err(RequestError::Loading(_)) => return Ok(server),
+                Err(error) => reason = reason.or(Some(error.to_string())),
+            }
+        }
+        Err(reason.unwrap_or_else(|| "No open project or file has a language server".into()))
+    }
+
+    /// Opens the list without a name.
+    fn choose_symbol(&self, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
+        let server = (self.symbol_server(cx.shell)).map_err(CommandError::failed)?;
+        self.begin_search();
+        *self.symbols.borrow_mut() = Some(SymbolSearch::new(server));
         cx.shell.show_view(ViewId::literal(VIEW_SYMBOLS));
         Ok(())
     }
 
-    /// Asks for the symbols that `text` matches. The rows of the former text
-    /// stay until the answer comes.
+    /// Looks for the symbols that `text` matches. The rows of the former text stay until
+    /// the answer comes.
     fn find_symbols(self: &Rc<Self>, text: String, cx: &mut CommandContext<'_>) {
-        let (document, path, generation, name) = {
+        {
             let mut symbols = self.symbols.borrow_mut();
             let Some(search) = symbols.as_mut().filter(|search| search.text != text) else {
                 return;
             };
             search.text = text;
+            search.asked = None;
             search.open_first = false;
-            let name = search.text.trim().to_owned();
-            if name.is_empty() {
+            if search.name().is_empty() {
                 search.fail(String::new());
             } else {
                 search.busy = true;
+                if search.found.is_empty() {
+                    search.summary.clear();
+                }
             }
-            (
-                search.document,
-                search.path.clone(),
-                search.generation,
-                name,
-            )
-        };
+        }
         self.begin_search();
-        if name.is_empty() {
+        self.follow_symbols(cx);
+    }
+
+    /// Asks the server about the name as soon as it can answer, and once more when it
+    /// knows the project better. Starts the server if it does not run.
+    fn follow_symbols(self: &Rc<Self>, cx: &mut CommandContext<'_>) {
+        if self.pending.borrow().is_some() || !cx.shell.is_view_shown(VIEW_SYMBOLS) {
             return;
         }
-        let session = cx
-            .shell
-            .document(document)
-            .and_then(|doc| doc.provider.analysis_session())
-            .filter(|session| {
-                session.path() == path && self.servers.generation(document) == generation
-            });
-        let query = Query::WorkspaceSymbols;
-        let asked = match session {
-            Some(session) => self.ask(query, document, session, TextPoint::default(), name, cx),
-            None => Err(CommandError::failed("Open the list again")),
+        let mut symbols = self.symbols.borrow_mut();
+        let Some(search) = symbols.as_mut() else {
+            return;
         };
-        if let Err(error) = asked
-            && let Some(search) = self.symbols.borrow_mut().as_mut()
-        {
-            search.fail(error.to_string());
+        let server = match self.servers.serving(&search.server, METHOD) {
+            Ok(server) => server,
+            Err(RequestError::Loading(_)) => {
+                self.servers.start(&search.server, cx.shell);
+                return search.wait();
+            }
+            Err(error) => return search.fail(error.to_string()),
+        };
+        let name = search.name().to_owned();
+        if name.is_empty() {
+            search.summary = if server.is_loading {
+                search.reading()
+            } else {
+                String::new()
+            };
+            return;
+        }
+        if server.is_loading && search.found.is_empty() {
+            search.wait();
+        }
+        let is_due =
+            (search.asked.as_ref()).is_none_or(|asked| !server.is_loading && *asked != server);
+        if !is_due {
+            return;
+        }
+        search.asked = Some(server.clone());
+        let params = WorkspaceSymbolParams {
+            query: name.clone(),
+            ..WorkspaceSymbolParams::default()
+        };
+        let params = serde_json::to_value(params).expect("protocol parameters serialize");
+        let source = Source {
+            open: self.open_documents(Some(server.generation), cx.shell),
+            server,
+        };
+        let (this, serial) = (Rc::clone(self), self.serial.get());
+        let reply = move |result, cx: &mut CommandContext<'_>| {
+            if serial == this.serial.get() {
+                this.pending.take();
+                this.show_symbols(&name, source, result, cx);
+            }
+        };
+        let key = &search.server;
+        match (self.servers).request_workspace(cx.shell, key, METHOD, params, reply) {
+            Ok(request) => *self.pending.borrow_mut() = Some(request),
+            Err(error) => search.fail(error.to_string()),
         }
     }
 
-    /// Lists what was found, the best matches first.
-    pub(super) fn show_symbols(
+    fn show_symbols(
         &self,
-        answer: Answer,
-        open: OpenDocuments,
-        found: Vec<Place>,
+        name: &str,
+        source: Source,
+        result: Result<Answered, RequestError>,
         cx: &mut CommandContext<'_>,
     ) {
-        let open_first = {
+        let opens = {
             let mut symbols = self.symbols.borrow_mut();
             let Some(search) = symbols.as_mut() else {
                 return;
             };
-            let base = listed_from(&answer.root, found.iter().map(|found| found.path.as_path()));
-            let base = base.to_owned();
-            let (found, rows) = ranked(&answer.subject, found)
-                .into_iter()
-                .filter_map(|(found, letters)| {
-                    let row = row(&found, letters, &base)?;
-                    Some((found, row))
-                })
-                .unzip();
-            search.found = found;
-            search.rows = Rc::new(rows);
-            search.busy = false;
-            search.summary = answer.query.summary(search.found.len(), &answer.subject);
-            search.source = Some((answer, open));
-            std::mem::take(&mut search.open_first) && !search.found.is_empty()
+            let mut is_partial = source.server.is_loading;
+            let found = match result {
+                Ok(answer) => {
+                    is_partial |= answer.loading.is_some();
+                    decode(answer.value)
+                }
+                Err(RequestError::Loading(_)) => {
+                    is_partial = true;
+                    Ok(Vec::new())
+                }
+                Err(error) => Err(error.to_string()),
+            };
+            match found {
+                Ok(found) if found.is_empty() && is_partial => search.wait(),
+                Ok(found) => search.show(name, found, source, is_partial),
+                Err(error) => search.fail(error),
+            }
+            let is_listed = !search.busy && !search.found.is_empty();
+            is_listed && cx.shell.is_view_shown(VIEW_SYMBOLS) && mem::take(&mut search.open_first)
         };
-        if open_first && let Err(error) = self.open_symbol(0, cx) {
+        if opens && let Err(error) = self.open_symbol(0, cx) {
             cx.shell.report_failure(error.to_string());
         }
     }
 
-    /// Closes the list and opens one of its results.
+    /// Closes the list and opens one of its results, at the line that the server meant.
     fn open_symbol(&self, index: usize, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
         let chosen = {
             let symbols = self.symbols.borrow();
-            (symbols.as_ref()).and_then(|search| {
-                let found = search.found.get(index)?.clone();
-                Some((found, search.source.clone()?))
+            symbols.as_ref().and_then(|search| {
+                let place = search.found.get(index)?.place.clone();
+                Some((place, search.source.clone()?))
             })
         };
-        let Some((found, (mut answer, open))) = chosen else {
+        let Some((place, Source { server, open })) = chosen else {
             return Ok(());
         };
         cx.shell.close_dialog();
-        answer.serial = self.begin_search();
-        self.read_lines(answer, open, vec![found], cx);
-        Ok(())
+        let (serial, inbox) = (self.begin_search(), cx.services.inbox());
+        let deliver = move |mut files: Vec<FoundFile>| {
+            let _ = inbox.post_blocking(Box::new(move |cx| {
+                if let Some(navigation) = cx.services.get::<Navigation>()
+                    && navigation.serial.get() == serial
+                    && let Some(mut file) = files.pop()
+                {
+                    file.workspace = Some(server.root);
+                    navigation.lists.jump(file, cx.shell);
+                }
+            }));
+        };
+        (self.files)
+            .submit(
+                by_file(vec![place]),
+                move |places, looked| read_file(places, looked, &open, server.encoding),
+                deliver,
+            )
+            .map_err(|error| CommandError::failed(format!("Cannot read its file: {error}")))
     }
+}
+
+/// The symbols in a server's answer, at most [`MAX_RESULTS`]. Those outside files are
+/// left out.
+fn decode(value: Value) -> Result<Vec<Symbol>, String> {
+    let symbol = |name, kind: SymbolKind, container: Option<String>, at: Location| {
+        Some(Symbol {
+            name,
+            kind: name_kind(kind),
+            container: container.unwrap_or_default(),
+            place: Place::new(path_of(&at.uri)?, at.range),
+        })
+    };
+    let answer: Option<WorkspaceSymbolResponse> = serde_json::from_value(value).map_err(invalid)?;
+    Ok(match answer {
+        None => Vec::new(),
+        Some(WorkspaceSymbolResponse::Flat(symbols)) => (symbols.into_iter())
+            .filter_map(|found| {
+                symbol(found.name, found.kind, found.container_name, found.location)
+            })
+            .take(MAX_RESULTS)
+            .collect(),
+        Some(WorkspaceSymbolResponse::Nested(symbols)) => (symbols.into_iter())
+            .filter_map(|found| {
+                let OneOf::Left(location) = found.location else {
+                    return None;
+                };
+                symbol(found.name, found.kind, found.container_name, location)
+            })
+            .take(MAX_RESULTS)
+            .collect(),
+    })
 }
 
 /// Orders what matches `text` by how well its name does, with the positions
 /// of the letters that match. A server can name the same place twice.
-fn ranked(text: &str, found: Vec<Place>) -> Vec<(Place, Vec<usize>)> {
+fn ranked(text: &str, found: Vec<Symbol>) -> Vec<(Symbol, Vec<usize>)> {
     // The server also understands a path, and signs that widen the search.
     let name = (text.rsplit("::").next().unwrap_or(text)).trim_end_matches(['#', '*', '!']);
     let atom = Atom::new(
@@ -211,10 +399,10 @@ fn ranked(text: &str, found: Vec<Place>) -> Vec<(Place, Vec<usize>)> {
     let mut places = HashSet::new();
     let mut ranked: Vec<_> = found
         .into_iter()
-        .filter(|found| places.insert((found.path.clone(), found.range.start)))
+        .filter(|found| places.insert((found.place.path.clone(), found.place.range.start)))
         .map(|found| {
             let (mut letters, mut buffer) = (Vec::new(), Vec::new());
-            let label = Utf32Str::new(found.symbol_name(), &mut buffer);
+            let label = Utf32Str::new(&found.name, &mut buffer);
             let score = atom.indices(label, &mut matcher, &mut letters);
             letters.sort_unstable();
             letters.dedup();
@@ -223,29 +411,39 @@ fn ranked(text: &str, found: Vec<Place>) -> Vec<(Place, Vec<usize>)> {
         })
         .collect();
     ranked.sort_by_cached_key(|(score, found, _)| {
-        let found = found.symbol_name();
-        (Reverse(*score), found.len(), !found.starts_with(name))
+        (
+            Reverse(*score),
+            found.name.len(),
+            !found.name.starts_with(name),
+        )
     });
     (ranked.into_iter())
         .map(|(_, found, letters)| (found, letters))
         .collect()
 }
 
-fn row(found: &Place, letters: Vec<usize>, base: &std::path::Path) -> Option<ChooserRow> {
-    let file = found.path.strip_prefix(base).unwrap_or(&found.path);
-    let symbol = found.symbol.clone()?;
-    Some(ChooserRow {
-        label: symbol.name,
+fn row(found: &Symbol, letters: Vec<usize>, base: &Path) -> ChooserRow {
+    let Place { path, range, .. } = &found.place;
+    let file = path.strip_prefix(base).unwrap_or(path);
+    ChooserRow {
+        label: found.name.clone(),
         letters,
-        note: symbol.container,
-        detail: format!("{}:{}", file.display(), found.range.start.line + 1),
-        kind: Some(RowKind::Name(symbol.kind)),
+        note: found.container.clone(),
+        detail: format!("{}:{}", file.display(), range.start.line + 1),
+        kind: Some(RowKind::Name(found.kind)),
         ..ChooserRow::default()
-    })
+    }
 }
 
 /// Shows the list over the window.
-pub(crate) struct SymbolsView(pub(crate) Rc<Navigation>);
+struct SymbolsView(Rc<Navigation>);
+
+impl DocumentObserver for SymbolsView {
+    /// Every event of a server ends in such a call.
+    fn update_documents(&self, cx: &mut CommandContext<'_>) {
+        self.0.follow_symbols(cx);
+    }
+}
 
 impl ViewProvider for SymbolsView {
     fn content(&self, _: &Shell) -> ViewContent {
@@ -253,18 +451,24 @@ impl ViewProvider for SymbolsView {
         let Some(search) = symbols.as_ref() else {
             return ViewContent::Chooser(ChooserModel::default());
         };
+        let help = "Type a part of a name; module::name narrows to a module";
+        let summary = search.summary.clone();
+        // In place of the rows it stands only once.
+        let (empty_hint, summary) = if search.name().is_empty() {
+            (help.into(), summary)
+        } else if summary.is_empty() {
+            ("Searching…".into(), summary)
+        } else if search.rows.is_empty() {
+            (summary, String::new())
+        } else {
+            (String::new(), summary)
+        };
         ViewContent::Chooser(ChooserModel {
             placeholder: "Part of the name of a function, type or other item".into(),
             rows: search.rows.clone(),
             busy: search.busy,
-            empty_hint: if search.busy {
-                "Searching…".into()
-            } else if search.text.trim().is_empty() {
-                "Type a part of a name; module::name narrows to a module".into()
-            } else {
-                search.summary.clone()
-            },
-            summary: search.summary.clone(),
+            empty_hint,
+            summary,
             commands: Vec::new(),
             action: None,
         })
@@ -278,15 +482,12 @@ impl ViewProvider for SymbolsView {
             }
             ViewEvent::RowActivate(index) => self.0.open_symbol(index, cx),
             ViewEvent::InputSubmitted(_) => {
-                let mut symbols = self.0.symbols.borrow_mut();
-                let Some(search) = symbols.as_mut() else {
-                    return Ok(());
-                };
-                if search.busy {
+                if let Some(search) = self.0.symbols.borrow_mut().as_mut()
+                    && search.busy
+                {
                     search.open_first = true;
                     return Ok(());
                 }
-                drop(symbols);
                 self.0.open_symbol(0, cx)
             }
             _ => Ok(()),
@@ -297,22 +498,18 @@ impl ViewProvider for SymbolsView {
 #[cfg(test)]
 mod tests {
     use lsp_types::{Position, Range};
-    use retrowork_platform::NameKind;
 
     use super::*;
-    use crate::navigation::FoundSymbol;
 
     #[test]
     fn better_matches_come_first_and_each_place_once() {
         let found = |name: &str, line| {
             let start = Position::new(line, 0);
-            Place {
-                symbol: Some(FoundSymbol {
-                    name: name.into(),
-                    kind: NameKind::Other,
-                    container: String::new(),
-                }),
-                ..Place::new("/work/src/lib.rs".into(), Range::new(start, start))
+            Symbol {
+                name: name.into(),
+                kind: NameKind::Other,
+                container: String::new(),
+                place: Place::new("/work/src/lib.rs".into(), Range::new(start, start)),
             }
         };
         let names = [
@@ -328,10 +525,7 @@ mod tests {
             .collect();
         for text in ["shell", "model::shell", "shell#"] {
             let ranked = ranked(text, found.clone());
-            let names: Vec<_> = ranked
-                .iter()
-                .map(|(found, _)| found.symbol_name())
-                .collect();
+            let names: Vec<_> = ranked.iter().map(|(found, _)| &*found.name).collect();
             assert_eq!(
                 names,
                 ["shell", "Shell", "ShellRequest", "reshelled", "SomeHelper"],

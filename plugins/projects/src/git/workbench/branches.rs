@@ -358,10 +358,8 @@ impl Git {
                     choice.update();
                     std::mem::take(&mut choice.is_submitted)
                 };
-                let is_open = (cx.shell.active_view(ViewLocation::Dialog))
-                    .is_some_and(|open| open.as_str() == view);
                 if is_submitted
-                    && is_open
+                    && cx.shell.is_view_shown(view)
                     && let Err(error) = git.submit_branch(cx)
                 {
                     cx.shell.report_failure(error.to_string());
@@ -413,8 +411,7 @@ impl Git {
         let root = given("root").map(PathBuf::from);
         let root = root.map_or_else(|| self.sync_root(), Ok)?;
         let Some(name) = given("name") else {
-            let is_listed = (cx.shell.active_view(ViewLocation::Dialog))
-                .is_some_and(|view| view.as_str() == SWITCH);
+            let is_listed = cx.shell.is_view_shown(SWITCH);
             let choice = self.sync.choice.borrow();
             let typed = (choice.as_ref().filter(|_| is_listed))
                 .map_or_else(String::new, |choice| choice.typed.trim().to_owned());

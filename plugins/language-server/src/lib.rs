@@ -466,13 +466,7 @@ fn activate_navigation(
         Rc::new(LocationsView(Rc::clone(&navigation))),
     )?;
     cx.view_on_demand(&ViewId::literal(VIEW_LOCATIONS))?;
-    cx.view(
-        ViewId::literal(VIEW_SYMBOLS),
-        "Go to Symbol",
-        ViewLocation::Dialog,
-        0,
-        Rc::new(navigation::SymbolsView(Rc::clone(&navigation))),
-    )?;
+    navigation::symbol_search::contribute(cx, &navigation)?;
     // The place in the Go menu, what is asked for, and the ids and key of it.
     let commands = [
         (
@@ -516,13 +510,6 @@ fn activate_navigation(
             COMMAND_CALL_HIERARCHY,
             "call-hierarchy",
             None,
-        ),
-        (
-            101,
-            Query::WorkspaceSymbols,
-            COMMAND_WORKSPACE_SYMBOLS,
-            "workspace-symbols",
-            Some("ctrl-t"),
         ),
         (
             102,

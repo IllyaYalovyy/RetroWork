@@ -372,10 +372,8 @@ impl Search {
     /// was closed.
     fn results_arrived(&self, cx: &mut CommandContext<'_>) {
         let waiting = std::mem::take(&mut self.0.state.borrow_mut().open_when_found);
-        let open = (cx.shell.active_view(ViewLocation::Dialog))
-            .is_some_and(|view| view.as_str() == VIEW_FILES);
         if waiting
-            && open
+            && cx.shell.is_view_shown(VIEW_FILES)
             && let Err(error) = self.submit(cx)
         {
             cx.shell.report_failure(error.to_string());

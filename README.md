@@ -799,9 +799,9 @@ in a project, and is local to this machine. A start interrupted by a crash
 brings back the last saved session, and unsaved text is offered separately
 for restoring into the same tabs.
 
-While no document is open, its place lists what to begin with: finding a file or
-a text, reviewing changes, opening a folder or one of the last projects, the
-command palette and the settings, each with its shortcut.
+While no document is open, its place lists what to begin with: finding a file, a
+text or a symbol, reviewing changes, opening a folder or one of the last projects,
+the command palette and the settings, each with its shortcut.
 
 Select a package or target under *Workspace Packages* for Cargo or *Build Targets* for Ninja,
 then Build (`F11`), Run (`F6`), Test (`Alt+F6`) or Stop (`Ctrl+F2`) from the
@@ -1337,10 +1337,12 @@ document symbols show an explanation.
 Go to Symbol (`Ctrl+T`) opens a list over the window. Type a part of the name
 of a function, type or other item; the best matches of the workspace come
 first, each with what contains it and its place. `module::name` narrows the
-list to a module. Enter or a click opens a symbol, Escape closes the list. It
-needs an open Rust source, whose language server is asked. Go and Code commands
-that require a server are disabled with a reason when the server does not
-advertise their method.
+list to a module. Enter or a click opens a symbol, Escape closes the list. No file
+has to be open: the list starts the language server of the project. While that
+still reads the project, the list says so and shows what is found so far.
+
+Go and Code commands that require a server are disabled with a reason when the
+server does not advertise their method.
 
 rust-analyzer analyses with the features, target triple and environment
 of the workspace project's active build configuration or Cargo defaults for

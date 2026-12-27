@@ -3,9 +3,7 @@
 
 use std::collections::VecDeque;
 
-use retrowork_platform::{
-    ChooserModel, ChooserRow, Tone, ViewLocation, counted, review::ReviewModel,
-};
+use retrowork_platform::{ChooserModel, ChooserRow, Tone, counted, review::ReviewModel};
 use retrowork_projects::OpenProject;
 
 use super::*;
@@ -513,10 +511,8 @@ impl Comments {
         }
         state.choice.listing = Some(listing);
         state.choice.update();
-        let is_open = (shell.active_view(ViewLocation::Dialog))
-            .is_some_and(|view| view.as_str() == VIEW_REVIEW);
         if std::mem::take(&mut state.choice.is_submitted)
-            && is_open
+            && shell.is_view_shown(VIEW_REVIEW)
             && let Err(problem) = self.start(state, 0, shell)
         {
             shell.report_failure(problem);

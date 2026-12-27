@@ -2363,12 +2363,17 @@ An unserved document or a server without document symbol support shows an
 empty state with the reason.
 
 Go to Symbol is a `Chooser` over the window (`navigation/symbol_search.rs`).
-Each nonblank text uses `workspace/symbol` on the server of the source in front,
-or of another open source if that one has none. Typing cancels the outstanding
+Each nonblank text uses `workspace/symbol` on the server of the source in front, or
+else of the active project, or else of another open source. A `ServerKey` names the
+server without any document, and the list starts the one of an open project if it
+does not run. After every turn the list compares what the server knows (`Serving`)
+with what it knew when it was asked. So the server is asked as soon as it is ready,
+and once more when it has read the project. Typing cancels the outstanding
 request or file work; the previous rows stay until the new ones come. The server
 returns matches in no useful order, so the plugin ranks them by how well their
 name matches and lists a place once. At most 1000 symbols with file locations
 are used. The client does not advertise lazy location resolution.
+
 Call hierarchy uses `textDocument/prepareCallHierarchy` and requests both
 incoming and outgoing calls for up to eight prepared items, one request at
 a time. It publishes both directions together, up to 500 peers each, and
