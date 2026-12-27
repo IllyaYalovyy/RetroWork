@@ -39,6 +39,10 @@ pub enum LineCommand {
     Fold(FoldCommand),
     /// Adds carets, so that typing goes to several places.
     AddCaret(NewCaret),
+    /// Selects the next place with what was searched last.
+    FindNext,
+    /// Selects the last place before the selection with what was searched last.
+    FindPrevious,
     /// A command whose result [`LineEdit::apply`] computes.
     Edit(LineEdit),
 }

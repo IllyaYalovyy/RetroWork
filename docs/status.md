@@ -438,7 +438,8 @@ to closed files, but the marks of such a file are right when it is opened.
 - Edit > Find (Ctrl+F), Replace (Ctrl+H) and Go > Go to Line (Ctrl+G) work on the
   active source document, through a bar above its editor. Search covers case,
   whole word and regular expression, steps with Enter, Shift+Enter or the
-  buttons, and counts matches; Replace and Replace All change the text as the
+  buttons, and counts and highlights matches. Find Next (F3) and Find Previous
+  (Shift+F3) go on without the bar. Replace and Replace All change the text as the
   user's own edits, so the document becomes modified and Replace All is one
   undo step. Read-only sources offer search and Go to Line only. Escape closes
   the bar and returns focus to the editor. See
@@ -1562,17 +1563,18 @@ workbench for a bar above the active source's editor (`FocusTarget::Find`,
 every loaded source, Replace only for one with an editing session. While the
 lines of a view such as Build Output have the keyboard, Find searches these.
 
-- **Search.** A search without whole-word and regular-expression options is
-  the editor component's own: `set_search_query` finds and highlights the
-  matches, `next_search_match` and `previous_search_match` step, the session
-  gives the count, and `replace_current_search_match` replaces one match.
-  Whole-word and regular-expression searches are compiled by
-  `retrowork_platform::text_search::Pattern` (the `regex` crate); the bar selects
-  the current match in the editor and changes the text with the editor's
-  `replace`. In regular-expression mode the replacement expands `$1` and
-  `${name}`. Replace All builds the new text in both cases and exchanges the
-  lines that differ.
-- **Editing path.** Both routes edit through the editor, which reports the edit
+- **Search.** `retrowork_platform::text_search::Pattern` (the `regex` crate)
+  finds the matches for all options. The bar highlights them in the text, marks
+  them along the scroll bar and selects the current one, which is the first from
+  the caret on. In regular-expression mode the replacement expands `$1` and
+  `${name}`. Replace All builds the new text and exchanges the lines that differ.
+- **Query.** The bar opens with the text that is selected within one line, or else
+  with the last search in any text, with its options. The selection is not
+  taken when it is what the last search found. Find Next (F3) and Find Previous
+  (Shift+F3) go on with the last search from the selection, with or without the
+  bar, and start over at the end. Before the first search they look for the
+  selected text or the word at the caret.
+- **Editing path.** The bar edits through the editor, which reports the edit
   to the document like typing: the document becomes modified, and one Replace
   All is one undo step. An invalid regular expression is reported in the bar
   (`Invalid regular expression: unclosed group`) and nothing is replaced.
@@ -1583,28 +1585,21 @@ lines of a view such as Build Output have the keyboard, Find searches these.
   to several commands; the one available when the key is pressed runs. Focus
   Filter is available while a log is active, Find while a source is.
 
-**Limits.** The search is of the active document only, with no search across
-files. Matches of whole-word and regular-expression searches are not
-highlighted; the current one is selected. A whole-word or regular-expression
-search lists at most 100,000 matches (the count then ends with `+`, even when
-there are exactly that many); Replace All still replaces every match, and
-the component's own search counts them all. Replace All refuses, with a message
-in the bar and the text untouched, a result larger than 4 MiB, the size of the
-largest source the editor opens, or larger than a document that is over
-that already; so does a single Replace. Each is measured before the text
-changes, and a capture referenced many times in a replacement is not copied past
-the limit. Go to Line counts a final carriage return with no line feed after it
-as a character. A
+**Limits.** A search lists at most 100,000 matches (the count then ends with `+`,
+even when there are exactly that many) and highlights the 10,000 around the
+current one; Replace All still replaces every match. Replace All refuses, with a
+message in the bar and the text untouched, a result larger than 4 MiB, the size of
+the largest source the editor opens, or larger than a document that is over that
+already; so does a single Replace. Each is measured before the text changes, and a
+capture referenced many times in a replacement is not copied past the limit. A
 whole word is a match with no letter, digit or underscore on either side, also
 when the query itself starts or ends with a symbol, such as `C++`. Go to Line
-counts a carriage return in the middle of a line as a character and the one of
-a CRLF line break as part of the break. The component's own search is ASCII
-case-insensitive, and its built-in panel is turned off because it has no
-whole-word or regular-expression option. Selected text does not seed the
-query. The headless test
-`find_and_replace_search_the_source_by_keyboard_and_pointer` operates the
-menu items, shortcuts, option toggles and buttons of the bar; the editor
-tests cover a read-only source.
+counts a carriage return in the middle of a line or at the very end as a
+character and the one of a CRLF line break as part of the break. The headless
+tests `find_and_replace_search_the_source_by_keyboard_and_pointer` and
+`the_last_search_goes_on_without_the_bar_and_in_other_files` operate the menu
+items, shortcuts, option toggles and buttons of the bar; the editor tests cover a
+read-only source.
 
 ### Command palette
 

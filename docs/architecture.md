@@ -1330,24 +1330,24 @@ Ctrl+H and Ctrl+G.
 A command only checks that the active document is a source (for Replace, one
 with an editing session) and queues a `FocusTarget`; the workbench shows the
 bar of that document's editor (`workbench/find.rs`) and focuses its field. The
-bar holds the query, replacement and line fields, the options and the matches
-of a pattern search; closing it keeps them for the next time.
+bar holds the query, replacement and line fields, the options and the matches.
+The workbench keeps the last search for all bars. `editor.find-next` and
+`editor.find-previous` (F3 and Shift+F3) are the line commands `FindNext` and
+`FindPrevious`, which go on with it while the bar is closed too.
 
 `SearchOptions`, `Pattern` and `locate` in `platform::text_search` are the
-toolkit-independent part: they compile a whole-word or regular-expression
-query with the `regex` crate, list at most 100,000 non-empty matches, expand a
-replacement (refusing a Replace or Replace All result over 4 MiB, a check the bar also
-makes for the component's own search before it changes the text; a capture is
-not copied past the limit), and read and check `line` or `line:column`. A query with neither
-option is not compiled here: the bar drives the editor component's own search
-session instead (matches, highlights, count, stepping and Replace), and
-leaves its built-in panel off (`searchable(false)`) so the shortcuts reach the
-commands. Replacement always goes through the editor's edit methods, whose edit
-event reaches the document session like typing, so there is no second route
-to the text and undo is the editor's. Replace All puts the new text in with
-`workbench/sources/exchange.rs`, as the text of a tool is: one edit covers the
-lines from the first to the last that differ, the caret stays at its text and
-what is on the screen stays in its place.
+toolkit-independent part: they compile a query with the `regex` crate, list at
+most 100,000 non-empty matches, expand a replacement (refusing a Replace or
+Replace All result over 4 MiB; a capture is not copied past the limit), and
+read and check `line` or `line:column`. The bar shows the matches with range
+decorations and scroll bar marks of the editor component. It leaves the
+component's own search and its panel off (`searchable(false)`), so the
+shortcuts reach the commands. Replacement always goes through the editor's
+edit methods, whose edit event reaches the document session like typing, so
+there is no second route to the text and undo is the editor's. Replace All
+puts the new text in with `workbench/sources/exchange.rs`, as the text of a
+tool is: one edit covers the lines from the first to the last that differ, the
+caret stays at its text and what is on the screen stays in its place.
 
 ### Lists of found lines
 

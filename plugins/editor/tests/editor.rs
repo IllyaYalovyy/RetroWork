@@ -12,9 +12,10 @@ use std::{
 
 use retrowork_editor::{
     COMMAND_COPY, COMMAND_CUT, COMMAND_DELETE_LINE, COMMAND_DUPLICATE_LINE, COMMAND_FIND,
-    COMMAND_GO_TO_LINE, COMMAND_INDENT, COMMAND_MOVE_LINE_DOWN, COMMAND_MOVE_LINE_UP,
-    COMMAND_OUTDENT, COMMAND_PASTE, COMMAND_REPLACE, COMMAND_TOGGLE_COMMENT, DOCUMENT_SOURCE,
-    EditorModule, MENU_EDIT, SourceLanguage, SourceLanguages,
+    COMMAND_FIND_NEXT, COMMAND_FIND_PREVIOUS, COMMAND_GO_TO_LINE, COMMAND_INDENT,
+    COMMAND_MOVE_LINE_DOWN, COMMAND_MOVE_LINE_UP, COMMAND_OUTDENT, COMMAND_PASTE, COMMAND_REPLACE,
+    COMMAND_TOGGLE_COMMENT, DOCUMENT_SOURCE, EditorModule, MENU_EDIT, SourceLanguage,
+    SourceLanguages,
 };
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandError, CommandId, Dependency, DocumentId,
@@ -2348,29 +2349,37 @@ fn the_edit_menu_starts_with_undo_and_the_clipboard() {
         ("carets", ""),
         ("find", ""),
         ("replace", ""),
+        ("find-next", ""),
+        ("find-previous", ""),
         ("toggle-comment", ""),
     ];
     assert_eq!(
         items[..expected.len()],
         expected.map(|(item, key)| (item.to_owned(), key.to_owned()))
     );
-    let chords: Vec<_> = [COMMAND_FIND, COMMAND_REPLACE, COMMAND_GO_TO_LINE]
-        .into_iter()
-        .map(|id| {
-            contributions
-                .chord_for(&command(id), None)
-                .unwrap()
-                .as_str()
-        })
-        .collect();
-    assert_eq!(chords, ["ctrl-f", "ctrl-h", "ctrl-g"]);
+    for (id, chord) in [
+        (COMMAND_FIND, "ctrl-f"),
+        (COMMAND_REPLACE, "ctrl-h"),
+        (COMMAND_GO_TO_LINE, "ctrl-g"),
+        (COMMAND_FIND_NEXT, "f3"),
+        (COMMAND_FIND_PREVIOUS, "shift-f3"),
+    ] {
+        let bound = contributions.chord_for(&command(id), None);
+        assert_eq!(bound.unwrap().as_str(), chord, "{id}");
+    }
 }
 
 #[test]
 fn search_commands_wait_for_a_source_and_ask_the_front_end_for_its_bar() {
     let directory = sources();
     let mut platform = platform();
-    for id in [COMMAND_FIND, COMMAND_REPLACE, COMMAND_GO_TO_LINE] {
+    for id in [
+        COMMAND_FIND,
+        COMMAND_REPLACE,
+        COMMAND_GO_TO_LINE,
+        COMMAND_FIND_NEXT,
+        COMMAND_FIND_PREVIOUS,
+    ] {
         let reason = platform.command_disabled_reason(&command(id), None);
         assert_eq!(reason.as_deref(), Some("No document is open"), "{id}");
         assert!(execute(&mut platform, id).is_err());
@@ -2385,6 +2394,13 @@ fn search_commands_wait_for_a_source_and_ask_the_front_end_for_its_bar() {
         assert_eq!(platform.command_disabled_reason(&command(id), None), None);
         execute(&mut platform, id).unwrap();
         assert_eq!(platform.shell_mut().take_focus_request(), Some(target));
+    }
+    for (id, step) in [
+        (COMMAND_FIND_NEXT, LineCommand::FindNext),
+        (COMMAND_FIND_PREVIOUS, LineCommand::FindPrevious),
+    ] {
+        execute(&mut platform, id).unwrap();
+        assert_eq!(platform.shell_mut().take_line_command(), Some(step));
     }
 }
 

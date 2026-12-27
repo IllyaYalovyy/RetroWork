@@ -1,14 +1,15 @@
 //! The bar above an editor for Find, Replace and Go to Line. The text of a
 //! view, such as the output of a program, only has Find.
 //!
-//! A search that is neither whole-word nor a regular expression is the editor
-//! component's own: its search session finds and highlights the matches,
-//! counts them, steps through them and replaces them. Whole-word and
-//! regular-expression searches use a [`Pattern`] to find the matches; the
-//! bar selects each one in the editor and changes the text through the
-//! editor's edit methods. Either way a replacement is an ordinary edit: the
-//! editor reports it to the document, which becomes modified, and one
+//! A [`Pattern`] finds the matches. The bar marks all of them in the text and
+//! along the scroll bar, and selects the one it is at. The search of the editor
+//! component knows neither whole words nor regular expressions and starts at
+//! the top of the page instead of at the caret. A replacement is an ordinary
+//! edit: the editor reports it to the document, which becomes modified, and one
 //! Replace All is one undo step.
+//!
+//! What was searched last is offered in every bar, and Find Next goes on with it
+//! while the bar is closed.
 
 use super::{
     render::probed_tooltip,
@@ -18,17 +19,26 @@ use super::{
 use gpui::{
     assets::IconName,
     component::{
-        Disableable as _, Selectable as _,
+        ActiveTheme as _, Disableable as _, Selectable as _,
         button::{Button, ButtonVariants as _},
-        input::{EditorState, Escape, RopeExt as _},
+        input::{
+            EditorState, Escape, OverviewRulerDecoration, OverviewRulerDecorationCollection,
+            OverviewRulerLane, RangeDecoration, RangeDecorationCollection, RangeDecorationStyle,
+            RopeExt as _,
+        },
     },
 };
 use retrowork_platform::{
     DocumentId, counted,
-    text_search::{
-        MAX_MATCHES, MAX_REPLACED_BYTES, Pattern, SearchOptions, fits_after_replacing, locate,
-    },
+    text_search::{MAX_MATCHES, MAX_REPLACED_BYTES, Pattern, SearchOptions, locate},
+    word_at,
 };
+
+/// How much colour the matches have, and the one that the bar is at.
+const MATCH: f32 = 0.28;
+const CURRENT: f32 = 0.55;
+/// The most matches that are marked in the text.
+const MAX_MARKS: usize = 10_000;
 
 /// Tells the user why `action`, "Replace" or "Replace All", did nothing.
 fn too_large(action: &str, limit: usize) -> String {
@@ -58,8 +68,29 @@ pub(super) enum Searched {
     Text(Rc<str>),
 }
 
+/// What the user looked for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Search {
+    query: String,
+    options: SearchOptions,
+}
+
+impl Search {
+    /// Whether all of `text` is one match.
+    fn finds(&self, text: &str) -> bool {
+        Pattern::new(&self.query, self.options)
+            .is_ok_and(|pattern| pattern.matches(text).first() == Some(&(0..text.len())))
+    }
+}
+
+/// The matches in the text of an editor and along its scroll bar.
+struct Marks {
+    places: RangeDecorationCollection,
+    along_bar: OverviewRulerDecorationCollection,
+}
+
 /// The state of one editor's bar. It is created with the editor and kept as
-/// long as that, so a closed bar remembers its query.
+/// long as that.
 pub(super) struct SearchBar {
     /// What is showing; `None` while the bar is closed.
     mode: Option<BarMode>,
@@ -67,11 +98,13 @@ pub(super) struct SearchBar {
     replacement: Entity<InputState>,
     line: Entity<InputState>,
     options: SearchOptions,
-    /// The compiled query of a whole-word or regular-expression search.
+    /// The compiled query, unless it is no valid expression.
     pattern: Option<Pattern>,
     /// Its matches in the editor's text, and the one the bar is at.
     matches: Vec<Range<usize>>,
     current: usize,
+    /// How they are shown, once there were any.
+    marks: Option<Marks>,
     /// What the last action did, in one line.
     message: String,
     /// Why the query cannot be searched, in one line; empty when it can.
@@ -143,6 +176,7 @@ impl SearchBar {
             pattern: None,
             matches: Vec::new(),
             current: 0,
+            marks: None,
             message: String::new(),
             problem: String::new(),
             rejected: String::new(),
@@ -164,103 +198,115 @@ impl SearchBar {
             .any(|field| field.read(cx).focus_handle(cx).is_focused(window))
     }
 
+    /// Whether it shows what it finds.
+    pub(super) fn is_searching(&self) -> bool {
+        matches!(self.mode, Some(BarMode::Find | BarMode::Replace))
+    }
+
     /// Finds the matches again in a text that changed, if the bar is open.
     pub(super) fn text_changed(&mut self, editor: &Entity<EditorState>, cx: &mut App) {
-        if matches!(self.mode, Some(BarMode::Find | BarMode::Replace)) {
+        if self.is_searching() {
             self.refresh(editor, cx);
         }
     }
 
-    /// Whether the bar searches with a pattern of its own instead of the
-    /// editor component's search session.
-    fn uses_pattern(&self) -> bool {
-        !self.options.is_plain()
-    }
-
-    /// Finds the matches again for the current query, options and text.
+    /// Finds the matches again for the current query, options and text, and marks
+    /// them if the bar is open. The bar is then at the first one from the
+    /// selection on.
     pub(super) fn refresh(&mut self, editor: &Entity<EditorState>, cx: &mut App) {
         self.problem.clear();
         self.matches.clear();
         self.pattern = None;
-        self.current = 0;
-        let query = self.query.read(cx).value().to_string();
-        if !self.uses_pattern() {
-            let ignore_case = !self.options.case_sensitive;
-            editor.update(cx, |editor, cx| {
-                editor.set_search_query(query, ignore_case, cx)
-            });
-            return;
-        }
-        editor.update(cx, |editor, cx| editor.set_search_query("", true, cx));
-        match Pattern::new(&query, self.options) {
+        match Pattern::new(&self.query.read(cx).value(), self.options) {
             Ok(pattern) => {
-                let state = editor.read(cx);
-                let text = state.text().to_string();
-                let from = state.selected_range().start;
-                self.matches = pattern.matches(&text);
-                self.current = self
-                    .matches
-                    .iter()
-                    .position(|found| found.start >= from)
-                    .unwrap_or(0);
+                self.matches = pattern.matches(&editor.read(cx).text().to_string());
                 self.pattern = Some(pattern);
             }
             Err(problem) => self.problem = problem,
         }
+        self.turn_to(editor.read(cx).selected_range().start);
+        self.mark(editor, cx);
+    }
+
+    /// Puts the bar at the first match from byte `start` on, or else at the first
+    /// one of the text.
+    fn turn_to(&mut self, start: usize) {
+        let next = self.matches.partition_point(|found| found.start < start);
+        self.current = if next < self.matches.len() { next } else { 0 };
+    }
+
+    /// Marks the matches while the bar is open. Of very many, those around the
+    /// current one are marked.
+    fn mark(&mut self, editor: &Entity<EditorState>, cx: &mut App) {
+        let shown: &[_] = if self.is_searching() {
+            let first = self.current.saturating_sub(MAX_MARKS / 2);
+            let last = (first + MAX_MARKS).min(self.matches.len());
+            &self.matches[first..last]
+        } else {
+            &[]
+        };
+        if shown.is_empty() && self.marks.is_none() {
+            return;
+        }
+        let marks = self.marks.get_or_insert_with(|| {
+            editor.update(cx, |editor, cx| Marks {
+                places: editor.create_range_decorations_collection(Vec::new(), cx),
+                along_bar: editor.create_overview_ruler_decorations_collection(Vec::new(), cx),
+            })
+        });
+        let color = cx.theme().warning;
+        let current = self.matches.get(self.current);
+        let place = |found: &Range<usize>| {
+            let share = if Some(found) == current {
+                CURRENT
+            } else {
+                MATCH
+            };
+            RangeDecoration::new(found.clone())
+                .with_style(RangeDecorationStyle::Fill)
+                .with_color(color.opacity(share))
+        };
+        let along_bar = |found: &Range<usize>| {
+            OverviewRulerDecoration::new(found.clone())
+                .with_lane(OverviewRulerLane::Center)
+                .with_color(color)
+        };
+        marks.places.set(shown.iter().map(place).collect(), cx);
+        (marks.along_bar).set(shown.iter().map(along_bar).collect(), cx);
     }
 
     /// The current match and the number of matches, such as `2/5`.
-    fn count(&self, editor: &EditorState) -> String {
-        let (current, total) = if self.uses_pattern() {
-            (self.current, self.matches.len())
-        } else {
-            let matcher = &editor.search_session().matcher;
-            (matcher.current_match_index(), matcher.len())
-        };
+    fn count(&self) -> String {
+        let total = self.matches.len();
         let more = if total >= MAX_MATCHES { "+" } else { "" };
         if total == 0 {
             "0/0".into()
         } else {
-            format!("{}/{total}{more}", current + 1)
+            format!("{}/{total}{more}", self.current + 1)
         }
     }
 
-    /// Selects the match the bar is at, which also scrolls it into view.
-    fn show_current(&self, editor: &Entity<EditorState>, cx: &mut App) {
-        let found = if self.uses_pattern() {
-            self.matches.get(self.current).cloned()
-        } else {
-            let matcher = &editor.read(cx).search_session().matcher;
-            matcher
-                .matched_ranges()
-                .get(matcher.current_match_index())
-                .cloned()
-        };
-        if let Some(found) = found {
+    /// Selects the match the bar is at.
+    fn show_current(&mut self, editor: &Entity<EditorState>, cx: &mut App) {
+        if let Some(found) = self.matches.get(self.current).cloned() {
             editor.update(cx, |editor, cx| editor.set_selected_range(found, cx));
         }
+        self.mark(editor, cx);
     }
 
-    /// Moves to the next or the previous match, wrapping around.
+    /// Selects the next match behind the selection or the last one before it.
+    /// Behind the last one comes the first.
     fn step(&mut self, forward: bool, editor: &Entity<EditorState>, cx: &mut App) {
-        if self.uses_pattern() {
-            let total = self.matches.len();
-            if total > 0 {
-                self.current = (self.current + if forward { 1 } else { total - 1 }) % total;
-            }
-            self.show_current(editor, cx);
-            return;
+        let selected = editor.read(cx).selected_range();
+        if forward {
+            self.turn_to(selected.end);
+        } else {
+            let before = (self.matches).partition_point(|found| found.end <= selected.start);
+            self.current = before
+                .checked_sub(1)
+                .unwrap_or(self.matches.len().max(1) - 1);
         }
-        let found = editor.update(cx, |editor, cx| {
-            if forward {
-                editor.next_search_match(cx)
-            } else {
-                editor.previous_search_match(cx)
-            }
-        });
-        if let Some(found) = found {
-            editor.update(cx, |editor, cx| editor.set_selected_range(found, cx));
-        }
+        self.show_current(editor, cx);
     }
 
     /// Replaces the current match and moves on to the next, unless the
@@ -274,48 +320,25 @@ impl SearchBar {
         cx: &mut App,
     ) {
         let template = self.replacement.read(cx).value().to_string();
-        let replaced = if let (true, Some(pattern)) = (self.uses_pattern(), &self.pattern) {
-            let Some(found) = self.matches.get(self.current).cloned() else {
-                return;
-            };
-            let text = editor.read(cx).text().to_string();
-            let Some(replacement) = pattern.replacement(&text, &found, &template, limit) else {
-                self.message = too_large("Replace", limit);
-                return;
-            };
-            editor.update(cx, |editor, cx| {
-                editor.set_selected_range(found.clone(), cx);
-                editor.replace(replacement.clone(), window, cx);
-            });
-            // Look for the next match after the text just put in.
-            let after = found.start + replacement.len();
-            editor.update(cx, |editor, cx| editor.set_selected_range(after..after, cx));
-            true
-        } else {
-            let state = editor.read(cx);
-            let matcher = &state.search_session().matcher;
-            let current = matcher
-                .matched_ranges()
-                .get(matcher.current_match_index())
-                .map(|found| found.len());
-            let text_len = state.text().len();
-            if current
-                .is_some_and(|len| !fits_after_replacing(text_len, len, 1, template.len(), limit))
-            {
-                self.message = too_large("Replace", limit);
-                return;
-            }
-            editor.update(cx, |editor, cx| {
-                editor.replace_current_search_match(&template, window, cx)
-            })
+        let found = self.matches.get(self.current).cloned();
+        let (Some(pattern), Some(found)) = (&self.pattern, found) else {
+            return;
         };
-        if replaced {
-            if self.uses_pattern() {
-                self.refresh(editor, cx);
-            }
-            self.message = "Replaced 1 match".into();
-            self.show_current(editor, cx);
-        }
+        let text = editor.read(cx).text().to_string();
+        let Some(replacement) = pattern.replacement(&text, &found, &template, limit) else {
+            self.message = too_large("Replace", limit);
+            return;
+        };
+        // The next match is looked for behind the text just put in.
+        let after = found.start + replacement.len();
+        editor.update(cx, |editor, cx| {
+            editor.set_selected_range(found, cx);
+            editor.replace(replacement, window, cx);
+            editor.set_selected_range(after..after, cx);
+        });
+        self.refresh(editor, cx);
+        self.message = "Replaced 1 match".into();
+        self.show_current(editor, cx);
     }
 
     /// Replaces every match in one edit, unless the document would grow past
@@ -327,39 +350,37 @@ impl SearchBar {
         window: &mut Window,
         cx: &mut App,
     ) {
+        let Some(pattern) = &self.pattern else { return };
         let template = self.replacement.read(cx).value().to_string();
-        let state = editor.read(cx);
-        let mut text = state.text().clone();
-        let count = if let (true, Some(pattern)) = (self.uses_pattern(), &self.pattern) {
-            let replaced = pattern.replace_all(&text.to_string(), &template, limit);
-            let Some((changed, count)) = replaced else {
-                self.message = too_large("Replace All", limit);
-                return;
-            };
-            text = changed.into();
-            count
-        } else {
-            let found = state.search_session().matcher.matched_ranges();
-            let matched = found.iter().map(|range| range.len()).sum();
-            if !fits_after_replacing(text.len(), matched, found.len(), template.len(), limit) {
-                self.message = too_large("Replace All", limit);
-                return;
-            }
-            for range in found.iter().rev() {
-                text.replace(range.clone(), &template);
-            }
-            found.len()
+        let text = editor.read(cx).text().to_string();
+        let Some((changed, count)) = pattern.replace_all(&text, &template, limit) else {
+            self.message = too_large("Replace All", limit);
+            return;
         };
         if count > 0 {
-            editor.update(cx, |editor, cx| exchange_all(editor, &text, window, cx));
+            let changed = changed.into();
+            editor.update(cx, |editor, cx| exchange_all(editor, &changed, window, cx));
         }
-        if self.uses_pattern() {
-            self.refresh(editor, cx);
-        }
+        self.refresh(editor, cx);
         self.message = match count {
             0 => "No matches to replace".into(),
             count => format!("Replaced {}", counted(count, "match")),
         };
+    }
+
+    /// Looks for `search` from now on.
+    fn look_for(&mut self, search: Search, window: &mut Window, cx: &mut App) {
+        self.options = search.options;
+        (self.query).update(cx, |query, cx| query.set_value(search.query, window, cx));
+    }
+
+    /// What it looks for, if anything.
+    fn search(&self, cx: &App) -> Option<Search> {
+        let query = self.query.read(cx).value().to_string();
+        (!query.is_empty()).then_some(Search {
+            query,
+            options: self.options,
+        })
     }
 
     fn focus_field(&self, window: &mut Window, cx: &mut App) {
@@ -389,33 +410,121 @@ impl Workbench {
         }
     }
 
-    /// Shows a bar in `mode` and gives it the keyboard. A search is in the
-    /// text of a view if that has the keyboard, and else in the active source.
+    /// What to search in: the text of a view if that has the keyboard, and else
+    /// the active source.
+    fn searched(&self) -> Option<Searched> {
+        if let Some(prefix) = self.focused_text.as_deref() {
+            return Some(Searched::Text(prefix.into()));
+        }
+        let active = self.platform.shell().active_document()?;
+        Some(Searched::Document(active.id))
+    }
+
+    /// What to look for in `input`: the text that is selected in one line of it,
+    /// or else what was searched last. What the last search found does not take
+    /// its place.
+    fn wanted(&self, input: &EditorState) -> Option<Search> {
+        let last = self.last_search.clone();
+        let selected = input.text().slice(input.selected_range()).to_string();
+        let is_found = |last: &Search| last.finds(&selected);
+        if selected.is_empty() || selected.contains('\n') || last.as_ref().is_some_and(is_found) {
+            return last;
+        }
+        let options = last.map(|last| last.options).unwrap_or_default();
+        Some(Search {
+            query: options.query_of(&selected),
+            options,
+        })
+    }
+
+    /// Shows a bar in `mode` and gives it the keyboard. While its search field has
+    /// that already, the query stays.
     pub(super) fn open_bar(&mut self, mode: BarMode, window: &mut Window, cx: &mut Context<Self>) {
-        let text = (self.focused_text.as_deref())
-            .filter(|_| mode == BarMode::Find)
-            .map(|prefix| Searched::Text(prefix.into()));
         let active = self.platform.shell().active_document();
-        let Some(searched) = text.or(active.map(|active| Searched::Document(active.id))) else {
-            return;
+        let searched = match mode {
+            BarMode::Find => self.searched(),
+            _ => active.map(|active| Searched::Document(active.id)),
         };
+        let Some(searched) = searched else { return };
         let Some((input, bar)) = self.search_bar(&searched) else {
             return;
         };
         if mode == BarMode::Replace && !bar.editable {
             return;
         }
+        let is_in_use = bar.is_searching() && bar.has_keyboard(window, cx);
+        let wanted = (!is_in_use && mode != BarMode::GoToLine)
+            .then(|| self.wanted(input.read(cx)))
+            .flatten();
+        let Some((_, bar)) = self.search_bar(&searched) else {
+            return;
+        };
         bar.mode = Some(mode);
         bar.message.clear();
-        bar.problem.clear();
+        if let Some(wanted) = &wanted {
+            bar.look_for(wanted.clone(), window, cx);
+        }
         if mode == BarMode::GoToLine {
-            input.update(cx, |input, cx| input.close_search(cx));
+            bar.problem.clear();
+            bar.mark(&input, cx);
             bar.line
                 .update(cx, |line, cx| line.set_value("", window, cx));
         } else {
             bar.refresh(&input, cx);
         }
         bar.focus_field(window, cx);
+        if wanted.is_some() {
+            self.last_search = wanted;
+        }
+        cx.notify();
+    }
+
+    /// Goes to the next match of what was searched last, or to the one before,
+    /// without a bar. If nothing was searched, looks for the word at the caret.
+    /// An open bar goes on with its own query.
+    pub(super) fn find_again(
+        &mut self,
+        forward: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(searched) = self.searched() else {
+            return;
+        };
+        let Some((input, bar)) = self.search_bar(&searched) else {
+            return;
+        };
+        if bar.is_searching() {
+            self.step_search(&searched, forward, cx);
+            return;
+        }
+        input.update(cx, |input, cx| input.focus(window, cx));
+        let text = input.read(cx);
+        let search = (self.last_search.clone())
+            .or_else(|| self.wanted(text))
+            .or_else(|| word_search(text));
+        let Some(search) = search else {
+            (self.platform.shell_mut()).set_status("There is no word at the caret to find");
+            return;
+        };
+        self.last_search = Some(search.clone());
+        let Some((_, bar)) = self.search_bar(&searched) else {
+            return;
+        };
+        let query = search.query.clone();
+        bar.look_for(search, window, cx);
+        bar.refresh(&input, cx);
+        bar.step(forward, &input, cx);
+        let found = if !bar.problem.is_empty() {
+            bar.problem.clone()
+        } else if bar.matches.is_empty() {
+            format!("No match for {query}")
+        } else {
+            let total = bar.matches.len();
+            format!("Match {} of {total} for {query}", bar.current + 1)
+        };
+        self.reveal_match(&searched, cx);
+        self.platform.shell_mut().set_status(found);
         cx.notify();
     }
 
@@ -430,10 +539,8 @@ impl Workbench {
             return;
         };
         bar.mode = None;
-        input.update(cx, |input, cx| {
-            input.close_search(cx);
-            input.focus(window, cx);
-        });
+        bar.mark(&input, cx);
+        input.update(cx, |input, cx| input.focus(window, cx));
         cx.notify();
     }
 
@@ -460,13 +567,16 @@ impl Workbench {
         let Some((input, bar)) = self.search_bar(searched) else {
             return;
         };
-        if !matches!(bar.mode, Some(BarMode::Find | BarMode::Replace)) {
+        if !bar.is_searching() {
             return;
         }
         bar.refresh(&input, cx);
         if reveal {
             bar.message.clear();
             bar.show_current(&input, cx);
+            if let Some(search) = bar.search(cx) {
+                self.last_search = Some(search);
+            }
             self.reveal_match(searched, cx);
         }
         cx.notify();
@@ -571,7 +681,6 @@ impl Workbench {
                     cx,
                 );
                 input.update(cx, |input, cx| {
-                    input.close_search(cx);
                     input.set_cursor_position(editor_position(point), window, cx)
                 });
                 self.platform.shell_mut().set_status(format!(
@@ -588,6 +697,16 @@ impl Workbench {
     }
 }
 
+/// A search for the word at the caret of `input`.
+fn word_search(input: &EditorState) -> Option<Search> {
+    let text = input.text().to_string();
+    let word = word_at(&text, input.cursor())?;
+    Some(Search {
+        query: text[word].to_owned(),
+        options: SearchOptions::default(),
+    })
+}
+
 /// What the bar shows now, already read from the editor and its fields.
 pub(super) struct BarView {
     searched: Searched,
@@ -602,13 +721,13 @@ pub(super) struct BarView {
 }
 
 impl SearchBar {
-    pub(super) fn view(&self, searched: Searched, editor: &EditorState) -> Option<BarView> {
+    pub(super) fn view(&self, searched: Searched) -> Option<BarView> {
         Some(BarView {
             searched,
             mode: self.mode?,
             options: self.options,
             editable: self.editable,
-            count: self.count(editor),
+            count: self.count(),
             message: if self.problem.is_empty() || self.mode == Some(BarMode::GoToLine) {
                 self.message.clone()
             } else {

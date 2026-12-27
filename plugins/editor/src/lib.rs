@@ -116,6 +116,10 @@ pub const COMMAND_RELOAD: &str = "projects.reload";
 
 /// Shows the find bar of the active source document.
 pub const COMMAND_FIND: &str = "editor.find";
+/// Goes to the next match of the last search.
+pub const COMMAND_FIND_NEXT: &str = "editor.find-next";
+/// Goes to the match of the last search before the selection.
+pub const COMMAND_FIND_PREVIOUS: &str = "editor.find-previous";
 /// Shows the find bar with its replacement field.
 pub const COMMAND_REPLACE: &str = "editor.replace";
 /// Shows the bar that moves the cursor to a line, or a line and column.
@@ -427,9 +431,17 @@ fn register_history(
     Ok(())
 }
 
-/// Adds the Edit menu with Find and Replace, and Go to Line in the Go menu.
+/// Adds the Edit menu with the commands to find and replace, and Go to Line in the
+/// Go menu.
 fn register_search(cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
     cx.menu(MenuId::literal(MENU_EDIT), "Edit", 50)?;
+    let go_on = |id, title, command| {
+        let resolve = move |shell: &Shell| commands::can_search(shell).map(|()| command);
+        CommandDefinition::new(CommandId::literal(id), title, move |cx| {
+            commands::run_line_command(cx, resolve)
+        })
+        .available_when(|shell, _, _| commands::can_search(shell))
+    };
     let commands = [
         CommandDefinition::new(CommandId::literal(COMMAND_FIND), "Find", commands::find)
             .available_when(|shell, _, _| commands::can_search(shell)),
@@ -445,6 +457,12 @@ fn register_search(cx: &mut ActivationContext<'_>) -> Result<(), ActivationError
             commands::go_to_line,
         )
         .available_when(|shell, _, _| commands::can_go_to_line(shell)),
+        go_on(COMMAND_FIND_NEXT, "Find Next", LineCommand::FindNext),
+        go_on(
+            COMMAND_FIND_PREVIOUS,
+            "Find Previous",
+            LineCommand::FindPrevious,
+        ),
     ];
     for definition in commands {
         cx.register_command(definition)?;
@@ -458,6 +476,22 @@ fn register_search(cx: &mut ActivationContext<'_>) -> Result<(), ActivationError
             "Replace",
             "ctrl-h",
             201,
+        ),
+        (
+            MENU_EDIT,
+            COMMAND_FIND_NEXT,
+            "find-next",
+            "Find Next",
+            "f3",
+            202,
+        ),
+        (
+            MENU_EDIT,
+            COMMAND_FIND_PREVIOUS,
+            "find-previous",
+            "Find Previous",
+            "shift-f3",
+            203,
         ),
         (
             MENU_GO,

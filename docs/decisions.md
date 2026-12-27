@@ -1149,12 +1149,14 @@ restored position moves by the width of the title bar at every start.
   workbench draws a bar with plain GPUI elements and component buttons and
   inputs, with stable semantic ids (`doc.find.*`, `doc.goto.*`). The component's
   panel is turned off with `searchable(false)`; otherwise it would take Ctrl+F
-  and Ctrl+H first. The component documents this route: a custom search UI
-  drives the session without the panel.
-- **Whole-word and regular-expression matches are not highlighted.** The
-  component draws only the matches of its own session, which cannot be given
-  ranges. The bar selects the current match instead. Extending the component or
-  drawing highlights in the workbench was not worth a second highlighting path.
+  and Ctrl+H first.
+- **Own matches, not the component's session.** The session finds plain text only,
+  begins at the top of the page instead of at the caret, cannot be told which
+  match is the current one and draws nothing while the window is in the
+  background. Next to it the bar needed a second way for whole words and
+  regular expressions, whose matches stayed invisible while the search field had
+  the keyboard. The bar now finds everything with `Pattern` and shows it with the
+  component's range decorations and scroll bar marks.
 - **Replacement is an edit of the editor.** Replace and Replace All call the
   editor's own methods, so the edit reaches the document through the same event
   as typing; no replacement path was added to the document session.

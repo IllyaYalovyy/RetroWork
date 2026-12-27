@@ -101,8 +101,9 @@ fn printed_lines_are_copied_searched_and_followed_to_their_places(cx: &mut TestA
     // match in view.
     let mut ui = Ui::new(&mut driver);
     ui.press("ctrl-f").unwrap();
+    ui.expect_text("view.test.printer.find.query", "line 59")
+        .unwrap();
     ui.type_text("line 3").unwrap();
-    ui.press("enter").unwrap();
     ui.expect_text("view.test.printer.find.count", "1/11")
         .unwrap();
     ui.press("escape").unwrap();

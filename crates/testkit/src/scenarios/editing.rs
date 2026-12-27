@@ -101,7 +101,7 @@ pub fn find_and_replace_in_active_source(ui: &mut Ui<'_>) -> Outcome {
     ui.expect_selected("doc.find.regex", true)?;
     ui.click("doc.find.query")?;
     type_query(ui, "gr(e+)n")?;
-    ui.expect_text("doc.find.count", "1/2")?;
+    ui.expect_text("doc.find.count", "2/2")?;
     ui.expect_text("doc.selection", "green")?;
     ui.checkpoint("regular-expression-found")?;
     type_query(ui, "(open")?;
@@ -112,6 +112,7 @@ pub fn find_and_replace_in_active_source(ui: &mut Ui<'_>) -> Outcome {
 
     // Edit > Replace and Replace All edit the document.
     ui.press("escape")?;
+    ui.press("ctrl-home")?;
     ui.click("menu.edit")?;
     ui.click("menu.edit.replace")?;
     ui.expect_present("doc.find.replacement")?;

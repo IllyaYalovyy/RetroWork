@@ -1,8 +1,8 @@
 //! Editing commands on the active source's editor: Undo, Redo, Select All, the
 //! clipboard commands Cut, Copy and Paste, and on lines Indent, Outdent, Toggle
 //! Comment, Duplicate Line, Move Line Up and Down, and Delete Line. Copy and
-//! Select All also work on the text of a view. Folding code and adding carets are
-//! here too.
+//! Select All also work on the text of a view, and so do Find Next and Find
+//! Previous. Folding code and adding carets are here too.
 //!
 //! The editor component does all but the last five itself, so those commands
 //! ask it through its own actions. It changes the line of a selection's end
@@ -46,8 +46,14 @@ impl Workbench {
         };
         let in_review = (self.source_editors.values())
             .any(|source| source.input == editor && source.place.review.is_some());
-        editor.update(cx, |editor, cx| editor.focus(window, cx));
+        // The search field keeps the keyboard while the user goes on from there.
+        let is_search = matches!(command, LineCommand::FindNext | LineCommand::FindPrevious);
+        if !is_search {
+            editor.update(cx, |editor, cx| editor.focus(window, cx));
+        }
         match command {
+            LineCommand::FindNext => self.find_again(true, window, cx),
+            LineCommand::FindPrevious => self.find_again(false, window, cx),
             LineCommand::Indent => shift_lines(&Indent, &editor, window, cx),
             LineCommand::Outdent => shift_lines(&Outdent, &editor, window, cx),
             // With nothing selected the component would put an empty text on

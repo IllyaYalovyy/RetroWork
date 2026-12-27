@@ -871,6 +871,53 @@ fn find_and_replace_search_the_source_by_keyboard_and_pointer(cx: &mut TestAppCo
     scenarios::find_and_replace_in_active_source(&mut ui).unwrap();
 }
 
+/// The bar starts with the selected text. The search goes on without the bar, also
+/// in another file.
+#[gpui::test]
+fn the_last_search_goes_on_without_the_bar_and_in_other_files(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let directory = tempfile::tempdir().unwrap();
+    let settings = directory.path().join("settings.toml");
+    let [first, second] = ["first.txt", "second.txt"].map(|name| directory.path().join(name));
+    fs::write(&first, "red green\nredo red\n").unwrap();
+    fs::write(&second, "green\ngreen red\n").unwrap();
+    let platform = editing_platform(&settings, &[&second, &first]);
+    let mut driver = Headless::launch(cx, platform);
+    let mut ui = Ui::new(&mut driver);
+    let is_at = |ui: &mut Ui<'_>, place: &str| {
+        let place = format!("{place} (3 selected)");
+        ui.expect_text("status.position", &place).unwrap();
+        ui.expect_text("doc.selection", "red").unwrap();
+    };
+    ui.click("doc.source").unwrap();
+    ui.press("ctrl-home").unwrap();
+    ui.press_repeatedly("shift-right", 3).unwrap();
+    ui.press("ctrl-f").unwrap();
+    ui.expect_text("doc.find.query", "red").unwrap();
+    ui.expect_text("doc.find.count", "1/3").unwrap();
+    ui.click("doc.find.word").unwrap();
+    ui.expect_text("doc.find.count", "1/2").unwrap();
+    ui.press("escape").unwrap();
+
+    ui.press("f3").unwrap();
+    is_at(&mut ui, "Ln 2, Col 9");
+    ui.expect_text("status.message", "Match 2 of 2 for red")
+        .unwrap();
+    ui.press("f3").unwrap();
+    is_at(&mut ui, "Ln 1, Col 4");
+    ui.press("shift-f3").unwrap();
+    is_at(&mut ui, "Ln 2, Col 9");
+    ui.expect_absent("doc.find.query").unwrap();
+
+    let tab = format!("doc.tab.projects.source:{}", second.display());
+    ui.click(&tab).unwrap();
+    ui.press("f3").unwrap();
+    is_at(&mut ui, "Ln 2, Col 10");
+    ui.press("ctrl-f").unwrap();
+    ui.expect_text("doc.find.query", "red").unwrap();
+    ui.expect_selected("doc.find.word", true).unwrap();
+}
+
 #[gpui::test]
 fn line_commands_and_bracket_matching_work_by_keyboard_and_pointer(cx: &mut TestAppContext) {
     cx.background_executor.allow_parking();

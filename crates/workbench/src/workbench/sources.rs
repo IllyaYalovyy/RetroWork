@@ -762,7 +762,7 @@ impl Workbench {
         let editor = (self.source_editors.get(&view.document))
             .filter(|editor| editor.place == view.place)?;
         let searched = Searched::Document(view.document);
-        let bar = (editor.bar.as_ref()?).view(searched, editor.input.read(cx))?;
+        let bar = (editor.bar.as_ref()?).view(searched)?;
         Some(Self::render_bar(&self.frame, &view.prefix, bar, window, cx).into_any_element())
     }
 

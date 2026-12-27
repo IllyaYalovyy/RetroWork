@@ -200,6 +200,8 @@ pub struct Workbench {
     /// those that have the keyboard.
     texts: HashMap<String, render::ShownText>,
     focused_text: Option<String>,
+    /// What the user looked for last in a text.
+    last_search: Option<find::Search>,
     /// The tab rows of the docks and the documents, by name.
     tab_strips: HashMap<String, TabStrip>,
     /// How the user goes through the document tabs, while they do.
@@ -436,6 +438,7 @@ impl Workbench {
             markdown: HashMap::new(),
             texts: HashMap::new(),
             focused_text: None,
+            last_search: None,
             tab_strips: HashMap::new(),
             passing: None,
             view_inputs: BTreeMap::new(),

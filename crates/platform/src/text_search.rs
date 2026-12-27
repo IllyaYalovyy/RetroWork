@@ -1,8 +1,4 @@
 //! Searching and replacing text, and reading a place typed by the user.
-//!
-//! Plain searches (no whole-word or regular-expression option) are the
-//! editor component's own search. A [`Pattern`] covers what it lacks: whole
-//! words and regular expressions, with the same case option.
 
 use crate::TextPoint;
 use regex::{Captures, Regex, RegexBuilder};
@@ -24,22 +20,6 @@ fn allowed_size(text_len: usize, limit: usize) -> usize {
     limit.max(text_len)
 }
 
-/// Whether replacing `count` matches that cover `matched` bytes of a text of
-/// `text_len` bytes with `template_len` bytes each stays within `limit`.
-/// Used for searches that do not build the new text here.
-pub fn fits_after_replacing(
-    text_len: usize,
-    matched: usize,
-    count: usize,
-    template_len: usize,
-    limit: usize,
-) -> bool {
-    let size = count
-        .checked_mul(template_len)
-        .and_then(|added| text_len.checked_sub(matched)?.checked_add(added));
-    size.is_some_and(|size| size <= allowed_size(text_len, limit))
-}
-
 /// The largest compiled pattern, in bytes. A user-typed regular expression
 /// cannot make the search use more memory than this.
 const PATTERN_LIMIT: usize = 1 << 20;
@@ -58,9 +38,13 @@ pub struct SearchOptions {
 }
 
 impl SearchOptions {
-    /// A literal query, found anywhere, which the editor component searches.
-    pub fn is_plain(self) -> bool {
-        !self.whole_word && !self.regex
+    /// The query that finds `text` as it is written.
+    pub fn query_of(self, text: &str) -> String {
+        if self.regex {
+            regex::escape(text)
+        } else {
+            text.to_owned()
+        }
     }
 }
 
@@ -267,10 +251,11 @@ mod tests {
     }
 
     #[test]
-    fn plain_options_are_the_editor_components_search() {
-        assert!(SearchOptions::default().is_plain());
-        assert!(!WORDS.is_plain());
-        assert!(!REGEX.is_plain());
+    fn a_selected_text_is_found_as_it_is_written() {
+        for options in [WORDS, REGEX] {
+            let query = options.query_of("a.c");
+            assert_eq!(spans(&query, options, "abc a.c"), [(4, 7)]);
+        }
     }
 
     #[test]
@@ -467,15 +452,6 @@ mod tests {
         let (changed, count) = regex.replace_all("abbbbb", "XX", 6).unwrap();
         assert_eq!((changed.as_str(), count), ("XXXX", 2));
         assert_eq!(regex.replace_all("abbbbb", "XXXX", 6), None);
-    }
-
-    #[test]
-    fn the_size_after_replacing_is_checked_without_overflow() {
-        assert!(fits_after_replacing(10, 4, 2, 3, 12));
-        assert!(!fits_after_replacing(10, 4, 2, 3, 11));
-        assert!(fits_after_replacing(10, 10, 5, 0, 0));
-        assert!(!fits_after_replacing(10, 2, usize::MAX, 2, usize::MAX));
-        assert!(!fits_after_replacing(10, 11, 1, 1, 100));
     }
 
     fn lengths(lines: &'static [usize]) -> impl Fn(usize) -> usize {
