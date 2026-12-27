@@ -1020,12 +1020,22 @@ fn deleted_files_are_flagged_and_a_returning_file_clears_the_flag() {
     });
     assert_eq!(session.text(), "tool source\n");
     assert!(!session.status().dirty);
-    assert!(output_mentions(&platform, "deleted on disk"));
+    // Nothing is lost, so the status bar is left to the command that did this.
+    assert!(output_mentions(&platform, "was deleted on disk"));
+    assert!(!platform.shell().status().contains("on disk"));
+    let detail = |platform: &Platform| {
+        let shell = platform.shell();
+        shell.tab_names(shell.editor_groups().focused())[0]
+            .detail
+            .clone()
+    };
+    assert_eq!(detail(&platform).as_deref(), Some("deleted"));
     fs::write(&path, "tool source\n").unwrap();
     // A writer that truncates first may be seen empty before it finishes.
     settle(&mut platform, "file restored", |_| {
         session.text() == "tool source\n" && session.status().external.is_none()
     });
+    assert_eq!(detail(&platform), None);
 }
 
 #[test]
@@ -1092,7 +1102,7 @@ fn read_only_documents_follow_the_file_too() {
     });
     fs::remove_file(&path).unwrap();
     settle(&mut platform, "read-only deletion shown", |p| {
-        text(p).1 == "Conflict: file deleted on disk"
+        text(p).1.starts_with("Deleted on disk")
     });
     assert_eq!(text(&platform).0, "newer");
     fs::write(&path, "back").unwrap();

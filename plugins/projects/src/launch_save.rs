@@ -1032,6 +1032,7 @@ impl SourceRevision {
                 return Err(self.save_error(error));
             }
             if let Some(conflict) = &status.external {
+                let conflict = conflict.message(true);
                 return Err(self.error(&format!("{conflict}. Resolve the disk conflict and retry")));
             }
             if shell.edit_file_reserved(&self.path, self.session.file_identity()) {

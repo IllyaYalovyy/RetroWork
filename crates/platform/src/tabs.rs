@@ -11,6 +11,7 @@ use crate::{
     Shell,
     core::{MENU_FILE, MENU_WINDOW},
     document_file,
+    document_session::ExternalChange,
 };
 
 /// Brings the tab on the right of the current one to the front (Window > Next Tab,
@@ -114,8 +115,9 @@ pub struct TabName {
     pub document: DocumentId,
     /// The title of the document, with a mark while it has unsaved edits.
     pub title: String,
-    /// The folders that tell its file apart from another one of this title.
-    pub folder: Option<String>,
+    /// What stands behind the title: the folders that tell its file apart from
+    /// another one of this title, and that the file is gone.
+    pub detail: Option<String>,
 }
 
 /// For each tab, given its title and file, the fewest last folders of its file
@@ -165,14 +167,20 @@ impl Shell {
                 .collect::<Vec<_>>(),
         );
         (documents.into_iter().zip(folders))
-            .map(|(document, folder)| TabName {
-                document: document.id,
-                title: if document.provider.can_close().is_err() {
-                    format!("{} *", document.title)
-                } else {
-                    document.title.clone()
-                },
-                folder,
+            .map(|(document, folder)| {
+                let is_gone = (document.provider.session())
+                    .is_some_and(|it| it.status().external == Some(ExternalChange::Removed));
+                let gone = is_gone.then(|| "deleted".to_owned());
+                let detail: Vec<_> = folder.into_iter().chain(gone).collect();
+                TabName {
+                    document: document.id,
+                    title: if document.provider.can_close().is_err() {
+                        format!("{} *", document.title)
+                    } else {
+                        document.title.clone()
+                    },
+                    detail: (!detail.is_empty()).then(|| detail.join(" · ")),
+                }
             })
             .collect()
     }
@@ -311,8 +319,8 @@ fn tab_choices(shell: &Shell) -> Vec<Choice> {
             let Document { kind, resource, .. } = shell.document(tab.document)?;
             Some(Choice {
                 id: format!("{kind}:{resource}"),
-                label: match tab.folder {
-                    Some(folder) => format!("{} ({folder})", tab.title),
+                label: match tab.detail {
+                    Some(detail) => format!("{} ({detail})", tab.title),
                     None => tab.title,
                 },
                 args: json!({ "kind": kind, "resource": resource }),

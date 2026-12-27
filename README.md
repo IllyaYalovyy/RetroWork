@@ -1699,13 +1699,15 @@ or edits made while reading preserve the buffer.
 
 Open files are watched for changes made by other programs, including deletion
 and atomic replacement (write a temporary file, then rename it). A document
-without unsaved edits shows the new contents, noted in Output, in the same way as
-after Reload from Disk. A document with unsaved edits keeps its text and shows
-*Conflict: file changed on disk* (or *deleted on disk*) until you reload from disk
-or save. Saving over a conflict is refused. Your own saves are not reported as
-changes. Files that you may not write follow the disk, too. Watching ends when the tab
-closes.
-If the system cannot watch a file, Output says so and that file is not monitored.
+without unsaved edits shows the new contents, noted in Output, in the same way
+as after Reload from Disk. A document with unsaved edits keeps its text and
+shows *Conflict: file changed on disk* (or *deleted on disk*) until you reload
+from disk or save. Saving over a conflict is refused. If a file is gone, for
+example because you switched to another branch, its tab says *deleted* and
+keeps the text until you close it or the file comes back. Your own saves are
+not reported as changes. Files that you may not write follow the disk, too.
+Watching ends when the tab closes. If the system cannot watch a file, Output
+says so and that file is not monitored.
 
 ## Keyboard shortcuts
 

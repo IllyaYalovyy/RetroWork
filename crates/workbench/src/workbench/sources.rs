@@ -49,8 +49,8 @@ use retrowork_platform::{
     SourceModel, TextPoint,
     brackets::{MAX_SCANNED_BYTES, matching_bracket},
     document_session::{
-        Diagnostic, DocumentSession, Occurrence, SemanticColor, SemanticHighlighting, SemanticKind,
-        SourceEdit,
+        Diagnostic, DocumentSession, ExternalChange, Occurrence, SemanticColor,
+        SemanticHighlighting, SemanticKind, SourceEdit,
     },
 };
 use std::{cmp::Reverse, sync::Arc};
@@ -905,13 +905,20 @@ impl Workbench {
     ) -> Option<AnyElement> {
         let status = model.editing.as_ref().map(|session| session.status());
         let error = status.as_ref().and_then(|status| status.error.as_ref());
+        let has_edits = status.as_ref().is_some_and(|status| status.dirty);
         let external = status.as_ref().and_then(|status| status.external.as_ref());
         let (text, severity) = if let Some(error) = error {
             (format!("Save failed: {error}"), Severity::Error)
         } else if source.protected {
             ("File update in progress".to_owned(), Severity::Note)
         } else if let Some(change) = external {
-            (change.to_string(), Severity::Warning)
+            let is_gone = *change == ExternalChange::Removed && !has_edits;
+            let severity = if is_gone {
+                Severity::Note
+            } else {
+                Severity::Warning
+            };
+            (change.message(has_edits), severity)
         } else if !model.message.is_empty() {
             (model.message.clone(), Severity::Note)
         } else {
@@ -972,7 +979,7 @@ impl Workbench {
             } else if status.saving {
                 "Saving…".to_owned()
             } else if let Some(change) = &status.external {
-                change.to_string()
+                change.message(status.dirty)
             } else if status.dirty {
                 "Modified".to_owned()
             } else {

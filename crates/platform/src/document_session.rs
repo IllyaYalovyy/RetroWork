@@ -11,7 +11,6 @@ use ropey::Rope;
 use std::{
     cell::RefCell,
     collections::BTreeMap,
-    fmt,
     ops::Range,
     path::PathBuf,
     rc::Rc,
@@ -142,12 +141,15 @@ pub enum ExternalChange {
     Unreadable(String),
 }
 
-impl fmt::Display for ExternalChange {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl ExternalChange {
+    /// What the user is told about it. A file that is gone is in conflict only with
+    /// unsaved edits.
+    pub fn message(&self, has_edits: bool) -> String {
         match self {
-            Self::Modified => f.write_str("Conflict: file changed on disk"),
-            Self::Removed => f.write_str("Conflict: file deleted on disk"),
-            Self::Unreadable(reason) => write!(f, "Conflict: cannot read file on disk ({reason})"),
+            Self::Modified => "Conflict: file changed on disk".into(),
+            Self::Removed if has_edits => "Conflict: file deleted on disk".into(),
+            Self::Removed => "Deleted on disk. Save As… can write it again.".into(),
+            Self::Unreadable(reason) => format!("Conflict: cannot read file on disk ({reason})"),
         }
     }
 }

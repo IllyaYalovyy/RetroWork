@@ -390,18 +390,17 @@ fn deleted_and_unreadable_files_are_flagged_and_a_returning_file_resolves_them()
             .status()
             .external
             .unwrap()
-            .to_string()
+            .message(false)
             .contains("cannot read")
     );
     fs::write(&path, "returned").unwrap();
     assert!(matches!(observe(&session), Observed::Refreshed(_)));
     assert_eq!(session.status().external, None);
+    let gone = ExternalChange::Removed;
+    assert_eq!(gone.message(true), "Conflict: file deleted on disk");
+    assert!(gone.message(false).starts_with("Deleted on disk"));
     assert_eq!(
-        ExternalChange::Removed.to_string(),
-        "Conflict: file deleted on disk"
-    );
-    assert_eq!(
-        ExternalChange::Modified.to_string(),
+        ExternalChange::Modified.message(true),
         "Conflict: file changed on disk"
     );
 }

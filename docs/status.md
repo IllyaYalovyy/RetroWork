@@ -2340,7 +2340,8 @@ result through `DocumentSession::observe`, which:
 - keeps a document with unsaved edits and records `ExternalChange::Modified`,
   `Removed` or `Unreadable`, shown by the workbench as *Conflict: …* in the
   save state; a successful reload or save, or the file matching the baseline
-  again, clears it.
+  again, clears it. A clean document whose file was removed is not in conflict:
+  its tab says so, and nothing else needs the user.
 
 A queue overflow or watcher error flags every document and marks every watched
 directory stale, since a removal event may have been lost. A removed or renamed

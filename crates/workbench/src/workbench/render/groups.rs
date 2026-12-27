@@ -204,7 +204,7 @@ impl Workbench {
         let TabName {
             document,
             title,
-            folder,
+            detail,
         } = name;
         let button = if pinned {
             let (id, tip) = (format!("{element_id}.unpin"), format!("Unpin {title}"));
@@ -225,7 +225,7 @@ impl Workbench {
             .and_then(|document| Some(document.backing_file()?.display().to_string()))
             .filter(|_| self.menu.is_none());
         let element = self
-            .tab(element_id, &title, folder, selected, emphasized)
+            .tab(element_id, &title, detail, selected, emphasized)
             .when(preview, |tab| tab.italic())
             .when_some(file, |tab, file| {
                 tab.tooltip(probed_tooltip(file, "tab-path", &self.frame))

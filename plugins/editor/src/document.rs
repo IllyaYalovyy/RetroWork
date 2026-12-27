@@ -1672,9 +1672,16 @@ impl SourceDocument {
                 );
             }
             Observed::Flagged(change) => {
-                let message = format!("{}: {change}", path.display());
-                cx.shell.set_status(&message);
-                cx.shell.output().append(message, Tone::Warning);
+                let has_edits = self.session().is_some_and(|it| it.status().dirty);
+                if change == ExternalChange::Removed && !has_edits {
+                    // A command such as the switch to another branch did it.
+                    let message = format!("{} was deleted on disk", path.display());
+                    cx.shell.output().append(message, Tone::Info);
+                } else {
+                    let message = format!("{}: {}", path.display(), change.message(has_edits));
+                    cx.shell.set_status(&message);
+                    cx.shell.output().append(message, Tone::Warning);
+                }
             }
         }
     }
@@ -1709,7 +1716,7 @@ impl SourceDocument {
                 ExternalChange::Unreadable(reason)
             }
         };
-        let message = change.to_string();
+        let message = change.message(false);
         if *self.hint.borrow() == message {
             return Observed::Unchanged;
         }
