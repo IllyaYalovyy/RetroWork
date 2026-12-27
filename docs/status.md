@@ -552,7 +552,8 @@ to closed files, but the marks of such a file are right when it is opened.
   workspace status already names. Work with a reported percentage shows a
   bar, other work a spinner; both stop when the work ends, fails or the
   server goes idle. It shows **Analysis unavailable** with an error icon if
-  the server fails and **Partial analysis** with a warning icon if it reports
+  the server fails, and with a warning icon **Analysis not responding** after a
+  request without an answer in time and **Partial analysis** if the server reports
   missing parts. If the selected project's workspace lookup fails, the status
   includes its failure alongside any active work from another project.
 - Status labels stay short: a narrow window cuts the transient message first.

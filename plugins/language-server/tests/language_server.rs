@@ -6740,6 +6740,9 @@ fn interactive_timeout_cancels_and_restart_accepts_only_the_new_process_answer()
             .status()
             .contains("Restart Language Servers")
     );
+    let mut labels = platform.contributions().status_items(platform.shell());
+    assert!(labels.any(|label| label.ends_with("Analysis not responding")));
+    drop(labels);
     settle_log(
         &mut platform,
         &project,

@@ -937,8 +937,14 @@ impl LanguageServers {
             }
             ServerState::Failed(error) => {
                 details.push(error);
-                severity = Some(Severity::Error);
-                "Analysis unavailable".into()
+                let (state, level) = if server.state == ServerState::Ready {
+                    // It runs, and may answer the next request.
+                    ("Analysis not responding", Severity::Warning)
+                } else {
+                    ("Analysis unavailable", Severity::Error)
+                };
+                severity = Some(level);
+                state.into()
             }
             ServerState::Ready => match server.progress.current() {
                 Some((title, done, message)) => {
