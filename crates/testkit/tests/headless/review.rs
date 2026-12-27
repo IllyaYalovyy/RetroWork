@@ -783,8 +783,11 @@ fn changes_that_no_test_runs_are_found_in_the_review(cx: &mut TestAppContext) {
     // No test fails without two of the changes.
     ui.expect_absent("doc.review.unnoticed").unwrap();
     ui.click("doc.review.try").unwrap();
-    ui.expect_text("doc.review.unnoticed", "2 unnoticed")
-        .unwrap();
+    // The tests run four times, each time in a sandbox of its own.
+    ui.allowing(Duration::from_secs(60), |ui| {
+        ui.expect_text("doc.review.unnoticed", "2 unnoticed")
+    })
+    .unwrap();
     ui.expect_text("status.message", "No test notices 2 of 3 changes")
         .unwrap();
     ui.expect_text(
