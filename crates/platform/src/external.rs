@@ -797,9 +797,8 @@ pub(crate) fn register_command(
                     Err(error) => {
                         let message = format!("{title} failed (plugin `{plugin}`): {error}");
                         cx.shell.trace_mut().record("plugin.failed", &message);
-                        cx.shell.output().append(&message, Tone::Error);
                         cx.shell.show_view(ViewId::literal(VIEW_OUTPUT));
-                        cx.shell.set_status(message);
+                        cx.shell.report_failure(message);
                     }
                 }));
         });

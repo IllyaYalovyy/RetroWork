@@ -12,7 +12,8 @@ use crate::{
 use retrowork_platform::{
     CommandContext, CommandError, DesktopRequest, DocumentFactory, DocumentId, Inbox, InputAction,
     ModuleResource, NativeValue, OpenedDocument, Question, ResourceChange, Reveal, Shell,
-    SourceModel, TextPoint, Tone, ViewContent, ViewEvent, ViewProvider,
+    SourceModel, TextPoint, Tone, ViewContent, ViewEvent, ViewId, ViewProvider,
+    core::VIEW_OUTPUT,
     document_file::{self, Destination, Disk, DocumentFile, FileError, FileIdentity, FileView},
     document_session::{
         DocumentSession, ExternalChange, Observed, RecoveryOutcome, SaveTask, SourceEvent, Unsaved,
@@ -241,10 +242,8 @@ fn report_file_error(
         .unwrap_or(path.as_os_str())
         .to_string_lossy();
     let message = format!("Cannot {action} {name}: {error}");
-    cx.shell.set_status(&message);
-    cx.shell
-        .output()
-        .append(format!("{message} ({})", path.display()), Tone::Error);
+    (cx.shell.output()).append(format!("{message} ({})", path.display()), Tone::Error);
+    (cx.shell).set_failure(message, ViewId::literal(VIEW_OUTPUT));
 }
 
 /// Checks document ownership and keeps the path reserved through publication.
@@ -408,8 +407,7 @@ fn deliver_path(document: DocumentId, event: PathEvent, cx: &mut CommandContext<
         return;
     };
     if let Err(error) = provider.handle(ViewEvent::Native(NativeValue::new(event)), cx) {
-        cx.shell.set_status(error.to_string());
-        cx.shell.output().append(error.to_string(), Tone::Error);
+        cx.shell.report_failure(error.to_string());
     }
 }
 
@@ -727,8 +725,7 @@ impl SourceFactory {
                                 if let Some(error) = completed.error() {
                                     let message =
                                         format!("Cannot save {}: {error}", path.display());
-                                    cx.shell.set_status(&message);
-                                    cx.shell.output().append(message, Tone::Error);
+                                    cx.shell.report_failure(message);
                                 }
                                 if succeeded && is_config_file(&path) {
                                     broadcast(ConfigFileSaved, cx);
@@ -1464,8 +1461,7 @@ impl SourceDocument {
                 }
                 if let Err(error) = write(task) {
                     let message = format!("Cannot save {}: {error}", path.display());
-                    cx.shell.set_status(&message);
-                    cx.shell.output().append(message, Tone::Error);
+                    cx.shell.report_failure(message);
                     cx.shell.document_save_finished(path, false);
                 } else if formatted.is_ok() {
                     cx.shell.set_status(format!("Saving {}…", path.display()));

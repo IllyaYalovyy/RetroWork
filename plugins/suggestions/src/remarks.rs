@@ -17,10 +17,10 @@ use std::{
 };
 
 use retrowork_assistant::{Answer, Assistant, Heard, Listener, Topic};
-use retrowork_comments::Comments;
+use retrowork_comments::{Comments, VIEW_COMMENTS};
 use retrowork_editor::open_source;
 use retrowork_platform::{
-    CommandContext, DocumentId, DocumentObserver, Inbox, Severity, Shell, TextPoint,
+    CommandContext, DocumentId, DocumentObserver, Inbox, Severity, Shell, TextPoint, ViewId,
     document_file::moved_path,
     document_session::DocumentSession,
     settings::{Setting, Settings},
@@ -822,9 +822,8 @@ impl Remarks {
             let by = self.assistant.name(MODEL).unwrap_or_default();
             let file = path.file_name().unwrap_or_default().to_string_lossy();
             let line = row + 1;
-            shell.set_failure(format!(
-                "{by} commented on a critical mistake in {file}:{line}"
-            ));
+            let news = format!("{by} commented on a critical mistake in {file}:{line}");
+            shell.set_failure(news, ViewId::literal(VIEW_COMMENTS));
             state.settle(reading.subject, remark.text);
         } else {
             state.add(0, &reading, remark);

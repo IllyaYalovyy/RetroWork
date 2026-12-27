@@ -259,7 +259,7 @@ impl Finder {
         let finder = Rc::clone(self);
         (self.workspace).find_covering_tests(&file, of, cx, move |job, cx| {
             if let Err(problem) = finder.start(package.clone(), of, job) {
-                cx.shell.set_status(problem);
+                cx.shell.report_failure(problem);
             }
         })
     }

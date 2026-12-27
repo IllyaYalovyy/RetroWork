@@ -1312,8 +1312,7 @@ fn known_manifest(project: &Project, path: &Path) -> bool {
 fn report_blocked(error: CommandError, cx: &mut CommandContext<'_>) {
     let message = error.to_string();
     cx.shell.trace_mut().record("launch.blocked", &message);
-    cx.shell.set_status(&message);
-    cx.shell.output().append(message, Tone::Error);
+    cx.shell.report_failure(message);
 }
 
 impl DocumentObserver for ProjectWorkspace {

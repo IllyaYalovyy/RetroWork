@@ -519,7 +519,7 @@ impl Comments {
             && is_open
             && let Err(problem) = self.start(state, 0, shell)
         {
-            shell.set_status(problem);
+            shell.report_failure(problem);
         }
     }
 

@@ -200,14 +200,6 @@ pub(super) fn refresh_configuration_facts(
     })
 }
 
-/// Appends each line of `message` to Output on its own, because Output does
-/// not wrap.
-pub(super) fn append_lines(shell: &Shell, message: &str, tone: Tone) {
-    for line in message.lines() {
-        shell.output().append(line, tone);
-    }
-}
-
 impl ProjectWorkspace {
     /// Starts opening the directory the user typed. Discovery runs on a
     /// worker thread; its result arrives through the inbox.
@@ -531,8 +523,7 @@ impl ProjectWorkspace {
 
     fn report_open_error(&self, message: String, cx: &mut CommandContext<'_>) {
         cx.shell.trace_mut().record("project.failed", &message);
-        append_lines(cx.shell, &message, Tone::Error);
-        cx.shell.set_status(message.clone());
+        cx.shell.report_failure(&message);
         self.state.borrow_mut().open_error = Some(message);
     }
 

@@ -1533,8 +1533,10 @@ impl ProjectWorkspace {
                     });
                 }
                 cx.shell.trace_mut().record("task.finished", &summary);
-                if is_active {
-                    cx.shell.set_status(summary);
+                match header.tone {
+                    _ if !is_active => {}
+                    Tone::Error => (cx.shell).set_failure(summary, ViewId::literal(VIEW_OUTPUT)),
+                    _ => cx.shell.set_status(summary),
                 }
                 let has_errors = !result.outcome.succeeded()
                     && !running.stopped
@@ -1583,7 +1585,7 @@ impl ProjectWorkspace {
                                 "Cargo reported no executable for the selected target".into()
                             });
                             cx.shell.trace_mut().record("debug.failed", &reason);
-                            cx.shell.set_status(reason);
+                            cx.shell.report_failure(reason);
                         }
                     }
                 }

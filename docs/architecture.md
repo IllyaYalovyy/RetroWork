@@ -698,7 +698,8 @@ A front end:
 - draws the status labels of `contributions().status_entries(shell)`: the icons
   and short texts of a label's `parts` when it has any, with its `text` in the
   hover detail, else the `text`. It shows `shell.status()` for a while after
-  `shell.status_revision()` changes, and what failed until the next message;
+  `shell.status_revision()` changes, and what failed until the next message, with a
+  way to the view `shell.failure_details()`;
 - draws the docks the way `shell.layout()` says (size and visibility), with
   the tabs of `shell.docked_views(location)`, and reports a finished resize with
   `platform.set_dock_size(location, size)`, a closed tab with

@@ -509,7 +509,8 @@ impl Platform {
     /// Runs `command` with the handler its module registered.
     ///
     /// Failures are returned and also made visible: an error line in the
-    /// Output, the status text and a `command.failed` trace event.
+    /// Output and the status text, both with the title of the command, and a
+    /// `command.failed` trace event with its id.
     pub fn execute(
         &mut self,
         command: &CommandId,
@@ -517,7 +518,10 @@ impl Platform {
     ) -> Result<(), CommandError> {
         let result = self.run(command, args);
         if let Err(error) = &result {
-            self.report_failure(&format!("Command `{command}` failed"), error);
+            let title = (self.contributions.command(command))
+                .map_or(command.as_str(), |spec| spec.title.trim_end_matches('…'))
+                .to_owned();
+            self.report_failure_of(&title, &format!("Command `{command}` failed"), error);
         }
         self.save_if_changed();
         result
@@ -676,12 +680,16 @@ impl Platform {
     }
 
     fn report_failure(&mut self, what: &str, error: &CommandError) {
+        self.report_failure_of(what, what, error);
+    }
+
+    /// Reports a failure of what the user knows as `title`. The trace has `what`.
+    fn report_failure_of(&mut self, title: &str, what: &str, error: &CommandError) {
         // Requests queued by a failed handler must not leak into the next action.
         self.shell.requests.clear();
-        let message = format!("{what}: {error}");
-        self.shell.trace_mut().record("command.failed", &message);
-        self.shell.output().append(&message, Tone::Error);
-        self.shell.set_failure(message);
+        let traced = format!("{what}: {error}");
+        self.shell.trace_mut().record("command.failed", traced);
+        self.shell.report_failure(format!("{title}: {error}"));
     }
 
     /// Carries out what handlers queued on the shell.
@@ -990,7 +998,16 @@ impl Platform {
     ) -> Result<(), CommandError> {
         let result = self.deliver(target, deliver);
         if let Err(error) = &result {
-            self.report_failure("View event failed", error);
+            let title = match target {
+                ViewTarget::View(view) => {
+                    (self.contributions.view(view)).map(|spec| spec.title.clone())
+                }
+                ViewTarget::Document(id) => {
+                    (self.shell.document(*id)).map(|document| document.title.clone())
+                }
+            };
+            let what = "View event failed";
+            self.report_failure_of(title.as_deref().unwrap_or(what), what, error);
         }
         self.save_if_changed();
         result
@@ -1894,8 +1911,7 @@ impl Platform {
             Ok(_) => stored.progress = Progress::Exporting(reason),
             Err(error) => {
                 let message = format!("Cannot save a copy of the recovered changes: {error}");
-                self.shell.set_status(&message);
-                self.shell.output().append(message, Tone::Error);
+                self.shell.report_failure(message);
             }
         }
     }
@@ -1908,7 +1924,7 @@ impl Platform {
             let Progress::Exporting(reason) = &stored.progress else {
                 continue;
             };
-            let (message, tone) = match export.result {
+            match export.result {
                 Ok(()) => {
                     stored.progress = Progress::Resolved;
                     let message = format!(
@@ -1916,7 +1932,8 @@ impl Platform {
                         stored.document.resource,
                         export.path.display()
                     );
-                    (message, Tone::Info)
+                    self.shell.set_status(&message);
+                    self.shell.output().append(message, Tone::Info);
                 }
                 Err(error) => {
                     stored.progress = Progress::Refused(reason.clone());
@@ -1924,11 +1941,9 @@ impl Platform {
                         "Could not save the recovered changes to {}: {error}. They are kept.",
                         export.path.display()
                     );
-                    (message, Tone::Error)
+                    self.shell.report_failure(message);
                 }
-            };
-            self.shell.set_status(&message);
-            self.shell.output().append(message, tone);
+            }
         }
     }
 

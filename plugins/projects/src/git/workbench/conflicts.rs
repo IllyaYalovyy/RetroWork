@@ -407,7 +407,7 @@ impl Git {
                     Err(error) => Err(CommandError::failed(error)),
                 };
                 if let Err(error) = done {
-                    cx.shell.set_status(error.to_string());
+                    cx.shell.report_failure(error.to_string());
                     git.refresh_after_write(cx);
                 }
             },

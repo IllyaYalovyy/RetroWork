@@ -9,7 +9,7 @@ use lsp_types::{
 use retrowork_editor::{FormatReply, FormatResult, SaveFormatter, SaveFormatters};
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, CommandDefinition, CommandError, CommandId,
-    DocumentId, MenuId, Setting, SettingDefinition, Shell, Tone, ViewContent,
+    DocumentId, MenuId, Setting, SettingDefinition, Shell, ViewContent,
     document_session::DocumentSession,
 };
 use ropey::Rope;
@@ -82,9 +82,7 @@ pub(crate) fn activate(
                         match result {
                             Ok(message) => cx.shell.set_status(message),
                             Err(reason) => {
-                                let message = format!("{title}: {reason}");
-                                cx.shell.set_status(&message);
-                                cx.shell.output().append(message, Tone::Error);
+                                cx.shell.report_failure(format!("{title}: {reason}"));
                             }
                         }
                     }),

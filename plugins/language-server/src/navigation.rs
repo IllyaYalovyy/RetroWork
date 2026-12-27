@@ -298,7 +298,7 @@ impl Navigation {
                     }
                 },
             )
-            .map_err(|error| CommandError::failed(format!("{}: {error}", query.title())))?;
+            .map_err(|error| CommandError::failed(error.to_string()))?;
         *self.pending.borrow_mut() = Some(handle);
         if query != Query::WorkspaceSymbols {
             cx.shell.set_status(status);

@@ -598,7 +598,7 @@ impl ProjectWorkspace {
             if let Err(error) = spawned {
                 let rows = navigation.rows(files).to_vec();
                 session.navigation.listing = Some(Listing { files, rows });
-                cx.shell.set_status(error.to_string());
+                cx.shell.report_failure(error.to_string());
             }
         }
     }
@@ -669,7 +669,7 @@ impl ProjectWorkspace {
                     if session.navigation.epoch == epoch && session.navigation.pending.remove(&id) {
                         match result {
                             Ok(children) => session.navigation.install_children(&id, children),
-                            Err(error) => cx.shell.set_status(error),
+                            Err(error) => cx.shell.report_failure(error),
                         }
                     }
                 }));
@@ -678,7 +678,7 @@ impl ProjectWorkspace {
             if let Some(session) = self.state.borrow_mut().session_mut(project_id) {
                 session.navigation.pending.remove(&failed_id);
             }
-            cx.shell.set_status(error.to_string());
+            cx.shell.report_failure(error.to_string());
         }
         Ok(true)
     }

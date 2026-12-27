@@ -597,7 +597,7 @@ impl Git {
             is_there.then(|| state.names.clone())
         };
         if let Err(error) = self.read_history(known, Duration::ZERO) {
-            cx.shell.set_status(error.to_string());
+            cx.shell.report_failure(error.to_string());
         }
     }
 
@@ -656,7 +656,7 @@ impl Git {
     fn list_commits(&self, found: Found, cx: &mut CommandContext<'_>) {
         self.history.0.borrow_mut().take(found);
         if let Err(error) = self.look_at_commit() {
-            cx.shell.set_status(error.to_string());
+            cx.shell.report_failure(error.to_string());
         }
     }
 

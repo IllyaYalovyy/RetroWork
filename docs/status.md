@@ -430,15 +430,16 @@ to closed files, but the marks of such a file are right when it is opened.
   view, and the arrow at the end hides the dock. The last tab does not close;
   its × hides the dock.
 - The status bar has the branch, with the Git menu; the number of errors and
-  warnings, which opens Problems; the state of the last Cargo check, with a menu
-  to check now, see the result and choose checks on save; and the Rust analysis,
-  an icon while there is nothing to say. The active project is named only while
-  several are open. In the middle a message stays for eight seconds, or for up to
-  a minute while it says that something is under way; what failed is red, stays
-  until the next message and opens Output with a click. At
-  the right are the line and column of the caret, which ask for a line to go to,
-  the size of the selection, the indentation and the language. They follow the
-  file the user works on, also inside a review.
+  warnings, which opens Problems; the state of the last Cargo check, with a
+  menu to check now, see the result and choose checks on save; and the Rust
+  analysis, an icon while there is nothing to say. The active project is named
+  only while several are open. In the middle a message stays for eight
+  seconds, or for up to a minute while it says that something is under way;
+  what failed is red and stays until the next message, and a click opens the
+  view that tells more: mostly Output, or the output of the build or of Git.
+  At the right are the line and column of the caret, which ask for a line to
+  go to, the size of the selection, the indentation and the language. They
+  follow the file the user works on, also inside a review.
 - A line below an editor appears only when there is something to know about its
   file: that it could not be saved, that it changed on disk, or that it belongs
   to a dependency.

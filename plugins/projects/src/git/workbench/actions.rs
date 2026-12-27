@@ -333,7 +333,7 @@ impl Git {
         }
         let commit = self.actions.next_commit.borrow_mut().take();
         if let Some(Err(error)) = commit.map(|commit| self.start_commit(commit, cx)) {
-            cx.shell.set_status(error.to_string());
+            cx.shell.report_failure(error.to_string());
         }
     }
 
@@ -397,7 +397,7 @@ impl Git {
                     .map_err(CommandError::failed)
                 });
                 if let Err(error) = done {
-                    cx.shell.set_status(error.to_string());
+                    cx.shell.report_failure(error.to_string());
                 }
             },
         )
@@ -628,7 +628,7 @@ impl Git {
                     .map_err(CommandError::failed)
                     .and_then(|patch| git.confirm_discard(target, staged, patch, cx));
                 if let Err(error) = result {
-                    cx.shell.set_status(error.to_string());
+                    cx.shell.report_failure(error.to_string());
                     git.refresh_after_write(cx);
                 }
             },

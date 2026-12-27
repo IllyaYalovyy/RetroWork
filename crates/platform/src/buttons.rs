@@ -343,7 +343,7 @@ impl Platform {
     pub fn move_button(&mut self, from: &ButtonPlace, to: &ButtonPlace) {
         let own = self.own_buttons();
         if let Err(error) = own.relocate(from, to, self.shell_mut()) {
-            self.shell_mut().set_status(error.to_string());
+            self.shell_mut().report_failure(error.to_string());
         }
     }
 

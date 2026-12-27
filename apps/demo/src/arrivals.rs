@@ -238,7 +238,7 @@ impl DocumentObserver for Arrivals {
                 return;
             };
             if let Err(error) = self.workspace.open_folder(folder, cx) {
-                cx.shell.set_status(error.to_string());
+                cx.shell.report_failure(error.to_string());
             }
         }
     }

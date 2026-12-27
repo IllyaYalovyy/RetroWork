@@ -378,7 +378,7 @@ impl Search {
             && open
             && let Err(error) = self.submit(cx)
         {
-            cx.shell.set_status(error.to_string());
+            cx.shell.report_failure(error.to_string());
         }
     }
 
@@ -418,7 +418,7 @@ impl Search {
                 "{} was closed; the file was not opened",
                 candidate.project
             )),
-            Err(error) => cx.shell.set_status(error),
+            Err(error) => cx.shell.report_failure(error),
         }
     }
 

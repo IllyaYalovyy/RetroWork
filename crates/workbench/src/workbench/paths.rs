@@ -204,8 +204,7 @@ impl Workbench {
                     Ok(None) => cx.notify(),
                     Err(reason) => {
                         let message = format!("Cannot open system picker: {reason}");
-                        this.platform.shell_mut().set_status(&message);
-                        this.platform.shell().output().append(message, Tone::Error);
+                        this.platform.shell_mut().report_failure(message);
                         cx.notify();
                     }
                 }

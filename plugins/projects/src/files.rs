@@ -447,8 +447,7 @@ impl ProjectWorkspace {
                             }
                             Err(error) => {
                                 let error = format!("Cannot delete {name}: {error}");
-                                cx.shell.output().append(&error, Tone::Error);
-                                cx.shell.set_status(error);
+                                cx.shell.report_failure(error);
                             }
                         }
                         if let Some(workspace) = cx.services.get::<ProjectWorkspace>() {

@@ -57,7 +57,7 @@ impl Workbench {
         };
         let shell = self.platform.shell_mut();
         if let Err(reason) = settings.set_user(SETTING, &choice, shell) {
-            shell.set_status(reason);
+            shell.report_failure(reason);
         }
     }
 }

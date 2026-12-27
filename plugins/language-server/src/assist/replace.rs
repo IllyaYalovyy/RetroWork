@@ -107,7 +107,7 @@ impl Assist {
         let rule = rule.trim();
         if !rule.contains(TO) {
             return Err(CommandError::failed(format!(
-                "Replace Structurally: a rule has {TO} between the old code and the new code"
+                "A rule has {TO} between the old code and the new code"
             )));
         }
         rule.clone_into(&mut self.rule.borrow_mut());

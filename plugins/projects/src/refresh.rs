@@ -1538,7 +1538,7 @@ impl ProjectWorkspace {
                 session.show_tree(result.navigation);
                 if let Some(error) = &navigation_warning {
                     let report = config::unusable(&previous.root, error);
-                    discovery::append_lines(cx.shell, &report, Tone::Warning);
+                    cx.shell.output().append(&report, Tone::Warning);
                 }
             } else if let Some(watch) = &session.refresh.watch {
                 watch.request(TREE);
@@ -1578,10 +1578,8 @@ impl ProjectWorkspace {
                     cx.shell.set_status(format!("Reloaded {}", project.name));
                 }
             } else if active && flags & MANUAL != 0 {
-                cx.shell.set_status(format!(
-                    "Reload failed for {} · Project Health",
-                    project.name
-                ));
+                let failure = format!("Reload failed for {} · Project Health", project.name);
+                (cx.shell).set_failure(failure, ViewId::literal(VIEW_HEALTH));
             }
             if flags & DISCOVER != 0 {
                 for directory in std::mem::take(&mut session.refresh.created) {
@@ -1664,8 +1662,7 @@ fn report_creation_reload_failure(directory: &Path, reason: &str, cx: &mut Comma
     cx.shell
         .trace_mut()
         .record("project.creation_refresh_failed", &message);
-    cx.shell.output().append(&message, Tone::Error);
-    cx.shell.set_status(message);
+    cx.shell.report_failure(message);
 }
 
 pub(super) fn report_failure(session: &mut Session, reason: String, cx: &mut CommandContext<'_>) {

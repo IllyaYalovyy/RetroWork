@@ -696,10 +696,10 @@ impl ProjectWorkspace {
             (Some(fix), Some(session)) => session.apply_fix(fix),
             _ => Err("The code changed since the tool read it".into()),
         };
-        shell.set_status(match made {
-            Ok(()) => format!("Applied: {title}"),
-            Err(reason) => format!("Not applied: {title}. {reason}"),
-        });
+        match made {
+            Ok(()) => shell.set_status(format!("Applied: {title}")),
+            Err(reason) => shell.report_failure(format!("Not applied: {title}. {reason}")),
+        }
     }
 
     fn current_fixes(&self, shell: &Shell) -> Vec<Fix> {

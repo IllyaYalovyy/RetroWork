@@ -172,7 +172,7 @@ impl Navigation {
             std::mem::take(&mut search.open_first) && !search.found.is_empty()
         };
         if open_first && let Err(error) = self.open_symbol(0, cx) {
-            cx.shell.set_status(error.to_string());
+            cx.shell.report_failure(error.to_string());
         }
     }
 

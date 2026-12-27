@@ -456,7 +456,7 @@ impl Comments {
             }
             Reply::Listed { number, listing } => self.listed(state, number, listing, cx.shell),
             Reply::Read { number, files } => self.put_part(state, number, files, cx.shell),
-            Reply::Failed(problem) => cx.shell.set_failure(problem),
+            Reply::Failed(problem) => cx.shell.report_failure(problem),
         }
     }
 

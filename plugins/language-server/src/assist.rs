@@ -62,11 +62,6 @@ pub(crate) enum Action {
 }
 
 impl Action {
-    /// What a command says that cannot ask the server.
-    fn refused(self, error: RequestError) -> CommandError {
-        CommandError::failed(format!("{}: {error}", self.title()))
-    }
-
     /// The command's title, for menus and messages.
     pub(crate) fn title(self) -> &'static str {
         match self {
@@ -465,9 +460,7 @@ impl Assist {
         }
         let word = text::word_at(&session.text(), spot.point);
         if word.is_empty() {
-            return Err(CommandError::failed(
-                "Rename Symbol: put the cursor in a name first",
-            ));
+            return Err(CommandError::failed("Put the cursor in a name first"));
         }
         if let Some(name) = cx.args.and_then(|args| args.get("name")?.as_str()) {
             return self.rename_to(name, spot, cx);
@@ -541,13 +534,13 @@ impl Assist {
                         }
                     }));
                 })
-                .map_err(|error| CommandError::failed(format!("{status} {error}")))?;
+                .map_err(|error| CommandError::failed(error.to_string()))?;
             *self.snapshot.borrow_mut() = Some(cancellation);
             cx.shell.set_status(status);
             return Ok(());
         }
         (self.send(action, spot, name, DiskSnapshot::default(), cx))
-            .map_err(|error| action.refused(error))
+            .map_err(|error| CommandError::failed(error.to_string()))
     }
 
     fn send(

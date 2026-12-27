@@ -283,7 +283,7 @@ impl ProjectWorkspace {
                         .trace_mut()
                         .record("configuration.invalid", &message);
                     let report = config::unusable(&project.root, &message);
-                    discovery::append_lines(cx.shell, &report, Tone::Warning);
+                    cx.shell.output().append(&report, Tone::Warning);
                     cx.shell.set_status(report);
                     configured.error = Some(Unusable { read, message });
                     false

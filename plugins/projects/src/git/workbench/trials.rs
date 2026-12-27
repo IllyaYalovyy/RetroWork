@@ -158,7 +158,7 @@ impl Git {
                 match (review.tried_all(number), result) {
                     (Some(counts), Ok(left_out)) => shell.set_status(summary(counts, left_out)),
                     // It stays in view for a user who did something else.
-                    (Some(_), Err(problem)) => shell.set_failure(problem),
+                    (Some(_), Err(problem)) => shell.report_failure(problem),
                     (None, _) => {}
                 }
             }));

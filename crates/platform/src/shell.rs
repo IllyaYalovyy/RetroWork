@@ -15,6 +15,7 @@ use serde_json::Value;
 use crate::{
     CommandContext, CommandError, NamedFolders, NativeValue, ViewTarget,
     contribution::{ViewLocation, ViewSpec},
+    core::VIEW_OUTPUT,
     document_file::FileIdentity,
     groups::{EditorGroups, GroupId, SplitAxis},
     id::{CommandId, DocumentKind, ModuleId, ViewId},
@@ -495,7 +496,8 @@ struct HeldDocuments {
 /// The status bar text.
 struct Status {
     text: String,
-    failure: bool,
+    /// If it says that something failed, the view that tells more.
+    failure: Option<ViewId>,
     /// How often the text was set.
     revision: u64,
 }
@@ -607,7 +609,7 @@ impl Default for Shell {
             profiles: Profiles::default(),
             status: Status {
                 text: "Ready".to_owned(),
-                failure: false,
+                failure: None,
                 revision: 0,
             },
             output: Rc::default(),
@@ -1037,25 +1039,32 @@ impl Shell {
         self.status.revision
     }
 
-    /// Whether the status bar text says that something failed.
-    pub fn status_is_failure(&self) -> bool {
-        self.status.failure
+    /// The view that tells more if the status bar text says that something failed.
+    pub fn failure_details(&self) -> Option<&ViewId> {
+        self.status.failure.as_ref()
     }
 
     /// Replaces the status bar text.
     pub fn set_status(&mut self, status: impl Into<String>) {
         self.status = Status {
             text: status.into(),
-            failure: false,
+            failure: None,
             revision: self.status.revision + 1,
         };
     }
 
     /// Replaces the status bar text with what failed, which a front end shows
-    /// more prominently than other messages.
-    pub fn set_failure(&mut self, message: impl Into<String>) {
+    /// more prominently than other messages. The view `details` tells more.
+    pub fn set_failure(&mut self, message: impl Into<String>, details: ViewId) {
         self.set_status(message);
-        self.status.failure = true;
+        self.status.failure = Some(details);
+    }
+
+    /// Tells what failed, in the status bar and as an error in the Output.
+    pub fn report_failure(&mut self, message: impl Into<String>) {
+        let message = message.into();
+        self.output.append(&message, Tone::Error);
+        self.set_failure(message, ViewId::literal(VIEW_OUTPUT));
     }
 
     /// The Output view's lines.

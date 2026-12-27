@@ -762,9 +762,7 @@ impl Search {
                     state.last = Some(plan.edit);
                     "Cannot take the replacement back"
                 };
-                let message = format!("{what}: {error}");
-                shell.output().append(&message, Tone::Error);
-                message
+                return shell.report_failure(format!("{what}: {error}"));
             }
         };
         shell.set_status(message);

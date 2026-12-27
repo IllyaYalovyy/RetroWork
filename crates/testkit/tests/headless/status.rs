@@ -45,7 +45,7 @@ fn a_message_has_its_time_and_a_failure_stays_until_the_next_one(cx: &mut TestAp
     let mut ui = Ui::new(&mut driver);
     ui.expect_absent(MESSAGE).unwrap();
 
-    let failure = "Command `test.fails` failed: no luck";
+    let failure = "Fail: no luck";
     ui.press("ctrl-j").unwrap();
     ui.expect_absent("dock.bottom").unwrap();
     ui.click("toolbar.test.fails").unwrap();

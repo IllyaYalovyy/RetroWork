@@ -287,9 +287,8 @@ impl Creation {
                 cx.shell
                     .trace_mut()
                     .record("cargo.creation_failed", format!("{message}\n{path}"));
-                cx.shell.output().append(&message, Tone::Error);
+                cx.shell.report_failure(message);
                 cx.shell.output().append(path, Tone::Error);
-                cx.shell.set_status(message);
             }
             Ok(()) => {
                 cx.shell

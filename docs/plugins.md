@@ -408,6 +408,11 @@ Only the host drains the queue and installs its waker.
 
 Register a `CommandDefinition` through `ActivationContext::register_command`, adding its predicate with `available_when`. Identity, title, handler and availability commit together. The `command` convenience method remains available for commands without a predicate. Checks must be cheap and pure. The workbench shows the reason on unavailable controls, and command dispatch enforces it for shortcuts and queued calls too. Availability checks do not replace validation of arguments inside a handler. A context menu is about one place, so leave out what will never work there with `in_context_when_available`, or with `in_context_when` if only some refusals mean that. `command_keywords` adds words that people may look for the command by; the command palette finds it by them as well.
 
+An error that a command or a view event returns is told by the platform: in red in the
+status bar and as an error in the Output, after the title of the command or the view.
+So write only the reason. For work that fails later, call `Shell::report_failure` with
+the whole message, or `Shell::set_failure` with the view that shows the details.
+
 ## Settings
 
 Register a setting with `ActivationContext::setting` and a

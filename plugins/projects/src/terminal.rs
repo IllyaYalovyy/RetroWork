@@ -279,8 +279,7 @@ fn report_error(inbox: &retrowork_platform::services::Inbox, error: String) {
     let _ = inbox.post_blocking(Box::new(move |cx| {
         let message = format!("{TITLE}: {error}");
         cx.shell.trace_mut().record("terminal.failed", &message);
-        cx.shell.output().append(&message, Tone::Error);
-        cx.shell.set_status(message);
+        cx.shell.report_failure(message);
     }));
 }
 

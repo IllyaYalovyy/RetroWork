@@ -417,7 +417,7 @@ impl Assist {
         };
         let action = Action::Complete;
         let asked = (self.capture(action, spot, DiskSnapshot::default(), cx.shell))
-            .map_err(|error| action.refused(error))?;
+            .map_err(|error| CommandError::failed(error.to_string()))?;
         let document = asked.spot.document;
         let position = text::position(&fragment.text, asked.spot.point, asked.spot.encoding);
         let serial = {
@@ -463,7 +463,7 @@ impl Assist {
             }
             Err(error) => {
                 self.dismiss_completion(cx.shell);
-                Err(CommandError::failed(format!("Complete: {error}")))
+                Err(CommandError::failed(error.to_string()))
             }
         }
     }
@@ -816,7 +816,7 @@ impl Assist {
             }
             Err(error) => {
                 self.dismiss_completion(cx.shell);
-                Err(CommandError::failed(format!("Complete: {error}")))
+                Err(CommandError::failed(error.to_string()))
             }
         }
     }

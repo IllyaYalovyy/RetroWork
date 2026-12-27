@@ -1465,8 +1465,7 @@ impl Git {
     ) {
         let number = self.count_write();
         if let Err(error) = &result {
-            cx.shell.output().append(error, Tone::Error);
-            cx.shell.set_status(error);
+            cx.shell.report_failure(error);
         }
         for review in self.reviews.list() {
             if review.root == root {

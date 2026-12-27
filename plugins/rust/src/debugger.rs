@@ -233,7 +233,7 @@ impl Debugger {
         move |program, cx| {
             if let Some(debugger) = debugger.upgrade() {
                 if let Err(reason) = debugger.idle() {
-                    cx.shell.set_status(reason);
+                    cx.shell.report_failure(reason);
                     return;
                 }
                 let result = adapter.run(&program).and_then(|(spec, request)| {
@@ -478,20 +478,20 @@ impl Debugger {
         }
         self.panes.clear();
         self.panes.remember(Texts::default());
-        let tone = if error { Tone::Error } else { Tone::Normal };
-        for line in message.lines() {
-            cx.shell.output().append(line, tone);
-        }
         cx.shell
             .trace_mut()
             .record(if error { "debug.failed" } else { "debug.ended" }, &message);
-        cx.shell
-            .set_status(message.lines().next().unwrap_or_default());
+        if error {
+            cx.shell.report_failure(message);
+        } else {
+            cx.shell.set_status(&message);
+            cx.shell.output().append(message, Tone::Normal);
+        }
         if restarts
             && let Some(debugger) = cx.services.get::<Self>()
             && let Err(error) = debugger.start_again(cx)
         {
-            cx.shell.set_status(error.to_string());
+            cx.shell.report_failure(error.to_string());
         }
     }
 

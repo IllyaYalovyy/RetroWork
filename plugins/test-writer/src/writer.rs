@@ -391,7 +391,7 @@ impl DocumentObserver for Writer {
             if let Some(writer) = cx.services.get::<Self>()
                 && let Err(problem) = writer.insert(&rows, cx.shell)
             {
-                cx.shell.set_status(problem);
+                cx.shell.report_failure(problem);
             }
         }));
     }

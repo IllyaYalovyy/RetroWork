@@ -518,7 +518,7 @@ impl Git {
                 Ok(_) => *worker = Some(send),
                 Err(error) => {
                     cx.shell
-                        .set_status(format!("Git worker could not start: {error}"));
+                        .report_failure(format!("Git worker could not start: {error}"));
                     return;
                 }
             }
@@ -623,8 +623,7 @@ fn run(request: Arc<Mutex<Request>>, wake: Receiver<()>, inbox: &Inbox, marks: &
         if let Err(error) = marks.save() {
             let _ = inbox.post_blocking(Box::new(move |cx| {
                 let message = format!("Cannot store what was reviewed: {error}");
-                cx.shell.output().append(&message, Tone::Error);
-                cx.shell.set_status(message);
+                cx.shell.report_failure(message);
             }));
         }
         let current = request.lock().expect("Git request").clone();

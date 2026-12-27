@@ -309,7 +309,7 @@ impl Session {
                         }
                     }
                     cx.shell
-                        .set_status(format!("Debug command failed: {message}"));
+                        .report_failure(format!("Debug command failed: {message}"));
                     Ok(Effect::None)
                 }
                 Pending::Breakpoints(file, _) => {
@@ -326,7 +326,7 @@ impl Session {
                 }
                 Pending::Threads => {
                     cx.shell
-                        .set_status(format!("Cannot list threads: {}", bounded(&message)));
+                        .report_failure(format!("Cannot list threads: {}", bounded(&message)));
                     if self.thread.is_none() {
                         self.inspection.stack_message = "Threads unavailable".into();
                     }
@@ -350,7 +350,8 @@ impl Session {
                     Ok(Effect::None)
                 }
                 Pending::SetValue => {
-                    (cx.shell).set_status(format!("Cannot set the value: {}", bounded(&message)));
+                    (cx.shell)
+                        .report_failure(format!("Cannot set the value: {}", bounded(&message)));
                     Ok(Effect::None)
                 }
                 Pending::Console => {

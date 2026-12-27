@@ -7,8 +7,9 @@ use gpui::component::Sizable as _;
 use retrowork_platform::{
     FocusTarget, LineBreak, MENU_LINE_BREAKS, MenuId, StatusAction, StatusLabel, StatusPart,
     StatusProgress, Tone,
-    core::{COMMAND_LIST_MODULES, COMMAND_SHOW_OUTPUT},
+    core::{COMMAND_LIST_MODULES, COMMAND_SHOW_PANEL},
 };
+use serde_json::json;
 
 use super::{toolbar::icon_named, *};
 
@@ -46,7 +47,7 @@ impl Workbench {
         } else {
             MESSAGE_TIME
         };
-        let timer = (!shell.status_is_failure()).then(|| {
+        let timer = shell.failure_details().is_none().then(|| {
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(time).await;
                 let _ = this.update(cx, |this, cx| {
@@ -113,15 +114,15 @@ impl Workbench {
             })
     }
 
-    /// The message, until its time is over. A click on what failed opens
-    /// Output, which keeps it.
+    /// The first line of the message, until its time is over. A click on what failed
+    /// opens the view that tells more.
     fn render_message(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         let shell = self.platform.shell();
         let full = shell.status().to_owned();
         if !self.message.visible || full.is_empty() {
             return None;
         }
-        let shown = compact_paths(&full).into_owned();
+        let shown = compact_paths(full.lines().next()?).into_owned();
         let message = div()
             .id("status.message")
             .relative()
@@ -130,14 +131,15 @@ impl Workbench {
             .gap_1p5()
             .min_w_0()
             .tooltip(probed_tooltip(full, "status.message.tooltip", &self.frame))
-            .when(shell.status_is_failure(), |message| {
+            .when_some(shell.failure_details(), |message, details| {
+                let place = json!({ "view": details.as_str() });
                 message
                     .cursor_pointer()
                     .text_color(theme::tone(Tone::Error))
                     .child(Icon::new(IconName::CircleX).size(px(14.)).flex_none())
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        let output = CommandId::literal(COMMAND_SHOW_OUTPUT);
-                        this.execute(&output, None, window, cx);
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        let show = CommandId::literal(COMMAND_SHOW_PANEL);
+                        this.execute(&show, Some(&place), window, cx);
                     }))
             })
             .child(div().min_w_0().truncate().child(shown.clone()))

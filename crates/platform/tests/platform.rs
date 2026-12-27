@@ -620,14 +620,14 @@ fn command_failure_is_visible_and_does_not_leak_into_the_next_action() {
         platform.execute(&command("m.fail"), None),
         Err(CommandError::Failed("disk on fire".into()))
     );
-    let message = "Command `m.fail` failed: disk on fire";
+    let message = "Fail: disk on fire";
     assert_eq!(platform.shell().status(), message);
     assert_eq!(output(&platform), [message]);
     // Output is in front, so the user has seen it.
     assert_eq!(platform.shell().output().unseen_errors(), 0);
     assert_eq!(
         trace_kinds(&platform, before),
-        [format!("command.failed {message}")]
+        ["command.failed Command `m.fail` failed: disk on fire"]
     );
 
     platform.execute(&command("m.ok"), None).unwrap();

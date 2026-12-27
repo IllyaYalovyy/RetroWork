@@ -142,7 +142,7 @@ impl Git {
         *self.blame.question.lock().expect("Git blame") = Some((line, text));
         if let Err(error) = self.blame.wake(&self.inbox) {
             cx.shell
-                .set_status(format!("Git blame could not start: {error}"));
+                .report_failure(format!("Git blame could not start: {error}"));
         }
     }
 }

@@ -11,7 +11,7 @@ pub(super) const SCENARIO: HeadlessScenario = HeadlessScenario {
 
 fn command_error_is_visible(ui: &mut Ui<'_>) -> Outcome {
     const REASON: &str = "no log is open; select one in Sources first";
-    const FAILURE: &str = "Command `logs.reload` failed: cannot read auth.log";
+    const FAILURE: &str = "Reload Log: cannot read auth.log";
     let mark = ui.trace_mark()?;
     ui.press("ctrl-shift-m")?;
     ui.expect_text("status.message", REASON)?;

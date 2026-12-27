@@ -894,7 +894,7 @@ impl Git {
             }
         };
         if let Err(error) = started {
-            cx.shell.set_status(error);
+            cx.shell.report_failure(error);
         }
     }
 
@@ -1261,7 +1261,7 @@ impl Git {
             Git::service(cx)?.start_sync(Operation::Pull, &root, &[], cx)
         });
         if let Err(error) = asked {
-            cx.shell.set_status(error);
+            cx.shell.report_failure(error);
         }
     }
 
@@ -1284,7 +1284,10 @@ impl Git {
     fn report_sync(&self, message: String, tone: Tone, shell: &mut Shell) {
         let summary = TextLine::new(message.as_str(), tone);
         self.sync.summary.replace(Some(summary));
-        shell.set_status(message);
+        match tone {
+            Tone::Error => shell.set_failure(message, ViewId::literal(OUTPUT)),
+            _ => shell.set_status(message),
+        }
     }
 
     /// Excludes pending saves and keeps open buffers clean until native Git exits.
