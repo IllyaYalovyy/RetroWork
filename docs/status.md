@@ -646,6 +646,8 @@ to closed files, but the marks of such a file are right when it is opened.
   executable target. Each package's **Dependencies** row shows normal, dev
   and build dependencies and expands the locked graph as requested.
   **More dependencies** continues lists that reach the tree’s rendering limits.
+  The packages of a workspace with more than five start closed; the one that the
+  user works in opens.
 - Each Cargo target expands to its **modules**, as the sources declare them:
   inline, in files, in `mod.rs` and with `#[path]`. The tree follows unsaved
   edits and the build configuration. A row shows its `cfg` conditions, whether

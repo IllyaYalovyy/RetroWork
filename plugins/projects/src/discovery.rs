@@ -14,6 +14,11 @@ pub(super) struct ProjectPaths {
     pub cargo_boundaries: refresh::CargoBoundaries,
 }
 
+/// How many packages a project may have for all of them to be open in the tree
+/// from the start. The names of more than these would not fit on the screen with
+/// all their targets between them.
+const OPEN_UNITS: usize = 5;
+
 /// Validated project data ready to become a workspace session.
 struct Discovered {
     project: Project,
@@ -585,8 +590,12 @@ impl ProjectWorkspace {
         }
         state.next_id += 1;
         let id = state.next_id;
+        let mut collapsed = navigation.open_directories();
+        if project.units.len() > OPEN_UNITS {
+            collapsed.extend(project.units.iter().map(|unit| unit_node(&unit.id)));
+        }
         let next = Session {
-            collapsed: navigation.open_directories(),
+            collapsed,
             navigation,
             id,
             paths,

@@ -16,8 +16,8 @@ use std::{
 use retrowork_cargo::{CargoModule, CargoProvider};
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandId, Dependency, FieldInput, FieldValue, Module,
-    ModuleManifest, Platform, TextModel, TextPoint, TreeModel, TreeNode, ViewContent, ViewEvent,
-    ViewId, ViewTarget,
+    ModuleManifest, Platform, RowKind, TextModel, TextPoint, TreeModel, TreeNode, ViewContent,
+    ViewEvent, ViewId, ViewTarget,
     task::{Cancellation, Captured, OutputLine, ProcessSpec, capture},
     trial::Trial,
 };
@@ -917,6 +917,45 @@ fn the_workspace_fixture_is_discovered_with_all_packages_and_targets() {
     let app = project.unit("app").unwrap();
     assert_eq!(app.targets[0].kind, TargetKind::Binary);
     assert_eq!(app.targets[0].source, Some(root.join("app/src/main.rs")));
+}
+
+#[test]
+fn the_packages_of_a_large_workspace_start_closed() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().canonicalize().unwrap();
+    let write = |path: String, text: String| {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    write(
+        "Cargo.toml".into(),
+        "[workspace]\nmembers = [\"p*\"]\nresolver = \"3\"\n".into(),
+    );
+    for name in ["p1", "p2", "p3", "p4", "p5", "p6"] {
+        write(
+            format!("{name}/Cargo.toml"),
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+        );
+        write(format!("{name}/src/lib.rs"), String::new());
+    }
+    let mut platform = opened(&root);
+    let open = |platform: &Platform| -> Vec<String> {
+        let tree = platform.view_content(&ViewId::literal(VIEW_TREE));
+        let Some(ViewContent::Tree(tree)) = tree else {
+            panic!("the Projects tree is a tree");
+        };
+        (tree.visible().into_iter())
+            .filter(|(_, row)| row.kind == Some(RowKind::Package) && row.expanded)
+            .map(|(_, row)| row.label.clone())
+            .collect()
+    };
+    assert!(open(&platform).is_empty());
+
+    // The one that the user works in opens.
+    retrowork_editor::open_source_file(platform.shell_mut(), &root.join("p3/src/lib.rs"));
+    platform.flush_requests().unwrap();
+    assert_eq!(open(&platform), ["p3"]);
 }
 
 #[test]
