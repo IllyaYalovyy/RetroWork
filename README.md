@@ -1307,13 +1307,22 @@ buffers. It opens only when you ask for it. An icon tells what each name is, its
 type stands on the right, and the documentation of the selected name is shown
 beside the list. Type or press Backspace to refine it. Use the arrow keys or
 Page Up and Page Down to select a choice, then press Enter or Tab to accept it,
-or click a choice once. A function is inserted with its parentheses, and the
-caret between them if it takes arguments. Escape or a click outside closes the
-list. One editor undo removes the insertion and any import it added.
+or click a choice once. Escape or a click outside closes the list. One editor undo
+removes the insertion and any import it added.
+
+A completed call has the names of its parameters in the place of its arguments,
+each in a frame, and the first one selected. Type over it and press **Tab** for the
+next one, or **Shift+Tab** to go back. The last Tab goes behind the call. Escape
+ends this at once, and so does a caret somewhere else. An argument can be a call
+that you complete in the same way. With `rust.fill-arguments = false` a call only
+gets its parentheses.
 
 Code Actions (`Alt+Enter`) lists the changes that the compiler suggested for the
 problems on the line, and then those that the language server offers at the
-caret, in the same way. A change of the open file is made at once.
+caret, in the same way. A change of the open file is made at once. Tab goes through
+what it leaves open, such as each `todo!()` in the arms that it adds to a `match`.
+What is extracted, for example a function or a variable, gets its name from you: a
+dialog asks for it, and Escape keeps the name that was made up.
 
 **Show Documentation** (`Ctrl+Alt+D`) opens the *Documentation* pane on the
 right. It explains the code at the caret: its declaration, its documentation
@@ -1396,7 +1405,8 @@ until then. A method is found by its name, whatever type has it. You see all
 changes before they are made. Code > Replace Structurally… takes a rule that you
 type.
 
-Rename Symbol (`F2`) asks for the new name. Edits to several files or any closed
+Rename Symbol (`F2`) asks for the new name, and asks again with the reason if the
+name is refused. Edits to several files or any closed
 file show a line-by-line preview in *Assistance*, which has the keyboard then.
 **Apply** or `Enter` makes the changes, **Cancel** or `Escape` discards them, and
 the arrow keys and `Page Down` scroll. Open files change in their editors and

@@ -499,8 +499,8 @@ pub fn first(count: u32) -> Order {
     let start = code.find("String::new()").unwrap();
     let session = fixture.session();
     assert_eq!(
-        session.replacement_selection(),
-        Some(start..start + "String::new()".len())
+        session.replacement_blanks().concat().first(),
+        Some(&(start..start + "String::new()".len()))
     );
     // A variable that fits is taken.
     fixture.caret("customer: String::new()");
@@ -587,8 +587,8 @@ pub fn corners(shape: &Shape) -> u32 {
     assert!(code.contains(arm), "{code}");
     let start = code.find("todo!()").unwrap();
     assert_eq!(
-        fixture.session().replacement_selection(),
-        Some(start..start + "todo!()".len())
+        fixture.session().replacement_blanks().concat().first(),
+        Some(&(start..start + "todo!()".len()))
     );
     // A pattern that covers the others leaves nothing to add.
     fixture.retype("Shape::Circle { radius }", "_");

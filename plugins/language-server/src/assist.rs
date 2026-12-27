@@ -10,7 +10,6 @@
 mod completion;
 mod moved;
 pub(crate) mod replace;
-mod snippet;
 
 use std::{
     cell::{Cell, RefCell},
@@ -63,6 +62,11 @@ pub(crate) enum Action {
 }
 
 impl Action {
+    /// What a command says that cannot ask the server.
+    fn refused(self, error: RequestError) -> CommandError {
+        CommandError::failed(format!("{}: {error}", self.title()))
+    }
+
     /// The command's title, for menus and messages.
     pub(crate) fn title(self) -> &'static str {
         match self {
@@ -162,6 +166,22 @@ impl Action {
             count => format!("{count} {many}{}", subject(relation)),
         }
     }
+}
+
+/// Asks for a new name for the symbol at the caret, which is now called `word`.
+/// The field starts with `name`, which was refused if there is a `problem`.
+fn ask_for_name(word: &str, name: String, problem: Option<String>, shell: &mut Shell) {
+    shell.ask_name(NameRequest {
+        kind: "rename-symbol",
+        title: format!("Rename {word}"),
+        detail: "The code that refers to it changes, too.".into(),
+        confirm: "Rename",
+        name,
+        selected: NamePart::All,
+        problem,
+        command: CommandId::literal(COMMAND_RENAME),
+        args: Default::default(),
+    });
 }
 
 pub(crate) fn is_organize_imports(kind: &str) -> bool {
@@ -446,17 +466,7 @@ impl Assist {
         if let Some(name) = cx.args.and_then(|args| args.get("name")?.as_str()) {
             return self.rename_to(name, spot, cx);
         }
-        cx.shell.ask_name(NameRequest {
-            kind: "rename-symbol",
-            title: format!("Rename {word}"),
-            detail: "The code that refers to it changes, too.".into(),
-            confirm: "Rename",
-            name: word,
-            selected: NamePart::All,
-            problem: None,
-            command: CommandId::literal(COMMAND_RENAME),
-            args: Default::default(),
-        });
+        ask_for_name(&word, word.clone(), None, cx.shell);
         Ok(())
     }
 
@@ -515,11 +525,12 @@ impl Assist {
                             && !worker.is_cancelled()
                         {
                             assist.snapshot.take();
-                            if let Err(error) = assist.send(action, spot, &name, disk, cx) {
+                            if let Err(error) = assist.send(action, spot.clone(), &name, disk, cx) {
                                 if action == Action::CodeActions {
                                     cx.shell.set_source_choices(None);
                                 }
                                 assist.fail(action, &error, cx);
+                                assist.return_name(action, &spot, &name, &error, cx.shell);
                             }
                         }
                     }));
@@ -529,7 +540,8 @@ impl Assist {
             cx.shell.set_status(status);
             return Ok(());
         }
-        self.send(action, spot, name, DiskSnapshot::default(), cx)
+        (self.send(action, spot, name, DiskSnapshot::default(), cx))
+            .map_err(|error| action.refused(error))
     }
 
     fn send(
@@ -539,7 +551,7 @@ impl Assist {
         name: &str,
         disk: DiskSnapshot,
         cx: &mut CommandContext<'_>,
-    ) -> Result<(), CommandError> {
+    ) -> Result<(), RequestError> {
         let asked = self.capture(action, spot, disk, cx.shell)?;
         if action == Action::Replace {
             return self.find_replaced(asked, name, cx);
@@ -562,22 +574,18 @@ impl Assist {
         reply: impl FnOnce(Result<crate::servers::Answered, RequestError>, &mut CommandContext<'_>)
         + 'static,
         cx: &mut CommandContext<'_>,
-    ) -> Result<(), CommandError> {
+    ) -> Result<(), RequestError> {
         let (action, spot) = (asked.action, &asked.spot);
-        let title = action.title();
-        let fail = |error| CommandError::failed(format!("{title}: {error}"));
-        let session = spot.session(cx.shell);
-        let session = session.ok_or_else(|| fail(RequestError::Outdated))?;
-        let handle = (self.servers)
-            .request_synced(
-                cx.shell,
-                spot.document,
-                action.method(),
-                |identifier| action.params(identifier, spot, &session, name),
-                reply,
-            )
-            .map_err(fail)?;
+        let session = spot.session(cx.shell).ok_or(RequestError::Outdated)?;
+        let handle = self.servers.request_synced(
+            cx.shell,
+            spot.document,
+            action.method(),
+            |identifier| action.params(identifier, spot, &session, name),
+            reply,
+        )?;
         *self.pending.borrow_mut() = Some(handle);
+        let title = action.title();
         (cx.shell).set_status(format!("{title}: asking about `{}`…", asked.word));
         Ok(())
     }
@@ -589,11 +597,8 @@ impl Assist {
         mut spot: Spot,
         disk: DiskSnapshot,
         shell: &Shell,
-    ) -> Result<Asked, CommandError> {
-        let title = action.title();
-        let session = spot
-            .session(shell)
-            .ok_or_else(|| CommandError::failed(format!("{title}: the text changed; ask again")))?;
+    ) -> Result<Asked, RequestError> {
+        let session = spot.session(shell).ok_or(RequestError::Outdated)?;
         let text = session.text();
         // Bring the server up to date first, so what it knows is what is recorded.
         self.servers.documents_changed(shell);
@@ -704,7 +709,7 @@ impl Assist {
         cx: &mut CommandContext<'_>,
     ) {
         self.pending.take();
-        let action = asked.action;
+        let (action, spot) = (asked.action, asked.spot.clone());
         let result = (|| {
             let answer = result.map_err(|error| error.to_string())?;
             let nothing = || {
@@ -784,7 +789,32 @@ impl Assist {
         match result {
             Ok(Some(shown)) => self.show(shown, cx.shell),
             Ok(None) => {}
-            Err(error) => self.fail(action, &error, cx),
+            Err(error) => {
+                self.fail(action, &error, cx);
+                if let Some(name) = discovery_name {
+                    self.return_name(action, &spot, name, &error, cx.shell);
+                }
+            }
+        }
+    }
+
+    /// Lets the user change a new `name` for the symbol at `spot` that was refused,
+    /// unless they went on elsewhere.
+    fn return_name(
+        &self,
+        action: Action,
+        spot: &Spot,
+        name: &str,
+        error: &dyn std::fmt::Display,
+        shell: &mut Shell,
+    ) {
+        if action == Action::Rename
+            && let Ok((here, session)) = Spot::active(shell)
+            && (here.document, here.revision, here.point)
+                == (spot.document, spot.revision, spot.point)
+        {
+            let word = text::word_at(&session.text(), spot.point);
+            ask_for_name(&word, name.to_owned(), Some(error.to_string()), shell);
         }
     }
 
@@ -928,12 +958,16 @@ impl Assist {
         Ok(())
     }
 
+    /// Says in the status bar what was found or done. The pane comes to the front
+    /// only with something to choose or to check.
     fn show(&self, shown: Shown, shell: &mut Shell) {
         shell.set_status(&shown.summary);
         let view = ViewId::literal(VIEW_ASSIST);
-        shell.show_view(view.clone());
         if shown.preview.is_some() {
+            shell.show_view(view.clone());
             shell.request_focus(FocusTarget::ViewText(view));
+        } else if !shown.choices.is_empty() {
+            shell.show_view(view);
         }
         *self.shown.borrow_mut() = shown;
     }
@@ -1246,8 +1280,18 @@ impl Assist {
         cx.shell.set_status(&shown.summary);
         if shown.preview.is_some() {
             self.show(shown, cx.shell);
-        } else {
-            cx.shell.request_focus(FocusTarget::DocumentEditor);
+            return Ok(());
+        }
+        cx.shell.request_focus(FocusTarget::DocumentEditor);
+        // The server made up a name for what it extracted and put the caret there.
+        if choice.detail == CodeActionKind::REFACTOR_EXTRACT.as_str()
+            && let (_, session) = active_session(cx.shell)?
+            && let Some(caret) = session.replacement_cursor()
+        {
+            let name = text::word_at(&session.text(), caret);
+            if !name.is_empty() {
+                ask_for_name(&name, name.clone(), None, cx.shell);
+            }
         }
         Ok(())
     }
@@ -1483,7 +1527,7 @@ fn suggested_fixes(session: &DocumentSession, spot: &Spot) -> Vec<Choice> {
                     path: spot.path.clone(),
                     version: None,
                     edits: edits.collect(),
-                    cursor: None,
+                    blanks: Vec::new(),
                 })],
                 ambiguous: false,
             }

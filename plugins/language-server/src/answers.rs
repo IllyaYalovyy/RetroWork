@@ -6,13 +6,13 @@
 
 use std::collections::HashMap;
 
-use lsp_types::{CodeAction, CodeActionOrCommand, WorkspaceEdit};
-use serde::de::DeserializeOwned;
+use lsp_types::CodeActionKind;
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
 
 use crate::{
     MAX_RESULTS,
-    edits::{self, Operation},
+    edits::{self, Operation, WorkspaceEdit},
 };
 
 /// Something the user can pick to change text.
@@ -24,6 +24,16 @@ pub(crate) struct Choice {
     pub(crate) files: Vec<Operation>,
     /// Whether this action shares its title and kind with another offered action.
     pub(crate) ambiguous: bool,
+}
+
+/// A code action, or a command that a server offers in its place.
+#[derive(Deserialize)]
+struct CodeAction {
+    title: String,
+    kind: Option<CodeActionKind>,
+    edit: Option<WorkspaceEdit>,
+    command: Option<Value>,
+    disabled: Option<Value>,
 }
 
 /// The choices of an answer, at most [`MAX_RESULTS`].
@@ -46,27 +56,20 @@ pub(crate) fn code_actions(
     value: Value,
     accepts_kind: impl Fn(&str) -> bool,
 ) -> Result<Choices, String> {
-    let mut offered = read::<Vec<CodeActionOrCommand>>(value)?.unwrap_or_default();
-    offered.retain(|item| match item {
-        CodeActionOrCommand::CodeAction(action) => accepts_kind(action_key(action).1),
-        CodeActionOrCommand::Command(_) => accepts_kind(""),
-    });
+    let mut offered = read::<Vec<CodeAction>>(value)?.unwrap_or_default();
+    offered.retain(|action| accepts_kind(action_key(action).1));
     let total = offered.len();
     let mut ambiguous = vec![false; total];
     let mut first = HashMap::new();
-    for (index, item) in offered.iter().enumerate() {
-        if let CodeActionOrCommand::CodeAction(action) = item
-            && let Some(previous) = first.insert(action_key(action), index)
-        {
+    for (index, action) in offered.iter().enumerate() {
+        if let Some(previous) = first.insert(action_key(action), index) {
             ambiguous[previous] = true;
             ambiguous[index] = true;
         }
     }
     let mut choices = Vec::new();
-    for (item, ambiguous) in offered.into_iter().zip(ambiguous) {
-        if let CodeActionOrCommand::CodeAction(action) = item
-            && let Some(mut choice) = decode_action(action)
-        {
+    for (action, ambiguous) in offered.into_iter().zip(ambiguous) {
+        if let Some(mut choice) = decode_action(action) {
             choice.ambiguous = ambiguous;
             choices.push(choice);
         }
@@ -79,12 +82,9 @@ pub(crate) fn code_actions(
 /// Finds the selected action in the entire refreshed answer. Even an
 /// unavailable duplicate makes its identity ambiguous.
 pub(crate) fn retried_code_action(value: Value, selected: &Choice) -> Result<Choice, String> {
-    let offered = read::<Vec<CodeActionOrCommand>>(value)?.unwrap_or_default();
+    let offered = read::<Vec<CodeAction>>(value)?.unwrap_or_default();
     let expected = (selected.label.as_str(), selected.detail.as_str());
-    let mut matching = offered.into_iter().filter_map(|item| match item {
-        CodeActionOrCommand::CodeAction(action) if action_key(&action) == expected => Some(action),
-        _ => None,
-    });
+    let mut matching = (offered.into_iter()).filter(|action| action_key(action) == expected);
     matching
         .next()
         .filter(|_| matching.next().is_none())

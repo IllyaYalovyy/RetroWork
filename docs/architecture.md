@@ -2167,8 +2167,9 @@ the change at the caret: it takes only this change back, and the module that
 registered the language compares the two texts. For Rust, `rule.rs` finds the
 smallest expression, type or pattern that is different, and leaves open what both
 sides have in common.
-Rename Symbol asks for the name in a dialog (`Shell::ask_name`) and runs again
-with the answer. `assist/moved.rs` renames files together with the code that refers
+Rename Symbol and each extraction ask for the name in a dialog (`Shell::ask_name`),
+which runs Rename Symbol with the answer. A refused name is asked for again with the
+reason, unless the user went on elsewhere. `assist/moved.rs` renames files together with the code that refers
 to them. It asks with `workspace/willRenameFiles` through an open document of the
 server, and adds the renames of the files to the edit that comes back, so that both
 are shown, applied and undone as one. The same follows when a new name for a symbol
@@ -2234,8 +2235,10 @@ tab keyed separately from the former path. The former path stays in the
 session for Save As and Undo. Undo looks up that tab by document ID and
 restores the disk and tab together if both baselines still match. Recovery
 offers detached text as a copy because the draft has no backing file. The workbench shows
-each changed buffer with one `replace_all`, preserving local undo and the
-completion cursor. Undo Language Edit checks the entire transaction again
+each changed buffer with one edit, which undoes as a whole. If the change leaves
+blanks to fill in (`DocumentSession::replace_with_blanks`), the editor selects the
+first one, and `sources/blanks.rs` in the workbench takes Tab, Shift+Tab and Escape
+until the last one is reached. Undo Language Edit checks the entire transaction again
 before changing any file. A code action whose only new file is a source opens
 it after the write. Undoing a creation closes the file's tab in the UI turn
 that commits the edit, and only if the tab still holds what the edit wrote. An

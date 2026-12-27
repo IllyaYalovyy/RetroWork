@@ -81,13 +81,14 @@ const fn pair(open: &'static str, close: &'static str) -> ClosingPair {
 /// features, target triple and environment. Without a configuration, or
 /// with unreadable Cargo settings, Cargo's defaults apply.
 pub fn analysis_options(configuration: Option<&BuildConfiguration>) -> Value {
-    options(configuration, Policy::default(), true)
+    options(configuration, Policy::default(), true, true)
 }
 
 fn options(
     configuration: Option<&BuildConfiguration>,
     policy: Policy,
     prime_caches: bool,
+    fill_arguments: bool,
 ) -> Value {
     let settings = configuration
         .and_then(|configuration| CargoSettings::of(configuration).ok())
@@ -122,11 +123,11 @@ fn options(
         "checkOnSave": false,
         // The fields that a struct lacks get usual values where there are any.
         "assist": { "expressionFillDefault": "default" },
-        // A call gets its parentheses. Names in place of its arguments would
-        // have to be typed over one by one, and a semicolon would be doubled
-        // by the one that is typed by habit.
         "completion": {
-            "callable": { "snippets": "add_parentheses" },
+            "callable": {
+                "snippets": if fill_arguments { "fill_arguments" } else { "add_parentheses" },
+            },
+            // It would be doubled by the one that is typed by habit.
             "addSemicolonToUnit": false,
         },
         "cachePriming": { "enable": prime_caches },
@@ -272,6 +273,15 @@ impl Module for RustModule {
             )
             .user_only(),
         )?;
+        let fill_arguments = cx.setting(
+            SettingDefinition::new(
+                "rust.fill-arguments",
+                true,
+                "Put the names of the parameters into the call of a completed function, so that \
+                 Tab goes from one to the next. Without them a call only gets its parentheses.",
+            )
+            .user_only(),
+        )?;
         let mut analyzer = server(move |root| {
             let Some(projects) = projects.upgrade() else {
                 return analysis_options(None);
@@ -280,6 +290,7 @@ impl Module for RustModule {
                 projects.build_configuration_for_root(root).as_ref(),
                 Policy::at(&projects, root),
                 prime_caches.get(),
+                fill_arguments.get(),
             )
         });
         let projects = Rc::downgrade(&workspace);

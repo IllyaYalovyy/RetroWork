@@ -31,6 +31,7 @@ use std::{
 };
 
 use gix_imara_diff::{Algorithm, Diff, InternedInput, sources};
+use ropey::RopeSlice;
 
 pub use conflicts::{Conflict, Merged, Version, combine, compare_merged, conflicts, settle};
 pub use heads::{Head, heads};
@@ -191,6 +192,22 @@ pub fn line_after(changes: &[LineChange], line: usize) -> Option<usize> {
         },
         Some,
     )
+}
+
+/// How many bytes `old` and `new` share at the start, and then at the end.
+pub fn shared_ends(old: RopeSlice<'_>, new: RopeSlice<'_>) -> (usize, usize) {
+    let same = (old.chars().zip(new.chars())).take_while(|(old, new)| old == new);
+    let head = same.map(|(sign, _)| sign.len_utf8()).sum();
+    let left = old.len().min(new.len()) - head;
+    let (mut old, mut new) = (old.chars_at(old.len()), new.chars_at(new.len()));
+    let mut tail = 0;
+    while let (Some(sign), Some(other)) = (old.prev(), new.prev())
+        && sign == other
+        && tail + sign.len_utf8() <= left
+    {
+        tail += sign.len_utf8();
+    }
+    (head, tail)
 }
 
 /// How many lines an editor shows for `text`.

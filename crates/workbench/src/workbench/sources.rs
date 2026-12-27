@@ -11,6 +11,7 @@
 //! whose text has since changed. Closing the document drops the editor and
 //! with it the parser, its tree and any pending parse.
 
+mod blanks;
 mod definition;
 mod exchange;
 mod gutter;
@@ -98,6 +99,8 @@ pub(super) struct SourceEditor {
     problems: Option<OverviewRulerDecorationCollection>,
     semantic: semantic::SemanticColors,
     brackets: BracketMatch,
+    /// What a tool left to fill in.
+    blanks: Entity<blanks::Blanks>,
     gutter: Option<gutter::SourceGutter>,
     /// The lines that plugins set apart, once there were any.
     tints: Option<tints::Tinted>,
@@ -248,6 +251,7 @@ impl Workbench {
         };
         SourceEditor {
             bar: live.then(|| SearchBar::new(Searched::Document(id), window, cx)),
+            blanks: cx.new(|cx| blanks::Blanks::new(&input, cx)),
             input,
             place,
             read_only: false,
@@ -673,6 +677,9 @@ impl Workbench {
             .then(|| definition::affordance(&input, &self.frame, prefix));
         let mut area = keys::reading_keys(div().relative().size_full(), &input);
         if source.editable && source.live {
+            if let Some(editor) = self.source_editors.get(&id) {
+                area = blanks::blank_keys(area, &editor.blanks);
+            }
             area = keys::writing_keys(area, &input);
             let languages = self.platform.services().get::<SourceLanguages>();
             let language =
@@ -1795,6 +1802,40 @@ mod tests {
             editor.input.read(cx).selected_range()
         });
         assert_eq!(selected, 6..9);
+    }
+
+    /// Tab goes through what a tool left to fill in, also when an argument is
+    /// itself filled in with a call.
+    #[gpui::test]
+    fn tab_goes_from_one_blank_to_the_next(cx: &mut TestAppContext) {
+        let (window, workbench, session) = open_editable_source(cx, "blanks", "\n");
+        workbench.update(cx, |workbench, _| {
+            (workbench.platform.shell_mut()).request_focus(FocusTarget::DocumentEditor);
+        });
+        let mut fill = |text: &str, blanks: [Range<usize>; 3], keys: &str| {
+            let blanks = blanks.into_iter().map(|blank| vec![blank]).collect();
+            (session.replace_with_blanks(session.revision(), text.into(), blanks)).unwrap();
+            draw(cx, window);
+            draw(cx, window);
+            cx.simulate_keystrokes(window, keys);
+            draw(cx, window);
+            session.text().to_string()
+        };
+        let call = "put(key, value)\n";
+        let blanks = [4..7, 9..14, 15..15];
+        let typed = fill(call, blanks.clone(), "a tab b shift-tab c tab tab ;");
+        assert_eq!(typed, "put(c, b);\n");
+
+        fill(call, blanks.clone(), "");
+        let inner = [8..9, 11..12, 13..13];
+        let typed = fill("put(two(a, b), value)\n", inner, "1 tab 2 tab tab 3 tab ;");
+        assert_eq!(typed, "put(two(1, 2), 3);\n");
+
+        // Escape or a caret elsewhere ends it: Tab indents again.
+        for leave in ["escape x", "x right"] {
+            let typed = fill(call, blanks.clone(), &format!("{leave} tab y"));
+            assert!(typed.contains("value") && typed.contains(" y"), "{typed}");
+        }
     }
 
     /// A question has the keyboard, also when a tool changes the text behind it, and

@@ -263,11 +263,11 @@ fn decode(
         path,
         version: None,
         edits: changes,
-        cursor: None,
+        blanks: Vec::new(),
     };
-    let (after, point) =
+    let after =
         edits::edited(source, &file, encoding, &name, offset).map_err(|error| error.to_string())?;
-    Ok(Some((after, point.unwrap_or(cursor))))
+    Ok(Some((after.text, after.cursor.unwrap_or(cursor))))
 }
 
 /// The first syntax error that the analysis found in the text. Rustfmt formats

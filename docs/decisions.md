@@ -1459,11 +1459,13 @@ request is under way at a time, and the rows stay until its answer arrives. The
 selected candidate is resolved once the selection rests, which gives its
 documentation and its import, so accepting it usually needs no further request.
 
-The server may send snippets. The language plugin expands their placeholders to
-plain text and puts the caret at the first one. Moving from one placeholder to
-the next is left out, because an editor that keeps marked places after an edit
-would need its own keys for them. Rust functions are asked for with parentheses
-and without placeholders for their arguments.
+The server may send snippets. The language plugin expands them to plain text and
+says where their blanks are, in completions and, with rust-analyzer's extension
+`snippetTextEdit`, in code actions. `lsp-types` has no edit whose new text is a
+snippet, so the plugin reads workspace edits into small types of its own. GPUI Kit's
+editor has no tab stops. The workbench therefore follows the blanks with the exact
+edits that the editor reports, and frames them with the editor's range decorations,
+which by themselves would not grow with text typed at their end.
 
 Workspace edit recovery uses the existing owner-only, atomic JSON state
 store and session locks. The journal reuses SHA-256 and the staged

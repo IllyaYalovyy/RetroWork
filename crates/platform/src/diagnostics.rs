@@ -7,6 +7,7 @@ use ropey::{Rope, RopeSlice};
 
 use crate::{
     TextPoint,
+    changes::shared_ends,
     document_session::{Diagnostic, DiagnosticDetails, Fix},
     gutter::{Alignment, LINE_ENDING, Splice, changed_lines, line_start, line_text, row_at},
 };
@@ -172,7 +173,7 @@ impl<'a> Change<'a> {
             );
             return Self::Lines(Alignment::new(old, new, old_rows, new_rows));
         }
-        let (head, tail) = common(old.slice(before.clone()), new.slice(after.clone()));
+        let (head, tail) = shared_ends(old.slice(before.clone()), new.slice(after.clone()));
         let after = after.start + head..after.end - tail;
         Self::Edit(Edit {
             start: point_at(old, before.start + head),
@@ -255,7 +256,7 @@ fn line_of(lines: &Alignment<'_>, point: TextPoint) -> Result<(TextPoint, Edit),
         (lines.row(row)).map_err(|(byte, _)| TextPoint::new(row_at(lines.new, byte) + 1, 1))?;
     let old = line_text(lines.old.line(row, LINE_ENDING));
     let new = line_text(lines.new.line(target, LINE_ENDING));
-    let (head, tail) = common(old, new);
+    let (head, tail) = shared_ends(old, new);
     let at = |line: RopeSlice<'_>, byte| {
         TextPoint::new(target + 1, line.slice(..byte).chars().count() + 1)
     };
@@ -266,22 +267,6 @@ fn line_of(lines: &Alignment<'_>, point: TextPoint) -> Result<(TextPoint, Edit),
         joins: joins(new.slice(head..new.len() - tail)),
     };
     Ok((TextPoint::new(target + 1, point.column), edit))
-}
-
-/// How many bytes `old` and `new` share at the start, and then at the end.
-fn common(old: RopeSlice<'_>, new: RopeSlice<'_>) -> (usize, usize) {
-    let same = (old.chars().zip(new.chars())).take_while(|(old, new)| old == new);
-    let head = same.map(|(sign, _)| sign.len_utf8()).sum();
-    let left = old.len().min(new.len()) - head;
-    let (mut old, mut new) = (old.chars_at(old.len()), new.chars_at(new.len()));
-    let mut tail = 0;
-    while let (Some(sign), Some(other)) = (old.prev(), new.prev())
-        && sign == other
-        && tail + sign.len_utf8() <= left
-    {
-        tail += sign.len_utf8();
-    }
-    (head, tail)
 }
 
 /// Whether text that is put in starts and ends with a sign of a name.

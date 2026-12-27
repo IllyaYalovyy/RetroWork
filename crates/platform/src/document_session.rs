@@ -100,6 +100,10 @@ impl From<SourceEvent> for crate::ViewEvent {
     }
 }
 
+/// A part of a text that a tool leaves for the user to fill in. All its places,
+/// in bytes, get what is typed.
+pub type Blank = Vec<Range<usize>>;
+
 /// A single source edit and the snapshot immediately after it.
 #[derive(Clone, Debug)]
 pub struct SourceEdit {
@@ -296,8 +300,8 @@ struct State {
     echo: Option<Rope>,
     /// Where the latest replacement asked for the cursor to go, if it did.
     replacement_cursor: Option<TextPoint>,
-    /// What it asked the editor to select, if anything.
-    replacement_selection: Option<Range<usize>>,
+    /// What it left for the user to fill in.
+    replacement_blanks: Vec<Blank>,
     baseline: Arc<AtomicU64>,
     cursor: TextPoint,
     selection: Option<Range<usize>>,
@@ -433,7 +437,7 @@ impl DocumentSession {
             replacements: 0,
             echo: None,
             replacement_cursor: None,
-            replacement_selection: None,
+            replacement_blanks: Vec::new(),
             baseline: Arc::new(AtomicU64::new(0)),
             cursor: TextPoint::default(),
             selection: None,
@@ -764,7 +768,7 @@ impl DocumentSession {
                 state.replacements += 1;
                 state.echo = Some(state.current.clone());
                 state.replacement_cursor = Some(state.cursor);
-                state.replacement_selection = None;
+                state.replacement_blanks.clear();
             }
             return;
         }
@@ -900,7 +904,7 @@ impl DocumentSession {
             state.replacements += 1;
             state.echo = Some(text);
             state.replacement_cursor = cursor;
-            state.replacement_selection = None;
+            state.replacement_blanks.clear();
         }
         Ok(())
     }
@@ -913,9 +917,22 @@ impl DocumentSession {
         text: Rope,
         selected: Range<usize>,
     ) -> Result<(), String> {
-        let cursor = diagnostics::point_at(&text, selected.end);
-        self.replace(revision, text, Some(cursor))?;
-        self.0.borrow_mut().replacement_selection = Some(selected);
+        self.replace_with_blanks(revision, text, vec![vec![selected]])
+    }
+
+    /// Replaces the text as [`Self::replace`] does. The editor then lets the user
+    /// fill in `blanks` of the new text: it selects the first, and Tab goes on to
+    /// the next. Without any the cursor stays where it was.
+    pub fn replace_with_blanks(
+        &self,
+        revision: u64,
+        text: Rope,
+        blanks: Vec<Blank>,
+    ) -> Result<(), String> {
+        let first = blanks.first().and_then(|places| places.first());
+        let cursor = first.map(|place| diagnostics::point_at(&text, place.end));
+        self.replace(revision, text, cursor)?;
+        self.0.borrow_mut().replacement_blanks = blanks;
         Ok(())
     }
 
@@ -940,9 +957,9 @@ impl DocumentSession {
         self.0.borrow().replacement_cursor
     }
 
-    /// The bytes that the latest replacement asked to select.
-    pub fn replacement_selection(&self) -> Option<Range<usize>> {
-        self.0.borrow().replacement_selection.clone()
+    /// What the latest replacement left for the user to fill in.
+    pub fn replacement_blanks(&self) -> Vec<Blank> {
+        self.0.borrow().replacement_blanks.clone()
     }
 
     /// The serial of the latest editor synchronization. Editors apply it once.

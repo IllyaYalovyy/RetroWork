@@ -1492,7 +1492,7 @@ fn checked_removal(
         changes.push(
             Target::capture(platform.shell(), path, 1024 * 1024)
                 .unwrap()
-                .change(Some(FileImage::new(Arc::from(text))), None, None)
+                .change(Some(FileImage::new(Arc::from(text))), Vec::new(), None)
                 .unwrap(),
         );
     }
@@ -1512,7 +1512,7 @@ fn checked_edit(
             .map(|(path, text)| {
                 Target::capture(platform.shell(), (*path).clone(), 1024 * 1024)
                     .unwrap()
-                    .change(Some(FileImage::new(Arc::from(*text))), None, None)
+                    .change(Some(FileImage::new(Arc::from(*text))), Vec::new(), None)
                     .unwrap()
             })
             .collect(),

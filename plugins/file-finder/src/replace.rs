@@ -69,7 +69,7 @@ impl Plan {
                 Some((_, before)) => before.with_text(after),
                 None => FileImage::new(after),
             };
-            changes.push(target.change(Some(image), None, None)?);
+            changes.push(target.change(Some(image), Vec::new(), None)?);
             plan.roots.insert(file.root.clone());
             plan.matches.insert(file.path.clone(), matches);
         }

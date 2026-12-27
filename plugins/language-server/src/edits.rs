@@ -1,24 +1,28 @@
 //! Converts LSP operations to checked editor workspace changes.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::{Path, PathBuf},
     sync::Arc,
 };
 
 use lsp_types::{
-    DocumentChangeOperation, DocumentChanges, OneOf, ResourceOp, TextEdit, WorkspaceEdit,
+    InsertTextFormat, OptionalVersionedTextDocumentIdentifier, ResourceOp, TextEdit, Uri,
 };
 use retrowork_editor::MAX_SOURCE_BYTES;
 use retrowork_platform::{
     DocumentId, Shell, TextPoint,
     document_file::{DocumentFile, FileIdentity, digest},
+    document_session::Blank as Places,
     workspace_edit::{FileImage, Target, WorkspaceEdit as CheckedEdit},
 };
 use ropey::Rope;
+use serde::Deserialize;
+use serde_json::Value;
 
 use crate::{
     servers::{file_name, open_session, path_of},
+    snippet::{Blank, Snippet},
     text::{self, Encoding, Misplaced},
 };
 
@@ -51,15 +55,43 @@ pub(crate) enum EditError {
     Checked(#[from] retrowork_platform::workspace_edit::EditError),
 }
 
+/// What a server wants to change in files. `lsp-types` has no edits whose new
+/// text is a snippet, which rust-analyzer sends to clients that know them.
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WorkspaceEdit {
+    changes: Option<HashMap<Uri, Vec<TextEdit>>>,
+    document_changes: Option<Vec<DocumentChange>>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum DocumentChange {
+    #[serde(rename_all = "camelCase")]
+    Edit {
+        text_document: OptionalVersionedTextDocumentIdentifier,
+        edits: Vec<DocumentEdit>,
+    },
+    Files(ResourceOp),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DocumentEdit {
+    #[serde(flatten)]
+    edit: TextEdit,
+    insert_text_format: Option<InsertTextFormat>,
+}
+
 /// The edits for one file, in the server's position encoding.
 #[derive(Clone, Debug)]
 pub(crate) struct FileEdit {
     pub(crate) path: PathBuf,
     pub(crate) version: Option<i32>,
     pub(crate) edits: Vec<TextEdit>,
-    /// Where the caret goes: this many bytes into the text of the first edit.
-    /// Without it the caret stays at the text it is at.
-    pub(crate) cursor: Option<usize>,
+    /// What the user is to fill in: the index of an edit, and a blank of its new
+    /// text. Without any the caret stays at the text it is at.
+    pub(crate) blanks: Vec<(usize, Blank)>,
 }
 
 /// The order of resource and text operations is significant.
@@ -230,57 +262,75 @@ impl DiskSnapshot {
 /// Converts the response, keeping the server's operation order. The legacy
 /// map of text edits has no order, so use path order for a stable preview.
 pub(crate) fn files(edit: WorkspaceEdit) -> Result<Vec<Operation>, EditError> {
-    let file = |uri, version, edits| {
+    let file = |uri, version, edits, blanks| {
         Ok(Operation::Edit(FileEdit {
             path: path(uri)?,
             version,
             edits,
-            cursor: None,
+            blanks,
         }))
     };
-    let document_edit = |edit: lsp_types::TextDocumentEdit| {
-        let edits = edit
-            .edits
+    let Some(operations) = edit.document_changes else {
+        let mut changes: Vec<_> = edit.changes.unwrap_or_default().into_iter().collect();
+        changes.sort_by(|(a, _), (b, _)| a.as_str().cmp(b.as_str()));
+        return changes
             .into_iter()
-            .map(|edit| match edit {
-                OneOf::Left(edit) => edit,
-                OneOf::Right(annotated) => annotated.text_edit,
-            })
+            .map(|(uri, edits)| file(uri, None, edits, Vec::new()))
             .collect();
-        file(edit.text_document.uri, edit.text_document.version, edits)
     };
-    match edit.document_changes {
-        Some(DocumentChanges::Edits(edits)) => edits.into_iter().map(document_edit).collect(),
-        Some(DocumentChanges::Operations(operations)) => {
-            let mut changes = Vec::new();
-            for operation in operations {
-                match operation {
-                    DocumentChangeOperation::Edit(edit) => changes.push(document_edit(edit)?),
-                    DocumentChangeOperation::Op(op) => match op {
-                        ResourceOp::Create(create) => {
-                            changes.push(Operation::Create(path(create.uri)?));
-                        }
-                        ResourceOp::Rename(rename) => {
-                            changes
-                                .extend(renamed(&path(rename.old_uri)?, &path(rename.new_uri)?)?);
-                        }
-                        ResourceOp::Delete(delete) => {
-                            changes.push(Operation::Delete(path(delete.uri)?));
-                        }
-                    },
-                }
+    let mut changes = Vec::new();
+    for operation in operations {
+        match operation {
+            DocumentChange::Edit {
+                text_document,
+                edits,
+            } => {
+                let (edits, blanks) = expanded(edits);
+                changes.push(file(
+                    text_document.uri,
+                    text_document.version,
+                    edits,
+                    blanks,
+                )?);
             }
-            Ok(changes)
-        }
-        None => {
-            let mut changes: Vec<_> = edit.changes.unwrap_or_default().into_iter().collect();
-            changes.sort_by(|(a, _), (b, _)| a.as_str().cmp(b.as_str()));
-            changes
-                .into_iter()
-                .map(|(uri, edits)| file(uri, None, edits))
-                .collect()
+            DocumentChange::Files(ResourceOp::Create(create)) => {
+                changes.push(Operation::Create(path(create.uri)?));
+            }
+            DocumentChange::Files(ResourceOp::Rename(rename)) => {
+                changes.extend(renamed(&path(rename.old_uri)?, &path(rename.new_uri)?)?);
+            }
+            DocumentChange::Files(ResourceOp::Delete(delete)) => {
+                changes.push(Operation::Delete(path(delete.uri)?));
+            }
         }
     }
+    Ok(changes)
+}
+
+/// Reads the `edits` of one file in an answer of a server. Their new texts are
+/// plain, also where the server sent a snippet.
+pub fn text_edits(edits: Value) -> serde_json::Result<Vec<TextEdit>> {
+    serde_json::from_value(edits).map(|edits| expanded(edits).0)
+}
+
+/// The edits with plain texts, and the blanks of those whose text is a snippet.
+fn expanded(edits: Vec<DocumentEdit>) -> (Vec<TextEdit>, Vec<(usize, Blank)>) {
+    let mut blanks = Vec::new();
+    let expand = |(index, edit): (usize, DocumentEdit)| {
+        let DocumentEdit {
+            mut edit,
+            insert_text_format,
+        } = edit;
+        if insert_text_format == Some(InsertTextFormat::SNIPPET) {
+            // The server has indented the lines already.
+            let snippet = Snippet::expand(&edit.new_text, "");
+            edit.new_text = snippet.text;
+            blanks.extend(snippet.blanks.into_iter().map(|blank| (index, blank)));
+        }
+        edit
+    };
+    let edits = edits.into_iter().enumerate().map(expand).collect();
+    (edits, blanks)
 }
 
 /// Renames a file, or one by one the files in a folder, so that each can be
@@ -338,7 +388,7 @@ struct Planned {
     target: Target,
     file: Option<PlannedFile>,
     version: Option<i32>,
-    cursor: Option<TextPoint>,
+    blanks: Vec<Places>,
     edited: bool,
 }
 
@@ -396,7 +446,7 @@ impl Planned {
             }),
             target,
             version,
-            cursor: None,
+            blanks: Vec::new(),
             edited: false,
         })
     }
@@ -413,15 +463,15 @@ impl Planned {
             .file
             .as_mut()
             .ok_or_else(|| invalid(&name, "the file does not exist"))?;
-        let (after, cursor) = edited(
+        let after = edited(
             &Rope::from_str(planned.image.text()),
             file,
             encoding,
             &name,
             None,
         )?;
-        planned.image = planned.image.with_text(Arc::from(after.to_string()));
-        self.cursor = cursor;
+        planned.image = (planned.image).with_text(Arc::from(after.text.to_string()));
+        self.blanks = after.blanks;
         self.edited = true;
         Ok(())
     }
@@ -549,7 +599,7 @@ pub(crate) fn plan(
                     Some(origin) => Some(format!("Rename from {}", relative(&origin))),
                     None => Some("Create".into()),
                 };
-                entry.target.change(Some(file.image), entry.cursor, label)?
+                (entry.target).change(Some(file.image), entry.blanks, label)?
             } else if entry.target.open().is_some() || entry.target.closed().is_some() {
                 let destination = destinations.get(&path);
                 let label = destination.map_or_else(
@@ -558,7 +608,7 @@ pub(crate) fn plan(
                 );
                 entry.target.remove(destination.cloned(), label)?
             } else {
-                entry.target.change(None, None, None)?
+                entry.target.change(None, Vec::new(), None)?
             };
             if let Some(saved) = change.removed_file()
                 && !disk.matches_file(&path, saved, &saved.text())
@@ -571,16 +621,25 @@ pub(crate) fn plan(
     Ok(CheckedEdit::new(changes)?.moving(folders))
 }
 
-/// `text` with the edits of `file` applied, and where the cursor goes. The
-/// edits' ranges must lie in the text, on character boundaries, and must not
-/// overlap; insertions at one place keep their order.
+/// What the edits of a file make of its text.
+pub(crate) struct Edited {
+    pub(crate) text: Rope,
+    /// Where its blanks are, in the order in which they are filled in.
+    blanks: Vec<Places>,
+    /// Where the caret goes.
+    pub(crate) cursor: Option<TextPoint>,
+}
+
+/// Applies the edits of `file` to `text`, and takes the caret along from
+/// `cursor_before`. The edits' ranges must lie in the text, on character
+/// boundaries, and must not overlap; insertions at one place keep their order.
 pub(crate) fn edited(
     text: &Rope,
     file: &FileEdit,
     encoding: Encoding,
     name: &str,
     cursor_before: Option<usize>,
-) -> Result<(Rope, Option<TextPoint>), EditError> {
+) -> Result<Edited, EditError> {
     if file.edits.len() > MAX_EDITS {
         return Err(EditError::TooMany);
     }
@@ -606,10 +665,8 @@ pub(crate) fn edited(
     if ranges.windows(2).any(|pair| pair[1].0 < pair[0].1) {
         return Err(invalid("two changes overlap"));
     }
-    let cursor = (file
-        .cursor
-        .and_then(|offset| cursor_offset(&ranges, offset)))
-    .or_else(|| cursor_before.map(|offset| follow_cursor(text, &ranges, offset)));
+    let blanks = blanks(&ranges, &file.blanks);
+    let cursor = cursor_before.map(|offset| follow_cursor(text, &ranges, offset));
     let mut after = text.clone();
     for (start, end, new_text, _) in ranges.into_iter().rev() {
         after.remove(start..end);
@@ -618,8 +675,11 @@ pub(crate) fn edited(
     if after.len() as u64 > MAX_SOURCE_BYTES {
         return Err(EditError::TooLarge(name.to_owned()));
     }
-    let cursor = cursor.map(|offset| text::point_at(&after, offset));
-    Ok((after, cursor))
+    Ok(Edited {
+        cursor: cursor.map(|offset| text::point_at(&after, offset)),
+        text: after,
+        blanks,
+    })
 }
 
 /// Follows the original byte offset across disjoint edits. Inside a replacement,
@@ -648,19 +708,26 @@ fn follow_cursor(text: &Rope, ranges: &[(usize, usize, &String, usize)], offset:
     (offset as isize + growth) as usize
 }
 
-/// Where byte `offset` of the first edit's new text lies in the edited text:
-/// the start of that edit has moved by the net growth of the edits before it.
-fn cursor_offset(sorted: &[(usize, usize, &String, usize)], offset: usize) -> Option<usize> {
-    let position = sorted.iter().position(|(.., index)| *index == 0)?;
-    let growth: isize = (sorted[..position].iter())
-        .map(|(start, end, new_text, _)| new_text.len() as isize - (end - start) as isize)
-        .sum();
-    Some((sorted[position].0 as isize + growth) as usize + offset)
+/// Where `blanks` of the edits lie in the edited text, by their numbers. The start
+/// of each edit has moved by the net growth of the edits before it.
+fn blanks(ranges: &[(usize, usize, &String, usize)], blanks: &[(usize, Blank)]) -> Vec<Places> {
+    let mut places = BTreeMap::<_, Places>::new();
+    let mut growth = 0_isize;
+    for (start, end, new_text, index) in ranges {
+        let start_after = (*start as isize + growth) as usize;
+        for (_, Blank { number, range }) in blanks.iter().filter(|(edit, _)| edit == index) {
+            let place = start_after + range.start..start_after + range.end;
+            places.entry(*number).or_default().push(place);
+        }
+        growth += new_text.len() as isize - (end - start) as isize;
+    }
+    places.into_values().collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use std::fs;
 
     #[test]
@@ -670,13 +737,49 @@ mod tests {
             path: "main.fake".into(),
             version: None,
             edits: vec![insertion; MAX_EDITS],
-            cursor: None,
+            blanks: Vec::new(),
         };
         let change = |file: &FileEdit| edited(&"y".into(), file, Encoding::default(), "", None);
-        let (text, _) = change(&file).unwrap();
-        assert_eq!(text.len(), MAX_EDITS + 1);
+        assert_eq!(change(&file).unwrap().text.len(), MAX_EDITS + 1);
         file.edits.push(file.edits[0].clone());
         assert!(matches!(change(&file), Err(EditError::TooMany)));
+    }
+
+    #[test]
+    fn a_code_action_says_what_to_fill_in() {
+        let edit = |line: u32, text: &str| {
+            let place = json!({ "line": line, "character": 0 });
+            json!({ "range": { "start": place, "end": place }, "newText": text })
+        };
+        let snippet = |line, text| {
+            let mut edit = edit(line, text);
+            edit["insertTextFormat"] = json!(2);
+            edit
+        };
+        let answer = json!({ "documentChanges": [{
+            "textDocument": { "uri": "file:///work/main.rs", "version": 3 },
+            "edits": [
+                snippet(2, "c => ${2:todo!()},$0\n"),
+                edit(0, "// costs $1\n"),
+                snippet(1, "b => ${1:todo!()}, // \\$2\n"),
+            ],
+        }] });
+        let changes = files(serde_json::from_value(answer).unwrap()).unwrap();
+        let [Operation::Edit(file)] = &changes[..] else {
+            panic!("{changes:?}");
+        };
+        let after = edited(&"a\nb\nc\n".into(), file, Encoding::default(), "", None).unwrap();
+        let text = "// costs $1\na\nb => todo!(), // $2\nb\nc => todo!(),\nc\n";
+        assert_eq!(after.text, text);
+        let todo = |arm: &str| {
+            let start = text.find(arm).unwrap() + arm.len();
+            start..start + "todo!()".len()
+        };
+        let end = text.rfind('\n').unwrap() - 2;
+        assert_eq!(
+            after.blanks.concat(),
+            [todo("b => "), todo("c => "), end..end]
+        );
     }
 
     #[test]

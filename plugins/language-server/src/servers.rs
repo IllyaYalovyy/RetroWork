@@ -158,6 +158,20 @@ pub struct WorkspaceAnalysis {
     pub encoding: Encoding,
 }
 
+/// What a server said about a request. A server that understood it but cannot do it,
+/// such as a rename to a name with a space, needs no more words than its own.
+fn refusal(code: i32, message: &str) -> String {
+    const REFUSED: [i32; 2] = [
+        ErrorCode::InvalidParams as i32,
+        ErrorCode::RequestFailed as i32,
+    ];
+    if REFUSED.contains(&code) {
+        message.to_owned()
+    } else {
+        format!("the language server reported an error ({code}): {message}")
+    }
+}
+
 /// Why a request has no result.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum RequestError {
@@ -200,7 +214,7 @@ pub enum RequestError {
     #[error("{0}")]
     TimedOut(String),
     /// The server answered with an error.
-    #[error("the language server reported an error ({code}): {message}")]
+    #[error("{}", refusal(*code, message))]
     Server {
         /// The protocol error code.
         code: i32,
@@ -2988,8 +3002,10 @@ fn initialize_params(root: &Path, root_uri: Uri, options: Value) -> InitializePa
         capabilities: ClientCapabilities {
             experimental: Some(serde_json::json!({
                 "serverStatusNotification": true,
-                // rust-analyzer names the types that an item mentions.
+                // rust-analyzer names the types that an item mentions, and says
+                // what to fill in after a code action.
                 "hoverActions": true,
+                "snippetTextEdit": true,
                 "commands": { "commands": [crate::documentation::GO_TO] },
             })),
             window: Some(lsp_types::WindowClientCapabilities {

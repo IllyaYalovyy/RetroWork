@@ -17,8 +17,8 @@ use retrowork_platform::{NameKind, SourceChoice};
 use ropey::Rope;
 use serde::Deserialize;
 
-use super::{snippet::Snippet, *};
-use crate::{documentation, edits::FileEdit, servers::Answered};
+use super::*;
+use crate::{documentation, edits::FileEdit, servers::Answered, snippet::Snippet};
 
 /// Names in the list at most.
 const DISPLAY_LIMIT: usize = 1_000;
@@ -209,7 +209,8 @@ impl Candidate {
             Snippet::expand(&primary.new_text, &indentation)
         } else {
             Snippet::plain(&primary.new_text, &indentation)
-        };
+        }
+        .ending();
         primary.new_text = snippet.text;
         let mut edits = vec![primary];
         for mut edit in self.item.additional_text_edits.iter().flatten().cloned() {
@@ -223,7 +224,9 @@ impl Candidate {
                 path: list.asked.spot.path.clone(),
                 version: None,
                 edits,
-                cursor: Some(snippet.caret),
+                blanks: (snippet.blanks.into_iter())
+                    .map(|blank| (0, blank))
+                    .collect(),
             })],
             ambiguous: false,
         })
@@ -412,7 +415,9 @@ impl Assist {
         let Some((spot, fragment)) = self.completion.borrow().live.clone() else {
             return Ok(());
         };
-        let asked = self.capture(Action::Complete, spot, DiskSnapshot::default(), cx.shell)?;
+        let action = Action::Complete;
+        let asked = (self.capture(action, spot, DiskSnapshot::default(), cx.shell))
+            .map_err(|error| action.refused(error))?;
         let document = asked.spot.document;
         let position = text::position(&fragment.text, asked.spot.point, asked.spot.encoding);
         let serial = {

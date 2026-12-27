@@ -120,7 +120,7 @@ impl Assist {
         mut asked: Asked,
         rule: &str,
         cx: &mut CommandContext<'_>,
-    ) -> Result<(), CommandError> {
+    ) -> Result<(), RequestError> {
         let (old, new) = rule.split_once(TO).unwrap_or((rule, rule));
         let (old, new) = (old.trim(), new.trim());
         old.clone_into(&mut asked.word);

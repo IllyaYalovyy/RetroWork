@@ -1351,12 +1351,18 @@ fn rust_analyzer_documents_signs_and_completes_only_on_request() {
         "completion resolution finishes",
         |platform| !platform.shell().status().starts_with("Complete: resolving"),
     );
+    let completed = typed.replace("greeter::gre", "greeter::greeting(name)");
     assert_eq!(
         text(&platform, id),
-        typed.replace("greeter::gre", "greeter::greeting()"),
+        completed,
         "completion status: {}",
         platform.shell().status()
     );
+    // The argument is to be typed over. The caret ends up behind the call.
+    let start = completed.find("name").unwrap();
+    let end = start + "name)".len();
+    let blanks = session.replacement_blanks().concat();
+    assert_eq!(blanks, [start..start + 4, end..end]);
 }
 
 fn completion_labels(platform: &Platform) -> impl Iterator<Item = &str> {
@@ -1797,6 +1803,10 @@ fn rust_analyzer_fills_missing_trait_members_and_match_arms() {
             assistance_event(&mut platform, pick.into()).unwrap();
             let after = session.text().to_string();
             assert!(after.contains(added), "{after}");
+            // What is missing in each arm is to be typed over.
+            let blanks = session.replacement_blanks().concat();
+            let open = (blanks.iter()).filter(|blank| after[(*blank).clone()] == *"todo!()");
+            assert_eq!(open.count(), added.matches("todo!()").count(), "{blanks:?}");
             assert_eq!(after.replacen(added, "", 1), before);
             if round == 0 {
                 (platform.execute(&CommandId::literal(COMMAND_UNDO_EDIT), None)).unwrap();
@@ -1817,6 +1827,55 @@ fn rust_analyzer_fills_missing_trait_members_and_match_arms() {
         "{}",
         String::from_utf8_lossy(&check.stderr)
     );
+}
+
+/// What an action takes out of the code gets its name from the user. A name that
+/// it cannot have comes back with the reason.
+#[test]
+fn an_extracted_function_is_named() {
+    let workspace = package();
+    let root = workspace.path().canonicalize().unwrap();
+    let path = root.join("src/lib.rs");
+    let source = "pub fn area(side: u32) -> u32 {\n    side * side + 1\n}\n";
+    fs::write(&path, source).unwrap();
+    let mut platform = platform();
+    let doc = open(&mut platform, &path);
+    ready_roots(&mut platform, &[(&root, 1)]);
+    let session = platform.shell().document(doc).unwrap().provider.session();
+    let session = session.unwrap();
+    let start = source.find("side * side").unwrap();
+    session.set_selection(TextPoint::new(2, 5), start..start + "side * side".len());
+    let choice = code_action(&mut platform, "Extract into function");
+    assistance_event(&mut platform, choice.into()).unwrap();
+    let question = |platform: &mut Platform| match platform.shell_mut().take_path_request() {
+        Some(PathRequest::Name(request)) => Some(request),
+        _ => None,
+    };
+    let mut request = question(&mut platform).unwrap();
+    assert_eq!(request.name, "fun_name");
+    session.set_cursor(session.replacement_cursor().unwrap());
+    let mut answer = |platform: &mut Platform, name: &str| {
+        platform.answer_name(request.clone(), name.into());
+        settle(platform, "an answer to the name", |platform| {
+            let status = platform.shell().status();
+            !status.contains("reading the workspace") && !status.contains("asking about")
+        });
+        question(platform).map(|again| {
+            request = again;
+            request.problem.clone().unwrap()
+        })
+    };
+    let problem = answer(&mut platform, "2nd").unwrap();
+    assert!(
+        problem.contains("2nd") || problem.contains("loading"),
+        "{problem}"
+    );
+    // The server refuses while it reads the workspace again.
+    while let Some(problem) = answer(&mut platform, "square") {
+        assert!(problem.contains("loading"), "{problem}");
+    }
+    let named = "    square(side) + 1\n}\n\nfn square(side: u32) -> u32 {\n    side * side\n}\n";
+    assert!(text(&platform, doc).ends_with(named));
 }
 
 /// Asks for code actions at the cursor until one titled `title`, or starting
@@ -2641,7 +2700,7 @@ fn a_closed_workspace_edit_qualifies_the_last_success_after_commit_and_undo() {
         .unwrap()
         .change(
             Some(FileImage::new("pub fn changed() {}\n".into())),
-            None,
+            Vec::new(),
             None,
         )
         .unwrap();

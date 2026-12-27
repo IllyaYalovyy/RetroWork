@@ -161,8 +161,10 @@ impl SourceEditor {
         }
         self.replacements = count;
         let cursor = session.replacement_cursor().map(editor_position);
-        let selected = session.replacement_selection();
+        let blanks = session.replacement_blanks();
+        let selected = blanks.first().and_then(|places| places.first()).cloned();
         self.show_text(&session.text(), cursor, selected, window, cx);
+        self.blanks.update(cx, |left, cx| left.start(blanks, cx));
         if take_keyboard {
             (self.input).update(cx, |input, cx| input.focus(window, cx));
         }

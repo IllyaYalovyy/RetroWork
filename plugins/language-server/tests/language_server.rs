@@ -4393,7 +4393,7 @@ fn the_highlighted_completion_is_described_and_accepted_with_its_import() {
 }
 
 #[test]
-fn completions_say_what_they_are_and_snippets_leave_the_caret_inside() {
+fn completions_say_what_they_are_and_what_to_fill_in() {
     use retrowork_platform::NameKind;
 
     let project = Project::new();
@@ -4440,7 +4440,7 @@ fn completions_say_what_they_are_and_snippets_leave_the_caret_inside() {
 
     pick_completion(&mut platform, 0).unwrap();
     assert_eq!(session.text(), "    push(value)");
-    assert_eq!(session.replacement_cursor(), Some(TextPoint::new(1, 10)));
+    assert_eq!(session.replacement_blanks().concat(), [9..14, 15..15]);
     run(&mut platform, COMMAND_UNDO_EDIT).unwrap();
 
     // Further lines are indented like the one the snippet is inserted into.

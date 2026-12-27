@@ -58,6 +58,7 @@ mod progress;
 mod roots;
 mod semantic;
 mod servers;
+mod snippet;
 mod source;
 mod symbols;
 mod text;
@@ -84,6 +85,7 @@ use semver::Version;
 use serde_json::Value;
 
 pub use assist::Assist;
+pub use edits::text_edits;
 pub use formatting::{COMMAND_FORMAT_DOCUMENT, COMMAND_FORMAT_SELECTION};
 pub use navigation::{MAX_RESULTS, Navigation};
 pub use servers::WorkspaceAnalysis;

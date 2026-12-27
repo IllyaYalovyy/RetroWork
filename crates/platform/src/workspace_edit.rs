@@ -15,9 +15,9 @@ use std::{
 use ropey::Rope;
 
 use crate::{
-    CommandContext, DocumentId, Inbox, NativeValue, Shell, TextPoint, ViewEvent,
+    CommandContext, DocumentId, Inbox, NativeValue, Shell, ViewEvent,
     document_file::{DocumentFile, FileError, FileIdentity, SearchFileVersion, moved_path},
-    document_session::DocumentSession,
+    document_session::{Blank, DocumentSession},
     recovery::{self, Live},
     workspace_recovery::{Journal, Location, MAX_PATHS, Original, Pending, remove_empty},
 };
@@ -308,17 +308,18 @@ impl Target {
                 },
             });
         }
-        let mut change = self.change(None, None, Some(label))?;
+        let mut change = self.change(None, Vec::new(), Some(label))?;
         change.0.destination = destination;
         Ok(change)
     }
 
     /// Plans a text replacement or, for a closed path, a creation or deletion.
-    /// A caller can supply a label describing a resource operation in the preview.
+    /// The editor of an open file then lets the user fill in `blanks`. A caller can
+    /// supply a label describing a resource operation in the preview.
     pub fn change(
         self,
         after: Option<FileImage>,
-        cursor: Option<TextPoint>,
+        blanks: Vec<Blank>,
         label: Option<String>,
     ) -> Result<Change, EditError> {
         if after
@@ -345,7 +346,7 @@ impl Target {
             baseline: self.baseline,
             before,
             after,
-            cursor,
+            blanks,
             label,
             destination: None,
             disk_after: None,
@@ -377,7 +378,7 @@ struct FileChange<B> {
     baseline: B,
     before: Option<FileImage>,
     after: Option<FileImage>,
-    cursor: Option<TextPoint>,
+    blanks: Vec<Blank>,
     label: Option<String>,
     /// The path that the file has after the edit, if it moves.
     destination: Option<PathBuf>,
@@ -488,7 +489,7 @@ impl FileChange<Baseline> {
             baseline: disk.clone(),
             before,
             after: self.disk_after.clone().or_else(|| self.after.clone()),
-            cursor: None,
+            blanks: Vec::new(),
             label: None,
             destination: None,
             disk_after: None,
@@ -510,9 +511,13 @@ impl FileChange<Baseline> {
                 forward,
                 moved_text,
             );
-            let cursor = if forward { self.cursor } else { None };
+            let blanks = if forward {
+                self.blanks.clone()
+            } else {
+                Vec::new()
+            };
             open.session
-                .replace(open.revision, Rope::from_str(text), cursor)
+                .replace_with_blanks(open.revision, Rope::from_str(text), blanks)
                 .expect("the checked session cannot change within this turn");
             if open.resource.is_some() {
                 let file = published
@@ -1792,7 +1797,7 @@ mod tests {
     fn replace(shell: &Shell, path: &Path, text: &str) -> Change {
         Target::capture(shell, path.to_owned(), 1024)
             .unwrap()
-            .change(Some(FileImage::new(Arc::from(text))), None, None)
+            .change(Some(FileImage::new(Arc::from(text))), Vec::new(), None)
             .unwrap()
     }
 
@@ -1881,7 +1886,7 @@ mod tests {
         let moved = names.iter().flat_map(|name| {
             let (from, to) = (target(old.join(name)), target(new.join(name)));
             let text = from.closed().unwrap().1.clone();
-            let created = to.change(Some(text), None, None).unwrap();
+            let created = to.change(Some(text), Vec::new(), None).unwrap();
             let removed = from.remove(Some(new.join(name)), String::new());
             [removed.unwrap(), created]
         });

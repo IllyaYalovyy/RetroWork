@@ -5,10 +5,10 @@
 use std::{cell::RefCell, rc::Rc};
 
 use lsp_types::{
-    CompletionItem, CompletionItemKind, Documentation, Position, TextEdit,
+    CompletionItem, CompletionItemKind, Documentation, Position,
     request::{CodeActionRequest, Completion, Request as _, ResolveCompletionItem},
 };
-use retrowork_language_server::{LanguageServers, RequestError, RequestHandle};
+use retrowork_language_server::{LanguageServers, RequestError, RequestHandle, text_edits};
 use retrowork_platform::{CommandContext, DocumentId, Shell};
 use ropey::Rope;
 use serde::Deserialize as _;
@@ -229,7 +229,7 @@ fn filled(
         let edit = adds_all(action["title"].as_str()?, kind).then(|| &action["edit"])?;
         let edits = (edit["documentChanges"][0].get("edits"))
             .or_else(|| edit["changes"].as_object()?.values().next())?;
-        let mut edits: Vec<TextEdit> = serde_json::from_value(edits.clone()).ok()?;
+        let mut edits = text_edits(edits.clone()).ok()?;
         edits.sort_by_key(|edit| edit.range.start);
         let mut text = text.to_owned();
         for edit in edits.iter().rev() {
