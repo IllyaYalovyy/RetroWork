@@ -1,5 +1,5 @@
-//! The editor's settings: the font, the default indentation, and what is drawn
-//! with the text.
+//! The editor's settings: the font, the default indentation, what is drawn with
+//! the text, and what a save does to the ends of lines.
 
 use std::rc::Rc;
 
@@ -7,16 +7,25 @@ use retrowork_platform::{
     ActivationContext, ActivationError, Setting, SettingDefinition, SourceStyle,
 };
 
-use crate::indentation::{FileIndentation, MAX_WIDTH};
+use crate::{
+    file_config::{FileConfig, MAX_WIDTH},
+    line_ends::{LineEnds, Trimmed},
+};
 
 /// Smallest and largest font size accepted, in pixels.
 pub(crate) const FONT_SIZES: std::ops::RangeInclusive<u32> = 6..=72;
 /// The font size of a new installation.
 pub(crate) const FONT_SIZE: u32 = 13;
 
-/// Gives the font and indentation of a file, from the settings in effect now
-/// and what the file's configuration files decided.
-pub(crate) type StyleOf = Rc<dyn Fn(&FileIndentation) -> SourceStyle>;
+/// How a file is shown and saved.
+pub(crate) struct FileRules {
+    pub(crate) style: SourceStyle,
+    pub(crate) line_ends: LineEnds,
+}
+
+/// Gives the rules for a file, from the settings in effect now and what the
+/// file's configuration files decided.
+pub(crate) type RulesOf = Rc<dyn Fn(&FileConfig) -> FileRules>;
 
 /// The registered editor settings. Reading them gives the values in effect at
 /// that moment, so open editors follow a changed settings file.
@@ -28,12 +37,15 @@ pub(crate) struct EditorSettings {
     pub(crate) soft_wrap: Setting<bool>,
     pub(crate) whitespace: Setting<bool>,
     pub(crate) indent_guides: Setting<bool>,
+    trimmed: Setting<Trimmed>,
+    final_break: Setting<bool>,
 }
 
 impl EditorSettings {
     /// Registers `editor.font-family`, `editor.font-size`, `editor.tab-width`,
-    /// `editor.insert-spaces`, `editor.soft-wrap`, `editor.show-whitespace` and
-    /// `editor.indent-guides`.
+    /// `editor.insert-spaces`, `editor.soft-wrap`, `editor.show-whitespace`,
+    /// `editor.indent-guides`, `editor.trim-line-ends` and
+    /// `editor.final-line-break`.
     pub(crate) fn register(cx: &mut ActivationContext<'_>) -> Result<Self, ActivationError> {
         let font = SettingDefinition::new(
             "editor.font-family",
@@ -89,6 +101,25 @@ impl EditorSettings {
             true,
             "Draw a line for each level of indentation.",
         );
+        let trimmed = SettingDefinition::new(
+            "editor.trim-line-ends",
+            Trimmed::default(),
+            "Which lines lose the spaces and tabs at their ends when a file is \
+             saved. `trim_trailing_whitespace` in an .editorconfig for the file \
+             takes precedence.",
+        )
+        .one_of([
+            (Trimmed::None, "None"),
+            (Trimmed::Edited, "Edited lines"),
+            (Trimmed::All, "All lines"),
+        ]);
+        let final_break = SettingDefinition::new(
+            "editor.final-line-break",
+            false,
+            "End the last line with a line break when a file is saved. \
+             `insert_final_newline` in an .editorconfig for the file takes \
+             precedence.",
+        );
         Ok(Self {
             font_family: cx.setting(font)?,
             font_size: cx.setting(size)?,
@@ -97,18 +128,26 @@ impl EditorSettings {
             soft_wrap: cx.setting(wrap)?,
             whitespace: cx.setting(whitespace)?,
             indent_guides: cx.setting(guides)?,
+            trimmed: cx.setting(trimmed)?,
+            final_break: cx.setting(final_break)?,
         })
     }
 
     /// A function that reads the settings each time it is called.
-    pub(crate) fn style_of(self: Rc<Self>) -> StyleOf {
-        Rc::new(move |file| SourceStyle {
-            font_family: self.font_family.get(),
-            font_size: self.font_size.get(),
-            indentation: file.apply(self.tab_width.get(), !self.insert_spaces.get()),
-            soft_wrap: self.soft_wrap.get(),
-            whitespace: self.whitespace.get(),
-            indent_guides: self.indent_guides.get(),
+    pub(crate) fn rules_of(self: Rc<Self>) -> RulesOf {
+        Rc::new(move |file| FileRules {
+            style: SourceStyle {
+                font_family: self.font_family.get(),
+                font_size: self.font_size.get(),
+                indentation: file.apply(self.tab_width.get(), !self.insert_spaces.get()),
+                soft_wrap: self.soft_wrap.get(),
+                whitespace: self.whitespace.get(),
+                indent_guides: self.indent_guides.get(),
+            },
+            line_ends: file.line_ends(LineEnds {
+                trimmed: self.trimmed.get(),
+                final_break: self.final_break.get(),
+            }),
         })
     }
 }

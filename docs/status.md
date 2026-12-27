@@ -1053,6 +1053,10 @@ brings the default back.
   true) and `workbench.theme` (default
   `light`). Values come from the user and project settings files like every
   setting and apply to open editors at once; the project file may set them.
+- **Line ends.** A save removes blanks at the ends of lines and adds a last line
+  break when an `.editorconfig` asks for it, or else as `editor.trim-line-ends`
+  (`none`, `edited`, `all`; default `none`) and `editor.final-line-break` (default
+  false) say. A save before a launch or into the index does not.
 - **Indentation.** The widget's own Tab key and automatic indent (Enter after
   a `{`) insert one level: spaces or a tab character. For a file, part by part
   (width and tab/space): `rustfmt.toml` or `.rustfmt.toml` in its folder or
@@ -1076,7 +1080,7 @@ brings the default back.
   the document loads again. Each of these files, and `.rustfmt.toml`, is opened
   without blocking and must be a regular file of at most 64 KiB; any other
   (a FIFO, a larger file) is ignored with a warning in Output. Their parts
-  other than indentation are ignored
+  other than indentation and line ends are ignored
   (`end_of_line`, `charset`, `max_width` and the like). A value outside 1–16
   columns in them is ignored or shortened. A font family that is not installed
   is replaced by the text system's fallback font without a message. `system`

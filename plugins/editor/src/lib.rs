@@ -45,11 +45,12 @@
 //!   `editor.tab-width`, `editor.insert-spaces`, `editor.soft-wrap`,
 //!   `editor.show-whitespace` and `editor.indent-guides`. What they say about a
 //!   source reaches the front end in its
-//!   [`SourceStyle`](retrowork_platform::SourceStyle). A `rustfmt.toml` or
-//!   `.editorconfig` value for the file takes precedence over the indentation
-//!   settings. Those files are read when a document loads and when an
-//!   indentation file is saved in the editor, not when another program
-//!   changes them.
+//!   [`SourceStyle`](retrowork_platform::SourceStyle);
+//! - clean ends of lines in a file that is saved, with `editor.trim-line-ends` and
+//!   `editor.final-line-break`. A `rustfmt.toml` or `.editorconfig` value for the
+//!   file takes precedence over these settings and those for the indentation. The
+//!   files are read when a document loads and when one of them is saved in the
+//!   editor, not when another program changes them.
 //!
 //! One background worker reads, watches and writes files, so the UI thread
 //! never waits on the disk. Its queue is bounded; a full queue rejects the
@@ -63,11 +64,12 @@
 
 mod commands;
 mod document;
+mod file_config;
 mod formatting;
 pub mod found;
 mod history;
-mod indentation;
 mod languages;
+mod line_ends;
 mod settings;
 mod text_view;
 mod watch;
@@ -265,12 +267,12 @@ fn go(shell: &mut Shell, path: &Path, event: ViewEvent) {
 }
 
 /// Tells how a source text looks for which no configuration file decides.
-pub struct DefaultStyle(settings::StyleOf);
+pub struct DefaultStyle(settings::RulesOf);
 
 impl DefaultStyle {
     /// The font and the indentation from the settings in effect now.
     pub fn get(&self) -> retrowork_platform::SourceStyle {
-        (self.0)(&indentation::FileIndentation::default())
+        (self.0)(&file_config::FileConfig::default()).style
     }
 }
 
@@ -291,12 +293,12 @@ impl Module for EditorModule {
         }
         cx.provide(Rc::clone(&languages))?;
         let settings = Rc::new(settings::EditorSettings::register(cx)?);
-        let style_of = Rc::clone(&settings).style_of();
-        cx.provide(Rc::new(DefaultStyle(style_of.clone())))?;
+        let rules_of = Rc::clone(&settings).rules_of();
+        cx.provide(Rc::new(DefaultStyle(rules_of.clone())))?;
         let history = Rc::new(history::History::default());
         cx.observe_documents(history.clone());
         let factory = Rc::new(
-            document::SourceFactory::new(style_of, Rc::clone(&history), Rc::clone(&languages))
+            document::SourceFactory::new(rules_of, Rc::clone(&history), Rc::clone(&languages))
                 .map_err(|error| ActivationError::new(error.to_string()))?,
         );
         cx.manage(factory.clone());

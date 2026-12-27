@@ -1,7 +1,8 @@
-//! The indentation in effect for a source file.
+//! What the configuration files of a project decide for a source file: its
+//! indentation, and the ends of its lines when it is saved.
 //!
-//! Each of the two parts, the width of a level and tab versus spaces, comes
-//! from the first of these that sets it:
+//! Each part, such as the width of a level or tab versus spaces, comes from the
+//! first of these that sets it:
 //!
 //! 1. `rustfmt.toml` or `.rustfmt.toml` of a Rust file, found in the file's
 //!    folder or the nearest folder above it that has one;
@@ -21,9 +22,11 @@ use std::{
 
 use ec4rs::{
     ConfigParser, Properties, PropertiesSource as _,
-    property::{IndentSize, IndentStyle, TabWidth},
+    property::{FinalNewline, IndentSize, IndentStyle, TabWidth, TrimTrailingWs},
 };
 use retrowork_platform::{Indentation, IndentationOrigin};
+
+use crate::line_ends::{LineEnds, Trimmed};
 
 /// Largest `.editorconfig`, `rustfmt.toml` or `.rustfmt.toml` that is read,
 /// in bytes. A larger file is ignored.
@@ -32,7 +35,7 @@ const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 /// Widest level accepted from a file; wider values are shortened to it.
 pub(crate) const MAX_WIDTH: usize = 16;
 
-/// Names of the files whose change can change the indentation of other files.
+/// Names of the files whose change can change what is decided for other files.
 pub(crate) fn is_config_file(path: &Path) -> bool {
     path.file_name().is_some_and(|name| {
         [".editorconfig", "rustfmt.toml", ".rustfmt.toml"]
@@ -44,15 +47,17 @@ pub(crate) fn is_config_file(path: &Path) -> bool {
 /// What the configuration files of one source file decide. A part they leave
 /// open is `None` and comes from the settings.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct FileIndentation {
+pub(crate) struct FileConfig {
     width: Option<usize>,
     tabs: Option<bool>,
     origin: Option<IndentationOrigin>,
+    trims_lines: Option<bool>,
+    final_break: Option<bool>,
     /// Why a configuration file was ignored, one line each.
     pub(crate) problems: Vec<String>,
 }
 
-impl FileIndentation {
+impl FileConfig {
     /// Reads the configuration files that apply to `path`.
     pub(crate) fn read(path: &Path) -> Self {
         let mut found = Self::default();
@@ -68,6 +73,12 @@ impl FileIndentation {
         };
         let tabs = (properties.get::<IndentStyle>().ok()).map(|style| style == IndentStyle::Tabs);
         found.set(width, tabs, IndentationOrigin::EditorConfig);
+        if let Ok(TrimTrailingWs::Value(trims)) = properties.get() {
+            found.trims_lines = Some(trims);
+        }
+        if let Ok(FinalNewline::Value(ends)) = properties.get() {
+            found.final_break = Some(ends);
+        }
         if path.extension().is_some_and(|extension| extension == "rs") {
             found.read_rustfmt(path);
         }
@@ -132,6 +143,15 @@ impl FileIndentation {
             }
         }
         None
+    }
+
+    /// The ends of the lines for these files and the editor settings.
+    pub(crate) fn line_ends(&self, settings: LineEnds) -> LineEnds {
+        let trimmed = |trims| if trims { Trimmed::All } else { Trimmed::None };
+        LineEnds {
+            trimmed: self.trims_lines.map_or(settings.trimmed, trimmed),
+            final_break: self.final_break.unwrap_or(settings.final_break),
+        }
     }
 
     /// The indentation for these files and the editor settings.
@@ -229,7 +249,7 @@ mod tests {
     use std::fs;
 
     fn resolve(folder: &Path, file: &str) -> (Indentation, Vec<String>) {
-        let found = FileIndentation::read(&folder.join(file));
+        let found = FileConfig::read(&folder.join(file));
         (found.apply(4, false), found.problems)
     }
 
@@ -244,7 +264,7 @@ mod tests {
     #[test]
     fn settings_apply_without_configuration_files() {
         let folder = tempfile::tempdir().unwrap();
-        let found = FileIndentation::read(&folder.path().join("a.rs"));
+        let found = FileConfig::read(&folder.path().join("a.rs"));
         assert_eq!(
             found.apply(3, true),
             indentation(3, true, IndentationOrigin::Settings)
@@ -273,6 +293,29 @@ mod tests {
             resolve(folder.path(), "a.md").0,
             indentation(4, false, IndentationOrigin::Settings)
         );
+    }
+
+    #[test]
+    fn editorconfig_decides_about_the_ends_of_lines_before_the_settings() {
+        let folder = tempfile::tempdir().unwrap();
+        fs::write(
+            folder.path().join(".editorconfig"),
+            "root = true\n[*]\ntrim_trailing_whitespace = true\n\
+             [*.md]\ntrim_trailing_whitespace = false\ninsert_final_newline = true\n",
+        )
+        .unwrap();
+        let settings = LineEnds {
+            trimmed: Trimmed::Edited,
+            final_break: false,
+        };
+        let ends = |file| FileConfig::read(&folder.path().join(file)).line_ends(settings);
+        let expected = |trimmed, final_break| LineEnds {
+            trimmed,
+            final_break,
+        };
+        assert_eq!(ends("a.rs"), expected(Trimmed::All, false));
+        assert_eq!(ends("a.md"), expected(Trimmed::None, true));
+        assert_eq!(FileConfig::default().line_ends(settings), settings);
     }
 
     #[test]
@@ -417,7 +460,7 @@ mod tests {
         let file = folder.join("a.rs");
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let found = FileIndentation::read(&file);
+            let found = FileConfig::read(&file);
             let _ = sender.send((found.apply(4, false), found.problems));
         });
         receiver

@@ -1224,6 +1224,11 @@ change made by another program to one of those files is not noticed until the
 document loads again. A file that cannot be parsed is reported once in the
 Output and the next source applies.
 
+The same files decide about the ends of lines (`line_ends.rs`). `SourceDocument`
+cleans them in the snapshot that a save writes, before a formatter gets the text,
+and gives the result to the session as a replacement. A save for a launch skips
+both, so the index gets the very text that the user checked in a review.
+
 The workbench hands the indentation to the editor widget with `set_tab_size`,
 so the widget's own Tab and automatic indent insert it, and the font to its
 text style. The status line shows `Spaces: N (origin)` or `Tabs: N (origin)`.

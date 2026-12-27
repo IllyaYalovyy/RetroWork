@@ -3,21 +3,22 @@
 
 use crate::{
     DOCUMENT_SOURCE, MAX_SOURCE_BYTES, SaveFormatters, SourceLanguage, SourceLanguages,
+    file_config::{FileConfig, is_config_file},
     history::History,
-    indentation::{FileIndentation, is_config_file},
-    settings::StyleOf,
+    settings::{FileRules, RulesOf},
     watch::{Pending, Watch, Watches},
 };
 use retrowork_platform::{
     CommandContext, CommandError, DocumentFactory, DocumentId, Inbox, ModuleResource, NativeValue,
-    OpenedDocument, Question, ResourceChange, Reveal, Shell, SourceModel, SourceStyle, TextPoint,
-    Tone, ViewContent, ViewEvent, ViewProvider,
+    OpenedDocument, Question, ResourceChange, Reveal, Shell, SourceModel, TextPoint, Tone,
+    ViewContent, ViewEvent, ViewProvider,
     document_file::{self, Destination, Disk, DocumentFile, FileIdentity},
     document_session::{
-        DocumentSession, ExternalChange, Observed, RecoveryOutcome, SaveTask, SourceEvent,
+        DocumentSession, ExternalChange, Observed, RecoveryOutcome, SaveTask, SourceEvent, Unsaved,
     },
     recovery::RecoveredText,
 };
+use ropey::Rope;
 use serde_json::{Value, json};
 use std::{
     cell::{Cell, RefCell},
@@ -81,10 +82,10 @@ struct DiskObserved;
 #[derive(Clone, Debug, PartialEq)]
 struct ReadFinished;
 
-/// Tells every source document to read its indentation files again, because
-/// one of them was saved.
+/// Tells every source document to read its configuration files again, because one
+/// of them was saved.
 #[derive(Clone, Debug, PartialEq)]
-struct IndentationFileSaved;
+struct ConfigFileSaved;
 
 /// File work shared by all source documents; only the worker performs I/O.
 enum Job {
@@ -473,7 +474,7 @@ fn take_job(
 
 /// Serializes reads and saves through a bounded queue without blocking the UI.
 pub(crate) struct SourceFactory {
-    style_of: StyleOf,
+    rules_of: RulesOf,
     history: Rc<History>,
     languages: Rc<SourceLanguages>,
     sender: RefCell<Option<Arc<mpsc::SyncSender<Job>>>>,
@@ -574,7 +575,7 @@ impl SourceFactory {
     }
 
     pub(crate) fn new(
-        style_of: StyleOf,
+        rules_of: RulesOf,
         history: Rc<History>,
         languages: Rc<SourceLanguages>,
     ) -> io::Result<Self> {
@@ -697,7 +698,7 @@ impl SourceFactory {
                                     cx.shell.output().append(message, Tone::Error);
                                 }
                                 if succeeded && is_config_file(&path) {
-                                    broadcast(IndentationFileSaved, cx);
+                                    broadcast(ConfigFileSaved, cx);
                                 }
                                 if let Some(change) = change {
                                     cx.shell.finish_resource_change(change, succeeded);
@@ -745,7 +746,7 @@ impl SourceFactory {
                 }
             })?;
         Ok(Self {
-            style_of,
+            rules_of,
             history,
             languages,
             sender: RefCell::new(Some(sender)),
@@ -789,7 +790,7 @@ impl SourceFactory {
             );
         }
         let document = SourceDocument::new(
-            Rc::clone(&self.style_of),
+            Rc::clone(&self.rules_of),
             Rc::clone(&self.history),
             Rc::clone(&self.languages),
             self.sender
@@ -991,11 +992,11 @@ impl Monitor {
 
 /// Holds loaded text and a navigation request that may arrive before the read completes.
 struct SourceDocument {
-    style_of: StyleOf,
+    rules_of: RulesOf,
     languages: Rc<SourceLanguages>,
-    /// What the indentation files decided for the file at the path, read
+    /// What the configuration files decided for the file at the path, read
     /// again after a load or when one of those files is saved.
-    indentation: RefCell<Option<(PathBuf, FileIndentation)>>,
+    config: RefCell<Option<(PathBuf, FileConfig)>>,
     pending: Cell<Option<&'static str>>,
     reload_revision: Cell<Option<u64>>,
     delivery: Arc<Delivery>,
@@ -1019,17 +1020,17 @@ struct SourceDocument {
 }
 impl SourceDocument {
     fn new(
-        style_of: StyleOf,
+        rules_of: RulesOf,
         history: Rc<History>,
         languages: Rc<SourceLanguages>,
         sender: Weak<mpsc::SyncSender<Job>>,
         monitor: Monitor,
     ) -> Self {
         Self {
-            style_of,
+            rules_of,
             history,
             languages,
-            indentation: RefCell::new(None),
+            config: RefCell::new(None),
             pending: Cell::new(None),
             reload_revision: Cell::new(None),
             delivery: Arc::new(Mutex::new(None)),
@@ -1052,7 +1053,7 @@ impl SourceDocument {
     /// a reload replaces its baseline. Does nothing while the read is pending.
     fn apply_delivery(&self, shell: &Shell) -> Option<PathBuf> {
         if let Some(result) = self.delivery.lock().unwrap().take() {
-            self.indentation.take();
+            self.config.take();
             if let Some(revision) = self.reload_revision.take() {
                 self.pending.set(None);
                 let session = self
@@ -1133,7 +1134,9 @@ impl ViewProvider for SourceDocument {
         let language = (path.as_deref()).and_then(|path| self.languages.for_file(path, &lines));
         ViewContent::Source(SourceModel {
             language: language.as_ref().map(|language| language.name),
-            style: self.style(path.as_deref(), language.as_deref(), shell),
+            style: self
+                .rules(path.as_deref(), language.as_deref(), shell)
+                .style,
             text: lines,
             editing: self.session(),
             reveal: self.reveal.get(),
@@ -1224,8 +1227,8 @@ impl ViewProvider for SourceDocument {
                 self.apply_observation(cx);
                 return Ok(());
             }
-            if event.get::<IndentationFileSaved>().is_some() {
-                self.indentation.take();
+            if event.get::<ConfigFileSaved>().is_some() {
+                self.config.take();
                 return Ok(());
             }
             if event.get::<ReadFinished>().is_some() {
@@ -1280,8 +1283,9 @@ impl SourceDocument {
         }
     }
 
-    /// Reserves one write before asking for formatting. If typing continues
-    /// while the request is pending, only the original snapshot may be saved.
+    /// Reserves one write, then cleans the ends of the lines and asks for
+    /// formatting, except before a launch. If typing continues while that request
+    /// is pending, only the original snapshot may be saved.
     fn save(&self, event: &SourceEvent, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
         if let Some(reason) = self.pending.get() {
             return Err(CommandError::failed(reason));
@@ -1296,8 +1300,17 @@ impl SourceDocument {
             .upgrade()
             .ok_or_else(|| CommandError::failed("Source worker is closed"))?;
         let path = session.path();
-        let revision = session.revision();
+        let is_launch = matches!(event, SourceEvent::SaveForLaunch { .. });
+        let unsaved = session.unsaved().filter(|_| !is_launch);
         let mut task = session.save().map_err(CommandError::failed)?;
+        if let Some(edits) = unsaved
+            && let Some((text, cursor)) = self.cleaned(&session, &edits, cx.shell)
+        {
+            (session.replace(edits.revision, text.clone(), Some(cursor)))
+                .map_err(CommandError::failed)?;
+            task.set_text(text);
+        }
+        let revision = session.revision();
         let tab = match event {
             SourceEvent::SaveDocument { document, through }
             | SourceEvent::SaveForLaunch { document, through } => {
@@ -1313,7 +1326,7 @@ impl SourceDocument {
             .map(|tab| tab.opened_paths().map(Path::to_owned).collect())
             .unwrap_or_default();
         let formatter = tab.and_then(|tab| {
-            if matches!(event, SourceEvent::SaveForLaunch { .. }) {
+            if is_launch {
                 return None;
             }
             let registry = cx.services.get::<SaveFormatters>()?;
@@ -1376,6 +1389,28 @@ impl SourceDocument {
         Ok(())
     }
 
+    /// The text of `edits` with the ends that its lines are to have in the file, if
+    /// it has others, and the place of the caret there.
+    fn cleaned(
+        &self,
+        session: &DocumentSession,
+        edits: &Unsaved,
+        shell: &Shell,
+    ) -> Option<(Rope, TextPoint)> {
+        let path = session.path();
+        let text = edits.text.to_string();
+        let language = self.languages.for_file(&path, &text);
+        let rules = self.rules(Some(&path), language.as_deref(), shell);
+        let cleaned = (rules.line_ends).clean(&edits.saved.to_string(), &text)?;
+        let TextPoint { line, column } = session.cursor();
+        let length = cleaned
+            .lines()
+            .nth(line - 1)
+            .map_or(0, |line| line.chars().count());
+        let caret = TextPoint::new(line, column.min(length + 1));
+        Some((Rope::from(cleaned.as_str()), caret))
+    }
+
     /// Where the cursor is: the editor's, or the restored one until the file
     /// has loaded as an editable document.
     fn cursor(&self) -> Option<TextPoint> {
@@ -1396,28 +1431,28 @@ impl SourceDocument {
         self.reveal.set(Some(Reveal { point, serial }));
     }
 
-    /// The font and indentation of the file at `path`. Its configuration
-    /// files are read once and their problems written to Output.
-    fn style(
+    /// How the file at `path` is shown and saved. Its configuration files are read
+    /// once and their problems written to Output.
+    fn rules(
         &self,
         path: Option<&Path>,
         language: Option<&SourceLanguage>,
         shell: &Shell,
-    ) -> SourceStyle {
+    ) -> FileRules {
         let Some(path) = path else {
-            return (self.style_of)(&FileIndentation::default());
+            return (self.rules_of)(&FileConfig::default());
         };
-        let mut cached = self.indentation.borrow_mut();
+        let mut cached = self.config.borrow_mut();
         if cached.as_ref().is_none_or(|(known, _)| known != path) {
             let convention = language.and_then(|language| language.indentation);
-            let found = FileIndentation::read(path).or_convention(convention);
+            let found = FileConfig::read(path).or_convention(convention);
             for problem in &found.problems {
                 shell.output().append(problem, Tone::Warning);
             }
             *cached = Some((path.to_owned(), found));
         }
         let (_, found) = cached.as_ref().expect("read above");
-        (self.style_of)(found)
+        (self.rules_of)(found)
     }
 
     /// Installs recovered text once the first read has finished, which
@@ -1818,13 +1853,17 @@ impl SourceDocument {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::line_ends::LineEnds;
     use std::fs;
 
-    /// The style of documents whose settings are all at their defaults.
-    fn default_style() -> StyleOf {
-        Rc::new(|file| SourceStyle {
-            indentation: file.apply(4, false),
-            ..SourceStyle::default()
+    /// The rules for documents whose settings are all at their defaults.
+    fn default_rules() -> RulesOf {
+        Rc::new(|file| FileRules {
+            style: retrowork_platform::SourceStyle {
+                indentation: file.apply(4, false),
+                ..Default::default()
+            },
+            line_ends: LineEnds::default(),
         })
     }
 
@@ -1936,7 +1975,7 @@ mod tests {
         assert!(error.contains("now resolves to"), "{error}");
 
         let document = SourceDocument::new(
-            default_style(),
+            default_rules(),
             Rc::default(),
             empty_languages(),
             Weak::new(),
@@ -1973,7 +2012,7 @@ mod tests {
     #[test]
     fn read_only_documents_report_each_disk_problem_once_and_recover() {
         let document = SourceDocument::new(
-            default_style(),
+            default_rules(),
             Rc::default(),
             empty_languages(),
             Weak::new(),
@@ -2009,7 +2048,7 @@ mod tests {
         ) -> Result<OpenedDocument, CommandError> {
             let monitor = Monitor::new(Some(Rc::downgrade(&self.watches)), cx.services.inbox());
             let document = Rc::new(SourceDocument::new(
-                default_style(),
+                default_rules(),
                 Rc::default(),
                 empty_languages(),
                 Weak::new(),
@@ -2155,7 +2194,7 @@ mod tests {
     #[test]
     fn closing_a_document_releases_its_buffer_and_pending_delivery() {
         let document = SourceDocument::new(
-            default_style(),
+            default_rules(),
             Rc::default(),
             empty_languages(),
             Weak::new(),

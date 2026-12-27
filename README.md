@@ -1051,6 +1051,13 @@ or is saved under a new name and when one of them is saved in RetroWork; a
 change made by another program applies after the document is reloaded or
 reopened. A font family that is not installed is replaced by another font.
 
+A save can also remove the spaces and tabs at the ends of lines and end the file
+with a line break. RetroWork does so when an `.editorconfig` asks for it
+(`trim_trailing_whitespace`, `insert_final_newline`). Without one,
+`editor.trim-line-ends` (`"none"`, `"edited"` for the lines that you changed, or
+`"all"`) and `editor.final-line-break` decide. The change is one step for Undo.
+Building, running and staging save a file exactly as it is.
+
 New project actions use the active *build configuration*. Cargo projects start
 with Debug and Release; the *Build Configuration* selector on the toolbar and
 the Run menu switch between them. A build configuration holds the Cargo

@@ -20,8 +20,8 @@ use retrowork_editor::{
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandError, CommandId, Dependency, DocumentId,
     DocumentKind, FocusTarget, FocusedText, Indentation, IndentationOrigin, LineCommand, LineEdit,
-    MenuContext, MenuId, Module, ModuleManifest, Platform, ViewContent, ViewTarget,
-    document_session::DocumentSession,
+    MenuContext, MenuId, Module, ModuleManifest, Platform, TextPoint, ViewContent, ViewTarget,
+    document_session::{DocumentSession, SourceEvent},
 };
 
 /// An application with the editor as its only module besides the platform core.
@@ -2327,6 +2327,45 @@ fn font_and_indentation_follow_settings_and_indentation_files_as_they_change() {
         .filter(|line| line.text.contains("Ignoring"))
         .count();
     assert_eq!(reported, 1);
+}
+
+#[test]
+fn a_saved_file_has_the_line_ends_that_its_project_asks_for() {
+    use retrowork_editor::COMMAND_SAVE;
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("notes.txt");
+    fs::write(
+        folder.path().join(".editorconfig"),
+        "root = true\n[*]\ntrim_trailing_whitespace = true\ninsert_final_newline = true\n",
+    )
+    .unwrap();
+    fs::write(&file, "one  \ntwo\n").unwrap();
+    let mut platform = platform();
+    let id = open_source(&mut platform, &file);
+    let source = session_of(&platform, id);
+    replace_text(&mut platform, id, "one  \ntwo\n    ");
+    source.set_cursor(TextPoint::new(3, 5));
+    execute(&mut platform, COMMAND_SAVE).unwrap();
+    settle(&mut platform, "the file is saved", |_| {
+        !source.status().dirty && !source.status().saving
+    });
+    assert_eq!(fs::read_to_string(&file).unwrap(), "one\ntwo\n");
+    assert_eq!(source.text(), "one\ntwo\n");
+    assert_eq!(source.replacement_cursor(), Some(TextPoint::new(3, 1)));
+
+    // A save before a launch or a commit writes what is in the editor.
+    replace_text(&mut platform, id, "one \n");
+    let launch = SourceEvent::SaveForLaunch {
+        document: id,
+        through: Vec::new(),
+    };
+    platform
+        .view_event(&ViewTarget::Document(id), launch.into())
+        .unwrap();
+    settle(&mut platform, "the file is saved again", |_| {
+        !source.status().dirty && !source.status().saving
+    });
+    assert_eq!(fs::read_to_string(&file).unwrap(), "one \n");
 }
 
 #[test]
