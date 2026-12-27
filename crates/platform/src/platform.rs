@@ -3,6 +3,7 @@
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
+    fmt,
     path::{Path, PathBuf},
     rc::Rc,
     sync::{
@@ -27,6 +28,7 @@ use crate::{
     module::{
         Module, ModuleDirectory, ModuleReport, ModuleState, PLATFORM_API_VERSION, RejectReason,
     },
+    own_log::{Watched, complain},
     persistence::{Writer, wake},
     recovery::{
         self, MAX_RECOVERY_BYTES, RECOVERY_INTERVAL, RecoveredText, Snapshot, StoredDocument,
@@ -541,6 +543,7 @@ impl Platform {
 
     /// Runs `command` and what its handler asks for.
     fn run(&mut self, command: &CommandId, args: Option<&Value>) -> Result<(), CommandError> {
+        let _watched = Watched::start(command);
         self.run_handler(command, args)?;
         self.drain_requests()?;
         (self.shell.trace_mut()).record("command.executed", command.as_str());
@@ -1278,9 +1281,14 @@ impl Platform {
                 break;
             };
             count += 1;
+            let owner = completion.owner.as_ref();
+            let _watched = Watched::start(fmt::from_fn(|line| match owner {
+                Some(owner) => write!(line, "A result for {owner}"),
+                None => line.write_str("A result"),
+            }));
             (completion.apply)(&mut CommandContext {
                 shell: &mut self.shell,
-                services: self.services.access(completion.owner.as_ref()),
+                services: self.services.access(owner),
                 args: None,
             });
             if let Err(error) = self.drain_requests() {
@@ -1431,6 +1439,8 @@ impl Platform {
                 self.shell.work_goes_on(&profile, goes_on);
             }
             for (owner, observer) in &self.contributions.document_observers {
+                let _watched =
+                    Watched::start(fmt::from_fn(|line| write!(line, "A turn of {owner}")));
                 observer.update_documents(&mut CommandContext {
                     shell: &mut self.shell,
                     services: self.services.access(Some(owner)),
@@ -2230,7 +2240,7 @@ impl Drop for Platform {
         if let Some(writer) = self.persistence()
             && let Err(error) = writer.shutdown(Duration::from_secs(2))
         {
-            eprintln!("State flush failed: {error}");
+            complain(format_args!("the state could not be saved: {error}"));
         }
         // A write that outlived the flush keeps its locks until it returns.
         if let Some(files) = &self.recovery.files

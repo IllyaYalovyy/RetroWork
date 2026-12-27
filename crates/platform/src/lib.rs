@@ -66,6 +66,7 @@ pub use markdown::markdown_text;
 pub mod model;
 pub mod module;
 mod native;
+pub mod own_log;
 pub mod package;
 mod palette;
 mod persistence;

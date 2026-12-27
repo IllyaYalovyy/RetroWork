@@ -9,6 +9,7 @@ mod arrivals;
 mod custom_view;
 mod gutter_sample;
 mod language_sample;
+pub mod own_log;
 
 use std::{
     ffi::OsString,
@@ -241,7 +242,7 @@ impl Options {
 pub fn build_platform(options: &Options) -> Platform {
     let mut builder = Platform::builder()
         .module(retrowork_workbench::views::WorkbenchModule)
-        .module(about::AboutModule)
+        .module(about::AboutModule(options.state_dir.clone()))
         .module(arrivals::ArrivalsModule(options.open.clone()))
         .module(EditorModule)
         .module(ProjectsModule::with_local_state(

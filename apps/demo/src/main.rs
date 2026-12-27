@@ -3,8 +3,10 @@
 use std::process::ExitCode;
 
 use gpui::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
-use retrowork_demo::{BUILD_INFO, Environment, Options, Start, USAGE, build_platform, start};
-use retrowork_platform::WindowSize;
+use retrowork_demo::{
+    BUILD_INFO, Environment, Options, Start, USAGE, build_platform, own_log, start,
+};
+use retrowork_platform::{Tone, WindowSize, own_log::complain};
 use retrowork_workbench::{automation, open_workbench};
 
 fn main() -> ExitCode {
@@ -30,22 +32,28 @@ fn main() -> ExitCode {
         options.find_installed_samples(&executable);
     }
 
-    let mut first = None;
+    let (mut first, mut failure) = (None, None);
     if let Some(state) = &options.state_dir {
         match start(state, &options.open) {
             Ok(Start::First(window)) => first = Some(window),
             Ok(Start::GivenAway) => return ExitCode::SUCCESS,
             Err(error) => {
-                eprintln!("retrowork: the window that is open does not answer: {error}");
+                complain(format_args!(
+                    "the window that is open does not answer: {error}"
+                ));
                 return ExitCode::FAILURE;
             }
+        }
+        match own_log::start(state) {
+            Ok(earlier) => failure = earlier,
+            Err(error) => complain(format_args!("there is no log: {error}")),
         }
     }
 
     // The toolkit would go on with a window that nobody can see.
     #[cfg(target_os = "linux")]
     if gpui::guess_compositor() == "headless" {
-        eprintln!("retrowork: there is no display; WAYLAND_DISPLAY and DISPLAY are not set");
+        complain("there is no display; WAYLAND_DISPLAY and DISPLAY are not set");
         return ExitCode::FAILURE;
     }
     let application = gpui::application().with_assets(gpui::assets::AllAssets);
@@ -54,6 +62,12 @@ fn main() -> ExitCode {
         let mut platform = build_platform(&options);
         if let Some(window) = first {
             window.serve(&platform);
+        }
+        if let Some(report) = failure {
+            let report = report.display();
+            let message =
+                format!("A part of RetroWork failed the last time. {report}:1 tells more");
+            platform.shell().output().append(message, Tone::Error);
         }
         if options.automation_socket.is_some()
             && let Some(marker) = std::env::var_os("RETROWORK_TEST_PAUSE_WORKSPACE_EDIT")
@@ -79,7 +93,7 @@ fn main() -> ExitCode {
         cx.spawn(async move |cx| match opening.await {
             Ok((window, workbench)) => cx.update(|cx| opened(&options, window, workbench, cx)),
             Err(error) => {
-                eprintln!("retrowork: cannot open a window: {error:#}");
+                complain(format_args!("cannot open a window: {error:#}"));
                 std::process::exit(1);
             }
         })
@@ -121,6 +135,10 @@ fn opened(
     workbench: gpui::Entity<retrowork_workbench::Workbench>,
     cx: &mut App,
 ) {
+    let _ = window.update(cx, |_, window, _| {
+        let (size, scale) = (window.viewport_size(), window.scale_factor());
+        tracing::info!("The window has {size:?} at a scale of {scale}");
+    });
     if let Some(path) = &options.exit_report {
         automation::write_exit_report_on_quit(path.clone(), workbench.clone(), cx);
     }

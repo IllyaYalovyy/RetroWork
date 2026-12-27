@@ -269,6 +269,7 @@ impl Focusable for Workbench {
 
 impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let watched = Watched::start("Drawing the window");
         use_theme(cx);
         self.report_focused_text(window, cx);
         self.follow_message(cx);
@@ -377,6 +378,12 @@ impl Render for Workbench {
             .children(self.render_menu())
             .children(self.render_source_choices(window, cx))
             .children(self.render_passing())
+            // Painted last, so the work on the frame ends here.
+            .child(
+                canvas(|_, _, _| {}, move |_, (), _, _| drop(watched))
+                    .absolute()
+                    .size_0(),
+            )
             .when(self.automation_enabled, |element| {
                 element.child(crate::semantics::frame_marker(&self.frame))
             })

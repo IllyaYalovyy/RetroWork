@@ -137,6 +137,26 @@ dialog for installed samples and About. Include links to exact crates.io
 source archives in the notices for access to the shipped dependencies'
 sources, including the crates under MPL-2.0.
 
+## The application's log of itself
+
+Use [tracing](https://docs.rs/tracing) and
+[tracing-subscriber](https://docs.rs/tracing-subscriber) (both MIT). GPUI reports
+through the `log` crate and its components through `tracing`, and the subscriber
+writes the lines of both. Its default features are off: the file has no colours,
+and the levels are read by its own small filter instead of regular expressions. The
+times are local ones, for which it uses chrono, as the comments and the Git views do.
+
+tracing-appender starts new files by the hour or day, not by their size, and
+writes on a thread of its own, whose last lines are lost when the process fails.
+The log is small, so the twenty lines of `LogFile` write each line at once and
+begin a new file at 2 MiB.
+
+The report about a failure comes from the panic hook and the backtrace of the
+standard library. The release build has line tables for the crates of this
+workspace, so the report names their lines. Dependencies have none, which keeps the
+executable small. Link-time optimization stays off, because it would make every
+build on a user's computer longer.
+
 ## Rust release fixture
 
 Use Cargo's existing path dependencies, build script and `proc_macro` API

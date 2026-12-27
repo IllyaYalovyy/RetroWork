@@ -1,12 +1,16 @@
-//! Application build information shared by the command line and workbench.
+//! What the application says about itself: its version and build, for the command
+//! line and the workbench, and its log.
 
-use std::rc::Rc;
+use std::{cell::RefCell, fs, path::PathBuf, rc::Rc};
 
 use retrowork_platform::{
-    ActivationContext, ActivationError, CommandId, MenuId, Module, ModuleManifest, Shell, TextLine,
-    TextModel, Tone, ViewContent, ViewId, ViewLocation, ViewProvider, core::MENU_HELP,
+    ActivationContext, ActivationError, CommandContext, CommandError, CommandId, FocusTarget,
+    MenuId, Module, ModuleManifest, Shell, TextLine, TextLog, TextModel, Tone, ViewContent, ViewId,
+    ViewLocation, ViewProvider, core::MENU_HELP,
 };
 use semver::Version;
+
+use crate::own_log::LOG;
 
 /// The application version and the build configuration embedded by Cargo.
 pub const BUILD_INFO: &str = concat!(
@@ -21,9 +25,13 @@ pub const BUILD_INFO: &str = concat!(
 );
 
 const ID: &str = "retrowork.about";
+/// The view with the log that the application keeps about itself, and the command
+/// that shows its newest lines (Help > Show Log).
+const OWN_LOG: &str = "retrowork.log";
 
-/// Adds the application's build information to the Help menu.
-pub(crate) struct AboutModule;
+/// Adds the application's build information to the Help menu, and its log if it has
+/// a folder for that.
+pub(crate) struct AboutModule(pub(crate) Option<PathBuf>);
 
 impl Module for AboutModule {
     fn manifest(&self) -> ModuleManifest {
@@ -55,7 +63,78 @@ impl Module for AboutModule {
             command,
             None,
             900,
+        )?;
+        let Some(folder) = &self.0 else {
+            return Ok(());
+        };
+        let log = Rc::new(OwnLog {
+            folder: folder.clone(),
+            lines: RefCell::default(),
+        });
+        let view = ViewId::literal(OWN_LOG);
+        cx.view(
+            view.clone(),
+            "RetroWork Log",
+            ViewLocation::Bottom,
+            80,
+            log.clone(),
+        )?;
+        cx.view_on_demand(&view)?;
+        let command = CommandId::literal(OWN_LOG);
+        cx.command(command.clone(), "Show Log", move |cx| log.show(cx))?;
+        cx.command_keywords(&command, &["error", "crash", "slow"])?;
+        cx.menu_item(
+            MenuId::literal(MENU_HELP),
+            "log",
+            "Show Log",
+            command,
+            None,
+            1,
         )
+    }
+}
+
+/// The application's log of itself, as it was when the user asked for it. The
+/// editor is no place for it: it reads an open file again after each change, and
+/// writes a line about that into the log.
+struct OwnLog {
+    folder: PathBuf,
+    lines: RefCell<TextLog>,
+}
+
+impl OwnLog {
+    fn show(&self, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
+        let text = fs::read(self.folder.join(LOG))
+            .map_err(|error| CommandError::failed(format!("Cannot read the log: {error}")))?;
+        let lines = String::from_utf8_lossy(&text);
+        self.lines.replace(lines.lines().map(colored).collect());
+        let view = ViewId::literal(OWN_LOG);
+        cx.shell.show_view(view.clone());
+        cx.shell.request_focus(FocusTarget::ViewText(view));
+        Ok(())
+    }
+}
+
+/// A line of the log in the colour of its level, which stands after the time.
+fn colored(line: &str) -> TextLine {
+    let tone = match line.split_whitespace().nth(2) {
+        Some("ERROR") => Tone::Error,
+        Some("WARN") => Tone::Warning,
+        _ => Tone::Normal,
+    };
+    TextLine::new(line, tone)
+}
+
+impl ViewProvider for OwnLog {
+    fn content(&self, _: &Shell) -> ViewContent {
+        let path = self.folder.join(LOG).display().to_string();
+        ViewContent::Text(TextModel {
+            lines: self.lines.borrow().clone(),
+            header: Some(TextLine::new(path, Tone::Normal)),
+            empty_hint: "Help > Show Log reads the log".into(),
+            folder: Some(self.folder.clone()),
+            ..TextModel::default()
+        })
     }
 }
 
@@ -65,5 +144,29 @@ struct AboutView(TextModel);
 impl ViewProvider for AboutView {
     fn content(&self, _shell: &Shell) -> ViewContent {
         ViewContent::Text(self.0.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use retrowork_platform::Platform;
+
+    #[test]
+    fn the_log_is_shown_with_a_colour_for_each_level() {
+        let folder = tempfile::tempdir().unwrap();
+        let lines = "2026-01-02 03:04:05.678  WARN slow: Save took 200 ms\n\
+                     2026-01-02 03:04:06.789 ERROR output: Cannot save\n\
+                     the disk is full\n";
+        fs::write(folder.path().join(LOG), lines).unwrap();
+        let about = AboutModule(Some(folder.path().into()));
+        let mut platform = Platform::builder().module(about).build();
+        (platform.execute(&CommandId::literal(OWN_LOG), None)).unwrap();
+        let log = platform.view_content(&ViewId::literal(OWN_LOG));
+        let Some(ViewContent::Text(log)) = log else {
+            panic!("{log:?}");
+        };
+        let tones: Vec<_> = log.lines.iter().map(|line| line.tone).collect();
+        assert_eq!(tones, [Tone::Warning, Tone::Error, Tone::Normal]);
     }
 }

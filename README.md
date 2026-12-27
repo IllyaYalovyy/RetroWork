@@ -601,6 +601,20 @@ last session left open. Drop files or folders on the desktop launcher for the
 same. There is one window for each state folder; `--state-dir DIR` starts
 another one with a session of its own. `retrowork --help` lists all options.
 
+## When something goes wrong
+
+RetroWork keeps a log of itself,
+`~/.local/state/retrowork-demo/retrowork.log`. **Help > Show Log** shows its
+newest lines. It has what the Output pane shows, what the toolkit reports
+about the screen and the graphics card, and everything that took the window
+150 ms or longer. At 2 MiB it starts anew, and the one before stays as
+`retrowork.old.log`. Start with `RETROWORK_LOG=debug` for more lines.
+
+If a part of RetroWork fails, the next start says so in Output and names the
+report about it, `last-failure.txt` in the same folder. The log and the reports
+stay on your computer. They can contain names of your files, so look at them
+before you give them to somebody.
+
 ## Install on Linux
 
 From the source checkout, with the build requirements above, make

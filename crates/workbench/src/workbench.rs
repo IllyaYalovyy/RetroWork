@@ -52,7 +52,9 @@ use gpui::{
 use retrowork_platform::{
     CommandId, DesktopRequest, FocusTarget, Followed, InputModel, KeyChord, MenuId, Platform,
     PropertyModel, Setting, TableModel, TextModel, Tone, TreeModel, ViewAction, ViewContent,
-    ViewEvent, ViewId, ViewLocation, ViewTarget, core::COMMAND_EXIT,
+    ViewEvent, ViewId, ViewLocation, ViewTarget,
+    core::COMMAND_EXIT,
+    own_log::{Watched, complain},
 };
 use serde_json::Value;
 
@@ -366,7 +368,7 @@ impl Workbench {
                 if let Some(shutdown) = shutdown
                     && let Err(error) = shutdown.shutdown(Duration::from_millis(100))
                 {
-                    eprintln!("Shutdown failed: {error}");
+                    complain(format_args!("work was left when it closed: {error}"));
                 }
             })
         });

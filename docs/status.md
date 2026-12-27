@@ -14,6 +14,10 @@ checkout. Help > About RetroWork and `--version` report version and build
 information. Uninstall preserves settings and recovery data by default.
 See [Install on Linux](../README.md#install-on-linux).
 
+The application keeps a log of itself in its state folder, and Help > Show Log shows
+its newest lines. When a part of it fails, it writes a report, and the next start
+names that in Output. With `--no-state` there is neither. Nothing is sent anywhere.
+
 The installer uses the host's graphics libraries and development tools.
 Users can install declarative and process packages. Language adapters and
 native workbench views still need to be compiled into the application.

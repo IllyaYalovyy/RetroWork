@@ -446,10 +446,18 @@ impl OutputLog {
         self.extend([TextLine::new(text, tone)]);
     }
 
-    /// Adds lines at the end, which belong together.
+    /// Adds lines at the end, which belong together. The application's log of itself
+    /// has them too.
     pub fn extend(&self, lines: impl IntoIterator<Item = TextLine>) {
         let mut failed = false;
-        let lines = (lines.into_iter()).inspect(|line| failed |= line.tone == Tone::Error);
+        let lines = (lines.into_iter()).inspect(|line| match line.tone {
+            Tone::Error => {
+                failed = true;
+                tracing::error!(target: "output", "{}", line.text);
+            }
+            Tone::Warning => tracing::warn!(target: "output", "{}", line.text),
+            _ => tracing::info!(target: "output", "{}", line.text),
+        });
         self.lines.borrow_mut().extend(lines);
         self.unseen.set(self.unseen.get() + usize::from(failed));
     }
