@@ -3,6 +3,7 @@ name = "retrowork-ninja"
 description = "Ninja projects and provider-owned actions for RetroWork."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 

@@ -3,6 +3,7 @@ name = "retrowork-plugin-sample"
 description = "Sample out-of-process RetroWork plugin. Depends on nothing from RetroWork: it only speaks the JSON-lines plugin protocol on stdio."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 

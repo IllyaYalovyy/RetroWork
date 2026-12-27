@@ -31,6 +31,8 @@ exclude = ["fixtures"]
 [workspace.package]
 version = "0.8.7"
 edition = "2024"
+# The version in rust-toolchain.toml, for those who build without rustup.
+rust-version = "1.100"
 license = "Apache-2.0"
 publish = false
 

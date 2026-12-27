@@ -3,6 +3,7 @@ name = "retrowork-platform"
 description = "Toolkit-independent RetroWork kernel: modules, commands, contributions, view models, persistence."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 

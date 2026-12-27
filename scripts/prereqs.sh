@@ -19,7 +19,9 @@ need() {
 case "$what" in
 build)
     need "ACL test tool (setfacl)" "Fedora/Debian: install acl" command -v setfacl
-    need "Rust toolchain (cargo)" "https://rustup.rs" command -v cargo
+    # rustup would install the toolchain of the checkout without a word.
+    export RUSTUP_AUTO_INSTALL=0
+    need "Rust toolchain (cargo)" "https://rustup.rs, then in this folder: rustup toolchain install" cargo --version
     need "rustfmt" "rustup component add rustfmt" cargo fmt --version
     need "clippy" "rustup component add clippy" cargo clippy --version
     need "rust-analyzer for the Rust language server tests" "rustup component add rust-analyzer" rust-analyzer --version

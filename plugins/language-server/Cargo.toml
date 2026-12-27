@@ -3,6 +3,7 @@ name = "retrowork-language-server"
 description = "Bundled RetroWork module: starts language servers for open source files, keeps them in sync with the edited text, shows their diagnostics and navigates to definitions, references and symbols."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 

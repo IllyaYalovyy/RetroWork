@@ -1,0 +1,5 @@
+# The version of Rust that the full check runs with. rustup installs it where it
+# is missing. Change `rust-version` in Cargo.toml with it.
+[toolchain]
+channel = "1.100.0"
+components = ["clippy", "llvm-tools", "rust-analyzer", "rust-src", "rustfmt"]

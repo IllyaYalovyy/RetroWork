@@ -3,6 +3,7 @@ name = "retrowork-log-stats"
 description = "Bundled RetroWork module: level and component statistics for the active log."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 

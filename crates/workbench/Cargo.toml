@@ -3,6 +3,7 @@ name = "retrowork-workbench"
 description = "GPUI presentation of the RetroWork platform: NetBeans-style workbench window, semantic UI registry and the opt-in automation channel."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 

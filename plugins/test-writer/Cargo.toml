@@ -3,9 +3,9 @@ name = "retrowork-test-writer"
 description = "Bundled RetroWork module: tests that a language model writes and that ran before they are shown."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
-rust-version = "1.98"
 
 [dependencies]
 ra_ap_syntax = { workspace = true }

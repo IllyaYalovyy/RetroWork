@@ -3,6 +3,7 @@ name = "retrowork-comments"
 description = "Bundled RetroWork module: comments on lines of code, kept outside the code."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 

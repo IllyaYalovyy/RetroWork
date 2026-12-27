@@ -3,6 +3,7 @@ name = "retrowork-projects"
 description = "Bundled RetroWork module: build-tool independent projects, standard actions, build output and problems."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 

@@ -75,9 +75,12 @@ Licensed under Apache-2.0 ([LICENSE](LICENSE)).
 Checked on Fedora 45, x86_64, in a COSMIC Wayland session (see
 [Platform support](#platform-support)).
 
-- Rust stable (1.98 or newer; tested with Rust and Cargo 1.100.0), with `rustfmt`, `clippy` and
-  `rust-analyzer` (`rustup component add rust-analyzer`; the Rust module runs it and
-  its tests need it). The tested rust-analyzer version is 1.100.0.
+- Rust 1.100.0 to build RetroWork. With [rustup](https://rustup.rs), the first
+  `cargo` command in the checkout installs it beside your other toolchains, with
+  the components that `rust-toolchain.toml` names. Without rustup, provide Rust
+  1.100 or newer with `rustfmt`, `clippy` and `rust-analyzer`.
+- `rust-analyzer` in the toolchain of every Rust project that you open
+  (`rustup component add rust-analyzer`). The tested version is 1.100.0.
 - GDB 18.1, including its Debug Adapter Protocol (DAP) interpreter, is the
   tested debug adapter. Use the toolchain's `rust-gdb` wrapper for Rust debugging.
   Python 3 runs the Linux debugger supervisor and the scripted adapter tests.

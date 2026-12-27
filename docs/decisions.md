@@ -550,7 +550,8 @@ much older than the snapshot the components need.
 
 **Checked by building and running, not only by reading.**
 
-- The pinned set resolves and builds on Fedora 45 with Rust 1.99.1.
+- The pinned set resolves and builds on Fedora 45 with Rust 1.100.0. It does not
+  build with an older one, because GPUI uses `std::mem::DropGuard`.
 - GPUI on Linux links `xkbcommon-x11`; the development package is required.
 - The demo runs as an X11 client of a nested Xwayland and renders with Vulkan.
 - XTEST input reaches GPUI windows and the X server returns rendered pixels
@@ -584,6 +585,26 @@ itself, which the providers and the session decide here.
 - GPUI needs a Vulkan driver (software lavapipe works).
 - No Zed editor code is used or copied; the workbench is written against
   GPUI's public API.
+
+## Rust version
+
+Status: accepted, 2026-12-26.
+
+**Decision.** `rust-toolchain.toml` names one version of Rust, now 1.100.0, and the
+components that the build, the checks and the editor need. rustup installs them in
+every checkout. `rust-version` in the workspace manifest names the same version, so
+that Cargo tells it to those who build without rustup.
+
+**Why.** All checks run on one computer, with one version of Rust. Only this version
+is known to work. When GPUI Kit 0.13.0 began to need Rust 1.100, the checks passed,
+but with an older version the build failed inside of a library, which does not
+declare what it needs. `stable` is no answer: it can be older than what a library
+needs, or newer than what was checked. A lower minimum would need a second build
+with that version in every check.
+
+**Accepted cost.** rustup keeps this version beside `stable`, also when both are the
+same. A new version of Rust is a change of both files, followed by
+`bash scripts/check.sh`.
 
 ## Native UI testing route
 

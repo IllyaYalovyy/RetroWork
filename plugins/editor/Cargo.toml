@@ -3,6 +3,7 @@ name = "retrowork-editor"
 description = "Bundled RetroWork module: editable source documents with save, Save As, Save All, reload, external-change detection and crash recovery."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 

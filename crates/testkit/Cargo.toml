@@ -3,6 +3,7 @@ name = "retrowork-testkit"
 description = "Test support for RetroWork: UI scenarios, the native end-to-end runner and the performance gate."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 

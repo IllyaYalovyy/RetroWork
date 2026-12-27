@@ -3,6 +3,7 @@ name = "retrowork-demo"
 description = "RetroWork demo application: a log explorer and Cargo project workbench assembled from the platform, the GPUI workbench and bundled modules."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
