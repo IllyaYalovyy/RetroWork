@@ -34,7 +34,7 @@ use std::{
 };
 
 /// How long nothing may touch a changed file before it is read.
-const QUIET: Duration = Duration::from_millis(50);
+pub(crate) const QUIET: Duration = Duration::from_millis(50);
 /// A file that something writes all the time is read this long after its first
 /// change at the latest.
 const PATIENCE: Duration = Duration::from_secs(1);
@@ -273,7 +273,7 @@ impl<T> Watches<T> {
             target,
             changed: None,
         };
-        entry.request(Instant::now());
+        entry.touch(Instant::now());
         let mut registry = lock(&self.registry);
         let id = registry.next_id;
         registry.next_id += 1;
@@ -483,7 +483,8 @@ mod tests {
         let (watches, wakes) = watches();
         let pending = watches.pending();
         let _watch = watches.watch(&path, 7).unwrap();
-        assert_eq!(pending.take().len(), 1, "a new watch starts flagged");
+        let first = taken_eventually(&pending);
+        assert_eq!(first.len(), 1, "a new watch starts flagged");
         assert!(pending.take().is_empty(), "taking clears the flag");
         quiet(&pending, &wakes);
 

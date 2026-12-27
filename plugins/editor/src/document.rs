@@ -2164,6 +2164,7 @@ mod tests {
             inbox: Inbox::default(),
         };
         let watch = watches.watch(&path, observer).unwrap();
+        std::thread::sleep(crate::watch::QUIET);
         let notifications = Cell::new(0);
         let count = |_: &Inbox| notifications.set(notifications.get() + 1);
         let cancelled = AtomicBool::new(true);
