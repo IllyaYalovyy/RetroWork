@@ -292,7 +292,7 @@ impl<'a> ActivationContext<'a> {
     }
 
     /// Adds a menu that is not in the menu bar, for [`Self::status_menu`] to
-    /// open.
+    /// open or for the place where documents go.
     pub fn popup_menu(&mut self, id: MenuId, title: &str) -> Result<(), ActivationError> {
         self.add_menu(id, title, MenuPlace::Label, i32::MAX)
     }
@@ -655,7 +655,6 @@ impl<'a> ActivationContext<'a> {
                 id,
                 title: title.to_owned(),
                 location,
-                opens_documents: provider.opens_documents(),
                 on_demand: false,
                 order,
                 owner: self.manifest.id.clone(),

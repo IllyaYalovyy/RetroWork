@@ -107,7 +107,7 @@ use retrowork_platform::{
     SessionState, Setting, SettingDefinition, Settings, Shell, TableColumn, TableModel, TableRow,
     TextLine, TextLog, TextModel, TextPoint, Tone, TreeModel, TreeNode, ViewContent, ViewEvent,
     ViewId, ViewLocation, ViewProvider,
-    core::MENU_FILE,
+    core::{MENU_FILE, MENU_START},
     task::{self, Batch, TaskEvent, TaskHandle, TaskOutcome},
 };
 use semver::Version;
@@ -1060,6 +1060,14 @@ impl Module for ProjectsModule {
             open.clone(),
             None,
             10,
+        )?;
+        cx.menu_item(
+            MenuId::literal(MENU_START),
+            "open-folder",
+            "Open Folder…",
+            open.clone(),
+            None,
+            100,
         )?;
         cx.key_binding("ctrl-o", open, None)?;
         ProjectWorkspace::contribute_recent(cx, &workspace)?;

@@ -504,6 +504,12 @@ waits with that, because the popup closes a submenu when its menu changes.
 `ActivationContext::menu_key` names a key that the text editor handles itself,
 such as Ctrl+Z, beside an item that does the same.
 
+The items of the menu `MENU_START` are listed where documents go while none is
+open (`workbench/menus/start.rs`): what can run now, with its shortcut, and the
+choices of a command with choices that are not in effect, such as the recent
+projects that are not open. A command that needs something to work on refuses
+without it, so it is not offered there.
+
 ### Context menus
 
 `ActivationContext::context_menu_item` adds an existing command to the

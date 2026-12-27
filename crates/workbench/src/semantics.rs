@@ -104,7 +104,8 @@
 //! | `doc.find.count`, `doc.find.message` | the current match and the number of matches, such as `2/7`; what the last action found wrong or did |
 //! | `doc.goto.line`, `.go`, `.close`, `.message` | line field, button, close button and message of the go-to-line bar |
 //! | `doc.row.<n>` | table row of the active document; value is its cells joined by tabs |
-//! | `doc.empty` | placeholder when no document is open |
+//! | `doc.empty` | present while no document is open |
+//! | `doc.start.<item>` (`.<choice>`) | command to begin with while no document is open, valued with its shortcut; a project used before, valued with its whole path |
 //! | `status.message` | the last message, until its time is over |
 //! | `status.position`, `status.indentation`, `status.language`, `status.read-only` | the text the user works on |
 //! | `status.modules` | how many modules could not be loaded |

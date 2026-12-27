@@ -981,7 +981,9 @@ impl Git {
             cx.context_menu_item(context, "review", "Review This Change", id.clone(), None, 0)?;
         }
         let git = MenuId::literal(MENU_GIT);
-        cx.menu_item(git.clone(), "review", "Review Changes", id.clone(), None, 1)?;
+        for (menu, order) in [(git.clone(), 1), (MenuId::literal(MENU_START), 2)] {
+            cx.menu_item(menu, "review", "Review Changes", id.clone(), None, order)?;
+        }
         let menu = MenuId::literal(MENU_REVIEW);
         cx.submenu(menu.clone(), "Review", git, 100)?;
         for (order, command) in (0..).zip(ReviewCommand::ALL) {

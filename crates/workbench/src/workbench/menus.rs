@@ -34,6 +34,8 @@ use retrowork_platform::{
 };
 use std::collections::HashSet;
 
+mod start;
+
 /// Opens the context menu of what has the keyboard. `key` is the chord that
 /// was pressed, recorded as the operated shortcut.
 #[derive(Clone, Debug, PartialEq, Action)]

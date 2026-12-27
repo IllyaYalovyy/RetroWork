@@ -35,6 +35,9 @@ pub const MENU_TOOLS: &str = "tools";
 pub const MENU_WINDOW: &str = "window";
 /// Id of the Help menu.
 pub const MENU_HELP: &str = "help";
+/// Id of the menu whose items are listed in place of a document while none is
+/// open. Those that cannot run then are left out.
+pub const MENU_START: &str = "start";
 
 /// Id of the Output view in the bottom dock.
 pub const VIEW_OUTPUT: &str = "output";
@@ -295,6 +298,7 @@ impl Module for CoreModule {
         cx.menu(MenuId::literal(MENU_TOOLS), "Tools", 200)?;
         cx.menu(MenuId::literal(MENU_WINDOW), "Window", 800)?;
         cx.menu(MenuId::literal(MENU_HELP), "Help", 900)?;
+        cx.popup_menu(MenuId::literal(MENU_START), "Start")?;
 
         cx.view(
             ViewId::literal(VIEW_OUTPUT),
@@ -319,6 +323,14 @@ impl Module for CoreModule {
             CommandId::literal(COMMAND_PALETTE),
             None,
             0,
+        )?;
+        cx.menu_item(
+            MenuId::literal(MENU_START),
+            "command-palette",
+            "Command Palette…",
+            CommandId::literal(COMMAND_PALETTE),
+            None,
+            200,
         )?;
         cx.key_binding("ctrl-shift-p", CommandId::literal(COMMAND_PALETTE), None)?;
 

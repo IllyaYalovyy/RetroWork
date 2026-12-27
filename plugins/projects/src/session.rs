@@ -311,29 +311,37 @@ impl ProjectWorkspace {
                 }
             })
             .choices(|_, services| {
-                let recent = (services.get::<ProjectWorkspace>())
-                    .map(|workspace| workspace.recent_projects())
-                    .unwrap_or_default();
-                recent
-                    .into_iter()
-                    .enumerate()
+                let Some(workspace) = services.get::<ProjectWorkspace>() else {
+                    return Vec::new();
+                };
+                let state = workspace.state.borrow();
+                let is_open = |root: &Path| {
+                    std::iter::once(&state.active)
+                        .chain(state.others.values())
+                        .filter_map(|session| session.current.as_ref())
+                        .any(|current| *current.project.root == *root)
+                };
+                (state.recent.iter().enumerate())
                     .map(|(index, root)| Choice {
                         id: index.to_string(),
                         label: root.display().to_string(),
                         args: serde_json::json!({ "directory": root }),
-                        selected: false,
+                        selected: is_open(root),
                         unavailable: None,
                     })
                     .collect()
             }),
         )?;
-        cx.menu_item(
-            MenuId::literal(MENU_FILE),
-            "recent-projects",
-            "Recent Projects",
-            CommandId::literal(COMMAND_OPEN_RECENT),
-            None,
-            11,
-        )
+        for (menu, order) in [(MENU_FILE, 11), (MENU_START, 300)] {
+            cx.menu_item(
+                MenuId::literal(menu),
+                "recent-projects",
+                "Recent Projects",
+                CommandId::literal(COMMAND_OPEN_RECENT),
+                None,
+                order,
+            )?;
+        }
+        Ok(())
     }
 }

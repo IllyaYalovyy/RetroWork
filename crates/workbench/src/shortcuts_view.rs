@@ -18,7 +18,8 @@ use gpui::{
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, CommandError, CommandId, DocumentFactory,
     DocumentKind, FocusTarget, KeyChord, MenuId, NativeModel, NativeProvider, OpenedDocument,
-    Settings, Shell, Tone, core::MENU_TOOLS,
+    Settings, Shell, Tone,
+    core::{MENU_START, MENU_TOOLS},
 };
 use serde_json::Value;
 
@@ -57,6 +58,15 @@ pub(crate) fn contribute(
         command.clone(),
         None,
         900,
+    )?;
+    let start = MenuId::literal(MENU_START);
+    cx.menu_item(
+        start,
+        "keyboard-shortcuts",
+        TITLE,
+        command.clone(),
+        None,
+        202,
     )?;
     cx.key_binding("ctrl-alt-shift-k", command, None)?;
     let settings = cx.require_service::<Settings>()?;

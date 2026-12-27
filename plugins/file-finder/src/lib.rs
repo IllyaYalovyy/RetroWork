@@ -48,7 +48,7 @@ use retrowork_platform::{
     CommandDefinition, CommandError, CommandId, Dependency, DocumentObserver, MenuId, Module,
     ModuleManifest, ModuleResource, ProfileSpec, RowKind, SessionState, Setting, SettingDefinition,
     Shell, TextPoint, Tone, ViewContent, ViewEvent, ViewId, ViewLocation, ViewProvider,
-    document_file::moved_path, places::name_and_place,
+    core::MENU_START, document_file::moved_path, places::name_and_place,
 };
 use retrowork_projects::ProjectWorkspace;
 use semver::Version;
@@ -190,17 +190,19 @@ struct Search(Rc<Inner>);
 impl Search {
     fn register_commands(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
         let find = CommandId::literal(COMMAND_FIND);
-        let search = self.clone();
-        cx.command(find.clone(), "Find File", move |cx| search.find(cx))?;
-        cx.key_binding("ctrl-p", find.clone(), None)?;
-        cx.menu_item(
-            MenuId::literal(MENU_GO),
-            "find-file",
-            "Find File",
-            find.clone(),
-            None,
-            100,
+        let (search, available) = (self.clone(), self.clone());
+        cx.register_command(
+            CommandDefinition::new(find.clone(), "Find File", move |cx| search.find(cx))
+                .available_when(move |_, _, _| {
+                    let project = available.0.workspace.project();
+                    project.map(drop).ok_or("No project is open".into())
+                }),
         )?;
+        cx.key_binding("ctrl-p", find.clone(), None)?;
+        for (menu, order) in [(MENU_GO, 100), (MENU_START, 0)] {
+            let menu = MenuId::literal(menu);
+            cx.menu_item(menu, "find-file", "Find File", find.clone(), None, order)?;
+        }
         cx.command_keywords(&find, &["go to file", "quick open", "recent files"])?;
 
         let refresh = CommandId::literal(COMMAND_REFRESH);

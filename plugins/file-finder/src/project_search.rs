@@ -14,7 +14,9 @@ use retrowork_platform::{
     ActivationContext, ActivationError, BarModel, CommandContext, CommandDefinition, CommandError,
     CommandId, DocumentObserver, FieldInput, FieldValue, Followed, FormField, InputAction,
     MenuContext, MenuId, ModuleResource, Shell, Tone, TreeModel, ViewContent, ViewEvent, ViewId,
-    ViewLocation, ViewProvider, counted,
+    ViewLocation, ViewProvider,
+    core::MENU_START,
+    counted,
     workspace_edit::{DiskCompletion, EditError, WorkspaceEdit},
 };
 use retrowork_projects::{OpenProject, ProjectWorkspace};
@@ -102,13 +104,28 @@ pub(super) fn contribute(
             211,
         ),
     ] {
-        let (command, search) = (CommandId::literal(id), search.clone());
-        cx.command(command.clone(), title, move |cx| {
-            search.show(replacing, cx);
-            Ok(())
-        })?;
+        let command = CommandId::literal(id);
+        let (search, available) = (search.clone(), search.clone());
+        cx.register_command(
+            CommandDefinition::new(command.clone(), title, move |cx| {
+                search.show(replacing, cx);
+                Ok(())
+            })
+            .available_when(move |shell, _, _| {
+                // Open files can be searched without a project.
+                let has_text =
+                    available.0.workspace.project().is_some() || shell.active_document().is_some();
+                has_text
+                    .then_some(())
+                    .ok_or("No project or file is open".into())
+            }),
+        )?;
         cx.key_binding(key, command.clone(), None)?;
         let item = id.trim_start_matches("finder.");
+        if !replacing {
+            let start = MenuId::literal(MENU_START);
+            cx.menu_item(start, item, title, command.clone(), None, 1)?;
+        }
         cx.menu_item(edit.clone(), item, title, command, None, order)?;
     }
     let folder = CommandId::literal(COMMAND_SEARCH_FOLDER);

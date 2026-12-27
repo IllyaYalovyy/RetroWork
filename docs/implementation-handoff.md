@@ -59,8 +59,6 @@ pushes or ktask tasks were made; ktask remains configured and idle.
   across the exit and both pipes. Failed starts (thread creation) kill and
   reap the group through the group's drop; that path itself is not
   injected in a test.
-- The workbench's empty-document hint is generic: "No document is open.
-  Open one from Sources or Projects.", built from the left views' titles.
 - Docs distinguish discovery (`cargo metadata --no-deps`, no project code
   runs) from Build, Run and Test (project code runs).
 

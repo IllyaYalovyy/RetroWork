@@ -326,6 +326,10 @@ to closed files, but the marks of such a file are right when it is opened.
   lists up to ten recently opened projects, reopens one, and removes an entry
   whose folder or configuration is gone. `--no-restore` starts with an empty
   window and keeps the recent projects. See [Session restore](#session-restore).
+- While no document is open, its place lists what to begin with, with the
+  shortcuts: Find File, Find in Projects, Review Changes, Open Folder, New
+  Project, the command palette, the settings and the recent projects that are
+  not open.
 - Save As replaces an existing file after **Replace _name_?** is answered with
   its button; Cancel, Escape and Enter keep both files. Targets that cannot be
   replaced safely are refused with a reason, and a target that changed since

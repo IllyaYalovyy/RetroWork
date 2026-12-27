@@ -2405,7 +2405,6 @@ mod tests {
             id: view.clone(),
             title: "Result".into(),
             location: ViewLocation::Bottom,
-            opens_documents: false,
             on_demand: false,
             order: 0,
             owner: ModuleId::literal("test"),

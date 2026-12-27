@@ -162,24 +162,6 @@ impl Workbench {
             .border_color(border())
     }
 
-    /// Names the left-dock views that can open the first document.
-    fn no_document_hint(&self) -> String {
-        let titles: Vec<&str> = (self.platform.shell())
-            .docked_views(ViewLocation::Left)
-            .into_iter()
-            .filter(|view| view.opens_documents)
-            .map(|view| view.title.as_str())
-            .collect();
-        match titles.as_slice() {
-            [] => "No document is open.".to_owned(),
-            [only] => format!("No document is open. Open one from {only}."),
-            [rest @ .., last] => format!(
-                "No document is open. Open one from {} or {last}.",
-                rest.join(", ")
-            ),
-        }
-    }
-
     pub(super) fn hint(&self, prefix: &str, text: &str) -> AnyElement {
         div()
             .relative()

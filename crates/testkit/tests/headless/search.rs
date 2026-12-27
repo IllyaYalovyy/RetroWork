@@ -157,6 +157,30 @@ fn file_finder_workflow_runs_by_keyboard_menu_and_pointer(cx: &mut TestAppContex
     }
 }
 
+#[gpui::test]
+fn an_empty_window_offers_what_to_begin_with(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let folder = tempfile::tempdir().unwrap();
+    let mut driver = finder_window(cx, folder.path());
+    let mut ui = Ui::new(&mut driver);
+    ui.expect_text("doc.start.find-file", "Ctrl+P").unwrap();
+    for _ in 0..2 {
+        ui.click("menu.file").unwrap();
+        ui.click("menu.file.close-project").unwrap();
+    }
+
+    // Without a project there is nothing to search, but those used before are at
+    // hand, the last one first.
+    ui.expect_absent("doc.start.find-file").unwrap();
+    ui.expect_text("doc.start.open-folder", "Ctrl+O").unwrap();
+    let beta = folder.path().join("finder-beta");
+    ui.expect_text("doc.start.recent-projects.0", &beta.to_string_lossy())
+        .unwrap();
+    ui.click("doc.start.recent-projects.0").unwrap();
+    ui.click("doc.start.find-in-projects").unwrap();
+    ui.expect_focused("view.finder.search.field.query").unwrap();
+}
+
 /// A window with the editor and the finder, with `alpha`'s and `beta`'s
 /// readers made long enough to jump within.
 fn history_window(cx: &mut TestAppContext, folder: &Path) -> Headless {

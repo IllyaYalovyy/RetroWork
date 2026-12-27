@@ -248,7 +248,8 @@ the headless driver advances its clock by the tooltip delay. Ids:
 | `doc.group`, `doc2.group`, `doc.divider` | first and second editor group, selected while it has the focus; the divider between them, recorded when a drag resizes them |
 | `doc2.…` | every `doc.…` id of a document's controls, in the second editor group |
 | `doc.filter`, `doc.summary`, `doc.row.<n>` | active document's filter field, summary, rows |
-| `doc.empty`, `view.<view>.empty` | placeholder text |
+| `doc.empty`, `view.<view>.empty` | present while no document is open; placeholder text |
+| `doc.start.<item>`, `….<choice>` | command to begin with while no document is open, valued with its shortcut; a project used before, valued with its whole path |
 | `status.message` | status bar message with paths shortened to their last part; absent once its time is over |
 | `status.<item>`, `….severity`, `….progress`, `….spinner` | status label (`workspace`, `git`, `problems`, `problem`, `cargo`, `analysis`, `errors`) with what it says in words, also when the bar draws icons; `error` or `warning` icon, bar with its percentage, spinner |
 | `status.modules` | how many modules could not be loaded; absent when all were |

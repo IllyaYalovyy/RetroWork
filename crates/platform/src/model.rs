@@ -1083,11 +1083,6 @@ pub enum CloseError {
 
 /// Supplies the content of a docked view or a document and handles its events.
 pub trait ViewProvider {
-    /// Whether users can open a document from this view when the editor is empty.
-    fn opens_documents(&self) -> bool {
-        false
-    }
-
     /// Rejects closure while owned work would be lost or a write is still running.
     fn can_close(&self) -> Result<(), crate::CloseError> {
         Ok(())

@@ -5,7 +5,7 @@ use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, CommandDefinition, CommandError, CommandId,
     FolderRequest, InputAction, InputModel, MenuId, ModuleResource, Shell, ShutdownWorker,
     TextLine, Tone, ViewContent, ViewEvent, ViewId, ViewLocation, ViewProvider,
-    core::MENU_FILE,
+    core::{MENU_FILE, MENU_START},
     task::{self, Captured, ProcessSpec},
 };
 use retrowork_projects::ProjectWorkspace;
@@ -108,14 +108,12 @@ pub(super) fn contribute(cx: &mut ActivationContext<'_>) -> Result<(), Activatio
                 }
             }),
         )?;
-        cx.menu_item(
-            MenuId::literal(menu),
-            item,
-            &format!("{title}…"),
-            command,
-            None,
-            order,
-        )?;
+        let title = format!("{title}…");
+        if !member {
+            let start = MenuId::literal(MENU_START);
+            cx.menu_item(start, item, &title, command.clone(), None, 101)?;
+        }
+        cx.menu_item(MenuId::literal(menu), item, &title, command, None, order)?;
     }
     cx.register_command(
         CommandDefinition::new(CommandId::literal(PICKED), "Create in Folder", move |cx| {

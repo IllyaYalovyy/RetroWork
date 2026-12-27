@@ -154,7 +154,7 @@ impl Workbench {
                 };
                 self.render_document(view, content, window, cx)
             }
-            None => self.hint(prefix, &self.no_document_hint()),
+            None => self.render_start(prefix, cx),
         };
         div()
             .relative()

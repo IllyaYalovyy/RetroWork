@@ -386,9 +386,9 @@ fn closing_a_project_removes_its_files_and_stops_an_open_that_is_under_way() {
     settle(&mut platform, "the late answer is refused", |platform| {
         platform.shell().status().contains("was closed")
     });
-    find(&mut platform);
-    let none = until(&mut platform, |t| t.rows.is_empty());
-    assert_eq!(none.empty_hint, "Open a project to find its files");
+    let find = CommandId::literal(COMMAND_FIND);
+    let reason = platform.command_disabled_reason(&find, None);
+    assert_eq!(reason.as_deref(), Some("No project is open"));
 }
 
 #[test]

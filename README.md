@@ -745,6 +745,10 @@ in a project, and is local to this machine. A start interrupted by a crash
 brings back the last saved session, and unsaved text is offered separately
 for restoring into the same tabs.
 
+While no document is open, its place lists what to begin with: finding a file or
+a text, reviewing changes, opening a folder or one of the last projects, the
+command palette and the settings, each with its shortcut.
+
 Select a package or target under *Workspace Packages* for Cargo or *Build Targets* for Ninja,
 then Build (`F11`), Run (`F6`), Test (`Alt+F6`) or Stop (`Ctrl+F2`) from the
 Run menu or toolbar. On the toolbar, Build and Run sit beside the *Build

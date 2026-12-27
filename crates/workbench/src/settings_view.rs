@@ -12,7 +12,8 @@ use retrowork_platform::{
     ActivationContext, ActivationError, BarModel, CommandContext, CommandError, CommandId,
     DocumentFactory, DocumentKind, FieldInput, FieldValue, FocusTarget, FormField, FormModel,
     FormSection, InputAction, MenuId, OpenedDocument, SettingEntry, SettingSource, Settings, Shell,
-    TreeModel, TreeNode, ViewContent, ViewEvent, ViewProvider, ViewTarget, core::MENU_FILE,
+    TreeModel, TreeNode, ViewContent, ViewEvent, ViewProvider, ViewTarget,
+    core::{MENU_FILE, MENU_START},
 };
 use toml::Value;
 
@@ -57,6 +58,8 @@ pub(crate) fn contribute(cx: &mut ActivationContext<'_>) -> Result<(), Activatio
         None,
         900,
     )?;
+    let start = MenuId::literal(MENU_START);
+    cx.menu_item(start, "settings", "Settings…", command.clone(), None, 201)?;
     // The first shortcut of a command is the one that menus show.
     cx.key_binding("ctrl-,", command.clone(), None)?;
     cx.key_binding("ctrl-alt-p", command.clone(), None)?;

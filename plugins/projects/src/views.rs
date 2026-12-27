@@ -135,10 +135,6 @@ fn qualify(node: &mut TreeNode, session: &Session) {
 }
 
 impl ViewProvider for TreeView {
-    fn opens_documents(&self) -> bool {
-        true
-    }
-
     fn content(&self, shell: &Shell) -> ViewContent {
         let state = self.workspace.state.borrow();
         let open_diagnostics = TreeDiagnostics::open(shell);

@@ -24,7 +24,7 @@ use crate::{
 pub enum MenuPlace {
     /// In the menu bar.
     Bar,
-    /// Only from status labels.
+    /// Nowhere in the menu bar: from status labels, or in place of a document.
     Label,
     /// Beside a row of the menu with this id.
     Menu(MenuId),
@@ -290,8 +290,6 @@ pub struct ViewSpec {
     pub title: String,
     /// Where the view is docked until the user moves it.
     pub location: ViewLocation,
-    /// Whether the empty editor can direct users here to open a document.
-    pub opens_documents: bool,
     /// Whether the view gets its tab only once something shows it. Others
     /// have one from the start.
     pub on_demand: bool,

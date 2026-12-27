@@ -339,7 +339,6 @@ mod tests {
             id: ViewId::literal(id),
             title: id.to_owned(),
             location,
-            opens_documents: false,
             on_demand: false,
             order: 0,
             owner: crate::ModuleId::literal("test"),
