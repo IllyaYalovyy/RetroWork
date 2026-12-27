@@ -21,11 +21,11 @@ use gpui::{
     component::{ActiveTheme as _, Icon, scroll::Scrollbar},
     div,
     prelude::FluentBuilder as _,
-    px,
 };
 use retrowork_platform::{ActivationContext, ActivationError, Dependency, Module, ModuleManifest};
 use retrowork_terminal::{KeyPress, Meaning, Screen, Tab, Target, TerminalEvent, TerminalModel};
 use retrowork_workbench::{
+    px,
     semantics::{Control, Role},
     views::{ViewContext, ViewRenderer, ViewRenderers},
 };

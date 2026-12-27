@@ -6,10 +6,28 @@
 //! the place of another one keeps its colour.
 
 use super::*;
+use gpui::component::Theme;
 use retrowork_platform::changes::LineChange;
 
-/// Foregrounds chosen for contrast on the light and dark editor surfaces.
-fn semantic_color(kind: SemanticKind, mode: ThemeMode) -> gpui::Hsla {
+/// The colour of the text of `kind`. A theme that was chosen by its name has one for
+/// the same thing in the syntax, or else one of its hues is used.
+fn semantic_color(kind: SemanticKind, theme: &Theme) -> gpui::Hsla {
+    if !is_own_theme(theme) {
+        let syntax = &theme.highlight_theme.style.syntax;
+        let (style, hue) = match kind {
+            SemanticKind::Type => (syntax.type_, theme.cyan),
+            SemanticKind::Trait => (None, theme.blue),
+            SemanticKind::Function => (syntax.function, theme.magenta),
+            SemanticKind::Macro => (syntax.preproc, theme.yellow),
+            SemanticKind::Mutable => (None, theme.magenta),
+            SemanticKind::Lifetime => (syntax.label, theme.green),
+            SemanticKind::Unsafe => (None, theme.red),
+            SemanticKind::Format => (syntax.string_escape, theme.blue),
+        };
+        let color = style.and_then(|style| gpui::HighlightStyle::from(style).color);
+        return color.unwrap_or(hue);
+    }
+    // Chosen for contrast on the light and dark editor surfaces.
     let (light, dark) = match kind {
         SemanticKind::Type => (0x006b6b, 0x62dacf),
         SemanticKind::Trait => (0x3053a5, 0x93afff),
@@ -20,7 +38,7 @@ fn semantic_color(kind: SemanticKind, mode: ThemeMode) -> gpui::Hsla {
         SemanticKind::Unsafe => (0xa3291c, 0xff9d8b),
         SemanticKind::Format => (0x1d5fa8, 0x8cc8ff),
     };
-    gpui::rgb(if mode == ThemeMode::Dark { dark } else { light }).into()
+    gpui::rgb(if theme.mode.is_dark() { dark } else { light }).into()
 }
 
 /// The colours by meaning of one editor.
@@ -29,8 +47,9 @@ pub(super) struct SemanticColors {
     /// One layer for each meaning, which tells the meaning of a colour wherever
     /// the editor moved it.
     pub(super) layers: Vec<(SemanticKind, TextDecorationCollection)>,
-    /// What the layers were filled with, and the theme that it is coloured for.
-    shown: Option<(Rc<[SemanticColor]>, ThemeMode)>,
+    /// What the layers were filled with, and the change of the theme after which
+    /// that was coloured.
+    shown: Option<(Rc<[SemanticColor]>, u32)>,
 }
 
 /// The places of the colours in each layer.
@@ -45,20 +64,20 @@ impl SemanticColors {
         session: Option<&DocumentSession>,
         cx: &mut App,
     ) {
-        let mode = cx.theme().mode;
+        let theme = theme_changes();
         let current = session
             .filter(|session| input.read(cx).text() == &session.text())
             .and_then(DocumentSession::semantic_highlighting);
         let Some(SemanticHighlighting::Colors(colors)) = current else {
             let kept = session.is_some_and(DocumentSession::keeps_semantic_colors)
-                && matches!(self.shown, Some((_, theme)) if theme == mode);
+                && matches!(self.shown, Some((_, shown)) if shown == theme);
             if !kept && self.shown.take().is_some() {
                 self.layers.iter().for_each(|(_, layer)| layer.clear(cx));
             }
             return;
         };
         if (self.shown.as_ref())
-            .is_some_and(|(shown, theme)| Rc::ptr_eq(shown, &colors) && *theme == mode)
+            .is_some_and(|(shown, change)| Rc::ptr_eq(shown, &colors) && *change == theme)
         {
             return;
         }
@@ -77,18 +96,18 @@ impl SemanticColors {
                     .collect()
             })
             .collect();
-        self.shown = Some((colors, mode));
+        self.shown = Some((colors, theme));
         self.place(places, cx);
     }
 
     /// Puts the colours of each layer at `places`.
     pub(super) fn place(&self, places: Places, cx: &mut App) {
-        let Some((_, mode)) = self.shown else {
+        if self.shown.is_none() {
             return;
-        };
+        }
         for ((kind, layer), ranges) in self.layers.iter().zip(places) {
             let style = gpui::HighlightStyle {
-                color: Some(semantic_color(*kind, mode)),
+                color: Some(semantic_color(*kind, cx.theme())),
                 ..Default::default()
             };
             let colors = (ranges.into_iter()).map(|range| TextDecoration::new(range, style));

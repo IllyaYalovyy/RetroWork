@@ -7,9 +7,14 @@ use gpui::{Bounds, Point, Size, component::scroll::ScrollbarHandle, point, size}
 use super::*;
 
 /// Height of the row that names a file.
-pub(super) const HEADER: f64 = 30.;
+pub(super) fn header_height() -> f64 {
+    f64::from(scaled(30.).round())
+}
+
 /// Room between a file and the next one.
-pub(super) const GAP: f64 = 12.;
+pub(super) fn gap() -> f64 {
+    f64::from(scaled(12.).round())
+}
 
 /// The place of one file: its header, then its rows.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -23,7 +28,7 @@ pub(super) struct Section {
 impl Section {
     /// Top of the first row.
     pub(super) fn rows_top(&self) -> f64 {
-        self.top + HEADER
+        self.top + header_height()
     }
 
     /// Bottom of the last row.
@@ -39,7 +44,7 @@ pub(super) fn stack(bodies: impl IntoIterator<Item = f64>) -> (Vec<Section>, f64
     let sections = (bodies.into_iter())
         .map(|body| {
             let section = Section { top, body };
-            top = section.rows_end() + GAP;
+            top = section.rows_end() + gap();
             section
         })
         .collect();
@@ -60,17 +65,18 @@ pub(super) struct Slice {
 /// review: the top of its header, which stays at the top of the window while
 /// rows of the file are in view, and the rows below the header.
 pub(super) fn in_window(section: &Section, top: f64, height: f64) -> Option<(f64, Option<Slice>)> {
+    let title = header_height();
     let (start, end) = (section.top - top, section.rows_end() - top);
-    if start >= height || end.max(start + HEADER) <= 0. {
+    if start >= height || end.max(start + title) <= 0. {
         return None;
     }
     let header = if start < 0. {
-        (end - HEADER).clamp(start, 0.)
+        (end - title).clamp(start, 0.)
     } else {
         start
     };
     let rows = section.rows_top() - top;
-    let first = rows.max(header + HEADER);
+    let first = rows.max(header + title);
     let slice = Slice {
         top: first,
         height: end.min(height) - first,
@@ -135,9 +141,10 @@ impl StackScroll {
     /// Shows `rows` where they are if all of them are in view, and else with
     /// their top at a quarter of the window.
     pub(super) fn bring(&self, rows: std::ops::Range<f64>) {
-        let view = self.top() + HEADER..self.top() + self.height();
+        let title = header_height();
+        let view = self.top() + title..self.top() + self.height();
         if rows.start < view.start || rows.end > view.end {
-            self.set_top(rows.start - HEADER - self.height() / 4.);
+            self.set_top(rows.start - title - self.height() / 4.);
         }
     }
 
@@ -151,7 +158,7 @@ impl StackScroll {
     /// Returns whether it is one that scrolls. `row` is the height of a row.
     pub(super) fn key(&self, key: &Keystroke, row: f32) -> bool {
         let row = f64::from(row);
-        let page = (self.height() - HEADER - row).max(row);
+        let page = (self.height() - header_height() - row).max(row);
         let top = match key.key.as_str() {
             _ if key.modifiers.modified() => return false,
             "up" => self.top() - row,
@@ -170,7 +177,7 @@ impl StackScroll {
     /// `margin` around it and clear of the header at the top. Above, `file` is
     /// far enough, the top of the file with the rows.
     pub(super) fn show(&self, rows: std::ops::Range<f64>, margin: f64, file: f64) {
-        let top = (rows.start - HEADER - margin).max(file);
+        let top = (rows.start - header_height() - margin).max(file);
         let bottom = rows.end + margin - self.height();
         if self.top() > top {
             self.set_top(top);
@@ -186,7 +193,7 @@ impl ScrollbarHandle for StackScroll {
     }
 
     fn offset(&self) -> Point<Pixels> {
-        point(px(0.), px(-self.top() as f32))
+        point(px(0.), gpui::px(-self.top() as f32))
     }
 
     fn set_offset(&self, offset: Point<Pixels>) {
@@ -194,13 +201,19 @@ impl ScrollbarHandle for StackScroll {
     }
 
     fn content_size(&self) -> Size<Pixels> {
-        size(self.view().size.width, px(self.0.content.get() as f32))
+        size(
+            self.view().size.width,
+            gpui::px(self.0.content.get() as f32),
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const HEADER: f64 = 30.;
+    const GAP: f64 = 12.;
 
     fn scroll(content: f64, height: f32) -> StackScroll {
         let scroll = StackScroll::default();

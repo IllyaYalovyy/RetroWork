@@ -472,7 +472,7 @@ impl Workbench {
             None => counted(count, "file"),
         };
         let room = Self::room(drawn, review);
-        let narrow = room < NARROW;
+        let narrow = room < scaled(NARROW);
         let shown = match model.progress {
             Some((done, _)) if narrow && !model.is_reading => format!("{done}/{count} reviewed"),
             _ => files.clone(),
@@ -518,7 +518,7 @@ impl Workbench {
                         .flex()
                         .flex_none()
                         .gap_2()
-                        .children((room >= TINY || model.is_reading).then_some(shown))
+                        .children((room >= scaled(TINY) || model.is_reading).then_some(shown))
                         .children((!narrow).then(|| counts(total)))
                         .children(moved.filter(|_| !narrow))
                         .child(
@@ -571,7 +571,7 @@ impl Workbench {
                 ReviewCommand::NextChange,
                 cx,
             ))
-            .child(div().flex_none().w(px(1.)).h(px(16.)).bg(border()))
+            .child(div().flex_none().w(gpui::px(1.)).h(px(16.)).bg(border()))
             .children((model.boxes == Boxes::Review).then(|| {
                 let (icon, tip) = if model.hides_reviewed {
                     (IconName::Eye, "Show what you reviewed")
@@ -1081,8 +1081,8 @@ impl Workbench {
                     .absolute()
                     .left_0()
                     .w_full()
-                    .top(px(top as f32))
-                    .h(px((bottom - top) as f32))
+                    .top(gpui::px(top as f32))
+                    .h(gpui::px((bottom - top) as f32))
             };
             let is_split = state.panes == Panes::Both;
             let mut end = top;
@@ -1149,8 +1149,8 @@ impl Workbench {
                 div()
                     .absolute()
                     .left_0()
-                    .w(px(drawn.strip - drawn.moved))
-                    .top(px(at as f32))
+                    .w(gpui::px(drawn.strip - drawn.moved))
+                    .top(gpui::px(at as f32))
                     .h(drawn.row_height)
                     .flex()
                     .items_center()
@@ -1165,7 +1165,7 @@ impl Workbench {
                         controls.child(column.children(tried))
                     })
                     .when(
-                        drawn.strip > STRIP + drawn.tried + drawn.moved,
+                        drawn.strip > scaled(STRIP) + drawn.tried + drawn.moved,
                         |controls| {
                             // The controls of all changes stay in one column.
                             let hidden = state.stands_for.get(&number);
@@ -1220,12 +1220,12 @@ impl Workbench {
                 this.go_to_other_place(key, &to, nth, came);
             });
             // In one column, the two sides are never on the same row.
-            let left = if came { MOVED } else { drawn.moved };
+            let left = if came { scaled(MOVED) } else { drawn.moved };
             children.push(
                 div()
                     .absolute()
-                    .left(px(drawn.strip - left))
-                    .top(px(top as f32))
+                    .left(gpui::px(drawn.strip - left))
+                    .top(gpui::px(top as f32))
                     .h(drawn.row_height)
                     .flex()
                     .items_center()
@@ -1262,8 +1262,8 @@ impl Workbench {
                     .absolute()
                     .right_0()
                     .w(px(BAR_TIP))
-                    .top(px(top as f32))
-                    .h(px((bottom - top) as f32))
+                    .top(gpui::px(top as f32))
+                    .h(gpui::px((bottom - top) as f32))
                     .tooltip(tip)
                     .child(bar)
                     .child(probe.element(&self.frame))
@@ -1282,7 +1282,7 @@ impl Workbench {
                     .absolute()
                     .right_0()
                     .w(px(BAR))
-                    .top(px(top as f32))
+                    .top(gpui::px(top as f32))
                     .h(drawn.row_height)
                     .bg(accent())
                     .child(Probe::new(id, Role::Text, "Use").element(&self.frame))
@@ -1291,14 +1291,13 @@ impl Workbench {
         }
         div()
             .absolute()
-            .left(px(left))
-            .w(px(drawn.strip))
+            .left(gpui::px(left))
+            .w(gpui::px(drawn.strip))
             .h_full()
             .overflow_hidden()
             .border_r_1()
             .border_color(border_light())
             .when(state.panes == Panes::Both, |strip| strip.border_l_1())
-            .bg(surface())
             .children(children)
             .into_any_element()
     }
@@ -1375,7 +1374,7 @@ impl Workbench {
                 div()
                     .id(eid(id.clone()))
                     .absolute()
-                    .top(px(top as f32))
+                    .top(gpui::px(top as f32))
                     .left_0()
                     .w_full()
                     .h(drawn.row_height)
@@ -1466,8 +1465,8 @@ impl Workbench {
                     |_, _, _| {},
                     move |bounds, (), window, _| {
                         for (top, tall, color) in marks {
-                            let at = bounds.origin + point(px(0.), px(top));
-                            let mark = gpui::Bounds::new(at, size(px(MARK), px(tall)));
+                            let at = bounds.origin + point(px(0.), gpui::px(top));
+                            let mark = gpui::Bounds::new(at, size(px(MARK), gpui::px(tall)));
                             window.paint_quad(fill(mark, color));
                         }
                     },

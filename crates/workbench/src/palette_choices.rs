@@ -4,12 +4,14 @@
 
 use std::cell::RefCell;
 
-use gpui::{Pixels, px};
+use gpui::Pixels;
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandId, PaletteCommand, Setting, SettingDefinition,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+use crate::theme::px;
 
 /// Where the palette opens.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,17 +152,17 @@ impl PaletteChoices {
     /// The width of the palette, the most height of its list, and how far
     /// below the top of a window `space` high it opens.
     pub(crate) fn bounds(&self, space: Pixels) -> (Pixels, Pixels, Pixels) {
-        /// What the search field, the footer and the frame add to the list.
-        const REST: Pixels = px(96.);
+        // What the search field, the footer and the frame add to the list.
+        let rest = px(96.);
         let settings = self.settings.as_ref();
         let width = settings.map_or(720, |settings| settings.width.get());
         let height = settings.map_or(480, |settings| settings.height.get());
-        let height = px(height as f32).min((space - REST - px(24.)).max(px(60.)));
+        let height = px(height as f32).min((space - rest - px(24.)).max(px(60.)));
         let middle = settings.is_some_and(|settings| settings.position.get() == Position::Middle);
         let top = if middle {
-            ((space - height - REST) / 2.).max(px(12.))
+            ((space - height - rest) / 2.).max(px(12.))
         } else {
-            px(48.).min(space - height - REST)
+            px(48.).min(space - height - rest)
         };
         (px(width as f32), height, top)
     }

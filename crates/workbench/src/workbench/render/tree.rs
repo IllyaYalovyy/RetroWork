@@ -237,7 +237,7 @@ impl DrawnTree {
             let place = place(self.row_of(&wanted)?);
             let is_there = place.is_some_and(|place| {
                 let whole = place.size.height.min(view.size.height);
-                place.intersect(&view).size.height > whole - px(1.)
+                place.intersect(&view).size.height > whole - gpui::px(1.)
             });
             (!is_there && looks > 0).then(|| (wanted, looks - 1))
         });
@@ -334,7 +334,7 @@ fn marked_code(line: &str, code: &CodeLine) -> StyledText {
     };
     let struck = HighlightStyle {
         strikethrough: Some(StrikethroughStyle {
-            thickness: px(1.),
+            thickness: gpui::px(1.),
             color: None,
         }),
         ..ground(Tone::Error)
@@ -1190,7 +1190,7 @@ impl Workbench {
             return;
         }
         let (rows, selected) = drawn.rows_of(model);
-        let page = ((f32::from(drawn.list.viewport_bounds().size.height) / TREE_ROW_HEIGHT)
+        let page = ((unscaled(drawn.list.viewport_bounds().size.height) / TREE_ROW_HEIGHT)
             as usize)
             .saturating_sub(1)
             .max(1);

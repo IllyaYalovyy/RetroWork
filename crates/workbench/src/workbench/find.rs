@@ -237,7 +237,7 @@ impl SearchBar {
 
     /// Marks the matches while the bar is open. Of very many, those around the
     /// current one are marked.
-    fn mark(&mut self, editor: &Entity<EditorState>, cx: &mut App) {
+    pub(super) fn mark(&mut self, editor: &Entity<EditorState>, cx: &mut App) {
         let shown: &[_] = if self.is_searching() {
             let first = self.current.saturating_sub(MAX_MARKS / 2);
             let last = (first + MAX_MARKS).min(self.matches.len());

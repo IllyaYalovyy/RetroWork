@@ -122,8 +122,8 @@ impl SourceEditor {
 }
 
 /// The height of a row of the component's editor with letters of `font_size`.
-fn row_height(font_size: u32) -> f64 {
-    f64::from((font_size as f32 * 1.5).round())
+pub(in crate::workbench) fn row_height(font_size: u32) -> f64 {
+    f64::from((f32::from(text_size(font_size)) * 1.5).round())
 }
 
 /// The row that the line with the caret starts at. An editor that was not laid

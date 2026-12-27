@@ -201,7 +201,7 @@ workspace. The debugger handles one local session at a time. See
 [MVP support and limits](docs/status.md#rust-mvp-support).
 
 The active Rust editor uses rust-analyzer to color types, traits, functions,
-macros, mutable bindings, lifetimes and unsafe operations in both themes. What a
+macros, mutable bindings, lifetimes and unsafe operations in every theme. What a
 format string inserts, such as `{name}`, stands out from the text around it, so a
 placeholder that is not recognized is easy to see. Tree-sitter supplies syntax
 colors while analysis is pending or unavailable.
@@ -1064,9 +1064,25 @@ they are read before any project opens. Settings files are shared configuration:
 keep secrets and machine-local values out of them.
 
 Appearance and editing are settings too. `workbench.theme` is `"light"` (the
-default), `"dark"` or `"system"`, which follows the desktop's light or dark
-choice; the whole workbench, the editor and the syntax colours change when the
-file is saved. View > Theme changes it without opening the file. `editor.font-family` (empty uses the theme's monospace font),
+default), `"dark"`, `"system"`, which follows the desktop's light or dark choice, or
+the name of another theme, such as `"High Contrast Light"` and
+`"High Contrast Dark"`. The whole workbench, the editor and the syntax colours change
+when the file is saved. **View > Theme** lists all themes and changes the setting
+without opening the file.
+
+More themes come from files in the folder `themes` beside your settings file, which
+is `~/.config/retrowork-demo/themes/` by default. They have the format of the
+component library. [Its own theme files](https://github.com/longbridge/gpui-kit/tree/main/themes),
+for example Catppuccin, Gruvbox and Solarized, work as they are, and a copy of one is
+a good start for a theme of yours. A saved change shows at once, and Output tells
+which colours of the chosen theme have no effect. Sizes of fonts in a theme are not
+used, because your settings decide about them.
+
+`workbench.scale` is the size of everything in the window, in percent from 50 to 300.
+**View > Window Zoom** changes it in steps of ten. The shortcuts are those for the
+size of the source text with Shift: Ctrl+Alt+Shift with `=`, `-` or `0`.
+
+`editor.font-family` (empty uses the theme's monospace font),
 `editor.font-size` (6 to 72 pixels), `editor.tab-width` (1 to 16 columns),
 `editor.insert-spaces` (`false` indents with tab characters),
 `editor.soft-wrap`, `editor.show-whitespace`, `editor.indent-guides` and

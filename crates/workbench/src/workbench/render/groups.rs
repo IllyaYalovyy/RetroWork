@@ -363,7 +363,7 @@ impl Workbench {
                 }
             })
             .child(first);
-        let least = px(MIN_SHARE * extent);
+        let least = gpui::px(MIN_SHARE * extent);
         let groups = match axis {
             SplitAxis::Right => h_resizable(("doc-groups", key)),
             SplitAxis::Down => v_resizable(("doc-groups", key)),
@@ -372,8 +372,8 @@ impl Workbench {
         groups
             .child(
                 resizable_panel()
-                    .size(px(share * extent))
-                    .size_range(least..px(extent) - least)
+                    .size(gpui::px(share * extent))
+                    .size_range(least..gpui::px(extent) - least)
                     .child(first),
             )
             .child(

@@ -24,7 +24,7 @@ mod tints;
 
 pub(super) use exchange::{exchange, exchange_all};
 pub(super) use keys::reading_keys;
-pub(super) use mirror::{caret_in_view, scroll_to_caret};
+pub(super) use mirror::{caret_in_view, row_height, scroll_to_caret};
 pub(super) use tints::signal;
 
 use super::{
@@ -93,9 +93,11 @@ pub(super) struct SourceEditor {
     look: Option<Look>,
     /// How many session replacements the editor has shown.
     replacements: u64,
-    /// The diagnostics in the editor, with the session revision and the
-    /// colours they were placed for.
-    diagnostics: Option<(Rc<[Diagnostic]>, u64, ThemeMode)>,
+    /// The change of the theme after which the editor was coloured.
+    theme: u32,
+    /// The diagnostics in the editor, with the session revision they were placed
+    /// for.
+    diagnostics: Option<(Rc<[Diagnostic]>, u64)>,
     /// The lines under them. The component's own diagnostics would open a
     /// popover over the text wherever the pointer passes.
     underlines: Option<TextDecorationCollection>,
@@ -270,6 +272,7 @@ impl Workbench {
             indentation: None,
             look: None,
             replacements: 0,
+            theme: theme_changes(),
             diagnostics: None,
             underlines: None,
             problems: None,
@@ -477,6 +480,10 @@ impl Workbench {
             &mut self.mirrors
         };
         let editor = editors.get_mut(&id).expect("the editor was created above");
+        if editor.theme != theme_changes() {
+            editor.theme = theme_changes();
+            editor.recolor(cx);
+        }
         if editor.indentation != Some(model.style.indentation) {
             let Indentation { width, tabs, .. } = model.style.indentation;
             editor.input.update(cx, |input, cx| {
@@ -687,7 +694,8 @@ impl Workbench {
         let gesture = (definition.as_ref())
             .is_some_and(|(_, available)| *available)
             .then(|| definition::affordance(&input, &self.frame, prefix));
-        let mut area = keys::reading_keys(div().relative().size_full(), &input);
+        let area = div().relative().size_full().bg(source_surface());
+        let mut area = keys::reading_keys(area, &input);
         if source.editable && source.live {
             if let Some(editor) = self.source_editors.get(&id) {
                 area = blanks::blank_keys(area, &editor.blanks);
@@ -734,7 +742,7 @@ impl Workbench {
                         empty
                     }
                 })
-                .text_size(px(model.style.font_size as f32))
+                .text_size(text_size(model.style.font_size))
                 .readonly(!source.editable || !source.live)
                 .appearance(false)
                 .bordered(false)
@@ -1011,7 +1019,7 @@ impl Workbench {
             .bottom_0()
             .left_0()
             .right_0()
-            .h(px(1.))
+            .h(gpui::px(1.))
             .child(text("position", &place))
             .child(text("save-state", save_state))
             .child(fact("language", "Language", language.to_string()))
@@ -1097,8 +1105,23 @@ impl SourceEditor {
         format!("{} {}", place(open), place(close))
     }
 
+    /// Chooses the colours again that nothing else compares with those of the
+    /// theme.
+    fn recolor(&mut self, cx: &mut App) {
+        self.diagnostics = None;
+        if self.brackets.pair.is_some() {
+            self.mark_brackets(self.brackets.pair, cx);
+        }
+        if let Some(bar) = &mut self.bar {
+            bar.mark(&self.input, cx);
+        }
+        if let Some(tints) = &self.tints {
+            tints.recolor(&self.input, cx);
+        }
+    }
+
     /// Fills the background of the two brackets of `pair`, or clears the marks.
-    fn mark_brackets(&mut self, pair: Option<(usize, usize)>, cx: &mut Context<Workbench>) {
+    fn mark_brackets(&mut self, pair: Option<(usize, usize)>, cx: &mut App) {
         let marks = self.brackets.marks.get_or_insert_with(|| {
             self.input.update(cx, |input, cx| {
                 input.create_range_decorations_collection(Vec::new(), cx)
@@ -1120,9 +1143,9 @@ impl SourceEditor {
     /// Underlines the session's diagnostics and marks errors and warnings
     /// along the scroll bar, when they or the text changed since.
     fn show_diagnostics(&mut self, session: &DocumentSession, cx: &mut Context<Workbench>) {
-        let current = (session.diagnostics(), session.revision(), cx.theme().mode);
-        if (self.diagnostics.as_ref()).is_some_and(|(shown, revision, mode)| {
-            Rc::ptr_eq(shown, &current.0) && (*revision, *mode) == (current.1, current.2)
+        let current = (session.diagnostics(), session.revision());
+        if (self.diagnostics.as_ref()).is_some_and(|(shown, revision)| {
+            Rc::ptr_eq(shown, &current.0) && *revision == current.1
         }) {
             return;
         }
@@ -1140,7 +1163,7 @@ impl SourceEditor {
         let lines = (places.iter())
             .map(|(severity, range)| {
                 let line = gpui::UnderlineStyle {
-                    thickness: px(1.),
+                    thickness: gpui::px(1.),
                     color: Some(color(*severity).into()),
                     wavy: true,
                 };

@@ -311,9 +311,9 @@ impl Workbench {
         let band = |across: &Range<f32>, top: f64| {
             div()
                 .absolute()
-                .left(px(across.start))
-                .w(px(across.end - across.start))
-                .top(px(top as f32))
+                .left(gpui::px(across.start))
+                .w(gpui::px(across.end - across.start))
+                .top(gpui::px(top as f32))
                 .h(drawn.row_height)
                 .flex()
                 .items_center()
@@ -354,7 +354,7 @@ impl Workbench {
             let marker = marker as f64 * row - slice.above;
             let at = marker.max(0.).min(bottom - row);
             if at < slice.height {
-                let is_narrow = new.end - new.start < NARROW;
+                let is_narrow = new.end - new.start < scaled(NARROW);
                 let place = (file.id.as_str(), nth);
                 let choices =
                     self.choices(drawn.key, place, &id, undecided, (merge, is_narrow), cx);

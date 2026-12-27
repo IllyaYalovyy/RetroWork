@@ -371,7 +371,8 @@ event types are rejected and renderer lookup checks the concrete type.
 
 `ViewContext` exposes GPUI's window/app and view-scoped helpers, without the
 concrete workbench entity. Use `listener` to map pointer or keyboard input to
-a typed event; its destination is bound to the owning provider. Use
+a typed event; its destination is bound to the owning provider. Write sizes with
+`retrowork_workbench::px`, so that they follow the zoom of the window. Use
 `focus_handle` for persistent control focus. Declare observable IDs with
 `ViewRenderer::controls` and attach `Control` through `observe`, including
 value, focus, selection and disabled reason where relevant. Tests reject
@@ -413,7 +414,8 @@ Register a setting with `ActivationContext::setting` and a
 `SettingDefinition`: a `section.name` key in lowercase letters, digits and
 hyphens, a typed default and a description. The type is anything `serde` can
 read from and write to TOML. `one_of` lists the values to choose from with their
-names, and `check` refuses values that have the right type
+names. `offers` makes such a list anew whenever the setting is shown, and other
+values are allowed as well. `check` refuses values that have the right type
 but are not acceptable, with the reason; `restart_required` marks a setting
 that is read only at start-up, which also keeps it out of project files
 because start-up comes before any project opens; `user_only` keeps it out of

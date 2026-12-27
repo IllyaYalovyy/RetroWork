@@ -4,7 +4,7 @@ use crate::{
     Workbench,
     palette_choices::PaletteChoices,
     semantics::{Control, SharedFrame},
-    theme::FONT_SIZE,
+    theme::{FONT_SIZE, px},
     toolbar::ToolbarChoice,
 };
 use gpui::{
@@ -15,7 +15,7 @@ use gpui::{
         ActiveTheme as _, Icon,
         text::{TextView, TextViewStyle},
     },
-    px, rems,
+    rems,
 };
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, Module, ModuleId, ModuleManifest, NameKind,
@@ -414,8 +414,8 @@ impl SessionState for WorkbenchSession {
 }
 
 /// Provides native rendering before UI plugins activate, the Settings and
-/// Keyboard Shortcuts documents, the theme, and the user's choices about the
-/// toolbar and the command palette.
+/// Keyboard Shortcuts documents, the look of the window, and the user's choices
+/// about the toolbar and the command palette.
 pub struct WorkbenchModule;
 impl Module for WorkbenchModule {
     fn manifest(&self) -> ModuleManifest {
@@ -425,7 +425,7 @@ impl Module for WorkbenchModule {
         let renderers = Rc::new(ViewRenderers::default());
         crate::settings_view::contribute(cx)?;
         crate::shortcuts_view::contribute(cx, &renderers)?;
-        crate::theme::contribute(cx)?;
+        crate::appearance::contribute(cx)?;
         crate::workbench::review::sides::contribute(cx)?;
         let toolbar = crate::toolbar::contribute(cx)?;
         let palette = Rc::new(PaletteChoices::register(cx)?);

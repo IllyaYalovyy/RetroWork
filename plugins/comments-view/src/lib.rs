@@ -21,7 +21,7 @@ use gpui::{
         spinner::Spinner,
         text::TextView,
     },
-    div, list, px,
+    div, list,
 };
 use retrowork_comments::{
     ThreadId,
@@ -31,6 +31,7 @@ use retrowork_comments::{
 };
 use retrowork_platform::{ActivationContext, ActivationError, Dependency, Module, ModuleManifest};
 use retrowork_workbench::{
+    px,
     semantics::{Control, Role},
     views::{Observer, ViewContext, ViewRenderer, ViewRenderers, formatted},
 };

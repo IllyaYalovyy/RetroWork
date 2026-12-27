@@ -97,6 +97,12 @@ impl Tinted {
         input.update(cx, |_, cx| cx.notify());
     }
 
+    /// Chooses the colours of the marks again.
+    pub(super) fn recolor(&self, input: &Entity<EditorState>, cx: &mut App) {
+        let tints = self.rows.0.take();
+        self.show(tints, input, cx);
+    }
+
     /// The tinted lines in words, counted from one, for example
     /// `4-6 strong, 12`.
     pub(super) fn describe(&self) -> String {

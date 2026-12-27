@@ -276,7 +276,7 @@ impl Dressing {
     /// `sideways`, for its next layout, in which it is `height` tall.
     pub(super) fn place(&mut self, sideways: Pixels, down: f64, height: Pixels, cx: &mut App) {
         let now = self.input.read(cx).scroll_offset();
-        let wanted = point(sideways, px(-down as f32));
+        let wanted = point(sideways, gpui::px(-down as f32));
         self.before = Some(now);
         if self.given == Some((wanted, height)) && self.seen.get() == Some(now) {
             return;

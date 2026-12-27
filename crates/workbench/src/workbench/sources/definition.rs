@@ -55,7 +55,7 @@ pub(super) fn affordance(
             if let Some(bounds) = word {
                 let style = UnderlineStyle {
                     color: Some(cx.theme().primary),
-                    thickness: px(1.),
+                    thickness: gpui::px(1.),
                     wavy: false,
                 };
                 window.paint_underline(

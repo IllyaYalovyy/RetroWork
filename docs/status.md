@@ -509,15 +509,17 @@ to closed files, but the marks of such a file are right when it is opened.
   caret above, below, at the next or at every occurrence of the selected text. An
   edit at several carets is one change for undo, the language server and the
   file. Folds come from the grammar of the file's language and are not kept
-  after a restart. The interface around the text has no zoom of its own yet.
+  after a restart. View > Window Zoom sizes everything in the window.
 - Editor and appearance settings: `editor.font-family`, `editor.font-size`,
   `editor.tab-width`, `editor.insert-spaces`, `editor.soft-wrap`,
-  `editor.show-whitespace`, `editor.indent-guides` and `workbench.theme` (`light`,
-  `dark`, `system`) apply to the open editors and the whole workbench when the
-  settings file is saved. Tab and automatic indent insert the indentation in
-  effect; a `rustfmt.toml` (Rust files) and then an `.editorconfig` take
-  precedence over the two indentation settings, and the status line shows the
-  result and its origin. See [Editor and appearance](#editor-and-appearance).
+  `editor.show-whitespace`, `editor.indent-guides`, `workbench.scale` and
+  `workbench.theme` (`light`, `dark`, `system`, or the name of one of two
+  themes with a high contrast or of a theme file) apply to the open editors
+  and the whole workbench when the settings file is saved. Tab and automatic
+  indent insert the indentation in effect; a `rustfmt.toml` (Rust files) and
+  then an `.editorconfig` take precedence over the two indentation settings,
+  and the status line shows the result and its origin. See [Editor and
+  appearance](#editor-and-appearance).
 - Go > Back (Alt+Left) and Forward (Alt+Right) return through the places that
   jumps left: another file, or more than ten lines away in the same one. A
   closed file reopens, a removed one is skipped with a message and places are
@@ -545,7 +547,7 @@ to closed files, but the marks of such a file are right when it is opened.
   `#!`. Files of these types have no Outline.
 - In the active Rust source, rust-analyzer refines the foreground for types,
   traits, functions, macros, mutable bindings, lifetimes, unsafe operations and
-  what format strings insert, in both themes. During indexing or without a ready
+  what format strings insert, in every theme. During indexing or without a ready
   server, Tree-sitter supplies the colors. After an edit the colors stay with
   their text until those for the current text arrive. Switching away cancels
   pending work. The live `editor.semantic-highlighting` setting defaults to
@@ -1074,10 +1076,11 @@ brings the default back.
   `editor.font-size` (6–72, default 13), `editor.tab-width` (1–16, default 4),
   `editor.insert-spaces` (default true), `editor.soft-wrap` (default false),
   `editor.show-whitespace` (default false), `editor.indent-guides` (default
-  true), `editor.breadcrumbs` (default true), `editor.continue-comments` (default
-  true) and `workbench.theme` (default
-  `light`). Values come from the user and project settings files like every
-  setting and apply to open editors at once; the project file may set them.
+  true), `editor.breadcrumbs` (default true), `editor.continue-comments`
+  (default true), `workbench.theme` (default `light`) and `workbench.scale`
+  (50–300 percent, default 100, only in the user's file). Values come from the
+  user and project settings files like every setting and apply to open editors
+  at once; the project file may set them.
 - **Line ends.** A save removes blanks at the ends of lines and adds a last line
   break when an `.editorconfig` asks for it, or else as `editor.trim-line-ends`
   (`none`, `edited`, `all`; default `none`) and `editor.final-line-break` (default
@@ -1105,25 +1108,29 @@ brings the default back.
   `doc.indentation`, and `doc.font` reports the family, size and row height the
   editor laid out.
 - **Theme.** The workbench is light or dark with the component library's two
-  themes, or follows the desktop (`system`). Syntax highlighting, diagnostics underlines and the
-  Output, Problems and status tones use the theme's colours; tones are mixed
-  toward the text colour for contrast.
-  View > Theme and the palette's Theme entries write the choice to the user
-  settings file.
-- **Limits.** Only the library's light and dark themes exist; there is no
-  theme file, colour editor or per-language font. Values other than the theme
-  are changed by editing the settings files. `.editorconfig` and
-  `rustfmt.toml` are read when a document loads or changes its name and when one
-  of them is saved in RetroWork; another program's change to them applies after
-  the document loads again. Each of these files, and `.rustfmt.toml`, is opened
-  without blocking and must be a regular file of at most 64 KiB; any other
-  (a FIFO, a larger file) is ignored with a warning in Output. Their parts
-  other than indentation and line ends are ignored
-  (`end_of_line`, `charset`, `max_width` and the like). A value outside 1–16
-  columns in them is ignored or shortened. A font family that is not installed
-  is replaced by the text system's fallback font without a message. `system`
-  follows what GPUI reports for the window; a real desktop switch is not
-  tested, and the test window reports light.
+  themes, or follows the desktop (`system`). Two more themes have a high
+  contrast: text has at least 7:1 on its background and 4.5:1 on a selection.
+  Theme files in the library's format add others, which are listed with them
+  and read again when they change. Syntax highlighting, diagnostics underlines
+  and the Output, Problems and status tones use the theme's colours; tones are
+  mixed toward the text colour for contrast. View > Theme and the palette's
+  Theme entries write the choice to the user settings file.
+- **Zoom.** `workbench.scale`, View > Window Zoom and Ctrl+Alt+Shift with `=`,
+  `-` or `0` size the whole window, with the source text. Docks grow with it,
+  and the size of the source text can be changed on its own.
+- **Limits.** The editor has the theme of the window, and there is no colour
+  editor or per-language font. Switches, scrollbars and fold arrows of the
+  library do not follow the zoom. `.editorconfig` and `rustfmt.toml` are read
+  when a document loads or changes its name and when one of them is saved in
+  RetroWork; another program's change to them applies after the document loads
+  again. Each of these files, and `.rustfmt.toml`, is opened without blocking
+  and must be a regular file of at most 64 KiB; any other (a FIFO, a larger
+  file) is ignored with a warning in Output. Their parts other than
+  indentation and line ends are ignored (`charset`, `max_width` and the like).
+  A value outside 1–16 columns in them is ignored or shortened. A font family
+  that is not installed is replaced by the text system's fallback font without
+  a message. `system` follows what GPUI reports for the window; a real desktop
+  switch is not tested, and the test window reports light.
 - **Tests.** `plugins/editor` unit and integration tests cover every
   precedence, malformed and oversized files, live settings and re-reading after
   an indentation file is saved. `crates/testkit/tests/headless/editing.rs` types Tab

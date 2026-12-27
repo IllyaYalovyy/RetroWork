@@ -838,9 +838,9 @@ Status: implemented, 2026-11-22.
 
 **Decision.** Font, indentation and theme are ordinary settings
 (`editor.font-family`, `editor.font-size`, `editor.tab-width`,
-`editor.insert-spaces`, `workbench.theme`), so they use the shared settings
-files, validation, precedence and live reload. The editor reads them for each
-document; the workbench reads the theme.
+`editor.insert-spaces`, `workbench.theme`, `workbench.scale`), so they use the
+shared settings files, validation, precedence and live reload. The editor
+reads them for each document; the workbench reads the theme.
 
 - **Theme: gpui-component's theme (already a dependency).** The
   workbench calls `Theme::change` for light and dark and
@@ -849,9 +849,16 @@ document; the workbench reads the theme.
   themes, including their syntax highlight themes, are used as they are. The
   workbench's colour helpers now read that theme instead of fixed light
   values; a per-frame copy in a thread-local avoids passing a context into
-  about two hundred drawing calls. No theme file format or theme engine was
-  added, which means no custom themes; the library's registry would take
-  them if a later task wants them.
+  about two hundred drawing calls.
+- **Theme files: the component library's format.** `ThemeSet` and `Theme::apply_config`
+  read and apply them, so the library's published themes work and RetroWork has no
+  format of its own. `ThemeRegistry::watch_dir` is not used: it creates the folder,
+  needs a second file watcher beside that of the settings, puts errors only into the
+  log and applies a theme itself, without the chosen scale. The settings service
+  watches the folder instead.
+- **Scale: the library's text size.** The library has no scale factor, and GPUI sets
+  that of a window only in tests. But the sizes of its controls are multiples of the
+  text size, so the workbench sets that and takes its own sizes from the same number.
 - **Indentation in the editor: the widget's `set_tab_size`.** The editor
   widget already inserts a tab or spaces for Tab and after `{` from its tab
   size, so the integration is one call per change, with no custom key

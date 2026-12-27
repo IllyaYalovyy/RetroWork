@@ -7,6 +7,9 @@ use gpui::component::{Sizable as _, WindowExt as _, button::Button, dialog::Dial
 /// The height of a dialog that does not follow its content.
 const HEIGHT: f32 = 600.;
 
+/// How much of the window's height a dialog needs around its content.
+const AROUND: f32 = 160.;
+
 /// The width of a dialog for `content`, and its height unless it is as high as
 /// that.
 fn dialog_size(content: &ViewContent) -> (f32, Option<f32>) {
@@ -63,6 +66,7 @@ impl Workbench {
             });
             let (content, size) = content.ok().flatten().unzip();
             let (width, height) = size.unwrap_or((760., Some(HEIGHT)));
+            let fits = window.viewport_size().height - px(AROUND);
             let automation = owner
                 .upgrade()
                 .is_some_and(|this| this.read(cx).automation_enabled);
@@ -97,7 +101,7 @@ impl Workbench {
                 .margin_top(px(16.))
                 .child(
                     div()
-                        .when_some(height, |body, height| body.h(px(height)))
+                        .when_some(height, |body, height| body.h(px(height).min(fits)))
                         .flex()
                         .flex_col()
                         .children(content),

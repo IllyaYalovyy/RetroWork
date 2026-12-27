@@ -96,7 +96,7 @@ impl Workbench {
                 continue;
             }
             if !buttons.is_empty() {
-                let line = div().w(px(1.)).h(px(18.)).bg(border());
+                let line = div().w(gpui::px(1.)).h(px(18.)).bg(border());
                 buttons.push(line.into_any_element());
             }
             match own {

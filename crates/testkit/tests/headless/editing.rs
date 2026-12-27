@@ -814,20 +814,23 @@ fn the_theme_font_and_tab_width_settings_apply_to_open_editors_without_restart(
     });
     assert_ne!(light_chrome, dark_chrome);
 
-    // A value the setting refuses leaves everything as it was.
-    fs::write(&settings, "[workbench]\ntheme = \"purple\"\n").unwrap();
-    wait_until(&mut driver, "the file is refused", |driver| {
-        driver.cx.read(|cx| {
-            !driver
-                .workbench
-                .read(cx)
-                .platform()
-                .settings()
-                .problems()
-                .is_empty()
-        })
-    });
+    // A theme that is missing leaves everything as it was until its file comes.
+    fs::write(&settings, "[workbench]\ntheme = \"Purple\"\n").unwrap();
+    Ui::new(&mut driver)
+        .expect_output_contains("There is no theme with the name “Purple”.")
+        .unwrap();
     assert!(theme_is_dark(&mut driver));
+    let themes = directory.path().join("themes");
+    fs::create_dir(&themes).unwrap();
+    let theme = r##"{ "themes": [{
+        "name": "Purple", "mode": "light", "colors": { "background": "#e8dcff" }
+    }] }"##;
+    fs::write(themes.join("mine.json"), theme).unwrap();
+    wait_until(&mut driver, "the theme of the file applies", |driver| {
+        !theme_is_dark(driver)
+    });
+    fs::write(&settings, "[workbench]\ntheme = \"High Contrast Dark\"\n").unwrap();
+    wait_until(&mut driver, "a dark theme applies", theme_is_dark);
 
     // Following the system, which the test window reports as light.
     fs::write(&settings, "[workbench]\ntheme = \"system\"\n").unwrap();
@@ -840,6 +843,47 @@ fn the_theme_font_and_tab_width_settings_apply_to_open_editors_without_restart(
     wait_until(&mut driver, "the light theme applies", |driver| {
         !theme_is_dark(driver)
     });
+}
+
+#[gpui::test]
+fn the_window_is_zoomed_as_a_whole(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let directory = tempfile::tempdir().unwrap();
+    let settings = directory.path().join("settings.toml");
+    let file = directory.path().join("main.rs");
+    fs::write(&file, "fn main() {}\n").unwrap();
+    let mut driver = Headless::launch(cx, editing_platform(&settings, &[&file]));
+    let mut ui = Ui::new(&mut driver);
+    ui.click("doc.source").unwrap();
+    let heights = |ui: &mut Ui<'_>| {
+        ["menu.file", "doc.crumbs", "status.position"]
+            .map(|id| ui.visible(id).unwrap().bounds.height)
+    };
+    let normal = heights(&mut ui);
+
+    ui.press_repeatedly("ctrl-alt-+", 5).unwrap();
+    ui.expect_text("status.message", "Window zoom 150%")
+        .unwrap();
+    ui.expect_text_contains("doc.font", "13px, rows 30px")
+        .unwrap();
+    let zoomed = heights(&mut ui);
+    for (normal, zoomed) in normal.into_iter().zip(zoomed) {
+        assert!(
+            (zoomed - normal * 1.5).abs() < 1.5,
+            "{normal} became {zoomed}"
+        );
+    }
+    let written = fs::read_to_string(&settings).unwrap();
+    assert!(written.contains("scale = 150"), "{written}");
+
+    ui.click("menu.view").unwrap();
+    ui.click("menu.view.zoom").unwrap();
+    ui.click("menu.view.zoom.reset").unwrap();
+    ui.expect_text("status.message", "Window zoom 100%")
+        .unwrap();
+    ui.expect_text_contains("doc.font", "13px, rows 20px")
+        .unwrap();
+    assert_eq!(heights(&mut ui), normal);
 }
 
 /// A platform whose only source document is `path`.

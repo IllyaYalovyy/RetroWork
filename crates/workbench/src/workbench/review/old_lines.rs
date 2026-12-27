@@ -79,7 +79,7 @@ impl OldSource {
 
 /// Room that an editor leaves between its line numbers and its text, for the
 /// fold arrows.
-const NUMBER_MARGIN: f32 = 24.;
+const NUMBER_MARGIN: Pixels = gpui::px(24.);
 
 /// Paints lines of `source` over the editor `input`: each of `rows` is a
 /// zero-based line and the distance of its row from the top of the editor.
@@ -104,8 +104,8 @@ pub(super) fn old_lines(
                 return;
             };
             let view = state.input_bounds();
-            let numbers_end = view.left() + state.line_number_width() - px(NUMBER_MARGIN);
-            let font_size = px(style.font_size as f32);
+            let numbers_end = view.left() + state.line_number_width() - NUMBER_MARGIN;
+            let font_size = text_size(style.font_size);
             let family = if style.font_family.is_empty() {
                 cx.theme().mono_font_family.clone()
             } else {
@@ -122,7 +122,7 @@ pub(super) fn old_lines(
             let left = text.left() + origin + state.scroll_offset().x;
             let gutter_end = view.left() + origin;
             for (line, down) in rows {
-                let top = bounds.top() + px(down as f32);
+                let top = bounds.top() + gpui::px(down as f32);
                 let mut colored = look.lines.iter();
                 if let Some((_, color)) = colored.find(|(lines, _)| lines.contains(&line)) {
                     let row = size(bounds.size.width, row_height);

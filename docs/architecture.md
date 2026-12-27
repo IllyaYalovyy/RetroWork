@@ -1780,16 +1780,39 @@ take what the user has built meanwhile.
 
 ## Appearance
 
-The workbench module registers `workbench.theme` (`"light"`, the default,
-`"dark"` or `"system"`). The workbench applies it through GPUI Kit's theme
-(`Theme::change`, and `Theme::sync_system_appearance` for `"system"`), at start
-and after every change the platform reports, and again when the window reports
-that the desktop appearance changed. The library repaints every window. The
-workbench's own colours (`crates/workbench/src/theme.rs`) are read from that
-theme once per frame, so chrome, lists, text tones, the Settings layout, the
-editor and its syntax highlighting all switch together. There is no theme file
-format, palette editor or other theme engine in RetroWork; only the two themes
-that the library ships are available.
+The workbench module registers `workbench.theme` and `workbench.scale`
+(`crates/workbench/src/appearance.rs`). A `Look` is what both ask for now. The
+workbench gives it to GPUI Kit's theme at start and after every change the
+platform reports, and again when the window reports that the desktop
+appearance changed. The library repaints every window. The workbench's own
+colours (`crates/workbench/src/theme.rs`) are read from that theme once per
+frame, so chrome, lists, text tones, the Settings layout, the editor and its
+syntax highlighting all switch together. Decorations of an editor keep their
+colours. Whoever makes some compares `theme_changes()` with the number of the
+change after which they were made, and makes them again when it is another
+one.
+
+**Themes.** `"light"` and `"dark"` are the two themes of the library, and
+`"system"` is the one of them that the desktop asks for. Any other value is
+the name of a theme in the library's file format: of the two in
+`crates/workbench/themes/high-contrast.json`, or of those in the folder
+`themes` beside the user's settings file. `Settings::watch_user_folder`
+watches that folder, and all of its files are read again after a change, at
+most 64 of up to 256 KiB. A file that cannot be read, a theme without a name
+and a name that is taken are told in Output, and so are those colours of the
+chosen theme that the library would ignore without a word. While no theme has
+the chosen name, the former one stays, so that a file can be replaced. The
+colours for the meaning of names and for the changes in a review are chosen
+for the two themes of the library. With a named theme they are its colours for
+the syntax and its hues.
+
+**Scale.** Sizes in the workbench and in the plugins that draw are written as
+they are at 100%. `retrowork_workbench::px` turns them into pixels of the
+window. The scale is the size of the library's text in proportion to its usual
+one, because the library's own controls follow that size. GPUI's `px` is for
+what was measured in the window, and for lines that are one pixel wide at
+every scale. The saved sizes of docks are those at 100%. Switches, fold
+arrows, scrollbars and the padding of fields in the library do not grow.
 
 ## Language servers
 
@@ -2472,17 +2495,26 @@ the read runs, and closing the inbox at shutdown ends the wait.
 Settings that need a restart keep the value they had when the files were first
 read; a later value is reported as pending.
 
-The Settings document (`workbench.settings`, File > Settings…, Ctrl+,)
-belongs to the workbench module. It is a provider like any other: a
-`ViewContent::TreeForm` whose list has the sections of the settings files, with a
-field above it that finds settings. `Settings::entries` tells it the type, the
-options and the state of each setting, and from these it chooses the control. A
-changed value goes to `Settings::set_user`, Reset to `Settings::reset_user`.
-Both change only the place of that value in the user's file, by the spans that
-`toml_edit` reports, check the new text like a file that is read, write it, and
-apply it as after any other edit. Commands such as View > Theme use the same way.
-The buttons of the page create a missing file with every applicable setting
-described in comments and open it as an Editor `projects.source` document.
+A module can have other files of the user watched in the same way:
+`Settings::watch_user_file` a file beside the user's settings file, and
+`Settings::watch_user_folder` every file in a folder there, which need not
+exist yet. Both return the path and count each change in
+`Settings::file_watch_revision`. The module reads the files itself. The keymap
+and the themes are read like that.
+
+The Settings document (`workbench.settings`, File > Settings…, Ctrl+,) belongs
+to the workbench module. It is a provider like any other: a
+`ViewContent::TreeForm` whose list has the sections of the settings files,
+with a field above it that finds settings. `Settings::entries` tells it the
+type, the options and the state of each setting, and from these it chooses the
+control. The options of a setting that `offers` some, such as the names of the
+themes, are asked for each time. A changed value goes to `Settings::set_user`,
+Reset to `Settings::reset_user`. Both change only the place of that value in
+the user's file, by the spans that `toml_edit` reports, check the new text
+like a file that is read, write it, and apply it as after any other edit.
+Commands such as View > Theme use the same way. The buttons of the page create
+a missing file with every applicable setting described in comments and open it
+as an Editor `projects.source` document.
 
 ## Command keymap
 

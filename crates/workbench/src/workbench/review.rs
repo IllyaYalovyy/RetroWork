@@ -38,14 +38,14 @@ use retrowork_platform::{
 use super::{
     find::Searched,
     render::DocumentView,
-    sources::{Place, place_caret, signal},
+    sources::{Place, place_caret, row_height, signal},
     *,
 };
 pub(super) use dressing::Dressing;
 use dressing::{ColoredRange, Look};
 use file::{ChangeId, FileView, OldText, Panes};
 use old_lines::{OldSource, old_lines};
-use stack::{GAP, HEADER, Section, Slice, StackScroll, in_window, stack};
+use stack::{Section, Slice, StackScroll, gap, header_height, in_window, stack};
 
 /// The width from which both texts are beside each other, unless the user
 /// chose otherwise.
@@ -66,6 +66,8 @@ const SCROLLBAR: f32 = 14.;
 const CARET_MARGIN: f64 = 2.;
 /// Where an editor waits that has the keyboard but no rows in view.
 const PARKED: f32 = -10_000.;
+/// The least saturation of the colours of changes.
+const LIVELY: f32 = 0.65;
 
 /// A review in one editor group.
 pub(super) type ReviewKey = (GroupId, DocumentId);
@@ -270,11 +272,12 @@ impl ReviewView {
 
     /// How the texts are shown.
     fn sides(&self) -> Sides {
-        self.sides.unwrap_or(if self.scroll.width() < SPLIT_WIDTH {
-            Sides::Unified
-        } else {
-            Sides::Split
-        })
+        self.sides
+            .unwrap_or(if self.scroll.width() < scaled(SPLIT_WIDTH) {
+                Sides::Unified
+            } else {
+                Sides::Split
+            })
     }
 
     /// Scrolls down by `lines`, or up by so many less than none.
@@ -309,7 +312,7 @@ impl ReviewView {
         if let Some(index) = place(&anchor.file) {
             let header = self.sections[index].top;
             let file = &self.files[&anchor.file];
-            let inside = anchor.line.is_some() || anchor.offset > HEADER + GAP;
+            let inside = anchor.line.is_some() || anchor.offset > header_height() + gap();
             // The header of a file that was just collapsed takes the place of
             // its rows.
             if file.rows() == 0 && inside {
@@ -367,15 +370,15 @@ impl Workbench {
         let style = (documents.iter())
             .find_map(|document| Some(document.open()?.1.style.clone()))
             .unwrap_or_else(|| model.style.clone());
-        let row_height = (style.font_size as f32 * 1.5).round();
+        let row_height = row_height(style.font_size) as f32;
         let mut drawn = Drawn {
             key: (view.place.group, view.document),
             prefix: format!("{}.review", view.prefix),
             model,
             documents,
-            row_height: px(row_height),
-            width: (review.scroll.width() - SCROLLBAR).max(0.),
-            strip: STRIP,
+            row_height: gpui::px(row_height),
+            width: (review.scroll.width() - scaled(SCROLLBAR)).max(0.),
+            strip: scaled(STRIP),
             tried: 0.,
             moved: 0.,
         };
@@ -387,16 +390,16 @@ impl Workbench {
             .values()
             .any(|file| !file.stands_for.is_empty())
         {
-            drawn.strip += REPEATS;
+            drawn.strip += scaled(REPEATS);
         }
         if (review.files.values()).any(|file| file.tried.iter().any(Option::is_some)) {
-            drawn.tried = TRIED;
-            drawn.strip += TRIED;
+            drawn.tried = scaled(TRIED);
+            drawn.strip += drawn.tried;
         }
         if (review.files.values()).any(|file| file.moved_now != MovedCode::default()) {
             drawn.moved = match review.sides() {
-                Sides::Split => 2. * MOVED,
-                Sides::Unified => MOVED,
+                Sides::Split => scaled(2. * MOVED),
+                Sides::Unified => scaled(MOVED),
             };
             drawn.strip += drawn.moved;
         }
@@ -907,10 +910,10 @@ impl Workbench {
                 let header = self
                     .review_header(drawn, index, &state, active, cx)
                     .absolute()
-                    .top(px(header as f32))
+                    .top(gpui::px(header as f32))
                     .left_0()
-                    .w(px(drawn.width))
-                    .h(px(HEADER as f32));
+                    .w(gpui::px(drawn.width))
+                    .h(gpui::px(header_height() as f32));
                 children.push(header.into_any_element());
             }
             review.files.insert(file.id.clone(), state);
@@ -1017,10 +1020,11 @@ impl Workbench {
         };
         let body = div()
             .absolute()
-            .top(px(top))
+            .top(gpui::px(top))
             .left_0()
-            .w(px(drawn.width))
-            .h(px(height))
+            .w(gpui::px(drawn.width))
+            .h(gpui::px(height))
+            .bg(source_surface())
             .overflow_hidden();
         if state.panes == Panes::Message {
             let text = (file.problem.clone()).unwrap_or_else(|| "The file is gone".to_owned());
@@ -1058,13 +1062,14 @@ impl Workbench {
             );
             let down = above + skipped(&old_look.side);
             old.dressing.wear(old_look, cx);
-            old.dressing.place(state.sideways, down, px(height), cx);
+            old.dressing
+                .place(state.sideways, down, gpui::px(height), cx);
             let input = old.input.clone();
             children.push(
                 div()
                     .absolute()
-                    .left(px(left.start))
-                    .w(px(left.end - left.start))
+                    .left(gpui::px(left.start))
+                    .w(gpui::px(left.end - left.start))
                     .h_full()
                     .child(old.dressing.keep())
                     .child(
@@ -1074,7 +1079,7 @@ impl Workbench {
                             .when(!style.font_family.is_empty(), |editor| {
                                 editor.font_family(style.font_family.clone())
                             })
-                            .text_size(px(style.font_size as f32))
+                            .text_size(text_size(style.font_size))
                             .context_menu(|empty, _, _| empty)
                             .readonly(true)
                             .appearance(false)
@@ -1105,7 +1110,7 @@ impl Workbench {
                     .unwrap_or_else(|| Dressing::new(&editor.input, window, cx));
                 dressing.wear(new_look, cx);
                 if slice.is_some() {
-                    dressing.place(sideways, down, px(height), cx);
+                    dressing.place(sideways, down, gpui::px(height), cx);
                 } else {
                     dressing.park();
                 }
@@ -1117,8 +1122,8 @@ impl Workbench {
             children.push(
                 div()
                     .absolute()
-                    .left(px(right.start))
-                    .w(px(right.end - right.start))
+                    .left(gpui::px(right.start))
+                    .w(gpui::px(right.end - right.start))
                     .h_full()
                     .children(kept)
                     .child(area)
@@ -1236,11 +1241,22 @@ impl Colors {
     /// The colours of the theme. Lines that moved have others, as Git shows them,
     /// too.
     fn of(cx: &App) -> Self {
-        let is_dark = cx.theme().mode == ThemeMode::Dark;
-        let (removed, added, word) = if is_dark {
-            (0xf85149, 0x2ea043, 0.42)
+        let theme = cx.theme();
+        let is_dark = theme.mode.is_dark();
+        let word = if is_dark { 0.42 } else { 0.36 };
+        let [removed, added, went, came] = if is_own_theme(theme) {
+            let (removed, added) = if is_dark {
+                (0xf85149, 0x2ea043)
+            } else {
+                (0xff6b62, 0x2da44e)
+            };
+            [removed, added, 0xa371f7, 0x2f9fd0].map(|color| gpui::Hsla::from(gpui::rgb(color)))
         } else {
-            (0xff6b62, 0x2da44e, 0.36)
+            // Those of some themes are nearly grey, and their red looks like green.
+            [theme.red, theme.green, theme.magenta, theme.cyan].map(|color| gpui::Hsla {
+                s: color.s.max(LIVELY),
+                ..color
+            })
         };
         let [ours, theirs] = [Tone::Info, Tone::Warning].map(|tone| signal(tone, cx));
         let side = |color: gpui::Hsla, moved: gpui::Hsla| SideColors {
@@ -1249,10 +1265,9 @@ impl Colors {
             moved: moved.opacity(0.16),
             marker: color.opacity(0.28),
         };
-        let color = |color| gpui::Hsla::from(gpui::rgb(color));
         Self {
-            removed: side(color(removed), color(0xa371f7)),
-            added: side(color(added), color(0x2f9fd0)),
+            removed: side(removed, went),
+            added: side(added, came),
             conflict: [side(ours, ours), side(theirs, theirs)],
             blank: gpui::Hsla::from(text_muted()).opacity(0.10),
         }

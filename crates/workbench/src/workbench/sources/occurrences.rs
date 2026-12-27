@@ -15,8 +15,8 @@ const DESCRIBED: usize = 32;
 pub(super) struct Occurrences {
     places: RangeDecorationCollection,
     along_bar: OverviewRulerDecorationCollection,
-    /// What is marked, and the theme that it is coloured for.
-    shown: Option<(Rc<[Occurrence]>, ThemeMode)>,
+    /// What is marked, and the change of the theme after which it was coloured.
+    shown: Option<(Rc<[Occurrence]>, u32)>,
 }
 
 impl Occurrences {
@@ -35,9 +35,9 @@ impl Occurrences {
 
     /// Marks `places` of the text that the editor has now.
     pub(super) fn show(&mut self, places: Option<Rc<[Occurrence]>>, cx: &mut App) {
-        let mode = cx.theme().mode;
+        let theme = theme_changes();
         let is_same = match (&self.shown, &places) {
-            (Some((shown, theme)), Some(places)) => Rc::ptr_eq(shown, places) && *theme == mode,
+            (Some((shown, change)), Some(places)) => Rc::ptr_eq(shown, places) && *change == theme,
             (shown, places) => shown.is_none() && places.is_none(),
         };
         if is_same {
@@ -58,7 +58,7 @@ impl Occurrences {
         });
         self.places.set(fills.collect(), cx);
         self.along_bar.set(along_bar.collect(), cx);
-        self.shown = places.map(|places| (places, mode));
+        self.shown = places.map(|places| (places, theme));
     }
 
     /// The first marked places as lines and columns, for example

@@ -12,6 +12,7 @@
 //! Bundled Rust modules do not depend on this crate: they describe content
 //! with the platform's view models.
 
+mod appearance;
 pub mod automation;
 mod keymap;
 mod palette_choices;
@@ -22,7 +23,8 @@ mod theme;
 pub mod toolbar;
 mod workbench;
 
-pub use theme::{CHROME_HEIGHT, THEME_SETTING, ThemeChoice};
+pub use appearance::{SCALE_SETTING, THEME_SETTING, ThemeChoice};
+pub use theme::{CHROME_HEIGHT, px};
 pub use workbench::{KEY_CONTEXT, RunCommand, Workbench, init, open_workbench};
 
 /// Native plugin view registration and rendering.

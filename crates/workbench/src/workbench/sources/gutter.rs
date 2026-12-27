@@ -19,12 +19,12 @@ use retrowork_platform::{
 use crate::workbench::menus::MenuOrigin;
 use std::cell::RefCell;
 
-const BAR_WIDTH: Pixels = px(3.);
+const BAR_WIDTH: Pixels = gpui::px(3.);
 /// Room between a bar and the margin of the text.
-const BAR_GAP: Pixels = px(4.);
+const BAR_GAP: Pixels = gpui::px(4.);
 /// Room between the line numbers and the text: the bars with their gap, and
 /// the margin of the text.
-const BESIDE_NUMBERS: Pixels = px(3. + 4. + 6.);
+const BESIDE_NUMBERS: Pixels = gpui::px(3. + 4. + 6.);
 /// Side of a disc or an arrow.
 const SIGN: f32 = 11.;
 /// Width of the editor's column for signs, as a part of the line height.
@@ -85,7 +85,8 @@ pub(super) struct SourceGutter {
     lines: LineDecorationCollection,
     marks: Rc<[PlacedGutterMark]>,
     revision: u64,
-    dark: bool,
+    /// The change of the theme after which they were coloured.
+    theme: u32,
     actions: Rc<[MarkAction]>,
 }
 
@@ -108,7 +109,7 @@ impl SourceGutter {
                 bands,
                 marks: Rc::from([]),
                 revision: 0,
-                dark: false,
+                theme: theme_changes(),
                 actions: Rc::from([]),
             }
         })
@@ -122,9 +123,9 @@ impl SourceGutter {
         input: &Entity<EditorState>,
         cx: &mut App,
     ) {
-        let dark = cx.theme().mode.is_dark();
+        let theme = theme_changes();
         if Rc::ptr_eq(&self.marks, &marks)
-            && (self.revision, self.dark) == (revision, dark)
+            && (self.revision, self.theme) == (revision, theme)
             && self.actions.as_ref() == actions
         {
             return;
@@ -169,7 +170,7 @@ impl SourceGutter {
         *self.bands.0.borrow_mut() = bands;
         self.marks = marks;
         self.revision = revision;
-        self.dark = dark;
+        self.theme = theme;
         self.actions = actions.into();
     }
 
@@ -307,7 +308,7 @@ impl SourceGutter {
                     let is_bar = |shape| matches!(shape, GutterShape::Bar | GutterShape::Gap);
                     if let Some(mark) = strongest(row_marks, is_bar) {
                         let bar = Bounds::from_corners(
-                            gpui::point(numbers.right() - px(2.), row.top()),
+                            gpui::point(numbers.right() - gpui::px(2.), row.top()),
                             gpui::point(numbers.right() + BAR_WIDTH + BAR_GAP, column.bottom()),
                         );
                         let color = mark_color(mark.tone, cx).opacity(0.4);
@@ -448,7 +449,8 @@ fn paint_sign(
         window.paint_quad(disc.corner_radii(px(SIGN / 2.)));
         for y in [-1.5, 1.5] {
             if shape == GutterShape::RuledDisc {
-                let rule = Bounds::centered_at(center + point(px(0.), px(y)), size(px(5.), px(1.)));
+                let rule =
+                    Bounds::centered_at(center + point(px(0.), px(y)), size(px(5.), gpui::px(1.)));
                 window.paint_quad(gpui::fill(rule, ink));
             }
         }

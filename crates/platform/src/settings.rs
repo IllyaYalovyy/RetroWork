@@ -65,6 +65,12 @@ use crate::{
 /// Where a project keeps its settings, relative to the project folder.
 pub const PROJECT_SETTINGS_FILE: &str = ".retrowork/settings.toml";
 
+/// The name that stands for every file of a folder among the watched ones.
+const ANY_FILE: &str = "*";
+
+/// The most values that a new file names for a setting that allows others, too.
+const MAX_EXAMPLES: usize = 5;
+
 /// Largest settings file that is read, in bytes. A larger file is rejected.
 pub const MAX_SETTINGS_BYTES: u64 = 1024 * 1024;
 
@@ -96,10 +102,14 @@ pub struct SettingDefinition<T> {
     default: T,
     description: String,
     options: Vec<(T, &'static str)>,
+    offers: Option<Offers<T>>,
     restart_required: bool,
     user_only: bool,
     check: Option<Check<T>>,
 }
+
+/// Lists values to choose from, each with its name.
+type Offers<T> = Box<dyn Fn() -> Vec<(T, String)>>;
 
 /// Refuses a typed value with the reason.
 type Check<T> = Box<dyn Fn(&T) -> Result<(), String>>;
@@ -113,6 +123,7 @@ impl<T> SettingDefinition<T> {
             default,
             description: description.to_owned(),
             options: Vec::new(),
+            offers: None,
             restart_required: false,
             user_only: false,
             check: None,
@@ -123,6 +134,14 @@ impl<T> SettingDefinition<T> {
     /// Any other value is refused.
     pub fn one_of(mut self, options: impl IntoIterator<Item = (T, &'static str)>) -> Self {
         self.options = options.into_iter().collect();
+        self
+    }
+
+    /// Lets the user choose among the values that `list` returns whenever the
+    /// setting is shown, each with a name for people. Other values are allowed,
+    /// too.
+    pub fn offers(mut self, list: impl Fn() -> Vec<(T, String)> + 'static) -> Self {
+        self.offers = Some(Box::new(list));
         self
     }
 
@@ -222,6 +241,7 @@ impl fmt::Display for SettingProblem {
 }
 
 type Validate = Rc<dyn Fn(&toml::Value) -> Result<(), String>>;
+type Options = Rc<dyn Fn() -> Vec<(toml::Value, String)>>;
 
 /// What the platform keeps of a registered setting.
 struct Definition {
@@ -229,7 +249,9 @@ struct Definition {
     /// Counts the registrations.
     place: usize,
     description: String,
-    options: Vec<(toml::Value, String)>,
+    options: Options,
+    /// Whether values that are no option are allowed, too.
+    is_open: bool,
     default: toml::Value,
     restart_required: bool,
     user_only: bool,
@@ -409,6 +431,7 @@ impl Settings {
             default,
             description,
             options,
+            offers,
             restart_required,
             user_only,
             check,
@@ -428,14 +451,22 @@ impl Settings {
         let options = (options.iter())
             .map(|(value, name)| Ok((in_toml("an option", value)?, (*name).to_owned())))
             .collect::<Result<Vec<_>, String>>()?;
-        let offered = options.clone();
+        let allowed = options.clone();
+        let is_open = offers.is_some();
+        let options: Options = match offers {
+            Some(offers) => Rc::new(move || {
+                let written = |(value, name)| Some((toml::Value::try_from(value).ok()?, name));
+                offers().into_iter().filter_map(written).collect()
+            }),
+            None => Rc::new(move || options.clone()),
+        };
         let validate: Validate = Rc::new(move |value: &toml::Value| {
             let typed: T = value
                 .clone()
                 .try_into()
                 .map_err(|error: toml::de::Error| error.message().to_owned())?;
-            if !offered.is_empty() && offered.iter().all(|(option, _)| option != value) {
-                return Err(format!("must be one of {}", listed(&offered)));
+            if !allowed.is_empty() && allowed.iter().all(|(option, _)| option != value) {
+                return Err(format!("must be one of {}", listed(&allowed)));
             }
             check.as_ref().map_or(Ok(()), |check| check(&typed))
         });
@@ -446,6 +477,7 @@ impl Settings {
             place: 0,
             description,
             options,
+            is_open,
             default: default_value,
             restart_required,
             // Values are fixed at start-up, before a project file is read.
@@ -536,6 +568,14 @@ impl Settings {
         Some(file)
     }
 
+    /// Watches the files of a folder beside the user settings file, like
+    /// [`Self::watch_user_file`]. The folder may be missing at first.
+    pub fn watch_user_folder(&self, name: &str) -> Option<PathBuf> {
+        let folder = self.file(SettingSource::User)?.with_file_name(name);
+        self.user_files.borrow_mut().push(folder.join(ANY_FILE));
+        Some(folder)
+    }
+
     /// Changes after each watched-file notification is delivered. Callers
     /// should compare the contents of their own file before applying changes.
     pub fn file_watch_revision(&self) -> u64 {
@@ -569,7 +609,7 @@ impl Settings {
                     key: key.clone(),
                     owner: definition.owner.clone(),
                     description: definition.description.clone(),
-                    options: definition.options.clone(),
+                    options: (definition.options)(),
                     default: definition.default.clone(),
                     value,
                     source,
@@ -706,8 +746,15 @@ impl Settings {
             for line in definition.description.lines() {
                 text.push_str(&format!("# {line}\n"));
             }
-            if !definition.options.is_empty() {
-                text.push_str(&format!("# One of {}.\n", listed(&definition.options)));
+            let mut options = (definition.options)();
+            if !options.is_empty() {
+                let which = if definition.is_open {
+                    options.truncate(MAX_EXAMPLES);
+                    "For example"
+                } else {
+                    "One of"
+                };
+                text.push_str(&format!("# {which} {}.\n", listed(&options)));
             }
             if definition.restart_required {
                 text.push_str("# Takes effect after a restart.\n");
@@ -1178,7 +1225,10 @@ fn can_change(kind: &EventKind) -> bool {
 
 /// Whether `event` names a settings file or a folder above one.
 fn touches(event: &notify::Event, files: &[PathBuf]) -> bool {
-    (event.paths.iter()).any(|path| files.iter().any(|file| file.starts_with(path)))
+    let is_meant = |path: &PathBuf, file: &PathBuf| {
+        file.starts_with(path) || (file.ends_with(ANY_FILE) && file.parent() == path.parent())
+    };
+    (event.paths.iter()).any(|path| files.iter().any(|file| is_meant(path, file)))
 }
 
 #[cfg(test)]

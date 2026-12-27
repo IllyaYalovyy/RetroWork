@@ -387,8 +387,8 @@ impl Workbench {
         let node = frame.nodes.iter().find(|node| node.id == id)?;
         let visible = node.visible?;
         Some(gpui::point(
-            px(visible.x + 16.),
-            px(visible.y + visible.height),
+            gpui::px(visible.x) + px(16.),
+            gpui::px(visible.y + visible.height),
         ))
     }
 
@@ -472,7 +472,7 @@ impl Workbench {
         let left = (self.frame.borrow().nodes.iter())
             .find(|node| node.id == control)
             .map_or(0., |node| node.bounds.x);
-        self.open_menu(source, gpui::point(px(left), y), window, cx);
+        self.open_menu(source, gpui::point(gpui::px(left), y), window, cx);
     }
 
     /// Shows the items of `context` with their commands' availability at
@@ -932,7 +932,7 @@ impl Workbench {
                     let frame = frame.borrow();
                     let drawn = frame.nodes.iter().rev().find(|node| node.id == row.id)?;
                     let middle = drawn.bounds.y + drawn.bounds.height / 2.;
-                    Some(px(middle) - below_first(at))
+                    Some(gpui::px(middle) - below_first(at))
                 });
                 let first = known.unwrap_or(menu.top() + px(MENU_PADDING + ROW_HEIGHT / 2.));
                 for (at, (_, row)) in rows.iter().enumerate() {
@@ -991,7 +991,7 @@ impl Workbench {
             .find(|(_, shown)| self.alt_held && letter == Some(shown.to_ascii_lowercase()))
             .map(|(at, shown)| {
                 let underline = UnderlineStyle {
-                    thickness: px(1.),
+                    thickness: gpui::px(1.),
                     ..UnderlineStyle::default()
                 };
                 let style = HighlightStyle {

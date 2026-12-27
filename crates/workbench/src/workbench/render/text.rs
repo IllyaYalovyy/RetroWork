@@ -10,7 +10,7 @@ use crate::workbench::find::{SearchBar, Searched};
 use gpui::{
     AvailableSpace, CursorStyle, HighlightStyle, Hsla, UnderlineStyle,
     component::{
-        Sizable as _, ThemeMode,
+        Sizable as _,
         input::{
             Editor, EditorState, Enter, RopeExt as _, TextDecoration, TextDecorationCollection,
         },
@@ -32,7 +32,7 @@ const LINES_AROUND: usize = 100;
 const ROWS_BELOW: usize = 1;
 
 /// A scroll position after the end of every text.
-const AFTER_END: Pixels = px(-1e9);
+const AFTER_END: Pixels = gpui::px(-1e9);
 
 /// The most text that the undo history of an editor may keep, though nobody
 /// can undo here.
@@ -57,7 +57,7 @@ pub(in crate::workbench) struct ShownText {
     selection: Range<usize>,
     colors: TextDecorationCollection,
     /// The rows that have their colours, and the theme these are for.
-    colored: Option<(Range<usize>, ThemeMode)>,
+    colored: Option<(Range<usize>, u32)>,
     /// The places that these rows name.
     places: Rc<[Place]>,
     /// Where the files are that the text names.
@@ -143,7 +143,7 @@ impl ShownText {
         let height = f64::from(f32::from(state.input_bounds().size.height));
         let below = state.content_height_f64() + state.scroll_y_f64() - height;
         let end = state.text().len();
-        below < f64::from((ROWS_BELOW as f32 + 0.5) * ROW_HEIGHT)
+        below < f64::from(scaled((ROWS_BELOW as f32 + 0.5) * ROW_HEIGHT))
             && (state.selected_range() == (end..end) || !self.has_keyboard(window, cx))
     }
 
@@ -294,10 +294,13 @@ impl ShownText {
     /// Gives `rows` and the ones around them their colours, unless they have
     /// them. Also finds the places that these name.
     fn color(&mut self, model: &TextModel, rows: Range<usize>, is_new: bool, cx: &mut App) {
-        let mode = cx.theme().mode;
-        let has_colors = (self.colored.as_ref()).is_some_and(|(colored, theme)| {
-            *theme == mode && colored.start <= rows.start && rows.end <= colored.end
-        });
+        let theme = theme_changes();
+        if (self.colored.as_ref()).is_some_and(|(_, change)| *change != theme) {
+            self.colored = None;
+            self.bar.mark(&self.input, cx);
+        }
+        let has_colors = (self.colored.as_ref())
+            .is_some_and(|(colored, _)| colored.start <= rows.start && rows.end <= colored.end);
         if has_colors && !is_new {
             return;
         }
@@ -314,7 +317,7 @@ impl ShownText {
         }
         let underline = HighlightStyle {
             underline: Some(UnderlineStyle {
-                thickness: px(1.),
+                thickness: gpui::px(1.),
                 color: Some(theme::text_muted().into()),
                 wavy: false,
             }),
@@ -326,7 +329,7 @@ impl ShownText {
         );
         self.colors.set(colors, cx);
         self.places = places.into();
-        self.colored = Some((rows, mode));
+        self.colored = Some((rows, theme));
     }
 
     /// The places that `text` names, which is the line `row` and starts at the

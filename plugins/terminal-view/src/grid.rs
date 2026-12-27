@@ -7,13 +7,14 @@ use gpui::{
     FontStyle, FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Pixels,
     Point, ShapedLine, Size, Stateful, StatefulInteractiveElement as _, StrikethroughStyle,
     Styled as _, TextAlign, TextRun, UnderlineStyle, Window, canvas, component::ActiveTheme as _,
-    div, fill, outline, point, px, size,
+    div, fill, outline, point, size,
 };
 use retrowork_terminal::{
     Color, Cursor, CursorShape, Flags, Look, NamedColor, Part, Picture, Screen, Target, TermMode,
     WindowSize,
 };
 use retrowork_workbench::{
+    px,
     semantics::{Control, Role},
     views::Observer,
 };
@@ -21,7 +22,7 @@ use retrowork_workbench::{
 use crate::{colors::Colors, pointer::Pointer};
 
 /// The size of the characters, like those in the output of builds.
-const TEXT: Pixels = px(12.5);
+const TEXT: f32 = 12.5;
 
 /// The most characters of the screen that automation sees.
 const MOST_TEXT: usize = 8_000;
@@ -64,7 +65,7 @@ impl Letters {
         };
         let letter = window
             .text_system()
-            .shape_line("0".into(), TEXT, &[run], None);
+            .shape_line("0".into(), px(TEXT), &[run], None);
         // The lines that programs draw with characters join only when rows are as
         // high as the font.
         let height = (letter.ascent + letter.descent).ceil();
@@ -121,19 +122,19 @@ impl Letters {
             color,
             background_color: None,
             underline: is_underlined.then(|| UnderlineStyle {
-                thickness: px(1.),
+                thickness: gpui::px(1.),
                 color: Some(color),
                 wavy: has(Flags::UNDERCURL),
             }),
             strikethrough: has(Flags::STRIKEOUT).then(|| StrikethroughStyle {
-                thickness: px(1.),
+                thickness: gpui::px(1.),
                 color: Some(color),
             }),
         };
         // A wide character has a part of its own.
         let is_wide = text.chars().count() < width;
         let cell = (!is_wide).then_some(self.cell.width);
-        (window.text_system()).shape_line(text.to_owned().into(), TEXT, &[run], cell)
+        (window.text_system()).shape_line(text.to_owned().into(), px(TEXT), &[run], cell)
     }
 }
 

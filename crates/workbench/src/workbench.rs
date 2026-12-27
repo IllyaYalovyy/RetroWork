@@ -40,14 +40,14 @@ use gpui::{
     ScrollHandle, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
     Subscription, Task, UniformListScrollHandle, WeakEntity, Window, WindowOptions, canvas,
     component::{
-        Icon, Sizable as _, ThemeMode, WindowExt as _,
+        Icon, Sizable as _, WindowExt as _,
         button::{Button, ButtonVariants as _},
         input::{Input, InputEvent, InputState},
         tooltip::Tooltip,
     },
     div,
     prelude::FluentBuilder as _,
-    px, uniform_list,
+    uniform_list,
 };
 use retrowork_platform::{
     CommandId, DesktopRequest, FocusTarget, Followed, InputModel, KeyChord, MenuId, Platform,
@@ -59,10 +59,11 @@ use retrowork_platform::{
 use serde_json::Value;
 
 use crate::{
+    appearance::{Appearance, Look},
     keymap::{Keymap, Scope},
     palette_choices::PaletteChoices,
     semantics::{Probe, Role, SharedFrame, UiSnapshot},
-    theme::{self, ThemeChoice, *},
+    theme::{self, *},
 };
 
 /// The longest a quit waits for a save of the session that is still running,
@@ -90,7 +91,7 @@ pub struct RunCommand {
 /// Initialises GPUI Kit and the workbench theme. Call once per application.
 pub fn init(cx: &mut App) {
     gpui::init(cx);
-    ThemeChoice::Light.apply(None, cx);
+    Look::default().apply(None, cx);
     menus::bind_keys(cx);
     render::bind_table_keys(cx);
 }
@@ -259,12 +260,13 @@ pub struct Workbench {
     /// Whether what the last input in a tree shows leaves the keyboard there.
     tree_keeps_keyboard: bool,
     edit_preview: Option<edit_preview::EditPreview>,
-    /// The theme setting, once the workbench module has registered it.
-    theme_setting: Option<Rc<Setting<ThemeChoice>>>,
+    /// How the user wants the window to look, once the workbench module has
+    /// registered that.
+    appearance: Option<Rc<Appearance>>,
     /// The setting for the columns of a review, likewise.
     side_by_side: Option<Rc<Setting<review::sides::SideBySide>>>,
-    /// The theme choice the component library was last set to.
-    applied_theme: Option<ThemeChoice>,
+    /// The look the component library was last set to.
+    look: Option<Look>,
     /// The sizes of the shown docks the panels were last built for.
     seen_docks: render::ShownDocks,
     /// The docks beside a divider the user let go of, with their sizes before.
@@ -401,9 +403,9 @@ impl Workbench {
         let appearance = window.observe_window_appearance(move |window, cx| {
             let _ = workbench.update(cx, |this, cx| {
                 // The desktop matters only to a workbench that follows it.
-                if this.applied_theme == Some(ThemeChoice::System) {
-                    this.applied_theme = None;
-                    this.apply_theme(Some(window), cx);
+                if this.look.as_ref().is_some_and(Look::follows_desktop) {
+                    this.look = None;
+                    this.apply_look(Some(window), cx);
                 }
             });
         });
@@ -426,7 +428,7 @@ impl Workbench {
 
         let focus = cx.focus_handle();
         focus.focus(window, cx);
-        let workbench_theme_setting = platform.services().get::<Setting<ThemeChoice>>();
+        let appearance = platform.services().get::<Appearance>();
         let side_by_side = platform.services().get::<Setting<_>>();
         let mut workbench = Self {
             seen_docks: render::ShownDocks::default(),
@@ -490,13 +492,13 @@ impl Workbench {
             native_focus: HashMap::new(),
             tree_keeps_keyboard: false,
             edit_preview: None,
-            theme_setting: workbench_theme_setting,
+            appearance,
             side_by_side,
-            applied_theme: None,
+            look: None,
             dock_height: None,
             dock_epoch: 0,
         };
-        workbench.apply_theme(Some(window), cx);
+        workbench.apply_look(Some(window), cx);
         workbench.sync_filter_input(window, cx);
         // Offers recovered changes once the window can show a dialog.
         cx.defer_in(window, |this, window, cx| this.after_change(window, cx));
@@ -797,19 +799,19 @@ impl Workbench {
         (self.platform.shell_mut().trace_mut()).record("workbench.quit", outcome);
     }
 
-    /// Sets the component library's theme from the theme setting, when the
-    /// setting changed since the theme was last set. The library repaints
-    /// every window.
-    fn apply_theme(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
-        let choice = self
-            .theme_setting
-            .as_ref()
-            .map_or_else(ThemeChoice::default, |setting| setting.get());
-        if self.applied_theme == Some(choice) {
+    /// Sets the component library's theme to the look the user chose, when that
+    /// changed since it was last set. The library repaints every window.
+    fn apply_look(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        let look = (self.appearance.as_ref()).map_or_else(Look::default, |appearance| {
+            appearance.look(&self.platform, self.look.as_ref())
+        });
+        if self.look.as_ref() == Some(&look) {
             return;
         }
-        self.applied_theme = Some(choice);
-        choice.apply(window, cx);
+        look.apply(window, cx);
+        // The panels of the docks have the sizes of the scale before.
+        self.dock_epoch += 1;
+        self.look = Some(look);
     }
 
     /// Puts the document in front and its project into the title of the window.
@@ -835,7 +837,7 @@ impl Workbench {
     /// Applies what the platform asked of the front end after any change.
     pub(crate) fn after_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.name_window(window);
-        self.apply_theme(Some(window), cx);
+        self.apply_look(Some(window), cx);
         self.keymap.reload(&self.platform, cx);
         // The keyboard goes to a document that comes to the front, and to a field of
         // that only then.

@@ -84,7 +84,9 @@ fn sample() -> (TestModule, Rc<RefCell<Handles>>) {
                 .restart_required(),
         )?;
         cx.setting(
-            SettingDefinition::new("tools.editor", "vi".to_owned(), "Editor to start.").user_only(),
+            SettingDefinition::new("tools.editor", "vi".to_owned(), "Editor to start.")
+                .offers(|| vec![("ed".to_owned(), "The Standard".to_owned())])
+                .user_only(),
         )?;
         *kept.borrow_mut() = Handles {
             limit: Some(limit),
@@ -207,6 +209,12 @@ fn defaults_apply_without_files_and_are_documented() {
     assert!(program.restart_required && program.user_only);
     let editor = fixture.entry("tools.editor");
     assert!(!editor.restart_required && editor.user_only);
+    assert_eq!(editor.options, [("ed".into(), "The Standard".to_owned())]);
+    let another = fixture
+        .platform
+        .settings()
+        .check("tools.editor", &"nano".into());
+    assert_eq!(another, Ok(()));
     assert!(fixture.platform.settings().problems().is_empty());
     assert_eq!(
         fixture.platform.settings().file(SettingSource::User),
@@ -474,7 +482,7 @@ fn create_file_writes_a_documented_template_once() {
     for part in [
         "# [sample]\n# Most results shown.\n# limit = 200\n",
         "# How hard to look.\n# One of \"fast\", \"thorough\".\n# mode = \"fast\"\n",
-        "# [tools]\n# Program to start.\n# Takes effect after a restart.\n# program = \"tool\"\n# Editor to start.\n# editor = \"vi\"\n",
+        "# [tools]\n# Program to start.\n# Takes effect after a restart.\n# program = \"tool\"\n# Editor to start.\n# For example \"ed\".\n# editor = \"vi\"\n",
         "# Do not put passwords, tokens or other secrets here.",
     ] {
         assert!(text.contains(part), "{part:?} in\n{text}");
@@ -861,7 +869,7 @@ fn watch_keymap() -> TestModule {
 }
 
 /// Drains earlier notifications so only a new change can advance the watcher.
-fn wait_for_keymap_change(platform: &mut Platform, change: impl FnOnce()) {
+fn wait_for_change(platform: &mut Platform, change: impl FnOnce()) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while platform.wait(Duration::from_millis(300)) {
         platform.pump();
@@ -875,7 +883,7 @@ fn wait_for_keymap_change(platform: &mut Platform, change: impl FnOnce()) {
     change();
     let deadline = Instant::now() + Duration::from_secs(10);
     while settings.file_watch_revision() == revision {
-        assert!(Instant::now() < deadline, "keymap change did not arrive");
+        assert!(Instant::now() < deadline, "the change did not arrive");
         platform.wait(Duration::from_millis(50));
         platform.pump();
     }
@@ -908,25 +916,45 @@ fn watched_user_file_follows_replaced_links_and_recreated_targets() {
         .module(watch_keymap())
         .build();
 
-    wait_for_keymap_change(&mut platform, || {
+    wait_for_change(&mut platform, || {
         let save = dotfiles.join("saving");
         fs::write(&save, "# updated").unwrap();
         fs::rename(&save, &first).unwrap();
     });
     assert_eq!(fs::read_to_string(&keymap).unwrap(), "# updated");
 
-    wait_for_keymap_change(&mut platform, || replace_link(&keymap, &second));
+    wait_for_change(&mut platform, || replace_link(&keymap, &second));
     assert_eq!(fs::read_to_string(&keymap).unwrap(), "# second");
-    wait_for_keymap_change(&mut platform, || {
+    wait_for_change(&mut platform, || {
         fs::write(&second, "# second edited").unwrap()
     });
     assert_eq!(fs::read_to_string(&keymap).unwrap(), "# second edited");
 
-    wait_for_keymap_change(&mut platform, || {
+    wait_for_change(&mut platform, || {
         replace_link(&keymap, "../other/next.toml")
     });
-    wait_for_keymap_change(&mut platform, || fs::write(&next, "# reappeared").unwrap());
+    wait_for_change(&mut platform, || fs::write(&next, "# reappeared").unwrap());
     assert_eq!(fs::read_to_string(&keymap).unwrap(), "# reappeared");
+}
+
+#[test]
+fn a_watched_user_folder_tells_of_each_file_in_it() {
+    let folder = tempfile::tempdir().unwrap();
+    let watch = module("watch-themes", |cx| {
+        cx.require_service::<retrowork_platform::Settings>()?
+            .watch_user_folder("themes")
+            .expect("configured user directory");
+        Ok(())
+    });
+    let mut platform = Platform::builder()
+        .user_settings(folder.path().join("settings.toml"))
+        .module(watch)
+        .build();
+    let themes = folder.path().join("themes");
+    wait_for_change(&mut platform, || fs::create_dir(&themes).unwrap());
+    let file = themes.join("evening.json");
+    wait_for_change(&mut platform, || fs::write(&file, "{}").unwrap());
+    wait_for_change(&mut platform, || fs::remove_file(&file).unwrap());
 }
 
 #[test]
@@ -949,10 +977,10 @@ fn watched_user_file_follows_a_switched_profile_directory() {
         .module(watch_keymap())
         .build();
 
-    wait_for_keymap_change(&mut platform, || replace_link(&current, "b"));
+    wait_for_change(&mut platform, || replace_link(&current, "b"));
     assert!(first.is_dir());
     assert_eq!(fs::read_to_string(&keymap).unwrap(), "# profile B");
-    wait_for_keymap_change(&mut platform, || {
+    wait_for_change(&mut platform, || {
         fs::write(&next, "# profile B edited").unwrap()
     });
     assert_eq!(fs::read_to_string(&keymap).unwrap(), "# profile B edited");

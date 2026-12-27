@@ -137,7 +137,8 @@ pub(super) fn stacked_row(
 }
 
 impl Workbench {
-    /// Fills the space it is given with what `draw` makes for its width.
+    /// Fills the space it is given with what `draw` makes for its width, given as
+    /// it would be at a scale of 100%.
     pub(super) fn fill_width(
         &self,
         cx: &Context<Self>,
@@ -146,7 +147,7 @@ impl Workbench {
         let owner = cx.weak_entity();
         canvas(
             move |bounds, window, cx| {
-                let width = f32::from(bounds.size.width);
+                let width = unscaled(bounds.size.width);
                 let mut content = owner
                     .update(cx, |this, cx| draw(this, width, window, cx))
                     .ok()?;

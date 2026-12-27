@@ -30,7 +30,7 @@ struct DockPanel {
 
 impl DockPanel {
     /// The dock at `location` in a group in which the docks and documents share
-    /// `available` pixels.
+    /// `available` pixels. All sizes are as they would be at a scale of 100%.
     fn new(layout: &DockLayout, location: ViewLocation, available: f32) -> Self {
         let (least, most) = DockLayout::limits(location, available);
         Self {
@@ -76,8 +76,8 @@ impl Workbench {
     ) -> AnyElement {
         let layout = self.platform.shell().layout().clone();
         let viewport = window.viewport_size();
-        let width = f32::from(viewport.width);
-        let height = f32::from(
+        let width = unscaled(viewport.width);
+        let height = unscaled(
             self.dock_height
                 .unwrap_or_else(|| viewport.height - px(CHROME_HEIGHT)),
         );
@@ -509,7 +509,7 @@ impl Workbench {
         let Some(before) = self.resized_docks.remove(&panel.location) else {
             return;
         };
-        let size = f32::from(match panel.location {
+        let size = unscaled(match panel.location {
             ViewLocation::Left | ViewLocation::Right => size.width,
             _ => size.height,
         });

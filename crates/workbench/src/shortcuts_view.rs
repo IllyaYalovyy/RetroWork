@@ -13,7 +13,7 @@ use gpui::{
         kbd::Kbd,
         scroll::ScrollableElement as _,
     },
-    div, px,
+    div,
 };
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, CommandError, CommandId, DocumentFactory,
@@ -26,7 +26,7 @@ use serde_json::Value;
 use crate::{
     keymap::{FILE_NAME, Keymap, ShortcutRow},
     semantics::{Control, Role},
-    theme::{border_light, hover, text, text_muted, tone},
+    theme::{border_light, hover, px, text, text_muted, tone},
     views::{ViewContext, ViewRenderer, ViewRenderers},
 };
 
