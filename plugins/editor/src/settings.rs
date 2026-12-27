@@ -38,6 +38,7 @@ pub(crate) struct EditorSettings {
     pub(crate) soft_wrap: Setting<bool>,
     pub(crate) whitespace: Setting<bool>,
     pub(crate) indent_guides: Setting<bool>,
+    pub(crate) breadcrumbs: Setting<bool>,
     continue_comments: Setting<bool>,
     trimmed: Setting<Trimmed>,
     final_break: Setting<bool>,
@@ -47,7 +48,7 @@ pub(crate) struct EditorSettings {
 impl EditorSettings {
     /// Registers `editor.font-family`, `editor.font-size`, `editor.tab-width`,
     /// `editor.insert-spaces`, `editor.soft-wrap`, `editor.show-whitespace`,
-    /// `editor.indent-guides`, `editor.trim-line-ends`,
+    /// `editor.indent-guides`, `editor.breadcrumbs`, `editor.trim-line-ends`,
     /// `editor.final-line-break` and `editor.auto-save`.
     pub(crate) fn register(cx: &mut ActivationContext<'_>) -> Result<Self, ActivationError> {
         let font = SettingDefinition::new(
@@ -104,6 +105,13 @@ impl EditorSettings {
             true,
             "Draw a line for each level of indentation.",
         );
+        let breadcrumbs = SettingDefinition::new(
+            "editor.breadcrumbs",
+            true,
+            "Say above the text in which project and folder the file is, and in \
+             which code the caret is. A part of that line leads to what is beside \
+             it.",
+        );
         let comments = SettingDefinition::new(
             "editor.continue-comments",
             true,
@@ -149,6 +157,7 @@ impl EditorSettings {
             soft_wrap: cx.setting(wrap)?,
             whitespace: cx.setting(whitespace)?,
             indent_guides: cx.setting(guides)?,
+            breadcrumbs: cx.setting(breadcrumbs)?,
             continue_comments: cx.setting(comments)?,
             trimmed: cx.setting(trimmed)?,
             final_break: cx.setting(final_break)?,
@@ -166,6 +175,7 @@ impl EditorSettings {
                 soft_wrap: self.soft_wrap.get(),
                 whitespace: self.whitespace.get(),
                 indent_guides: self.indent_guides.get(),
+                breadcrumbs: self.breadcrumbs.get(),
                 continue_comments: self.continue_comments.get(),
             },
             line_ends: file.line_ends(LineEnds {

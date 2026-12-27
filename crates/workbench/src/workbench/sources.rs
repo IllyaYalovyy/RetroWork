@@ -12,6 +12,7 @@
 //! with it the parser, its tree and any pending parse.
 
 mod blanks;
+mod crumbs;
 mod definition;
 mod exchange;
 mod gutter;
@@ -101,6 +102,8 @@ pub(super) struct SourceEditor {
     brackets: BracketMatch,
     /// What a tool left to fill in.
     blanks: Entity<blanks::Blanks>,
+    /// The code around the caret.
+    surroundings: crumbs::Surroundings,
     gutter: Option<gutter::SourceGutter>,
     /// The lines that plugins set apart, once there were any.
     tints: Option<tints::Tinted>,
@@ -252,6 +255,7 @@ impl Workbench {
         SourceEditor {
             bar: live.then(|| SearchBar::new(Searched::Document(id), window, cx)),
             blanks: cx.new(|cx| blanks::Blanks::new(&input, cx)),
+            surroundings: Default::default(),
             input,
             place,
             read_only: false,
@@ -760,6 +764,7 @@ impl Workbench {
     ) -> AnyElement {
         let mut source = self.sync_source(&view, &model, window, cx);
         let area = self.source_area(&view, &model, &mut source, None, window, cx);
+        let crumbs = self.render_crumbs(&view, &model, cx);
         let bar = self.source_bar(&view, window, cx);
         let notice = self.source_notice(&view, &model, &source);
         let state = self.source_state(&view, &model, &source, cx);
@@ -771,6 +776,7 @@ impl Workbench {
             .when(source.live, |div| {
                 div.on_action(cx.listener(Self::on_escape(Searched::Document(id))))
             })
+            .children(crumbs)
             .children(bar)
             .child(div().relative().flex_1().min_h_0().child(area).child(state))
             .children(notice)

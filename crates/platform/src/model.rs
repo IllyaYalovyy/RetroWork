@@ -769,6 +769,8 @@ pub struct SourceStyle {
     pub whitespace: bool,
     /// Whether every level of indentation has a line.
     pub indent_guides: bool,
+    /// Whether a line above the text says where the file and the caret are.
+    pub breadcrumbs: bool,
     /// Whether Enter in a comment starts the next line of it.
     pub continue_comments: bool,
 }
@@ -782,6 +784,7 @@ impl Default for SourceStyle {
             soft_wrap: false,
             whitespace: false,
             indent_guides: true,
+            breadcrumbs: true,
             continue_comments: true,
         }
     }

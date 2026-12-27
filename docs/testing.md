@@ -208,6 +208,8 @@ the headless driver advances its clock by the tooltip delay. Ids:
 | `shortcut.save`, `shortcut.cancel`, `shortcut.remove`, `shortcut.default` | buttons of the shortcut dialog |
 | `doc.shortcut-search`, `doc.shortcut.<entry>` | search field and a row of Keyboard Shortcuts; a row's value is the shortcut in each scope |
 | `doc.caret` | caret of the active source, where a right-click on that place aims |
+| `doc.crumbs`, `….<n>` | line above a text, valued with all its parts; a folder in it or the file |
+| `doc.crumbs.code.<n>`, `….<line>` | a piece of code around the caret, and the one at `line` in its list of those beside it |
 | `doc.occurrences` | first 32 places marked for the name at the caret as `line:column`, followed by `writes` where its value changes |
 | `toolbar.<item>` | toolbar button or selector; a button's value says what it would start, a selector's is its choice |
 | `toolbar.<item>.tooltip`, `toolbar.<item>.unavailable` | shown tooltip; why the selected choice cannot run |
@@ -434,7 +436,11 @@ The headless test `back_and_forward_walk_the_history_by_keyboard_and_menu`
 gives the two finder fixture projects readers of 60 lines and jumps between
 them with Find File and Go to Line. It walks back and forward with
 `Alt+Left`, `Alt+Right`, Go > Back and Go > Forward, checking the file, line
-and column each time.
+and column each time. The headless test `the_line_above_a_text_leads_around`
+reads the folders, the file and the functions around the caret in the line
+above a small file, goes to a neighbouring function with its list and to the
+row of a folder in Files, hides the line in the View menu and reads the title
+of the window.
 
 ## Evidence
 

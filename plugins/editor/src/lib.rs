@@ -42,8 +42,8 @@
 //!   Line Down** have only shortcuts;
 //! - the settings `editor.font-family`, `editor.font-size`,
 //!   `editor.tab-width`, `editor.insert-spaces`, `editor.soft-wrap`,
-//!   `editor.show-whitespace`, `editor.indent-guides` and
-//!   `editor.continue-comments`. What they say about a source reaches the front
+//!   `editor.show-whitespace`, `editor.indent-guides`, `editor.breadcrumbs`
+//!   and `editor.continue-comments`. What they say about a source reaches the front
 //!   end in its [`SourceStyle`](retrowork_platform::SourceStyle);
 //! - clean ends of lines in a file that is saved, with `editor.trim-line-ends` and
 //!   `editor.final-line-break`. A `rustfmt.toml` or `.editorconfig` value for the

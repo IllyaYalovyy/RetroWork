@@ -98,6 +98,8 @@
 //! | `shortcut.command`, `shortcut.keys`, `shortcut.message` | shortcut dialog: its command, the field that waits for keys, what they do now |
 //! | `shortcut.save`, `shortcut.cancel`, `shortcut.remove`, `shortcut.default` | buttons of the shortcut dialog |
 //! | `doc.shortcut-search`, `doc.shortcut.<entry>` | search field and row of Keyboard Shortcuts; a row's value is the shortcut in each scope |
+//! | `doc.crumbs`, `.<n>` | line above a text, valued with all its parts; a folder in it or the file |
+//! | `doc.crumbs.code.<n>`, `.<line>` | a piece of code around the caret, and one in its list of those beside it |
 //! | `doc.find.query`, `doc.find.replacement` | search and replacement fields of a source's bar; value is the text |
 //! | `doc.find.case`, `.word`, `.regex` | option toggles of the bar; selected while on |
 //! | `doc.find.previous`, `.next`, `.replace`, `.replace-all`, `.close` | buttons of the bar |

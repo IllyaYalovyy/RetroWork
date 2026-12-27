@@ -34,7 +34,7 @@ use gix_imara_diff::{Algorithm, Diff, InternedInput, sources};
 use ropey::RopeSlice;
 
 pub use conflicts::{Conflict, Merged, Version, combine, compare_merged, conflicts, settle};
-pub use heads::{Head, heads};
+pub use heads::{Head, beside, heads, heads_at};
 pub use moved::{ChangedText, Move, MovedLine, edited_words, moves};
 pub use older::without_older;
 pub use repeated::{Edit, edits};

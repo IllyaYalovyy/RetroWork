@@ -1,4 +1,5 @@
-//! Keeps the active document's row highlighted in the navigation trees.
+//! Keeps the active document's row highlighted in the navigation trees, or that of a
+//! file or folder that the user asks for.
 //!
 //! The highlight is separate from the user's selection: it never changes the
 //! active project, what Build, Run and Test apply to or where Git commits. A
@@ -38,22 +39,37 @@ impl Seen {
 #[derive(Default)]
 pub(crate) struct Follow {
     seen: Seen,
-    /// Whether the user chose a row since the document came to the front.
+    /// The file or folder that the user asked for since the document came to the front.
+    wanted: Option<PathBuf>,
+    /// Whether the user chose a row since then.
     picked: bool,
-    /// The row of the active document, once the tree has one.
+    /// The row of the file, once the tree has one.
     pub(crate) row: Option<String>,
     /// Folders read to reach that row. A failed read is not repeated.
     requested: BTreeSet<(u64, String)>,
 }
 
 impl Follow {
+    /// Highlights `wanted`, or the active document without one.
+    pub(crate) fn new(wanted: Option<PathBuf>, shell: &Shell) -> Self {
+        Self {
+            seen: Seen::now(shell, &[VIEW_TREE, VIEW_FILES]),
+            wanted,
+            ..Self::default()
+        }
+    }
+
     /// Starts over when a document comes to the front or another of `views` is
     /// shown. Returns the view whose highlight follows the active document.
     pub(crate) fn update(&mut self, shell: &Shell, views: &[&'static str]) -> Option<&'static str> {
         let seen = Seen::now(shell, views);
         if self.seen != seen {
+            // The view of what the user asked for comes to the front only now.
+            let is_same_document =
+                self.seen.document == seen.document && self.seen.activations == seen.activations;
             *self = Self {
                 seen,
+                wanted: self.wanted.take().filter(|_| is_same_document),
                 ..Self::default()
             };
         }
@@ -69,12 +85,13 @@ impl Follow {
     fn view(&self) -> Option<&'static str> {
         self.seen
             .view
-            .filter(|_| !self.picked && self.seen.document.is_some())
+            .filter(|_| !self.picked && (self.wanted.is_some() || self.seen.document.is_some()))
     }
 
-    /// The file of the active document.
+    /// What is highlighted: the file or folder that was asked for, or the file of the
+    /// active document.
     pub(crate) fn path(&self) -> Option<&Path> {
-        self.seen.document.as_ref()?.1.as_deref()
+        (self.wanted.as_deref()).or_else(|| self.seen.document.as_ref()?.1.as_deref())
     }
 
     /// The row that the view in front shows as selected, where `selected` is

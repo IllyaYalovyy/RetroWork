@@ -1102,6 +1102,12 @@ pub(super) struct ChoiceRow {
 }
 
 impl ChoiceRow {
+    /// The row in a list that opens with the current choice in view, however long it is.
+    pub(super) fn current_item(self, frame: SharedFrame) -> PopupMenuItem {
+        let selected = self.selected;
+        self.item(frame).checked(selected)
+    }
+
     /// A row that has no shortcut and can always be picked.
     pub(super) fn new(id: String, title: String, selected: bool) -> Self {
         Self {

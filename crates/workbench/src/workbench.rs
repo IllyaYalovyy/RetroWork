@@ -102,8 +102,13 @@ pub fn open_workbench(
     options: WindowOptions,
     cx: &mut App,
 ) -> Task<gpui::Result<(AnyWindowHandle, Entity<Workbench>)>> {
+    let name = (options.titlebar.as_ref()).and_then(|bar| bar.title.clone());
     gpui::open_window(options, cx, |window, cx| {
-        cx.new(|cx| Workbench::new(platform, window, cx))
+        cx.new(|cx| {
+            let mut workbench = Workbench::new(platform, window, cx);
+            workbench.name = name;
+            workbench
+        })
     })
 }
 
@@ -163,6 +168,10 @@ pub struct Workbench {
     chooser: Option<chooser::OpenChooser>,
     shortcut_dialog: Option<shortcut_dialog::ShortcutDialog>,
     focus: FocusHandle,
+    /// The name of the application, which the title of the window ends with.
+    name: Option<SharedString>,
+    /// The title that the window has.
+    title: String,
     active_document: Option<retrowork_platform::DocumentId>,
     /// Protects newly requested focus until layout has registered its control.
     focus_requested_frame: Option<u64>,
@@ -433,6 +442,8 @@ impl Workbench {
             chooser: None,
             shortcut_dialog: None,
             focus,
+            name: None,
+            title: String::new(),
             focus_requested_frame: None,
             path_prompt: None,
             caret_rest: None,
@@ -801,8 +812,29 @@ impl Workbench {
         choice.apply(window, cx);
     }
 
+    /// Puts the document in front and its project into the title of the window.
+    fn name_window(&mut self, window: &mut Window) {
+        let shell = self.platform.shell();
+        let front = shell.front_document();
+        let file = front.and_then(|document| document.backing_file());
+        let front = front.map_or("", |document| &document.title);
+        // The title of a review has the name of the project already.
+        let project = (shell.named_folders().title(file))
+            .filter(|project| file.is_some() || !front.contains(project));
+        let parts = [Some(front), project, self.name.as_deref()];
+        let parts: Vec<_> = (parts.into_iter().flatten())
+            .filter(|part| !part.is_empty())
+            .collect();
+        let title = parts.join(" — ");
+        if self.title != title {
+            window.set_window_title(&title);
+            self.title = title;
+        }
+    }
+
     /// Applies what the platform asked of the front end after any change.
     pub(crate) fn after_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.name_window(window);
         self.apply_theme(Some(window), cx);
         self.keymap.reload(&self.platform, cx);
         // The keyboard goes to a document that comes to the front, and to a field of

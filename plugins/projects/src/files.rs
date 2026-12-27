@@ -19,6 +19,18 @@ const OPEN_FOLDER: &str = "projects.open-containing-folder";
 const COLLAPSE: &str = "projects.collapse-all";
 /// Shows the file in the editor in its tree.
 pub const COMMAND_SELECT_OPENED: &str = "projects.select-opened-file";
+/// Shows the file or folder whose path is the argument in Files.
+pub(super) const COMMAND_SHOW: &str = "projects.show-file";
+
+/// The argument of a command for paths that is about the document in front, not about
+/// the highlighted row.
+const IN_FRONT: &str = "in-front";
+
+/// The file of the document in front.
+fn front_file(shell: &Shell) -> Result<&Path, String> {
+    (shell.front_document().and_then(|open| open.backing_file()))
+        .ok_or_else(|| "Open a file first".into())
+}
 
 /// The file or folder of a row.
 struct Item {
@@ -435,12 +447,26 @@ impl ProjectWorkspace {
         .map_err(CommandError::failed)
     }
 
-    fn copy_path(&self, relative: bool, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
+    /// The path that a command is about, whether it is a folder, and the project it is in.
+    fn path_meant(
+        &self,
+        cx: &CommandContext<'_>,
+    ) -> Result<(PathBuf, bool, Option<PathBuf>), CommandError> {
+        if cx.args.and_then(Value::as_str) == Some(IN_FRONT) {
+            let file = front_file(cx.shell).map_err(CommandError::failed)?;
+            let project = cx.shell.named_folders().around(file);
+            let project = project.map(|(root, _)| root.to_owned());
+            return Ok((file.to_owned(), false, project));
+        }
         let item = self.item().map_err(CommandError::failed)?;
-        let path = match item.path.strip_prefix(&item.root) {
-            Ok(path) if relative && !path.as_os_str().is_empty() => path,
-            _ => &item.path,
-        };
+        Ok((item.path, item.is_folder, Some(item.root)))
+    }
+
+    fn copy_path(&self, relative: bool, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
+        let (whole, _, project) = self.path_meant(cx)?;
+        let within = (project.as_ref()).and_then(|project| whole.strip_prefix(project).ok());
+        let path =
+            (within.filter(|path| relative && !path.as_os_str().is_empty())).unwrap_or(&whole);
         let text = path.display().to_string();
         cx.shell.set_status(format!("Copied {text}"));
         cx.shell.ask_desktop(DesktopRequest::Copy(text));
@@ -448,10 +474,10 @@ impl ProjectWorkspace {
     }
 
     fn open_containing_folder(&self, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
-        let item = self.item().map_err(CommandError::failed)?;
-        let folder = match item.path.parent() {
-            Some(parent) if !item.is_folder => parent.to_owned(),
-            _ => item.path,
+        let (path, is_folder, _) = self.path_meant(cx)?;
+        let folder = match path.parent() {
+            Some(parent) if !is_folder => parent.to_owned(),
+            _ => path,
         };
         cx.shell.ask_desktop(DesktopRequest::Open(folder));
         Ok(())
@@ -482,8 +508,14 @@ impl ProjectWorkspace {
     /// Shows the file in the editor in the tree and gives that the keyboard.
     fn select_opened(&self, cx: &mut CommandContext<'_>) {
         let view = show_tree(cx.shell);
+        self.highlight(None, view, cx);
+    }
+
+    /// Highlights the row of the file or folder `wanted` in `view`, or that of the file
+    /// in the editor, and gives the tree the keyboard.
+    fn highlight(&self, wanted: Option<PathBuf>, view: ViewId, cx: &mut CommandContext<'_>) {
         cx.shell.request_focus(FocusTarget::ViewTree(view));
-        self.state.borrow_mut().follow = follow::Follow::default();
+        self.state.borrow_mut().follow = follow::Follow::new(wanted, cx.shell);
         self.follow(cx);
     }
 
@@ -555,10 +587,26 @@ impl ProjectWorkspace {
             let (running, asked) = (Rc::clone(workspace), Rc::clone(workspace));
             cx.register_command(
                 CommandDefinition::new(CommandId::literal(id), title, move |cx| run(&running, cx))
-                    .available_when(move |shell, _, _| usable(&asked, shell)),
+                    .available_when(move |shell, _, args| {
+                        if args.and_then(Value::as_str) == Some(IN_FRONT) {
+                            return front_file(shell).map(drop);
+                        }
+                        usable(&asked, shell)
+                    }),
             )?;
         }
         cx.key_binding("alt-f1", CommandId::literal(COMMAND_SELECT_OPENED), None)?;
+        let shown = Rc::clone(workspace);
+        let show = CommandId::literal(COMMAND_SHOW);
+        let show = CommandDefinition::new(show, "Show in Files", move |cx| {
+            let path = (cx.args.and_then(Value::as_str))
+                .ok_or_else(|| CommandError::InvalidArguments("the path of a file".into()))?;
+            let (path, view) = (PathBuf::from(path), ViewId::literal(VIEW_FILES));
+            cx.shell.show_view(view.clone());
+            shown.highlight(Some(path), view, cx);
+            Ok(())
+        });
+        cx.register_command(show.requires_arguments())?;
         let projects = Rc::clone(workspace);
         cx.command(CommandId::literal(COLLAPSE), "Collapse All", move |cx| {
             let tree = trees.iter().find(|(view, _)| cx.shell.is_view_shown(view));
@@ -596,6 +644,33 @@ impl ProjectWorkspace {
                 None,
             ),
         ];
+        let tab = [
+            ("show-file", "Show in Tree", COMMAND_SELECT_OPENED, None),
+            ("copy-path", "Copy Path", COPY_PATH, Some(IN_FRONT)),
+            (
+                "copy-relative-path",
+                "Copy Relative Path",
+                COPY_RELATIVE_PATH,
+                Some(IN_FRONT),
+            ),
+            (
+                "open-containing-folder",
+                "Open Containing Folder",
+                OPEN_FOLDER,
+                Some(IN_FRONT),
+            ),
+        ];
+        for (order, (id, title, command, about)) in (500..).zip(tab) {
+            let command = CommandId::literal(command);
+            cx.context_menu_item(
+                MenuContext::Tab,
+                id,
+                title,
+                command,
+                about.map(Value::from),
+                order,
+            )?;
+        }
         for view in [VIEW_TREE, VIEW_FILES] {
             let context = MenuContext::TreeNode(ViewId::literal(view));
             for (id, title, command, order, key) in items {

@@ -103,10 +103,10 @@ use std::{
 
 use retrowork_platform::{
     ActivationContext, ActivationError, Choice, CommandContext, CommandDefinition, CommandError,
-    CommandId, Dependency, MenuContext, MenuId, Module, ModuleId, ModuleManifest, RowKind,
-    SessionState, Setting, SettingDefinition, Settings, Shell, TableColumn, TableModel, TableRow,
-    TextLine, TextLog, TextModel, TextPoint, Tone, TreeModel, TreeNode, ViewContent, ViewEvent,
-    ViewId, ViewLocation, ViewProvider,
+    CommandId, Dependency, MenuContext, MenuId, Module, ModuleId, ModuleManifest, NamedFolder,
+    NamedFolders, RowKind, SessionState, Setting, SettingDefinition, Settings, Shell, TableColumn,
+    TableModel, TableRow, TextLine, TextLog, TextModel, TextPoint, Tone, TreeModel, TreeNode,
+    ViewContent, ViewEvent, ViewId, ViewLocation, ViewProvider,
     core::{MENU_FILE, MENU_START},
     task::{self, Batch, TaskEvent, TaskHandle, TaskOutcome},
 };
@@ -694,7 +694,8 @@ impl ProjectWorkspace {
             .collect()
     }
 
-    /// Publishes read-only source ownership with the project models.
+    /// Publishes read-only source ownership and the names of folders with the project
+    /// models.
     fn update_dependency_workspaces(&self, cx: &mut CommandContext<'_>) {
         let state = self.state.borrow();
         let mut sources = BTreeMap::<PathBuf, Vec<PathBuf>>::new();
@@ -718,6 +719,36 @@ impl ProjectWorkspace {
         }
         cx.shell.protect_source_roots(caches);
         cx.shell.set_dependency_workspaces(sources);
+        cx.shell.set_named_folders(Self::named_folders(&state));
+    }
+
+    /// The open projects and their libraries.
+    fn named_folders(state: &State) -> NamedFolders {
+        let projects: Vec<_> = std::iter::once(&state.active)
+            .chain(state.others.values())
+            .filter_map(|session| Some(&session.current.as_ref()?.project))
+            .collect();
+        let folder = |name: &String, show| NamedFolder {
+            name: name.clone(),
+            show,
+        };
+        // What lies in the folder of a project is a part of it.
+        let is_apart = |library: &Path| projects.iter().all(|it| !library.starts_with(&it.root));
+        let libraries = (projects
+            .iter()
+            .filter_map(|project| project.workspace.as_ref()))
+        .flat_map(|workspace| &workspace.source_roots)
+        .filter(|(root, _)| is_apart(root))
+        .map(|(root, name)| (root.clone(), folder(name, None)));
+        let own = projects.iter().map(|project| {
+            let show = CommandId::literal(files::COMMAND_SHOW);
+            (project.root.clone(), folder(&project.name, Some(show)))
+        });
+        let active = state.active.current.as_ref();
+        NamedFolders {
+            active: active.map(|current| current.project.root.clone()),
+            folders: libraries.chain(own).collect(),
+        }
     }
 
     /// Project-relative paths classified as libraries by the open project's provider or settings.

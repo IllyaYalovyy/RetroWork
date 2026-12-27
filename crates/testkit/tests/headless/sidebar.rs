@@ -254,3 +254,50 @@ fn a_commit_has_the_checked_files_and_a_message_of_many_lines(cx: &mut TestAppCo
     let lines: Vec<_> = commit.lines().filter(|line| !line.is_empty()).collect();
     assert_eq!(lines, ["Say more", "in two lines", "b.txt"]);
 }
+
+/// The line above a text says where the file and the caret are. A folder leads to its
+/// row in Files, and a function to the ones beside it.
+#[gpui::test]
+fn the_line_above_a_text_leads_around(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().canonicalize().unwrap().join("shop");
+    let code = "mod tests {\n    fn first() {\n        one();\n    }\n\n    const TWO: u8 = 2;\n\n    \
+                fn third() {}\n}\n\nfn last() {}\n";
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("cart.rs"), code).unwrap();
+    let mut driver = project_window(cx, &root);
+    let mut ui = Ui::new(&mut driver);
+    ui.double_click(&row("cart.rs")).unwrap();
+    let place = "shop › cart.rs › mod tests";
+    ui.expect_text("doc.crumbs", place).unwrap();
+    ui.click("doc.source").unwrap();
+    ui.press("ctrl-home").unwrap();
+    ui.press("down").unwrap();
+    ui.press("down").unwrap();
+    let place = "shop › cart.rs › mod tests › fn first";
+    ui.expect_text("doc.crumbs", place).unwrap();
+
+    ui.click("doc.crumbs.code.1").unwrap();
+    ui.expect_count("doc.crumbs.code.1.", 3).unwrap();
+    ui.expect_selected("doc.crumbs.code.1.2", true).unwrap();
+    ui.click("doc.crumbs.code.1.8").unwrap();
+    ui.expect_text("status.position", "Ln 8, Col 5").unwrap();
+    let place = "shop › cart.rs › mod tests › fn third";
+    ui.expect_text("doc.crumbs", place).unwrap();
+    ui.type_text("pub ").unwrap();
+    ui.expect_text("doc.source", "    pub fn third() {}")
+        .unwrap();
+
+    ui.click(&row("sub")).unwrap();
+    ui.double_click(&row("sub/c.txt")).unwrap();
+    ui.expect_text("doc.crumbs", "shop › sub › c.txt").unwrap();
+    ui.click("doc.crumbs.1").unwrap();
+    ui.expect_focused(&row("sub")).unwrap();
+
+    ui.click("menu.view").unwrap();
+    ui.point_at("menu.view.text").unwrap();
+    ui.click("menu.view.text.breadcrumbs").unwrap();
+    ui.expect_absent("doc.crumbs").unwrap();
+    let title = VisualTestContext::from_window(driver.window, &driver.cx).window_title();
+    assert_eq!(title.as_deref(), Some("c.txt — shop"));
+}

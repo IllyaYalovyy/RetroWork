@@ -213,6 +213,13 @@ When the caret rests on a name, the places where the file mentions it get a ligh
 background and marks along the scroll bar. Places that change its value stand out
 more. **Mark Occurrences** in **File > Settings** switches this off.
 
+The line above a text says where you are: the project, the folders and the file, and
+then the code around the caret, such as an `impl` and a function in it. A click on a
+folder shows it in Files. A click on a piece of code lists what stands beside it, such
+as the other functions of the same `impl`, and goes to the one you choose. **View >
+Source Text > Breadcrumbs** hides the line. The title of the window names the file and
+its project. The tooltip of a tab shows the whole path, and its menu copies it.
+
 The other files of a project have syntax colors too: TOML (also `Cargo.lock`),
 YAML, JSON, Markdown, HTML, XML, shell scripts, makefiles, Dockerfiles and
 patches. They are recognized by name, by extension or, for scripts, by a first
@@ -1061,9 +1068,10 @@ choice; the whole workbench, the editor and the syntax colours change when the
 file is saved. View > Theme changes it without opening the file. `editor.font-family` (empty uses the theme's monospace font),
 `editor.font-size` (6 to 72 pixels), `editor.tab-width` (1 to 16 columns),
 `editor.insert-spaces` (`false` indents with tab characters),
-`editor.soft-wrap`, `editor.show-whitespace` and `editor.indent-guides` apply to
-every open editor at once. **View > Source Text** changes the size, soft
-wrapping and the marks without opening the file:
+`editor.soft-wrap`, `editor.show-whitespace`, `editor.indent-guides` and
+`editor.breadcrumbs` apply to every open editor at once. **View > Source Text**
+changes the size, soft wrapping, the marks and the line above the text without opening
+the file:
 
 | Command | Shortcut |
 | --- | --- |
@@ -1071,6 +1079,7 @@ wrapping and the marks without opening the file:
 | Soft Wrap: a long line goes on in the next row | Alt+Z |
 | Whitespace: marks for spaces and tabs | |
 | Indent Guides: a line for each level | |
+| Breadcrumbs: a line above the text with its folders and the code around the caret | |
 
 The lines of a review never wrap, so that both sides stay level. The two
 indentation settings decide what Tab and automatic indent after `{` insert.

@@ -46,15 +46,17 @@ enum Look {
     SoftWrap,
     Whitespace,
     IndentGuides,
+    Breadcrumbs,
 }
 
-const LOOKS: [Item<Look>; 6] = [
+const LOOKS: [Item<Look>; 7] = [
     ("zoom-in", "Zoom In", "ctrl-alt-=", Look::Size(1)),
     ("zoom-out", "Zoom Out", "ctrl-alt--", Look::Size(-1)),
     ("reset-zoom", "Reset Zoom", "ctrl-alt-0", Look::NormalSize),
     ("soft-wrap", "Soft Wrap", "alt-z", Look::SoftWrap),
     ("whitespace", "Whitespace", "", Look::Whitespace),
     ("indent-guides", "Indent Guides", "", Look::IndentGuides),
+    ("breadcrumbs", "Breadcrumbs", "", Look::Breadcrumbs),
 ];
 
 // The last two are Ctrl+Shift with the keys of the first two.
@@ -148,9 +150,10 @@ pub(crate) fn contribute(
             Look::SoftWrap => shown.soft_wrap.get(),
             Look::Whitespace => shown.whitespace.get(),
             Look::IndentGuides => shown.indent_guides.get(),
+            Look::Breadcrumbs => shown.breadcrumbs.get(),
         })
     });
-    let words = &["font", "larger", "smaller", "wrap", "invisible"];
+    let words = &["font", "larger", "smaller", "wrap", "invisible", "path"];
     register(
         cx,
         look,
@@ -220,6 +223,7 @@ fn change_look(
         Look::SoftWrap => &settings.soft_wrap,
         Look::Whitespace => &settings.whitespace,
         Look::IndentGuides => &settings.indent_guides,
+        Look::Breadcrumbs => &settings.breadcrumbs,
     };
     (files.set_user(switched.key(), &!switched.get(), cx.shell)).map_err(CommandError::failed)
 }

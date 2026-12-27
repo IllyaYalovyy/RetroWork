@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    CommandContext, CommandError, NativeValue, ViewTarget,
+    CommandContext, CommandError, NamedFolders, NativeValue, ViewTarget,
     contribution::{ViewLocation, ViewSpec},
     document_file::FileIdentity,
     groups::{EditorGroups, GroupId, SplitAxis},
@@ -520,6 +520,7 @@ pub struct Shell {
     read_only_source_roots: BTreeSet<PathBuf>,
     /// When workspaces share a dependency, use the workspace of the last jump.
     dependency_contexts: BTreeMap<PathBuf, PathBuf>,
+    named_folders: NamedFolders,
     pub(crate) unresolved_edits: Vec<crate::workspace_recovery::Journal>,
     pub(crate) recovered_edits: Vec<crate::workspace_recovery::Pending>,
     pub(crate) edit_recovery: Option<crate::workspace_recovery::Location>,
@@ -579,6 +580,7 @@ impl Default for Shell {
             dependency_workspaces: BTreeMap::new(),
             read_only_source_roots: BTreeSet::new(),
             dependency_contexts: BTreeMap::new(),
+            named_folders: NamedFolders::default(),
             unresolved_edits: Vec::new(),
             recovered_edits: Vec::new(),
             edit_recovery: None,
@@ -808,6 +810,16 @@ impl Shell {
                 .first()
                 .map(PathBuf::as_path)
         })
+    }
+
+    /// The open projects and their libraries, as the module with the projects last said.
+    pub fn named_folders(&self) -> &NamedFolders {
+        &self.named_folders
+    }
+
+    /// Replaces what is known about the open projects and their libraries.
+    pub fn set_named_folders(&mut self, folders: NamedFolders) {
+        self.named_folders = folders;
     }
 
     /// Tells everything that is kept by path that files or folders have moved,

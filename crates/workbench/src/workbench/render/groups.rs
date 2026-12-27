@@ -221,9 +221,15 @@ impl Workbench {
                 },
             )
         };
+        let file = (self.platform.shell().document(document))
+            .and_then(|document| Some(document.backing_file()?.display().to_string()))
+            .filter(|_| self.menu.is_none());
         let element = self
             .tab(element_id, &title, folder, selected, emphasized)
-            .when(preview, |tab| tab.italic());
+            .when(preview, |tab| tab.italic())
+            .when_some(file, |tab, file| {
+                tab.tooltip(probed_tooltip(file, "tab-path", &self.frame))
+            });
         let carried = CarriedDocument { group, document };
         let element = Self::carried(element, carried, Carried::Document, &title, cx);
         Self::takes_documents(element, group, Some(document), cx)

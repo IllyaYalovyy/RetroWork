@@ -500,8 +500,12 @@ to closed files, but the marks of such a file are right when it is opened.
   and its last valid values stay. File > Settings… (Ctrl+,) finds settings by
   words, changes them with a control of their kind, and opens either
   file in the editor. See [Settings](#settings).
-- View > Source Text zooms, wraps long lines and shows whitespace and indent
-  guides; View > Code Folds folds and unfolds blocks; Edit > Add Caret adds a
+- The line above a text names the project, the folders, the file and the
+  declarations around the caret. A folder is shown in Files, and a declaration lists
+  those beside it and leads there. The title of the window names the file and its
+  project.
+- View > Source Text zooms, wraps long lines, shows whitespace and indent guides and
+  hides the line above the text; View > Code Folds folds and unfolds blocks; Edit > Add Caret adds a
   caret above, below, at the next or at every occurrence of the selected text. An
   edit at several carets is one change for undo, the language server and the
   file. Folds come from the grammar of the file's language and are not kept
@@ -1070,7 +1074,8 @@ brings the default back.
   `editor.font-size` (6–72, default 13), `editor.tab-width` (1–16, default 4),
   `editor.insert-spaces` (default true), `editor.soft-wrap` (default false),
   `editor.show-whitespace` (default false), `editor.indent-guides` (default
-  true), `editor.continue-comments` (default true) and `workbench.theme` (default
+  true), `editor.breadcrumbs` (default true), `editor.continue-comments` (default
+  true) and `workbench.theme` (default
   `light`). Values come from the user and project settings files like every
   setting and apply to open editors at once; the project file may set them.
 - **Line ends.** A save removes blanks at the ends of lines and adds a last line

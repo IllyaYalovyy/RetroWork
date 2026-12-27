@@ -285,6 +285,16 @@ change it sees a conflict and has to leave out the whole change, for example a
 new function because of one line. `without_older` goes line by line and keeps
 what is left.
 
+## The line above a text
+
+The `Breadcrumb` component of GPUI Kit draws labels that can be clicked, but none of
+them can open a list. The line uses the library's buttons and menus instead.
+
+The indentation tells which declarations are around the caret, not the language
+server. So they are there while rust-analyzer loads, for files that belong to no
+package and for other languages, and a move of the caret needs no request. Outline
+shows what the server says.
+
 ## Rust debugging
 
 Use [dap 0.4.1-alpha1](https://docs.rs/dap/0.4.1-alpha1/dap/)
