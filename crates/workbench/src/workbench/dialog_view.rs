@@ -7,12 +7,17 @@ use gpui::component::{Sizable as _, WindowExt as _, button::Button, dialog::Dial
 /// The height of a dialog that does not follow its content.
 const HEIGHT: f32 = 600.;
 
-/// The width of a dialog for `content`, and whether it is as high as that.
-fn dialog_size(content: &ViewContent) -> (f32, bool) {
+/// The width of a dialog for `content`, and its height unless it is as high as
+/// that.
+fn dialog_size(content: &ViewContent) -> (f32, Option<f32>) {
     match content {
-        ViewContent::InputForm(..) => (620., true),
-        ViewContent::TreeForm(..) => (920., false),
-        _ => (760., false),
+        ViewContent::InputForm(..) => (620., None),
+        ViewContent::TreeForm(..) => (920., Some(HEIGHT)),
+        ViewContent::Text(text) => {
+            let rows = text.lines.len() + text.unfinished.len() + 2;
+            (560., Some((rows as f32 * ROW_HEIGHT).min(HEIGHT)))
+        }
+        _ => (760., Some(HEIGHT)),
     }
 }
 
@@ -57,7 +62,7 @@ impl Workbench {
                 Some((element, size))
             });
             let (content, size) = content.ok().flatten().unzip();
-            let (width, fits_content) = size.unwrap_or((760., false));
+            let (width, height) = size.unwrap_or((760., Some(HEIGHT)));
             let automation = owner
                 .upgrade()
                 .is_some_and(|this| this.read(cx).automation_enabled);
@@ -101,7 +106,7 @@ impl Workbench {
                 .margin_top(px(16.))
                 .child(
                     div()
-                        .when(!fits_content, |body| body.h(px(HEIGHT)))
+                        .when_some(height, |body, height| body.h(px(height)))
                         .flex()
                         .flex_col()
                         .children(content),

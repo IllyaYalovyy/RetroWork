@@ -27,6 +27,10 @@ use std::path::PathBuf;
 /// ready. A page further than this has them one frame later.
 const LINES_AROUND: usize = 100;
 
+/// How many empty rows follow the text, so that the horizontal scroll bar does
+/// not cover its last line.
+const ROWS_BELOW: usize = 1;
+
 /// A scroll position after the end of every text.
 const AFTER_END: Pixels = px(-1e9);
 
@@ -103,7 +107,7 @@ impl ShownText {
                 .indent_guides(false)
                 .soft_wrap(false)
                 .active_line_only_when_focused(true)
-                .scroll_beyond_last_line(Some(0))
+                .scroll_beyond_last_line(Some(ROWS_BELOW))
                 // The workbench has its own search bar.
                 .searchable(false)
         });
@@ -139,7 +143,7 @@ impl ShownText {
         let height = f64::from(f32::from(state.input_bounds().size.height));
         let below = state.content_height_f64() + state.scroll_y_f64() - height;
         let end = state.text().len();
-        below < f64::from(ROW_HEIGHT / 2.)
+        below < f64::from((ROWS_BELOW as f32 + 0.5) * ROW_HEIGHT)
             && (state.selected_range() == (end..end) || !self.has_keyboard(window, cx))
     }
 
