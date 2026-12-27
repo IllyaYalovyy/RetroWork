@@ -863,10 +863,12 @@ fn a_review_shows_and_hides_what_the_user_asks_for(cx: &mut TestAppContext) {
     ui.press("ctrl-z").unwrap();
     ui.click("doc.review.whitespace").unwrap();
 
-    // In one column the old lines have no editor of their own. The menu of the
-    // review opens from the one of Git.
+    // In one column the old lines have no editor of their own. The choice is for all
+    // reviews. The menu of the review opens from the one of Git.
     ui.click("doc.review.sides").unwrap();
     ui.expect_absent(&id(".old")).unwrap();
+    let settings = ui.read_file(".git/retrowork.toml").unwrap();
+    assert!(settings.contains("side-by-side = \"never\""), "{settings}");
     ui.click("menu.git").unwrap();
     ui.point_at("menu.review").unwrap();
     ui.click("menu.review.toggle-sides").unwrap();

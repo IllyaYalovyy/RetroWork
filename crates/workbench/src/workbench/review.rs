@@ -14,6 +14,7 @@ mod conflicts;
 mod dressing;
 mod file;
 mod old_lines;
+pub(crate) mod sides;
 mod stack;
 
 use std::{path::Path, sync::Arc};
@@ -83,7 +84,8 @@ pub(super) struct ReviewView {
     /// The files among which code that moved was looked for.
     searched: Vec<Arc<ReviewFile>>,
     row_height: f64,
-    /// How the user chose to show the texts. Without a choice the width decides.
+    /// How the user wants to see the texts, as of the last frame. Without a choice
+    /// the width decides.
     sides: Option<Sides>,
     /// Whether all unchanged lines are shown.
     unchanged: bool,
@@ -636,6 +638,7 @@ impl Workbench {
             review.goal = Some(Goal::new(place.file.clone(), place.line));
         }
         let anchor = review.anchor();
+        review.sides = self.chosen_sides();
         let sides = review.sides();
         let mut regroup = false;
         for (file, document) in model.files.iter().zip(&drawn.documents) {

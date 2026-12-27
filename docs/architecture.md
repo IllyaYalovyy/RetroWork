@@ -211,6 +211,9 @@ the text, caret and selection stay those of the file. Each edit is compared
 again before the next frame, which the size limit of a text keeps short. The
 rows above the caret keep their place.
 
+`review.side-by-side` says whether a review shows two columns. The command that
+switches writes this setting, so the choice holds for all reviews.
+
 The row for hidden lines names the declarations around the next change. `heads`
 finds them on each frame, by the indentation of the lines above. A parser would
 need more time for that than an edit has, and would not know every language.

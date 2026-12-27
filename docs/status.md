@@ -101,7 +101,8 @@ to closed files, but the marks of such a file are right when it is opened.
   right side is the working file in the document's own editor, so typing,
   undo, save, highlighting, completion and navigation are those of the file.
   The changes follow each edit at once. The sides stay level, with room left
-  beside added and removed lines, and one column shows both on request. The
+  beside added and removed lines, and one column shows both on request. That
+  choice is kept for all reviews (`review.side-by-side`). The
   changed words of a line are marked, and unchanged lines are folded away and open
   on request. The row in their place names the function and the type around the next
   change. The marks beside the scrollbar show where changes are. An

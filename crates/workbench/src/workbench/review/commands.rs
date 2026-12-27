@@ -285,10 +285,11 @@ impl Workbench {
                 }
             }
             ReviewCommand::ToggleSides => {
-                review.sides = Some(match review.sides() {
+                let other = match review.sides() {
                     Sides::Split => Sides::Unified,
                     Sides::Unified => Sides::Split,
-                });
+                };
+                self.choose_sides(other);
             }
             ReviewCommand::ToggleUnchanged => {
                 review.unchanged = !review.unchanged;

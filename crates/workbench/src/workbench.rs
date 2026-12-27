@@ -19,7 +19,7 @@ mod passing;
 mod paths;
 mod recovery;
 mod render;
-mod review;
+pub(crate) mod review;
 mod shortcut_dialog;
 mod sources;
 mod view_input;
@@ -247,6 +247,8 @@ pub struct Workbench {
     edit_preview: Option<edit_preview::EditPreview>,
     /// The theme setting, once the workbench module has registered it.
     theme_setting: Option<Rc<Setting<ThemeChoice>>>,
+    /// The setting for the columns of a review, likewise.
+    side_by_side: Option<Rc<Setting<review::sides::SideBySide>>>,
     /// The theme choice the component library was last set to.
     applied_theme: Option<ThemeChoice>,
     /// The sizes of the shown docks the panels were last built for.
@@ -407,6 +409,7 @@ impl Workbench {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         let workbench_theme_setting = platform.services().get::<Setting<ThemeChoice>>();
+        let side_by_side = platform.services().get::<Setting<_>>();
         let mut workbench = Self {
             seen_docks: render::ShownDocks::default(),
             resized_docks: BTreeMap::new(),
@@ -467,6 +470,7 @@ impl Workbench {
             tree_keeps_keyboard: false,
             edit_preview: None,
             theme_setting: workbench_theme_setting,
+            side_by_side,
             applied_theme: None,
             dock_height: None,
             dock_epoch: 0,

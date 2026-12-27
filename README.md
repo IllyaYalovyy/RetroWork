@@ -284,6 +284,8 @@ tab, and Go to Definition stays in the review when the review shows the file.
 | Go through the commits of a branch one by one | Ctrl+Alt+N, Ctrl+Alt+Shift+N |
 | Show the texts in one column, show all unchanged lines, or leave out changes in white space | The other toolbar buttons |
 
+The choice between two columns and one holds for all reviews.
+
 Git > Review has these commands too while a review is in front. With lines
 selected, Ctrl+Alt+A and Ctrl+Alt+R act on those lines only.
 An undone change is an edit, so Ctrl+Z brings it back. Staging saves the file

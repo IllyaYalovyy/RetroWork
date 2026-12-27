@@ -426,6 +426,7 @@ impl Module for WorkbenchModule {
         crate::settings_view::contribute(cx)?;
         crate::shortcuts_view::contribute(cx, &renderers)?;
         crate::theme::contribute(cx)?;
+        crate::workbench::review::sides::contribute(cx)?;
         let toolbar = crate::toolbar::contribute(cx)?;
         let palette = Rc::new(PaletteChoices::register(cx)?);
         cx.provide(Rc::clone(&palette))?;
