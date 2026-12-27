@@ -341,7 +341,7 @@ impl Workbench {
     }
 
     /// Ends the hold of the left button that keeps the editors in place, on
-    /// any release of it in the window.
+    /// any release of it in the window, and offers what was selected with it.
     pub(in crate::workbench) fn watch_document_release(
         &self,
         cx: &Context<Self>,
@@ -353,9 +353,11 @@ impl Workbench {
                 window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
                     if phase == DispatchPhase::Capture {
                         let _ = owner.update(cx, |this, cx| {
-                            if std::mem::take(&mut this.document_pressed) {
+                            let in_documents = std::mem::take(&mut this.document_pressed);
+                            if in_documents {
                                 cx.notify();
                             }
+                            this.offer_selection(in_documents, cx);
                         });
                     }
                 });

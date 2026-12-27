@@ -259,11 +259,13 @@ fn active_source(shell: &Shell) -> Result<SourceModel, String> {
     }
 }
 
-/// Find and Go to Line work on every loaded source, also a read-only one.
-pub(crate) fn can_search(shell: &Shell) -> Result<(), String> {
-    match shell.focused_text() {
-        Some(_) => Ok(()),
-        None => can_go_to_line(shell),
+/// Commands that only read text, such as Find and Copy, work on the text of a
+/// view and on every loaded source, also a read-only one.
+pub(crate) fn can_read(shell: &Shell) -> Result<(), String> {
+    if shell.is_text_focused() {
+        Ok(())
+    } else {
+        can_go_to_line(shell)
     }
 }
 
@@ -283,7 +285,7 @@ pub(crate) fn can_replace(shell: &Shell) -> Result<(), String> {
 
 /// Shows the find bar, with its focus in the search field.
 pub(crate) fn find(cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
-    can_search(cx.shell).map_err(CommandError::failed)?;
+    can_read(cx.shell).map_err(CommandError::failed)?;
     cx.shell.request_focus(FocusTarget::Find);
     Ok(())
 }
@@ -305,9 +307,10 @@ pub(crate) fn go_to_line(cx: &mut CommandContext<'_>) -> Result<(), CommandError
 /// Refuses to change the active source while the user works in other text. The
 /// change would be somewhere they do not look.
 fn is_source_focused(shell: &Shell) -> Result<(), String> {
-    match shell.focused_text() {
-        Some(_) => Err("The text of this pane cannot be changed".into()),
-        None => Ok(()),
+    if shell.is_text_focused() {
+        Err("The text of this pane cannot be changed".into())
+    } else {
+        Ok(())
     }
 }
 
@@ -347,45 +350,10 @@ pub(crate) fn join_lines(
     Ok(LineCommand::Edit(edit))
 }
 
-/// Cut needs selected text in a source that accepts edits.
-pub(crate) fn can_cut(shell: &Shell) -> Result<LineCommand, String> {
-    editable_source(shell)?;
-    text_selected(shell).map(|()| LineCommand::Cut)
-}
-
-/// Copy needs selected text, in a view or in a loaded source, also a
-/// read-only one.
-pub(crate) fn can_copy(shell: &Shell) -> Result<LineCommand, String> {
-    if shell.focused_text().is_none() {
-        active_source(shell)?;
-    }
-    text_selected(shell).map(|()| LineCommand::Copy)
-}
-
 /// Folding and adding carets work in every loaded source, also a read-only one.
 pub(crate) fn in_source(shell: &Shell) -> Result<(), String> {
     is_source_focused(shell)?;
     active_source(shell).map(|_| ())
-}
-
-/// Select All works on the text of a view and on every loaded source.
-pub(crate) fn can_select_all(shell: &Shell) -> Result<LineCommand, String> {
-    can_search(shell).map(|()| LineCommand::SelectAll)
-}
-
-/// Whether some of the text that has the keyboard, or else of the active
-/// document, is selected.
-fn text_selected(shell: &Shell) -> Result<(), String> {
-    let is_selected = match (shell.focused_text(), shell.active_document()) {
-        (Some(text), _) => text.selected,
-        (None, Some(document)) => shell.text_selected(document.id),
-        (None, None) => false,
-    };
-    if is_selected {
-        Ok(())
-    } else {
-        Err("Nothing is selected".into())
-    }
 }
 
 /// The other line commands need only an editable source.

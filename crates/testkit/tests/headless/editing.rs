@@ -1219,3 +1219,88 @@ fn names_at_the_caret_are_chosen_with_keys_or_the_mouse(cx: &mut TestAppContext)
     ui.press("escape").unwrap();
     ui.expect_absent(LIST).unwrap();
 }
+
+/// The keys go by the names and lines of code, and comments and pairs grow with
+/// what is typed.
+#[gpui::test]
+fn keys_follow_the_words_lines_and_comments_of_code(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("run.sh");
+    fs::write(&path, "# one two\nfind() {\n    self.lines.iter()\n}\n").unwrap();
+    let mut driver = Headless::launch(cx, platform_with_source(&path));
+    let mut ui = Ui::new(&mut driver);
+    ui.expect_text("doc.source", "# one two").unwrap();
+    ui.click("doc.source").unwrap();
+    let mut press = |keys: &str, line: &str, place: &str| {
+        for key in keys.split(' ') {
+            ui.press(key).unwrap();
+        }
+        ui.expect_text("doc.source", line).unwrap();
+        ui.expect_text("status.position", place).unwrap();
+    };
+
+    // Enter splits the comment.
+    press(
+        "ctrl-home ctrl-right ctrl-right",
+        "# one two",
+        "Ln 1, Col 6",
+    );
+    press("enter", "# two", "Ln 2, Col 3");
+    // From name to name, and the name between brackets.
+    let code = "    self.lines.iter()";
+    press(
+        "down down end ctrl-left ctrl-left ctrl-left",
+        code,
+        "Ln 4, Col 10",
+    );
+    press("ctrl-shift-right", code, "Ln 4, Col 15 (5 selected)");
+    press("(", "    self.(lines).iter()", "Ln 4, Col 16 (5 selected)");
+    press("right ctrl-backspace", "    self.().iter()", "Ln 4, Col 11");
+    press("ctrl-delete", "    self.(iter()", "Ln 4, Col 11");
+    // The first letter comes before the start of the line.
+    press("home", "    self.(iter()", "Ln 4, Col 5");
+    press("home", "    self.(iter()", "Ln 4, Col 1");
+    // Nothing is selected, so the whole line moves. The caret stays in its line.
+    press("ctrl-x", "}", "Ln 4, Col 1");
+    press("ctrl-home ctrl-right ctrl-v", "# one", "Ln 2, Col 2");
+    press("up", "    self.(iter()", "Ln 1, Col 2");
+}
+
+/// The middle button inserts what the mouse selected last. The keys that scroll
+/// leave the caret in its line.
+#[gpui::test]
+fn the_middle_button_inserts_and_scrolling_leaves_the_caret(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("notes.txt");
+    fs::write(&path, format!("alpha beta{}", "\n".repeat(200))).unwrap();
+    let mut driver = Headless::launch(cx, platform_with_source(&path));
+    let mut ui = Ui::new(&mut driver);
+    ui.expect_text("doc.source", "alpha beta").unwrap();
+    ui.click("doc.source").unwrap();
+    ui.press("ctrl-home").unwrap();
+    ui.press("end").unwrap();
+    let (x, y) = ui.visible("doc.caret").unwrap().bounds.center();
+    ui.press("ctrl-home").unwrap();
+    ui.double_click("doc.caret").unwrap();
+    ui.expect_text("doc.selection", "alpha").unwrap();
+    ui.press("ctrl-end").unwrap();
+    ui.press("ctrl-home").unwrap();
+    VisualTestContext::from_window(driver.window, &driver.cx).simulate_mouse_down(
+        point(px(x), px(y)),
+        MouseButton::Middle,
+        Modifiers::default(),
+    );
+    let mut ui = Ui::new(&mut driver);
+    ui.expect_text("doc.source", "alpha betaalpha").unwrap();
+    ui.expect_text("status.position", "Ln 1, Col 16").unwrap();
+
+    ui.press_repeatedly("down", 5).unwrap();
+    let before = ui.visible("doc.caret").unwrap().bounds.y;
+    ui.press_repeatedly("ctrl-down", 3).unwrap();
+    ui.press("ctrl-up").unwrap();
+    ui.expect_text("status.position", "Ln 6, Col 1").unwrap();
+    let after = ui.visible("doc.caret").unwrap().bounds.y;
+    assert_eq!(before - after, 40., "two rows of 20 pixels");
+}

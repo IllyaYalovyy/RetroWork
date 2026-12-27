@@ -277,6 +277,12 @@ impl ReviewView {
         })
     }
 
+    /// Scrolls down by `lines`, or up by so many less than none.
+    pub(super) fn scroll_by(&self, lines: i32) {
+        let way = f64::from(lines) * self.row_height;
+        self.scroll.set_top(self.scroll.top() + way);
+    }
+
     /// What is at the top of the window, by the places of the last frame.
     fn anchor(&self) -> Option<Anchor> {
         let top = self.scroll.top();

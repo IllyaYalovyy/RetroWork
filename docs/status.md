@@ -459,7 +459,10 @@ to closed files, but the marks of such a file are right when it is opened.
   one undo step. All but the first are in Edit > Lines. Expand and Shrink Selection
   (Alt+Shift+. and Alt+Shift+,) follow the grammar of the language. In Rust the
   editor closes brackets and double quotes, keeps indentation on Enter and marks
-  the bracket matching the one at the cursor. See
+  the bracket matching the one at the cursor. Ctrl with the arrow keys, Backspace
+  and Delete goes by the names in code, Home goes to the first letter of a line,
+  Cut and Copy without a selection take the whole line, a bracket typed over a
+  selection surrounds it, and Enter goes on with a comment. See
   [Line editing and bracket matching](#line-editing-and-bracket-matching).
 - Ctrl+Shift+P and View > Command Palette… open a palette of every registered
   command with its place and shortcut, filtered by fuzzy matching. Enter
@@ -1057,7 +1060,7 @@ brings the default back.
   `editor.font-size` (6–72, default 13), `editor.tab-width` (1–16, default 4),
   `editor.insert-spaces` (default true), `editor.soft-wrap` (default false),
   `editor.show-whitespace` (default false), `editor.indent-guides` (default
-  true) and `workbench.theme` (default
+  true), `editor.continue-comments` (default true) and `workbench.theme` (default
   `light`). Values come from the user and project settings files like every
   setting and apply to open editors at once; the project file may set them.
 - **Line ends.** A save removes blanks at the ends of lines and adds a last line
@@ -1735,11 +1738,9 @@ The workbench shows the menus in the `PopupMenu` of the component library's
   new command `projects.open-item`, which opens the selected file or target
   source and is disabled for folders, packages and the project; double-click
   opens through the same code. Cut, Copy and Paste are the new commands
-  `editor.cut`, `editor.copy` and `editor.paste`; they ask the editor
-  component for its own clipboard actions. Cut and Copy need selected text,
-  which the workbench reports to the shell (`Shell::set_text_selected`) as the
-  selection changes; Copy also works in a read-only source, Cut and Paste do
-  not. Restart Language Server is the new command
+  `editor.cut`, `editor.copy` and `editor.paste`; they send the actions that
+  Ctrl+X, Ctrl+C and Ctrl+V send. Copy also works in a read-only source, Cut and
+  Paste do not. Restart Language Server is the new command
   `language-server.restart-server`: it restarts only the server selected in
   the Language Servers view, which now keeps its selection by server name and
   folder, and ends only that server's waiting requests; Tools > Restart

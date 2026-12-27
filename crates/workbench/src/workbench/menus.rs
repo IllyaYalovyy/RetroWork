@@ -299,14 +299,11 @@ impl Workbench {
             return;
         };
         let point = sources::text_point_at(state.text(), offset);
-        let selected = !state.selected_range().is_empty();
         // The group of the click took the focus first. Its view now shows the
         // editor that commands read the selection from.
         self.settle_views(window, cx);
         // The menu takes the keyboard before the editor's focus is reported.
         self.use_held_document(document);
-        // Availability of Cut and Copy reads it before the next frame would.
-        (self.platform.shell_mut()).set_text_selected(document, selected);
         let position = window.mouse_position();
         let clicked = Some(MenuOrigin::Editor(document, point));
         self.open_context_menu(MenuContext::Editor, position, clicked, window, cx);

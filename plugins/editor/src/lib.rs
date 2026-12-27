@@ -30,22 +30,21 @@
 //!   only on a source that accepts edits. Toggle Comment also needs a
 //!   language that contributes a line-comment token;
 //! - **Cut**, **Copy** and **Paste** in the editor's context menu. They ask
-//!   the editor component to do what its own Ctrl+X, Ctrl+C and Ctrl+V do.
-//!   Cut and Copy need selected text, which the front end reports with
-//!   `Shell::set_text_selected`; Copy also serves read-only sources, Cut and
-//!   Paste do not;
+//!   the front end to do what Ctrl+X, Ctrl+C and Ctrl+V do. Copy also serves
+//!   read-only sources, Cut and Paste do not;
 //! - detection of changes made to open files by other programs: clean documents
 //!   follow the file, and edited ones keep their text and show the conflict;
 //! - restoration of unsaved text that the platform recovered after an
 //!   interrupted session;
 //! - **Source Text** and **Code Folds** in the View menu and **Add Caret** in the
 //!   Edit menu: the size of the letters, soft wrapping, marks for spaces and
-//!   indentation, folding, and several carets;
+//!   indentation, folding, and several carets. **Scroll Line Up** and **Scroll
+//!   Line Down** have only shortcuts;
 //! - the settings `editor.font-family`, `editor.font-size`,
 //!   `editor.tab-width`, `editor.insert-spaces`, `editor.soft-wrap`,
-//!   `editor.show-whitespace` and `editor.indent-guides`. What they say about a
-//!   source reaches the front end in its
-//!   [`SourceStyle`](retrowork_platform::SourceStyle);
+//!   `editor.show-whitespace`, `editor.indent-guides` and
+//!   `editor.continue-comments`. What they say about a source reaches the front
+//!   end in its [`SourceStyle`](retrowork_platform::SourceStyle);
 //! - clean ends of lines in a file that is saved, with `editor.trim-line-ends` and
 //!   `editor.final-line-break`. A `rustfmt.toml` or `.editorconfig` value for the
 //!   file takes precedence over these settings and those for the indentation. The
@@ -158,9 +157,11 @@ pub const COMMAND_SELECT_ALL: &str = "editor.select-all";
 pub const COMMAND_EXPAND_SELECTION: &str = "editor.expand-selection";
 /// Takes back the last step of growing the selection.
 pub const COMMAND_SHRINK_SELECTION: &str = "editor.shrink-selection";
-/// Moves the selected text of the active source to the clipboard.
+/// Moves the selected text of the active source to the clipboard, or else the
+/// line of the caret.
 pub const COMMAND_CUT: &str = "editor.cut";
-/// Copies the selected text of the active source to the clipboard.
+/// Copies the selected text of the active source to the clipboard, or else the
+/// line of the caret.
 pub const COMMAND_COPY: &str = "editor.copy";
 /// Replaces the selection of the active source with the clipboard's text.
 pub const COMMAND_PASTE: &str = "editor.paste";
@@ -363,6 +364,8 @@ impl Module for EditorModule {
                 COMMAND_EXPAND_SELECTION,
                 &["extend selection", "select word", "select block"] as &[_],
             ),
+            (COMMAND_CUT, &["cut line"] as &[_]),
+            (COMMAND_COPY, &["copy line"] as &[_]),
             (COMMAND_BACK, &["previous place"] as &[_]),
             (COMMAND_FORWARD, &["next place"] as &[_]),
         ] {
@@ -455,15 +458,15 @@ fn register_history(
 fn register_search(cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
     cx.menu(MenuId::literal(MENU_EDIT), "Edit", 50)?;
     let go_on = |id, title, command| {
-        let resolve = move |shell: &Shell| commands::can_search(shell).map(|()| command);
+        let resolve = move |shell: &Shell| commands::can_read(shell).map(|()| command);
         CommandDefinition::new(CommandId::literal(id), title, move |cx| {
             commands::run_line_command(cx, resolve)
         })
-        .available_when(|shell, _, _| commands::can_search(shell))
+        .available_when(|shell, _, _| commands::can_read(shell))
     };
     let commands = [
         CommandDefinition::new(CommandId::literal(COMMAND_FIND), "Find", commands::find)
-            .available_when(|shell, _, _| commands::can_search(shell)),
+            .available_when(|shell, _, _| commands::can_read(shell)),
         CommandDefinition::new(
             CommandId::literal(COMMAND_REPLACE),
             "Replace",
@@ -538,9 +541,9 @@ fn register_search(cx: &mut ActivationContext<'_>) -> Result<(), ActivationError
 }
 
 /// Adds the commands that the text editor has keys for itself to the Edit menu,
-/// and Cut, Copy and Paste to the editor's context menu as well. Cut and Copy
-/// need selected text. Copy and Select All also serve read-only sources and the
-/// text of a view; the others need a source that accepts edits.
+/// and Cut, Copy and Paste to the editor's context menu as well. Copy and Select
+/// All also serve read-only sources and the text of a view; the others need a
+/// source that accepts edits.
 fn register_editing(cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
     let commands: [(&str, &str, &str, &str, i32, Resolve); 8] = [
         (COMMAND_UNDO, "undo", "Undo", "ctrl-z", 0, |shell| {
@@ -549,15 +552,12 @@ fn register_editing(cx: &mut ActivationContext<'_>) -> Result<(), ActivationErro
         (COMMAND_REDO, "redo", "Redo", "ctrl-y", 1, |shell| {
             commands::line_edit(shell, LineCommand::Redo)
         }),
-        (COMMAND_CUT, "cut", "Cut", "ctrl-x", 100, commands::can_cut),
-        (
-            COMMAND_COPY,
-            "copy",
-            "Copy",
-            "ctrl-c",
-            101,
-            commands::can_copy,
-        ),
+        (COMMAND_CUT, "cut", "Cut", "ctrl-x", 100, |shell| {
+            commands::line_edit(shell, LineCommand::Cut)
+        }),
+        (COMMAND_COPY, "copy", "Copy", "ctrl-c", 101, |shell| {
+            commands::can_read(shell).map(|()| LineCommand::Copy)
+        }),
         (COMMAND_PASTE, "paste", "Paste", "ctrl-v", 102, |shell| {
             commands::line_edit(shell, LineCommand::Paste)
         }),
@@ -567,7 +567,7 @@ fn register_editing(cx: &mut ActivationContext<'_>) -> Result<(), ActivationErro
             "Select All",
             "ctrl-a",
             103,
-            commands::can_select_all,
+            |shell| commands::can_read(shell).map(|()| LineCommand::SelectAll),
         ),
         (
             COMMAND_EXPAND_SELECTION,

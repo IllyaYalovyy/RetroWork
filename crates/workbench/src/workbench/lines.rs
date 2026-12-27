@@ -5,7 +5,8 @@
 //! selection are here too.
 //!
 //! The editor component undoes, selects, indents and uses the clipboard itself,
-//! so those commands ask it through its own actions. It changes the line of a
+//! so those commands ask it through its own actions, some of which
+//! [`sources`](super::sources) answers in its place. It changes the line of a
 //! selection's end even when the selection ends at the start of that line, so for
 //! Indent and Outdent the selection is shortened by its last line break and
 //! lengthened again afterwards. The commands on whole lines are computed by
@@ -16,10 +17,10 @@
 
 use super::*;
 use gpui::{
-    Action,
+    Action, ClipboardItem,
     component::input::{
-        Copy, Cut, EditorState, FoldRange, Indent, Outdent, Paste, Position, Redo, RopeExt as _,
-        SelectAll, Undo,
+        Copy, Cut, Delete, EditorState, FoldRange, Indent, Outdent, Paste, Position, Redo,
+        RopeExt as _, SelectAll, Undo,
     },
 };
 use retrowork_platform::{FoldCommand, LineCommand, LineEdit, NewCaret, places_like, word_at};
@@ -27,7 +28,22 @@ use retrowork_platform::{FoldCommand, LineCommand, LineEdit, NewCaret, places_li
 /// Most carets that one command makes. Each edit goes to every one of them.
 const MAX_CARETS: usize = 1000;
 
+/// Marks what is on the clipboard as lines that were copied without a selection.
+/// They are pasted above the line of the caret.
+const WHOLE_LINES: &str = "whole lines";
+
 impl Workbench {
+    /// The text of the view that has the keyboard, or else the active source.
+    pub(super) fn text_in_use(&self) -> Option<Entity<EditorState>> {
+        if let Some(prefix) = &self.focused_text
+            && let Some(text) = self.texts.get(prefix)
+        {
+            return Some(text.input.clone());
+        }
+        let document = self.platform.shell().active_document()?;
+        Some(self.source_editors.get(&document.id)?.input.clone())
+    }
+
     /// Carries out `command` in the text of the view that has the keyboard, or
     /// else in the active source's editor, if there is one.
     pub(super) fn run_line_command(
@@ -36,19 +52,19 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let text = (self.focused_text.as_ref()).and_then(|prefix| self.texts.get(prefix));
-        let source = || {
-            let document = self.platform.shell().active_document()?;
-            Some(self.source_editors.get(&document.id)?.input.clone())
-        };
-        let Some(editor) = text.map(|text| text.input.clone()).or_else(source) else {
+        let Some(editor) = self.text_in_use() else {
             return;
         };
-        let in_review = (self.source_editors.values())
-            .any(|source| source.input == editor && source.place.review.is_some());
-        // The search field keeps the keyboard while the user goes on from there.
-        let is_search = matches!(command, LineCommand::FindNext | LineCommand::FindPrevious);
-        if !is_search {
+        let review = (self.source_editors.values())
+            .find(|source| source.input == editor)
+            .and_then(|source| Some((source.place.group, source.place.review?)));
+        // The keyboard stays, for example in the search field, while the user
+        // only looks at the text.
+        let only_looks = matches!(
+            command,
+            LineCommand::FindNext | LineCommand::FindPrevious | LineCommand::Scroll(_)
+        );
+        if !only_looks {
             editor.update(cx, |editor, cx| editor.focus(window, cx));
         }
         match command {
@@ -56,17 +72,19 @@ impl Workbench {
             LineCommand::FindPrevious => self.find_again(false, window, cx),
             LineCommand::Indent => shift_lines(&Indent, &editor, window, cx),
             LineCommand::Outdent => shift_lines(&Outdent, &editor, window, cx),
-            // With nothing selected the component would put an empty text on
-            // the clipboard and lose what it held.
-            LineCommand::Cut | LineCommand::Copy if editor.read(cx).selected_range().is_empty() => {
-                (self.platform.shell_mut()).set_status("Nothing is selected");
-            }
             LineCommand::Cut => dispatch(&Cut, &editor, window, cx),
             LineCommand::Copy => dispatch(&Copy, &editor, window, cx),
             LineCommand::Paste => dispatch(&Paste, &editor, window, cx),
             LineCommand::Undo => dispatch(&Undo, &editor, window, cx),
             LineCommand::Redo => dispatch(&Redo, &editor, window, cx),
             LineCommand::SelectAll => dispatch(&SelectAll, &editor, window, cx),
+            LineCommand::Scroll(lines) => {
+                match review.and_then(|review| self.reviews.get(&review)) {
+                    Some(review) => review.scroll_by(lines),
+                    None => editor.update(cx, |editor, cx| scroll_by(lines, editor, cx)),
+                }
+                cx.notify();
+            }
             LineCommand::ExpandSelection => {
                 let growth = &mut self.growth;
                 let grown = editor.update(cx, |editor, cx| growth.grow(editor, cx));
@@ -78,7 +96,7 @@ impl Workbench {
                 self.tell_refusal(shrunk);
             }
             LineCommand::Fold(command) => {
-                let folded = if in_review {
+                let folded = if review.is_some() {
                     Err("A review hides unchanged lines itself")
                 } else {
                     editor.update(cx, |editor, cx| fold(command, editor, cx))
@@ -117,6 +135,85 @@ impl Workbench {
             self.platform.shell_mut().set_status(reason);
         }
     }
+}
+
+/// Scrolls `editor` down by `lines`, or up by so many less than none.
+fn scroll_by(lines: i32, editor: &mut EditorState, cx: &mut Context<EditorState>) {
+    if let Some(height) = editor.line_height() {
+        editor.scroll_by_y_f64(-f64::from(lines) * f64::from(f32::from(height)), cx);
+    }
+}
+
+/// Copies the lines of the carets of `input` when nothing is selected, and
+/// deletes them when it `cuts`. Returns whether nothing was selected. The
+/// component would then put an empty text on the clipboard.
+pub(super) fn copy_lines(
+    input: &Entity<EditorState>,
+    cuts: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
+    let editor = input.read(cx);
+    let carets = editor.selections();
+    if carets.iter().any(|(selected, _)| !selected.is_empty()) {
+        return false;
+    }
+    if cuts && !editor.is_editable() {
+        return true;
+    }
+    let text = editor.text();
+    let mut lines: Vec<_> = (carets.iter())
+        .map(|(caret, _)| text.offset_to_point(caret.start).row)
+        .collect();
+    lines.sort_unstable();
+    lines.dedup();
+    let lines: Vec<_> = (lines.into_iter())
+        .map(|line| text.line_start_offset(line)..text.line_start_offset(line + 1))
+        .collect();
+    let mut copied = String::new();
+    for line in &lines {
+        copied.extend(text.slice(line.clone()).chunks());
+    }
+    if !copied.ends_with('\n') {
+        copied.push('\n');
+    }
+    let copied = ClipboardItem::new_string_with_metadata(copied, WHOLE_LINES.into());
+    cx.write_to_clipboard(copied);
+    if cuts && lines.len() == 1 {
+        let _ = edit_lines(LineEdit::Delete, input, window, cx);
+    } else if cuts {
+        input.update(cx, |editor, cx| {
+            editor.set_selections(lines.into_iter().map(|line| (line, false)).collect(), cx)
+        });
+        dispatch(&Delete, input, window, cx);
+    }
+    true
+}
+
+/// Puts lines that were copied without a selection above the line of the caret of
+/// `input`. Returns whether the clipboard holds some and nothing is selected.
+pub(super) fn paste_lines(input: &Entity<EditorState>, window: &mut Window, cx: &mut App) -> bool {
+    let lines = (cx.read_from_clipboard())
+        .filter(|item| item.metadata().is_some_and(|kind| kind == WHOLE_LINES))
+        .and_then(|item| item.text());
+    let Some(lines) = lines else {
+        return false;
+    };
+    input.update(cx, |editor, cx| {
+        let carets = editor.selections();
+        let [(caret, _)] = &carets[..] else {
+            return false;
+        };
+        if !caret.is_empty() || !editor.is_editable() {
+            return false;
+        }
+        let line = editor.text().offset_to_point(caret.start).row;
+        let start = editor.text().line_start_offset(line);
+        let caret = caret.start + lines.len();
+        sources::exchange(editor, start..start, lines, window, cx);
+        editor.set_selected_range(caret..caret, cx);
+        true
+    })
 }
 
 /// Folds blocks of `editor`, or opens them. A caret that would be in a line that
@@ -214,23 +311,18 @@ fn select_all_matches(
 }
 
 /// Runs the editor component's `action` on `editor`.
-fn dispatch(
-    action: &dyn Action,
-    editor: &Entity<EditorState>,
-    window: &mut Window,
-    cx: &mut Context<Workbench>,
-) {
+fn dispatch(action: &dyn Action, editor: &Entity<EditorState>, window: &mut Window, cx: &mut App) {
     let focus = editor.read(cx).focus_handle(cx);
     focus.dispatch_action(action, window, cx);
 }
 
 /// Runs the editor component's `action`, which changes the selected lines, on
 /// `editor`, without it reaching the line a selection only ends before.
-fn shift_lines(
+pub(super) fn shift_lines(
     action: &dyn Action,
     editor: &Entity<EditorState>,
     window: &mut Window,
-    cx: &mut Context<Workbench>,
+    cx: &mut App,
 ) {
     let (selection, reversed, line_break) = {
         let state = editor.read(cx);
@@ -266,7 +358,7 @@ fn edit_lines(
     edit: LineEdit,
     editor: &Entity<EditorState>,
     window: &mut Window,
-    cx: &mut Context<Workbench>,
+    cx: &mut App,
 ) -> Result<(), &'static str> {
     let (text, selection, reversed) = {
         let state = editor.read(cx);

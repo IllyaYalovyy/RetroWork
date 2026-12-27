@@ -18,7 +18,7 @@ use gpui::{
     point,
 };
 use retrowork_platform::{
-    FocusedText, MenuContext, TextLine, TextPoint,
+    MenuContext, TextLine, TextPoint,
     places::{addresses_in, name_and_place, places_in},
 };
 use std::path::PathBuf;
@@ -482,10 +482,7 @@ impl Workbench {
             .on_action(cx.listener(Self::on_escape(searched)))
             .children(bar)
             .child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
+                sources::reading_keys(div().relative().flex_1().min_h_0(), &input)
                     .capture_action(cx.listener(move |this, _: &Enter, window, cx| {
                         let text = this.texts.get_mut(&of_enter);
                         if let Some(place) = text.and_then(|text| text.place_at_caret(cx)) {
@@ -652,7 +649,7 @@ impl Workbench {
             return;
         }
         self.menu_target = None;
-        // Availability of Copy reads it before the next frame would tell.
+        // Whether Copy is available depends on it before the next frame tells.
         self.report_focused_text(window, cx);
         let position = window.mouse_position();
         self.open_context_menu(MenuContext::Text, position, None, window, cx);
@@ -665,11 +662,8 @@ impl Workbench {
             return;
         }
         let focused = (self.texts.iter()).find(|(_, text)| text.has_keyboard(window, cx));
-        let selected = focused.map(|(_, text)| FocusedText {
-            selected: !text.input.read(cx).selected_range().is_empty(),
-        });
         self.focused_text = focused.map(|(prefix, _)| prefix.clone());
-        self.platform.shell_mut().set_focused_text(selected);
+        (self.platform.shell_mut()).set_text_focused(self.focused_text.is_some());
     }
 }
 

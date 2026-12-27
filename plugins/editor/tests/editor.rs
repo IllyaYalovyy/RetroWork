@@ -19,8 +19,8 @@ use retrowork_editor::{
 };
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandError, CommandId, Dependency, DocumentId,
-    DocumentKind, FocusTarget, FocusedText, Indentation, IndentationOrigin, LineCommand, LineEdit,
-    MenuContext, MenuId, Module, ModuleManifest, Platform, TextPoint, ViewContent, ViewTarget,
+    DocumentKind, FocusTarget, Indentation, IndentationOrigin, LineCommand, LineEdit, MenuContext,
+    MenuId, Module, ModuleManifest, Platform, TextPoint, ViewContent, ViewTarget,
     document_session::{DocumentSession, SourceEvent},
 };
 
@@ -2513,15 +2513,13 @@ fn the_text_of_a_view_can_be_searched_and_copied_but_not_changed() {
     let refused = |platform: &Platform, id| {
         (platform.command_disabled_reason(&command(id), None)).unwrap_or_default()
     };
-    for (selected, copy) in [(false, "Nothing is selected"), (true, "")] {
-        let text = Some(FocusedText { selected });
-        platform.shell_mut().set_focused_text(text);
-        assert_eq!(refused(&platform, COMMAND_FIND), "");
-        assert_eq!(refused(&platform, COMMAND_COPY), copy);
-        for id in [COMMAND_REPLACE, COMMAND_PASTE] {
-            let reason = "The text of this pane cannot be changed";
-            assert_eq!(refused(&platform, id), reason, "{id}");
-        }
+    platform.shell_mut().set_text_focused(true);
+    for id in [COMMAND_FIND, COMMAND_COPY, "editor.scroll-line-down"] {
+        assert_eq!(refused(&platform, id), "", "{id}");
+    }
+    for id in [COMMAND_REPLACE, COMMAND_CUT, COMMAND_PASTE] {
+        let reason = "The text of this pane cannot be changed";
+        assert_eq!(refused(&platform, id), reason, "{id}");
     }
     execute(&mut platform, COMMAND_FIND).unwrap();
     assert_eq!(
@@ -2755,7 +2753,6 @@ fn the_editor_context_menu_offers_cut_copy_and_paste() {
 #[test]
 fn clipboard_commands_ask_the_front_end_and_copy_also_serves_read_only_sources() {
     use std::os::unix::fs::PermissionsExt as _;
-    const NOTHING_SELECTED: &str = "Nothing is selected";
     let directory = sources();
     let mut platform = platform();
     for (id, _, _) in CLIPBOARD_COMMANDS {
@@ -2763,19 +2760,7 @@ fn clipboard_commands_ask_the_front_end_and_copy_also_serves_read_only_sources()
         assert_eq!(reason.as_deref(), Some("No document is open"), "{id}");
         assert!(execute(&mut platform, id).is_err());
     }
-    let source = open_source(&mut platform, &directory.path().join("main.src"));
-    // Without selected text only Paste has something to do.
-    for (id, line_command, _) in CLIPBOARD_COMMANDS {
-        let reason = platform.command_disabled_reason(&command(id), None);
-        if line_command == LineCommand::Paste {
-            assert_eq!(reason, None);
-        } else {
-            assert_eq!(reason.as_deref(), Some(NOTHING_SELECTED), "{id}");
-            assert!(execute(&mut platform, id).is_err());
-            assert_eq!(platform.shell_mut().take_line_command(), None);
-        }
-    }
-    platform.shell_mut().set_text_selected(source, true);
+    open_source(&mut platform, &directory.path().join("main.src"));
     for (id, line_command, _) in CLIPBOARD_COMMANDS {
         assert_eq!(platform.command_disabled_reason(&command(id), None), None);
         execute(&mut platform, id).unwrap();
@@ -2785,15 +2770,7 @@ fn clipboard_commands_ask_the_front_end_and_copy_also_serves_read_only_sources()
     let path = directory.path().join("tool.rs");
     fs::write(&path, "fn main() {}\n").unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
-    let read_only = open_source(&mut platform, &path);
-    // The selection belongs to the other document.
-    assert_eq!(
-        platform
-            .command_disabled_reason(&command(COMMAND_COPY), None)
-            .as_deref(),
-        Some(NOTHING_SELECTED)
-    );
-    platform.shell_mut().set_text_selected(read_only, true);
+    open_source(&mut platform, &path);
     for (id, line_command, read_only) in CLIPBOARD_COMMANDS {
         let reason = platform.command_disabled_reason(&command(id), None);
         if read_only {

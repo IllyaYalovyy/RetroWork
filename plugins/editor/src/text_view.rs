@@ -1,5 +1,6 @@
 //! How source text looks and where typing goes: the size of the letters, long
-//! lines, marks for spaces and indentation, folded code, and several carets.
+//! lines, marks for spaces and indentation, folded code, several carets, and
+//! scrolling by a line.
 //!
 //! The size, the wrapping and the marks are settings, so they hold for every
 //! file and after a restart. The front end folds code and adds carets in the
@@ -27,6 +28,10 @@ pub const COMMAND_FOLDS: &str = "editor.folds";
 /// Adds carets in the active source. Its argument `change` is the id of one of
 /// its choices.
 pub const COMMAND_CARETS: &str = "editor.carets";
+/// Scrolls the active source, or the text that has the keyboard, up by a line.
+pub const COMMAND_SCROLL_UP: &str = "editor.scroll-line-up";
+/// Scrolls the active source, or the text that has the keyboard, down by a line.
+pub const COMMAND_SCROLL_DOWN: &str = "editor.scroll-line-down";
 
 /// An item of a list that a command offers: its id, title and shortcut, and what
 /// it stands for.
@@ -173,7 +178,22 @@ pub(crate) fn contribute(
     .choices(|_, _| choices(&CARETS, |_| false));
     let words = &["cursor", "multiple", "select", "match"];
     let item = (MENU_EDIT, "Add Caret", 106);
-    register(cx, carets, COMMAND_CARETS, &CARETS, item, words)
+    register(cx, carets, COMMAND_CARETS, &CARETS, item, words)?;
+
+    for (id, title, key, lines) in [
+        (COMMAND_SCROLL_UP, "Scroll Line Up", "ctrl-up", -1),
+        (COMMAND_SCROLL_DOWN, "Scroll Line Down", "ctrl-down", 1),
+    ] {
+        let command = CommandId::literal(id);
+        let scroll =
+            move |shell: &_| commands::can_read(shell).map(|()| LineCommand::Scroll(lines));
+        let definition = CommandDefinition::new(command.clone(), title, move |cx| {
+            commands::run_line_command(cx, scroll)
+        });
+        cx.register_command(definition.available_when(|shell, _, _| commands::can_read(shell)))?;
+        cx.key_binding(key, command, None)?;
+    }
+    Ok(())
 }
 
 /// Writes the setting that `look` stands for into the user's settings.

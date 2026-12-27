@@ -38,6 +38,7 @@ pub(crate) struct EditorSettings {
     pub(crate) soft_wrap: Setting<bool>,
     pub(crate) whitespace: Setting<bool>,
     pub(crate) indent_guides: Setting<bool>,
+    continue_comments: Setting<bool>,
     trimmed: Setting<Trimmed>,
     final_break: Setting<bool>,
     pub(crate) auto_save: Setting<AutoSave>,
@@ -103,6 +104,14 @@ impl EditorSettings {
             true,
             "Draw a line for each level of indentation.",
         );
+        let comments = SettingDefinition::new(
+            "editor.continue-comments",
+            true,
+            "Start the next line of a comment with Enter. A comment goes on when \
+             Enter splits it between two words. At its end one for the documentation \
+             always does, and any other after a space or when its next line is there \
+             already.",
+        );
         let trimmed = SettingDefinition::new(
             "editor.trim-line-ends",
             Trimmed::default(),
@@ -140,6 +149,7 @@ impl EditorSettings {
             soft_wrap: cx.setting(wrap)?,
             whitespace: cx.setting(whitespace)?,
             indent_guides: cx.setting(guides)?,
+            continue_comments: cx.setting(comments)?,
             trimmed: cx.setting(trimmed)?,
             final_break: cx.setting(final_break)?,
             auto_save: cx.setting(auto_save)?,
@@ -156,6 +166,7 @@ impl EditorSettings {
                 soft_wrap: self.soft_wrap.get(),
                 whitespace: self.whitespace.get(),
                 indent_guides: self.indent_guides.get(),
+                continue_comments: self.continue_comments.get(),
             },
             line_ends: file.line_ends(LineEnds {
                 trimmed: self.trimmed.get(),

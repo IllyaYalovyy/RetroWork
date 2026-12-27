@@ -1543,6 +1543,21 @@ that line out). Each is one edit, so one **Ctrl+Z** reverts it:
 | Join Lines (a single line with the one below) | Ctrl+Shift+J |
 | Sort Lines | |
 
+Keys that other editors have, too, follow the code here:
+
+| Key | What it does |
+| --- | --- |
+| Ctrl+Left / Ctrl+Right | Goes from name to name, also inside `self.lines.iter()`; with Shift it selects |
+| Ctrl+Backspace / Ctrl+Delete | Deletes one name, or the signs or spaces before the next one |
+| Home | Goes to the first letter of the line, then to its very start |
+| Ctrl+X, Ctrl+C with nothing selected | Takes the whole line; Ctrl+V puts it above the line of the caret |
+| Enter in a comment | Starts its next line when it splits the comment, when that line is there already, or after a space at the end; always after `///` and `//!` |
+| A bracket or quote over a selection | Puts the selection between the two |
+| Ctrl+Up / Ctrl+Down | Scrolls by a line and leaves the caret where it is |
+| Middle mouse button | Inserts what was selected last with the mouse, here or in another program |
+
+`editor.continue-comments = false` makes Enter end every comment.
+
 **Expand Selection** (**Alt+Shift+.**) selects more each time: the word at the
 cursor, the expression around it, what is between the brackets, the statement, the
 block, and the function with its comment and attributes. **Shrink Selection**
@@ -1563,8 +1578,9 @@ Both also work in a read-only file:
 | Fold / unfold the block at the caret | Ctrl+- / Ctrl+= |
 | Fold / unfold all blocks | Ctrl+Shift+- / Ctrl+Shift+= |
 
-Alt with a click adds a caret with the mouse. A selected word is found again
-only as a whole word; any other selected text also inside of words.
+Alt with a click adds a caret with the mouse, and Alt+Shift with a drag selects a
+rectangle. Ctrl with a click goes to the definition of a name. A selected word is
+found again only as a whole word; any other selected text also inside of words.
 
 Toggle Comment puts `// ` at the shallowest indentation of the lines, or takes
 the marker out when every non-blank line has it; indentation is kept. The marker

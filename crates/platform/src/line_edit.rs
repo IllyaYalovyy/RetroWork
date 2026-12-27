@@ -1,6 +1,6 @@
 //! Commands on the text of a source: toggling comments, duplicating, moving,
-//! joining, sorting and deleting lines, deciding the conflicts of a merge, and
-//! what the editor component does itself.
+//! joining, sorting and deleting lines, going on with a comment, deciding the
+//! conflicts of a merge, and what the editor component does itself.
 //!
 //! Undoing, selecting everything, indenting, outdenting, the clipboard, folding
 //! and several carets are the component's own, so they are only named here. Each
@@ -13,6 +13,8 @@
 //! `\r\n`; a break that a command adds is the first one the text uses.
 
 use std::ops::Range;
+
+use ropey::{LineType, Rope};
 
 use crate::changes::{Version, conflicts, settle};
 
@@ -33,12 +35,14 @@ pub enum LineCommand {
     Indent,
     /// Removes one level of indentation from the selected lines.
     Outdent,
-    /// Moves the selected text to the clipboard.
+    /// Moves the selected text to the clipboard, or else the line of the caret.
     Cut,
-    /// Copies the selected text to the clipboard.
+    /// Copies the selected text to the clipboard, or else the line of the caret.
     Copy,
     /// Replaces the selection with the clipboard's text.
     Paste,
+    /// Scrolls down by so many lines. The caret stays where it is.
+    Scroll(i32),
     /// Hides code behind the first line of its block, or shows it again.
     Fold(FoldCommand),
     /// Adds carets, so that typing goes to several places.
@@ -101,7 +105,7 @@ pub enum LineEdit {
     Settle(Version),
 }
 
-fn is_in_word(letter: char) -> bool {
+pub(crate) fn is_in_word(letter: char) -> bool {
     letter.is_alphanumeric() || letter == '_'
 }
 
@@ -563,9 +567,113 @@ fn settle_lines(text: &str, lines: &Lines, version: Version) -> Result<TextChang
     })
 }
 
+/// What Enter at `at` puts in the place of which bytes, so that the comment there
+/// goes on in the next line. `None` where the next line is not one of the comment.
+///
+/// `comment` starts a comment, which goes on when Enter splits it between two words.
+/// Text right behind the caret is code that the comment was typed in front of. At the
+/// end of the line `///` and `//!` always go on, and any other comment does after a
+/// blank and when its next line is there already. The next line has its text in the
+/// same column.
+pub fn next_comment_line(text: &Rope, at: usize, comment: &str) -> Option<(Range<usize>, String)> {
+    let row = text.byte_to_line_idx(at, LineType::LF);
+    let line_at = |row| {
+        text.get_line(row, LineType::LF)
+            .map(|line| line.to_string())
+    };
+    let line = line_at(row)?;
+    let start = text.line_to_byte_idx(row, LineType::LF);
+    let indent = indentation(&line);
+    let token = comment_token(&line[indent.len()..], comment)?;
+    let (before, after) = line.split_at(at - start);
+    let body = indent.len() + token.len();
+    let said = before.get(body..)?;
+
+    let goes_on = if after.trim().is_empty() {
+        token != comment
+            || !said.trim().is_empty() && said.ends_with(' ')
+            || line_at(row + 1)
+                .is_some_and(|next| comment_token(next.trim_start(), comment) == Some(token))
+    } else {
+        // More than one blank is the indentation of the code.
+        said.ends_with(' ') || indentation(after) == " "
+    };
+    if !goes_on {
+        return None;
+    }
+    let gap = match line[body..].trim() {
+        "" => " ",
+        _ => indentation(&line[body..]),
+    };
+    let first = start + before.trim_end().len();
+    let last = at + indentation(after).len();
+    let line_break = line_break(&line_at(0)?);
+    Some((first..last, format!("{line_break}{indent}{token}{gap}")))
+}
+
+/// What starts the comment `line`: `comment`, or one sign more in a comment for
+/// the documentation. A longer run of the sign is a ruler.
+fn comment_token<'a>(line: &'a str, comment: &str) -> Option<&'a str> {
+    let rest = line.strip_prefix(comment)?;
+    let is_documentation = comment == "//" && rest.starts_with(['/', '!']);
+    let (token, rest) = line.split_at(comment.len() + usize::from(is_documentation));
+    (!rest.starts_with(token.chars().last()?)).then_some(token)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `text` after Enter at the bar, which stands for the caret, if a comment
+    /// goes on there.
+    fn after_enter(text: &str, comment: &str) -> Option<String> {
+        let at = text.find('|').unwrap();
+        let mut text = text.replacen('|', "", 1);
+        let (range, line) = next_comment_line(&Rope::from(&*text), at, comment)?;
+        text.replace_range(range, &format!("{line}|"));
+        Some(text)
+    }
+
+    #[test]
+    fn a_comment_goes_on_in_the_next_line() {
+        for (text, expected) in [
+            ("/// Reads|", "/// Reads\n/// |"),
+            ("    //! Reads | it.\n", "    //! Reads\n    //! |it.\n"),
+            ("///|\nfn a() {}", "///\n/// |\nfn a() {}"),
+            ("///     let a;|", "///     let a;\n///     |"),
+            ("// one| two", "// one\n// |two"),
+            ("// one |two", "// one\n// |two"),
+            ("// one|  \n// two", "// one\n// |\n// two"),
+            // A blank at the end asks for the next line.
+            ("// one |", "// one\n// |"),
+            ("//| one", "//\n// |one"),
+            ("a\r\n// b| c\r\n", "a\r\n// b\r\n// |c\r\n"),
+        ] {
+            assert_eq!(after_enter(text, "//").as_deref(), Some(expected), "{text}");
+        }
+        assert_eq!(after_enter("# a| b", "#").as_deref(), Some("# a\n# |b"));
+    }
+
+    #[test]
+    fn a_comment_ends_where_code_follows() {
+        for text in [
+            "// one|\nlet a;",
+            "// one|\n/// two",
+            // The comment was typed in front of the code.
+            "// One.|fn two() {}",
+            "/// One.|fn two() {}",
+            "// One.|    let two;",
+            "// One.|\tlet two;",
+            "// |",
+            "|// one",
+            "/|/ one",
+            "let a; // one| two",
+            "//////|\n// two",
+        ] {
+            assert_eq!(after_enter(text, "//"), None, "{text}");
+        }
+        assert_eq!(after_enter("## a| b", "#"), None);
+    }
 
     /// The text after applying `edit` to the selection marked in `marked`
     /// with `|` for a caret or `[`…`]` for a range, with the new selection

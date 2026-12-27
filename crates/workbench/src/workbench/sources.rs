@@ -14,12 +14,14 @@
 mod definition;
 mod exchange;
 mod gutter;
+mod keys;
 mod mirror;
 mod occurrences;
 mod semantic;
 mod tints;
 
 pub(super) use exchange::{exchange, exchange_all};
+pub(super) use keys::reading_keys;
 pub(super) use mirror::{caret_in_view, scroll_to_caret};
 pub(super) use tints::signal;
 
@@ -195,10 +197,8 @@ fn report_selection(
 ) {
     report_session_selection(platform, id, state, cursor);
     platform.shell_mut().set_cursor(id, cursor);
-    platform
-        .shell_mut()
-        .set_text_selected(id, !state.selected_range().is_empty());
 }
+
 /// Whether a bracket is just before or just after `cursor`.
 fn next_to_bracket(text: &Rope, cursor: usize) -> bool {
     // Brackets are ASCII, so a byte of a longer character never matches.
@@ -670,57 +670,64 @@ impl Workbench {
         let gesture = (definition.as_ref())
             .is_some_and(|(_, available)| *available)
             .then(|| definition::affordance(&input, &self.frame, prefix));
-        div()
-            .relative()
-            .size_full()
-            .when_some(definition, |div, (command, _)| {
-                let input = input.clone();
-                div.capture_any_mouse_down(cx.listener(move |this, event, window, cx| {
-                    this.follow_definition(id, &input, &command, event, window, cx);
-                }))
-                .on_modifiers_changed(|_, window, _| window.refresh())
-            })
-            .child(
-                Editor::new(&input)
-                    .when_some(row_height, |editor, height| {
-                        editor.xsmall().line_height(height)
-                    })
-                    .when(!model.style.font_family.is_empty(), |editor| {
-                        editor.font_family(model.style.font_family.clone())
-                    })
-                    // The editor moves its cursor on a right-click and
-                    // then asks for a menu. The workbench shows the
-                    // contributed one; the empty one returned here
-                    // keeps the component's own menu hidden.
-                    .context_menu({
-                        let owner = cx.weak_entity();
-                        // The editor keeps this; a strong handle would
-                        // keep the editor alive.
-                        let input = input.downgrade();
-                        move |empty, window, cx| {
-                            if let Some(input) = input.upgrade() {
-                                let _ = owner.update(cx, |this, cx| {
-                                    this.editor_right_clicked(id, &input, window, cx)
-                                });
-                            }
-                            empty
+        let mut area = keys::reading_keys(div().relative().size_full(), &input);
+        if source.editable && source.live {
+            area = keys::writing_keys(area, &input);
+            let languages = self.platform.services().get::<SourceLanguages>();
+            let language =
+                (languages.zip(model.language)).and_then(|(languages, name)| languages.get(name));
+            if let Some(language) = language {
+                area = keys::language_keys(area, &input, language, model.style.continue_comments);
+            }
+        }
+        area.when_some(definition, |div, (command, _)| {
+            let input = input.clone();
+            div.capture_any_mouse_down(cx.listener(move |this, event, window, cx| {
+                this.follow_definition(id, &input, &command, event, window, cx);
+            }))
+            .on_modifiers_changed(|_, window, _| window.refresh())
+        })
+        .child(
+            Editor::new(&input)
+                .when_some(row_height, |editor, height| {
+                    editor.xsmall().line_height(height)
+                })
+                .when(!model.style.font_family.is_empty(), |editor| {
+                    editor.font_family(model.style.font_family.clone())
+                })
+                // The editor moves its cursor on a right-click and
+                // then asks for a menu. The workbench shows the
+                // contributed one; the empty one returned here
+                // keeps the component's own menu hidden.
+                .context_menu({
+                    let owner = cx.weak_entity();
+                    // The editor keeps this; a strong handle would
+                    // keep the editor alive.
+                    let input = input.downgrade();
+                    move |empty, window, cx| {
+                        if let Some(input) = input.upgrade() {
+                            let _ = owner.update(cx, |this, cx| {
+                                this.editor_right_clicked(id, &input, window, cx)
+                            });
                         }
-                    })
-                    .text_size(px(model.style.font_size as f32))
-                    .readonly(!source.editable || !source.live)
-                    .appearance(false)
-                    .bordered(false)
-                    .h(gpui::relative(1.)),
-            )
-            .children(source.gutter.take())
-            .children(gesture)
-            .child(
-                Probe::new(format!("{prefix}.source"), Role::TextField, "Source")
-                    .value(current)
-                    .focused(focused)
-                    .element(&self.frame),
-            )
-            .into_any_element()
+                        empty
+                    }
+                })
+                .text_size(px(model.style.font_size as f32))
+                .readonly(!source.editable || !source.live)
+                .appearance(false)
+                .bordered(false)
+                .h(gpui::relative(1.)),
+        )
+        .children(source.gutter.take())
+        .children(gesture)
+        .child(
+            Probe::new(format!("{prefix}.source"), Role::TextField, "Source")
+                .value(current)
+                .focused(focused)
+                .element(&self.frame),
+        )
+        .into_any_element()
     }
 
     /// The command that goes to the definition of a symbol in document `id`,

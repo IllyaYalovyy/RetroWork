@@ -754,7 +754,7 @@ impl std::fmt::Display for Indentation {
     }
 }
 
-/// How the editor draws and indents one source document.
+/// How the editor draws one source document, and what its keys add.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SourceStyle {
     /// Font family of the text; empty uses the theme's monospace font.
@@ -769,6 +769,8 @@ pub struct SourceStyle {
     pub whitespace: bool,
     /// Whether every level of indentation has a line.
     pub indent_guides: bool,
+    /// Whether Enter in a comment starts the next line of it.
+    pub continue_comments: bool,
 }
 
 impl Default for SourceStyle {
@@ -780,6 +782,7 @@ impl Default for SourceStyle {
             soft_wrap: false,
             whitespace: false,
             indent_guides: true,
+            continue_comments: true,
         }
     }
 }

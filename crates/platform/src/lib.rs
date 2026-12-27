@@ -84,6 +84,7 @@ pub mod shell;
 mod source_language;
 pub use source_language::{ClosingPair, SourceLanguage, SourceLanguages};
 pub mod state;
+pub mod steps;
 pub mod task;
 #[cfg(all(unix, feature = "test-support"))]
 pub mod test_support;
@@ -114,7 +115,8 @@ pub use gutter::{
 pub use id::{CommandId, DocumentKind, IdError, MenuId, ModuleId, ViewId};
 pub use layout::{DockLayout, DockState};
 pub use line_edit::{
-    FoldCommand, LineCommand, LineEdit, NewCaret, TextChange, places_like, word_at,
+    FoldCommand, LineCommand, LineEdit, NewCaret, TextChange, next_comment_line, places_like,
+    word_at,
 };
 pub use model::{
     ChooserCommand, ChooserModel, ChooserRow, CloseError, CodeLine, CodeMark, FileCount,
@@ -140,9 +142,9 @@ pub use settings::{
     Setting, SettingDefinition, SettingEntry, SettingProblem, SettingSource, Settings,
 };
 pub use shell::{
-    Answer, Confirmation, DesktopRequest, Document, DocumentId, FocusTarget, FocusedText,
-    FolderRequest, NamePart, NameRequest, NewPathRequest, OutputLog, PathRequest, Question,
-    ResourceChange, SavePathRequest, Shell, Trace, TraceEvent,
+    Answer, Confirmation, DesktopRequest, Document, DocumentId, FocusTarget, FolderRequest,
+    NamePart, NameRequest, NewPathRequest, OutputLog, PathRequest, Question, ResourceChange,
+    SavePathRequest, Shell, Trace, TraceEvent,
 };
 pub use state::{LoadOutcome, PersistedState, StateStore, WindowSize};
 pub mod tabs;

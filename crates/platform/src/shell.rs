@@ -362,7 +362,7 @@ pub enum FocusTarget {
     /// The editor of the active source document, with its cursor unchanged.
     DocumentEditor,
     /// The search field of the find bar: the one of the text that has the
-    /// keyboard ([`Shell::focused_text`]), or else of the active source document.
+    /// keyboard ([`Shell::is_text_focused`]), or else of the active source document.
     Find,
     /// The search field of the active source document's find and replace bar.
     DocumentReplace,
@@ -475,14 +475,6 @@ impl OutputLog {
     }
 }
 
-/// The lines of text in a view, such as the output of a program, while they
-/// have the keyboard.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FocusedText {
-    /// Whether some of the text is selected.
-    pub selected: bool,
-}
-
 /// The documents that one document shows as parts of itself.
 #[derive(Default)]
 struct HeldDocuments {
@@ -556,13 +548,11 @@ pub struct Shell {
     field_request: Option<(ViewTarget, String)>,
     line_command: Option<LineCommand>,
     review_command: Option<ReviewCommand>,
-    /// Documents whose editor has text selected, as the front end reports.
-    selections: BTreeSet<DocumentId>,
     /// Where the editor of each document has its cursor, as the front end reports.
     cursors: BTreeMap<DocumentId, TextPoint>,
     /// What each module counts in files.
     pub(crate) file_counts: BTreeMap<ModuleId, BTreeMap<PathBuf, FileCount>>,
-    focused_text: Option<FocusedText>,
+    text_focused: bool,
     pub(crate) requests: VecDeque<ShellRequest>,
 }
 
@@ -616,10 +606,9 @@ impl Default for Shell {
             field_request: None,
             line_command: None,
             review_command: None,
-            selections: BTreeSet::new(),
             cursors: BTreeMap::new(),
             file_counts: BTreeMap::new(),
-            focused_text: None,
+            text_focused: false,
             requests: VecDeque::new(),
         }
     }
@@ -1524,7 +1513,6 @@ impl Shell {
         if let Some(session) = document.provider.session() {
             session.clear_gutter();
         }
-        self.selections.remove(&document.id);
         self.cursors.remove(&document.id);
         self.groups.remove_document(document.id);
         self.trace.record(
@@ -2343,32 +2331,17 @@ impl Shell {
         (self.file_counts.values()).filter_map(move |files| files.get(path))
     }
 
-    /// Records whether the editor of `document` has text selected, for
-    /// commands such as Copy that need some. Called by the front end.
-    pub fn set_text_selected(&mut self, document: DocumentId, selected: bool) {
-        if selected {
-            self.selections.insert(document);
-        } else {
-            self.selections.remove(&document);
-        }
+    /// Records whether the lines of text in a view, such as the output of a
+    /// program, have the keyboard. Called by the front end.
+    pub fn set_text_focused(&mut self, focused: bool) {
+        self.text_focused = focused;
     }
 
-    /// Whether the editor of `document` has text selected, as the front end
-    /// last reported. False for a document it never reported.
-    pub fn text_selected(&self, document: DocumentId) -> bool {
-        self.selections.contains(&document)
-    }
-
-    /// Records whether the lines of text in a view have the keyboard.
-    pub fn set_focused_text(&mut self, text: Option<FocusedText>) {
-        self.focused_text = text;
-    }
-
-    /// The lines of text in a view that have the keyboard, as the front end
+    /// Whether the lines of text in a view have the keyboard, as the front end
     /// last reported. Commands on text, such as Find and Copy, are meant for
     /// them then, and not for the active document.
-    pub fn focused_text(&self) -> Option<FocusedText> {
-        self.focused_text
+    pub fn is_text_focused(&self) -> bool {
+        self.text_focused
     }
 }
 
@@ -2461,21 +2434,6 @@ mod tests {
         assert_eq!(shell.cursor(b), None);
         assert!(shell.close_document(0));
         assert_eq!(shell.cursor(a), None);
-    }
-
-    #[test]
-    fn selected_text_is_reported_per_document_and_forgotten_when_it_closes() {
-        let mut shell = shell_with(&["a", "b"]);
-        let (a, b) = (shell.documents[0].id, shell.documents[1].id);
-        assert!(!shell.text_selected(a));
-        shell.set_text_selected(a, true);
-        assert!(shell.text_selected(a));
-        assert!(!shell.text_selected(b));
-        shell.set_text_selected(a, false);
-        assert!(!shell.text_selected(a));
-        shell.set_text_selected(b, true);
-        assert!(shell.close_document(1));
-        assert!(!shell.text_selected(b));
     }
 
     #[test]

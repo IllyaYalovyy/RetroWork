@@ -88,7 +88,7 @@ pub fn run_commands_from_the_palette(ui: &mut Ui<'_>) -> Outcome {
     ui.press("ctrl-home")?;
     list_filter_and_run(ui)?;
     close_without_running(ui)?;
-    refuse_unavailable_command(ui)?;
+    refuse_commands_without_their_tab(ui)?;
     run_on_the_selection(ui)?;
     pick_palette_rows(ui)?;
     focus_requested_by_a_command(ui)?;
@@ -168,35 +168,8 @@ fn close_without_running(ui: &mut Ui<'_>) -> Outcome {
     escape_palette(ui, "doc.source")
 }
 
-/// Copy without selected text is listed with its reason, and neither Enter
-/// nor a click runs it.
-fn refuse_unavailable_command(ui: &mut Ui<'_>) -> Outcome {
-    ui.press("ctrl-home")?;
-    search_palette(ui, "copy")?;
-    let copy = palette_item("editor.copy");
-    expect_first_match(ui, "editor.copy", "Edit › Copy", "Ctrl+C")?;
-    let reason = ui.visible(&copy)?.disabled_reason;
-    if reason.as_deref() != Some("Nothing is selected") {
-        return Err(format!("`{copy}` is disabled with {reason:?}"));
-    }
-    ui.checkpoint("unavailable-command")?;
-    for by_pointer in [false, true] {
-        let mark = ui.trace_mark()?;
-        if by_pointer {
-            ui.click(&copy)?;
-        } else {
-            ui.press("enter")?;
-        }
-        ui.expect_trace(mark, &[("palette.refused", &copy)])?;
-        ui.expect_no_trace(mark, "command.executed")?;
-        ui.expect_focused(PALETTE_QUERY)?;
-    }
-    ui.expect_text_contains("status.message", "Copy cannot run: Nothing is selected")?;
-    escape_palette(ui, "doc.source")?;
-    refuse_commands_without_their_tab(ui)
-}
-
 /// Checks matching disabled reasons in the menu and palette without an open log.
+/// Neither Enter nor a click runs a command there.
 fn refuse_commands_without_their_tab(ui: &mut Ui<'_>) -> Outcome {
     const NO_LOG: &str = "no log is open; select one in Sources first";
     for (menu, item, command, query, path, chord, reason) in [
@@ -233,11 +206,17 @@ fn refuse_commands_without_their_tab(ui: &mut Ui<'_>) -> Outcome {
         if command == "logs.filter.clear" {
             ui.checkpoint("log-command-refused")?;
         }
-        let mark = ui.trace_mark()?;
-        ui.press("enter")?;
-        ui.expect_trace(mark, &[("palette.refused", &entry)])?;
-        ui.expect_no_trace(mark, "command.executed")?;
-        ui.expect_focused(PALETTE_QUERY)?;
+        for by_pointer in [false, true] {
+            let mark = ui.trace_mark()?;
+            if by_pointer {
+                ui.click(&entry)?;
+            } else {
+                ui.press("enter")?;
+            }
+            ui.expect_trace(mark, &[("palette.refused", &entry)])?;
+            ui.expect_no_trace(mark, "command.executed")?;
+            ui.expect_focused(PALETTE_QUERY)?;
+        }
         ui.expect_text_contains("status.message", &format!("cannot run: {reason}"))?;
         escape_palette(ui, "doc.source")?;
     }

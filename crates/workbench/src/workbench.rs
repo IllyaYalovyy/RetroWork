@@ -35,7 +35,7 @@ use std::{
 use futures::StreamExt as _;
 use gpui::{
     Action, AnyElement, AnyWindowHandle, App, AppContext as _, ClickEvent, Context, DispatchPhase,
-    Div, ElementId, Entity, FocusHandle, Focusable, InteractiveElement as _, IntoElement,
+    Div, ElementId, Entity, EntityId, FocusHandle, Focusable, InteractiveElement as _, IntoElement,
     KeyDownEvent, Keystroke, MouseButton, MouseDownEvent, ParentElement as _, Pixels, Render,
     ScrollHandle, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
     Subscription, Task, UniformListScrollHandle, WeakEntity, Window, WindowOptions, canvas,
@@ -201,6 +201,9 @@ pub struct Workbench {
     /// those that have the keyboard.
     texts: HashMap<String, render::ShownText>,
     focused_text: Option<String>,
+    /// The editor and the place in its text that a click with the middle button
+    /// inserts, as long as nothing else was selected.
+    offered: Option<(EntityId, Range<usize>)>,
     /// What the user looked for last in a text.
     last_search: Option<find::Search>,
     /// How the selection grew that an editor has now.
@@ -448,6 +451,7 @@ impl Workbench {
             markdown: HashMap::new(),
             texts: HashMap::new(),
             focused_text: None,
+            offered: None,
             last_search: None,
             growth: growth::Growth::default(),
             tab_strips: HashMap::new(),

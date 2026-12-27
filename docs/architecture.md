@@ -547,12 +547,14 @@ shows `context_menu.opened` and `context_menu.closed`.
 
 The editor's Cut, Copy and Paste are commands of the Editor module that queue
 `LineCommand::Cut`, `Copy` or `Paste`; the workbench answers with the editor
-component's own clipboard actions. Their availability needs selected text,
-which the workbench reports per document with `Shell::set_text_selected`
-whenever the editor's selection changes, so the items are disabled while
-nothing is selected. The workbench still refuses an empty selection, because
-the component would put an empty text on the clipboard. Undo, Redo and Select All
-work the same way. Expand Selection reads the text once with the grammar that also
+component's own clipboard actions. With nothing selected the component would put an
+empty text on the clipboard. `workbench/sources/keys.rs` answers these actions
+first then: it copies the whole lines of the carets and marks them on the clipboard
+item, so that a paste puts them above a line. It does the same with the actions for
+Ctrl+Left and Right, Ctrl+Backspace and Delete, and Home, whose places in code come
+from `platform::steps`, and with Enter in a comment (`next_comment_line`). The key
+bindings stay the component's. Undo, Redo and Select All
+work the same way as Cut. Expand Selection reads the text once with the grammar that also
 colours it, keeps the tree while the text stays, and remembers each step for Shrink
 Selection. None of the others is bound to a key: Ctrl+X, Ctrl+C, Ctrl+V,
 Ctrl+Z, Ctrl+Y and Ctrl+A remain the component's own, and the items only name them.
@@ -1206,8 +1208,9 @@ workbench editor shares.
 
 The editor registers `editor.font-family`, `editor.font-size`,
 `editor.tab-width`, `editor.insert-spaces`, `editor.soft-wrap`,
-`editor.show-whitespace` and `editor.indent-guides`. Each source document reports
-them in `SourceModel::style`, a `SourceStyle` of font family, font size, an
+`editor.show-whitespace`, `editor.indent-guides` and `editor.continue-comments`.
+Each source document reports them in `SourceModel::style`, a `SourceStyle` of font
+family, font size, an
 `Indentation` (width, tabs or spaces, and its `IndentationOrigin`), wrapping and
 marks. Its commands Source Text, Code Folds and Add Caret each offer their
 variants as choices. The first writes the settings; the other two ask the front
