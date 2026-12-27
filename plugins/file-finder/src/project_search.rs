@@ -12,9 +12,9 @@ use crate::{
 use retrowork_editor::found::{FoundFile, FoundList, FoundLists, SeenText};
 use retrowork_platform::{
     ActivationContext, ActivationError, BarModel, CommandContext, CommandDefinition, CommandError,
-    CommandId, DocumentObserver, FieldInput, FieldValue, Followed, FormField, InputAction, MenuId,
-    ModuleResource, Shell, Tone, TreeModel, ViewContent, ViewEvent, ViewId, ViewLocation,
-    ViewProvider, counted,
+    CommandId, DocumentObserver, FieldInput, FieldValue, Followed, FormField, InputAction,
+    MenuContext, MenuId, ModuleResource, Shell, Tone, TreeModel, ViewContent, ViewEvent, ViewId,
+    ViewLocation, ViewProvider, counted,
     workspace_edit::{DiskCompletion, EditError, WorkspaceEdit},
 };
 use retrowork_projects::{OpenProject, ProjectWorkspace};
@@ -41,6 +41,8 @@ pub const VIEW_SEARCH: &str = "finder.search";
 pub const COMMAND_SEARCH: &str = "finder.find-in-projects";
 /// Shows the view with a text to replace what is found with.
 pub const COMMAND_REPLACE: &str = "finder.replace-in-projects";
+/// Shows the view for the folder that is highlighted in a project tree.
+pub const COMMAND_SEARCH_FOLDER: &str = "finder.find-in-folder";
 /// Takes the last replacement back as one edit.
 pub const COMMAND_UNDO_REPLACE: &str = "finder.undo-project-replacement";
 
@@ -108,6 +110,21 @@ pub(super) fn contribute(
         cx.key_binding(key, command.clone(), None)?;
         let item = id.trim_start_matches("finder.");
         cx.menu_item(edit.clone(), item, title, command, None, order)?;
+    }
+    let folder = CommandId::literal(COMMAND_SEARCH_FOLDER);
+    let title = "Find in Folder";
+    let (searched, available) = (search.clone(), search.clone());
+    cx.register_command(
+        CommandDefinition::new(folder.clone(), title, move |cx| searched.show_folder(cx))
+            .available_when(move |_, _, _| available.folder().map(drop))
+            .hide_when_unavailable(),
+    )?;
+    for tree in [
+        retrowork_projects::VIEW_FILES,
+        retrowork_projects::VIEW_TREE,
+    ] {
+        let row = MenuContext::TreeNode(ViewId::literal(tree));
+        cx.context_menu_item(row, "find-in-folder", title, folder.clone(), None, 304)?;
     }
     let undo = CommandId::literal(COMMAND_UNDO_REPLACE);
     let title = "Undo Project Replacement";
@@ -366,6 +383,16 @@ impl Worker {
     }
 }
 
+/// What to type to search only `folder`, which is a path in the project. A
+/// character with a meaning of its own there stands for any other.
+fn files_below(folder: &Path) -> String {
+    if folder.as_os_str().is_empty() {
+        return String::new();
+    }
+    let has_meaning = |character| "*?[]{}\\,".contains(character);
+    format!("/{}", folder.display()).replace(has_meaning, "?")
+}
+
 /// The text that is selected in the active source, if it is a part of one line.
 fn selected_text(shell: &Shell) -> Option<String> {
     let session = shell.active_document()?.provider.analysis_session()?;
@@ -398,6 +425,30 @@ impl Search {
         cx.shell.show_view(view.clone());
         cx.shell.request_field(view, field);
         self.start(false, cx);
+    }
+
+    /// Which files to search for the folder that is highlighted in a project tree.
+    fn folder(&self) -> Result<String, String> {
+        let workspace = &self.0.workspace;
+        let folder = (workspace.highlighted_path())
+            .filter(|path| path.is_dir())
+            .ok_or("highlight a folder of a project first")?;
+        let project = workspace.project().ok_or("no project is open")?;
+        let inside = (folder.strip_prefix(&project.root))
+            .map_err(|_| "the folder is not in the current project")?;
+        Ok(files_below(inside))
+    }
+
+    /// Shows the view as [`Self::show`] does, for the highlighted folder.
+    fn show_folder(&self, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
+        let files = self.folder().map_err(CommandError::failed)?;
+        {
+            let options = &mut self.0.state.borrow_mut().options;
+            options.files = files;
+            options.scope = Scope::Project;
+        }
+        self.show(false, cx);
+        Ok(())
     }
 
     /// The open projects to search. When the open files are searched, the last one

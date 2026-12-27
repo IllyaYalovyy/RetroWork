@@ -2,7 +2,7 @@
 
 use super::*;
 use retrowork_file_finder::project_search::{
-    COMMAND_REPLACE, COMMAND_SEARCH, COMMAND_UNDO_REPLACE, VIEW_SEARCH,
+    COMMAND_REPLACE, COMMAND_SEARCH, COMMAND_SEARCH_FOLDER, COMMAND_UNDO_REPLACE, VIEW_SEARCH,
 };
 use retrowork_platform::{
     BarModel, DocumentId, FieldInput, FieldValue, StateStore, TreeModel, TreeNode,
@@ -168,6 +168,36 @@ fn a_text_is_found_while_it_is_typed_and_in_documents_as_they_are() {
     // Without a text there is nothing to list.
     type_in(&mut platform, "query", "");
     assert!(lines(&platform).is_empty());
+}
+
+#[test]
+fn the_folder_that_is_highlighted_is_searched() {
+    let (_folder, root) = files(
+        "folders",
+        &[("a, b/one.rs", "text\n"), ("two.rs", "text\n")],
+    );
+    let mut platform = platform();
+    open_project(&mut platform, &root);
+    let tree = ViewTarget::View(ViewId::literal(retrowork_projects::VIEW_FILES));
+    let highlight = |platform: &mut Platform, row: &str| {
+        let row = format!("p1/files/file:{row}");
+        platform
+            .view_event(&tree, ViewEvent::TreeSelect(row))
+            .unwrap();
+    };
+    highlight(&mut platform, "a, b");
+    command(&mut platform, COMMAND_SEARCH_FOLDER).unwrap();
+    type_in(&mut platform, "query", "text");
+    assert_eq!(text_of(&platform, "files"), "/a? b");
+    assert_eq!(lines(&platform), ["a, b/one.rs:1: [text]"]);
+
+    highlight(&mut platform, "two.rs");
+    let folder = CommandId::literal(COMMAND_SEARCH_FOLDER);
+    let reason = platform.command_disabled_reason(&folder, None);
+    assert_eq!(
+        reason.as_deref(),
+        Some("highlight a folder of a project first")
+    );
 }
 
 #[test]

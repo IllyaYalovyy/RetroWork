@@ -903,13 +903,15 @@ edits: a line that moved leads to its new place, and one that no longer has the
 match says **changed** or **deleted**.
 
 The second field limits the search to some files: names, folders or paths with
-commas between them, such as `*.rs, src/bin, !tests`. An exclamation mark leaves
-files out, and a slash at the start stands for the folder of the project. The
-list beside it chooses the current project, the open files or all open projects.
-Text that is not saved is searched as it is on the screen. The same files are
-left out as in Find File; the last button includes generated files, `vendor`,
-`node_modules` and the folders of libraries. The list ends at 1,000 lines. Files
-over 4 MiB are not searched, and the line behind the fields says so.
+commas between them, such as `*.rs, src/bin, !tests`. An exclamation mark
+leaves files out, and a slash at the start stands for the folder of the
+project. **Find in Folder** in the context menu of a folder fills this field.
+The list beside it chooses the current project, the open files or all open
+projects. Text that is not saved is searched as it is on the screen. The same
+files are left out as in Find File; the last button includes generated files,
+`vendor`, `node_modules` and the folders of libraries. The list ends at 1,000
+lines. Files over 4 MiB are not searched, and the line behind the fields says
+so.
 
 **Edit > Replace in Projects** (`Ctrl+Shift+H`) adds a field for the new text.
 Each line in the list then shows the old text struck through with the new one
