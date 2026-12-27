@@ -116,14 +116,14 @@ fn read_rows(root: &Path) -> Result<Vec<Row>, String> {
         Ok((rows, tags))
     };
     let (mut rows, tags) = commits().map_err(|error| error.to_string())?;
-    for branch in sync::read_branches(root)? {
-        let (name, kind) = branch
-            .label
-            .rsplit_once(" · ")
-            .unwrap_or((&branch.label, ""));
-        let since = Base::Since(Since::Branch(branch.reference.clone()));
-        let detail = format!("{kind} branch");
-        rows.push(Row::new(&since, name.to_owned(), detail));
+    for branch in branches::read_branches(root)? {
+        let kind = if branch.is_remote() {
+            "Remote"
+        } else {
+            "Local"
+        };
+        let since = Base::Since(Since::Branch(branch.reference));
+        rows.push(Row::new(&since, branch.name, format!("{kind} branch")));
     }
     rows.extend(tags);
     Ok(rows)

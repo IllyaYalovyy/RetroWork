@@ -136,7 +136,7 @@ pub use module::{
     ModuleReport, ModuleState, PLATFORM_API_VERSION, RejectReason,
 };
 pub use package::{Package, PackageError, load_packages};
-pub use palette::{PaletteCommand, PaletteMatch, matching_commands};
+pub use palette::{PaletteCommand, PaletteMatch, matching_commands, matching_names};
 pub use platform::{Platform, PlatformBuilder, RecoveryOffer, RefusedDraft, ViewTarget};
 pub use profiles::ProfileSpec;
 pub use services::{

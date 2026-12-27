@@ -91,6 +91,7 @@ impl Workbench {
                         .relative()
                         .py_4()
                         .px_3()
+                        .text_size(px(FONT_SIZE))
                         .text_color(text_muted())
                         .child(text.clone())
                         .child(

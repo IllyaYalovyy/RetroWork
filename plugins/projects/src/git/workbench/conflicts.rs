@@ -679,7 +679,6 @@ mod tests {
     fn a_branch_is_chosen_to_merge_it_or_to_go_onto_it() {
         let mut fixture = Fixture::new();
         fixture.open_project();
-        let git = fixture.platform.services().get::<Git>().unwrap();
         let mut visits = 0;
         for (command, placeholder, ends) in [
             (
@@ -705,20 +704,18 @@ mod tests {
             }
             fixture.execute(command).unwrap();
             let dialog = ViewId::literal(command);
-            let branches = |platform: &Platform| match platform.view_content(&dialog) {
-                Some(ViewContent::Tree(tree)) if !tree.roots.is_empty() => Some(tree),
+            let list = |platform: &Platform| match platform.view_content(&dialog) {
+                Some(ViewContent::Chooser(list)) if !list.busy => Some(list),
                 _ => None,
             };
-            await_git(&mut fixture.platform, |platform| {
-                git.idle().is_ok() && branches(platform).is_some()
-            });
-            let shown = branches(&fixture.platform).unwrap();
-            let rows: Vec<_> = shown.roots.iter().map(|row| &*row.label).collect();
-            assert_eq!(rows, ["main · Local"], "nothing happens with topic itself");
-            assert_eq!(shown.input.unwrap().placeholder, placeholder);
+            await_git(&mut fixture.platform, |platform| list(platform).is_some());
+            let shown = list(&fixture.platform).unwrap();
+            let rows: Vec<_> = shown.rows.iter().map(|row| &*row.label).collect();
+            assert_eq!(rows, ["main"], "nothing happens with topic itself");
+            assert_eq!(shown.placeholder, placeholder);
             let target = ViewTarget::View(dialog.clone());
-            let enter = ViewEvent::InputSubmitted("main".into());
-            fixture.platform.view_event(&target, enter).unwrap();
+            let take = ViewEvent::RowActivate(0);
+            fixture.platform.view_event(&target, take).unwrap();
             await_git(&mut fixture.platform, |platform| {
                 platform.shell().status() == ends
             });

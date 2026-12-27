@@ -1018,7 +1018,7 @@ impl Module for ProjectsModule {
         let ask_before_saving = cx.setting(SettingDefinition::new(
             "projects.ask-before-saving",
             false,
-            "Ask before Build, Run, Test and Debug save the files you changed.",
+            "Ask before Build, Run, Test, Debug and Git save the files you changed.",
         ))?;
         let local_state = self.local_state.clone();
         let workspace = ProjectWorkspace::new(registry, local_state, ask_before_saving);

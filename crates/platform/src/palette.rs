@@ -274,11 +274,7 @@ pub fn matching_commands(
         };
         return (0..commands.len()).map(all).collect();
     }
-    let mut search = Search {
-        pattern: Pattern::parse(query, CaseMatching::Smart, Normalization::Smart),
-        matcher: Matcher::new(Config::DEFAULT),
-        buffer: Vec::new(),
-    };
+    let mut search = Search::new(query);
     let whole = query.to_lowercase();
     let mut found: Vec<_> = (commands.iter().enumerate())
         .filter_map(|(index, command)| {
@@ -310,6 +306,29 @@ pub fn matching_commands(
         .collect()
 }
 
+/// The `names` that `query` matches, best first. Its words match them as those for
+/// [`matching_commands`] match a name. Among equal scores a name that is the whole
+/// query comes first, and then the order of the `names` counts. A blank query keeps
+/// every name in its order.
+pub fn matching_names<'a>(
+    names: impl IntoIterator<Item = &'a str>,
+    query: &str,
+) -> Vec<PaletteMatch> {
+    let mut search = Search::new(query);
+    let whole = query.trim().to_lowercase();
+    let mut found: Vec<_> = (names.into_iter().enumerate())
+        .filter_map(|(index, name)| {
+            let (score, letters) = search.find(name)?;
+            let order = (Reverse(score), name.to_lowercase() != whole, index);
+            Some((order, places(letters, 0)))
+        })
+        .collect();
+    found.sort_unstable();
+    (found.into_iter())
+        .map(|((.., index), letters)| PaletteMatch { index, letters })
+        .collect()
+}
+
 /// A query and what the matcher needs to compare it with texts.
 struct Search {
     pattern: Pattern,
@@ -318,6 +337,14 @@ struct Search {
 }
 
 impl Search {
+    fn new(query: &str) -> Self {
+        Self {
+            pattern: Pattern::parse(query, CaseMatching::Smart, Normalization::Smart),
+            matcher: Matcher::new(Config::DEFAULT),
+            buffer: Vec::new(),
+        }
+    }
+
     /// How well the query matches `text` and the positions of the characters
     /// that match, or `None` if one of its words does not.
     fn find(&mut self, text: &str) -> Option<(u32, Vec<u32>)> {
@@ -344,16 +371,18 @@ impl Search {
             let start = path.chars().count() - command.name.chars().count();
             self.find(path).map(|(_, letters)| (start, letters))
         });
-        let Some((start, positions)) = found else {
-            return Vec::new();
-        };
-        let mut letters: Vec<_> = (positions.into_iter())
-            .filter_map(|position| (position as usize).checked_sub(start))
-            .collect();
-        letters.sort_unstable();
-        letters.dedup();
-        letters
+        found.map_or_else(Vec::new, |(start, letters)| places(letters, start))
     }
+}
+
+/// The `letters` from `start` on, counted from there, in order.
+fn places(letters: Vec<u32>, start: usize) -> Vec<usize> {
+    let mut places: Vec<_> = (letters.into_iter())
+        .filter_map(|letter| (letter as usize).checked_sub(start))
+        .collect();
+    places.sort_unstable();
+    places.dedup();
+    places
 }
 
 /// Whether the matched `letters` of `text` look meant: in each word they touch

@@ -192,6 +192,11 @@ pub enum RowKind {
     File,
     /// A Git worktree.
     Repository,
+    /// A branch of a Git repository.
+    Branch {
+        /// Whether it is one of a remote repository.
+        remote: bool,
+    },
     /// A commit. Who made it and when stand at the end of its row.
     Commit,
     /// The files under review.

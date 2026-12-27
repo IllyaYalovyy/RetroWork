@@ -444,8 +444,16 @@ commit actions. Cancellation signals Git's process group. Once it exits, the
 workbench releases the document lease and rereads Git and editor state.
 Cancellation leaves any changes Git already published in place.
 
-Switch protects ignored paths and does not allow Git to guess the branch.
-Selecting a remote ref asks Git to create a local tracking branch. New Branch
+The list of branches takes the keyboard before the branches were read, and an Enter
+that comes too early waits for them. The branches that the reflog of `HEAD` names come
+first, the last one of them on top. The other local ones and then the remote ones
+follow, each by the time of their last commits. `matching_names` finds them as the
+palette finds commands: by the beginnings of words or by three letters in a row, so
+that the name of a new branch seldom looks like that of another one.
+
+Switch protects ignored paths and does not allow Git to guess the branch. It lists a
+remote branch only if the local one of that name does not match, too. Taking it leads
+to that local branch, or asks Git to create one that tracks it. New Branch
 creates and switches at HEAD. Merge Branch and Rebase Onto choose from the
 same list without the current branch, and never stash changes by themselves. A
 merge calls the branch by its short name, which Git puts into the message of
@@ -479,11 +487,13 @@ latest stash. There is no remote editor or interactive terminal. Use
 configured credential helpers, SSH agents or askpass programs for
 authentication.
 
-Before a worktree update, Projects refuses unsaved and saving editor
-sessions and reserves clean open files until the process exits. The existing
-editor watch path adopts changes in clean buffers and reports missing files
-or conflicts. External Git commands may still update the worktree. Changes
-made outside the IDE are discovered by the periodic Git refresh.
+Before a worktree update, Projects saves the edits in that worktree exactly as they
+are and waits for saves under way, with a question before if
+`projects.ask-before-saving` is on. Git starts only if all of them succeed.
+Projects then reserves the open files until the process exits. The existing editor
+watch path adopts changes in clean buffers and reports missing files or conflicts.
+External Git commands may still update the worktree. Changes made outside the IDE
+are discovered by the periodic Git refresh.
 
 ## Modules and contributions
 

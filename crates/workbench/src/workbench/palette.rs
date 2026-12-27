@@ -262,6 +262,7 @@ impl Workbench {
                     .relative()
                     .py_4()
                     .px_3()
+                    .text_size(px(FONT_SIZE))
                     .text_color(text_muted())
                     .child(text)
                     .child(Probe::new("palette.empty", Role::Text, text).element(&empty_frame))

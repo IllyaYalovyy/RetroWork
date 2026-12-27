@@ -556,11 +556,16 @@ A folder stands for the files in it, but not for hidden ones in there.
 ## Switch branches and sync with remotes
 
 Open the Git menu or click the branch indicator for the active project.
-Choose **Switch Branch** (Ctrl+Alt+B) and type to filter local and
-remote-tracking branches. Switch to a remote branch to create its local
-tracking branch. **New Branch** creates and checks out a branch at HEAD.
+
+**Switch Branch** (Ctrl+Alt+B) lists the branches with their last commits. Those
+that you left last come first, so Enter goes back to the one before. Type a part of
+a name to find another one. A remote branch leads to the one here that follows it,
+which Git makes if there is none. If no branch has the name that you typed, Enter
+offers to make it. **New Branch** (Ctrl+Alt+Shift+B) asks for a name right away. The
+new branch starts at the last commit, and spaces in its name become dashes.
+
 **Merge Branch** brings what another branch has into yours. **Rebase Onto** puts
-the commits of your branch on top of another one.
+the commits of your branch on top of another one. Both have the same list.
 
 **Fetch**, **Pull** and **Push** (Ctrl+Shift+K) use native Git with the repository's
 configured remotes, credential helpers and SSH. The status bar shows beside the
@@ -580,10 +585,10 @@ something fails.
 Use **Cancel Git Task** to stop a running command. Git has no terminal in the
 workbench, so authentication needs an agent, helper or askpass program.
 
-Save editor drafts before changing the worktree. Switch and Pull refuse
-overwrites of conflicting local files, and clean editors follow changes
-on disk. **Stash** saves staged and unstaged tracked changes. **Pop** applies
-the latest stash.
+Git works with the files on disk, so whatever changes them saves your edits first.
+Git refuses to overwrite a file whose changes are not committed, and open files
+follow what changes on disk. **Stash** puts staged and unstaged changes of tracked
+files aside. **Pop** applies the latest stash.
 [Git synchronization limits](docs/architecture.md#branches-and-remotes)
 
 ## Resolve conflicts
@@ -1578,8 +1583,9 @@ does not stop other documents from saving.
 Tabs with unsaved changes show `*`. Closing one, or the application, offers to
 save it: Enter saves, Escape goes back to the text, and **Don't Save** gives the
 changes up. Saves in progress must finish first.
-Build, Run, Test and Debug save the files of the project that you changed. To
-be asked first, set `ask-before-saving = true` inside `[projects]`.
+Build, Run, Test and Debug save the files of the project that you changed, and so
+does Git before it changes files. To be asked first, set `ask-before-saving = true`
+inside `[projects]`.
 Saves preserve supported Unix ownership and permissions, plus ACLs and
 extended attributes on Linux, and reject detected disk conflicts. A metadata
 update the filesystem explicitly reports as unsupported is skipped. Other

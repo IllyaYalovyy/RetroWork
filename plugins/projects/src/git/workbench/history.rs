@@ -718,8 +718,8 @@ impl Git {
         let (root, id) = self.listed_commit()?;
         let state = self.history.0.borrow();
         let summary = state.current().map(|entry| entry.commit.summary.clone());
-        self.ask_for_branch(root, (id, summary.unwrap_or_default()), cx.shell);
-        Ok(())
+        let start = (id, summary.unwrap_or_default());
+        self.ask_for_branch(&root, String::new(), Some(start), cx.shell)
     }
 
     /// Makes a commit with the changes of the selected one, or with their reverse. Of
@@ -874,7 +874,7 @@ impl ViewProvider for Pane {
 mod tests {
     use std::fs;
 
-    use retrowork_platform::{Platform, TextPoint, ViewTarget, review::ReviewModel};
+    use retrowork_platform::{PathRequest, Platform, TextPoint, ViewTarget, review::ReviewModel};
 
     use super::{super::tests::platform, *};
     use crate::{
@@ -1108,9 +1108,11 @@ mod tests {
         git(&fixture.root, &["reset", "--hard"]);
         fixture.select(all[2]);
         fixture.run("git.branch-at-commit");
-        let dialog = ViewTarget::View(ViewId::literal("git.new-branch"));
-        let name = ViewEvent::InputSubmitted("early".into());
-        fixture.platform.view_event(&dialog, name).unwrap();
+        let Some(PathRequest::Name(request)) = fixture.platform.shell_mut().take_path_request()
+        else {
+            panic!("the branch needs a name");
+        };
+        fixture.platform.answer_name(request, "early".into());
         fixture.await_commits(&all[2..], "early");
         assert!(!note.exists());
 

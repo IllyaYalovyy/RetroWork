@@ -20,7 +20,7 @@ pub(super) fn project_window(cx: &mut TestAppContext, root: &Path) -> Headless {
         fs::write(root.join(name), format!("text of {name}\n")).unwrap();
     }
     for args in [
-        &["init"][..],
+        &["init", "-b", "main"][..],
         &["config", "user.name", "Fixture"],
         &["config", "user.email", "fixture@example.invalid"],
         &["config", "commit.gpgsign", "false"],
@@ -260,6 +260,40 @@ fn a_commit_has_the_checked_files_and_a_message_of_many_lines(cx: &mut TestAppCo
     let commit = git_fixture(&root, &["show", "--format=%B", "--name-only"]).unwrap();
     let lines: Vec<_> = commit.lines().filter(|line| !line.is_empty()).collect();
     assert_eq!(lines, ["Say more", "in two lines", "b.txt"]);
+}
+
+#[gpui::test]
+fn branches_are_switched_and_made_from_one_list(cx: &mut TestAppContext) {
+    const LIST: &str = "view.git.switch-branch.query";
+    const NAME: &str = "dialog.new-branch.name";
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().canonicalize().unwrap();
+    let mut driver = project_window(cx, &root);
+    git_fixture(&root, &["branch", "docs"]).unwrap();
+    let mut ui = Ui::new(&mut driver);
+    ui.expect_text_contains("status.git", "main").unwrap();
+    // The list has the keyboard at once.
+    ui.press("ctrl-alt-b").unwrap();
+    ui.expect_focused(LIST).unwrap();
+    ui.type_text("doc").unwrap();
+    ui.press("enter").unwrap();
+    ui.expect_absent(LIST).unwrap();
+    ui.expect_text_contains("status.git", "docs").unwrap();
+
+    // It leads to the question for a name when nothing matches.
+    ui.press("ctrl-alt-b").unwrap();
+    ui.type_text("new idea").unwrap();
+    ui.expect_text(
+        "view.git.switch-branch.empty",
+        "No branch matches. Enter makes a new one",
+    )
+    .unwrap();
+    ui.press("enter").unwrap();
+    ui.expect_text(NAME, "new idea").unwrap();
+    ui.expect_focused(NAME).unwrap();
+    ui.expect_absent(LIST).unwrap();
+    ui.press("enter").unwrap();
+    ui.expect_text_contains("status.git", "new-idea").unwrap();
 }
 
 /// The line above a text says where the file and the caret are. A folder leads to its

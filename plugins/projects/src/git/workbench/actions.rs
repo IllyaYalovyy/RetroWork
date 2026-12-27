@@ -7,6 +7,7 @@ use retrowork_platform::{
     Answer, CommandDefinition, Completion, InputAction, InputModel, MenuContext, ModuleResource,
     Question,
     document_file::FileIdentity,
+    document_session::SaveStatus,
     review::left_to_merge,
     task::{self, TaskEvent, TaskHandle},
 };
@@ -769,19 +770,15 @@ impl Git {
         if result.is_ok() {
             self.end_review_of_file(root, cx.shell);
         }
-        let dirty = dirty_paths(cx.shell, root, identities);
-        let message = match result {
-            Ok(label) if dirty.is_empty() => label.to_owned(),
-            Ok(label) => format!(
+        let unsaved = unsaved_files(cx.shell, root, identities);
+        match result {
+            Ok(label) if unsaved.is_empty() => cx.shell.set_status(label),
+            Ok(label) => cx.shell.set_status(format!(
                 "{label}. Staged content may differ from unsaved editor text in {}.",
-                dirty.join(", ")
-            ),
-            Err(error) => {
-                cx.shell.output().append(&error, Tone::Error);
-                error
-            }
-        };
-        cx.shell.set_status(message);
+                named(&unsaved, root)
+            )),
+            Err(error) => cx.shell.report_failure(error),
+        }
         self.refresh_after_write(cx);
     }
 
@@ -829,31 +826,29 @@ impl ModuleResource for Git {
     }
 }
 
-pub(super) fn dirty_paths(
+/// The files of the worktree at `root` whose text in the editor is not on disk yet.
+pub(super) fn unsaved_files(
     shell: &Shell,
     root: &Path,
     identities: Option<&[FileIdentity]>,
-) -> Vec<String> {
-    shell
-        .documents()
-        .iter()
+) -> BTreeMap<PathBuf, SaveStatus> {
+    (shell.documents().iter())
         .filter_map(|document| {
             let session = document.provider.session()?;
             let path = session.backing_path()?;
             let status = session.status();
-            if !status.dirty && !status.saving {
-                return None;
-            }
             // An incomplete scan cannot rule out an alias of a tracked file.
-            let relevant = worktree_file(&path, session.file_identity(), root, identities);
-            relevant.then(|| {
-                path.strip_prefix(root)
-                    .unwrap_or(&path)
-                    .display()
-                    .to_string()
-            })
+            let is_inside = worktree_file(&path, session.file_identity(), root, identities);
+            ((status.dirty || status.saving) && is_inside).then_some((path, status))
         })
         .collect()
+}
+
+/// The names of `files` in the worktree at `root`.
+pub(super) fn named(files: &BTreeMap<PathBuf, SaveStatus>, root: &Path) -> String {
+    let names =
+        (files.keys()).map(|file| file.strip_prefix(root).unwrap_or(file).to_string_lossy());
+    names.collect::<Vec<_>>().join(", ")
 }
 
 pub(super) fn worktree_file(

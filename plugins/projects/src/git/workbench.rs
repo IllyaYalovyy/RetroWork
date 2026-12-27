@@ -3,6 +3,7 @@
 mod actions;
 mod affected;
 mod blame;
+mod branches;
 mod changes;
 mod compare;
 mod conflicts;
@@ -532,7 +533,8 @@ impl Git {
 
 impl DocumentObserver for Git {
     fn update_documents(&self, cx: &mut CommandContext<'_>) {
-        // A file that a write waits for may have been saved.
+        // A file that a task or a write waits for may have been saved.
+        self.start_waiting(cx);
         self.write_next(cx);
         self.follow_line(cx);
         self.follow_history(cx);
@@ -863,7 +865,7 @@ mod tests {
         }
     }
 
-    fn open_session(
+    pub(super) fn open_session(
         platform: &mut Platform,
         path: &Path,
     ) -> (

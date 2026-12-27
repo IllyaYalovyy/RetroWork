@@ -1,16 +1,17 @@
-//! Branch dialogs and native synchronization for the active project's worktree.
+//! Runs Git for the active project's worktree and shows what it prints.
 
-use std::{cell::Cell, iter};
+use std::cell::Cell;
 
 use gix::{ObjectId, bstr::ByteSlice as _, config::Boolean};
 use retrowork_platform::{
-    Answer, BarModel, FocusTarget, InputAction, InputModel, Question, counted,
+    Answer, BarModel, FocusTarget, InputAction, Question, counted, document_session::SaveStatus,
     review::left_to_merge,
 };
 
 use super::{
+    branches::{Choice, MERGE, NEW, REBASE, SWITCH},
     conflicts::{is_ended_by_commit, refusal},
-    review::open_at_conflict,
+    review::{open_at_conflict, save_exactly},
     *,
 };
 use crate::git::{
@@ -21,20 +22,14 @@ use crate::git::{
 };
 
 const OUTPUT: &str = "git.output";
-const SWITCH: &str = "git.switch-branch";
-const NEW: &str = "git.new-branch";
-const MERGE: &str = "git.merge-branch";
-const REBASE: &str = "git.rebase";
 const COMMIT: &str = "git.commit";
 pub(super) const UNDO_COMMIT: &str = "git.undo-commit";
 const PULL: &str = "git.pull";
 const PUSH: &str = "git.push";
 pub(super) const CONTINUE: &str = "git.continue";
 pub(super) const ABORT: &str = "git.abort";
-const MAX_BRANCHES: usize = 10_000;
-const MAX_MATCHES: usize = 100;
 /// How many digits of a commit's id name it.
-const SHORT_ID: usize = 7;
+pub(super) const SHORT_ID: usize = 7;
 /// The most commits that a question names.
 const MAX_NAMED: usize = 8;
 /// What Git writes behind a branch that it does not push, because the remote one has
@@ -287,11 +282,10 @@ impl Operation {
         all.find_map(|(operation, known, ..)| (known == name).then_some(operation))
     }
 
-    /// The dialog that asks for the branch, if it needs one.
-    fn dialog(self) -> Option<&'static str> {
+    /// The list that asks for a branch, if it is about one that exists.
+    fn list(self) -> Option<&'static str> {
         match self {
             Self::Switch => Some(SWITCH),
-            Self::New => Some(NEW),
             Self::Merge => Some(MERGE),
             Self::Rebase => Some(REBASE),
             _ => None,
@@ -378,114 +372,11 @@ impl Operation {
     }
 }
 
-pub(super) struct Branch {
-    /// Its full name.
-    pub(super) reference: String,
-    /// What to call it in a merge: its short name, unless a tag has that name, too.
-    name: String,
-    /// Its short name and whether it is a local or a remote one.
-    pub(super) label: String,
-    search: String,
-}
-
-/// Lists the local and the remote branches. Performs repository I/O.
-pub(super) fn read_branches(root: &Path) -> Result<Vec<Branch>, String> {
-    let read = || -> Result<Vec<Branch>, String> {
-        let repo = repository::discover(root)
-            .map_err(|error| error.to_string())?
-            .filter(|repo| repo.workdir() == Some(root))
-            .ok_or("The worktree changed")?;
-        let refs = repo.references().map_err(|error| error.to_string())?;
-        let mut branches = Vec::new();
-        for (iter, prefix, kind) in [
-            (
-                refs.local_branches().map_err(|error| error.to_string())?,
-                "refs/heads/",
-                "Local",
-            ),
-            (
-                refs.remote_branches().map_err(|error| error.to_string())?,
-                "refs/remotes/",
-                "Remote",
-            ),
-        ] {
-            for (index, reference) in iter.enumerate() {
-                if index == MAX_BRANCHES {
-                    return Err("Too many Git branches to list".into());
-                }
-                let reference = reference.map_err(|error| error.to_string())?;
-                if matches!(reference.target(), gix::refs::TargetRef::Symbolic(_)) {
-                    continue;
-                }
-                let Ok(full_name) = std::str::from_utf8(reference.name().as_bstr()) else {
-                    continue;
-                };
-                if let Some(name) = full_name.strip_prefix(prefix) {
-                    let label = format!("{name} · {kind}");
-                    let tag = repo.try_find_reference(&format!("refs/tags/{name}"));
-                    let is_tag = matches!(tag, Ok(Some(_)));
-                    branches.push(Branch {
-                        name: if is_tag { full_name } else { name }.to_owned(),
-                        reference: full_name.to_owned(),
-                        search: label.to_lowercase(),
-                        label,
-                    });
-                }
-            }
-        }
-        branches.sort_unstable_by(|a, b| a.label.cmp(&b.label));
-        Ok(branches)
-    };
-    read().map_err(|error| format!("Cannot read Git branches: {error}"))
-}
-
-#[derive(Default)]
-struct BranchForm {
-    root: PathBuf,
-    /// The commit at which a new branch starts, with its subject, unless it is the one
-    /// that is checked out.
-    start: Option<(ObjectId, String)>,
-    /// The branch that is checked out.
-    current: String,
-    revision: u64,
-    branches: Vec<Branch>,
-    filter: String,
-    selected: Option<String>,
-    error: Option<String>,
-}
-
-impl BranchForm {
-    fn matches<'a>(&'a self, filter: &str) -> impl Iterator<Item = &'a Branch> {
-        let filter = filter.to_lowercase();
-        self.branches
-            .iter()
-            .filter(move |branch| branch.search.contains(&filter))
-    }
-
-    fn input(&self, operation: Operation, enabled: bool) -> InputModel {
-        let current = &self.current;
-        let (placeholder, id, label) = match operation {
-            Operation::New => ("Branch name".to_owned(), "create", "Create"),
-            Operation::Merge => (format!("Branch to merge into {current}"), "merge", "Merge"),
-            Operation::Rebase => (format!("Branch to put {current} onto"), "rebase", "Rebase"),
-            _ => ("Filter branches".to_owned(), "switch", "Switch"),
-        };
-        InputModel {
-            revision: self.revision,
-            placeholder,
-            actions: vec![InputAction {
-                id,
-                label: label.into(),
-                enabled,
-            }],
-            ..InputModel::default()
-        }
-    }
-}
-
 #[derive(Default)]
 pub(super) struct Sync {
-    form: RefCell<BranchForm>,
+    /// The list of branches that was opened last.
+    pub(super) choice: RefCell<Option<Choice>>,
+    waiting: RefCell<Option<Waiting>>,
     output: RefCell<TextLog>,
     summary: RefCell<Option<TextLine>>,
     running: Cell<bool>,
@@ -497,6 +388,14 @@ impl Sync {
     pub(super) fn running(&self) -> bool {
         self.running.get()
     }
+}
+
+/// A task that starts as soon as the user's edits are on disk.
+struct Waiting {
+    operation: Operation,
+    root: PathBuf,
+    /// The branch or the commit that it is about, and more.
+    names: Vec<String>,
 }
 
 /// What a Git task is called, and whether it can stop at files that Git cannot merge.
@@ -518,7 +417,8 @@ struct Ended {
     is_unchanged: bool,
 }
 
-struct SyncView(Rc<Git>, Operation);
+/// Shows what Git printed.
+struct Printed(Rc<Git>);
 
 impl Git {
     pub(super) fn contribute_sync(
@@ -551,7 +451,6 @@ impl Git {
             let title = label.trim_start_matches("Git ");
             cx.menu_item(MenuId::literal(MENU_GIT), name, title, id, None, order)?;
         }
-        cx.key_binding("ctrl-alt-b", CommandId::literal(SWITCH), None)?;
         cx.key_binding("ctrl-shift-k", CommandId::literal(PUSH), None)?;
         self.contribute_commit(cx)?;
         for (command, words) in [
@@ -568,41 +467,9 @@ impl Git {
         ] {
             cx.command_keywords(&CommandId::literal(command), words)?;
         }
-        for (view, title, location, operation) in [
-            (
-                SWITCH,
-                "Switch Branch",
-                ViewLocation::Dialog,
-                Operation::Switch,
-            ),
-            (NEW, "New Branch", ViewLocation::Dialog, Operation::New),
-            (
-                MERGE,
-                "Merge Branch",
-                ViewLocation::Dialog,
-                Operation::Merge,
-            ),
-            (
-                REBASE,
-                "Rebase Onto",
-                ViewLocation::Dialog,
-                Operation::Rebase,
-            ),
-            (
-                OUTPUT,
-                "Git Output",
-                ViewLocation::Bottom,
-                Operation::Output,
-            ),
-        ] {
-            cx.view(
-                ViewId::literal(view),
-                title,
-                location,
-                56,
-                Rc::new(SyncView(self.clone(), operation)),
-            )?;
-        }
+        self.contribute_branches(cx)?;
+        let (view, printed) = (ViewId::literal(OUTPUT), Rc::new(Printed(self.clone())));
+        cx.view(view, "Git Output", ViewLocation::Bottom, 56, printed)?;
         cx.view_on_demand(&ViewId::literal(OUTPUT))
     }
 
@@ -771,6 +638,9 @@ impl Git {
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
         self.sync_available(op, cx.shell)?;
+        if let Some(list) = op.list() {
+            return self.choose_branch(op, list, cx);
+        }
         match op {
             Operation::Output => cx.shell.show_view(ViewId::literal(OUTPUT)),
             Operation::Cancel => {
@@ -779,28 +649,7 @@ impl Git {
                     task.cancel();
                 }
             }
-            Operation::New => {
-                self.show_branch_form(op, self.sync_root()?, Vec::new(), None, cx.shell)
-            }
-            _ if op.dialog().is_some() => {
-                let root = self.sync_root()?;
-                let target = root.clone();
-                self.work(
-                    move || read_branches(&target),
-                    move |git, result, cx| {
-                        git.actions.busy.set(false);
-                        match result {
-                            Ok(branches) if git.sync_root().as_ref().ok() == Some(&root) => {
-                                cx.shell.set_status("");
-                                git.show_branch_form(op, root, branches, None, cx.shell);
-                            }
-                            Ok(_) => cx.shell.set_status("The active Git worktree changed"),
-                            Err(error) => cx.shell.set_status(error),
-                        }
-                    },
-                )?;
-                cx.shell.set_status("Reading Git branches…");
-            }
+            Operation::New => self.new_branch(cx)?,
             _ if op.ends_merge() => self.end_merge(op, self.root_for(op, cx.shell)?, cx)?,
             Operation::Push => self.push(&self.sync_root()?, cx)?,
             _ => self.start_sync(op, &self.sync_root()?, &[], cx)?,
@@ -949,52 +798,8 @@ impl Git {
         .map_err(CommandError::failed)
     }
 
-    /// Asks for the name of a branch in the worktree at `root` that begins at the commit
-    /// `start`, which comes with its subject.
-    pub(super) fn ask_for_branch(
-        &self,
-        root: PathBuf,
-        start: (ObjectId, String),
-        shell: &mut Shell,
-    ) {
-        self.show_branch_form(Operation::New, root, Vec::new(), Some(start), shell);
-    }
-
-    fn show_branch_form(
-        &self,
-        op: Operation,
-        root: PathBuf,
-        mut branches: Vec<Branch>,
-        start: Option<(ObjectId, String)>,
-        shell: &mut Shell,
-    ) {
-        let status = self.repositories.borrow();
-        let status = status
-            .worktrees
-            .get(&root)
-            .and_then(|status| status.as_ref().ok());
-        let current = status.map_or_else(|| "HEAD".to_owned(), |status| status.branch.clone());
-        if op != Operation::Switch {
-            // Nothing would happen with the branch that is checked out.
-            let reference = format!("refs/heads/{current}");
-            branches.retain(|branch| branch.reference != reference);
-        }
-        let revision = self.sync.form.borrow().revision + 1;
-        *self.sync.form.borrow_mut() = BranchForm {
-            root,
-            start,
-            current,
-            revision,
-            branches,
-            ..BranchForm::default()
-        };
-        let view = ViewId::literal(op.dialog().expect("an operation that asks for a branch"));
-        shell.show_view(view.clone());
-        shell.request_focus(FocusTarget::ViewInput(view));
-    }
-
-    /// Starts `op` in the worktree at `root`. `names` starts with the branch or the commit
-    /// that it is about.
+    /// Starts `op` in the worktree at `root`, after the user's edits there were saved if
+    /// Git changes files. `names` starts with the branch or the commit that it is about.
     pub(super) fn start_sync(
         &self,
         op: Operation,
@@ -1005,6 +810,9 @@ impl Git {
         self.idle()?;
         let state = self.sync_state(root, op)?.and_then(|merge| merge.operation);
         let lease = if op.writes_files() {
+            if self.save_first(op, root, names, cx)? {
+                return Ok(());
+            }
             Some(self.reserve_worktree(root, cx.shell)?)
         } else {
             None
@@ -1081,6 +889,87 @@ impl Git {
             self.launch_sync(spec, None, lease, action, cx);
         }
         Ok(())
+    }
+
+    /// Has the editors save what the user changed in the worktree at `root`, since `op`
+    /// works with the files on disk. Returns whether it starts by itself after that.
+    fn save_first(
+        &self,
+        op: Operation,
+        root: &Path,
+        names: &[&str],
+        cx: &mut CommandContext<'_>,
+    ) -> Result<bool, CommandError> {
+        let unsaved = self.unsaved_in(root, cx.shell);
+        if unsaved.is_empty() {
+            return Ok(false);
+        }
+        let waiting = Waiting {
+            operation: op,
+            root: root.to_owned(),
+            names: names.iter().map(|name| (*name).to_owned()).collect(),
+        };
+        if !self.workspace.ask_before_saving.get() {
+            return self.save_for(waiting, cx).map(|()| true);
+        }
+        let question = Question {
+            kind: "save-before-git",
+            title: "Save files before Git changes them?".into(),
+            detail: format!(
+                "Git works with the files on disk. Files to save or wait for:\n{}",
+                actions::named(&unsaved, root)
+            ),
+            agree: "Save and Continue",
+            enter: Answer::Agree,
+        };
+        cx.confirm_action(question, move |cx| Git::service(cx)?.save_for(waiting, cx))
+            .map_err(CommandError::failed)?;
+        Ok(true)
+    }
+
+    /// Saves the edits in the worktree of `waiting`, which starts when that is done.
+    fn save_for(&self, waiting: Waiting, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
+        self.idle()?;
+        let unsaved = self.unsaved_in(&waiting.root, cx.shell);
+        let files = actions::named(&unsaved, &waiting.root);
+        for (file, status) in &unsaved {
+            if !status.saving && !save_exactly(file, cx)? {
+                return Err(CommandError::failed(format!("Cannot save {files}")));
+            }
+        }
+        cx.shell.set_status(format!("Saving {files}…"));
+        self.sync.waiting.replace(Some(waiting));
+        self.actions.busy.set(true);
+        Ok(())
+    }
+
+    /// Goes on with the task that waits for the user's edits, once these are on disk.
+    pub(super) fn start_waiting(&self, cx: &mut CommandContext<'_>) {
+        let Some(waiting) = self.sync.waiting.take() else {
+            return;
+        };
+        let mut unsaved = self.unsaved_in(&waiting.root, cx.shell);
+        if unsaved.values().any(|status| status.saving) {
+            self.sync.waiting.replace(Some(waiting));
+            return;
+        }
+        self.actions.busy.set(false);
+        unsaved.retain(|_, status| status.error.is_some());
+        let started = if unsaved.is_empty() {
+            let names: Vec<_> = waiting.names.iter().map(String::as_str).collect();
+            self.start_sync(waiting.operation, &waiting.root, &names, cx)
+        } else {
+            let files = actions::named(&unsaved, &waiting.root);
+            Err(CommandError::failed(format!("cannot save {files}")))
+        };
+        if let Err(error) = started {
+            (cx.shell).report_failure(format!("Git did not start: {error}"));
+        }
+    }
+
+    fn unsaved_in(&self, root: &Path, shell: &Shell) -> BTreeMap<PathBuf, SaveStatus> {
+        let identities = self.repositories.borrow().linked_files(root);
+        actions::unsaved_files(shell, root, identities.as_deref())
     }
 
     /// Retains the worktree lease until the final command and its output are delivered.
@@ -1290,16 +1179,10 @@ impl Git {
         }
     }
 
-    /// Excludes pending saves and keeps open buffers clean until native Git exits.
+    /// Keeps the open files, which have no unsaved edits, as they are until native Git
+    /// exits.
     fn reserve_worktree(&self, root: &Path, shell: &mut Shell) -> Result<Arc<()>, CommandError> {
         let identities = self.repositories.borrow().linked_files(root);
-        let dirty = actions::dirty_paths(shell, root, identities.as_deref());
-        if !dirty.is_empty() {
-            return Err(CommandError::failed(format!(
-                "Save open edits: {}",
-                dirty.join(", ")
-            )));
-        }
         let mut files = Vec::new();
         let mut sessions = Vec::new();
         for doc in shell.documents() {
@@ -1332,127 +1215,21 @@ impl Git {
     }
 }
 
-impl ViewProvider for SyncView {
+impl ViewProvider for Printed {
     fn content(&self, _: &Shell) -> ViewContent {
-        if self.1 == Operation::Output {
-            let output = self.0.sync.output.borrow();
-            return ViewContent::Text(TextModel {
-                lines: output.clone(),
-                empty_hint: "Git task output appears here".into(),
-                header: self.0.sync.summary.borrow().clone().map(|mut line| {
-                    if output.dropped() != 0 {
-                        let note = format!(" · {} older lines omitted", output.dropped());
-                        line.text.push_str(&note);
-                    }
-                    line
-                }),
-                ..TextModel::default()
-            });
-        }
-        let form = self.0.sync.form.borrow();
-        if self.1 == Operation::New {
-            let root = form.root.display();
-            let task = match &form.start {
-                None => format!("Create and switch to a branch in {root}"),
-                Some((id, subject)) => {
-                    let id = id.to_hex_with_len(SHORT_ID);
-                    format!("Create and switch to a branch at {id} “{subject}” in {root}")
+        let output = self.0.sync.output.borrow();
+        ViewContent::Text(TextModel {
+            lines: output.clone(),
+            empty_hint: "Git task output appears here".into(),
+            header: self.0.sync.summary.borrow().clone().map(|mut line| {
+                if output.dropped() != 0 {
+                    let note = format!(" · {} older lines omitted", output.dropped());
+                    line.text.push_str(&note);
                 }
-            };
-            let mut lines = vec![TextLine::new(task, Tone::Normal)];
-            lines.extend((form.error.iter()).map(|error| TextLine::new(error, Tone::Error)));
-            return ViewContent::InputForm(lines, form.input(self.1, true));
-        }
-        let mut matches = form.matches(&form.filter);
-        let roots: Vec<_> = matches
-            .by_ref()
-            .take(MAX_MATCHES)
-            .map(|branch| TreeNode::leaf(branch.reference.clone(), branch.label.clone()))
-            .collect();
-        let enabled = roots.len() == 1
-            || roots
-                .iter()
-                .any(|node| Some(&node.id) == form.selected.as_ref());
-        let mut input = form.input(self.1, enabled);
-        input.caption = form.error.clone().or_else(|| {
-            matches.next().map(|_| {
-                format!("Showing the first {MAX_MATCHES} matches. Filter to narrow the list.")
-            })
-        });
-        ViewContent::Tree(TreeModel {
-            roots,
-            selected: form.selected.clone(),
-            empty_hint: "No matching branches".into(),
-            input: Some(input),
-            ..TreeModel::default()
+                line
+            }),
+            ..TextModel::default()
         })
-    }
-
-    fn handle(&self, event: ViewEvent, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
-        if self.1.dialog().is_none() {
-            return Ok(());
-        }
-        let is_new = self.1 == Operation::New;
-        let mut form = self.0.sync.form.borrow_mut();
-        let branch = match event {
-            ViewEvent::InputEdited(filter) => {
-                form.filter = filter;
-                form.selected = None;
-                form.error = None;
-                return Ok(());
-            }
-            ViewEvent::TreeSelect(id) => {
-                form.selected = Some(id);
-                return Ok(());
-            }
-            ViewEvent::TreeActivate(id) => id,
-            ViewEvent::InputSubmitted(text) | ViewEvent::InputAction { text, .. } if is_new => text,
-            ViewEvent::InputSubmitted(text) | ViewEvent::InputAction { text, .. } => {
-                if let Some(selected) = &form.selected {
-                    selected.clone()
-                } else {
-                    let mut matches = form.matches(&text);
-                    let only = matches.next().filter(|_| matches.next().is_none());
-                    only.map(|branch| branch.reference.clone()).ok_or_else(|| {
-                        CommandError::failed("Filter to one branch or select a branch")
-                    })?
-                }
-            }
-            _ => return Ok(()),
-        };
-        let name = if is_new {
-            let is_valid = !branch.trim().is_empty()
-                && !branch.starts_with('-')
-                && !branch.starts_with("@{-")
-                && branch.len() <= 1024
-                && !branch.contains('\0');
-            is_valid.then_some(&*branch)
-        } else {
-            let mut known = form.branches.iter();
-            let chosen = known.find(|candidate| candidate.reference == branch);
-            chosen.map(|chosen| match self.1 {
-                Operation::Merge => &*chosen.name,
-                _ => &*chosen.reference,
-            })
-        };
-        let result = match name {
-            Some(name) => {
-                let start = form.start.as_ref().map(|(id, _)| id.to_string());
-                let names: Vec<_> = iter::once(name).chain(start.as_deref()).collect();
-                self.0.start_sync(self.1, &form.root, &names, cx)
-            }
-            None => Err(CommandError::failed(
-                "Enter or select a valid Git branch name",
-            )),
-        };
-        match result {
-            Ok(()) => cx.shell.close_dialog(),
-            Err(error) => {
-                form.error = Some(error.to_string());
-                return Err(error);
-            }
-        }
-        Ok(())
     }
 }
 
@@ -1638,41 +1415,5 @@ mod tests {
         assert_eq!(tip(&root, "topic~1"), tip(&other, "topic"));
         await_even(&mut platform);
         assert_eq!(pushed(), tip(&root, "topic"));
-    }
-
-    #[test]
-    fn branches_are_read_from_packed_refs_in_a_linked_worktree() {
-        let directory = tempfile::tempdir().unwrap();
-        let root = directory.path().canonicalize().unwrap();
-        init(&root);
-        git(&root, &["commit", "--allow-empty", "-m", "Base"]);
-        git(&root, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
-        git(
-            &root,
-            &[
-                "symbolic-ref",
-                "refs/remotes/origin/HEAD",
-                "refs/remotes/origin/main",
-            ],
-        );
-        git(&root, &["pack-refs", "--all"]);
-        let linked = root.join("linked");
-        git(
-            &root,
-            &["worktree", "add", linked.to_str().unwrap(), "-b", "linked"],
-        );
-
-        let references = read_branches(&linked).unwrap();
-        assert_eq!(
-            references
-                .iter()
-                .map(|branch| branch.reference.as_str())
-                .collect::<Vec<_>>(),
-            [
-                "refs/heads/linked",
-                "refs/heads/main",
-                "refs/remotes/origin/main"
-            ]
-        );
     }
 }

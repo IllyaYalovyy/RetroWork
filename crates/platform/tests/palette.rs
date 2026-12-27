@@ -8,7 +8,7 @@ use retrowork_platform::{
     FocusTarget, MenuContext, MenuId, Module, ModuleManifest, PaletteCommand, Platform, ViewId,
     ViewLocation,
     core::{COMMAND_PALETTE, MENU_TOOLS},
-    matching_commands,
+    matching_commands, matching_names,
 };
 use semver::Version;
 use serde_json::{Value, json};
@@ -310,6 +310,24 @@ fn a_match_says_which_letters_of_the_name_to_mark() {
     assert_eq!(
         marked("denied"),
         ("Tools › Refused".to_owned(), String::new())
+    );
+}
+
+#[test]
+fn names_are_matched_by_the_words_that_they_are_made_of() {
+    let names = ["maintenance", "main", "origin/main", "fix/crash-on-start"];
+    let found = |query| {
+        let found = matching_names(names, query).into_iter();
+        found.map(|found| names[found.index]).collect::<Vec<_>>()
+    };
+    assert_eq!(found(" "), names);
+    assert_eq!(found("main"), ["main", "maintenance", "origin/main"]);
+    // Letters from the middle of a word are no part of a name.
+    assert_eq!(found("rsh"), [""; 0]);
+    let words = &matching_names(names, "start cr")[0];
+    assert_eq!(
+        (words.index, &*words.letters),
+        (3, &[4, 5, 13, 14, 15, 16, 17][..])
     );
 }
 
