@@ -139,6 +139,10 @@ pub const COMMAND_MOVE_LINE_UP: &str = "editor.move-line-up";
 pub const COMMAND_MOVE_LINE_DOWN: &str = "editor.move-line-down";
 /// Removes the selected lines.
 pub const COMMAND_DELETE_LINE: &str = "editor.delete-line";
+/// Puts the selected lines into one.
+pub const COMMAND_JOIN_LINES: &str = "editor.join-lines";
+/// Puts the selected lines into the order of their texts.
+pub const COMMAND_SORT_LINES: &str = "editor.sort-lines";
 
 /// Takes back the last change of the active source.
 pub const COMMAND_UNDO: &str = "editor.undo";
@@ -147,6 +151,10 @@ pub const COMMAND_REDO: &str = "editor.redo";
 /// Selects the whole text of the active source, or of the view that has the
 /// keyboard.
 pub const COMMAND_SELECT_ALL: &str = "editor.select-all";
+/// Grows the selection of the active source to the code around it.
+pub const COMMAND_EXPAND_SELECTION: &str = "editor.expand-selection";
+/// Takes back the last step of growing the selection.
+pub const COMMAND_SHRINK_SELECTION: &str = "editor.shrink-selection";
 /// Moves the selected text of the active source to the clipboard.
 pub const COMMAND_CUT: &str = "editor.cut";
 /// Copies the selected text of the active source to the clipboard.
@@ -156,6 +164,8 @@ pub const COMMAND_PASTE: &str = "editor.paste";
 
 /// The Edit menu, which the Editor module adds.
 pub const MENU_EDIT: &str = "edit";
+/// The menu of the commands on whole lines, which opens from the Edit menu.
+const MENU_LINES: &str = "lines";
 /// The Go menu, which the Editor module adds for navigation commands.
 pub const MENU_GO: &str = "go";
 /// The group of toolbar buttons that find files, text and symbols. Other
@@ -344,6 +354,11 @@ impl Module for EditorModule {
             (COMMAND_TOGGLE_COMMENT, &["uncomment"] as &[_]),
             (COMMAND_DUPLICATE_LINE, &["copy line"] as &[_]),
             (COMMAND_DELETE_LINE, &["remove line"] as &[_]),
+            (COMMAND_SORT_LINES, &["order", "alphabet"] as &[_]),
+            (
+                COMMAND_EXPAND_SELECTION,
+                &["extend selection", "select word", "select block"] as &[_],
+            ),
             (COMMAND_BACK, &["previous place"] as &[_]),
             (COMMAND_FORWARD, &["next place"] as &[_]),
         ] {
@@ -523,7 +538,7 @@ fn register_search(cx: &mut ActivationContext<'_>) -> Result<(), ActivationError
 /// need selected text. Copy and Select All also serve read-only sources and the
 /// text of a view; the others need a source that accepts edits.
 fn register_editing(cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
-    let commands: [(&str, &str, &str, &str, i32, Resolve); 6] = [
+    let commands: [(&str, &str, &str, &str, i32, Resolve); 8] = [
         (COMMAND_UNDO, "undo", "Undo", "ctrl-z", 0, |shell| {
             commands::line_edit(shell, LineCommand::Undo)
         }),
@@ -550,6 +565,22 @@ fn register_editing(cx: &mut ActivationContext<'_>) -> Result<(), ActivationErro
             103,
             commands::can_select_all,
         ),
+        (
+            COMMAND_EXPAND_SELECTION,
+            "expand-selection",
+            "Expand Selection",
+            "alt->",
+            104,
+            |shell| commands::in_source(shell).map(|()| LineCommand::ExpandSelection),
+        ),
+        (
+            COMMAND_SHRINK_SELECTION,
+            "shrink-selection",
+            "Shrink Selection",
+            "alt-<",
+            105,
+            |shell| commands::in_source(shell).map(|()| LineCommand::ShrinkSelection),
+        ),
     ];
     let edit = MenuId::literal(MENU_EDIT);
     for (id, item, title, key, order, resolve) in commands {
@@ -561,7 +592,13 @@ fn register_editing(cx: &mut ActivationContext<'_>) -> Result<(), ActivationErro
             .available_when(move |shell, _, _| resolve(shell).map(|_| ())),
         )?;
         cx.menu_item(edit.clone(), item, title, command.clone(), None, order)?;
-        cx.menu_key(&edit, item, key)?;
+        match id {
+            // The text editor has no keys of its own for these.
+            COMMAND_EXPAND_SELECTION | COMMAND_SHRINK_SELECTION => {
+                cx.key_binding(key, command.clone(), None)?;
+            }
+            _ => cx.menu_key(&edit, item, key)?,
+        }
         let contexts: &[MenuContext] = match id {
             COMMAND_COPY => &[MenuContext::Editor, MenuContext::Text],
             COMMAND_CUT | COMMAND_PASTE => &[MenuContext::Editor],
@@ -580,13 +617,14 @@ fn register_editing(cx: &mut ActivationContext<'_>) -> Result<(), ActivationErro
 /// end for.
 type Resolve = fn(&Shell) -> Result<LineCommand, String>;
 
-/// Adds the commands on whole lines to the Edit menu.
+/// Adds the commands on whole lines to the Edit menu, all but the first in a menu
+/// of their own.
 fn register_line_commands(
     cx: &mut ActivationContext<'_>,
     languages: &Rc<SourceLanguages>,
 ) -> Result<(), ActivationError> {
     type ResolveLine = fn(&Shell, &SourceLanguages) -> Result<LineCommand, String>;
-    let commands: [(&str, &str, &str, &str, i32, ResolveLine); 7] = [
+    let commands: [(&str, &str, &str, &str, i32, ResolveLine); 9] = [
         (
             COMMAND_TOGGLE_COMMENT,
             "toggle-comment",
@@ -600,7 +638,7 @@ fn register_line_commands(
             "indent",
             "Indent",
             "alt-shift-right",
-            301,
+            0,
             |shell, _| commands::line_edit(shell, LineCommand::Indent),
         ),
         (
@@ -608,7 +646,7 @@ fn register_line_commands(
             "outdent",
             "Outdent",
             "alt-shift-left",
-            302,
+            1,
             |shell, _| commands::line_edit(shell, LineCommand::Outdent),
         ),
         (
@@ -616,7 +654,7 @@ fn register_line_commands(
             "duplicate-line",
             "Duplicate Line",
             "ctrl-shift-down",
-            303,
+            100,
             |shell, _| commands::line_edit(shell, LineCommand::Edit(LineEdit::Duplicate)),
         ),
         (
@@ -624,7 +662,7 @@ fn register_line_commands(
             "move-line-up",
             "Move Line Up",
             "alt-shift-up",
-            304,
+            101,
             |shell, _| commands::line_edit(shell, LineCommand::Edit(LineEdit::MoveUp)),
         ),
         (
@@ -632,7 +670,7 @@ fn register_line_commands(
             "move-line-down",
             "Move Line Down",
             "alt-shift-down",
-            305,
+            102,
             |shell, _| commands::line_edit(shell, LineCommand::Edit(LineEdit::MoveDown)),
         ),
         (
@@ -640,10 +678,28 @@ fn register_line_commands(
             "delete-line",
             "Delete Line",
             "ctrl-e",
-            306,
+            103,
             |shell, _| commands::line_edit(shell, LineCommand::Edit(LineEdit::Delete)),
         ),
+        (
+            COMMAND_JOIN_LINES,
+            "join-lines",
+            "Join Lines",
+            "ctrl-shift-j",
+            107,
+            commands::join_lines,
+        ),
+        (
+            COMMAND_SORT_LINES,
+            "sort-lines",
+            "Sort Lines",
+            "",
+            108,
+            |shell, _| commands::line_edit(shell, LineCommand::Edit(LineEdit::Sort)),
+        ),
     ];
+    let (edit, lines) = (MenuId::literal(MENU_EDIT), MenuId::literal(MENU_LINES));
+    cx.submenu(lines.clone(), "Lines", edit.clone(), 301)?;
     for (id, item, title, key, order, resolve) in commands {
         let command = CommandId::literal(id);
         let languages = Rc::clone(languages);
@@ -654,15 +710,14 @@ fn register_line_commands(
             })
             .available_when(move |shell, _, _| resolve(shell, &available).map(|_| ())),
         )?;
-        cx.menu_item(
-            MenuId::literal(MENU_EDIT),
-            item,
-            title,
-            command.clone(),
-            None,
-            order,
-        )?;
-        cx.key_binding(key, command, None)?;
+        let menu = match id {
+            COMMAND_TOGGLE_COMMENT => &edit,
+            _ => &lines,
+        };
+        cx.menu_item(menu.clone(), item, title, command.clone(), None, order)?;
+        if !key.is_empty() {
+            cx.key_binding(key, command, None)?;
+        }
     }
     Ok(())
 }

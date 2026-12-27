@@ -539,7 +539,9 @@ which the workbench reports per document with `Shell::set_text_selected`
 whenever the editor's selection changes, so the items are disabled while
 nothing is selected. The workbench still refuses an empty selection, because
 the component would put an empty text on the clipboard. Undo, Redo and Select All
-work the same way. None of them is bound to a key: Ctrl+X, Ctrl+C, Ctrl+V,
+work the same way. Expand Selection reads the text once with the grammar that also
+colours it, keeps the tree while the text stays, and remembers each step for Shrink
+Selection. None of the others is bound to a key: Ctrl+X, Ctrl+C, Ctrl+V,
 Ctrl+Z, Ctrl+Y and Ctrl+A remain the component's own, and the items only name them.
 
 Limits: only docked views have tree and list contexts, not document tables

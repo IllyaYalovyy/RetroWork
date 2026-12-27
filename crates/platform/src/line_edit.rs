@@ -1,6 +1,6 @@
-//! Commands on the text of a source: toggling comments, duplicating, moving
-//! and deleting lines, deciding the conflicts of a merge, and what the editor
-//! component does itself.
+//! Commands on the text of a source: toggling comments, duplicating, moving,
+//! joining, sorting and deleting lines, deciding the conflicts of a merge, and
+//! what the editor component does itself.
 //!
 //! Undoing, selecting everything, indenting, outdenting, the clipboard, folding
 //! and several carets are the component's own, so they are only named here. Each
@@ -25,6 +25,10 @@ pub enum LineCommand {
     Redo,
     /// Selects the whole text.
     SelectAll,
+    /// Grows the selection to the next larger piece of the code around it.
+    ExpandSelection,
+    /// Takes back the last step of growing.
+    ShrinkSelection,
     /// Adds one level of indentation to the selected lines.
     Indent,
     /// Removes one level of indentation from the selected lines.
@@ -88,6 +92,11 @@ pub enum LineEdit {
     MoveDown,
     /// Removes the lines.
     Delete,
+    /// Puts the lines into one, or a single line and the one below. A comment
+    /// that starts with the given token goes on without another one.
+    Join(&'static str),
+    /// Puts the lines into the order of their texts, capital letters or not.
+    Sort,
     /// Decides the conflicts that a merge left in the lines.
     Settle(Version),
 }
@@ -155,6 +164,8 @@ impl LineEdit {
             LineEdit::MoveUp => move_up(text, &lines, &selection),
             LineEdit::MoveDown => move_down(text, &lines, &selection),
             LineEdit::Delete => Ok(delete(text, &lines, &selection)),
+            LineEdit::Join(comment) => join(text, &lines, comment),
+            LineEdit::Sort => sort(text, &lines),
             LineEdit::Settle(version) => settle_lines(text, &lines, version),
         }
     }
@@ -475,6 +486,68 @@ fn delete(text: &str, lines: &Lines, selection: &Range<usize>) -> TextChange {
     }
 }
 
+/// The caret goes to where the last line came in.
+fn join(text: &str, lines: &Lines, comment: &str) -> Result<TextChange, &'static str> {
+    let mut end = lines.end;
+    if !text[lines.start..end].contains('\n') {
+        let below = end + break_len(text, end);
+        if below == end {
+            return Err("There is no line below");
+        }
+        end = line_end(text, below);
+    }
+    // `///` and `//!` start with the token of a comment too.
+    let commented = |line: &str| {
+        let body = line.trim_start().strip_prefix(comment)?;
+        Some(body.trim_start_matches(['/', '!']).trim_start().to_owned())
+    };
+    let mut joined = String::new();
+    let mut caret = 0;
+    for line in text[lines.start..end].split('\n').map(str::trim_end) {
+        if joined.is_empty() {
+            joined.push_str(line);
+            continue;
+        }
+        let goes_on = !comment.is_empty() && commented(&joined).is_some();
+        let next = match commented(line).filter(|_| goes_on) {
+            Some(body) => body,
+            None => line.trim_start().to_owned(),
+        };
+        let is_tight = next.is_empty()
+            || joined.ends_with(['(', '['])
+            || next.starts_with([')', ']', ',', ';', '.', '?']);
+        caret = joined.len();
+        if !is_tight {
+            joined.push(' ');
+        }
+        joined.push_str(&next);
+    }
+    let caret = lines.start + caret;
+    Ok(TextChange {
+        range: lines.start..end,
+        replacement: joined,
+        selection: caret..caret,
+    })
+}
+
+fn sort(text: &str, lines: &Lines) -> Result<TextChange, &'static str> {
+    let block = &text[lines.start..lines.end];
+    let mut sorted: Vec<_> = block.lines().collect();
+    if sorted.len() < 2 {
+        return Err("Select the lines to sort");
+    }
+    sorted.sort_by_cached_key(|line| line.to_lowercase());
+    let replacement = sorted.join(line_break(text));
+    if replacement == block {
+        return Err("The lines are in order already");
+    }
+    Ok(TextChange {
+        range: lines.start..lines.end,
+        selection: lines.start..lines.start + replacement.len(),
+        replacement,
+    })
+}
+
 /// Puts `version` in the place of the conflicts that `lines` meet.
 fn settle_lines(text: &str, lines: &Lines, version: Version) -> Result<TextChange, &'static str> {
     let line = |at: usize| text[..at].matches('\n').count();
@@ -721,6 +794,35 @@ mod tests {
         assert_eq!(run(LineEdit::Delete, "ab\ncd|").unwrap(), "ab|");
         assert_eq!(run(LineEdit::Delete, "abc\nd|").unwrap(), "a|bc");
         assert_eq!(run(LineEdit::Delete, "only|").unwrap(), "|");
+    }
+
+    #[test]
+    fn lines_are_joined_as_one_would_write_them() {
+        let join = |marked| run(LineEdit::Join("//"), marked);
+        for (marked, expected) in [
+            ("let a =|\n    1;\nb", "let a =| 1;\nb"),
+            ("|call(\n    a,\n    b,\n)", "call(|a,\n    b,\n)"),
+            ("[call(\n    a,\n    b\n)]\r\n;", "call(a, b|)\r\n;"),
+            ("a|\n    .b()", "a|.b()"),
+            ("|\n    a", "|    a"),
+            ("a  |\n\nb", "a|\nb"),
+            ("/// One|\n/// two\nfn a() {}", "/// One| two\nfn a() {}"),
+            ("a; |\n// b", "a;| // b"),
+        ] {
+            assert_eq!(join(marked).unwrap(), expected);
+        }
+        assert_eq!(join("a\n|b"), Err("There is no line below"));
+    }
+
+    #[test]
+    fn selected_lines_are_sorted() {
+        let sort = |marked| run(LineEdit::Sort, marked);
+        assert_eq!(
+            sort("x\n[use c;\nuse B;\nuse a;\n]y").unwrap(),
+            "x\n[use a;\nuse B;\nuse c;]\ny"
+        );
+        assert_eq!(sort("b\r\n[a]").unwrap_err(), "Select the lines to sort");
+        assert!(sort("[a\nb]").unwrap_err().contains("in order"));
     }
 
     #[test]

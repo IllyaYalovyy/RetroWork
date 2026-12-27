@@ -233,6 +233,15 @@ fn choose_edit(ui: &mut Ui<'_>, item: &str) -> Outcome {
     ui.expect_focused("doc.source")
 }
 
+/// Chooses an item of the menu Lines, which opens from the Edit menu.
+fn choose_lines(ui: &mut Ui<'_>, item: &str) -> Outcome {
+    ui.click("menu.edit")?;
+    ui.point_at("menu.lines")?;
+    ui.click(&format!("menu.lines.{item}"))?;
+    ui.expect_absent("menu.lines")?;
+    ui.expect_focused("doc.source")
+}
+
 /// Selects everything to read the source's text, then returns to its start.
 pub fn expect_document(ui: &mut Ui<'_>, text: &str) -> Outcome {
     ui.press("ctrl-a")?;
@@ -264,7 +273,7 @@ pub(super) fn expect_line(ui: &mut Ui<'_>, number: usize, text: &str) -> Outcome
 pub fn indent_and_comment_lines(ui: &mut Ui<'_>) -> Outcome {
     expect_document(ui, &LINE_TEXT.join("\n"))?;
     ui.press("down")?;
-    choose_edit(ui, "indent")?;
+    choose_lines(ui, "indent")?;
     expect_line(ui, 2, "    beta")?;
     ui.press("ctrl-shift-c")?;
     expect_line(ui, 2, "    // beta")?;
@@ -276,7 +285,7 @@ pub fn indent_and_comment_lines(ui: &mut Ui<'_>) -> Outcome {
     expect_line(ui, 2, "// beta")?;
     ui.press("alt-shift-right")?;
     expect_line(ui, 2, "    // beta")?;
-    choose_edit(ui, "outdent")?;
+    choose_lines(ui, "outdent")?;
     expect_line(ui, 2, "// beta")?;
     ui.checkpoint("indented-and-commented")
 }
@@ -286,14 +295,14 @@ pub fn indent_and_comment_lines(ui: &mut Ui<'_>) -> Outcome {
 pub fn move_lines(ui: &mut Ui<'_>) -> Outcome {
     ui.press("alt-shift-down")?;
     expect_line(ui, 3, "// beta")?;
-    choose_edit(ui, "move-line-down")?;
+    choose_lines(ui, "move-line-down")?;
     expect_line(ui, 4, "// beta")?;
     ui.press("alt-shift-down")?;
     ui.expect_text_contains("status.message", "Already at the last line")?;
     expect_line(ui, 4, "// beta")?;
     ui.press("alt-shift-up")?;
     expect_line(ui, 3, "// beta")?;
-    choose_edit(ui, "move-line-up")?;
+    choose_lines(ui, "move-line-up")?;
     expect_line(ui, 2, "// beta")?;
     expect_document(ui, "alpha\n// beta\ngamma\ndelta")?;
     ui.checkpoint("lines-moved")
@@ -316,7 +325,7 @@ pub fn duplicate_and_delete_lines(ui: &mut Ui<'_>) -> Outcome {
     ui.press("ctrl-shift-down")?;
     expect_line(ui, 2, "alpha")?;
     ui.press("down")?;
-    choose_edit(ui, "duplicate-line")?;
+    choose_lines(ui, "duplicate-line")?;
     expect_line(ui, 4, "// beta")?;
     expect_document(ui, "alpha\nalpha\n// beta\n// beta\ngamma\ndelta")?;
     for _ in 0..3 {
@@ -327,7 +336,7 @@ pub fn duplicate_and_delete_lines(ui: &mut Ui<'_>) -> Outcome {
     ui.press("shift-down")?;
     ui.press("shift-down")?;
     ui.expect_text("doc.selection", "gamma\ndelta")?;
-    choose_edit(ui, "delete-line")?;
+    choose_lines(ui, "delete-line")?;
     expect_line(ui, 3, "// beta")?;
     expect_document(ui, "alpha\nalpha\n// beta")?;
     ui.press("ctrl-z")?;

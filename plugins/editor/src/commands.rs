@@ -328,6 +328,19 @@ pub(crate) fn toggle_comment(
     Ok(LineCommand::Edit(LineEdit::ToggleComment(open, close)))
 }
 
+/// Joining lines works in every source that accepts edits. In a known language
+/// a comment that goes on in the next line loses the token there.
+pub(crate) fn join_lines(
+    shell: &Shell,
+    languages: &crate::SourceLanguages,
+) -> Result<LineCommand, String> {
+    let model = editable_source(shell)?;
+    let language = model.language.and_then(|name| languages.get(name));
+    let comment = language.and_then(|language| language.line_comment);
+    let edit = LineEdit::Join(comment.unwrap_or_default());
+    Ok(LineCommand::Edit(edit))
+}
+
 /// Cut needs selected text in a source that accepts edits.
 pub(crate) fn can_cut(shell: &Shell) -> Result<LineCommand, String> {
     editable_source(shell)?;

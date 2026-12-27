@@ -2346,6 +2346,8 @@ fn the_edit_menu_starts_with_undo_and_the_clipboard() {
         ("copy", "ctrl-c"),
         ("paste", "ctrl-v"),
         ("select-all", "ctrl-a"),
+        ("expand-selection", ""),
+        ("shrink-selection", ""),
         ("carets", ""),
         ("find", ""),
         ("replace", ""),

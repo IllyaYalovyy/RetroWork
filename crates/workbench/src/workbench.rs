@@ -11,6 +11,7 @@ mod confirm;
 mod dialog_view;
 pub(crate) mod edit_preview;
 mod find;
+mod growth;
 mod lines;
 mod menus;
 mod palette;
@@ -202,6 +203,8 @@ pub struct Workbench {
     focused_text: Option<String>,
     /// What the user looked for last in a text.
     last_search: Option<find::Search>,
+    /// How the selection grew that an editor has now.
+    growth: growth::Growth,
     /// The tab rows of the docks and the documents, by name.
     tab_strips: HashMap<String, TabStrip>,
     /// How the user goes through the document tabs, while they do.
@@ -439,6 +442,7 @@ impl Workbench {
             texts: HashMap::new(),
             focused_text: None,
             last_search: None,
+            growth: growth::Growth::default(),
             tab_strips: HashMap::new(),
             passing: None,
             view_inputs: BTreeMap::new(),

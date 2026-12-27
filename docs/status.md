@@ -448,8 +448,10 @@ to closed files, but the marks of such a file are right when it is opened.
   [Find, Replace and Go to Line](#find-replace-and-go-to-line).
 - Edit > Toggle Comment (Ctrl+/ or Ctrl+Shift+C), Indent (Alt+Shift+Right), Outdent
   (Alt+Shift+Left), Duplicate Line (Ctrl+Shift+Down), Move Line Up and Down
-  (Alt+Shift+Up and Down) and Delete Line (Ctrl+E) change the cursor line or
-  every selected line of an editable source as one undo step. In Rust the
+  (Alt+Shift+Up and Down), Delete Line (Ctrl+E), Join Lines (Ctrl+Shift+J) and
+  Sort Lines change the cursor line or every selected line of an editable source as
+  one undo step. All but the first are in Edit > Lines. Expand and Shrink Selection
+  (Alt+Shift+. and Alt+Shift+,) follow the grammar of the language. In Rust the
   editor closes brackets and double quotes, keeps indentation on Enter and marks
   the bracket matching the one at the cursor. See
   [Line editing and bracket matching](#line-editing-and-bracket-matching).

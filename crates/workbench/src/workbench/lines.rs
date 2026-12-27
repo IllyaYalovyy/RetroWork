@@ -1,14 +1,14 @@
 //! Editing commands on the active source's editor: Undo, Redo, Select All, the
-//! clipboard commands Cut, Copy and Paste, and on lines Indent, Outdent, Toggle
-//! Comment, Duplicate Line, Move Line Up and Down, and Delete Line. Copy and
-//! Select All also work on the text of a view, and so do Find Next and Find
-//! Previous. Folding code and adding carets are here too.
+//! clipboard commands Cut, Copy and Paste, Indent and Outdent, and the commands
+//! on whole lines. Copy and Select All also work on the text of a view, and so do
+//! Find Next and Find Previous. Folding code, adding carets and growing the
+//! selection are here too.
 //!
-//! The editor component does all but the last five itself, so those commands
-//! ask it through its own actions. It changes the line of a selection's end
-//! even when the selection ends at the start of that line, so for Indent and
-//! Outdent the selection is shortened by its last line break and lengthened
-//! again afterwards. The others are computed by
+//! The editor component undoes, selects, indents and uses the clipboard itself,
+//! so those commands ask it through its own actions. It changes the line of a
+//! selection's end even when the selection ends at the start of that line, so for
+//! Indent and Outdent the selection is shortened by its last line break and
+//! lengthened again afterwards. The commands on whole lines are computed by
 //! [`LineEdit`](retrowork_platform::LineEdit) from the text and the selection
 //! and applied as one replacement, so one undo reverts each of them. They keep
 //! the selection's direction. Either way the editor takes the keyboard first,
@@ -67,6 +67,16 @@ impl Workbench {
             LineCommand::Undo => dispatch(&Undo, &editor, window, cx),
             LineCommand::Redo => dispatch(&Redo, &editor, window, cx),
             LineCommand::SelectAll => dispatch(&SelectAll, &editor, window, cx),
+            LineCommand::ExpandSelection => {
+                let growth = &mut self.growth;
+                let grown = editor.update(cx, |editor, cx| growth.grow(editor, cx));
+                self.tell_refusal(grown);
+            }
+            LineCommand::ShrinkSelection => {
+                let growth = &mut self.growth;
+                let shrunk = editor.update(cx, |editor, cx| growth.shrink(editor, cx));
+                self.tell_refusal(shrunk);
+            }
             LineCommand::Fold(command) => {
                 let folded = if in_review {
                     Err("A review hides unchanged lines itself")

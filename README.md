@@ -1506,10 +1506,10 @@ active document only, and Replace and Replace All refuse a result larger than
 4 MiB; see [docs/status.md](docs/status.md). In a log, **Ctrl+F** still moves
 to the filter field.
 
-The Edit menu has Undo, Redo, Cut, Copy, Paste and Select All, and line
-commands, with the shortcuts of NetBeans, that act on the cursor line or on
-every selected line (a selection that ends at the start of a line leaves that
-line out). Each is one edit, so one **Ctrl+Z** reverts it:
+The Edit menu has Undo, Redo, Cut, Copy, Paste and Select All, and in
+**Edit > Lines** commands, with the shortcuts of NetBeans, that act on the cursor
+line or on every selected line (a selection that ends at the start of a line leaves
+that line out). Each is one edit, so one **Ctrl+Z** reverts it:
 
 | Command | Shortcut |
 | --- | --- |
@@ -1518,6 +1518,14 @@ line out). Each is one edit, so one **Ctrl+Z** reverts it:
 | Duplicate Line (the copy goes below and is selected) | Ctrl+Shift+Down |
 | Move Line Up / Move Line Down | Alt+Shift+Up / Alt+Shift+Down |
 | Delete Line | Ctrl+E |
+| Join Lines (a single line with the one below) | Ctrl+Shift+J |
+| Sort Lines | |
+
+**Expand Selection** (**Alt+Shift+.**) selects more each time: the word at the
+cursor, the expression around it, what is between the brackets, the statement, the
+block, and the function with its comment and attributes. **Shrink Selection**
+(**Alt+Shift+,**) goes back. This works in every language with colours, without the
+language server and in a read-only file.
 
 **Edit > Add Caret** puts more carets into the text, and typing goes to all of
 them. The status bar says how many there are, one **Ctrl+Z** takes back the edit

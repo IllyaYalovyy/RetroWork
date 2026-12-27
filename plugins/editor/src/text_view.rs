@@ -172,7 +172,7 @@ pub(crate) fn contribute(
     .available_when(|shell, _, _| commands::in_source(shell))
     .choices(|_, _| choices(&CARETS, |_| false));
     let words = &["cursor", "multiple", "select", "match"];
-    let item = (MENU_EDIT, "Add Caret", 104);
+    let item = (MENU_EDIT, "Add Caret", 106);
     register(cx, carets, COMMAND_CARETS, &CARETS, item, words)
 }
 
