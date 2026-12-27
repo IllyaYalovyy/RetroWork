@@ -276,6 +276,10 @@ to closed files, but the marks of such a file are right when it is opened.
 - With GDB, a line stops the program once each time the program comes to it, also
   when it has several places where a breakpoint stops. Steps stay out of the standard library, enter
   closures that it calls, and return from it to the project.
+- Restart Debugging (Alt+F5) ends the session, builds the same target from
+  the saved edits and starts it with the configuration it had. The Debug profile
+  stays in use meanwhile, and Stop takes the restart back. Without a session it
+  starts what was debugged last.
 - Run to Cursor (F4) continues to the line of the caret. A panic stops the
   program in the topmost frame of the project, unless Debug > Stop at Panics
   (`rust.debug-stop-at-panics`) is off.

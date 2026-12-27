@@ -317,6 +317,7 @@ struct State {
     follow: follow::Follow,
     search: Option<navigation::Search>,
     last_launch: Option<Rc<actions::LastLaunch>>,
+    last_debug: Option<Rc<actions::LastLaunch>>,
     others: BTreeMap<u64, Session>,
     next_id: u64,
     next_generation: u64,
@@ -525,6 +526,7 @@ impl ProjectWorkspace {
             references: retrowork_platform::Registry::new(ModuleId::literal(MODULE_ID)),
             state: RefCell::new(State {
                 last_launch: None,
+                last_debug: None,
                 active: Session::default(),
                 follow: follow::Follow::default(),
                 search: None,

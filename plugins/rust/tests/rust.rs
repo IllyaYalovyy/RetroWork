@@ -4467,6 +4467,42 @@ fn gdb_debugs_the_saved_binary_steps_and_stops() {
     let mark = platform.shell().trace().last_seq();
     debug_command(&mut platform, "rust.debug.over");
     debug_status(&mut platform, "debug.location", "main.rs:4", mark);
+
+    // A restart builds what the editor has now. Until the program runs again,
+    // Stop is there to take it back.
+    let mark = platform.shell().trace().last_seq();
+    session.edit(
+        session
+            .text()
+            .to_string()
+            .replace("approved", "edited")
+            .into(),
+    );
+    debug_command(&mut platform, "rust.debug.restart");
+    let stop = CommandId::literal("rust.debug.stop");
+    settle(&mut platform, "the program starts again", |platform| {
+        assert_eq!(platform.command_disabled_reason(&stop, None), None);
+        debug_trace(platform, mark, "debug.location", "main.rs:13")
+    });
+    assert_eq!(
+        fs::read_to_string(root.join("run-here/debug-result")).unwrap(),
+        "edited:two words:from configuration"
+    );
+    let mark = platform.shell().trace().last_seq();
+    debug_command(&mut platform, "rust.debug.restart");
+    debug_status(&mut platform, "task.started", "Debug", mark);
+    debug_command(&mut platform, "rust.debug.stop");
+    let restart = CommandId::literal("rust.debug.restart");
+    settle(&mut platform, "the restart is taken back", |platform| {
+        platform.command_disabled_reason(&stop, None).is_some()
+            && platform.command_disabled_reason(&restart, None).is_none()
+    });
+    assert!(!debug_trace(&platform, mark, "debug.starting", ""));
+
+    // What was debugged last starts without a session, too.
+    let mark = platform.shell().trace().last_seq();
+    debug_command(&mut platform, "rust.debug.restart");
+    debug_status(&mut platform, "debug.location", "main.rs:13", mark);
     let mark = platform.shell().trace().last_seq();
     debug_command(&mut platform, "rust.debug.stop");
     debug_status(&mut platform, "debug.ended", "Debugging stopped", mark);

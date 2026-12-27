@@ -25,7 +25,7 @@ use std::{
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, CommandDefinition, CommandError, CommandId,
     DocumentObserver, GutterClick, GutterMark, GutterShape, Inbox, MenuContext, MenuId,
-    ModuleResource, SessionState, Setting, SettingDefinition, Settings, Shell, Tone,
+    ModuleResource, SessionState, Setting, SettingDefinition, Settings, Shell, Tone, ViewId,
     core::VIEW_OUTPUT,
     dap::{Client, Update, requests::Command},
     task::ProcessSpec,
@@ -44,6 +44,7 @@ pub(super) const MENU: &str = "debug";
 const START: &str = "rust.debug";
 const TOGGLE: &str = "rust.breakpoint";
 const STOP: &str = "rust.debug.stop";
+const RESTART: &str = "rust.debug.restart";
 const TO_CURSOR: &str = "rust.debug.to-cursor";
 const PANICS: &str = "rust.debug.panics";
 const PANICS_SETTING: &str = "rust.debug-stop-at-panics";
@@ -131,6 +132,9 @@ pub(super) struct Debugger {
     generation: Cell<u64>,
     timer: RefCell<Option<Sender<()>>>,
     ending: RefCell<Option<(String, bool)>>,
+    /// Whether the end of the session, and then of a build, is followed by a new
+    /// session.
+    restarts: Cell<bool>,
 }
 
 fn debug_selection(args: Option<&Value>) -> bool {
@@ -165,10 +169,65 @@ impl Debugger {
         self.workspace.debug(selected, cx, self.ready())
     }
 
-    /// Delivers an admitted Cargo artifact to the configured adapter.
+    /// Whether the program that was debugged will start again soon.
+    fn restarting(&self) -> bool {
+        self.restarts.get()
+            && (self.session.borrow().is_some() || self.workspace.debug_build_pending())
+    }
+
+    fn restart_available(&self) -> Result<(), String> {
+        if (self.session.borrow().as_ref()).is_some_and(|session| session.attached) {
+            return Err("the debugger has not started this program".into());
+        }
+        self.workspace.debug_again_available()
+    }
+
+    /// Ends the session, if there is one, and builds and starts the same program.
+    fn restart(self: &Rc<Self>, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
+        self.restart_available().map_err(CommandError::failed)?;
+        let phase = self.session.borrow().as_ref().map(|session| session.phase);
+        match phase {
+            None => return self.start_again(cx),
+            Some(Phase::Stopping) => {}
+            Some(_) => self.control(Control::Stop, cx)?,
+        }
+        self.restarts.set(true);
+        Ok(())
+    }
+
+    fn start_again(self: &Rc<Self>, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
+        self.workspace.debug_again(cx, self.ready())?;
+        self.restarts.set(true);
+        Ok(())
+    }
+
+    fn permits(&self, control: Control) -> Result<(), String> {
+        let session = self.session.borrow();
+        if (session.as_ref()).is_some_and(|session| session.permits(control))
+            || matches!(control, Control::Stop) && self.restarting()
+        {
+            Ok(())
+        } else {
+            Err("the debugger is not in the required state".into())
+        }
+    }
+
+    /// Ends the session, or takes back a restart.
+    fn stop(&self, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
+        let phase = self.session.borrow().as_ref().map(|session| session.phase);
+        match (phase, self.restarts.take()) {
+            (None, true) => self.workspace.stop(cx),
+            (Some(Phase::Stopping), true) => Ok(()),
+            _ => self.control(Control::Stop, cx),
+        }
+    }
+
+    /// Delivers an admitted Cargo artifact to the configured adapter. Each build
+    /// asks for this anew.
     pub(super) fn ready(
         self: &Rc<Self>,
     ) -> impl Fn(DebugProgram, &mut CommandContext<'_>) + 'static {
+        self.restarts.set(false);
         let adapter = self.adapter();
         let debugger = Rc::downgrade(self);
         move |program, cx| {
@@ -227,6 +286,11 @@ impl Debugger {
         cx: &mut CommandContext<'_>,
     ) -> Result<(), String> {
         self.idle()?;
+        // What the program writes counts now, no longer how it was built.
+        let build = ViewId::literal(retrowork_projects::VIEW_OUTPUT);
+        if self.restarts.take() && cx.shell.is_view_shown(build.as_str()) {
+            cx.shell.show_view(ViewId::literal(views::CONSOLE));
+        }
         let generation = self.generation.get() + 1;
         self.generation.set(generation);
         let inbox = self.inbox.clone();
@@ -352,8 +416,7 @@ impl Debugger {
                     }
                 });
                 if attached && error {
-                    cx.shell
-                        .show_view(retrowork_platform::ViewId::literal(VIEW_OUTPUT));
+                    cx.shell.show_view(ViewId::literal(VIEW_OUTPUT));
                 }
                 self.finish(message, error, cx);
                 return;
@@ -407,9 +470,11 @@ impl Debugger {
     fn finish(&self, message: String, error: bool, cx: &mut CommandContext<'_>) {
         self.timer.take();
         self.ending.take();
+        let mut restarts = false;
         if let Some(mut session) = self.session.take() {
             let console = std::mem::take(&mut session.console);
             (self.written).replace(Some((console, session.root.clone())));
+            restarts = self.restarts.take();
         }
         self.panes.clear();
         self.panes.remember(Texts::default());
@@ -422,6 +487,12 @@ impl Debugger {
             .record(if error { "debug.failed" } else { "debug.ended" }, &message);
         cx.shell
             .set_status(message.lines().next().unwrap_or_default());
+        if restarts
+            && let Some(debugger) = cx.services.get::<Self>()
+            && let Err(error) = debugger.start_again(cx)
+        {
+            cx.shell.set_status(error.to_string());
+        }
     }
 
     fn control(&self, control: Control, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
@@ -668,6 +739,27 @@ fn contribute_panics(
     cx.menu_item(MenuId::literal(MENU), "panics", title, command, None, 202)
 }
 
+/// Registers the command that starts what was debugged last again.
+fn contribute_restart(
+    cx: &mut ActivationContext<'_>,
+    debugger: &Rc<Debugger>,
+) -> Result<(), ActivationError> {
+    let command = CommandId::literal(RESTART);
+    let (restarted, asked) = (debugger.clone(), debugger.clone());
+    let title = "Restart Debugging";
+    cx.register_command(
+        CommandDefinition::new(command.clone(), title, move |cx| restarted.restart(cx))
+            .available_when(move |_, _, _| asked.restart_available())
+            .hide_when_unavailable(),
+    )?;
+    let menu = MenuId::literal(MENU);
+    cx.menu_item(menu, "restart", title, command.clone(), None, 116)?;
+    let icon = Some("rotate-ccw");
+    cx.toolbar_item(RESTART, title, icon, command.clone(), None, 216)?;
+    cx.toolbar_item_in(RESTART, BUTTONS)?;
+    cx.key_binding("alt-f5", command, None)
+}
+
 pub(super) fn contribute(
     cx: &mut ActivationContext<'_>,
     workspace: &Rc<ProjectWorkspace>,
@@ -710,6 +802,7 @@ pub(super) fn contribute(
         generation: Cell::default(),
         timer: RefCell::default(),
         ending: RefCell::default(),
+        restarts: Cell::default(),
     });
     cx.provide(debugger.clone())?;
     cx.manage(debugger.clone());
@@ -755,9 +848,7 @@ pub(super) fn contribute(
     cx.toolbar_group(BUTTONS, "Debugger", 20, false)?;
     cx.profile(views::profile())?;
     cx.context_menu_item(
-        MenuContext::TreeNode(retrowork_platform::ViewId::literal(
-            retrowork_projects::VIEW_TREE,
-        )),
+        MenuContext::TreeNode(ViewId::literal(retrowork_projects::VIEW_TREE)),
         "debug",
         "Debug",
         start,
@@ -791,9 +882,7 @@ pub(super) fn contribute(
         1,
     )?;
     cx.context_menu_item(
-        MenuContext::TreeNode(retrowork_platform::ViewId::literal(
-            retrowork_projects::VIEW_TESTS,
-        )),
+        MenuContext::TreeNode(ViewId::literal(retrowork_projects::VIEW_TESTS)),
         "debug-test",
         "Debug Test",
         test,
@@ -867,22 +956,14 @@ pub(super) fn contribute(
         cx.register_command(
             CommandDefinition::new(command.clone(), title, {
                 let debugger = debugger.clone();
-                move |cx| debugger.control(control, cx)
+                move |cx| match control {
+                    Control::Stop => debugger.stop(cx),
+                    _ => debugger.control(control, cx),
+                }
             })
             .available_when({
                 let debugger = debugger.clone();
-                move |_, _, _| {
-                    if debugger
-                        .session
-                        .borrow()
-                        .as_ref()
-                        .is_some_and(|session| session.permits(control))
-                    {
-                        Ok(())
-                    } else {
-                        Err("the debugger is not in the required state".into())
-                    }
-                }
+                move |_, _, _| debugger.permits(control)
             })
             .hide_when_unavailable(),
         )?;
@@ -899,6 +980,7 @@ pub(super) fn contribute(
         cx.toolbar_item_in(id, BUTTONS)?;
         cx.key_binding(shortcut, command, None)?;
     }
+    contribute_restart(cx, &debugger)?;
     let detach = CommandId::literal("rust.debug.detach");
     cx.register_command(
         CommandDefinition::new(detach.clone(), "Detach", {

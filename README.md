@@ -831,13 +831,15 @@ projects. A check box turns one off and on without losing what it does, and
 **Delete** removes it. When a condition cannot be checked, for example because it
 has a name that is unknown in this line, the program stops and the pane says why.
 
-The Debug menu and the toolbar of the *Debug* profile offer
-**Continue** (F8), **Pause** (Shift+F8), **Step Over** (F10),
-**Step Into** (Alt+F11), **Step Out** (Shift+F11) and **Stop Debugging**
-(Shift+F2). **Run to Cursor** (F4) lets the program go on until it reaches the
-line of the caret. A program that panics stops too, at the line of your own code
-that led there; **Debug > Stop at Panics** turns this off. During the save or
-build phase, use **Run > Stop** (Ctrl+F2).
+The Debug menu and the toolbar of the *Debug* profile offer **Continue** (F8),
+**Pause** (Shift+F8), **Step Over** (F10), **Step Into** (Alt+F11), **Step
+Out** (Shift+F11) and **Stop Debugging** (Shift+F2). **Restart Debugging**
+(Alt+F5) ends the program, builds it with your last changes and starts it
+again with the same configuration. It also starts again what was debugged last
+when no program runs. **Run to Cursor** (F4) lets the program go on until it
+reaches the line of the caret. A program that panics stops too, at the line of
+your own code that led there; **Debug > Stop at Panics** turns this off.
+During the save or build phase, use **Run > Stop** (Ctrl+F2).
 
 Steps go from line to line of your own code. **Step Into** enters your functions
 and the ones of dependencies, not the standard library; where that calls your

@@ -331,19 +331,40 @@ impl ProjectWorkspace {
         })
     }
 
-    /// Returns the last admitted Run or Test and checks its original session.
+    /// Returns the last admitted Run or Test if it can start again.
     pub(super) fn last_launch(&self) -> Result<Rc<LastLaunch>, String> {
+        let last = self.state.borrow().last_launch.clone();
+        self.repeatable(last.ok_or("no run or test has started yet")?)
+    }
+
+    /// Checks that nothing runs and that the project of `last` is open.
+    fn repeatable(&self, last: Rc<LastLaunch>) -> Result<Rc<LastLaunch>, String> {
         self.idle()?;
         let state = self.state.borrow();
-        let last = state
-            .last_launch
-            .as_ref()
-            .ok_or("no run or test has started yet")?;
         let session = state
             .session(last.session)
             .ok_or("the original project is no longer open")?;
         Self::available_in(session, &last.action, &last.launch.scope)?;
-        Ok(last.clone())
+        drop(state);
+        Ok(last)
+    }
+
+    /// Starts `last` again in its project, with the configuration that it had.
+    fn repeat(
+        &self,
+        last: &LastLaunch,
+        debug: Option<DebugReady>,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<(), CommandError> {
+        self.state.borrow_mut().activate(last.session)?;
+        self.reload(cx);
+        let mut requested = last.requested.clone();
+        requested.frozen = true;
+        requested.debug = debug;
+        requested.project = (self.state.borrow().active.current.as_ref())
+            .map(|origin| origin.project.clone())
+            .ok_or_else(|| CommandError::failed("the original project is no longer open"))?;
+        self.save_before_launch(last.action.clone(), last.launch.clone(), requested, cx)
     }
 
     pub(super) fn confirm_rerun(&self, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
@@ -389,22 +410,7 @@ impl ProjectWorkspace {
                         "The last action changed; request Rerun Last again",
                     ));
                 }
-                workspace.state.borrow_mut().activate(last.session)?;
-                workspace.reload(cx);
-                let state = workspace.state.borrow();
-                let origin = state.active.current.as_ref().ok_or_else(|| {
-                    CommandError::failed("the original project is no longer open")
-                })?;
-                let mut requested = last.requested.clone();
-                requested.project = origin.project.clone();
-                requested.frozen = true;
-                drop(state);
-                workspace.save_before_launch(
-                    last.action.clone(),
-                    last.launch.clone(),
-                    requested,
-                    cx,
-                )
+                workspace.repeat(&last, None, cx)
             },
         )
         .map_err(CommandError::failed)
@@ -709,6 +715,27 @@ impl ProjectWorkspace {
         self.state.borrow_mut().activate(id)?;
         self.reload(cx);
         self.build_debug(ActionId::DEBUG_TEST, launch, cx, ready)
+    }
+
+    fn last_debug(&self) -> Result<Rc<LastLaunch>, String> {
+        let last = self.state.borrow().last_debug.clone();
+        self.repeatable(last.ok_or("nothing was debugged yet")?)
+    }
+
+    /// Explains why [`Self::debug_again`] cannot start now.
+    pub fn debug_again_available(&self) -> Result<(), String> {
+        self.last_debug().map(drop)
+    }
+
+    /// Builds what was debugged last and delivers it like [`Self::debug`], with the
+    /// configuration that it had.
+    pub fn debug_again(
+        &self,
+        cx: &mut CommandContext<'_>,
+        ready: impl Fn(DebugProgram, &mut CommandContext<'_>) + 'static,
+    ) -> Result<(), CommandError> {
+        let last = self.last_debug().map_err(CommandError::failed)?;
+        self.repeat(&last, Some(Rc::new(ready)), cx)
     }
 
     fn build_debug(
@@ -1268,13 +1295,16 @@ impl ProjectWorkspace {
             manifest_edit,
             stopped: false,
         });
+        let last = Rc::new(LastLaunch {
+            session: state.active.id,
+            action: action.clone(),
+            launch: launch.clone(),
+            requested,
+        });
         if *action == ActionId::RUN || testing {
-            state.last_launch = Some(Rc::new(LastLaunch {
-                session: state.active.id,
-                action: action.clone(),
-                launch: launch.clone(),
-                requested,
-            }));
+            state.last_launch = Some(last);
+        } else if action.is_debug() {
+            state.last_debug = Some(last);
         }
         Ok(())
     }
@@ -1559,7 +1589,9 @@ impl ProjectWorkspace {
         }
     }
 
-    pub(super) fn stop(&self, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
+    /// Stops the running task, the discovery of a project or a launch that still
+    /// waits for files to be saved.
+    pub fn stop(&self, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
         if let Some(pending) = self.preparing.borrow_mut().take() {
             self.cancel_preparation(&pending);
             cx.shell
@@ -1722,7 +1754,7 @@ impl PreparedAction {
     }
 }
 
-/// The last action that started a program or test process.
+/// An action that started, with all it takes to start it again.
 pub(super) struct LastLaunch {
     session: u64,
     action: ActionId,

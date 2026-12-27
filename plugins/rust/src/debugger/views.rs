@@ -18,7 +18,7 @@ use super::{
 const STACK: &str = "rust.debug.stack";
 pub(super) const VARIABLES: &str = "rust.debug.variables";
 pub(super) const WATCHES: &str = "rust.debug.watches";
-const CONSOLE: &str = "rust.debug.console";
+pub(super) const CONSOLE: &str = "rust.debug.console";
 
 #[derive(Clone, Copy)]
 enum Panel {
