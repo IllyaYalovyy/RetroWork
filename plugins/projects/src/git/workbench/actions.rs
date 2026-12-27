@@ -2,16 +2,20 @@
 
 use std::cell::Cell;
 
+use gix::bstr::ByteSlice as _;
 use retrowork_platform::{
-    CommandDefinition, Completion, InputAction, InputModel, MenuContext, ModuleResource, Question,
+    Answer, CommandDefinition, Completion, InputAction, InputModel, MenuContext, ModuleResource,
+    Question,
     document_file::FileIdentity,
     review::left_to_merge,
     task::{self, TaskEvent, TaskHandle},
 };
+use serde_json::Value;
 
 use super::{
     changes::Change,
     conflicts::{is_ended_by_commit, prepared_message, refusal},
+    history::LISTED,
     *,
 };
 use crate::git::{
@@ -40,6 +44,44 @@ struct Commit {
     root: PathBuf,
     amend: bool,
     message: String,
+}
+
+/// The commit that is checked out, to be taken back.
+struct LastCommit {
+    id: String,
+    parents: Vec<String>,
+    message: String,
+}
+
+impl LastCommit {
+    /// Performs repository I/O.
+    fn read(root: &Path) -> Result<Self, String> {
+        let read = || -> gix::Result<Self> {
+            let repo = gix::open(root)?;
+            let commit = repo.head_commit()?;
+            Ok(Self {
+                id: commit.id.to_string(),
+                parents: commit.parent_ids().map(|id| id.to_string()).collect(),
+                message: commit.message_raw()?.to_str_lossy().trim().to_owned(),
+            })
+        };
+        read().map_err(|error| format!("Cannot read the last commit: {error}"))
+    }
+
+    fn subject(&self) -> &str {
+        self.message.lines().next().unwrap_or("No message")
+    }
+
+    /// What moves the branch back to the commit before, if this one is still its last.
+    fn undone_by(&self) -> Result<Vec<String>, String> {
+        let log = format!("undo: {}", self.subject());
+        let args = match &self.parents[..] {
+            [] => vec!["update-ref", "-d", "HEAD", &self.id],
+            [before] => vec!["update-ref", "-m", &log, "HEAD", before, &self.id],
+            _ => return Err("The last commit is a merge. Revert it in the history instead".into()),
+        };
+        Ok(args.into_iter().map(str::to_owned).collect())
+    }
 }
 
 impl Actions {
@@ -174,6 +216,16 @@ impl Git {
             .retain(|root, _| repositories.worktrees.contains_key(root));
     }
 
+    /// Puts `message` into the field in front of what the user wrote there.
+    fn return_commit_message(&self, root: &Path, message: &str) {
+        let mut drafts = self.actions.drafts.borrow_mut();
+        let draft = drafts.entry(root.to_owned()).or_default();
+        let written = std::mem::take(draft);
+        *draft = [message, &written].join("\n\n").trim().to_owned();
+        let revision = self.actions.input_revision.get();
+        self.actions.input_revision.set(revision + 1);
+    }
+
     fn clear_commit_draft(&self, root: &Path, submitted: &str) {
         let mut drafts = self.actions.drafts.borrow_mut();
         if drafts.get(root).is_some_and(|draft| draft == submitted) {
@@ -288,6 +340,96 @@ impl Git {
     /// A commit without the files the user checked is not what was asked for.
     pub(super) fn forget_next_commit(&self) {
         self.actions.next_commit.borrow_mut().take();
+    }
+
+    /// The worktree whose last commit can be undone: that of the selected commit in the
+    /// history if `args` ask for it, or else that of the next commit.
+    pub(super) fn root_to_undo(&self, args: Option<&Value>) -> Result<PathBuf, CommandError> {
+        self.idle()?;
+        let root = if args.and_then(Value::as_str) == Some(LISTED) {
+            let root = self.last_listed();
+            root.ok_or_else(|| CommandError::failed("Only the last commit can be undone"))?
+        } else {
+            let root = self.commit_root();
+            root.ok_or_else(|| CommandError::failed("No Git worktree is open"))?
+        };
+        if let Some(merge) = self.merge_in(&root).map_err(CommandError::failed)? {
+            return Err(CommandError::failed(refusal(&merge)));
+        }
+        if self.repositories.borrow().checked_out(&root).is_none() {
+            return Err(CommandError::failed("There is no commit yet"));
+        }
+        Ok(root)
+    }
+
+    /// Takes the last commit back. The files stay as they are, with the changes of the
+    /// commit staged, and its message is in the field again. Asks before it does so with
+    /// one that the remote branch has.
+    pub(super) fn undo_commit(&self, root: PathBuf) -> Result<(), CommandError> {
+        let read = root.clone();
+        self.work(
+            move || LastCommit::read(&read),
+            move |git, last, cx| {
+                git.actions.busy.set(false);
+                let done = last.map_err(CommandError::failed).and_then(|last| {
+                    let repos = git.repositories.borrow();
+                    let pushed = (repos.upstream(&root)).filter(|it| it.apart.here == 0);
+                    let Some(pushed) = pushed.and_then(|it| it.follows.as_ref()) else {
+                        drop(repos);
+                        return git.take_back(root, last, cx);
+                    };
+                    let label = pushed.label();
+                    let question = Question {
+                        kind: "git-undo",
+                        title: format!("Undo a commit that {label} has?"),
+                        detail: format!(
+                            "{}\n\nOnly your branch goes back. The commit stays in {label}, \
+                             and Push will ask before it replaces it there. Revert This Commit \
+                             in the history takes it back for everybody.",
+                            last.subject()
+                        ),
+                        agree: "Undo",
+                        enter: Answer::Cancel,
+                    };
+                    cx.confirm_action(question, move |cx| {
+                        Git::service(cx)?.take_back(root, last, cx)
+                    })
+                    .map_err(CommandError::failed)
+                });
+                if let Err(error) = done {
+                    cx.shell.set_status(error.to_string());
+                }
+            },
+        )
+    }
+
+    /// Moves the branch in the worktree at `root` to the commit before `last`.
+    fn take_back(
+        &self,
+        root: PathBuf,
+        last: LastCommit,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<(), CommandError> {
+        let args = last.undone_by().map_err(CommandError::failed)?;
+        let identities = self.repositories.borrow().linked_files(&root);
+        let spec = mutation::git(&root).args(args);
+        self.work(
+            move || {
+                let limit = Duration::from_secs(10);
+                let stop = task::Cancellation::default();
+                mutation::checked(task::capture_bytes(&spec, MAX_MESSAGE_BYTES, limit, &stop)?)
+            },
+            move |git, result, cx| {
+                let message = format!("Undid the commit “{}”", last.subject());
+                let result = result.map(|_| {
+                    git.return_commit_message(&root, &last.message);
+                    cx.shell.show_view(ViewId::literal(VIEW));
+                    &*message
+                });
+                git.finish(&root, identities.as_deref(), result, cx);
+            },
+        )
+        .inspect(|()| cx.shell.set_status("Undoing the last commit…"))
     }
 
     fn start_commit(

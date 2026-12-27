@@ -1,6 +1,6 @@
 //! Branch dialogs and native synchronization for the active project's worktree.
 
-use std::cell::Cell;
+use std::{cell::Cell, iter};
 
 use gix::{ObjectId, bstr::ByteSlice as _, config::Boolean};
 use retrowork_platform::{
@@ -26,12 +26,15 @@ const NEW: &str = "git.new-branch";
 const MERGE: &str = "git.merge-branch";
 const REBASE: &str = "git.rebase";
 const COMMIT: &str = "git.commit";
+pub(super) const UNDO_COMMIT: &str = "git.undo-commit";
 const PULL: &str = "git.pull";
 const PUSH: &str = "git.push";
 pub(super) const CONTINUE: &str = "git.continue";
 pub(super) const ABORT: &str = "git.abort";
 const MAX_BRANCHES: usize = 10_000;
 const MAX_MATCHES: usize = 100;
+/// How many digits of a commit's id name it.
+const SHORT_ID: usize = 7;
 /// The most commits that a question names.
 const MAX_NAMED: usize = 8;
 /// What Git writes behind a branch that it does not push, because the remote one has
@@ -46,6 +49,11 @@ fn git_query<const N: usize>(root: &Path, args: [&str; N]) -> Result<Vec<u8>, St
         Duration::from_secs(2),
         &task::Cancellation::default(),
     )?)
+}
+
+/// The commit that is checked out in the worktree at `root`. Performs repository I/O.
+fn head(root: &Path) -> Option<ObjectId> {
+    Some(gix::open(root).ok()?.head_id().ok()?.detach())
 }
 
 fn current_branch(root: &Path) -> Result<String, String> {
@@ -238,6 +246,8 @@ pub(super) enum Operation {
     New,
     Merge,
     Rebase,
+    Pick,
+    Revert,
     Fetch,
     Pull,
     Push,
@@ -251,7 +261,8 @@ pub(super) enum Operation {
 }
 
 impl Operation {
-    /// Every operation with its name, its title and its place in the Git menu.
+    /// Those with a command of their own, with its name, its title and its place in the
+    /// Git menu. The others start from a listed commit.
     const ALL: [(Self, &'static str, &'static str, i32); 14] = [
         (Self::Fetch, "fetch", "Fetch", 200),
         (Self::Pull, "pull", "Pull", 201),
@@ -296,7 +307,13 @@ impl Operation {
     fn merges(self) -> bool {
         matches!(
             self,
-            Self::Merge | Self::Rebase | Self::Continue | Self::Skip | Self::Pop
+            Self::Merge
+                | Self::Rebase
+                | Self::Pick
+                | Self::Revert
+                | Self::Continue
+                | Self::Skip
+                | Self::Pop
         )
     }
 
@@ -306,10 +323,12 @@ impl Operation {
             || matches!(self, Self::Switch | Self::New | Self::Pull | Self::Stash)
     }
 
-    fn arguments(self, name: Option<&str>, state: Option<InProgress>) -> Vec<&str> {
+    /// What to tell Git. `names` starts with the branch or the commit that the operation
+    /// is about.
+    fn arguments<'a>(self, names: &[&'a str], state: Option<InProgress>) -> Vec<&'a str> {
+        let name = || *names.first().expect("a branch that was chosen");
         match self {
             Self::Switch | Self::New => {
-                let name = name.expect("branch chosen in the dialog");
                 let mut args = vec![
                     "switch",
                     "--no-guess",
@@ -317,8 +336,10 @@ impl Operation {
                     "--no-recurse-submodules",
                 ];
                 if self == Self::New {
-                    args.extend(["--create", name]);
+                    args.push("--create");
+                    args.extend(names);
                 } else {
+                    let name = name();
                     if name.starts_with("refs/remotes/") {
                         args.push("--track");
                     }
@@ -327,21 +348,21 @@ impl Operation {
                 args
             }
             Self::Merge | Self::Rebase => {
-                let name = name.expect("branch chosen in the dialog");
                 let mut args = if self == Self::Merge {
                     vec!["merge", "--no-edit", "--no-overwrite-ignore"]
                 } else {
                     vec!["rebase"]
                 };
-                args.extend(["--no-autostash", "--", name]);
+                args.extend(["--no-autostash", "--", name()]);
                 args
             }
+            // A commit whose changes are there already would stop it otherwise.
+            Self::Pick => [&["cherry-pick", "--empty=drop"], names].concat(),
+            Self::Revert => [&["revert", "--no-edit"], names].concat(),
             Self::Fetch => vec!["fetch"],
             Self::Pull => vec!["pull"],
             // A new branch gets one of the same name in the remote repository.
-            Self::Push => (["-c", "push.autoSetupRemote=true", "push"].into_iter())
-                .chain(name)
-                .collect(),
+            Self::Push => [&["-c", "push.autoSetupRemote=true", "push"], names].concat(),
             Self::Stash => vec!["stash", "push"],
             Self::Pop => vec!["stash", "pop"],
             Self::Continue | Self::Skip | Self::Abort => vec![
@@ -421,6 +442,9 @@ pub(super) fn read_branches(root: &Path) -> Result<Vec<Branch>, String> {
 #[derive(Default)]
 struct BranchForm {
     root: PathBuf,
+    /// The commit at which a new branch starts, with its subject, unless it is the one
+    /// that is checked out.
+    start: Option<(ObjectId, String)>,
     /// The branch that is checked out.
     current: String,
     revision: u64,
@@ -480,6 +504,9 @@ impl Sync {
 struct Action {
     label: String,
     merges: bool,
+    /// The commit that was checked out before, if the task does nothing when the branch
+    /// has everything already.
+    before: Option<ObjectId>,
 }
 
 /// How a Git task ended, and how many files of the worktree it left with conflicts.
@@ -487,6 +514,8 @@ struct Ended {
     root: PathBuf,
     outcome: TaskOutcome,
     conflicts: usize,
+    /// Whether it was about commits that the branch has already.
+    is_unchanged: bool,
 }
 
 struct SyncView(Rc<Git>, Operation);
@@ -602,7 +631,21 @@ impl Git {
             None,
             0,
         )?;
-        cx.key_binding("ctrl-k", CommandId::literal(COMMIT), None)
+        cx.key_binding("ctrl-k", CommandId::literal(COMMIT), None)?;
+        let (id, title) = (CommandId::literal(UNDO_COMMIT), "Undo Last Commit");
+        let (git, asked, listed) = (self.clone(), self.clone(), self.clone());
+        let undo = CommandDefinition::new(id.clone(), title, move |cx| {
+            let root = git.root_to_undo(cx.args)?;
+            git.undo_commit(root)
+        });
+        cx.register_command(
+            undo.available_when(move |_, _, args| {
+                (asked.root_to_undo(args).map(drop)).map_err(|error| error.to_string())
+            })
+            // The history has older commits as well.
+            .in_context_when(move |_, _, _| listed.last_listed().is_some()),
+        )?;
+        cx.menu_item(MenuId::literal(MENU_GIT), "undo-commit", title, id, None, 0)
     }
 
     pub(super) fn sync_root(&self) -> Result<PathBuf, CommandError> {
@@ -736,7 +779,9 @@ impl Git {
                     task.cancel();
                 }
             }
-            Operation::New => self.show_branch_form(op, self.sync_root()?, Vec::new(), cx),
+            Operation::New => {
+                self.show_branch_form(op, self.sync_root()?, Vec::new(), None, cx.shell)
+            }
             _ if op.dialog().is_some() => {
                 let root = self.sync_root()?;
                 let target = root.clone();
@@ -747,7 +792,7 @@ impl Git {
                         match result {
                             Ok(branches) if git.sync_root().as_ref().ok() == Some(&root) => {
                                 cx.shell.set_status("");
-                                git.show_branch_form(op, root, branches, cx);
+                                git.show_branch_form(op, root, branches, None, cx.shell);
                             }
                             Ok(_) => cx.shell.set_status("The active Git worktree changed"),
                             Err(error) => cx.shell.set_status(error),
@@ -758,7 +803,7 @@ impl Git {
             }
             _ if op.ends_merge() => self.end_merge(op, self.root_for(op, cx.shell)?, cx)?,
             Operation::Push => self.push(&self.sync_root()?, cx)?,
-            _ => self.start_sync(op, &self.sync_root()?, None, cx)?,
+            _ => self.start_sync(op, &self.sync_root()?, &[], cx)?,
         }
         Ok(())
     }
@@ -772,7 +817,7 @@ impl Git {
             Some((&upstream.apart, upstream.follows.as_ref()?, tip))
         });
         let Some((apart, follows, tip)) = replaced else {
-            return self.start_sync(Operation::Push, root, None, cx);
+            return self.start_sync(Operation::Push, root, &[], cx);
         };
         let label = follows.label();
         let detail = if apart.new.is_empty() {
@@ -806,7 +851,7 @@ impl Git {
         let lease = format!("--force-with-lease={}:{tip}", follows.there);
         let root = root.to_owned();
         cx.confirm_action(question, move |cx| {
-            Git::service(cx)?.start_sync(Operation::Push, &root, Some(&lease), cx)
+            Git::service(cx)?.start_sync(Operation::Push, &root, &[&lease], cx)
         })
         .map_err(CommandError::failed)
     }
@@ -828,7 +873,7 @@ impl Git {
         self.finish_sync(format!("Fetched {new} of {label}"), Tone::Info, cx);
         let started = match join {
             Some(join) => {
-                (self.start_sync(join, &root, Some(&with), cx)).map_err(|error| error.to_string())
+                (self.start_sync(join, &root, &[&with], cx)).map_err(|error| error.to_string())
             }
             None => {
                 let question = Question {
@@ -844,7 +889,7 @@ impl Git {
                     enter: Answer::Agree,
                 };
                 cx.confirm_action(question, move |cx| {
-                    Git::service(cx)?.start_sync(Operation::Rebase, &root, Some(&with), cx)
+                    Git::service(cx)?.start_sync(Operation::Rebase, &root, &[&with], cx)
                 })
             }
         };
@@ -869,7 +914,7 @@ impl Git {
             Operation::Continue if is_ended_by_commit(&merge) => {
                 return self.commit_merge(root, cx);
             }
-            Operation::Continue => return self.start_sync(op, &root, None, cx),
+            Operation::Continue => return self.start_sync(op, &root, &[], cx),
             Operation::Skip => (
                 "git-skip",
                 "Skip this commit?".to_owned(),
@@ -899,9 +944,20 @@ impl Git {
             enter: Answer::Cancel,
         };
         cx.confirm_action(question, move |cx| {
-            Git::service(cx)?.start_sync(op, &root, None, cx)
+            Git::service(cx)?.start_sync(op, &root, &[], cx)
         })
         .map_err(CommandError::failed)
+    }
+
+    /// Asks for the name of a branch in the worktree at `root` that begins at the commit
+    /// `start`, which comes with its subject.
+    pub(super) fn ask_for_branch(
+        &self,
+        root: PathBuf,
+        start: (ObjectId, String),
+        shell: &mut Shell,
+    ) {
+        self.show_branch_form(Operation::New, root, Vec::new(), Some(start), shell);
     }
 
     fn show_branch_form(
@@ -909,7 +965,8 @@ impl Git {
         op: Operation,
         root: PathBuf,
         mut branches: Vec<Branch>,
-        cx: &mut CommandContext<'_>,
+        start: Option<(ObjectId, String)>,
+        shell: &mut Shell,
     ) {
         let status = self.repositories.borrow();
         let status = status
@@ -925,58 +982,62 @@ impl Git {
         let revision = self.sync.form.borrow().revision + 1;
         *self.sync.form.borrow_mut() = BranchForm {
             root,
+            start,
             current,
             revision,
             branches,
             ..BranchForm::default()
         };
         let view = ViewId::literal(op.dialog().expect("an operation that asks for a branch"));
-        cx.shell.show_view(view.clone());
-        cx.shell.request_focus(FocusTarget::ViewInput(view));
+        shell.show_view(view.clone());
+        shell.request_focus(FocusTarget::ViewInput(view));
     }
 
-    fn start_sync(
+    /// Starts `op` in the worktree at `root`. `names` starts with the branch or the commit
+    /// that it is about.
+    pub(super) fn start_sync(
         &self,
         op: Operation,
         root: &Path,
-        branch: Option<&str>,
+        names: &[&str],
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
         self.idle()?;
-        if !op.ends_merge() && self.sync_root()? != root {
-            return Err(CommandError::failed("The active Git worktree changed"));
-        }
         let state = self.sync_state(root, op)?.and_then(|merge| merge.operation);
         let lease = if op.writes_files() {
             Some(self.reserve_worktree(root, cx.shell)?)
         } else {
             None
         };
-        let args = op.arguments(branch, state);
+        let args = op.arguments(names, state);
         let mut spec = mutation::git(root).args(args.iter().copied());
         spec.merge_output = true;
         spec.env.insert("GIT_TERMINAL_PROMPT".into(), "0".into());
         // Nobody could type into one, so messages stay as they are.
         spec.env.insert("GIT_EDITOR".into(), ":".into());
-        let action = match branch {
+        let action = match names.first() {
             _ if op == Operation::Push => "Git push".to_owned(),
             Some(name) => {
-                let verb = match op {
-                    Operation::New => "new branch",
-                    Operation::Merge => "merge",
-                    Operation::Rebase => "rebase",
-                    _ => "switch",
+                let (verb, name) = match op {
+                    Operation::New => ("new branch", *name),
+                    Operation::Merge => ("merge", short(name)),
+                    Operation::Rebase => ("rebase", short(name)),
+                    Operation::Pick => ("cherry-pick", &name[..SHORT_ID]),
+                    Operation::Revert => ("revert", &name[..SHORT_ID]),
+                    _ => ("switch", short(name)),
                 };
-                format!("Git {verb} {}", short(name))
+                format!("Git {verb} {name}")
             }
             None if op.ends_merge() || matches!(op, Operation::Stash | Operation::Pop) => {
                 format!("Git {}", args.join(" "))
             }
             None => format!("Git {}", args[0]),
         };
+        let adds = matches!(op, Operation::Merge | Operation::Rebase | Operation::Pick);
         let action = Action {
             label: action,
             merges: op.merges(),
+            before: adds.then(|| head(root)).flatten(),
         };
         self.sync.cancelled.set(false);
         let launch = if op == Operation::Pull {
@@ -1058,12 +1119,16 @@ impl Git {
                     } else {
                         mutation::versions(&root).map_or(0, |[left, _]| left.len())
                     };
+                    let is_unchanged = outcome.succeeded()
+                        && action.before.is_some()
+                        && head(&root) == action.before;
                     // Shutdown can wait for ref cleanup without waiting for inbox delivery.
                     drop(finished.take());
                     let ended = Ended {
                         root: root.clone(),
                         outcome,
                         conflicts,
+                        is_unchanged,
                     };
                     Box::new(move |cx| {
                         if let Some(git) = cx.services.get::<Git>() {
@@ -1158,6 +1223,10 @@ impl Git {
         drop(lease);
         let is_behind = |line: &TextLine| line.text.trim_end().ends_with(UNFETCHED);
         let (result, tone) = match outcome {
+            TaskOutcome::Exited(0) if ended.is_unchanged => {
+                let reason = "changed nothing: the branch has all of it already";
+                (reason.into(), Tone::Info)
+            }
             TaskOutcome::Exited(0) => ("completed".into(), Tone::Info),
             TaskOutcome::Exited(_) if self.sync.output.borrow().iter().any(is_behind) => {
                 return self.pull_first(ended.root, cx);
@@ -1189,7 +1258,7 @@ impl Git {
             enter: Answer::Agree,
         };
         let asked = cx.confirm_action(question, move |cx| {
-            Git::service(cx)?.start_sync(Operation::Pull, &root, None, cx)
+            Git::service(cx)?.start_sync(Operation::Pull, &root, &[], cx)
         });
         if let Err(error) = asked {
             cx.shell.set_status(error);
@@ -1279,7 +1348,14 @@ impl ViewProvider for SyncView {
         }
         let form = self.0.sync.form.borrow();
         if self.1 == Operation::New {
-            let task = format!("Create and switch to a branch in {}", form.root.display());
+            let root = form.root.display();
+            let task = match &form.start {
+                None => format!("Create and switch to a branch in {root}"),
+                Some((id, subject)) => {
+                    let id = id.to_hex_with_len(SHORT_ID);
+                    format!("Create and switch to a branch at {id} “{subject}” in {root}")
+                }
+            };
             let mut lines = vec![TextLine::new(task, Tone::Normal)];
             lines.extend((form.error.iter()).map(|error| TextLine::new(error, Tone::Error)));
             return ViewContent::InputForm(lines, form.input(self.1, true));
@@ -1357,7 +1433,11 @@ impl ViewProvider for SyncView {
             })
         };
         let result = match name {
-            Some(name) => self.0.start_sync(self.1, &form.root, Some(name), cx),
+            Some(name) => {
+                let start = form.start.as_ref().map(|(id, _)| id.to_string());
+                let names: Vec<_> = iter::once(name).chain(start.as_deref()).collect();
+                self.0.start_sync(self.1, &form.root, &names, cx)
+            }
             None => Err(CommandError::failed(
                 "Enter or select a valid Git branch name",
             )),

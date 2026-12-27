@@ -402,7 +402,9 @@ Enter a message above the list and choose Commit, or press Ctrl+Enter. Git >
 Commit… (Ctrl+K) goes to the message from anywhere. Enter starts another line. A file is saved when you check it. Git makes the commit
 from the checked files with your configured identity, hooks and signing.
 Failures appear in Output and keep the message for another try. Amend adds the
-checked files to the last commit and replaces its message.
+checked files to the last commit and replaces its message. Git > Undo Last Commit
+takes a commit back: its changes are checked files again, and its message returns to
+the field. It asks first if the remote branch has that commit.
 
 Git > Blame (Ctrl+Alt+H) opens a pane on the right that tells who last
 changed the line of the caret, when, and in which commit, with its message.
@@ -415,8 +417,20 @@ Beside the list are the message of the selected one and the files that it
 changed. Enter reviews the commit: the files open as they are now without what it
 changed, so you can go on working in them. A click on a file goes to its changes.
 The field above the list finds commits by words of the message, by author or by
-id, and Ctrl+F in the list leads to it. The context menu also compares all files
-with a commit and copies its id.
+id, and Ctrl+F in the list leads to it. The list beside it shows another branch.
+The context menu of a commit has these commands, too:
+
+| To | Use |
+|---|---|
+| Compare all files with that state | Compare With This Commit |
+| Start a branch there | New Branch Here… |
+| Take a commit of another branch over into yours | Cherry-Pick This Commit |
+| Take back what a commit changed, with a new commit | Revert This Commit |
+| Take the last commit back | Undo This Commit |
+| Get its id | Copy Commit Id (Ctrl+C) |
+
+A commit that does not fit stops at conflicts, which you resolve in the review as
+those of a merge.
 
 Git > File History lists only the commits that changed the file in front, also
 under an older name. The context menus of the project trees have it for files and

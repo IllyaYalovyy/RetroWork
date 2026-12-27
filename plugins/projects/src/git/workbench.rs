@@ -144,6 +144,11 @@ impl Repositories {
         self.upstreams.get(root)?.as_ref().ok()
     }
 
+    /// The commit that is checked out in the worktree at `root`.
+    fn checked_out(&self, root: &Path) -> Option<gix::ObjectId> {
+        self.worktrees.get(root)?.as_ref().ok()?.commit
+    }
+
     fn status_for_project(&self, project: &Path) -> Option<Result<&Status, &str>> {
         match self.projects.get(project)? {
             Ok(Some(root)) => self

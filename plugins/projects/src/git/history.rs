@@ -25,6 +25,7 @@ use ropey::Rope;
 
 use super::{
     blame::Authored,
+    comparison::tip,
     index::read as read_index,
     repository::{Kind, path_from_git, stored_text},
 };
@@ -76,19 +77,41 @@ pub(super) struct Entry {
     pub(super) commit: Authored,
     /// Where it has what the history is about.
     pub(super) part: Option<Part>,
+    /// Whether it joins several commits.
+    pub(super) is_merge: bool,
 }
 
-/// The commit that is checked out, and the names of branches and tags by the id
-/// of their commit.
+impl Entry {
+    fn new(
+        commit: &gix::Commit<'_>,
+        mailmap: &gix::mailmap::Snapshot,
+        part: Option<Part>,
+    ) -> gix::Result<Self> {
+        Ok(Self {
+            commit: Authored::of(commit, mailmap)?,
+            part,
+            is_merge: commit.parent_ids().count() > 1,
+        })
+    }
+}
+
+/// The branches and tags of a repository, and what is checked out.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Names {
-    head: Option<ObjectId>,
+    /// The commit that is checked out.
+    pub(super) head: Option<ObjectId>,
+    /// The full name of the branch that is checked out, if there is one.
+    pub(super) branch: Option<String>,
+    /// The full names of all branches, first the local ones.
+    pub(super) branches: Vec<String>,
+    /// The short names of branches and tags by the id of their commit.
     names: BTreeMap<String, Vec<String>>,
 }
 
 impl Names {
     pub(super) fn read(repo: &gix::Repository) -> gix::Result<Self> {
         let mut names: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        let mut branches = Vec::new();
         for reference in repo.references()?.all()?.take(MAX_NAMES) {
             let Ok(mut reference) = reference else {
                 continue;
@@ -102,15 +125,31 @@ impl Names {
                 continue;
             }
             let name = name.to_string();
+            if folder != Tag {
+                branches.push(reference.name().as_bstr().to_string());
+            }
             if let Ok(commit) = reference.peel_to_id() {
                 names.entry(commit.to_string()).or_default().push(name);
             }
         }
         let head = repo.head()?.try_into_peeled_id()?;
+        let branch = repo.head_name()?;
         Ok(Self {
             head: head.map(gix::Id::detach),
+            branch: branch.map(|name| name.as_bstr().to_string()),
+            branches,
             names,
         })
+    }
+
+    /// The full names of the branches that are not checked out.
+    pub(super) fn others(&self) -> impl Iterator<Item = &String> + Clone {
+        (self.branches.iter()).filter(|name| self.branch.as_ref() != Some(*name))
+    }
+
+    /// `branch`, unless it is gone or checked out.
+    pub(super) fn other<'a>(&self, branch: Option<&'a str>) -> Option<&'a str> {
+        branch.filter(|name| self.others().any(|other| other == name))
     }
 
     /// The names of the commit `id`.
@@ -127,23 +166,28 @@ pub(super) fn open(root: &Path) -> gix::Result<gix::Repository> {
 }
 
 /// Reads the commits that `subject` is about, latest first, and gives them to
-/// `found`. Gives `None` for each commit that is not about it, and stops once the
-/// answer is `false`.
+/// `found`. They are those of the `branch` with this full name, or of what is checked
+/// out. Gives `None` for each commit that is not about the subject, and stops once
+/// the answer is `false`.
 pub(super) fn read(
     repo: &mut gix::Repository,
     subject: &Subject,
+    branch: Option<&str>,
     mut found: impl FnMut(Option<Entry>) -> bool,
 ) -> gix::Result<()> {
-    let Some(head) = repo.head()?.try_into_peeled_id()? else {
+    let last = match branch {
+        Some(branch) => tip(repo, branch),
+        None => repo.head()?.try_into_peeled_id()?.map(gix::Id::detach),
+    };
+    let Some(head) = last else {
         return Ok(());
     };
-    let head = head.detach();
     let mailmap = repo.open_mailmap();
     let Some(path) = &subject.path else {
         let latest = Sorting::ByCommitTime(CommitTimeOrder::NewestFirst);
         for commit in repo.rev_walk([head]).sorting(latest).all()? {
-            let commit = Authored::of(&commit?.object()?, &mailmap)?;
-            if !found(Some(Entry { commit, part: None })) {
+            let entry = Entry::new(&commit?.object()?, &mailmap, None)?;
+            if !found(Some(entry)) {
                 break;
             }
         }
@@ -166,9 +210,7 @@ pub(super) fn read(
     while let Some((_, id, part)) = walk.next.pop() {
         let commit = repo.find_commit(id)?;
         let entry = if walk.changes(repo, &commit, &part)? {
-            let commit = Authored::of(&commit, &mailmap)?;
-            let part = Some(part);
-            Some(Entry { commit, part })
+            Some(Entry::new(&commit, &mailmap, Some(part))?)
         } else {
             None
         };
@@ -518,7 +560,7 @@ mod tests {
                 rows: rows.map(|(rows, text)| (rows, Rope::from_str(text))),
             };
             let mut entries = Vec::new();
-            read(&mut open(&self.root).unwrap(), &subject, |entry| {
+            read(&mut open(&self.root).unwrap(), &subject, None, |entry| {
                 entries.extend(entry);
                 true
             })

@@ -13,7 +13,7 @@ use super::*;
 use gpui::{
     Bounds, HighlightStyle, ListAlignment, ListState, StrikethroughStyle, StyledText,
     component::{checkbox::Checkbox, scroll::ScrollableElement as _},
-    list, relative,
+    list,
 };
 use retrowork_platform::{
     CodeLine, MenuContext, RowAction, RowKind, TreeNode, changes::Staged, counted, nodes_to,
@@ -949,7 +949,7 @@ impl Workbench {
                     .min_w_0()
                     .map(|part| {
                         if has_column {
-                            part.flex_none().max_w(relative(0.4))
+                            part.flex_none().max_w_1_2()
                         } else {
                             part.flex_1()
                         }

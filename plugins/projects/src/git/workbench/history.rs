@@ -7,16 +7,20 @@ use retrowork_platform::{
     FormField, InputAction, MarkdownModel, RowKind, counted, markdown_text,
 };
 use serde_json::{Value, json};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::{
+    iter,
+    sync::atomic::{AtomicBool, Ordering::Relaxed},
+};
 
 use super::{
     blame::{describe, made, now},
     review::Base,
+    sync::{Operation, UNDO_COMMIT},
     *,
 };
 use crate::git::{
     blame::Authored,
-    comparison::Since,
+    comparison::{Since, short},
     history::{self, Changes, Entry, Names, Subject},
 };
 
@@ -25,10 +29,13 @@ const SHOW: &str = "git.show-history";
 const SHOW_FILE: &str = "git.show-file-history";
 const SHOW_LINES: &str = "git.show-line-history";
 const SEARCH: &str = "git.search-history";
+const PICK: &str = "git.cherry-pick";
+const REVERT: &str = "git.revert-commit";
 
 /// The fields and the button above the list.
 const QUERY: &str = "query";
 const ABOUT: &str = "about";
+const BRANCH: &str = "branch";
 const MORE: &str = "more";
 /// Starts the address of a link to a changed file, before its number.
 const FILE_LINK: &str = "file:";
@@ -36,6 +43,8 @@ const FILE_LINK: &str = "file:";
 /// Where a command was called that is about the row there.
 const IN_TREE: &str = "tree";
 const IN_CHANGES: &str = "changes";
+/// Tells the command that undoes the last commit that it is the selected one.
+pub(super) const LISTED: &str = "listed";
 
 /// How many commits are listed at first, and with each request for more.
 const PAGE: usize = 1_000;
@@ -54,6 +63,9 @@ struct State {
     /// What the list can be about, from everything to a few lines.
     subjects: Vec<Subject>,
     about: usize,
+    /// The full name of the branch that the user chose. Otherwise the list is about
+    /// what is checked out.
+    branch: Option<String>,
     query: String,
     limit: usize,
     /// The state of the worktrees that the list is for. A commit changes it.
@@ -86,6 +98,7 @@ struct Shown {
 /// What a thread looks for in a repository.
 struct Question {
     subject: Subject,
+    branch: Option<String>,
     /// Each in lower case.
     words: Vec<String>,
     limit: usize,
@@ -121,12 +134,13 @@ impl Question {
         if self.known.as_ref() == Some(&names) {
             return Ok(None);
         }
+        let branch = names.other(self.branch.as_deref());
         let mut found = Found {
             names: Some(names),
             ..Found::default()
         };
         let (mut count, mut told) = (0, Instant::now());
-        history::read(&mut repo, &self.subject, |entry| {
+        history::read(&mut repo, &self.subject, branch, |entry| {
             if let Some(entry) = entry.filter(|entry| self.is_about(&entry.commit)) {
                 if count == self.limit {
                     found.is_cut = true;
@@ -169,8 +183,16 @@ impl State {
         selected.or_else(|| self.entries.first())
     }
 
+    /// The branch that the list is about, unless it is what is checked out. The lines
+    /// in an editor belong to that.
+    fn other_branch(&self) -> Option<&str> {
+        let has_lines = self.subject().is_some_and(|it| it.rows.is_some());
+        self.branch.as_deref().filter(|_| !has_lines)
+    }
+
     fn take(&mut self, found: Found) {
         if let Some(names) = found.names {
+            self.branch = names.other(self.branch.as_deref()).map(str::to_owned);
             self.names = names;
             self.entries.clear();
             self.rows.clear();
@@ -379,7 +401,7 @@ impl Git {
         cx: &mut ActivationContext<'_>,
     ) -> Result<(), ActivationError> {
         type Run = fn(&Git, &mut CommandContext<'_>) -> Result<(), CommandError>;
-        let commands: [(_, _, _, _, Run); 4] = [
+        let commands: [(_, _, _, _, Run); 7] = [
             (
                 "git.review-commit",
                 "Review This Commit",
@@ -400,17 +422,30 @@ impl Git {
                 },
             ),
             (
+                "git.branch-at-commit",
+                "New Branch Here…",
+                None,
+                100,
+                Git::branch_at_listed,
+            ),
+            (PICK, "Cherry-Pick This Commit", None, 101, |git, cx| {
+                git.apply_listed(Operation::Pick, cx)
+            }),
+            (REVERT, "Revert This Commit", None, 102, |git, cx| {
+                git.apply_listed(Operation::Revert, cx)
+            }),
+            (
                 "git.copy-listed-commit-id",
                 "Copy Commit Id",
                 Some("ctrl-c"),
-                100,
+                200,
                 |git, cx| {
                     let (_, id) = git.listed_commit()?;
                     cx.shell.ask_desktop(DesktopRequest::Copy(id.to_string()));
                     Ok(())
                 },
             ),
-            (SEARCH, "Search History", Some("ctrl-f"), 200, |_, cx| {
+            (SEARCH, "Search History", Some("ctrl-f"), 300, |_, cx| {
                 cx.shell.request_field(ViewId::literal(VIEW), QUERY);
                 Ok(())
             }),
@@ -427,6 +462,18 @@ impl Git {
                     if name == SEARCH {
                         return Ok(());
                     }
+                    let is_elsewhere = asked.history.0.borrow().other_branch().is_some();
+                    match name {
+                        PICK if !is_elsewhere => {
+                            return Err("What is checked out has this commit already".into());
+                        }
+                        REVERT if is_elsewhere => {
+                            return Err(
+                                "Only a commit of what is checked out can be reverted".into()
+                            );
+                        }
+                        _ => {}
+                    }
                     asked.listed_commit().map(drop).map_err(|it| it.to_string())
                 });
             cx.register_command(command.hide_when_unavailable())?;
@@ -436,7 +483,12 @@ impl Git {
                 cx.context_menu_key(&context, item, key)?;
             }
         }
-        Ok(())
+        for (name, words) in [(PICK, &["copy", "apply"] as &[_]), (REVERT, &["undo"])] {
+            cx.command_keywords(&CommandId::literal(name), words)?;
+        }
+        let undo = CommandId::literal(UNDO_COMMIT);
+        let args = Some(json!(LISTED));
+        cx.context_menu_item(context, "undo-commit", "Undo This Commit", undo, args, 103)
     }
 
     fn whole_history(&self, shell: &Shell, _: Option<&Value>) -> Result<Vec<Subject>, String> {
@@ -504,6 +556,7 @@ impl Git {
             let mut state = self.history.0.borrow_mut();
             state.about = subjects.len() - 1;
             state.subjects = subjects;
+            state.branch = None;
             state.query.clear();
             state.limit = PAGE;
             state.worktrees = self.worktrees_read();
@@ -558,6 +611,7 @@ impl Git {
             };
             let words = state.query.split_whitespace();
             let question = Question {
+                branch: state.other_branch().map(str::to_owned),
                 subject,
                 words: words.map(str::to_lowercase).collect(),
                 limit: state.limit,
@@ -651,6 +705,41 @@ impl Git {
             .ok_or_else(|| CommandError::failed("There is no commit"))
     }
 
+    /// The worktree whose last commit is the selected one.
+    pub(super) fn last_listed(&self) -> Option<PathBuf> {
+        let (root, id) = self.listed_commit().ok()?;
+        let state = self.history.0.borrow();
+        (state.other_branch().is_none() && state.names.head == Some(id)).then_some(root)
+    }
+
+    /// Asks for the name of a branch that starts at the selected commit.
+    fn branch_at_listed(&self, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
+        self.idle()?;
+        let (root, id) = self.listed_commit()?;
+        let state = self.history.0.borrow();
+        let summary = state.current().map(|entry| entry.commit.summary.clone());
+        self.ask_for_branch(root, (id, summary.unwrap_or_default()), cx.shell);
+        Ok(())
+    }
+
+    /// Makes a commit with the changes of the selected one, or with their reverse. Of
+    /// a merge, these are the changes that it brought in.
+    fn apply_listed(
+        &self,
+        operation: Operation,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<(), CommandError> {
+        let (root, id) = self.listed_commit()?;
+        let is_merge = (self.history.0.borrow().current()).is_some_and(|entry| entry.is_merge);
+        let id = id.to_string();
+        let names: &[_] = if is_merge {
+            &[&id, "--mainline=1"]
+        } else {
+            &[&id]
+        };
+        self.start_sync(operation, &root, names, cx)
+    }
+
     /// Reviews what the selected commit changed. Goes to `file` in the review, or
     /// else to what the history is about.
     fn review_listed(&self, file: Option<PathBuf>, shell: &mut Shell) -> Result<(), CommandError> {
@@ -687,6 +776,21 @@ impl ViewProvider for Pane {
                 otherwise: String::new(),
             };
             fields.push(FormField::new(ABOUT, "History Of", about));
+        }
+        let has_lines = state.subject().is_some_and(|it| it.rows.is_some());
+        if !has_lines && state.names.others().next().is_some() {
+            let current = (state.names.branch.as_deref()).map_or("Checked Out", short);
+            let others = state.names.others();
+            let chosen = (state.branch.as_ref())
+                .and_then(|branch| others.clone().position(|other| other == branch));
+            let branch = FieldValue::OneOf {
+                options: (iter::once(current).chain(others.map(|name| short(name))))
+                    .map(str::to_owned)
+                    .collect(),
+                chosen: Some(chosen.map_or(0, |other| other + 1)),
+                otherwise: String::new(),
+            };
+            fields.push(FormField::new(BRANCH, "Branch", branch));
         }
         let more = state.is_cut.then(|| InputAction {
             id: MORE,
@@ -727,8 +831,13 @@ impl ViewProvider for Pane {
                 state.limit = PAGE;
                 REST
             }
-            ViewEvent::FieldChanged(_, FieldInput::Option(about)) => {
-                state.about = about;
+            ViewEvent::FieldChanged(field, FieldInput::Option(chosen)) => {
+                if field == BRANCH {
+                    let other = chosen.checked_sub(1);
+                    state.branch = other.and_then(|at| state.names.others().nth(at).cloned());
+                } else {
+                    state.about = chosen;
+                }
                 state.limit = PAGE;
                 Duration::ZERO
             }
@@ -785,6 +894,15 @@ mod tests {
             let directory = tempfile::tempdir().unwrap();
             let root = directory.path().canonicalize().unwrap();
             init(&root);
+            // The commits that the application makes need an author, too.
+            for (key, value) in [
+                ("user.name", "RetroWork"),
+                ("user.email", "test@example.invalid"),
+                ("commit.gpgsign", "false"),
+                ("core.hooksPath", ".git/hooks"),
+            ] {
+                git(&root, &["config", key, value]);
+            }
             let sources = LogicalRoot {
                 group: Group::Sources,
                 path: "src".into(),
@@ -820,7 +938,8 @@ mod tests {
         fn wait(&mut self, what: &str, ready: impl Fn(&Platform) -> bool) {
             let deadline = Instant::now() + Duration::from_secs(20);
             while !ready(&self.platform) {
-                assert!(Instant::now() < deadline, "waiting for {what}");
+                let status = self.platform.shell().status();
+                assert!(Instant::now() < deadline, "waiting for {what}: {status}");
                 self.platform.wait(Duration::from_millis(20));
                 self.platform.pump();
             }
@@ -844,6 +963,26 @@ mod tests {
                 let rows = tree.roots.iter().map(|row| row.label.as_str());
                 rows.eq(subjects.iter().copied()) && text.contains(part)
             });
+        }
+
+        /// Selects the commit with this subject.
+        fn select(&mut self, subject: &str) {
+            let (tree, _) = pane(&self.platform);
+            let row = tree.roots.iter().find(|row| row.label == subject).unwrap();
+            self.send(ViewEvent::TreeSelect(row.id.clone()));
+        }
+
+        /// Lists the commits of the branch with this name, and returns the others.
+        fn choose_branch(&mut self, name: &str) {
+            let (tree, _) = pane(&self.platform);
+            let fields = tree.bar.unwrap().fields;
+            let branch = fields.into_iter().find(|field| field.id == BRANCH).unwrap();
+            let FieldValue::OneOf { options, .. } = branch.value else {
+                panic!("{branch:?}");
+            };
+            let at = options.iter().position(|option| option == name).unwrap();
+            let chosen = FieldInput::Option(at);
+            self.send(ViewEvent::FieldChanged(BRANCH.into(), chosen));
         }
 
         /// The review in front once it was read.
@@ -936,6 +1075,56 @@ mod tests {
         fixture.commit("src/note.txt", "other\n", "Change the note");
         let more = ["Change the note", all[0], all[1], all[2]];
         fixture.await_commits(&more, "Add a note");
+    }
+
+    #[test]
+    fn a_listed_commit_is_reverted_undone_and_taken_to_another_branch() {
+        let mut fixture = Fixture::new();
+        let all = ["Correct the list", "Add a note", "Add the list"];
+        let note = fixture.root.join("src/note.txt");
+        let message = |platform: &Platform| {
+            let git = platform.services().get::<Git>().unwrap();
+            git.commit_input().unwrap().initial_text
+        };
+        let ends = |platform: &Platform, words: &str| platform.shell().status().ends_with(words);
+        fixture.run(SHOW);
+        fixture.await_commits(&all, "");
+
+        fixture.select(all[1]);
+        fixture.run(REVERT);
+        let reverted = "Revert \"Add a note\"";
+        fixture.await_commits(&[reverted, all[0], all[1], all[2]], "");
+        assert!(!note.exists());
+
+        // The files stay as they are, and the message can be used again.
+        fixture.select(reverted);
+        let undo = CommandId::literal(UNDO_COMMIT);
+        (fixture.platform.execute(&undo, Some(&json!(LISTED)))).unwrap();
+        fixture.await_commits(&all, "");
+        assert!(!note.exists());
+        let kept = message(&fixture.platform);
+        assert!(kept.starts_with(reverted), "{kept}");
+
+        git(&fixture.root, &["reset", "--hard"]);
+        fixture.select(all[2]);
+        fixture.run("git.branch-at-commit");
+        let dialog = ViewTarget::View(ViewId::literal("git.new-branch"));
+        let name = ViewEvent::InputSubmitted("early".into());
+        fixture.platform.view_event(&dialog, name).unwrap();
+        fixture.await_commits(&all[2..], "early");
+        assert!(!note.exists());
+
+        // The commits of the other branch can be read, and taken over once.
+        for told in ["completed", "the branch has all of it already"] {
+            fixture.choose_branch("main");
+            fixture.await_commits(&all, "");
+            fixture.select(all[1]);
+            fixture.run(PICK);
+            fixture.wait(told, |platform| ends(platform, told));
+            assert!(note.exists());
+            fixture.choose_branch("early");
+            fixture.await_commits(&all[1..], "early");
+        }
     }
 
     #[test]

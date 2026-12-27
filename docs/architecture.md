@@ -449,7 +449,12 @@ Selecting a remote ref asks Git to create a local tracking branch. New Branch
 creates and switches at HEAD. Merge Branch and Rebase Onto choose from the
 same list without the current branch, and never stash changes by themselves. A
 merge calls the branch by its short name, which Git puts into the message of
-the commit, or by the full one if a tag has that name, too. Pull explicitly
+the commit, or by the full one if a tag has that name, too. Cherry-pick and revert
+start from a commit in the History pane, with its id, and stop at conflicts like a
+merge. When a merge, a rebase or a cherry-pick leaves the branch at the commit where
+it was, the message says that it has everything already. Undo Last Commit moves the
+branch to the commit before with `git update-ref`, which refuses if another program
+has moved it meanwhile. The index and the files stay as they are. Pull explicitly
 fetches the configured upstream into a temporary worktree ref unique to that
 operation. It resolves the commit before deleting the ref and merges that
 commit in fast-forward-only mode. If both sides have commits, it asks for a

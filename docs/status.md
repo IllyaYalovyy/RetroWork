@@ -218,7 +218,10 @@ to closed files, but the marks of such a file are right when it is opened.
   goes through all of them. Beside the list are the message, the first 200
   changed files with the numbers of changed lines, and for a file up to 500 of
   these lines. Enter reviews a commit in the present files. The list follows
-  commits, fetches and checkouts.
+  commits, fetches and checkouts. It shows another branch on request. From a listed
+  commit a branch can start, one of another branch can be cherry-picked, one of this
+  branch reverted, and the last one undone. Of a merge, the changes that it brought
+  in are taken over or back.
 
 - The check boxes, buttons and context menu of Changes stage, unstage and
   discard whole files. Checking a file saves it first. Discard refuses files
