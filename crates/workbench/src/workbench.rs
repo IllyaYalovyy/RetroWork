@@ -177,6 +177,7 @@ pub struct Workbench {
     /// Protects newly requested focus until layout has registered its control.
     focus_requested_frame: Option<u64>,
     path_prompt: Option<Task<()>>,
+    name_dialog: Option<Rc<paths::NameDialog>>,
     /// Tells the modules about the caret once it rests.
     caret_rest: Option<Task<()>>,
     /// Tells the platform the size of the window once it rests.
@@ -448,6 +449,7 @@ impl Workbench {
             title: String::new(),
             focus_requested_frame: None,
             path_prompt: None,
+            name_dialog: None,
             caret_rest: None,
             window_rest: None,
             dialog_open: false,
@@ -847,6 +849,7 @@ impl Workbench {
         {
             self.enter_form_field(view, field, window, cx);
         }
+        self.change_name_dialog(window, cx);
         if self.dialog_open {
             // A module can close its dialog at any time, for example when a
             // worker has finished.

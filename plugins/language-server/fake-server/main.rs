@@ -174,6 +174,7 @@ const SCRIPTED: &[&str] = &[
     "completionItem/resolve",
     "textDocument/hover",
     "textDocument/signatureHelp",
+    "textDocument/prepareRename",
     "textDocument/rename",
     "workspace/willRenameFiles",
     "textDocument/codeAction",

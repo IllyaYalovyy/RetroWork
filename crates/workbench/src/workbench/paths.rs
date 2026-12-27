@@ -8,10 +8,17 @@ use gpui::component::{
     dialog::DialogFooter,
 };
 use retrowork_platform::{NameRequest, PathRequest};
+use std::cell::RefCell;
 
 /// Opens a system picker and returns its answer.
 pub(super) type Prompt<T> =
     Box<dyn FnOnce(&mut Context<Workbench>) -> LocalBoxFuture<'static, Result<Option<T>, String>>>;
+
+/// The dialog that asks for a name, while it is open.
+pub(super) struct NameDialog {
+    pub(super) request: RefCell<NameRequest>,
+    pub(super) input: Entity<InputState>,
+}
 
 impl Workbench {
     /// Delivers confirmed paths to the requesting command; cancellation never invokes it.
@@ -72,27 +79,34 @@ impl Workbench {
         let automation = self.automation_enabled;
         let selected = 0..request.selected.length(&request.name);
         let kind = request.kind;
-        let request = Rc::new(request);
+        let question = Rc::new(NameDialog {
+            request: RefCell::new(request),
+            input: input.clone(),
+        });
+        self.name_dialog = Some(question.clone());
         let cancel_button = cx.focus_handle();
         self.dialog_open = true;
         self.leave_menus(window, cx);
         (self.platform.shell_mut().trace_mut()).record("dialog.opened", kind);
         window.open_dialog(cx, {
-            let input = input.clone();
             move |dialog, window, cx| {
-                let value = input.read(cx).value().to_string();
-                let focused = input.read(cx).focus_handle(cx).is_focused(window);
+                let request = question.request.borrow();
+                let input = question.input.read(cx);
+                let value = input.value().to_string();
+                let focused = input.focus_handle(cx).is_focused(window);
                 let answer = |agree| {
-                    let (owner, request, input) = (owner.clone(), request.clone(), input.clone());
+                    let (owner, question) = (owner.clone(), question.clone());
                     move |window: &mut Window, cx: &mut App| {
-                        let name = input.read(cx).value().to_string();
+                        let name = question.input.read(cx).value().to_string();
                         let _ = owner.update(cx, |this, cx| {
                             let outcome = if agree { "confirm" } else { "cancel" };
                             (this.platform.shell_mut().trace_mut())
                                 .record("dialog.closed", format!("{kind}.{outcome}"));
+                            this.name_dialog = None;
                             this.close_dialog_view(window, cx);
                             if agree {
-                                this.platform.answer_name((*request).clone(), name);
+                                let request = question.request.borrow().clone();
+                                this.platform.answer_name(request, name);
                                 this.after_change(window, cx);
                             }
                         });
@@ -134,7 +148,7 @@ impl Workbench {
                     .title(request.title.clone())
                     .child(div().text_color(text_muted()).child(request.detail.clone()))
                     .child(
-                        div().relative().child(Input::new(&input)).child(
+                        div().relative().child(Input::new(&question.input)).child(
                             Probe::new(field, Role::TextField, "Name")
                                 .value(value)
                                 .focused(focused)
@@ -166,6 +180,26 @@ impl Workbench {
             input.focus(window, cx);
             input.set_selections(vec![(selected, false)], cx);
         });
+    }
+
+    /// Shows what changed in the question of the open dialog. A name that was typed stays.
+    pub(super) fn change_name_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let change = self.platform.shell_mut().take_name_change();
+        let Some((change, dialog)) = change.zip(self.name_dialog.clone()) else {
+            return;
+        };
+        let mut request = dialog.request.borrow_mut();
+        if change.kind != request.kind {
+            return;
+        }
+        if dialog.input.read(cx).value() == request.name && change.name != request.name {
+            let selected = 0..change.selected.length(&change.name);
+            dialog.input.update(cx, |input, cx| {
+                input.set_value(change.name.clone(), window, cx);
+                input.set_selections(vec![(selected, false)], cx);
+            });
+        }
+        *request = change;
     }
 
     /// Shows a system picker unless one is already open. `start` opens it and

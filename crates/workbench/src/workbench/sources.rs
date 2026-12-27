@@ -2010,6 +2010,52 @@ mod tests {
         assert_eq!(session.text(), "znew\n");
     }
 
+    /// A question can change while it is asked. It keeps what the user has typed.
+    #[gpui::test]
+    fn an_open_question_changes(cx: &mut TestAppContext) {
+        let (window, workbench, _) = open_editable_source(cx, "change", "old\n");
+        let question = |name: &str, problem: Option<&str>| retrowork_platform::NameRequest {
+            kind: "test",
+            title: "Name".into(),
+            detail: String::new(),
+            confirm: "OK",
+            name: name.into(),
+            selected: retrowork_platform::NamePart::All,
+            problem: problem.map(str::to_owned),
+            command: CommandId::literal("output.clear"),
+            args: Default::default(),
+        };
+        let change = |request, is_new, cx: &mut TestAppContext| {
+            cx.update_window(window, |_, window, cx| {
+                workbench.update(cx, |workbench, cx| {
+                    let shell = workbench.platform.shell_mut();
+                    if is_new {
+                        shell.ask_name(request);
+                    } else {
+                        shell.change_name_request(request);
+                    }
+                    workbench.after_change(window, cx);
+                    let dialog = workbench.name_dialog.as_ref()?;
+                    let problem = dialog.request.borrow().problem.clone();
+                    Some((dialog.input.read(cx).value().to_string(), problem))
+                })
+            })
+            .unwrap()
+        };
+        let shown =
+            |name: &str, problem: Option<&str>| Some((name.to_owned(), problem.map(str::to_owned)));
+        assert_eq!(change(question("name", None), false, cx), None);
+        change(question("name", None), true, cx);
+        assert_eq!(
+            change(question("r#name", None), false, cx),
+            shown("r#name", None)
+        );
+        draw(cx, window);
+        cx.simulate_keystrokes(window, "x");
+        let refused = question("name", Some("No."));
+        assert_eq!(change(refused, false, cx), shown("x", Some("No.")));
+    }
+
     /// The text of a tool changes only the lines that differ: the caret stays
     /// where it is on the screen, the other lines keep their colours, and an
     /// undo leaves nothing selected that the next letter would replace.

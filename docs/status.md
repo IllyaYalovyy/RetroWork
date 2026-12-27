@@ -765,7 +765,7 @@ to closed files, but the marks of such a file are right when it is opened.
   its parameters. Tab goes through these, and through what a code action leaves
   open.
   Rename Symbol (F2) asks for the new name in a dialog, as an extraction does
-  for what it takes out. Repeat Change
+  for what it takes out, and says at once when nothing can be renamed. Repeat Change
   Elsewhere makes a rule from a change at the caret and does the same to all
   code of this form, and Replace Structurally takes a typed rule. Show
   Documentation (Ctrl+Alt+D) and Signature Help (Ctrl+Shift+Space) open the

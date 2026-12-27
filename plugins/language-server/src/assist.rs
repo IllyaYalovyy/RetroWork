@@ -9,6 +9,7 @@
 
 mod completion;
 mod moved;
+mod rename;
 pub(crate) mod replace;
 
 use std::{
@@ -29,18 +30,19 @@ use lsp_types::{
     request::{CodeActionRequest, Completion, Rename, Request as _},
 };
 use retrowork_platform::{
-    CommandContext, CommandError, CommandId, DocumentId, DocumentObserver as _, FocusTarget,
-    InputModel, ModuleResource, NamePart, NameRequest, Severity, Shell, SourceChoice,
-    SourceChoiceEvent, SourceChoices, TextPoint, TreeModel, TreeNode, ViewContent, ViewEvent,
-    ViewId, ViewProvider, counted,
+    CommandContext, CommandError, DocumentId, DocumentObserver as _, FocusTarget, InputModel,
+    ModuleResource, Severity, Shell, SourceChoice, SourceChoiceEvent, SourceChoices, TextPoint,
+    TreeModel, TreeNode, ViewContent, ViewEvent, ViewId, ViewProvider, counted,
     document_session::{Diagnostic, DocumentSession},
     task::Cancellation,
     workspace_edit::{self, DiskCompletion, PreviewDecision, PublishedFiles, WorkspaceEdit},
 };
 use serde_json::Value;
 
+use rename::question;
+
 use crate::{
-    COMMAND_RENAME, LanguageServers, RequestError, RequestHandle, VIEW_ASSIST, answers,
+    LanguageServers, RequestError, RequestHandle, VIEW_ASSIST, answers,
     answers::{Choice, Choices},
     edits::{self, DiskSnapshot, EditError, FileEdit, Known, Operation},
     navigation::{active_session, available, served},
@@ -161,22 +163,6 @@ impl Action {
             count => format!("{count} {many}{}", subject(relation)),
         }
     }
-}
-
-/// Asks for a new name for the symbol at the caret, which is now called `word`.
-/// The field starts with `name`, which was refused if there is a `problem`.
-fn ask_for_name(word: &str, name: String, problem: Option<String>, shell: &mut Shell) {
-    shell.ask_name(NameRequest {
-        kind: "rename-symbol",
-        title: format!("Rename {word}"),
-        detail: "The code that refers to it changes, too.".into(),
-        confirm: "Rename",
-        name,
-        selected: NamePart::All,
-        problem,
-        command: CommandId::literal(COMMAND_RENAME),
-        args: Default::default(),
-    });
 }
 
 pub(crate) fn is_organize_imports(kind: &str) -> bool {
@@ -458,15 +444,10 @@ impl Assist {
             self.ask_for_rule(spot, rule, cx.shell);
             return Ok(());
         }
-        let word = text::word_at(&session.text(), spot.point);
-        if word.is_empty() {
-            return Err(CommandError::failed("Put the cursor in a name first"));
+        match cx.args.and_then(|args| args.get("name")?.as_str()) {
+            Some(name) => self.rename_to(name, spot, cx),
+            None => self.ask_for_name(&spot, &session, cx),
         }
-        if let Some(name) = cx.args.and_then(|args| args.get("name")?.as_str()) {
-            return self.rename_to(name, spot, cx);
-        }
-        ask_for_name(&word, word.clone(), None, cx.shell);
-        Ok(())
     }
 
     /// Withdraws the request still waiting for an answer.
@@ -813,7 +794,7 @@ impl Assist {
                 == (spot.document, spot.revision, spot.point)
         {
             let word = text::word_at(&session.text(), spot.point);
-            ask_for_name(&word, name.to_owned(), Some(error.to_string()), shell);
+            shell.ask_name(question(&word, name.to_owned(), Some(error.to_string())));
         }
     }
 
@@ -1289,7 +1270,7 @@ impl Assist {
         {
             let name = text::word_at(&session.text(), caret);
             if !name.is_empty() {
-                ask_for_name(&name, name.clone(), None, cx.shell);
+                cx.shell.ask_name(question(&name, name.clone(), None));
             }
         }
         Ok(())

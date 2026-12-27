@@ -534,7 +534,7 @@ fn listed_from<'a>(root: &'a Path, mut files: impl Iterator<Item = &'a Path>) ->
     above.filter(is_beside).unwrap_or(root)
 }
 
-fn invalid(error: serde_json::Error) -> String {
+pub(crate) fn invalid(error: serde_json::Error) -> String {
     format!("the server sent an invalid answer ({error})")
 }
 

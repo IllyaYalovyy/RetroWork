@@ -526,6 +526,10 @@ impl Server {
                 caps.rename_provider,
                 Some(OneOf::Left(true) | OneOf::Right(_))
             ),
+            PrepareRenameRequest::METHOD => matches!(
+                &caps.rename_provider,
+                Some(OneOf::Right(options)) if options.prepare_provider == Some(true)
+            ),
             WillRenameFiles::METHOD => (caps.workspace.as_ref())
                 .and_then(|workspace| workspace.file_operations.as_ref())
                 .is_some_and(|operations| operations.will_rename.is_some()),
@@ -3238,7 +3242,7 @@ fn initialize_params(root: &Path, root_uri: Uri, options: Value) -> InitializePa
                     ..SignatureHelpClientCapabilities::default()
                 }),
                 rename: Some(RenameClientCapabilities {
-                    prepare_support: Some(false),
+                    prepare_support: Some(true),
                     ..RenameClientCapabilities::default()
                 }),
                 code_action: Some(CodeActionClientCapabilities {

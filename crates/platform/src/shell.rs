@@ -513,6 +513,7 @@ pub struct Shell {
     closing: Option<Closing>,
     next_request_sequence: u64,
     path_request: Option<PathRequest>,
+    name_change: Option<NameRequest>,
     desktop_request: Option<DesktopRequest>,
     resource_changes: BTreeMap<DocumentId, ResourceChange>,
     edit_files: Vec<(PathBuf, Option<FileIdentity>)>,
@@ -576,6 +577,7 @@ impl Default for Shell {
             closing: None,
             next_request_sequence: 0,
             path_request: None,
+            name_change: None,
             desktop_request: None,
             resource_changes: BTreeMap::new(),
             edit_files: Vec::new(),
@@ -700,6 +702,18 @@ impl Shell {
     /// Asks for the name of a file or folder.
     pub fn ask_name(&mut self, request: NameRequest) {
         self.path_request = Some(PathRequest::Name(request));
+    }
+
+    /// Changes the question of the same `kind` that is asked now, for example to tell why
+    /// nothing can be renamed. A name that the user has changed stays. After the answer
+    /// this does nothing.
+    pub fn change_name_request(&mut self, request: NameRequest) {
+        self.name_change = Some(request);
+    }
+
+    /// Takes the changed question for the front end.
+    pub fn take_name_change(&mut self) -> Option<NameRequest> {
+        self.name_change.take()
     }
 
     /// Takes the pending system picker request for the front end.

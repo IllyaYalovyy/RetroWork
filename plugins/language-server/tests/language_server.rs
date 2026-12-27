@@ -4604,6 +4604,41 @@ fn a_rename_asks_for_a_name_then_changes_every_file_and_is_undone_together() {
     assert!(!session(&pair.platform, pair.main).unwrap().status().dirty);
 }
 
+/// The server tells its name for the symbol, or that there is none, while the dialog is
+/// open.
+#[test]
+fn the_question_for_a_new_name_follows_the_server() {
+    let capabilities = json!({ "renameProvider": { "prepareProvider": true } }).to_string();
+    let mut pair = Pair::new(&["--capabilities", &capabilities]);
+    for (answer, name, problem) in [
+        (range_in_line(0, 3), "gre", None),
+        (
+            json!({ "range": range_in_line(0, 5), "placeholder": "r#greet" }),
+            "r#greet",
+            None,
+        ),
+        (Value::Null, "greet", Some("`greet` cannot be renamed")),
+    ] {
+        answering(
+            &pair.project,
+            &json!({ "textDocument/prepareRename": answer }),
+        );
+        run(&mut pair.platform, COMMAND_RENAME).unwrap();
+        let asked = pair.platform.shell_mut().take_path_request();
+        assert!(matches!(asked, Some(PathRequest::Name(request)) if request.name == "greet"));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let change = loop {
+            if let Some(change) = pair.platform.shell_mut().take_name_change() {
+                break change;
+            }
+            assert!(Instant::now() < deadline, "no answer for {name}");
+            pair.platform.wait(Duration::from_millis(20));
+            pair.platform.pump();
+        };
+        assert_eq!((&*change.name, change.problem.as_deref()), (name, problem));
+    }
+}
+
 /// The code and the files change in one step, which one Undo takes back. The
 /// server only knows about the code.
 #[test]

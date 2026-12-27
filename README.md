@@ -1482,8 +1482,9 @@ until then. A method is found by its name, whatever type has it. You see all
 changes before they are made. Code > Replace Structurally… takes a rule that you
 type.
 
-Rename Symbol (`F2`) asks for the new name, and asks again with the reason if the
-name is refused. Edits to several files or any closed
+Rename Symbol (`F2`) asks for the new name. If nothing can be renamed at the caret,
+the dialog says so before you type a name, and a name that is refused comes back
+with the reason. Edits to several files or any closed
 file show a line-by-line preview in *Assistance*, which has the keyboard then.
 **Apply** or `Enter` makes the changes, **Cancel** or `Escape` discards them, and
 the arrow keys and `Page Down` scroll. Open files change in their editors and

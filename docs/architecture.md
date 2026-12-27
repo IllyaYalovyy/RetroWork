@@ -2262,8 +2262,11 @@ registered the language compares the two texts. For Rust, `rule.rs` finds the
 smallest expression, type or pattern that is different, and leaves open what both
 sides have in common.
 Rename Symbol and each extraction ask for the name in a dialog (`Shell::ask_name`),
-which runs Rename Symbol with the answer. A refused name is asked for again with the
-reason, unless the user went on elsewhere. `assist/moved.rs` renames files together with the code that refers
+which runs Rename Symbol with the answer. The dialog opens at once, so that nothing
+typed gets into the text. Meanwhile `assist/rename.rs` asks with
+`textDocument/prepareRename`, and `Shell::change_name_request` puts the server's name
+for the symbol, or why it has none, into the open dialog. A refused name is asked for
+again with the reason, unless the user went on elsewhere. `assist/moved.rs` renames files together with the code that refers
 to them. It asks with `workspace/willRenameFiles` through an open document of the
 server, and adds the renames of the files to the edit that comes back, so that both
 are shown, applied and undone as one. The same follows when a new name for a symbol
