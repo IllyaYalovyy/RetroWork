@@ -683,10 +683,6 @@ impl Workbench {
                 input.update(cx, |input, cx| {
                     input.set_cursor_position(editor_position(point), window, cx)
                 });
-                self.platform.shell_mut().set_status(format!(
-                    "Moved to line {}, column {}",
-                    point.line, point.column
-                ));
             }
             Err(message) => {
                 bar.message = message;
