@@ -282,7 +282,7 @@ tab, and Go to Definition stays in the review when the review shows the file.
 | Stage, open or discard a whole file | The buttons in its header |
 | Compare with the last commit, with what is staged or with another branch | The list in the toolbar |
 | Go through the commits of a branch one by one | Ctrl+Alt+N, Ctrl+Alt+Shift+N |
-| Show the texts in one column, or all unchanged lines | The other toolbar buttons |
+| Show the texts in one column, show all unchanged lines, or leave out changes in white space | The other toolbar buttons |
 
 Git > Review has these commands too while a review is in front. With lines
 selected, Ctrl+Alt+A and Ctrl+Alt+R act on those lines only.
@@ -304,6 +304,12 @@ Code that only moved is not red and green but purple where it was and blue
 where it is now, also if it went to another file or got another indentation. An
 arrow beside it leads to the same line in the other place. What you edited on the
 way is marked in it, and the toolbar counts the lines that moved.
+
+The **¶** in the toolbar leaves out the changes that are only in the white space
+of a line, such as another indentation, and marks the words of the others. A file
+that has nothing else says so in its header. The check box of a change then
+stages only what you see, and that of a file still stages all of it. The review
+remembers this choice (**Ignore White Space** in the settings).
 
 A changed function may break code that nobody touched. Put the caret in it and
 choose Go > Show Uses in Review (Ctrl+F12). The review then also shows the

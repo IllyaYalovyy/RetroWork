@@ -165,6 +165,7 @@ pub(crate) struct Git {
     /// The file that each open document's marks are about.
     marked: RefCell<BTreeMap<DocumentId, PathBuf>>,
     reviews: review::Reviews,
+    ignores_whitespace: Setting<bool>,
     marks: Arc<Marks>,
     compare: compare::Compare,
     conflicts: conflicts::Conflicts,
@@ -181,6 +182,14 @@ impl Git {
         workspace: Rc<ProjectWorkspace>,
     ) -> Result<Rc<Self>, ActivationError> {
         let reviewed = (workspace.local_state.as_ref()).map(|folder| folder.join("reviewed"));
+        let ignores_whitespace = cx.setting(
+            SettingDefinition::new(
+                "review.ignore-white-space",
+                false,
+                "Leave out the changes of a review that are only in the white space of a line.",
+            )
+            .user_only(),
+        )?;
         let git = Rc::new(Self {
             workspace,
             inbox: cx.inbox().clone(),
@@ -194,6 +203,7 @@ impl Git {
             source_error: RefCell::default(),
             marked: RefCell::default(),
             reviews: review::Reviews::default(),
+            ignores_whitespace,
             marks: Arc::new(Marks::new(reviewed)),
             compare: compare::Compare::default(),
             conflicts: conflicts::Conflicts::default(),

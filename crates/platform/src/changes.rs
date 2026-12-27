@@ -1,6 +1,7 @@
 //! The changed lines between two texts, and how two editors show them.
 //!
-//! [`line_changes`] finds the runs of lines that differ, as Git does.
+//! [`line_changes`] finds the runs of lines that differ, as Git does, and
+//! [`Whitespace::line_changes`] can leave out those that only got other white space.
 //! [`ChangeLayout`] places both texts on common rows, so that lines which
 //! belong together stay level, and stands one row in for each long run of
 //! unchanged lines. [`take_changes`] moves chosen changes from one text into
@@ -23,7 +24,10 @@ mod repeated;
 mod reviewed;
 mod rows;
 
-use std::ops::Range;
+use std::{
+    hash::{Hash, Hasher},
+    ops::Range,
+};
 
 use gix_imara_diff::{Algorithm, Diff, InternedInput, sources};
 
@@ -86,9 +90,70 @@ impl LineChange {
 /// Finds the runs of lines that differ between two texts, in order, with
 /// Git's Histogram algorithm and its rules for placing ambiguous changes.
 pub fn line_changes(old: &str, new: &str) -> Vec<LineChange> {
-    let input = InternedInput::new(sources::lines(old), sources::lines(new));
-    let mut diff = Diff::compute(Algorithm::Histogram, &input);
-    diff.postprocess_lines(&input);
+    changes_in(&InternedInput::new(
+        sources::lines(old),
+        sources::lines(new),
+    ))
+}
+
+/// Whether two lines differ that only have other white space.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Whitespace {
+    /// They do.
+    #[default]
+    Compared,
+    /// They do not. A blank line that came or went is a change all the same.
+    Ignored,
+}
+
+impl Whitespace {
+    /// Finds the runs of lines that differ between two texts, like
+    /// [`line_changes`].
+    pub fn line_changes(self, old: &str, new: &str) -> Vec<LineChange> {
+        if self == Self::Compared {
+            return line_changes(old, new);
+        }
+        let mut input = InternedInput::default();
+        input.update_before(sources::lines(old).map(Unspaced));
+        input.update_after(sources::lines(new).map(Unspaced));
+        changes_in(&input)
+    }
+}
+
+/// A line that equals each one with the same characters apart from white space.
+#[derive(Default)]
+struct Unspaced<'a>(&'a str);
+
+impl Unspaced<'_> {
+    fn characters(&self) -> impl Iterator<Item = char> {
+        (self.0.chars()).filter(|character| !character.is_whitespace())
+    }
+}
+
+impl PartialEq for Unspaced<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.characters().eq(other.characters())
+    }
+}
+
+impl Eq for Unspaced<'_> {}
+
+impl Hash for Unspaced<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.characters()
+            .for_each(|character| character.hash(state));
+    }
+}
+
+impl AsRef<[u8]> for Unspaced<'_> {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_bytes()
+    }
+}
+
+fn changes_in<T: AsRef<[u8]>>(input: &InternedInput<T>) -> Vec<LineChange> {
+    let mut diff = Diff::compute(Algorithm::Histogram, input);
+    diff.postprocess_lines(input);
     diff.hunks()
         .map(|hunk| LineChange {
             old: hunk.before.start as usize..hunk.before.end as usize,
@@ -784,14 +849,19 @@ pub fn staged(change: &LineChange, done: &[LineChange], left: &[LineChange]) -> 
 ///
 /// Each of `lines` chooses among the lines of `new`: of each change it touches,
 /// the [part](LineChange::part) with these lines is taken. An empty range takes
-/// the changes that only removed lines there. Returns `None` when no change is
-/// touched.
-pub fn take_changes(old: &str, new: &str, lines: &[Range<usize>]) -> Option<String> {
+/// the changes that only removed lines there. Those that `whitespace` leaves out
+/// stay in `new`. Returns `None` when no change is touched.
+pub fn take_changes(
+    whitespace: Whitespace,
+    old: &str,
+    new: &str,
+    lines: &[Range<usize>],
+) -> Option<String> {
     let (old_starts, new_starts) = (line_starts(old), line_starts(new));
     let mut text = String::with_capacity(old.len().max(new.len()));
     let mut at = 0;
     let mut taken = false;
-    for change in line_changes(old, new) {
+    for change in whitespace.line_changes(old, new) {
         let Some(lines) = lines.iter().find(|lines| change.touches(lines)) else {
             continue;
         };

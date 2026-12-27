@@ -17,7 +17,7 @@ use retrowork_editor::{go_to_source_file, open_source, reveal_source};
 use retrowork_platform::{
     CommandContext, CommandError, CommandId, DesktopRequest, DocumentId, DocumentObserver,
     FileCount, FocusTarget, GutterClick, Inbox, ModuleResource, SessionState, Shell,
-    ShutdownWorker, TextPoint, Tone, ViewId, changes::line_changes, counted, review::ReviewFile,
+    ShutdownWorker, TextPoint, Tone, ViewId, counted, review::ReviewFile,
 };
 use retrowork_projects::ProjectWorkspace;
 use serde::{Deserialize, Serialize};
@@ -220,7 +220,7 @@ impl State {
             return (file.clone(), false);
         };
         let text: Arc<str> = open.text.to_string().into();
-        let changes = line_changes(file.base.as_deref().unwrap_or_default(), &text);
+        let changes = file.changes_to(&text);
         let edited = ReviewFile {
             working: Some(text),
             changes: changes.into(),

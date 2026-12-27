@@ -109,6 +109,8 @@ to closed files, but the marks of such a file are right when it is opened.
   went to another place, also in another file, has colours of its own and a link
   to the other place, and what was edited on the way is marked. Packages come
   before those that are built with them, and tests and documents after the code.
+  Changes that are only in the white space of a line can be left out
+  (`review.ignore-white-space`).
 - Each change has a check box that stages or unstages it, together with its
   hidden repetitions, and a button that undoes it. Keys do the same for the
   change at the caret or the selected lines. A file's header stages, opens,

@@ -8,8 +8,8 @@ use retrowork_platform::{
     SourceStyle,
     changes::{
         Block, CONTEXT_LINES, ChangeLayout, Conflict, Edit, HiddenSet, LineChange, MovedLine,
-        Sides, Staged, WordChanges, combine, compare_merged, edited_words, editor_lines, edits,
-        line_after, line_changes, staged, word_changes,
+        Sides, Staged, Whitespace, WordChanges, combine, compare_merged, edited_words,
+        editor_lines, edits, line_after, line_changes, staged, word_changes,
     },
     document_session::DocumentSession,
     review::{Boxes, FileChange, FileUses, MovedCode, MovedPart, ReviewFile, TriedChange},
@@ -209,9 +209,10 @@ impl FileView {
             }
             checked => {
                 let checked = checked.as_deref().unwrap_or_default();
+                let whitespace = file.whitespace;
                 let (done, left) = (
-                    line_changes(base, checked),
-                    line_changes(checked, &self.text),
+                    whitespace.line_changes(base, checked),
+                    whitespace.line_changes(checked, &self.text),
                 );
                 (changes.iter())
                     .map(|change| staged(change, &done, &left))
@@ -292,7 +293,7 @@ impl FileView {
                 merged.changes
             }
             _ if !is_open => file.changes.to_vec(),
-            _ => line_changes(&base, &self.text),
+            _ => file.changes_to(&self.text),
         };
         if is_new_base {
             self.hide(HiddenSet::default());
@@ -742,7 +743,25 @@ impl FileView {
         };
         words.old.extend(edited(&self.base, &moved.gone));
         words.new.extend(edited(&self.text, &moved.came));
+        if self.ignores_whitespace() {
+            let has_text = |text: &str, word: &Range<usize>| !text[word.clone()].trim().is_empty();
+            words.old.retain(|word| has_text(&self.base, word));
+            words.new.retain(|word| has_text(&self.text, word));
+        }
         words
+    }
+
+    fn ignores_whitespace(&self) -> bool {
+        (self.file()).is_some_and(|file| file.whitespace == Whitespace::Ignored)
+    }
+
+    /// Whether all changes of the file are left out, because they are only in the
+    /// white space of its lines.
+    pub(super) fn has_only_whitespace(&self) -> bool {
+        self.ignores_whitespace()
+            && self.layout.changes.is_empty()
+            && matches!(self.panes, Panes::Both | Panes::Working)
+            && self.base != self.text
     }
 
     /// The words that each side of a conflict changed. Where neither started

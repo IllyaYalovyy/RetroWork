@@ -16,7 +16,7 @@ use std::{
 };
 
 use retrowork_platform::{
-    changes::{LineChange, line_changes, undo_changes},
+    changes::{LineChange, Whitespace, undo_changes},
     review::{TriedChange, TriedChanges, Without},
     task::{Cancellation, capture_bytes},
     trial::Trial,
@@ -46,6 +46,7 @@ pub(super) struct Changed {
     pub(super) file: PathBuf,
     pub(super) base: Arc<str>,
     pub(super) text: Arc<str>,
+    pub(super) whitespace: Whitespace,
     pub(super) language: Language,
 }
 
@@ -207,9 +208,10 @@ impl File {
             file,
             base,
             text,
+            whitespace,
             language,
         } = changed;
-        let changes = line_changes(&base, &text);
+        let changes = whitespace.line_changes(&base, &text);
         let read = language.tested_code;
         let code = read(&text);
         let is_wanted = |position: &usize| {

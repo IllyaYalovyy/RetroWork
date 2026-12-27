@@ -25,7 +25,7 @@ use gix::{
     remote::Direction,
 };
 use retrowork_platform::{
-    changes::{Staged, take_changes, without_older},
+    changes::{Staged, Whitespace, take_changes, without_older},
     review::{FileChange, ReviewFile},
 };
 
@@ -302,7 +302,7 @@ impl Compared {
         if state != Staged::No {
             open.state = Staged::No;
             open.base.clone_from(&file.checked);
-            open.changes = changes(&open.base, &open.working);
+            open.changes = changes(file.whitespace, &open.base, &open.working);
         }
         Self {
             file: Arc::new(file),
@@ -330,7 +330,7 @@ impl Compared {
                 file.change = FileChange::Modified;
             }
             let texts = [self.base.clone(), file.working.clone()];
-            file.changes = changes(&texts[0], &texts[1]);
+            file.changes = changes(file.whitespace, &texts[0], &texts[1]);
             *self = Self::new(file, texts, self.facts.clone(), self.marked.clone());
         }
     }
@@ -344,7 +344,14 @@ impl Compared {
             let seen = match (lines, &self.working) {
                 (Some(lines), Some(text)) => {
                     let (kept, _) = mark.apply(&self.base, &self.working);
-                    Some(take_changes(kept.as_deref().unwrap_or_default(), text, lines)?.into())
+                    let (whitespace, kept) = (self.file.whitespace, kept.unwrap_or_default());
+                    let next = take_changes(whitespace, &kept, text, lines)?;
+                    // The user does not see what is left then.
+                    if whitespace.line_changes(&next, text).is_empty() {
+                        self.working.clone()
+                    } else {
+                        Some(next.into())
+                    }
                 }
                 _ => self.working.clone(),
             };
@@ -367,7 +374,8 @@ impl Compared {
             let kept = lines.and_then(|_| mark.apply(&self.base, &self.working).0);
             let seen = match (lines, &self.base, kept) {
                 (Some(lines), Some(base), Some(kept)) => {
-                    Some(take_changes(&kept, base, lines).map_or(kept, Arc::from))
+                    let next = take_changes(self.file.whitespace, &kept, base, lines);
+                    Some(next.map_or(kept, Arc::from))
                 }
                 _ => self.base.clone(),
             };
@@ -384,9 +392,11 @@ impl Compared {
     }
 }
 
-/// What a file is read from. Files from equal sources are equal.
+/// What a file is read from, and how it is compared. Files from equal sources are
+/// equal.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Source {
+    whitespace: Whitespace,
     old: Option<(ObjectId, EntryMode)>,
     /// Where the file was, if that was another path.
     old_path: Option<PathBuf>,
@@ -480,7 +490,8 @@ impl Source {
             old_path: (self.old_path.as_ref()).map(|path| path.display().to_string()),
             file: root.join(path),
             change,
-            changes: changes(&shown[0], &shown[1]),
+            changes: changes(self.whitespace, &shown[0], &shown[1]),
+            whitespace: self.whitespace,
             checked: None,
             state: Staged::No,
             discards: matches!(change, FileChange::Modified | FileChange::Unchanged)
@@ -706,6 +717,7 @@ impl Comparer {
             let clean = file.is_none_or(|file| file.unstaged.is_none());
             let working = Stamp::of(&root.join(&path));
             let source = Source {
+                whitespace: worktree.whitespace,
                 old_path: old_path.filter(|_| entry.is_some()),
                 old: entry.map(|entry| (entry.object_id(), entry.mode())),
                 stored: index.filter(|_| clean).map(|entry| entry.id),
@@ -1054,6 +1066,18 @@ mod tests {
         fixture.marks.set(&comparison.branch, &id, taken);
         let (kept, _) = fixture.left("list.txt").unwrap();
         assert_eq!(kept, moved.replace("18\n", "eighteen\n"));
+    }
+
+    #[test]
+    fn a_file_is_reviewed_once_only_white_space_is_left() {
+        let mut fixture = Fixture::new(&[("a.txt", "a {\n  b\n  c\n}\n")]);
+        fixture.write("a.txt", "a {\n    b\n    new\n    c\n}\n");
+        fixture.wanted.whitespace = Whitespace::Ignored;
+        fixture.mark("a.txt", Some(2..3));
+        let reviewed = [("a.txt".to_owned(), FileChange::Modified, Staged::Yes)];
+        assert_eq!(fixture.listed(), reviewed);
+        fixture.wanted.whitespace = Whitespace::Compared;
+        assert_eq!(fixture.listed(), reviewed);
     }
 
     #[test]

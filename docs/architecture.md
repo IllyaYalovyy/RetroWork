@@ -226,6 +226,14 @@ layout may hide all but the first one, together with the unchanged lines around
 them. A change that was visible stays so, which means that nothing disappears
 while the user types.
 
+`Whitespace` says whether two lines differ that only have other white space. The
+plugin reads it from the setting `review.ignore-white-space` and gives it to the
+worker with the files to read, so the files come with the changes that count. A
+`ReviewFile` carries it for all later comparisons: with the text of an editor, and
+with the text that is staged or reviewed when a change is checked. What a check
+takes is therefore what the user sees. A file counts as reviewed once only such
+changes are left, and as partly staged.
+
 `moves` finds code that changes took from one place to another. It looks for
 runs of changed lines that are equal apart from the blank space around them, in
 the texts on disk of all files. Runs with a few other lines between them are one

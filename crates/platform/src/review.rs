@@ -12,7 +12,8 @@ use std::{ops::Range, path::PathBuf, sync::Arc};
 use crate::{
     CommandId, SourceStyle, ViewEvent,
     changes::{
-        ChangedText, LineChange, MovedLine, Staged, line_after, line_changes, moves, unchanged_line,
+        ChangedText, LineChange, MovedLine, Staged, Whitespace, line_after, line_changes, moves,
+        unchanged_line,
     },
     counted,
 };
@@ -71,6 +72,8 @@ pub struct ReviewFile {
     pub working: Option<Arc<str>>,
     /// The changes between the base and the text on disk.
     pub changes: Arc<[LineChange]>,
+    /// Whether `changes` has those that are only in the white space of a line.
+    pub whitespace: Whitespace,
     /// How much of what changed on disk is checked.
     pub state: Staged,
     /// Whether [`ReviewEvent::Discard`] can undo all that changed.
@@ -100,6 +103,12 @@ pub struct MergedFile {
 }
 
 impl ReviewFile {
+    /// The changes between the base and `text`, which the file has now.
+    pub fn changes_to(&self, text: &str) -> Vec<LineChange> {
+        let base = self.base.as_deref().unwrap_or_default();
+        self.whitespace.line_changes(base, text)
+    }
+
     /// The changed lines that were measured, as runs of lines that the tests
     /// ran or did not run. `changes` lead from the base to `text`, which the
     /// file has now.
@@ -472,6 +481,8 @@ pub struct ReviewModel {
     pub progress: Option<(usize, usize)>,
     /// Whether the files only show what is left to review.
     pub hides_reviewed: bool,
+    /// Whether the files show changes that are only in the white space of a line.
+    pub whitespace: Whitespace,
     /// The files with changes that are not shown because the user reviewed
     /// them. These are the ones that are checked.
     pub reviewed: Vec<Arc<ReviewFile>>,
@@ -502,7 +513,7 @@ impl ReviewModel {
         // What is out of sight still tells where the rest came from.
         let reviewed = self.reviewed.iter().map(|file| {
             let checked = text(&file.checked);
-            (file, checked, line_changes(text(&file.base), checked))
+            (file, checked, file.changes_to(checked))
         });
         let files: Vec<_> = shown.chain(reviewed).collect();
         let texts: Vec<_> = (files.iter())
@@ -549,6 +560,9 @@ pub enum ReviewEvent {
     Compare(String),
     /// Show what was reviewed, or only what is left.
     ShowReviewed(bool),
+    /// Show the changes that are only in the white space of a line, or leave them
+    /// out.
+    ShowWhitespace(Whitespace),
     /// Show where something is used, also in files that did not change. Asked
     /// for a second time, hide that again.
     ShowUses(ReviewUses),
@@ -617,6 +631,9 @@ pub enum ReviewCommand {
     ToggleSides,
     /// Show all unchanged lines, or hide them again.
     ToggleUnchanged,
+    /// Leave out the changes that are only in the white space of a line, or show
+    /// them again.
+    ToggleWhitespace,
     /// Show what was reviewed, or only what is left.
     ToggleReviewed,
     /// Show nothing but the changes after a look at the uses of something.
@@ -625,7 +642,7 @@ pub enum ReviewCommand {
 
 impl ReviewCommand {
     /// Every command of a review, in the order menus list them.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::NextChange,
         Self::PreviousChange,
         Self::NextFile,
@@ -636,6 +653,7 @@ impl ReviewCommand {
         Self::ToggleFile,
         Self::ToggleSides,
         Self::ToggleUnchanged,
+        Self::ToggleWhitespace,
         Self::ToggleReviewed,
         Self::HideUses,
     ];
@@ -653,6 +671,7 @@ impl ReviewCommand {
             Self::ToggleFile => "review.toggle-file",
             Self::ToggleSides => "review.toggle-sides",
             Self::ToggleUnchanged => "review.toggle-unchanged",
+            Self::ToggleWhitespace => "review.toggle-whitespace",
             Self::ToggleReviewed => "review.toggle-reviewed",
             Self::HideUses => "review.hide-uses",
         }
@@ -671,6 +690,7 @@ impl ReviewCommand {
             Self::ToggleFile => "Collapse or Expand File",
             Self::ToggleSides => "Toggle Side by Side",
             Self::ToggleUnchanged => "Toggle Unchanged Lines",
+            Self::ToggleWhitespace => "Toggle White Space Changes",
             Self::ToggleReviewed => "Toggle Reviewed Changes",
             Self::HideUses => "Hide Uses",
         }
@@ -710,6 +730,7 @@ mod tests {
             file: path.into(),
             change: FileChange::Modified,
             changes: line_changes(&text(&base), &text(&working)).into(),
+            whitespace: Whitespace::Compared,
             base,
             checked,
             working,
@@ -807,6 +828,7 @@ fn parse(text: &str) -> Option<u32> {
             checked: None,
             working: Some(text.into()),
             changes: changes.clone().into(),
+            whitespace: Whitespace::Compared,
             state: Staged::No,
             discards: true,
             problem: None,

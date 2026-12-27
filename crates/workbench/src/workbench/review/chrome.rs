@@ -14,7 +14,7 @@ use gpui::{
 };
 use retrowork_platform::{
     FileCount,
-    changes::{Block, Edit, Staged},
+    changes::{Block, Edit, Staged, Whitespace},
     counted,
     review::{Boxes, FileChange, ReviewBase, ReviewCommand, ReviewTests, ShownUses, TriedChange},
 };
@@ -545,6 +545,13 @@ impl Workbench {
                 ReviewCommand::ToggleUnchanged,
                 cx,
             ))
+            .child({
+                let (icon, command) = (IconName::Pilcrow, ReviewCommand::ToggleWhitespace);
+                self.review_command(drawn, "whitespace", icon, command, cx)
+                    .when(model.whitespace == Whitespace::Ignored, |button| {
+                        button.bg(selection()).text_color(text())
+                    })
+            })
             .child(self.icon_button(
                 format!("{}.collapse", drawn.prefix),
                 if any_open {
@@ -917,7 +924,18 @@ impl Workbench {
             .children(self.merged_controls(drawn, index, state, cx))
             .children(self.file_counts(&prefix, &file.file, cx))
             .when(file.problem.is_none() && has_counts, |row| {
-                row.child(counts((added, removed)))
+                if state.has_only_whitespace() {
+                    let label = "only white space";
+                    let probe = Probe::new(format!("{prefix}.whitespace"), Role::Text, label);
+                    let label = div()
+                        .relative()
+                        .flex_none()
+                        .text_color(text_muted())
+                        .child(label);
+                    row.child(label.child(probe.element(&self.frame)))
+                } else {
+                    row.child(counts((added, removed)))
+                }
             })
             .children(discards.then(|| {
                 self.icon_button(

@@ -318,6 +318,7 @@ fn open_review(cx: &mut TestAppContext, root: &Path) -> Headless {
         .module(retrowork_projects::ProjectsModule::default())
         .module(Callers(root.to_owned()))
         .module(Tests)
+        .user_settings(root.join(".git/retrowork.toml"))
         .build();
     let review = DocumentKind::literal("git.review");
     (platform.shell_mut()).open_document(review, root.to_string_lossy());
@@ -847,6 +848,17 @@ fn a_review_shows_and_hides_what_the_user_asks_for(cx: &mut TestAppContext) {
     ui.expect_absent(&id(".hidden.44")).unwrap();
     ui.click("doc.review.unchanged").unwrap();
     ui.visible(&hidden).unwrap();
+
+    // A line that is only moved to the right is a change until those are left out.
+    ui.press("ctrl-home").unwrap();
+    ui.type_text("  ").unwrap();
+    ui.expect_text_contains("doc.review.place", "of 5 changes")
+        .unwrap();
+    ui.click("doc.review.whitespace").unwrap();
+    ui.expect_text_contains("doc.review.place", "4 changes")
+        .unwrap();
+    ui.press("ctrl-z").unwrap();
+    ui.click("doc.review.whitespace").unwrap();
 
     // In one column the old lines have no editor of their own. The menu of the
     // review opens from the one of Git.

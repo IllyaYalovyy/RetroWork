@@ -82,6 +82,7 @@
 //! | `doc.review.<path>.conflict.<n>.ours`, `.theirs`, `.both`, `.combine` | buttons that decide the n-th conflict of a file, from 1 |
 //! | `doc.review.<path>.conflict.<n>.ancestor` | title above what both sides of a conflict started from |
 //! | `doc.review.<path>.hidden.<line>` (`.above`, `.below`) | bar in place of the unchanged lines from a one-based working line, and its buttons that show some of them |
+//! | `doc.review.<path>.whitespace` | says that all changes of a file are left out, which are only in white space |
 //! | `doc.review.<path>.empty`, `doc.review.empty` | why a file has no texts; hint when nothing changed |
 //! | `doc.gutter.<line>` | the place beside a one-based source line; the value describes its marks |
 //! | `doc.gutter-bar.<line>`, `doc.gutter-action.<line>` | bar and icon beside a line that a click acts on |

@@ -3,7 +3,7 @@
 
 use gpui::component::input::{EditorState, RopeExt as _};
 use retrowork_platform::{
-    changes::{LineChange, Staged, Version, line_after, settle, undo_changes},
+    changes::{LineChange, Staged, Version, Whitespace, line_after, settle, undo_changes},
     counted,
     review::{Boxes, FileChange, ReviewCommand},
 };
@@ -295,6 +295,15 @@ impl Workbench {
                 for file in review.files.values_mut() {
                     file.set_unchanged(review.unchanged);
                 }
+            }
+            ReviewCommand::ToggleWhitespace => {
+                let shown = self.review_model(key).map(|model| model.whitespace);
+                let next = match shown.unwrap_or_default() {
+                    Whitespace::Compared => Whitespace::Ignored,
+                    Whitespace::Ignored => Whitespace::Compared,
+                };
+                let event = ReviewEvent::ShowWhitespace(next).into();
+                self.view_event(&ViewTarget::Document(key.1), event, window, cx);
             }
             ReviewCommand::ToggleReviewed => self.toggle_reviewed(key, window, cx),
             ReviewCommand::HideUses => {

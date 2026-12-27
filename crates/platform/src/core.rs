@@ -636,6 +636,7 @@ fn register_review_commands(cx: &mut ActivationContext<'_>) -> Result<(), Activa
             ReviewCommand::ToggleFile => "ctrl-alt-x",
             ReviewCommand::ToggleSides
             | ReviewCommand::ToggleUnchanged
+            | ReviewCommand::ToggleWhitespace
             | ReviewCommand::ToggleReviewed
             | ReviewCommand::HideUses => continue,
         };

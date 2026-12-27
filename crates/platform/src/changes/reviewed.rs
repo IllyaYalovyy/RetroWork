@@ -169,7 +169,7 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::*;
-    use crate::changes::{take_changes, without_older};
+    use crate::changes::{Whitespace, take_changes, without_older};
 
     /// A text with a word on each line.
     fn text(words: &str) -> String {
@@ -181,7 +181,7 @@ mod tests {
 
     /// `old` with what `new` changes at `lines`.
     fn take(old: &str, new: &str, lines: Range<usize>) -> Option<String> {
-        take_changes(old, new, &[lines])
+        take_changes(Whitespace::Compared, old, new, &[lines])
     }
 
     /// What is left to review, each change as `old→new`.

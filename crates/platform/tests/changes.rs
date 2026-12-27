@@ -5,8 +5,9 @@
 use std::ops::Range;
 
 use retrowork_platform::changes::{
-    Block, ChangeLayout, Edit, HiddenSet, SideLayout, Sides, Staged, editor_lines, edits,
-    line_after, line_changes, staged, take_changes, undo_changes, word_changes,
+    Block, ChangeLayout, Edit, HiddenSet, LineChange, SideLayout, Sides, Staged, Whitespace,
+    editor_lines, edits, line_after, line_changes, staged, take_changes, undo_changes,
+    word_changes,
 };
 
 /// A small generator that gives the same numbers in every run.
@@ -217,7 +218,7 @@ fn both_sides_draw_the_same_rows() {
 
 /// `old` with what `new` changes at `lines`.
 fn take(old: &str, new: &str, lines: Range<usize>) -> Option<String> {
-    take_changes(old, new, &[lines])
+    take_changes(Whitespace::Compared, old, new, &[lines])
 }
 
 /// Changes can be taken into a text or undone one by one, in any order, and a
@@ -276,6 +277,28 @@ fn changes_move_between_texts() {
 
 fn cut<'a>(text: &'a str, ranges: &[Range<usize>]) -> Vec<&'a str> {
     ranges.iter().map(|range| &text[range.clone()]).collect()
+}
+
+#[test]
+fn changes_in_white_space_are_left_out_on_request() {
+    let (old, new) = (
+        "a {\n  b\n  c\n}\n\nd\n",
+        "a {\n    b\n    new\n    c\n}\nd \n",
+    );
+    let change = |old, new| LineChange { old, new };
+    assert_eq!(
+        Whitespace::Compared.line_changes(old, new),
+        [change(1..3, 1..4), change(4..6, 5..6)]
+    );
+    // A blank line that went is a change all the same.
+    let ignored = Whitespace::Ignored;
+    assert_eq!(
+        ignored.line_changes(old, new),
+        [change(2..2, 2..3), change(4..5, 5..5)]
+    );
+    let taken = take_changes(ignored, old, new, std::slice::from_ref(&(2..3))).unwrap();
+    assert_eq!(taken, "a {\n  b\n    new\n  c\n}\n\nd\n");
+    assert_eq!(ignored.line_changes(&taken, new), [change(5..6, 5..5)]);
 }
 
 #[test]

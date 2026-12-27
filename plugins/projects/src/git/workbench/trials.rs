@@ -101,6 +101,7 @@ impl Git {
                 file: file.file.clone(),
                 base: Arc::clone(base),
                 text: shown_text(shell, &file.file).unwrap_or_else(|| Arc::clone(saved)),
+                whitespace: file.whitespace,
                 language: self.workspace.language(&file.file)?,
             })
         };

@@ -7,8 +7,8 @@ use std::{ops::Range, rc::Weak};
 use retrowork_editor::{DOCUMENT_SOURCE, DefaultStyle};
 use retrowork_platform::{
     CommandDefinition, Document, DocumentFactory, DocumentKind, GutterClick, MenuContext,
-    NativeValue, OpenedDocument, SourceStyle,
-    changes::{Staged, compare_merged, line_changes, take_changes},
+    NativeValue, OpenedDocument, Settings, SourceStyle,
+    changes::{Staged, Whitespace, compare_merged, take_changes},
     document_session::SourceEvent,
     review::{
         Boxes, FileChange, ReviewBase, ReviewCommand, ReviewEvent, ReviewFile, ReviewModel,
@@ -135,7 +135,7 @@ impl Asked {
         if *base == Base::Index {
             file.base.clone_from(&self.staged);
             file.state = Staged::No;
-            file.changes = changes(&file.base, &file.working);
+            file.changes = changes(file.whitespace, &file.base, &file.working);
         }
         file
     }
@@ -160,6 +160,7 @@ struct State {
     /// Whether a comparison with an older commit only shows what is left to
     /// review.
     hides_reviewed: bool,
+    whitespace: Whitespace,
     /// The ids of the files with unsaved edits, which nobody reviewed yet.
     unsaved: BTreeSet<String>,
     /// The ids of the index entries that the staged texts are from.
@@ -185,6 +186,7 @@ impl State {
     fn refresh(&mut self) {
         let mut model = ReviewModel {
             is_reading: self.next.is_some(),
+            whitespace: self.whitespace,
             reveal: self.reveal.clone(),
             style: self.style.clone(),
             ..ReviewModel::default()
@@ -913,8 +915,7 @@ fn gaps(file: &ReviewFile, shell: &Shell) -> Vec<(usize, Gap)> {
         return Vec::new();
     };
     let shown = shown_text(shell, &file.file).filter(|shown| shown != working);
-    let edited =
-        (shown.as_ref()).map(|shown| line_changes(file.base.as_deref().unwrap_or_default(), shown));
+    let edited = shown.as_ref().map(|shown| file.changes_to(shown));
     let text = shown.as_ref().unwrap_or(working);
     let changes = edited.as_deref().unwrap_or(&file.changes);
     let runs = file.measured_changes(text, changes).into_iter();
@@ -998,6 +999,7 @@ impl Git {
                 ReviewCommand::ToggleFile
                 | ReviewCommand::ToggleSides
                 | ReviewCommand::ToggleUnchanged
+                | ReviewCommand::ToggleWhitespace
                 | ReviewCommand::ToggleReviewed
                 | ReviewCommand::HideUses => 200,
             };
@@ -1129,6 +1131,11 @@ impl Git {
             return BTreeMap::new();
         }
         let style = (cx.services.get::<DefaultStyle>()).map(|style| style.get());
+        let whitespace = if self.ignores_whitespace.get() {
+            Whitespace::Ignored
+        } else {
+            Whitespace::Compared
+        };
         let wanted = |review: Rc<Review>| {
             let (mut keep, unsaved) = review.files_in_use(cx.shell);
             let mut state = review.state.borrow_mut();
@@ -1141,8 +1148,10 @@ impl Git {
                 || state.unsaved != unsaved
                 || state.style != style
                 || state.coverage != coverage
+                || state.whitespace != whitespace
             {
                 (state.unsaved, state.style, state.coverage) = (unsaved, style, coverage);
+                state.whitespace = whitespace;
                 state.refresh();
             }
             let wanted = Wanted {
@@ -1152,6 +1161,7 @@ impl Git {
                     (Some(since), _) | (None, Base::Since(since)) => Some(since.clone()),
                     (None, Base::Commit | Base::Index) => None,
                 },
+                whitespace,
             };
             (review.root.clone(), wanted)
         };
@@ -1216,6 +1226,13 @@ impl Git {
             ReviewEvent::ShowReviewed(shown) => {
                 review.update(|state| state.hides_reviewed = !shown);
                 Ok(())
+            }
+            ReviewEvent::ShowWhitespace(whitespace) => {
+                let settings = (cx.services.get::<Settings>())
+                    .ok_or_else(|| CommandError::failed("The settings are not available"))?;
+                let is_ignored = *whitespace == Whitespace::Ignored;
+                (settings.set_user(self.ignores_whitespace.key(), &is_ignored, cx.shell))
+                    .map_err(CommandError::failed)
             }
             ReviewEvent::ShowUses(uses) => {
                 review.show_uses(uses, cx.shell);
@@ -1341,7 +1358,7 @@ impl Git {
             return Ok(());
         };
         let staged = file.checked.as_deref().unwrap_or_default();
-        let Some(next) = take_changes(staged, text, lines) else {
+        let Some(next) = take_changes(file.whitespace, staged, text, lines) else {
             return Ok(());
         };
         let next: Arc<str> = next.into();
@@ -1371,7 +1388,7 @@ impl Git {
         let committed = review.committed(&file.id);
         let next = match (lines, &committed, &file.checked) {
             (Some(lines), Some(committed), Some(staged)) => {
-                match take_changes(staged, committed, lines) {
+                match take_changes(file.whitespace, staged, committed, lines) {
                     Some(next) if next != **committed => Some(Arc::<str>::from(next)),
                     Some(_) => None,
                     None => return,
@@ -1634,7 +1651,11 @@ mod tests {
             git(&root, &["add", "."]);
             git(&root, &["commit", "-m", "Base"]);
             change(&root);
-            let mut platform = platform();
+            let mut platform = Platform::builder()
+                .module(retrowork_editor::EditorModule)
+                .module(ProjectsModule::default())
+                .user_settings(root.join(".git/settings.toml"))
+                .build();
             open_review(platform.shell_mut(), &root, None, None);
             platform.flush_requests().unwrap();
             let review = platform.shell().active_document().unwrap().id;
@@ -1854,6 +1875,44 @@ mod tests {
         review.settle();
         assert_eq!(review.staged("list.txt"), old);
         assert_eq!(review.file("list.txt").state, Staged::No);
+    }
+
+    #[test]
+    fn a_change_is_staged_without_the_white_space_around_it() {
+        let old = "a {\n  b\n  c\n}\n";
+        let new = "a {\n    b\n    new\n    c\n}\n";
+        let mut review = Fixture::new(&[("list.txt", old), ("blank.txt", "x\n")], |root| {
+            fs::write(root.join("list.txt"), new).unwrap();
+            fs::write(root.join("blank.txt"), " x\n").unwrap();
+        });
+        let count = |review: &Fixture, path: &str| review.file(path).changes.len();
+        assert_eq!(count(&review, "blank.txt"), 1);
+        review.send(ReviewEvent::ShowWhitespace(Whitespace::Ignored));
+        let is_left_out = |file: &Arc<ReviewFile>| file.whitespace == Whitespace::Ignored;
+        review.wait(|model| model.files.iter().all(is_left_out));
+        assert_eq!(count(&review, "blank.txt"), 0);
+
+        // It goes into the next commit alone, and out again.
+        let file = review.file("list.txt").id.clone();
+        let (added, place) = (2..3, 2..2);
+        review.send(ReviewEvent::Check {
+            file: file.clone(),
+            lines: Some(vec![added]),
+        });
+        review.settle();
+        let without = "a {\n  b\n    new\n  c\n}\n";
+        assert_eq!(review.staged("list.txt"), without);
+        let lines = Some(vec![place]);
+        review.send(ReviewEvent::Uncheck { file, lines });
+        review.settle();
+        assert_eq!(review.staged("list.txt"), old);
+
+        // The next start knows the choice.
+        let settings = fs::read_to_string(review.root.join(".git/settings.toml")).unwrap();
+        assert!(
+            settings.contains("\nignore-white-space = true"),
+            "{settings}"
+        );
     }
 
     #[test]

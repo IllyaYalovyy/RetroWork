@@ -16,7 +16,7 @@ use gix::{
     worktree::stack::state::{attributes, ignore},
 };
 use retrowork_platform::{
-    changes::{LineChange, Staged, line_changes},
+    changes::{LineChange, Staged, Whitespace},
     review::{FileChange, MergedFile, ReviewFile},
 };
 
@@ -49,6 +49,8 @@ pub(super) struct Wanted {
     pub(super) chosen: Option<Since>,
     /// The older commit that the files are compared with, if they are.
     pub(super) since: Option<Since>,
+    /// Which changes count.
+    pub(super) whitespace: Whitespace,
 }
 
 /// The changed files of a worktree at one moment, compared with each base.
@@ -85,9 +87,11 @@ impl Snapshot {
     }
 }
 
-/// What a file's texts are read from. Texts from equal sources are equal.
+/// What a file's texts are read from, and how they are compared. Files from equal
+/// sources are equal.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Source {
+    whitespace: Whitespace,
     staged: Option<Kind>,
     unstaged: Option<Kind>,
     renamed_from: Option<PathBuf>,
@@ -137,6 +141,8 @@ pub(super) struct Worktree<'a> {
     pub(super) merge: Option<&'a Arc<Merge>>,
     /// The files that stay listed although Git may call them unchanged.
     pub(super) keep: &'a BTreeSet<PathBuf>,
+    /// Which changes count.
+    pub(super) whitespace: Whitespace,
 }
 
 impl Worktree<'_> {
@@ -195,9 +201,9 @@ impl Budget {
 pub(super) type Text = Option<Arc<str>>;
 
 /// The changes between two texts. A missing one counts as empty.
-pub(super) fn changes(old: &Text, new: &Text) -> Arc<[LineChange]> {
+pub(super) fn changes(whitespace: Whitespace, old: &Text, new: &Text) -> Arc<[LineChange]> {
     let [old, new] = [old, new].map(|text| text.as_deref().unwrap_or_default());
-    line_changes(old, new).into()
+    whitespace.line_changes(old, new).into()
 }
 
 /// A file as it was read last.
@@ -242,6 +248,7 @@ impl Reader {
                 status,
                 merge,
                 keep: &wanted.keep,
+                whitespace: wanted.whitespace,
             };
             let mut texts = LazyTexts {
                 repo: &repo,
@@ -300,6 +307,7 @@ impl Reader {
         for ((_, path), file) in files {
             let old = file.renamed_from.as_deref().unwrap_or(path);
             let source = Source {
+                whitespace: worktree.whitespace,
                 staged: file.staged,
                 unstaged: file.unstaged,
                 renamed_from: file.renamed_from.clone(),
@@ -397,7 +405,8 @@ impl Known {
             base: base.clone(),
             checked: texts.index.clone(),
             working: texts.working.clone(),
-            changes: changes(base, &texts.working),
+            changes: changes(source.whitespace, base, &texts.working),
+            whitespace: source.whitespace,
             state,
             discards: true,
             problem: problem.clone(),
@@ -464,8 +473,9 @@ fn merged_file(
         // The review itself compares a text that may have conflicts.
         changes: match unmerged.resolved {
             Staged::No => Arc::default(),
-            _ => changes(&base, &working),
+            _ => changes(Whitespace::Compared, &base, &working),
         },
+        whitespace: Whitespace::Compared,
         state: unmerged.resolved,
         discards: false,
         problem,
