@@ -459,6 +459,18 @@ pub enum Boxes {
     Review,
 }
 
+/// What the texts are that the files of a review can be compared with.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BaseKind {
+    /// States of all files. The files show everything that changed since then.
+    #[default]
+    State,
+    /// Commits. The files only show what the chosen one changed.
+    Commit,
+    /// Texts that the only file had.
+    Version,
+}
+
 /// The changed files of one review.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReviewModel {
@@ -469,12 +481,16 @@ pub struct ReviewModel {
     pub bases: Vec<ReviewBase>,
     /// The position in `bases` of the one that the files are compared with.
     pub base: usize,
+    /// What the texts in `bases` are.
+    pub base_kind: BaseKind,
     /// Whether the changes since another text are being read, which the files
     /// will show instead.
     pub is_reading: bool,
-    /// While the files only show what one commit changed, the commands that go
-    /// to the commit before it and to the one after it.
+    /// The commands that compare with the text before the chosen one and with the
+    /// one after it.
     pub steps: Option<[CommandId; 2]>,
+    /// The command that gives the only file the chosen text again.
+    pub restore: Option<CommandId>,
     /// What a checked change means.
     pub boxes: Boxes,
     /// How many files the user reviewed, and how many changed.

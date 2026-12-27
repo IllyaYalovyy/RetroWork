@@ -62,7 +62,7 @@ impl Upstream {
         };
         let (follows, there) = Followed::read(repo, branch).unzip();
         if follows.is_none() && repo.remote_default_name(Direction::Push).is_none() {
-            return Ok(Err("The repository has no remote one"));
+            return Ok(Err("The repository has no remote"));
         }
         let there = there.or_else(|| {
             let main = main_branch(repo)?;
@@ -221,7 +221,7 @@ mod tests {
         init(&root);
         assert_eq!(read(&root), Err("The branch has no commit yet"));
         commit(&root, "base", 0);
-        assert_eq!(read(&root), Err("The repository has no remote one"));
+        assert_eq!(read(&root), Err("The repository has no remote"));
         git(&root, &["remote", "add", "hub", hub.to_str().unwrap()]);
         let expect = |label: &str, here, there, new: &str| {
             assert_eq!(read(&root), Ok((label.into(), here, there, new.into())));

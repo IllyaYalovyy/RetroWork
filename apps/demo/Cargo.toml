@@ -26,6 +26,7 @@ retrowork-editor = { workspace = true }
 retrowork-file-finder = { workspace = true }
 retrowork-language-server = { workspace = true }
 retrowork-line-tests = { workspace = true }
+retrowork-local-history = { workspace = true }
 retrowork-ninja = { workspace = true }
 retrowork-log-stats = { workspace = true }
 retrowork-logs = { workspace = true }

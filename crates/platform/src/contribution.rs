@@ -436,6 +436,15 @@ pub trait DocumentObserver {
     /// Receives disk paths once a workspace edit commits its writes.
     fn workspace_files_edited(&self, _paths: &[std::path::PathBuf], _cx: &mut CommandContext<'_>) {}
 
+    /// Receives the paths of files that the application changed or removed without
+    /// opening them, each with the text that it had.
+    fn files_replaced(
+        &self,
+        _files: &[(std::path::PathBuf, std::sync::Arc<str>)],
+        _cx: &mut CommandContext<'_>,
+    ) {
+    }
+
     /// Receives a save result on the UI thread. On success, `aliases` are the
     /// paths the writer verified to name the same backing file.
     fn document_save_finished(

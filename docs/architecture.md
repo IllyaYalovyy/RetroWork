@@ -185,8 +185,12 @@ gutter report that its content comparison is unavailable.
 
 ### Change review
 
-The review is a document of the kind `git.review`, whose resource is the root
-of a worktree. Its model lists the changed files, each with the text of the
+A review is a `ReviewModel`, which the workbench draws. `BaseKind` tells it what the
+texts are that the files can be compared with: states of the project, single commits,
+or the versions in the [local history](#local-history) of one file.
+
+The review of a project is a document of the kind `git.review`, whose resource is the
+root of a worktree. Its model lists the changed files, each with the text of the
 chosen base, the working text and the changes between them. With the last
 commit or the index as the base, the check marks say what of a change is in
 the index. With an older commit they say what the user reviewed.
@@ -1720,6 +1724,30 @@ work:
   that it is about the former text.
 
 Nothing runs before the user asks for it, and a new search ends the one before.
+
+## Local history
+
+`plugins/local-history` keeps the texts that files had. After each turn it looks at the
+open source documents, and at those that the turn closed, because a file can be saved
+to close its tab. `DocumentSession::baseline` counts how often the saved text was
+replaced, by a save or by a change on disk. When that number grew, the text before and
+the one after go to a worker. A closed file has no session, so whoever changes one
+reports the old text with `Shell::files_replaced`: a workspace edit and its undo, and
+the discard of a change. `DocumentObserver::files_replaced` hears of it, and
+`files_moved` takes the versions along with a file.
+
+The store has a folder in the state directory, `history`, with one folder for each
+file. That has the name of the file and a digest of its path, and holds the path and
+one plain file for each text, named after its time. A text is written beside the others
+and renamed, so a crash leaves only whole ones. They can be found and read without the
+application, and only by the user, because a text may have secrets. The worker deletes
+what is too old or too much: for one file after each save, for all of them at its
+start.
+
+The view is a review with a single file, whose bases are the versions. It holds the
+file's ordinary document like the review of a project, so the comparison follows what
+the user types. `ReviewModel::restore` names the command behind the Restore button,
+which replaces the text of the session as one step for Undo.
 
 ## Trials
 

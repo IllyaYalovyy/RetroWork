@@ -32,12 +32,16 @@ pub(super) fn project_window(cx: &mut TestAppContext, root: &Path) -> Headless {
     for name in ["a.txt", "b.txt"] {
         fs::write(root.join(name), format!("new text of {name}\n")).unwrap();
     }
+    // Places that neither the files nor the changes show.
+    let history = Some(root.join(".git/history"));
     let mut platform = Platform::builder()
-        // A place that neither the files nor the changes show.
         .user_settings(root.join(".git/retrowork.toml"))
         .module(retrowork_workbench::views::WorkbenchModule)
         .module(retrowork_editor::EditorModule)
         .module(retrowork_projects::ProjectsModule::default())
+        .module(retrowork_local_history::LocalHistoryModule::with_folder(
+            history,
+        ))
         // It has another use for F2, which must not get in the way.
         .module(retrowork_language_server::LanguageServerModule)
         .build();
@@ -47,6 +51,13 @@ pub(super) fn project_window(cx: &mut TestAppContext, root: &Path) -> Headless {
     let mut driver = Headless::launch_sized(cx, platform, (1400, 900));
     driver.files = Some(root.to_owned());
     driver
+}
+
+/// The row of a changed file.
+fn changed(root: &Path, file: &str) -> String {
+    let root = root.to_str().unwrap();
+    let length = root.len() + "file:".len();
+    format!("{CHANGES}.node.change:{length}:file:{root}:file:{file}")
 }
 
 /// Waits until exactly the files called `names` have a tab, in this order.
@@ -225,11 +236,7 @@ fn a_commit_has_the_checked_files_and_a_message_of_many_lines(cx: &mut TestAppCo
     let mut driver = project_window(cx, &root);
     let mut ui = Ui::new(&mut driver);
     ui.click("dock.left.tab.git.changes").unwrap();
-    let id = |file: &str| {
-        let root = root.to_str().unwrap();
-        let length = root.len() + "file:".len();
-        format!("{CHANGES}.node.change:{length}:file:{root}:file:{file}")
-    };
+    let id = |file: &str| changed(&root, file);
 
     // The review follows the arrow keys, and Space presses the checkbox.
     ui.click(&id("a.txt")).unwrap();
@@ -300,4 +307,33 @@ fn the_line_above_a_text_leads_around(cx: &mut TestAppContext) {
     ui.expect_absent("doc.crumbs").unwrap();
     let title = VisualTestContext::from_window(driver.window, &driver.cx).window_title();
     assert_eq!(title.as_deref(), Some("c.txt — shop"));
+}
+
+#[gpui::test]
+fn a_discarded_change_comes_back_from_the_local_history(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().canonicalize().unwrap();
+    let mut driver = project_window(cx, &root);
+    let mut ui = Ui::new(&mut driver);
+    ui.click("dock.left.tab.git.changes").unwrap();
+    ui.right_click(&changed(&root, "a.txt")).unwrap();
+    ui.click("context.tree.git.changes.discard-file").unwrap();
+    ui.click("dialog.git-discard.confirm").unwrap();
+    ui.expect_file("a.txt", "text of a.txt\n").unwrap();
+
+    ui.click("dock.left.tab.projects.files").unwrap();
+    ui.right_click(&row("a.txt")).unwrap();
+    ui.click("context.tree.projects.files.local-history")
+        .unwrap();
+    ui.expect_text_contains("doc.review.base", "Before")
+        .unwrap();
+    ui.expect_text("doc.review.a.txt", "Modified +1 −1")
+        .unwrap();
+    ui.click("doc.review.restore").unwrap();
+    ui.expect_text("doc.review.a.txt", "Modified +0 −0 unsaved")
+        .unwrap();
+    ui.press("ctrl-s").unwrap();
+    ui.expect_file("a.txt", "new text of a.txt\n").unwrap();
+    ui.expect_text("doc.review.a.txt", "Unchanged +0 −0")
+        .unwrap();
 }

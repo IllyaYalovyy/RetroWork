@@ -1002,7 +1002,7 @@ fn a_branch_is_reviewed_commit_by_commit(cx: &mut TestAppContext) {
     git(&root, &[&["commit", "-a", "-m", "Numbers"]]);
     ui.expect_text("doc.review.summary", "0 of 3 files reviewed, +63 −4")
         .unwrap();
-    ui.expect_absent("doc.review.next-commit").unwrap();
+    ui.expect_absent("doc.review.next-base").unwrap();
 
     ui.press("ctrl-alt-n").unwrap();
     ui.expect_text("doc.review.base", "Commit 1 of 2: Topic")
@@ -1020,7 +1020,7 @@ fn a_branch_is_reviewed_commit_by_commit(cx: &mut TestAppContext) {
 
     // The user goes on at the first change. The files are the present ones,
     // open for edits.
-    ui.click("doc.review.next-commit").unwrap();
+    ui.click("doc.review.next-base").unwrap();
     ui.expect_text("doc.review.base", "Commit 2 of 2: Numbers")
         .unwrap();
     ui.expect_text("doc.review.summary", "0 of 2 files reviewed, +2 −2")

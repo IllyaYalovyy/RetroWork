@@ -24,6 +24,7 @@ use retrowork_editor::EditorModule;
 use retrowork_file_finder::FileFinderModule;
 use retrowork_language_server::LanguageServerModule;
 use retrowork_line_tests::LineTestsModule;
+use retrowork_local_history::LocalHistoryModule;
 use retrowork_log_stats::LogStatsModule;
 use retrowork_logs::LogsModule;
 use retrowork_platform::{Platform, StateStore, Tone, load_packages};
@@ -253,6 +254,9 @@ pub fn build_platform(options: &Options) -> Platform {
             (options.state_dir.as_ref()).map(|directory| directory.join("comments")),
         ))
         .module(CommentsViewModule)
+        .module(LocalHistoryModule::with_folder(
+            (options.state_dir.as_ref()).map(|directory| directory.join("history")),
+        ))
         .module(AssistantModule)
         .module(SuggestionsModule)
         .module(TerminalModule)

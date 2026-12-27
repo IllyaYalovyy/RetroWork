@@ -17,6 +17,7 @@ use super::{
 use crate::git::{
     merge::Merge,
     mutation::{self, STALE, WriteTask},
+    review::working_text,
 };
 
 const MAX_MESSAGE_BYTES: usize = 64 * 1024;
@@ -508,7 +509,7 @@ impl Git {
             )
         } else {
             format!(
-                "Discard the changes in {}? This cannot be undone.",
+                "Discard the changes in {}? Undo does not bring them back.",
                 path.display()
             )
         };
@@ -544,7 +545,7 @@ impl Git {
 
     /// Runs `write`, which changes the file of `target` on disk or deletes it. Until
     /// it is done nobody edits or saves the file in the IDE. The text that `write`
-    /// returns tells the user what it did.
+    /// returns tells the user what it did. The text that the file loses is reported.
     pub(super) fn write_file(
         &self,
         target: &Target,
@@ -563,11 +564,21 @@ impl Git {
         }
         let root = target.root.clone();
         let identities = self.repositories.borrow().linked_files(&root);
+        let replaced = path.clone();
+        let write = move || {
+            let lost = working_text(&replaced).ok().flatten();
+            write().map(|message| (message, lost))
+        };
         self.work(write, move |git, result, cx| {
             drop(lease);
-            if result.is_ok() && path.symlink_metadata().is_err() {
-                cx.shell.close_files(&path);
-            }
+            let result = result.map(|(message, lost)| {
+                if path.symlink_metadata().is_err() {
+                    cx.shell.close_files(&path);
+                }
+                let lost = lost.map(|lost| (path, lost));
+                cx.shell.files_replaced(lost.into_iter().collect());
+                message
+            });
             git.finish(&root, identities.as_deref(), result, cx);
         })
     }

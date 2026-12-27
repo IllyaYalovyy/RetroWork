@@ -1069,7 +1069,7 @@ fn choice_ids(choices: &[Choice]) -> Vec<String> {
 }
 
 /// `menu` scrolls when the window is too low for it.
-fn fitted(menu: PopupMenu, window: &Window) -> PopupMenu {
+pub(super) fn fitted(menu: PopupMenu, window: &Window) -> PopupMenu {
     let height = window.viewport_size().height - px(MENU_BAR_HEIGHT + STATUS_BAR_HEIGHT);
     menu.scrollable(true).max_h(height)
 }

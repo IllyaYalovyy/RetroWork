@@ -3,7 +3,7 @@
 
 use gpui::{
     assets::IconName,
-    component::{Disableable as _, Icon, button::Button, menu::DropdownMenu as _},
+    component::{Icon, button::Button, menu::DropdownMenu as _},
 };
 use retrowork_platform::{
     changes::{Staged, Version, settle},
@@ -122,35 +122,8 @@ impl Workbench {
         };
         let id = format!("{}.merge", drawn.prefix);
         let probe = Probe::new(id.clone(), Role::Text, merge.title.clone()).value(left.clone());
-        let button = |name: &str, label: &'static str, command: &CommandId| {
-            let disabled = self.platform.command_disabled_reason(command, None);
-            let control = format!("{id}.{name}");
-            let probe =
-                Probe::new(control.clone(), Role::Button, label).disabled_reason(disabled.clone());
-            let run = cx.listener({
-                let (control, command) = (control.clone(), command.clone());
-                move |this, _: &ClickEvent, window, cx| {
-                    this.activated(&control);
-                    this.run_or_explain(&command, None, window, cx);
-                }
-            });
-            div()
-                .relative()
-                .flex_none()
-                .child(
-                    Button::new(eid(control))
-                        .label(label)
-                        .xsmall()
-                        .outline()
-                        .tooltip(
-                            disabled
-                                .clone()
-                                .unwrap_or_else(|| self.command_tip(command)),
-                        )
-                        .disabled(disabled.is_some())
-                        .on_click(run),
-                )
-                .child(probe.element(&self.frame))
+        let button = |name: &str, label, command: &CommandId| {
+            self.labelled_command(format!("{id}.{name}"), label, command, cx)
         };
         let next = (files > 0).then(|| button("next", "Next Conflict", &merge.next));
         let proceed = (merge.proceed.iter()).map(|command| button("continue", "Continue", command));

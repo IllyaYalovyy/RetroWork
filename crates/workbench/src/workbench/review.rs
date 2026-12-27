@@ -32,7 +32,7 @@ use retrowork_platform::{
     DocumentId, GroupId, SourceLanguages, SourceModel, SourceStyle,
     changes::Sides,
     document_session::DocumentSession,
-    review::{FileChange, MovedCode, MovedPart, ReviewEvent, ReviewFile, ReviewModel},
+    review::{BaseKind, FileChange, MovedCode, MovedPart, ReviewEvent, ReviewFile, ReviewModel},
 };
 
 use super::{
@@ -624,8 +624,9 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         let model = drawn.model;
-        let commit = (model.steps.as_ref()).and_then(|_| model.bases.get(model.base));
-        let commit = commit.map(|commit| commit.id.clone());
+        let commit = (model.bases.get(model.base))
+            .filter(|_| model.base_kind == BaseKind::Commit)
+            .map(|commit| commit.id.clone());
         if review.commit != commit {
             review.commit = commit;
             // The user reads another commit from its start. A review that was

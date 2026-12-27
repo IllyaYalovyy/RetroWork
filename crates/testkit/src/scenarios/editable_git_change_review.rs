@@ -316,7 +316,10 @@ fn exercise_git_writes(ui: &mut Ui<'_>) -> Outcome {
     let scroll = git_row(ui, ":file:src/view-scroll.txt")?;
     let before = ui.read_file(SCROLL)?;
     file_action(ui, &scroll, "discard-file")?;
-    ui.expect_text_contains("dialog.git-discard.message", "cannot be undone")?;
+    ui.expect_text_contains(
+        "dialog.git-discard.message",
+        "Undo does not bring them back",
+    )?;
     ui.expect_text_contains("dialog.git-discard.message", "src/view-scroll.txt")?;
     let external = format!("{before}new external change\n");
     ui.change_file(SCROLL, FileChange::Write(&external))?;

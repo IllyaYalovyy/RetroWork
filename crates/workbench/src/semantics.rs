@@ -70,6 +70,7 @@
 //! | `doc.review.summary`, `.place`, `.note` | the size of a review; the change the user is at and the number of changes; why the review is not complete |
 //! | `doc.review.previous`, `.next`, `.sides`, `.unchanged`, `.collapse` | toolbar buttons of a review |
 //! | `doc.review.base` (`.<base>`) | chooses what a review compares with; its value is the choice |
+//! | `doc.review.previous-base`, `.next-base`, `.restore` | buttons that compare with the commit or version before and after the chosen one, and one that gives a file the chosen version |
 //! | `doc.review.<path>` | header of a file in view; value is its kind, size and whether it is saved, selected while the user is in it |
 //! | `doc.review.<path>.toggle`, `.stage`, `.open`, `.discard` | buttons in the header of a file; the value of `.stage` says what is staged |
 //! | `doc.review.<path>.old`, `.source`, `.caret` | the old text, the working text, and its caret |

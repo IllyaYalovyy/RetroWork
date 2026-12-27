@@ -1102,6 +1102,16 @@ Building, running and staging save a file exactly as it is.
 With `editor.auto-save = "leaving"` a changed file is saved when you go to another
 file or window.
 
+Each save keeps the text that the file had before. So does a change by another
+program to an open file, a change that you discard, and a replacement in files that
+are not open. File > Local History (`Ctrl+Alt+L`), also in the context menus of the
+editor, its tabs and the project trees, shows the file beside one of these texts. You
+can go on writing there and take back single changes. `Alt+PageDown` and `Alt+PageUp`
+go to the version before and to the one after, and Restore gives the file all of the
+text again, as an edit that Undo takes back. The texts stay on your computer, outside
+of the project, 100 for each file at most. `local-history.days` (30) says for how
+long, and 0 keeps none.
+
 New project actions use the active *build configuration*. Cargo projects start
 with Debug and Release; the *Build Configuration* selector on the toolbar and
 the Run menu switch between them. A build configuration holds the Cargo
@@ -1706,7 +1716,7 @@ has no single default set.
 | `cargo test --workspace` | Unit, integration, headless GPUI and source-rule tests. |
 | `cargo run -p retrowork-testkit --bin retrowork-e2e` | Real windows driven by XTEST: one scenario for each everyday Rust workflow. Add `-- --only installed-application` for the installed release application, which needs `cargo-about`. |
 | `cargo run --release -p retrowork-testkit --bin retrowork-perf` | Manual exclusive-host run; suspended from the default gate. Budgets remain in `perf/budgets.toml`. |
-| `bash scripts/coverage.sh` | At least 90% aggregate line coverage across the sixteen measured packages, with a separate 90% floor across platform, Projects, Cargo, Logs and Log Stats. See [line coverage](docs/quality.md#line-coverage) for both package lists. |
+| `bash scripts/coverage.sh` | At least 90% aggregate line coverage across the seventeen measured packages, with a separate 90% floor across platform, Projects, Cargo, Logs and Log Stats. See [line coverage](docs/quality.md#line-coverage) for both package lists. |
 
 Before running E2E directly, build its application and sample executable with
 `cargo build -p retrowork-demo -p retrowork-plugin-sample`. For an exclusive-host
@@ -1738,6 +1748,7 @@ UI test; [docs/quality.md](docs/quality.md) explains the gates and budgets.
 | `plugins/terminal-view` | The Terminal view, drawn with GPUI. |
 | `plugins/test-writer` | Bundled module: tests for the function at the caret that a language model writes, and that ran before they are shown. |
 | `plugins/line-tests` | Bundled module: the tests that run the line at the caret. |
+| `plugins/local-history` | Bundled module: the texts that files had before each save, and the way back to them. |
 | `plugins/language-server` | Bundled module: language server processes, document synchronization, diagnostics, the code commands of the Go menu and the References view. |
 | `plugins/rust` | Bundled module: the rust-analyzer adapter for Cargo workspaces and standalone packages. |
 | `plugins/cargo` | Bundled module: the Cargo provider (`cargo metadata`, JSON compiler messages). |

@@ -1059,6 +1059,7 @@ impl WorkspaceEdit {
                 let index = shell.document_index(document);
                 shell.remove_document(index.expect("the checked document is open"));
             }
+            shell.files_replaced(self.replaced(forward));
             let moves = self.moves(forward);
             if !moves.is_empty() {
                 shell.files_moved(moves);
@@ -1088,6 +1089,29 @@ impl WorkspaceEdit {
             .find(|target| &target.path == destination)?
             .after
             .as_ref()
+    }
+
+    /// The closed files whose texts this edit, or its undo, replaces or removes, and
+    /// these texts. A text that another file gets, because its file moves, is not lost.
+    fn replaced(&self, forward: bool) -> Vec<(PathBuf, Arc<str>)> {
+        let text = |change: &FileChange<Baseline>, is_new: bool| {
+            let image = if is_new == forward {
+                &change.after
+            } else {
+                &change.before
+            };
+            image.as_ref().map(|image| Arc::clone(&image.text))
+        };
+        let new: HashSet<_> = (self.changes.iter())
+            .filter_map(|change| text(change, true))
+            .collect();
+        let closed =
+            (self.changes.iter()).filter(|change| matches!(change.baseline, Baseline::Disk(_)));
+        let lost = closed.filter_map(|change| {
+            let text = text(change, false).filter(|text| !new.contains(text))?;
+            Some((change.place(forward).to_owned(), text))
+        });
+        lost.collect()
     }
 
     /// What this edit, or its undo, moves from where to where. A folder stands for

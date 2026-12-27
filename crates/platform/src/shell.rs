@@ -187,6 +187,7 @@ pub(crate) enum ShellRequest {
     DocumentsReloaded(BTreeSet<PathBuf>),
     FilesMoved(Vec<(PathBuf, PathBuf)>),
     WorkspaceFilesEdited(Vec<PathBuf>),
+    FilesReplaced(Vec<(PathBuf, Arc<str>)>),
     ConfirmedAction(Option<ModuleId>, ConfirmedAction),
     DocumentEvent {
         document: DocumentId,
@@ -829,6 +830,14 @@ impl Shell {
             self.closed.moved(source, destination);
         }
         self.requests.push_back(ShellRequest::FilesMoved(moves));
+    }
+
+    /// Tells what the texts were of files that the application changed or removed
+    /// without opening them, so that somebody can keep these texts.
+    pub fn files_replaced(&mut self, files: Vec<(PathBuf, Arc<str>)>) {
+        if !files.is_empty() {
+            self.requests.push_back(ShellRequest::FilesReplaced(files));
+        }
     }
 
     /// Whether a pending Save As or workspace edit holds the file.

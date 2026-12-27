@@ -1085,6 +1085,16 @@ brings the default back.
 - **Automatic saves.** With `editor.auto-save` set to `leaving`, a changed file is
   saved once another file or window gets the keyboard. One with a conflict or a
   failed save waits for the user.
+- **Local history.** Each save keeps the text that it writes and the one before it.
+  A change by another program to an open file keeps both, too. If the application
+  changes or removes a closed file, for example with a discarded change, a replacement
+  in files or a rename, the old text is kept. File > Local History (Ctrl+Alt+L)
+  compares the file with one of them, in a review where it can be edited, and restores
+  it as an edit that is not saved. A renamed or moved file takes its versions along.
+  There are up to 100 of them and 16 MiB for each file, and 256 MiB in all, for
+  `local-history.days` (default 30, only in the user's settings). What another program
+  does to a closed file is not seen. The history of a file that is gone cannot be
+  opened yet.
 - **Indentation.** The widget's own Tab key and automatic indent (Enter after
   a `{`) insert one level: spaces or a tab character. For a file, part by part
   (width and tab/space): `rustfmt.toml` or `.rustfmt.toml` in its folder or

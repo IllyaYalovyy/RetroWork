@@ -7545,6 +7545,7 @@ dependencies = [
  "retrowork-file-finder",
  "retrowork-language-server",
  "retrowork-line-tests",
+ "retrowork-local-history",
  "retrowork-log-stats",
  "retrowork-logs",
  "retrowork-ninja",
@@ -7630,6 +7631,21 @@ dependencies = [
  "ropey",
  "semver",
  "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "retrowork-local-history"
+version = "0.8.7"
+dependencies = [
+ "chrono",
+ "retrowork-editor",
+ "retrowork-platform",
+ "retrowork-projects",
+ "ropey",
+ "semver",
+ "serde_json",
+ "sha2 0.10.9",
  "tempfile",
 ]
 
@@ -7825,6 +7841,7 @@ dependencies = [
  "retrowork-file-finder",
  "retrowork-language-server",
  "retrowork-line-tests",
+ "retrowork-local-history",
  "retrowork-log-stats",
  "retrowork-logs",
  "retrowork-platform",

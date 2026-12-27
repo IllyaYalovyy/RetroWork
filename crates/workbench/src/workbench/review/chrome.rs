@@ -16,11 +16,16 @@ use retrowork_platform::{
     FileCount,
     changes::{Block, Edit, Staged, Whitespace},
     counted,
-    review::{Boxes, FileChange, ReviewBase, ReviewCommand, ReviewTests, ShownUses, TriedChange},
+    review::{
+        BaseKind, Boxes, FileChange, ReviewBase, ReviewCommand, ReviewTests, ShownUses, TriedChange,
+    },
 };
 
 use super::{
-    super::render::{DISABLED, icon_named, probed_tooltip},
+    super::{
+        menus::fitted,
+        render::{DISABLED, icon_named, probed_tooltip},
+    },
     file::{OPEN_AT_ONCE, OPEN_STEP},
     *,
 };
@@ -210,6 +215,35 @@ impl Workbench {
             this.run_or_explain(&command, None, window, cx);
         })
         .when(disabled.is_some(), |button| button.opacity(DISABLED))
+    }
+
+    /// The button `id` with a `label` that runs `command`. It is disabled while the
+    /// command cannot run, and tells why.
+    pub(super) fn labelled_command(
+        &self,
+        id: String,
+        label: &'static str,
+        command: &CommandId,
+        cx: &Context<Self>,
+    ) -> Div {
+        let disabled = self.platform.command_disabled_reason(command, None);
+        let probe = Probe::new(id.clone(), Role::Button, label).disabled_reason(disabled.clone());
+        let (control, run) = (id.clone(), command.clone());
+        let button = Button::new(eid(id))
+            .label(label)
+            .xsmall()
+            .outline()
+            .disabled(disabled.is_some())
+            .tooltip(disabled.unwrap_or_else(|| self.command_tip(command)))
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                this.activated(&control);
+                this.run_or_explain(&run, None, window, cx);
+            }));
+        div()
+            .relative()
+            .flex_none()
+            .child(button)
+            .child(probe.element(&self.frame))
     }
 
     /// An empty control in `color` that runs `command` with `args`. `words` say what
@@ -473,20 +507,26 @@ impl Workbench {
             // The buttons stay under the pointer, however long a name is.
             .children(self.review_steps(drawn, cx))
             .children(self.review_bases(drawn, narrow, cx))
-            .children((count > 0).then(|| {
-                div()
-                    .relative()
-                    .flex()
-                    .flex_none()
-                    .gap_2()
-                    .children((room >= TINY || model.is_reading).then_some(shown))
-                    .children((!narrow).then(|| counts(total)))
-                    .children(moved.filter(|_| !narrow))
-                    .child(
-                        Probe::new(format!("{}.summary", drawn.prefix), Role::Text, summary)
-                            .element(&self.frame),
-                    )
+            .children(model.restore.as_ref().map(|command| {
+                self.labelled_command(format!("{}.restore", drawn.prefix), "Restore", command, cx)
             }))
+            // A single file has these numbers beside its name.
+            .children(
+                (count > 0 && model.base_kind != BaseKind::Version).then(|| {
+                    div()
+                        .relative()
+                        .flex()
+                        .flex_none()
+                        .gap_2()
+                        .children((room >= TINY || model.is_reading).then_some(shown))
+                        .children((!narrow).then(|| counts(total)))
+                        .children(moved.filter(|_| !narrow))
+                        .child(
+                            Probe::new(format!("{}.summary", drawn.prefix), Role::Text, summary)
+                                .element(&self.frame),
+                        )
+                }),
+            )
             .children(
                 (model.tests.as_ref())
                     .filter(|_| count > 0)
@@ -641,13 +681,12 @@ impl Workbench {
         )
     }
 
-    /// The buttons that go from one commit to the next, while the files show the
-    /// changes of a single one.
+    /// The buttons that go from one commit or version to the next.
     fn review_steps(&self, drawn: &Drawn, cx: &mut Context<Self>) -> Option<Div> {
         let [previous, next] = drawn.model.steps.clone()?;
         let (left, right) = (IconName::ChevronLeft, IconName::ChevronRight);
-        let previous = self.command_button(drawn, ("previous-commit", left), previous, cx);
-        let next = self.command_button(drawn, ("next-commit", right), next, cx);
+        let previous = self.command_button(drawn, ("previous-base", left), previous, cx);
+        let next = self.command_button(drawn, ("next-base", right), next, cx);
         Some(div().flex().flex_none().child(previous).child(next))
     }
 
@@ -662,17 +701,18 @@ impl Workbench {
         let ReviewBase { label, detail, .. } = bases.get(drawn.model.base)?.clone();
         let chosen = label;
         let id = format!("{}.base", drawn.prefix);
-        let is_commit = drawn.model.steps.is_some();
-        let shows = if is_commit {
-            "Shows what is left of its changes, and what is not committed yet"
-        } else {
-            "Shows staged, saved and unsaved changes since then"
+        let kind = drawn.model.base_kind;
+        let shows = match kind {
+            BaseKind::State => "Shows staged, saved and unsaved changes since then",
+            BaseKind::Commit => "Shows what is left of its changes, and what is not committed yet",
+            BaseKind::Version => "Shows what changed in the file since then",
         };
-        let tip = format!("{detail}\n{shows}");
+        // The button may have no room for all of the name.
+        let tip = format!("{chosen}\n{detail}\n{shows}");
         let target = ViewTarget::Document(drawn.key.1);
         let (owner, frame) = (cx.weak_entity(), Rc::clone(&self.frame));
         let (bases, base, control) = (bases.clone(), drawn.model.base, id.clone());
-        let label = if is_commit || narrow {
+        let label = if kind == BaseKind::Commit || narrow {
             chosen.clone()
         } else {
             format!("Compared with: {chosen}")
@@ -684,9 +724,9 @@ impl Workbench {
             .tooltip(tip)
             .dropdown_caret(true)
             .disabled(bases.len() < 2)
-            .dropdown_menu(move |menu, _, _| {
+            .dropdown_menu(move |menu, window, _| {
                 // A name, a description and the space around them.
-                let menu = menu.max_w(px(2. * MAX_BASE + 60.));
+                let menu = fitted(menu.max_w(px(2. * MAX_BASE + 60.)), window);
                 (bases.iter().enumerate()).fold(menu, |menu, (index, choice)| {
                     let item = format!("{control}.{}", choice.id);
                     let (label, frame) = (choice.label.clone(), Rc::clone(&frame));

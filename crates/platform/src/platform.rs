@@ -704,6 +704,18 @@ impl Platform {
                         );
                     }
                 }
+                ShellRequest::FilesReplaced(files) => {
+                    for (owner, observer) in &self.contributions.document_observers {
+                        observer.files_replaced(
+                            &files,
+                            &mut CommandContext {
+                                shell: &mut self.shell,
+                                services: self.services.access(Some(owner)),
+                                args: None,
+                            },
+                        );
+                    }
+                }
                 ShellRequest::DocumentsReloaded(paths) => {
                     for path in &paths {
                         for (owner, observer) in &self.contributions.document_observers {

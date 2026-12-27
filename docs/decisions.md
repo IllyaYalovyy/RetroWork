@@ -1925,6 +1925,27 @@ happens all the time, and the other conflicts must stay where they are.
 and the rename detection that the user configured. The markers in the file are its
 result, and what the user typed since then is there as well.
 
+## Local history
+
+**Decision.** The texts that files had are plain files in the state directory, one for
+each text. The review shows them.
+
+**Why not a Git repository of our own.** It would keep only differences. But it cannot
+delete single old texts without packing all of it again, and one damaged object can
+make many texts unreadable. A user who has just lost something can copy a plain file.
+With 16 MiB for a file and 256 MiB in all, the space does not matter.
+
+**Why not the store for recovery.** That has the unsaved text of each open document and
+forgets it with the save, which is when the history begins.
+
+**Why a save keeps the text before it, too.** The first save after a file was opened
+replaces a text that may be in no commit. A later save finds that text there already
+and does not write it again.
+
+**Libraries.** `tempfile` writes a text beside the others before it gets its name, `sha2`
+makes the part of a folder's name that tells files of the same name apart, and `chrono`
+shows local times. All three were in use before.
+
 ## Trials
 
 **Decision.** Tools can run as if some files had other contents. A trial covers

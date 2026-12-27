@@ -523,6 +523,11 @@ impl DocumentSession {
         Arc::clone(&self.0.borrow().baseline)
     }
 
+    /// The text that was last read from the file or saved to it.
+    pub fn saved_text(&self) -> Rope {
+        self.0.borrow().saved.clone()
+    }
+
     /// Whether a workspace edit removed this session's backing file.
     pub fn removed_by_edit(&self) -> bool {
         self.status();

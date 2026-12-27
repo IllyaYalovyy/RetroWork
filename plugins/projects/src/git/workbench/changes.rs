@@ -1180,7 +1180,7 @@ mod tests {
         });
         let discard = CommandId::literal("git.discard-file");
         for (path, question) in [
-            ("b.txt", Some("This cannot be undone.")),
+            ("b.txt", Some("Undo does not bring them back.")),
             ("fresh.txt", Some("Delete the new file")),
             ("gone.txt", None),
         ] {

@@ -16,6 +16,7 @@ another.
 | Cargo tests | `plugins/cargo/tests/cargo.rs` | platform API, real `cargo` | Discovery, build, run, test and diagnostics on copies of `fixtures/projects`, offline; build and run configurations reaching the commands (profile, features, target triple, Cargo arguments, pinned build configuration, arguments, working directory, machine-local environment), manifests left unchanged, hand-edited configurations refused with their name and reason, Cargo arguments that override settings refused, a test started in its run configuration's working directory, Test Results with the output of the selected test and the places of failures, reruns that keep the package and run only the failure's target, reruns that replace the run's filters, a same-named test rerun in its own target and an ambiguous selection refused, and a stopped test run. |
 | Ninja tests | `plugins/ninja/tests/ninja.rs` | platform API, real `ninja` and C compiler | Discovery, shared actions, custom Clean, missing targets and invalid options. |
 | Language server tests | `plugins/language-server/tests/language_server.rs` | platform API, scripted fake server | Start-up parameters, document versions, Save As, close, requests, cancellation, outdated and restarted answers, crashes, start failures, a server that stops reading, shutdown; diagnostics with UTF-16 columns, stale, foreign, unversioned and excess diagnostics, and diagnostics after restart and Save As; definitions in another project and in the open document, references that follow later edits, nested and flat symbols, withdrawn and outdated searches, invalid answers and availability; a closed `.rs` file in another project, with a non-BMP character before the target, opens at the exact character column from a UTF-16 server, also after its file changed; version 1 diagnostics delivered after version 2 was sent reach neither the session nor Problems, and a server that offers pulls is asked for current ones; an empty answer replaces listed results. Unit tests in `navigation.rs` go to listed lines after edits and back to the search, and deliver read results after the asking document was edited, renamed or closed and expect no rows and no opened target. `files.rs` supersedes a blocked job three times with a controlled reader and expects one look at a time, the old job stopped and only the newest delivered, and a cancelled job stops without a newer one. With that reader, `navigation.rs` holds the look at a linked definition while the UI runs another command, then expects the linked file's document at the exact column; it starts a symbols search while a references search waits on its first file, then expects the second file never read and only the symbols listed; and it changes the file of a definition while the worker is held, then expects the cursor at the definition where it is now. `crates/testkit/src/evidence.rs` removes single checkpoint files, report entries and outcomes from a complete bundle and expects each to fail the evidence check. A definition reached through a symlink opens the linked file's document at the exact column, also when it is already open. |
+| Local history tests | `plugins/local-history/tests/local_history.rs` | platform API, real files | The texts before and after each save, a change by another program, the text of a closed file that something replaced, stepping through the versions, restoring one as an unsaved edit, and the versions of a moved file after a restart. |
 | Rust tests | `plugins/rust/tests/rust.rs` | platform API, real `rust-analyzer` | Unsaved edits reach rust-analyzer before and after a restart; after shutdown it has been stopped and reaped. An unresolved module is reported as an error at its place; the definition of a function in another package opens there, its references and the document's symbols are listed. |
 | Headless GPUI | `crates/testkit/tests/headless/` | GPUI test platform events | The real `Workbench` with real layout, hit testing, focus and key dispatch. Nothing is drawn to a screen. |
 | Native E2E | `retrowork-e2e` (`cargo run -p retrowork-testkit --bin retrowork-e2e`) | X server events from XTEST | The demo executable in a real window on a private X server: one scenario for each everyday Rust workflow, with real rust-analyzer, Cargo, GDB and Git, and the installed application when packaging changes. |
@@ -440,7 +441,9 @@ and column each time. The headless test `the_line_above_a_text_leads_around`
 reads the folders, the file and the functions around the caret in the line
 above a small file, goes to a neighbouring function with its list and to the
 row of a folder in Files, hides the line in the View menu and reads the title
-of the window.
+of the window. `a_discarded_change_comes_back_from_the_local_history` discards the
+changes of a file in Git > Changes, opens the history of the file from its row in
+Files, restores what it had and saves that.
 
 ## Evidence
 
@@ -508,9 +511,9 @@ Only when that is still over either limit does it copy nothing and fail; then
 reduce screenshot size, and do not raise the budget.
 
 The full gate runs the unit and integration tests for platform, editor, Projects,
-assistant, suggestions, test writer, line tests, comments, file finder, Cargo,
-Ninja, language server, Rust, terminal, logs and log-stats
-under coverage once. Aggregate line coverage must reach 90% across those sixteen
+assistant, suggestions, test writer, line tests, comments, local history, file
+finder, Cargo, Ninja, language server, Rust, terminal, logs and log-stats
+under coverage once. Aggregate line coverage must reach 90% across those seventeen
 packages and independently reach 90% across platform, Projects, Cargo, logs
 and log-stats.
 Stable rustdoc runs their doctests separately. The remaining workspace packages

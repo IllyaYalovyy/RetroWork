@@ -11,8 +11,8 @@ use retrowork_platform::{
     changes::{Staged, Whitespace, compare_merged, take_changes},
     document_session::SourceEvent,
     review::{
-        Boxes, FileChange, ReviewBase, ReviewCommand, ReviewEvent, ReviewFile, ReviewModel,
-        ReviewPlace, ReviewTests, ReviewUses, TriedChange, TriedChanges,
+        BaseKind, Boxes, FileChange, ReviewBase, ReviewCommand, ReviewEvent, ReviewFile,
+        ReviewModel, ReviewPlace, ReviewTests, ReviewUses, TriedChange, TriedChanges,
     },
 };
 
@@ -307,9 +307,11 @@ impl State {
     }
 
     fn show_since(&self, since: &Since, snapshot: &Snapshot, model: &mut ReviewModel) {
-        let is_commit = matches!(since, Since::Only(_));
-        model.steps = is_commit
-            .then(|| [compare::PREVIOUS_COMMIT, compare::NEXT_COMMIT].map(CommandId::literal));
+        if matches!(since, Since::Only(_)) {
+            let steps = [compare::PREVIOUS_COMMIT, compare::NEXT_COMMIT];
+            model.steps = Some(steps.map(CommandId::literal));
+            model.base_kind = BaseKind::Commit;
+        }
         model.boxes = Boxes::Review;
         model.hides_reviewed = self.hides_reviewed;
         let read = snapshot.since.as_ref().filter(|(read, _)| read == since);
@@ -341,7 +343,7 @@ impl State {
                 .map(|compared| Arc::clone(&compared.file))
                 .collect()
         };
-        model.empty_hint = if count == 0 && is_commit {
+        model.empty_hint = if count == 0 && model.base_kind == BaseKind::Commit {
             "Nothing is left of the changes of this commit.".into()
         } else if count == 0 {
             "There is nothing to review: no file differs from this commit.".into()
