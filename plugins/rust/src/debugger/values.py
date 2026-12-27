@@ -11,6 +11,7 @@ import re
 
 import gdb
 import gdb.printing
+from gdb.dap import scopes
 from gdb.FrameDecorator import SymValueWrapper
 
 # How many items of a collection can be listed.
@@ -37,11 +38,7 @@ class Line(gdb.ValuePrinter):
             return f"<{error}>"
 
     def _text(self):
-        value = self._value
-        # GDB keeps what it has read, and the user can change a part of it.
-        if value.address is not None:
-            value = value.address.dereference()
-        return value.format_string(max_elements=8, max_characters=60, max_depth=3)
+        return self._value.format_string(max_elements=8, max_characters=60, max_depth=3)
 
 
 class Text(Line):
@@ -390,6 +387,14 @@ def last_name(path):
     return path.rpartition("::")[2]
 
 
+def read_again(change):
+    """Lets GDB read the variables of the calls anew, of which it keeps what it
+    has shown, after the user has changed one of them."""
+    scopes.frame_to_scope.clear()
+
+
+gdb.events.memory_changed.connect(read_again)
+gdb.events.register_changed.connect(read_again)
 gdb.pretty_printers.append(show_in_line)
 gdb.default_visualizer = show
 gdb.parse_and_eval = evaluate_as_rust

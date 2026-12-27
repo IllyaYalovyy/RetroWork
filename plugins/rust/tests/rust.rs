@@ -5214,7 +5214,8 @@ fn main() {
     let last = &tokens[1];
     let named: Box<dyn Named> = Box::new(token("dog", Kind::Word));
     let first = bytes.first();
-    println!("{} {} {} {first:?}", counts["fox"], last.name(), named.name());
+    let sum = 5;
+    println!("{} {} {} {first:?} {sum}", counts["fox"], last.name(), named.name());
 }
 "#,
     )
@@ -5225,7 +5226,7 @@ fn main() {
     let source = platform.shell().document(id).unwrap().provider.session();
     platform.gutter_click(retrowork_platform::GutterClick {
         document: id,
-        line: 31,
+        line: 32,
         revision: source.unwrap().revision(),
     });
     let (variables, watches) = ("rust.debug.variables", "rust.debug.watches");
@@ -5243,7 +5244,7 @@ fn main() {
             .unwrap();
     };
     debug_command(&mut platform, "rust.debug");
-    debug_status(&mut platform, "debug.location", "main.rs:31", 0);
+    debug_status(&mut platform, "debug.location", "main.rs:32", 0);
     for opened in ["Locals/counts", "Locals/last", "Locals/last/kind"] {
         settle(&mut platform, opened, |platform| {
             rows(platform, variables).contains_key(opened)
@@ -5272,6 +5273,7 @@ fn main() {
         ("last/kind/symbol", "'-'"),
         ("named", r#"Token {text: "dog", kind: Word}"#),
         ("first", "Some(7)"),
+        ("sum", "5"),
     ] {
         assert_eq!(
             shown.get(&format!("Locals/{row}")).map(String::as_str),
@@ -5312,12 +5314,15 @@ fn main() {
         watched(platform) == expected
     });
 
-    // An item can be changed, which the watches show at once.
-    let assignment = ViewEvent::InputSubmitted("bytes[999999] = 9".into());
-    send(&mut platform, "rust.debug.console", assignment);
+    // An item and a variable can be changed, which the panes show at once.
+    for assignment in ["bytes[999999] = 9", "sum = 8"] {
+        let assignment = ViewEvent::InputSubmitted(assignment.into());
+        send(&mut platform, "rust.debug.console", assignment);
+    }
     expected[1] = "9";
-    settle(&mut platform, "the new value", |platform| {
-        watched(platform) == expected
+    settle(&mut platform, "the new values", |platform| {
+        let sum = rows(platform, variables).remove("Locals/sum");
+        watched(platform) == expected && sum.as_deref() == Some("8")
     });
     debug_command(&mut platform, "rust.debug.stop");
     debug_status(&mut platform, "debug.ended", "Debugging stopped", 0);
