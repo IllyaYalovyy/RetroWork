@@ -163,6 +163,27 @@ pub(in crate::workbench) fn scroll_to_caret(
     state.set_scroll_y_f64(-first * height, cx);
 }
 
+/// Scrolls `state` so that its text stays where it is on the screen while the room
+/// above it grows by `taller`. The line with the caret stays in view.
+pub(in crate::workbench) fn keep_in_place(
+    state: &mut EditorState,
+    taller: Pixels,
+    cx: &mut Context<EditorState>,
+) {
+    let Some(height) = state.line_height() else {
+        return;
+    };
+    let y = state.scroll_y_f64();
+    let above = caret_row(state) as f64 * f64::from(height) + y;
+    let taller = f64::from(taller);
+    let by = if above < 0. {
+        taller
+    } else {
+        taller.min(above)
+    };
+    state.set_scroll_y_f64((y - by).min(0.), cx);
+}
+
 /// The bytes that a batch of edits replaced in the text before the batch, and
 /// the bytes of the text after the batch that took their place. Each edit is
 /// given in the text that the edits before it left. `None` for no edits.

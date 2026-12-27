@@ -1409,21 +1409,34 @@ Language Servers module adds its commands.
 
 The editor contributes the Edit menu and the commands `editor.find`,
 `editor.replace` and, in the Go menu, `editor.go-to-line`, bound to Ctrl+F,
-Ctrl+H and Ctrl+G.
-A command only checks that the active document is a source (for Replace, one
-with an editing session) and queues a `FocusTarget`; the workbench shows the
-bar of that document's editor (`workbench/find.rs`) and focuses its field. The
-bar holds the query, replacement and line fields, the options and the matches.
-The workbench keeps the last search for all bars. `editor.find-next` and
-`editor.find-previous` (F3 and Shift+F3) are the line commands `FindNext` and
-`FindPrevious`, which go on with it while the bar is closed too.
+Ctrl+H and Ctrl+G. A command only checks that the active document is a source
+(for Replace, one with an editing session) and queues a `FocusTarget`; the
+workbench shows the bar of that document's editor (`workbench/find.rs`) and
+focuses its field. The bar holds the query, replacement and line fields, the
+options and the matches. The workbench keeps the last search for all bars, and
+the 50 searches before it that Up and Down in the field bring back.
+`editor.find-next` and `editor.find-previous` (F3 and Shift+F3) are the line
+commands `FindNext` and `FindPrevious`, which go on with the last one while
+the bar is closed too.
+
+The bar has a known height, so the workbench scrolls the text by as much when
+the bar opens, grows or closes, and the lines stay where they are on the
+screen. Only the line with the caret is never scrolled out of view for that.
+In a review, where the bar belongs to one of the files, the whole review
+scrolls.
+
+Selected text that goes over several lines can be searched alone. The bar
+keeps it as a range decoration of the editor, which moves it with every edit,
+and searches the part of the text that this covers.
 
 `SearchOptions`, `Pattern` and `locate` in `platform::text_search` are the
-toolkit-independent part: they compile a query with the `regex` crate, list at
-most 100,000 non-empty matches, expand a replacement (refusing a Replace or
-Replace All result over 4 MiB; a capture is not copied past the limit), and
-read and check `line` or `line:column`. The bar shows the matches with range
-decorations and scroll bar marks of the editor component. It leaves the
+toolkit-independent part: they compile a query with the engine of the `regex`
+crate, list at most 100,000 non-empty matches in a part of a text, expand a
+replacement (refusing a Replace or Replace All result over 4 MiB; a capture is
+not copied past the limit), and read and check `line` or `line:column`. What
+stands around the searched part still counts: a line that starts before it
+does not start in it, and neither does a word. The bar shows the matches with
+range decorations and scroll bar marks of the editor component. It leaves the
 component's own search and its panel off (`searchable(false)`), so the
 shortcuts reach the commands. Replacement always goes through the editor's
 edit methods, whose edit event reaches the document session like typing, so

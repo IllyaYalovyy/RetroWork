@@ -24,7 +24,7 @@ mod tints;
 
 pub(super) use exchange::{exchange, exchange_all};
 pub(super) use keys::reading_keys;
-pub(super) use mirror::{caret_in_view, row_height, scroll_to_caret};
+pub(super) use mirror::{caret_in_view, keep_in_place, row_height, scroll_to_caret};
 pub(super) use tints::signal;
 
 use super::{
@@ -846,7 +846,7 @@ impl Workbench {
         let editor = (self.source_editors.get(&view.document))
             .filter(|editor| editor.place == view.place)?;
         let searched = Searched::Document(view.document);
-        let bar = (editor.bar.as_ref()?).view(searched)?;
+        let bar = (editor.bar.as_ref()?).view(searched, editor.input.read(cx), cx)?;
         Some(Self::render_bar(&self.frame, &view.prefix, bar, window, cx).into_any_element())
     }
 
@@ -2054,6 +2054,58 @@ mod tests {
         cx.simulate_keystrokes(window, "x");
         let refused = question("name", Some("No."));
         assert_eq!(change(refused, false, cx), shown("x", Some("No.")));
+    }
+
+    /// The text does not move when the bar above it opens, grows and closes, unless the
+    /// line with the caret would leave the screen.
+    #[gpui::test]
+    fn a_bar_leaves_the_text_where_it_is(cx: &mut TestAppContext) {
+        use super::super::find::BarMode;
+
+        let text: String = (1..=200).map(|line| format!("line {line}\n")).collect();
+        let (window, workbench, _) = open_editable_source(cx, "bar", &text);
+        draw(cx, window);
+        let editor = workbench.read_with(cx, |workbench, _| {
+            let editor = workbench.source_editors.values().next().unwrap();
+            editor.input.clone()
+        });
+        let show = |caret: usize, first: usize, cx: &mut TestAppContext| {
+            editor.update(cx, |editor, cx| {
+                let caret = editor.text().line_start_offset(caret);
+                editor.set_selected_range(caret..caret, cx);
+                let height = f64::from(editor.line_height().unwrap());
+                editor.set_scroll_y_f64(-(first as f64) * height, cx);
+            });
+            draw(cx, window);
+        };
+        let top = |cx: &mut TestAppContext| {
+            draw(cx, window);
+            editor.read_with(cx, |editor, _| editor.row_bounds(60).unwrap().top())
+        };
+        let turn = |mode: Option<BarMode>, cx: &mut TestAppContext| {
+            cx.update_window(window, |_, window, cx| {
+                workbench.update(cx, |workbench, cx| match mode {
+                    Some(mode) => workbench.open_bar(mode, window, cx),
+                    None => {
+                        let id = *workbench.source_editors.keys().next().unwrap();
+                        workbench.close_bar(&Searched::Document(id), window, cx);
+                    }
+                });
+            })
+            .unwrap();
+        };
+        show(60, 50, cx);
+        let before = top(cx);
+        for mode in [Some(BarMode::Find), Some(BarMode::Replace), None] {
+            turn(mode, cx);
+            assert_eq!(top(cx), before, "{mode:?}");
+        }
+        show(50, 50, cx);
+        let height = editor.read_with(cx, |editor, _| editor.line_height().unwrap());
+        turn(Some(BarMode::Find), cx);
+        let caret = top(cx) - height * 10.;
+        let area = editor.read_with(cx, |editor, _| editor.text_bounds().unwrap());
+        assert_eq!(caret, area.top());
     }
 
     /// The text of a tool changes only the lines that differ: the caret stays

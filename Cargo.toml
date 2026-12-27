@@ -95,11 +95,12 @@ image = { version = "0.25.10", default-features = false, features = ["png"] }
 rustix = { version = "1.1.6", default-features = false, features = ["std", "process", "fs"] }
 # Filesystem change notifications.
 notify = "8.2"
-# Whole-word and regular-expression search, which the editor component lacks.
+# Finds places in the output of programs, and quotes texts for expressions.
 regex = "1.13"
-# The regex crate's own replacement-template routine, to build an expansion
-# within a size bound.
-regex-automata = { version = "0.4.18", default-features = false, features = ["alloc"] }
+# The engine of the regex crate, for whole words and regular expressions, which the
+# search of the editor component lacks. It can search a part of a text, and has the
+# routine for replacement templates, to build an expansion within a size bound.
+regex-automata = "0.4.18"
 ropey = { version = "=2.0.0-beta.1", features = ["metric_lines_lf"] }
 semver = { version = "1.0.28", features = ["serde"] }
 serde = { version = "1.0.219", features = ["derive"] }

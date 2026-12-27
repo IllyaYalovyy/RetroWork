@@ -106,7 +106,7 @@ pub fn find_and_replace_in_active_source(ui: &mut Ui<'_>) -> Outcome {
     ui.checkpoint("regular-expression-found")?;
     type_query(ui, "(open")?;
     ui.expect_text_contains("doc.find.message", "Invalid regular expression")?;
-    ui.expect_text("doc.find.count", "0/0")?;
+    ui.expect_text("doc.find.count", "")?;
     ui.expect_text("doc.save-state", "Saved")?;
     ui.checkpoint("invalid-expression-reported")?;
 
@@ -129,7 +129,7 @@ pub fn find_and_replace_in_active_source(ui: &mut Ui<'_>) -> Outcome {
     ui.expect_text_contains("doc.find.count", "/6")?;
     ui.click("doc.find.replace-all")?;
     ui.expect_text("doc.find.message", "Replaced 6 matches")?;
-    ui.expect_text("doc.find.count", "0/0")?;
+    ui.expect_text("doc.find.count", "No matches")?;
     ui.checkpoint("replaced-all")?;
     go_to(ui, "1:1", "Ln 1, Col 1", "X green X")?;
     go_to(ui, "2", "Ln 2, Col 1", "X X Xo")?;

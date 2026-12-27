@@ -8,12 +8,15 @@
 //! edit: the editor reports it to the document, which becomes modified, and one
 //! Replace All is one undo step.
 //!
+//! When several lines are selected, a source can be searched in them alone, and
+//! Replace starts with that. The lines are tinted then, and edits move them.
+//!
 //! What was searched last is offered in every bar, and Find Next goes on with it
-//! while the bar is closed.
+//! while the bar is closed. Up and Down bring back earlier searches.
 
 use super::{
     render::probed_tooltip,
-    sources::{caret_in_view, editor_position, exchange_all, scroll_to_caret},
+    sources::{caret_in_view, editor_position, exchange_all, keep_in_place, scroll_to_caret},
     *,
 };
 use gpui::{
@@ -22,9 +25,9 @@ use gpui::{
         ActiveTheme as _, Disableable as _, Selectable as _,
         button::{Button, ButtonVariants as _},
         input::{
-            EditorState, Escape, OverviewRulerDecoration, OverviewRulerDecorationCollection,
-            OverviewRulerLane, RangeDecoration, RangeDecorationCollection, RangeDecorationStyle,
-            RopeExt as _,
+            EditorState, Escape, MoveDown, MoveUp, OverviewRulerDecoration,
+            OverviewRulerDecorationCollection, OverviewRulerLane, RangeDecoration,
+            RangeDecorationCollection, RangeDecorationStyle, RopeExt as _,
         },
     },
 };
@@ -37,6 +40,15 @@ use retrowork_platform::{
 /// How much colour the matches have, and the one that the bar is at.
 const MATCH: f32 = 0.28;
 const CURRENT: f32 = 0.55;
+/// How much of the colour of a selection the lines have that are searched alone.
+const AREA: f32 = 0.4;
+/// The height of a row of the bar, and the room around it.
+const ROW: f32 = 24.;
+const ROOM: f32 = 4.;
+/// The room for the number of matches, so that the buttons do not move with it.
+const COUNT_WIDTH: f32 = 72.;
+/// How many searches can be brought back.
+const MAX_PAST: usize = 50;
 /// The most matches that are marked in the text.
 const MAX_MARKS: usize = 10_000;
 
@@ -78,8 +90,9 @@ pub(super) struct Search {
 impl Search {
     /// Whether all of `text` is one match.
     fn finds(&self, text: &str) -> bool {
+        let all = 0..text.len();
         Pattern::new(&self.query, self.options)
-            .is_ok_and(|pattern| pattern.matches(text).first() == Some(&(0..text.len())))
+            .is_ok_and(|pattern| pattern.matches(text, all.clone()).first() == Some(&all))
     }
 }
 
@@ -105,6 +118,11 @@ pub(super) struct SearchBar {
     current: usize,
     /// How they are shown, once there were any.
     marks: Option<Marks>,
+    /// The selected lines that can be searched alone, once there were any. The
+    /// editor moves them with the text.
+    area: Option<RangeDecorationCollection>,
+    /// Whether only they are searched.
+    in_area: bool,
     /// What the last action did, in one line.
     message: String,
     /// Why the query cannot be searched, in one line; empty when it can.
@@ -177,6 +195,8 @@ impl SearchBar {
             matches: Vec::new(),
             current: 0,
             marks: None,
+            area: None,
+            in_area: false,
             message: String::new(),
             problem: String::new(),
             rejected: String::new(),
@@ -203,6 +223,67 @@ impl SearchBar {
         matches!(self.mode, Some(BarMode::Find | BarMode::Replace))
     }
 
+    /// How high it is drawn.
+    fn height(&self) -> Pixels {
+        let rows = match self.mode {
+            None => return px(0.),
+            Some(BarMode::Replace) => 2.,
+            Some(_) => 1.,
+        };
+        // The line below it is as thin on every scale.
+        px(rows * ROW + (rows + 1.) * ROOM) + gpui::px(1.)
+    }
+
+    /// The lines that can be searched alone, if they are still there.
+    fn area(&self, cx: &App) -> Option<Range<usize>> {
+        self.area.as_ref()?.get_ranges(cx).pop()
+    }
+
+    fn set_area(
+        &mut self,
+        lines: Option<Range<usize>>,
+        editor: &Entity<EditorState>,
+        cx: &mut App,
+    ) {
+        if lines.is_none() && self.area.is_none() {
+            return;
+        }
+        let area = self.area.get_or_insert_with(|| {
+            editor.update(cx, |editor, cx| {
+                editor.create_range_decorations_collection(Vec::new(), cx)
+            })
+        });
+        area.set(lines.into_iter().map(RangeDecoration::new).collect(), cx);
+    }
+
+    /// What is selected in `editor`, if that goes over several lines and is no match.
+    fn selected_lines(&self, editor: &EditorState) -> Option<Range<usize>> {
+        let selected = editor.selected_range();
+        let row = |offset| editor.text().offset_to_point(offset).row;
+        let is_match = self.matches.get(self.current) == Some(&selected);
+        (!is_match && row(selected.start) != row(selected.end)).then_some(selected)
+    }
+
+    /// Searches all of the text again and forgets the lines.
+    fn leave_area(&mut self, editor: &Entity<EditorState>, cx: &mut App) {
+        self.in_area = false;
+        self.set_area(None, editor, cx);
+    }
+
+    /// Searches only what is selected if that goes over several lines, and else what
+    /// was selected before. The next time it searches all of the text again.
+    fn toggle_area(&mut self, editor: &Entity<EditorState>, cx: &mut App) {
+        if self.in_area {
+            self.in_area = false;
+            return;
+        }
+        let lines = self.selected_lines(editor.read(cx));
+        if lines.is_some() {
+            self.set_area(lines, editor, cx);
+        }
+        self.in_area = self.area(cx).is_some();
+    }
+
     /// Finds the matches again in a text that changed, if the bar is open.
     pub(super) fn text_changed(&mut self, editor: &Entity<EditorState>, cx: &mut App) {
         if self.is_searching() {
@@ -219,13 +300,24 @@ impl SearchBar {
         self.pattern = None;
         match Pattern::new(&self.query.read(cx).value(), self.options) {
             Ok(pattern) => {
-                self.matches = pattern.matches(&editor.read(cx).text().to_string());
+                let text = editor.read(cx).text().to_string();
+                self.matches = pattern.matches(&text, self.searched_part(&text, cx));
                 self.pattern = Some(pattern);
             }
             Err(problem) => self.problem = problem,
         }
         self.turn_to(editor.read(cx).selected_range().start);
         self.mark(editor, cx);
+    }
+
+    /// The bytes of `text` in which it searches. There are none when the lines are
+    /// gone that are searched alone.
+    fn searched_part(&self, text: &str, cx: &App) -> Range<usize> {
+        if self.in_area {
+            self.area(cx).unwrap_or_default()
+        } else {
+            0..text.len()
+        }
     }
 
     /// Puts the bar at the first match from byte `start` on, or else at the first
@@ -235,9 +327,25 @@ impl SearchBar {
         self.current = if next < self.matches.len() { next } else { 0 };
     }
 
+    /// Tints the lines while they are searched alone.
+    fn tint_area(&self, cx: &mut App) {
+        let Some(area) = &self.area else { return };
+        let is_shown = self.is_searching() && self.in_area;
+        let color = (cx.theme().selection).opacity(if is_shown { AREA } else { 0. });
+        let tinted = (area.get_ranges(cx).into_iter())
+            .map(|lines| {
+                RangeDecoration::new(lines)
+                    .with_style(RangeDecorationStyle::Fill)
+                    .with_color(color)
+            })
+            .collect();
+        area.set(tinted, cx);
+    }
+
     /// Marks the matches while the bar is open. Of very many, those around the
     /// current one are marked.
     pub(super) fn mark(&mut self, editor: &Entity<EditorState>, cx: &mut App) {
+        self.tint_area(cx);
         let shown: &[_] = if self.is_searching() {
             let first = self.current.saturating_sub(MAX_MARKS / 2);
             let last = (first + MAX_MARKS).min(self.matches.len());
@@ -275,14 +383,17 @@ impl SearchBar {
         (marks.along_bar).set(shown.iter().map(along_bar).collect(), cx);
     }
 
-    /// The current match and the number of matches, such as `2/5`.
-    fn count(&self) -> String {
+    /// The current match and the number of matches, such as `2/5`. Nothing for a query
+    /// that is empty or cannot be searched.
+    fn count(&self, cx: &App) -> String {
         let total = self.matches.len();
         let more = if total >= MAX_MATCHES { "+" } else { "" };
-        if total == 0 {
-            "0/0".into()
-        } else {
+        if total > 0 {
             format!("{}/{total}{more}", self.current + 1)
+        } else if self.problem.is_empty() && self.search(cx).is_some() {
+            "No matches".into()
+        } else {
+            String::new()
         }
     }
 
@@ -353,13 +464,20 @@ impl SearchBar {
         let Some(pattern) = &self.pattern else { return };
         let template = self.replacement.read(cx).value().to_string();
         let text = editor.read(cx).text().to_string();
-        let Some((changed, count)) = pattern.replace_all(&text, &template, limit) else {
+        let area = self.searched_part(&text, cx);
+        let Some((changed, count)) = pattern.replace_all(&text, area.clone(), &template, limit)
+        else {
             self.message = too_large("Replace All", limit);
             return;
         };
         if count > 0 {
+            let end = area.end + changed.len() - text.len();
             let changed = changed.into();
             editor.update(cx, |editor, cx| exchange_all(editor, &changed, window, cx));
+            if self.in_area {
+                // The edit can reach beyond the lines.
+                self.set_area(Some(area.start..end), editor, cx);
+            }
         }
         self.refresh(editor, cx);
         self.message = match count {
@@ -456,10 +574,25 @@ impl Workbench {
         let wanted = (!is_in_use && mode != BarMode::GoToLine)
             .then(|| self.wanted(input.read(cx)))
             .flatten();
+        let hint = if self.past_searches.is_empty() {
+            "Find"
+        } else {
+            "Find (Up for earlier searches)"
+        };
         let Some((_, bar)) = self.search_bar(&searched) else {
             return;
         };
+        (bar.query).update(cx, |query, cx| query.set_placeholder(hint, window, cx));
+        let lines = bar.selected_lines(input.read(cx));
+        if mode == BarMode::GoToLine {
+            bar.leave_area(&input, cx);
+        } else if !is_in_use && (lines.is_some() || !bar.is_searching()) {
+            bar.in_area = mode == BarMode::Replace && lines.is_some();
+            bar.set_area(lines, &input, cx);
+        }
+        let height = bar.height();
         bar.mode = Some(mode);
+        let taller = bar.height() - height;
         bar.message.clear();
         if let Some(wanted) = &wanted {
             bar.look_for(wanted.clone(), window, cx);
@@ -476,7 +609,30 @@ impl Workbench {
         if wanted.is_some() {
             self.last_search = wanted;
         }
+        self.keep_text_in_place(&searched, taller, cx);
         cx.notify();
+    }
+
+    /// Scrolls so that the text stays where it is while the bar above it grows by
+    /// `taller`.
+    fn keep_text_in_place(&self, searched: &Searched, taller: Pixels, cx: &mut Context<Self>) {
+        let input = match searched {
+            Searched::Document(id) => {
+                let Some(editor) = self.source_editors.get(id) else {
+                    return;
+                };
+                if let Some(review) = editor.place.review {
+                    self.keep_review_in_place((editor.place.group, review), taller);
+                    return;
+                }
+                &editor.input
+            }
+            Searched::Text(prefix) => match self.texts.get(&**prefix) {
+                Some(text) => &text.input,
+                None => return,
+            },
+        };
+        input.update(cx, |state, cx| keep_in_place(state, taller, cx));
     }
 
     /// Goes to the next match of what was searched last, or to the one before,
@@ -508,6 +664,7 @@ impl Workbench {
             return;
         };
         self.last_search = Some(search.clone());
+        self.remember(Some(search.clone()));
         let Some((_, bar)) = self.search_bar(&searched) else {
             return;
         };
@@ -538,10 +695,69 @@ impl Workbench {
         let Some((input, bar)) = self.search_bar(searched) else {
             return;
         };
+        let taller = -bar.height();
+        let search = bar.search(cx).filter(|_| bar.is_searching());
         bar.mode = None;
+        bar.leave_area(&input, cx);
         bar.mark(&input, cx);
         input.update(cx, |input, cx| input.focus(window, cx));
+        self.keep_text_in_place(searched, taller, cx);
+        self.remember(search);
         cx.notify();
+    }
+
+    /// Keeps `search` as the newest one that the bars can bring back.
+    fn remember(&mut self, search: Option<Search>) {
+        let Some(search) = search else { return };
+        self.past_searches.retain(|past| *past != search);
+        if self.past_searches.len() == MAX_PAST {
+            self.past_searches.remove(0);
+        }
+        self.past_searches.push(search);
+    }
+
+    /// Brings back the search before the one in the bar, or the one after it.
+    fn recall_search(
+        &mut self,
+        searched: &Searched,
+        older: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((_, bar)) = self.search_bar(searched) else {
+            return;
+        };
+        let present = bar.search(cx);
+        let past = &self.past_searches;
+        let at = past.iter().position(|past| Some(past) == present.as_ref());
+        let index = match at {
+            Some(at) if older => at.checked_sub(1),
+            Some(at) => Some(at + 1),
+            None if older => past.len().checked_sub(1),
+            None => None,
+        };
+        let Some(search) = index.and_then(|index| past.get(index).cloned()) else {
+            return;
+        };
+        if at.is_none() {
+            self.remember(present);
+        }
+        if let Some((_, bar)) = self.search_bar(searched) {
+            bar.look_for(search, window, cx);
+            bar.focus_field(window, cx);
+        }
+        self.refresh_search(searched, true, cx);
+    }
+
+    /// Answers `A`, an arrow key in the search field, with an `older` or a newer search.
+    fn on_recall<A>(
+        searched: Searched,
+        older: bool,
+    ) -> impl Fn(&mut Self, &A, &mut Window, &mut Context<Self>) + 'static {
+        move |this, _, window, cx| {
+            this.recall_search(&searched, older, window, cx);
+            cx.stop_propagation();
+        }
     }
 
     /// Runs `change` on a bar and redraws.
@@ -610,10 +826,19 @@ impl Workbench {
         self.refresh_search(searched, true, cx);
     }
 
+    fn toggle_area(&mut self, searched: &Searched, cx: &mut Context<Self>) {
+        if let Some((input, bar)) = self.search_bar(searched) {
+            bar.toggle_area(&input, cx);
+            self.refresh_search(searched, true, cx);
+        }
+    }
+
     fn step_search(&mut self, searched: &Searched, forward: bool, cx: &mut Context<Self>) {
         if let Some((input, bar)) = self.search_bar(searched) {
             bar.message.clear();
             bar.step(forward, &input, cx);
+            let search = bar.search(cx);
+            self.remember(search);
             self.reveal_match(searched, cx);
             cx.notify();
         }
@@ -625,6 +850,8 @@ impl Workbench {
         };
         if bar.editable {
             bar.replace_one(MAX_REPLACED_BYTES, &input, window, cx);
+            let search = bar.search(cx);
+            self.remember(search);
             self.reveal_match(searched, cx);
             cx.notify();
         }
@@ -641,6 +868,8 @@ impl Workbench {
         };
         if bar.editable {
             bar.replace_every(MAX_REPLACED_BYTES, &input, window, cx);
+            let search = bar.search(cx);
+            self.remember(search);
             cx.notify();
         }
     }
@@ -671,8 +900,10 @@ impl Workbench {
         };
         match located {
             Ok(point) => {
+                let taller = -bar.height();
                 bar.mode = None;
                 bar.message.clear();
+                self.keep_text_in_place(searched, taller, cx);
                 // Sent before the cursor moves, so a history sees where it was.
                 self.view_event(
                     &ViewTarget::Document(id),
@@ -707,23 +938,41 @@ fn word_search(input: &EditorState) -> Option<Search> {
 pub(super) struct BarView {
     searched: Searched,
     mode: BarMode,
+    height: Pixels,
     options: SearchOptions,
+    /// Whether only the selected lines are searched, and whether there are any.
+    in_area: bool,
+    has_area: bool,
     editable: bool,
     count: String,
+    /// Whether anything was found.
+    found: bool,
     message: String,
+    /// Whether the message says what is wrong with the text in the bar.
+    is_refused: bool,
     query: Entity<InputState>,
     replacement: Entity<InputState>,
     line: Entity<InputState>,
 }
 
 impl SearchBar {
-    pub(super) fn view(&self, searched: Searched) -> Option<BarView> {
+    pub(super) fn view(
+        &self,
+        searched: Searched,
+        editor: &EditorState,
+        cx: &App,
+    ) -> Option<BarView> {
         Some(BarView {
             searched,
             mode: self.mode?,
+            height: self.height(),
             options: self.options,
+            in_area: self.in_area,
+            has_area: self.area(cx).is_some() || self.selected_lines(editor).is_some(),
             editable: self.editable,
-            count: self.count(),
+            count: self.count(cx),
+            found: !self.matches.is_empty(),
+            is_refused: !self.problem.is_empty() || self.mode == Some(BarMode::GoToLine),
             message: if self.problem.is_empty() || self.mode == Some(BarMode::GoToLine) {
                 self.message.clone()
             } else {
@@ -748,10 +997,15 @@ impl Workbench {
         let BarView {
             searched,
             mode,
+            height,
             options,
+            in_area,
+            has_area,
             editable,
             count,
+            found,
             message,
+            is_refused,
             query,
             replacement,
             line,
@@ -770,23 +1024,25 @@ impl Workbench {
                         .element(frame),
                 )
         };
-        let probed = |part: &str, label: &str, selected: bool, disabled: bool, on_click: Click| {
-            let id = name(part);
-            let button = (Button::new(eid(&id)).xsmall().ghost())
-                .selected(selected)
-                .disabled(disabled)
-                .on_click(on_click);
-            let probe = Probe::new(&id, Role::Button, label)
-                .selected(selected)
-                .disabled_reason(disabled.then(|| "Nothing to do".to_owned()));
-            (button, probe.element(frame))
-        };
-        let button = |part: &str, label: &str, disabled: bool, on_click: Click| {
-            let (button, probe) = probed(part, label, false, disabled, on_click);
+        // A button is disabled while something is `missing`.
+        let probed =
+            |part: &str, label: &str, selected: bool, missing: Option<&str>, on_click: Click| {
+                let id = name(part);
+                let button = (Button::new(eid(&id)).xsmall().ghost())
+                    .selected(selected)
+                    .disabled(missing.is_some())
+                    .on_click(on_click);
+                let probe = Probe::new(&id, Role::Button, label)
+                    .selected(selected)
+                    .disabled_reason(missing.map(str::to_owned));
+                (button, probe.element(frame))
+            };
+        let button = |part: &str, label: &str, missing: Option<&str>, on_click: Click| {
+            let (button, probe) = probed(part, label, false, missing, on_click);
             div()
                 .relative()
                 .flex_none()
-                .child(button.label(label.to_owned()))
+                .child(button.label(label.to_owned()).tab_index(1))
                 .child(probe)
         };
         // A button that shows an icon, and its label only in a tooltip.
@@ -794,17 +1050,21 @@ impl Workbench {
                     icon: IconName,
                     label: &str,
                     selected: bool,
-                    disabled: bool,
+                    missing: Option<&str>,
                     on_click: Click| {
-            let (button, probe) = probed(part, label, selected, disabled, on_click);
+            let (button, probe) = probed(part, label, selected, missing, on_click);
             let tooltip = format!("{}.tooltip", name(part));
+            let tip = match missing {
+                Some(missing) => format!("{label}: {missing}"),
+                None => label.to_owned(),
+            };
             div()
                 .id(eid(&tooltip))
                 .relative()
                 .flex_none()
-                .child(button.icon(Icon::new(icon)))
+                .child(button.icon(Icon::new(icon)).tab_index(2))
                 .child(probe)
-                .tooltip(probed_tooltip(label.to_owned(), tooltip, frame))
+                .tooltip(probed_tooltip(tip, tooltip, frame))
         };
         // A button that does `run` to what is searched.
         let click = |run: fn(&mut Self, &Searched, &mut Window, &mut Context<Self>)| -> Click {
@@ -813,33 +1073,59 @@ impl Workbench {
                 run(this, &searched, window, cx);
             }))
         };
-        let text = |name: &str, label: &str, value: &str| {
-            div().relative().child(value.to_owned()).child(
-                Probe::new(name, Role::Text, label)
-                    .value(value)
-                    .element(frame),
-            )
+        let text = |name: &str, label: &str, value: &str, is_wrong: bool| {
+            div()
+                .relative()
+                .when(is_wrong, |div| div.text_color(tone(Tone::Error)))
+                .child(value.to_owned())
+                .child(
+                    Probe::new(name, Role::Text, label)
+                        .value(value)
+                        .element(frame),
+                )
         };
         let close = |part: &str| {
             let run = click(Self::close_bar);
-            icon(part, IconName::X, "Close (Escape)", false, false, run)
+            icon(part, IconName::X, "Close (Escape)", false, None, run)
         };
-        let found = count != "0/0";
-        let row = div().flex().flex_row().items_center().gap_2();
+        let nothing = (!found).then_some("nothing was found");
+        // The text of a program changes too much for lines of it to be kept.
+        let area = matches!(searched, Searched::Document(_)).then(|| {
+            icon(
+                "find.selection",
+                IconName::SquareDashedText,
+                "In Selection",
+                in_area,
+                (!in_area && !has_area).then_some("select several lines first"),
+                click(|this, searched, _, cx| this.toggle_area(searched, cx)),
+            )
+        });
+        let older = Self::on_recall::<MoveUp>(searched.clone(), true);
+        let newer = Self::on_recall::<MoveDown>(searched.clone(), false);
+        let row = || div().h(px(ROW)).flex().flex_row().items_center().gap_2();
         let first = match mode {
-            BarMode::GoToLine => row
+            BarMode::GoToLine => row()
                 .child(field(&line, &name("goto.line"), "Line"))
-                .child(button("goto.go", "Go", false, click(Self::go_to_line)))
-                .child(text(&name("goto.message"), "Go to Line message", &message))
+                .child(button("goto.go", "Go", None, click(Self::go_to_line)))
+                .child(text(
+                    &name("goto.message"),
+                    "Go to Line message",
+                    &message,
+                    is_refused,
+                ))
                 .child(close("goto.close")),
-            BarMode::Find | BarMode::Replace => row
-                .child(field(&query, &name("find.query"), "Find"))
+            BarMode::Find | BarMode::Replace => row()
+                .child(
+                    field(&query, &name("find.query"), "Find")
+                        .capture_action(cx.listener(older))
+                        .capture_action(cx.listener(newer)),
+                )
                 .child(icon(
                     "find.case",
                     IconName::CaseSensitive,
                     "Match Case",
                     options.case_sensitive,
-                    false,
+                    None,
                     click(|this, searched, _, cx| {
                         this.toggle_option(searched, |o| o.case_sensitive = !o.case_sensitive, cx)
                     }),
@@ -849,7 +1135,7 @@ impl Workbench {
                     IconName::WholeWord,
                     "Whole Words",
                     options.whole_word,
-                    false,
+                    None,
                     click(|this, searched, _, cx| {
                         this.toggle_option(searched, |o| o.whole_word = !o.whole_word, cx)
                     }),
@@ -859,17 +1145,18 @@ impl Workbench {
                     IconName::Regex,
                     "Regular Expression",
                     options.regex,
-                    false,
+                    None,
                     click(|this, searched, _, cx| {
                         this.toggle_option(searched, |o| o.regex = !o.regex, cx)
                     }),
                 ))
+                .children(area)
                 .child(icon(
                     "find.previous",
                     IconName::ArrowUp,
                     "Previous Match (Shift+Enter)",
                     false,
-                    !found,
+                    nothing,
                     click(|this, searched, _, cx| this.step_search(searched, false, cx)),
                 ))
                 .child(icon(
@@ -877,19 +1164,20 @@ impl Workbench {
                     IconName::ArrowDown,
                     "Next Match (Enter)",
                     false,
-                    !found,
+                    nothing,
                     click(|this, searched, _, cx| this.step_search(searched, true, cx)),
                 ))
-                .child(text(&name("find.count"), "Matches", &count))
-                .child(text(&name("find.message"), "Find message", &message))
+                .child(text(&name("find.count"), "Matches", &count, !found).min_w(px(COUNT_WIDTH)))
+                .child(text(
+                    &name("find.message"),
+                    "Find message",
+                    &message,
+                    is_refused,
+                ))
                 .child(close("find.close")),
         };
         let replace_row = (mode == BarMode::Replace && editable).then(|| {
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_2()
+            row()
                 .child(field(
                     &replacement,
                     &name("find.replacement"),
@@ -898,23 +1186,26 @@ impl Workbench {
                 .child(button(
                     "find.replace",
                     "Replace",
-                    !found,
+                    nothing,
                     click(Self::replace_match),
                 ))
                 .child(button(
                     "find.replace-all",
                     "Replace All",
-                    !found,
+                    nothing,
                     click(Self::replace_all_matches),
                 ))
         });
+        // Tab goes through the fields first, then to what they are for.
         div()
+            .tab_group()
             .flex_none()
+            .h(height)
             .flex()
             .flex_col()
-            .gap_1()
+            .gap(px(ROOM))
             .px_2()
-            .py_1()
+            .py(px(ROOM))
             .bg(chrome())
             .border_b_1()
             .border_color(border_light())

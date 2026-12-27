@@ -466,6 +466,15 @@ impl Workbench {
             .into_any_element()
     }
 
+    /// Scrolls the review so that its files stay where they are on the screen while the
+    /// bar above them grows by `taller`.
+    pub(super) fn keep_review_in_place(&self, review: ReviewKey, taller: Pixels) {
+        if let Some(review) = self.reviews.get(&review) {
+            let scroll = &review.scroll;
+            scroll.set_top(scroll.top() + f64::from(taller));
+        }
+    }
+
     /// Whether the review in front has the keyboard, in one of its files or
     /// beside them.
     pub(super) fn review_focused(&self, window: &Window, cx: &App) -> bool {

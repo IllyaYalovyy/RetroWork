@@ -453,7 +453,7 @@ impl Workbench {
         let searched = Searched::Text(prefix.into());
         let input = text.input.clone();
         let state = input.read(cx);
-        let bar = text.bar.view(searched.clone());
+        let bar = text.bar.view(searched.clone(), state, cx);
         let selected: String = state.selected_text().chars().take(MAX_VALUE).collect();
         let focused = state.focus_handle(cx).is_focused(window);
         let over = self.over_lines(prefix, &text, cx);

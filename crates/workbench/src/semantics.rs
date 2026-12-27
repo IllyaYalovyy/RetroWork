@@ -102,9 +102,9 @@
 //! | `doc.crumbs`, `.<n>` | line above a text, valued with all its parts; a folder in it or the file |
 //! | `doc.crumbs.code.<n>`, `.<line>` | a piece of code around the caret, and one in its list of those beside it |
 //! | `doc.find.query`, `doc.find.replacement` | search and replacement fields of a source's bar; value is the text |
-//! | `doc.find.case`, `.word`, `.regex` | option toggles of the bar; selected while on |
+//! | `doc.find.case`, `.word`, `.regex`, `.selection` | option toggles of the bar; selected while on |
 //! | `doc.find.previous`, `.next`, `.replace`, `.replace-all`, `.close` | buttons of the bar |
-//! | `doc.find.count`, `doc.find.message` | the current match and the number of matches, such as `2/7`; what the last action found wrong or did |
+//! | `doc.find.count`, `doc.find.message` | the current match and the number of matches, such as `2/7`, or `No matches`; what the last action found wrong or did |
 //! | `doc.goto.line`, `.go`, `.close`, `.message` | line field, button, close button and message of the go-to-line bar |
 //! | `doc.row.<n>` | table row of the active document; value is its cells joined by tabs |
 //! | `doc.empty` | present while no document is open |

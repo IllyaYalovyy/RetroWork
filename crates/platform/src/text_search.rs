@@ -1,8 +1,11 @@
 //! Searching and replacing text, and reading a place typed by the user.
 
 use crate::TextPoint;
-use regex::{Captures, Regex, RegexBuilder};
-use regex_automata::util::interpolate;
+use regex_automata::{
+    Input, PatternID,
+    meta::{BuildError, Regex},
+    util::{captures::Captures, interpolate, syntax},
+};
 use std::ops::Range;
 
 /// The most matches [`Pattern::matches`] returns. A document is at most a few
@@ -57,8 +60,8 @@ pub struct Pattern {
 }
 
 impl Pattern {
-    /// Compiles `query`. An invalid regular expression is an error that names
-    /// the problem in one line.
+    /// Compiles `query`. In a regular expression `^` and `$` stand for the ends of
+    /// a line. An invalid one is an error that names the problem in one line.
     pub fn new(query: &str, options: SearchOptions) -> Result<Self, String> {
         let source = if options.regex {
             query.to_owned()
@@ -72,10 +75,14 @@ impl Pattern {
         } else {
             source
         };
-        let regex = RegexBuilder::new(&source)
+        let syntax = syntax::Config::new()
             .case_insensitive(!options.case_sensitive)
-            .size_limit(PATTERN_LIMIT)
-            .build()
+            .multi_line(true)
+            .crlf(true);
+        let regex = Regex::builder()
+            .syntax(syntax)
+            .configure(Regex::config().nfa_size_limit(Some(PATTERN_LIMIT)))
+            .build(&source)
             .map_err(|error| format!("Invalid regular expression: {}", reason(&error)))?;
         Ok(Self {
             regex,
@@ -83,11 +90,11 @@ impl Pattern {
         })
     }
 
-    /// The byte ranges of the non-empty matches in `text`, in order, at most
-    /// [`MAX_MATCHES`].
-    pub fn matches(&self, text: &str) -> Vec<Range<usize>> {
+    /// The byte ranges of the non-empty matches that lie in the bytes `area` of
+    /// `text`, in order, at most [`MAX_MATCHES`].
+    pub fn matches(&self, text: &str, area: Range<usize>) -> Vec<Range<usize>> {
         self.regex
-            .find_iter(text)
+            .find_iter(Input::new(text).range(area))
             .filter(|found| !found.is_empty())
             .take(MAX_MATCHES)
             .map(|found| found.range())
@@ -107,34 +114,40 @@ impl Pattern {
         limit: usize,
     ) -> Option<String> {
         let room = allowed_size(text.len(), limit) - (text.len() - found.len());
-        let captures = self
-            .expands
-            .then(|| self.regex.captures_at(text, found.start))
-            .flatten()
-            .filter(|captures| captures.get(0).is_some_and(|all| all.range() == *found));
-        match captures {
-            Some(captures) => self.expand(&captures, template, room),
-            None => (template.len() <= room).then(|| template.to_owned()),
+        let mut captures = self.regex.create_captures();
+        if self.expands {
+            let match_only = Input::new(text).range(found.clone());
+            self.regex.captures(match_only, &mut captures);
+        }
+        match captures.get_match() {
+            Some(all) if all.range() == *found => self.expand(text, &captures, template, room),
+            _ => (template.len() <= room).then(|| template.to_owned()),
         }
     }
 
-    /// `text` with every non-empty match replaced as [`Self::replacement`]
-    /// says, and how many matches that was. `None` when the result would be
-    /// larger than `limit` bytes (or than `text`, if that is larger already).
-    /// Memory use follows `limit` and `text`, not the number of capture
-    /// references in `template`.
-    pub fn replace_all(&self, text: &str, template: &str, limit: usize) -> Option<(String, usize)> {
+    /// `text` with every non-empty match in the bytes `area` replaced as
+    /// [`Self::replacement`] says, and how many matches that was. `None` when the
+    /// result would be larger than `limit` bytes (or than `text`, if that is
+    /// larger already). Memory use follows `limit` and `text`, not the number of
+    /// capture references in `template`.
+    pub fn replace_all(
+        &self,
+        text: &str,
+        area: Range<usize>,
+        template: &str,
+        limit: usize,
+    ) -> Option<(String, usize)> {
         let limit = allowed_size(text.len(), limit);
         let mut result = String::new();
         let (mut copied, mut count) = (0, 0);
-        for captures in self.regex.captures_iter(text) {
-            let all = captures.get(0).expect("a match has group zero");
+        for captures in self.regex.captures_iter(Input::new(text).range(area)) {
+            let all = captures.get_match().expect("a match has group zero");
             if all.is_empty() {
                 continue;
             }
             result.push_str(&text[copied..all.start()]);
             let room = limit.checked_sub(result.len())?;
-            result.push_str(&self.expand(&captures, template, room)?);
+            result.push_str(&self.expand(text, &captures, template, room)?);
             copied = all.end();
             count += 1;
         }
@@ -145,22 +158,24 @@ impl Pattern {
         Some((result, count))
     }
 
-    /// What `template` stands for in the match `captures`, or `None` if that
-    /// is longer than `room` bytes. A capture that would pass `room` is not
+    /// What `template` stands for in the match `captures` of `text`, or `None` if
+    /// that is longer than `room` bytes. A capture that would pass `room` is not
     /// copied, so the text built stays small however often it is referenced.
-    fn expand(&self, captures: &Captures<'_>, template: &str, room: usize) -> Option<String> {
+    fn expand(
+        &self,
+        text: &str,
+        captures: &Captures,
+        template: &str,
+        room: usize,
+    ) -> Option<String> {
         if !self.expands {
             return (template.len() <= room).then(|| template.to_owned());
         }
         expand_captures(
             template,
             room,
-            |index| captures.get(index).map(|found| found.as_str()),
-            |name| {
-                self.regex
-                    .capture_names()
-                    .position(|found| found == Some(name))
-            },
+            |index| captures.get_group(index).map(|found| &text[found.range()]),
+            |name| self.regex.group_info().to_index(PatternID::ZERO, name),
         )
     }
 }
@@ -190,8 +205,11 @@ pub fn expand_captures<'a>(
     (!too_long && expanded.len() <= room).then_some(expanded)
 }
 
-/// The last line of a regular-expression error, which holds its reason.
-fn reason(error: &regex::Error) -> String {
+/// Why an expression was refused. The last line of a syntax error tells that.
+fn reason(error: &BuildError) -> String {
+    let Some(error) = error.syntax_error() else {
+        return "it is too large".into();
+    };
     let text = error.to_string();
     let last = text.lines().last().unwrap_or_default().trim();
     last.strip_prefix("error: ").unwrap_or(last).to_owned()
@@ -244,10 +262,27 @@ mod tests {
         Pattern::new(query, options).expect("valid pattern")
     }
 
+    impl Pattern {
+        fn replaced(&self, text: &str, template: &str, limit: usize) -> Option<(String, usize)> {
+            self.replace_all(text, 0..text.len(), template, limit)
+        }
+    }
+
     /// The matches of `query` in `text` as start and end offsets.
     fn spans(query: &str, options: SearchOptions, text: &str) -> Vec<(usize, usize)> {
-        let found = pattern(query, options).matches(text);
-        found.iter().map(|found| (found.start, found.end)).collect()
+        spans_in(0..text.len(), query, options, text)
+    }
+
+    fn spans_in(
+        area: Range<usize>,
+        query: &str,
+        options: SearchOptions,
+        text: &str,
+    ) -> Vec<(usize, usize)> {
+        let found = pattern(query, options).matches(text, area);
+        (found.into_iter())
+            .map(|found| (found.start, found.end))
+            .collect()
     }
 
     #[test]
@@ -276,7 +311,7 @@ mod tests {
             ..WORDS
         };
         assert_eq!(spans("cat", sensitive, "Cat cat"), [(4, 7)]);
-        assert_eq!(pattern("cat", WORDS).matches("Cat cat").len(), 2);
+        assert_eq!(spans("cat", WORDS, "Cat cat").len(), 2);
     }
 
     #[test]
@@ -285,15 +320,39 @@ mod tests {
     }
 
     #[test]
+    fn a_line_starts_and_ends_at_its_breaks() {
+        let text = "use a;\r\nuse b;\nend use";
+        assert_eq!(spans("^use", REGEX, text), [(0, 3), (8, 11)]);
+        assert_eq!(spans(";$", REGEX, text), [(5, 6), (13, 14)]);
+    }
+
+    /// What stands around the area counts, but nothing outside is found.
+    #[test]
+    fn a_part_of_a_text_is_searched_and_replaced() {
+        let text = "one two\none twofold\none";
+        let area = 4..15;
+        assert_eq!(&text[area.clone()], "two\none two");
+        let found = |query, options| spans_in(area.clone(), query, options, text);
+        assert_eq!(found("one", WORDS), [(8, 11)]);
+        assert_eq!(found("two", WORDS), [(4, 7)]);
+        assert_eq!(found("^.+", REGEX), [(8, 15)]);
+        let regex = pattern("(o)(.+)", REGEX);
+        let (changed, count) = regex.replace_all(text, area.clone(), "$2$1", 100).unwrap();
+        assert_eq!((&*changed, count), ("one two\nne twoofold\none", 1));
+        let one = regex.replacement(text, &(8..15), "$2$1", 100);
+        assert_eq!(one.as_deref(), Some("ne twoo"));
+    }
+
+    #[test]
     fn an_empty_query_matches_nothing() {
-        assert!(pattern("", REGEX).matches("text").is_empty());
-        assert!(pattern("", WORDS).matches("text").is_empty());
+        assert!(spans("", REGEX, "text").is_empty());
+        assert!(spans("", WORDS, "text").is_empty());
     }
 
     #[test]
     fn matches_are_limited() {
         let text = "a".repeat(MAX_MATCHES + 10);
-        assert_eq!(pattern("a", REGEX).matches(&text).len(), MAX_MATCHES);
+        assert_eq!(spans("a", REGEX, &text).len(), MAX_MATCHES);
     }
 
     #[test]
@@ -308,7 +367,7 @@ mod tests {
     #[test]
     fn a_huge_expression_is_refused() {
         let error = Pattern::new(r"(\w{500}){500}", REGEX).unwrap_err();
-        assert!(error.starts_with("Invalid regular expression: "), "{error}");
+        assert_eq!(error, "Invalid regular expression: it is too large");
     }
 
     #[test]
@@ -348,32 +407,26 @@ mod tests {
     #[test]
     fn replace_all_counts_and_expands() {
         let regex = pattern(r"(\d+)", REGEX);
-        let (text, count) = regex.replace_all("a1 b22 c", "<$1>", 100).unwrap();
+        let (text, count) = regex.replaced("a1 b22 c", "<$1>", 100).unwrap();
         assert_eq!((text.as_str(), count), ("a<1> b<22> c", 2));
         let words = pattern("a", WORDS);
-        let (text, count) = words.replace_all("a ab a", "$&", 100).unwrap();
+        let (text, count) = words.replaced("a ab a", "$&", 100).unwrap();
         assert_eq!((text.as_str(), count), ("$& ab $&", 2));
     }
 
     #[test]
     fn replace_all_without_matches_keeps_the_text() {
         let regex = pattern("x*", REGEX);
-        assert_eq!(
-            regex.replace_all("abc", "-", 0),
-            Some(("abc".to_owned(), 0))
-        );
+        assert_eq!(regex.replaced("abc", "-", 0), Some(("abc".to_owned(), 0)));
     }
 
     #[test]
     fn whole_words_may_start_or_end_with_a_symbol() {
         let text = "C++ C++x xC++ (C++)";
         assert_eq!(spans("C++", WORDS, text), [(0, 3), (15, 18)]);
-        let (changed, count) = pattern("C++", WORDS)
-            .replace_all(text, "Rust", 100)
-            .unwrap();
+        let (changed, count) = pattern("C++", WORDS).replaced(text, "Rust", 100).unwrap();
         assert_eq!((changed.as_str(), count), ("Rust C++x xC++ (Rust)", 2));
-        let found = pattern("C++", WORDS).matches(text);
-        let one = pattern("C++", WORDS).replacement(text, &found[1], "Rust", 100);
+        let one = pattern("C++", WORDS).replacement(text, &(15..18), "Rust", 100);
         assert_eq!(one.as_deref(), Some("Rust"));
     }
 
@@ -390,14 +443,14 @@ mod tests {
     fn replace_all_refuses_a_result_over_the_limit() {
         let words = pattern("a", WORDS);
         // "a a" becomes "bbb bbb": 7 bytes.
-        assert_eq!(words.replace_all("a a", "bbb", 7).map(|r| r.1), Some(2));
-        assert_eq!(words.replace_all("a a", "bbb", 6), None);
+        assert_eq!(words.replaced("a a", "bbb", 7).map(|r| r.1), Some(2));
+        assert_eq!(words.replaced("a a", "bbb", 6), None);
         let regex = pattern("(a)", REGEX);
-        assert!(regex.replace_all("aa", "$1$1$1", 6).is_some());
-        assert_eq!(regex.replace_all("aa", "$1$1$1", 5), None);
+        assert!(regex.replaced("aa", "$1$1$1", 6).is_some());
+        assert_eq!(regex.replaced("aa", "$1$1$1", 5), None);
         // A text over the limit may shrink but not grow.
-        assert!(words.replace_all("a a", "", 1).is_some());
-        assert_eq!(words.replace_all("a a", "bb", 1), None);
+        assert!(words.replaced("a a", "", 1).is_some());
+        assert_eq!(words.replaced("a a", "bb", 1), None);
     }
 
     #[test]
@@ -406,19 +459,21 @@ mod tests {
         let text = "x".repeat(1000);
         let template = "${1}".repeat(1000);
         // A million bytes would be built; the budget is 2,000.
-        assert_eq!(regex.replace_all(&text, &template, 2000), None);
+        assert_eq!(regex.replaced(&text, &template, 2000), None);
         assert_eq!(regex.replacement(&text, &(0..1000), &template, 2000), None);
         // Two copies fit exactly.
-        let (changed, count) = regex.replace_all(&text, "$1$1", 2000).unwrap();
+        let (changed, count) = regex.replaced(&text, "$1$1", 2000).unwrap();
         assert_eq!((changed.len(), count), (2000, 1));
         let one = regex.replacement(&text, &(0..1000), "${1}${1}", 2000);
         assert_eq!(one.map(|text| text.len()), Some(2000));
-        assert_eq!(regex.replace_all(&text, "$1$1$1", 2000), None);
+        assert_eq!(regex.replaced(&text, "$1$1$1", 2000), None);
     }
 
     #[test]
     fn expansion_follows_the_template_syntax_of_the_regex_crate() {
-        let regex = pattern(r"(?<key>\w+)=(\w+)", REGEX);
+        let source = r"(?<key>\w+)=(\w+)";
+        let regex = pattern(source, REGEX);
+        let known = regex::Regex::new(source).unwrap();
         let text = "ab=cd";
         let found = 0..5;
         for template in [
@@ -432,11 +487,8 @@ mod tests {
             "$2$2",
         ] {
             let mut expected = String::new();
-            regex
-                .regex
-                .captures(text)
-                .unwrap()
-                .expand(template, &mut expected);
+            let captures = known.captures(text).unwrap();
+            captures.expand(template, &mut expected);
             assert_eq!(
                 regex.replacement(text, &found, template, 100).as_deref(),
                 Some(expected.as_str()),
@@ -449,9 +501,9 @@ mod tests {
     fn replace_all_counts_the_text_it_makes_not_a_projection() {
         let regex = pattern("a|b+", REGEX);
         // The first match grows the text; the second shrinks it again.
-        let (changed, count) = regex.replace_all("abbbbb", "XX", 6).unwrap();
+        let (changed, count) = regex.replaced("abbbbb", "XX", 6).unwrap();
         assert_eq!((changed.as_str(), count), ("XXXX", 2));
-        assert_eq!(regex.replace_all("abbbbb", "XXXX", 6), None);
+        assert_eq!(regex.replaced("abbbbb", "XXXX", 6), None);
     }
 
     fn lengths(lines: &'static [usize]) -> impl Fn(usize) -> usize {

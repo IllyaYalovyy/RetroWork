@@ -219,6 +219,8 @@ pub struct Workbench {
     offered: Option<(EntityId, Range<usize>)>,
     /// What the user looked for last in a text.
     last_search: Option<find::Search>,
+    /// The searches that the bars can bring back, the newest one last.
+    past_searches: Vec<find::Search>,
     /// How the selection grew that an editor has now.
     growth: growth::Growth,
     /// The tab rows of the docks and the documents, by name.
@@ -470,6 +472,7 @@ impl Workbench {
             focused_text: None,
             offered: None,
             last_search: None,
+            past_searches: Vec::new(),
             growth: growth::Growth::default(),
             tab_strips: HashMap::new(),
             passing: None,

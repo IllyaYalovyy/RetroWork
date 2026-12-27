@@ -1195,15 +1195,18 @@ restored position moves by the width of the title bar at every start.
   typed expression cannot use much memory, and it never backtracks, so a typed
   expression cannot hang the window. No other search or regular-expression
   library was added.
-- **`regex-automata` 0.4.18, for measuring.** The regex crate's `expand` builds
-  a whole replacement before its size can be known, so one match with a large
-  capture referenced a thousand times could allocate gigabytes. The bar builds
-  the expansion with `regex_automata::util::interpolate`, the routine the regex
-  crate itself uses for the same template syntax, and does not copy a capture
-  that would pass the size limit. It is already in `Cargo.lock` as the regex
-  crate's engine and becomes a direct dependency of `retrowork-platform`
-  without new code or features; it is not a second regular-expression library.
-  Writing a template parser here would duplicate its rules.
+- **`regex-automata` 0.4.18, for a part of a text and for measuring.** It is
+  the engine of the regex crate, already in `Cargo.lock` with the same
+  features, so it adds no code and is no second regular-expression library.
+  The bar uses it directly for two things that the regex crate does not offer.
+  It searches a range of a text and still sees what stands around the range,
+  so `^`, `$` and whole words mean the same in the selected lines as in all of
+  the text. And the regex crate's `expand` builds a whole replacement before
+  its size can be known, so one match with a large capture referenced a
+  thousand times could allocate gigabytes; the bar builds the expansion with
+  `regex_automata::util::interpolate`, the routine the regex crate itself uses
+  for the same template syntax, and does not copy a capture that would pass
+  the size limit. Writing a template parser here would duplicate its rules.
 
 - **Own bar, not the component's panel.** The panel offers case only, so the
   workbench draws a bar with plain GPUI elements and component buttons and

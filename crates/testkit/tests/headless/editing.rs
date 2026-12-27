@@ -962,6 +962,59 @@ fn the_last_search_goes_on_without_the_bar_and_in_other_files(cx: &mut TestAppCo
     ui.press("ctrl-f").unwrap();
     ui.expect_text("doc.find.query", "red").unwrap();
     ui.expect_selected("doc.find.word", true).unwrap();
+    ui.type_text("green").unwrap();
+    ui.expect_text("doc.find.count", "1/2").unwrap();
+    ui.press("up").unwrap();
+    ui.expect_text("doc.find.query", "red").unwrap();
+    ui.expect_text("doc.find.count", "1/1").unwrap();
+    ui.press("down").unwrap();
+    ui.expect_text("doc.find.query", "green").unwrap();
+}
+
+/// Replace begins with the lines that are selected, and the bar goes on with all of the
+/// text when they are left.
+#[gpui::test]
+fn the_selected_lines_are_searched_and_replaced_alone(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("notes.txt");
+    fs::write(&path, "red\nred green\nblue red\nred\n").unwrap();
+    let mut driver = Headless::launch(cx, platform_with_source(&path));
+    let mut ui = Ui::new(&mut driver);
+    ui.click("doc.source").unwrap();
+    ui.press("ctrl-home").unwrap();
+    ui.press("down").unwrap();
+    ui.press_repeatedly("shift-down", 2).unwrap();
+    ui.press("ctrl-h").unwrap();
+    ui.expect_selected("doc.find.selection", true).unwrap();
+    ui.type_text("^red").unwrap();
+    ui.expect_text("doc.find.count", "No matches").unwrap();
+    ui.click("doc.find.regex").unwrap();
+    ui.expect_text("doc.find.count", "1/1").unwrap();
+    ui.click("doc.find.regex").unwrap();
+    ui.click("doc.find.query").unwrap();
+    ui.press("ctrl-a").unwrap();
+    ui.type_text("red").unwrap();
+    ui.expect_text("doc.find.count", "1/2").unwrap();
+    ui.press("tab").unwrap();
+    ui.type_text("x").unwrap();
+    ui.press("enter").unwrap();
+    ui.expect_text("doc.find.count", "1/1").unwrap();
+    ui.press_repeatedly("tab", 2).unwrap();
+    ui.press("enter").unwrap();
+    ui.expect_text("doc.find.message", "Replaced 1 match")
+        .unwrap();
+    ui.expect_text("doc.find.count", "No matches").unwrap();
+    ui.click("doc.find.selection").unwrap();
+    ui.expect_selected("doc.find.selection", false).unwrap();
+    ui.expect_text_contains("doc.find.count", "/2").unwrap();
+    ui.press("escape").unwrap();
+    ui.press("ctrl-s").unwrap();
+    ui.expect_text("doc.save-state", "Saved").unwrap();
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "red\nx green\nblue x\nred\n"
+    );
 }
 
 #[gpui::test]

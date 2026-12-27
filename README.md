@@ -1624,23 +1624,28 @@ Ordinary Save and Reload require read access to verify a saved file.
 Some system save dialogs, including GTK's, also ask about replacing.
 
 **Edit → Find** (**Ctrl+F**) and **Edit → Replace** (**Ctrl+H**) show a bar
-above the active source: a search field, toggles for case, whole word and
-regular expression (`Aa`, `W`, `.*`), previous and next buttons (Enter and
-Shift+Enter in the field do the same), and the number of matches with the
+above the active source: a search field, toggles for case, whole word, regular
+expression and searching in the selection, previous and next buttons (Enter
+and Shift+Enter in the field do the same), and the number of matches with the
 current one, such as `2/7`. The matches are highlighted in the text and marked
 along the scroll bar. The search field starts with the text that is selected
-in a line, or else with what you searched last, also in another file. **F3**
-and **Shift+F3** go to the next and the previous match while the bar is closed
-too. Replace adds a replacement field with Replace, which replaces the current
-match and moves on, and Replace All, which is one undo step; a regular
-expression's replacement may use `$1`. Escape or the close button hides the
-bar and returns the keyboard to the editor. Replace is offered only for
-editable sources; a read-only file can be searched. **Go → Go to Line**
-(**Ctrl+G**) takes `line` or `line:column`, counted from 1, and refuses values
-outside the document with a message in the bar. Limits: a search covers the
-active document only, and Replace and Replace All refuse a result larger than
-4 MiB; see [docs/status.md](docs/status.md). In a log, **Ctrl+F** still moves
-to the filter field.
+in a line, or else with what you searched last, also in another file. **Up**
+and **Down** in the field bring back earlier searches, and **F3** and
+**Shift+F3** go to the next and the previous match while the bar is closed
+too. Replace adds a replacement field, which **Tab** leads to, with Replace,
+which replaces the current match and moves on, and Replace All, which is one
+undo step. In a regular expression `^` and `$` stand for the start and the end
+of a line, and its replacement may use `$1`. When several lines are selected,
+Replace starts with these lines only, which are tinted then; **In Selection**
+in the bar turns that on and off. Escape or the close button hides the bar and
+returns the keyboard to the editor. The text stays where it is while the bar
+opens and closes. Replace is offered only for editable sources; a read-only
+file can be searched. **Go → Go to Line** (**Ctrl+G**) takes `line` or
+`line:column`, counted from 1, and refuses values outside the document with a
+message in the bar. Limits: a search covers the active document only, and
+Replace and Replace All refuse a result larger than 4 MiB; see
+[docs/status.md](docs/status.md). In a log, **Ctrl+F** still moves to the
+filter field.
 
 The Edit menu has Undo, Redo, Cut, Copy, Paste and Select All, and in
 **Edit > Lines** commands, with the shortcuts of NetBeans, that act on the cursor
