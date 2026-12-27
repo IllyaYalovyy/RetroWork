@@ -127,11 +127,11 @@ fn open_test_workbench(
 }
 
 /// Scroll position of one row of tabs, and the tab last scrolled into view with
-/// its position.
+/// its position and the width that the row had.
 #[derive(Default)]
 struct TabStrip {
     scroll: ScrollHandle,
-    shown: Option<(usize, String)>,
+    shown: Option<(usize, String, Pixels)>,
 }
 
 /// An input field keeps its draft until the provider changes the revision.

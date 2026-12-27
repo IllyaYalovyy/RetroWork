@@ -139,12 +139,13 @@ impl Workbench {
     /// The row of tabs named `key`. Tabs keep their width; what does not fit
     /// scrolls sideways with the mouse wheel. `selected` is the position and
     /// element id of the selected tab, which is scrolled into view when one of
-    /// them changes, so that a restored, moved or keyboard-selected tab can be
-    /// seen.
+    /// them or the width of the row changes, so that a restored, moved or
+    /// keyboard-selected tab can be seen, also after the editor was split.
     fn tab_strip(&mut self, key: &str, selected: Option<(usize, &str)>) -> Stateful<Div> {
         let strip = self.tab_strips.entry(key.to_owned()).or_default();
-        let selected = selected.map(|(position, id)| (position, id.to_owned()));
-        if let Some((position, _)) = selected
+        let width = strip.scroll.bounds().size.width;
+        let selected = selected.map(|(position, id)| (position, id.to_owned(), width));
+        if let Some((position, ..)) = selected
             && strip.shown != selected
         {
             strip.scroll.scroll_to_item(position);
