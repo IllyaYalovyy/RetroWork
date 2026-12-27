@@ -670,7 +670,9 @@ impl Settings {
         }
         file.save(changed.into())
             .map_err(|error| describe(&error))?;
-        self.reload(shell);
+        // The user knows of this change. Only one of the file itself is reported.
+        self.rewatch(shell);
+        self.load(SettingSource::User, shell, false);
         Ok(())
     }
 

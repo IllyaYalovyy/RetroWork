@@ -77,7 +77,6 @@ fn settings_precedence_and_live_reload(ui: &mut Ui<'_>) -> Outcome {
     ui.type_text("5")?;
     ui.press("enter")?;
     ui.expect_absent(&refused)?;
-    ui.expect_output_contains("Settings applied from ")?;
     let written = ui.read_file(crate::e2e::USER_SETTINGS)?;
     if !written.ends_with("\n[file-finder]\nresult-limit = 5\n") {
         return Err(format!("the user's settings file is {written:?}"));
