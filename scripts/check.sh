@@ -207,7 +207,8 @@ step "Lints (Clippy, warnings are errors)"
 cargo clippy --workspace --all-targets --locked -- -D warnings
 
 step "API documentation (rustdoc, warnings are errors)"
-RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked --quiet
+RUSTDOC="$PWD/scripts/rustdoc-check.sh" RUSTDOCFLAGS="-D warnings" \
+    cargo doc --workspace --no-deps --locked --quiet
 
 step "Unit, integration and source-rule tests (the headless GPUI suite runs after coverage)"
 if [[ "$mode" = fast ]]; then

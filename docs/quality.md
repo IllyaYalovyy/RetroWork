@@ -12,7 +12,7 @@ its step with an installation hint.
 | Build prerequisites | `scripts/prereqs.sh build` | a compiler, Ninja, `pkg-config` module, rustfmt or Clippy is missing |
 | Formatting | `cargo fmt --all -- --check` | any file is not formatted |
 | Lints | `cargo clippy --workspace --all-targets -- -D warnings` | any warning |
-| API documentation | `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` | broken intra-doc links or other rustdoc warnings |
+| API documentation | `cargo doc --workspace --no-deps` with `scripts/rustdoc-check.sh` as rustdoc, which writes no pages | broken intra-doc links or other rustdoc warnings |
 | Tests | `cargo test --workspace` | any unit, contract, process-plugin, headless GPUI or source-rule test fails |
 | UI prerequisites | `scripts/check.sh`, `scripts/prereqs.sh ui` | Xvfb is missing or does not start, or no Vulkan driver |
 | Native E2E | Four parallel `retrowork-e2e --shard INDEX/4` workers on separate Xvfb displays, then `retrowork-e2e --only installed-application` when the install script, application crate or Cargo manifests changed | a worker or scenario fails |
