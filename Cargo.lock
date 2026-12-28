@@ -7610,6 +7610,7 @@ dependencies = [
  "retrowork-comments-view",
  "retrowork-editor",
  "retrowork-file-finder",
+ "retrowork-host",
  "retrowork-language-server",
  "retrowork-line-tests",
  "retrowork-local-history",
@@ -7812,7 +7813,6 @@ dependencies = [
  "toml 0.8.23",
  "toml_edit 0.25.19+spec-1.1.0",
  "tracing",
- "winapi-util",
 ]
 
 [[package]]

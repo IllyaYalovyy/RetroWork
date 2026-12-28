@@ -11,6 +11,8 @@
 //! The view model of the view is native. The module of the terminal view draws
 //! it.
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods, clippy::disallowed_types))]
+
 mod device;
 mod keys;
 mod links;

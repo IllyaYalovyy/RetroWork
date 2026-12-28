@@ -40,6 +40,8 @@
 //! results arrive through the platform inbox. Files open through the Editor
 //! module, which this module depends on.
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods, clippy::disallowed_types))]
+
 mod actions;
 pub mod config;
 mod configuration_view;

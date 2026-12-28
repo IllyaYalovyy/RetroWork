@@ -45,6 +45,8 @@
 //! requests, for an earlier process of a restarted server, or after the
 //! document changed are never applied to the current text.
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods, clippy::disallowed_types))]
+
 mod answers;
 mod assist;
 mod baseline;

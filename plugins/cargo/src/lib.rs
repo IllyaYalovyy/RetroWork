@@ -15,6 +15,8 @@
 //!   that every action uses; they are checked against the project's
 //!   metadata before anything runs.
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods, clippy::disallowed_types))]
+
 mod coverage;
 mod covering;
 mod creation;

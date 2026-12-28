@@ -876,7 +876,7 @@ impl Search<'_> {
         }
         // Open documents are searched as they are, also when their file is gone.
         for (path, text) in self.texts {
-            let path: &Path = &path;
+            let path: &Path = path;
             let is_wanted = path.starts_with(root)
                 && !inside.iter().any(|other| path.starts_with(other))
                 && is_included(path)

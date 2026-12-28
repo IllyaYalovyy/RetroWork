@@ -43,6 +43,8 @@
 //! [`Platform::view_event`] and [`Platform::pump`], and draws what
 //! [`Platform::contributions`] and [`Platform::shell`] describe.
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods, clippy::disallowed_types))]
+
 pub mod activation;
 mod alarm;
 pub use alarm::Alarm;
@@ -186,7 +188,12 @@ pub fn works(works: &mut Works) {
         .before_all(workspace_edit::recover);
 }
 
-/// The files and programs of this computer, for code that is not handed a place.
+/// The files and programs of this computer, for tests and for what runs before there is a
+/// window.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "what runs before there is a window needs a place too"
+)]
 pub fn here() -> Place {
     Place::this_computer(Works::default())
 }

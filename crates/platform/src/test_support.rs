@@ -1,5 +1,7 @@
 //! Helpers for the tests of modules.
 
+#![expect(clippy::disallowed_types, reason = "tests are on this computer")]
+
 use std::{
     io::Write as _,
     path::Path,

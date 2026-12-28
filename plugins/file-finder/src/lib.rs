@@ -28,6 +28,8 @@
 //! **Find in Projects** (Ctrl+Shift+F) and **Replace in Projects** (Ctrl+Shift+H)
 //! look for a text in the files; see [`project_search`].
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods, clippy::disallowed_types))]
+
 mod catalog;
 mod finder;
 pub mod project_search;

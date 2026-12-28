@@ -4,11 +4,18 @@
 //! packages and state live, and how the command line is read. `main.rs` adds
 //! the window.
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods, clippy::disallowed_types))]
+
 mod about;
 mod arrivals;
 mod custom_view;
 mod gutter_sample;
 mod language_sample;
+#[expect(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "it writes from the first moment of the process to its last"
+)]
 pub mod own_log;
 
 use std::{
@@ -223,6 +230,7 @@ impl Options {
 
     /// Looks for the installer-owned samples beside the executable's prefix.
     /// An explicit package directory always takes precedence.
+    #[expect(clippy::disallowed_methods, reason = "there is no window yet")]
     pub fn find_installed_samples(&mut self, executable: &Path) {
         if self.samples
             && self.packages.is_none()
@@ -240,6 +248,7 @@ impl Options {
 
 /// Builds the platform of the demo: bundled modules, then packages from
 /// disk, then the user settings file and persisted state.
+#[expect(clippy::disallowed_methods, reason = "there is no window yet")]
 pub fn build_platform(options: &Options) -> Platform {
     let mut builder = Platform::builder()
         .module(retrowork_workbench::views::WorkbenchModule)

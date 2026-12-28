@@ -17,6 +17,8 @@
 //! **Go to Test or Tested Code** (Ctrl+Shift+T) switches between the code at the
 //! caret and a test in the same source that mentions it.
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods, clippy::disallowed_types))]
+
 mod debugger;
 mod macro_expansion;
 mod module_files;

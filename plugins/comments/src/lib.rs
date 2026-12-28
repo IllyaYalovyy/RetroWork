@@ -35,6 +35,8 @@
 //! The view model of the pane is native. The module of the comments view draws
 //! it.
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods, clippy::disallowed_types))]
+
 mod anchor;
 mod ask;
 mod code;

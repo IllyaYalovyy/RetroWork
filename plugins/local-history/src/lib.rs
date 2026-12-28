@@ -11,6 +11,8 @@
 //! **Newer Version** go from one text to the next, and **Restore This Version** gives
 //! the file all of the text again.
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods, clippy::disallowed_types))]
+
 mod keep;
 mod store;
 mod versions;

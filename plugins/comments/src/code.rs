@@ -222,7 +222,7 @@ impl Listing {
         let walk = Walk::new(files, &folder).without_dots().only(|found| {
             let is_other = || {
                 NOT_OWN.iter().any(|name| found.name() == *name)
-                    || skipped.iter().any(|path| *path == found.path)
+                    || skipped.contains(&found.path)
                     || files.exists(&found.path.join(".git"))
             };
             !found.is_folder() || !is_other()

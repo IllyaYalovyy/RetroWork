@@ -6,6 +6,8 @@
 //! writes a summary of the records currently shown in the active log to the
 //! Output view.
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods, clippy::disallowed_types))]
+
 use std::{collections::BTreeMap, rc::Rc};
 
 use retrowork_logs::{FilteredRecords, LogWorkspace, record::Level};

@@ -1,5 +1,7 @@
 //! Ninja project support through the shared project and task contracts.
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods, clippy::disallowed_types))]
+
 use retrowork_host::{
     files::Files,
     task::{Captured, OutputLine, ProcessSpec, TaskOutcome},

@@ -110,6 +110,12 @@ the window only sees messages.
   ends the work. `Host::start_aside` calls back where the news arrive, for news that
   take long to be worked in.
 
+Clippy refuses all other ways to files and programs (`clippy.toml`). Each crate says at its
+root that it keeps to that, and a source rule finds a crate that forgets to. What runs
+before there is a window, such as finding out whether another one is open, is an exception
+that gives its reason in the code. So are the libraries that read a disk themselves, such
+as Git's: they run in works, beside the files.
+
 Debug builds send the messages of works in this program through their encoding as
 well, and refuse a work that its module does not name. A work that panics, or whose
 connection breaks, ends with an answer that says so: `Work::lost` makes it from the

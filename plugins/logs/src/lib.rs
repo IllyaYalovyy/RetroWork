@@ -9,6 +9,8 @@
 //!
 //! Everything here is toolkit-independent; the workbench draws the models.
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods, clippy::disallowed_types))]
+
 pub mod query;
 pub mod record;
 

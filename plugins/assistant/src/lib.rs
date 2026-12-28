@@ -10,6 +10,8 @@
 //! run on the user's machine. They change nothing and run nothing. They see the
 //! question, and the files of a folder if the topic names one.
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods, clippy::disallowed_types))]
+
 mod claude;
 mod codex;
 mod files;

@@ -4,6 +4,8 @@
 //! It is apart from the module that runs the terminals, which does not depend
 //! on a user interface.
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods, clippy::disallowed_types))]
+
 mod colors;
 mod grid;
 mod pointer;

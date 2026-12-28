@@ -9,6 +9,8 @@
 //!
 //! A test that fails can be right, because the function has a mistake.
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods, clippy::disallowed_types))]
+
 mod ask;
 mod home;
 mod test_code;

@@ -4,6 +4,8 @@
 //! It is apart from the module that keeps the comments, which does not depend
 //! on a user interface.
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods, clippy::disallowed_types))]
+
 use std::{cell::RefCell, collections::HashMap, rc::Rc, sync::Arc};
 
 use gpui::{

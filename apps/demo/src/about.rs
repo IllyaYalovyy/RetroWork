@@ -1,14 +1,19 @@
 //! What the application says about itself: its version and build, for the command
 //! line and the workbench, and its log.
 
-use std::{cell::RefCell, fs, path::PathBuf, rc::Rc};
+use std::{cell::RefCell, path::PathBuf, rc::Rc};
 
+use retrowork_host::{
+    place::Place,
+    work::{Lost, Question, Works},
+};
 use retrowork_platform::{
-    ActivationContext, ActivationError, CommandContext, CommandError, CommandId, FocusTarget,
-    MenuId, Module, ModuleManifest, Shell, TextLine, TextLog, TextModel, Tone, ViewContent, ViewId,
-    ViewLocation, ViewProvider, core::MENU_HELP,
+    ActivationContext, ActivationError, CommandContext, CommandId, FocusTarget, MenuId, Module,
+    ModuleManifest, Shell, TextLine, TextLog, TextModel, Tone, ViewContent, ViewId, ViewLocation,
+    ViewProvider, core::MENU_HELP,
 };
 use semver::Version;
+use serde::{Deserialize, Serialize};
 
 use crate::own_log::LOG;
 
@@ -36,6 +41,10 @@ pub(crate) struct AboutModule(pub(crate) Option<PathBuf>);
 impl Module for AboutModule {
     fn manifest(&self) -> ModuleManifest {
         ModuleManifest::bundled(ID, "About RetroWork", Version::new(0, 1, 0))
+    }
+
+    fn works(&self, works: &mut Works) {
+        works.add::<ReadOwnLog>();
     }
 
     fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
@@ -81,7 +90,10 @@ impl Module for AboutModule {
         )?;
         cx.view_on_demand(&view)?;
         let command = CommandId::literal(OWN_LOG);
-        cx.command(command.clone(), "Show Log", move |cx| log.show(cx))?;
+        cx.command(command.clone(), "Show Log", move |cx| {
+            log.show(cx);
+            Ok(())
+        })?;
         cx.command_keywords(&command, &["error", "crash", "slow"])?;
         cx.menu_item(
             MenuId::literal(MENU_HELP),
@@ -94,6 +106,24 @@ impl Module for AboutModule {
     }
 }
 
+/// Reads the log that the application keeps about itself.
+#[derive(Serialize, Deserialize)]
+struct ReadOwnLog(PathBuf);
+
+impl Question for ReadOwnLog {
+    const NAME: &'static str = "read the log of the application";
+    type Answer = Result<String, String>;
+
+    fn answer(self, place: &Place) -> Self::Answer {
+        let text = (place.files().read(&self.0)).map_err(|error| error.to_string())?;
+        Ok(String::from_utf8_lossy(&text).into_owned())
+    }
+
+    fn lost(lost: Lost) -> Self::Answer {
+        Err(lost.into())
+    }
+}
+
 /// The application's log of itself, as it was when the user asked for it. The
 /// editor is no place for it: it reads an open file again after each change, and
 /// writes a line about that into the log.
@@ -103,15 +133,19 @@ struct OwnLog {
 }
 
 impl OwnLog {
-    fn show(&self, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
-        let text = fs::read(self.folder.join(LOG))
-            .map_err(|error| CommandError::failed(format!("Cannot read the log: {error}")))?;
-        let lines = String::from_utf8_lossy(&text);
-        self.lines.replace(lines.lines().map(colored).collect());
-        let view = ViewId::literal(OWN_LOG);
-        cx.shell.show_view(view.clone());
-        cx.shell.request_focus(FocusTarget::ViewText(view));
-        Ok(())
+    fn show(self: &Rc<Self>, cx: &mut CommandContext<'_>) {
+        let log = Rc::clone(self);
+        let question = ReadOwnLog(self.folder.join(LOG));
+        let show = move |text: Result<String, String>, cx: &mut CommandContext<'_>| match text {
+            Ok(text) => {
+                log.lines.replace(text.lines().map(colored).collect());
+                let view = ViewId::literal(OWN_LOG);
+                cx.shell.show_view(view.clone());
+                cx.shell.request_focus(FocusTarget::ViewText(view));
+            }
+            Err(reason) => (cx.shell).report_failure(format!("Cannot read the log: {reason}")),
+        };
+        cx.services.own_host().ask(question, show).detach();
     }
 }
 
@@ -149,8 +183,11 @@ impl ViewProvider for AboutView {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::{fs, time::Duration};
+
     use retrowork_platform::Platform;
+
+    use super::*;
 
     #[test]
     fn the_log_is_shown_with_a_colour_for_each_level() {
@@ -162,6 +199,7 @@ mod tests {
         let about = AboutModule(Some(folder.path().into()));
         let mut platform = Platform::builder().module(about).build();
         (platform.execute(&CommandId::literal(OWN_LOG), None)).unwrap();
+        platform.settle(Duration::from_secs(20));
         let log = platform.view_content(&ViewId::literal(OWN_LOG));
         let Some(ViewContent::Text(log)) = log else {
             panic!("{log:?}");

@@ -60,6 +60,8 @@
 //! Language adapters register file extensions and editing rules with
 //! [`SourceLanguages`].
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods, clippy::disallowed_types))]
+
 mod auto_save;
 mod commands;
 mod document;

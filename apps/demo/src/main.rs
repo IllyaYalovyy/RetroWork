@@ -1,5 +1,7 @@
 //! The demo executable: opens the workbench window on the demo platform.
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods, clippy::disallowed_types))]
+
 use std::process::ExitCode;
 
 use gpui::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};

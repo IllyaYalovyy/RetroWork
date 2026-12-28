@@ -44,8 +44,11 @@ pub struct Place {
     pub path: PathBuf,
     /// Where to go in the file.
     pub point: Option<TextPoint>,
+    /// Whether it is a folder.
+    pub is_folder: bool,
 }
 
+#[expect(clippy::disallowed_methods, reason = "there is no window yet")]
 impl Place {
     /// Reads a word of the command line, such as `src/main.rs:12:5`.
     pub fn read(word: &str) -> Result<Self, String> {
@@ -56,7 +59,11 @@ impl Place {
             Some((find(name).filter(|path| path.is_file())?, point))
         });
         let (path, point) = found.ok_or_else(|| format!("there is no file or folder `{word}`"))?;
-        Ok(Self { path, point })
+        Ok(Self {
+            is_folder: path.is_dir(),
+            path,
+            point,
+        })
     }
 }
 
@@ -70,11 +77,17 @@ pub enum Start {
 
 /// The lock of the state folder and the socket for later starts, or why this
 /// window goes without them.
+#[expect(clippy::disallowed_types, reason = "a lock is held by a real file")]
 pub struct Window(io::Result<(File, UnixListener)>);
 
 /// Makes this process the one that shows the window of the state folder `state`,
 /// or gives `places` to the window that is open. It fails if that one does not
 /// answer.
+#[expect(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "there is no window yet"
+)]
 pub fn start(state: &Path, places: &[Place]) -> io::Result<Start> {
     let socket = state.join(SOCKET);
     let deadline = Instant::now() + PATIENCE;
@@ -106,6 +119,7 @@ pub fn start(state: &Path, places: &[Place]) -> io::Result<Start> {
 }
 
 /// Makes the socket of the process that has the lock.
+#[expect(clippy::disallowed_methods, reason = "there is no window yet")]
 fn listen(socket: &Path) -> io::Result<UnixListener> {
     // The process that left this one has ended.
     match fs::remove_file(socket) {
@@ -221,9 +235,14 @@ struct Arrivals {
 
 impl Arrivals {
     fn open(&self, places: Vec<Place>, cx: &mut CommandContext<'_>) {
-        for Place { path, point } in places {
+        for Place {
+            path,
+            point,
+            is_folder,
+        } in places
+        {
             match point {
-                _ if path.is_dir() => self.folders.borrow_mut().push_back(path),
+                _ if is_folder => self.folders.borrow_mut().push_back(path),
                 Some(point) => retrowork_editor::open_source(cx.shell, &path, point),
                 None => retrowork_editor::open_source_file(cx.shell, &path),
             }
@@ -269,7 +288,13 @@ mod tests {
         ] {
             let path = root.join(path).components().collect();
             let place = Place::read(&root.join(word).display().to_string());
-            assert_eq!(place, Ok(Place { path, point }), "{word}");
+            let is_folder = matches!(word, "." | "src");
+            let expected = Place {
+                path,
+                point,
+                is_folder,
+            };
+            assert_eq!(place, Ok(expected), "{word}");
         }
         for word in ["gone.rs", "gone.rs:3", "src:3"] {
             let word = root.join(word).display().to_string();

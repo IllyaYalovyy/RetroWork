@@ -33,6 +33,8 @@
 //! comment by itself, also while the pane is hidden. The model looks for reasons
 //! why such a remark is wrong before anybody gets to see it.
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods, clippy::disallowed_types))]
+
 mod caret;
 mod code;
 mod facts;

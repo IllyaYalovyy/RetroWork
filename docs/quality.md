@@ -65,6 +65,9 @@ retained 111 GiB.
 - **Self-contained comments.** No comment refers to documents, design
   records, milestones, tickets or task identifiers, and none contains TODO,
   FIXME or XXX. This is a text search over Rust, TOML and shell files.
+- **Files and programs.** Every crate root denies the two Clippy lints that refuse
+  direct use of files and programs (`clippy.toml`). `retrowork-host`, which offers the
+  way to them, the test kit and the sample of another program are left out.
 - **License.** The Apache-2.0 license file and manifest license are present.
 
 These checks catch omissions. They do not show that any comment is accurate,
@@ -75,7 +78,7 @@ reviewed by hand.
 
 The local check requires at least 90% aggregate line coverage in each scope.
 
-- All seventeen measured packages are `retrowork-platform`,
+- All eighteen measured packages are `retrowork-host`, `retrowork-platform`,
   `retrowork-editor`, `retrowork-logs`, `retrowork-log-stats`,
   `retrowork-projects`, `retrowork-assistant`, `retrowork-suggestions`,
   `retrowork-test-writer`, `retrowork-line-tests`, `retrowork-comments`,

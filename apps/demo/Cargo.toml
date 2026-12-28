@@ -24,6 +24,7 @@ retrowork-comments = { workspace = true }
 retrowork-comments-view = { workspace = true }
 retrowork-editor = { workspace = true }
 retrowork-file-finder = { workspace = true }
+retrowork-host = { workspace = true }
 retrowork-language-server = { workspace = true }
 retrowork-line-tests = { workspace = true }
 retrowork-local-history = { workspace = true }
@@ -40,6 +41,7 @@ retrowork-test-writer = { workspace = true }
 retrowork-workbench = { workspace = true }
 
 [dev-dependencies]
+retrowork-platform = { workspace = true, features = ["test-support"] }
 tempfile = { workspace = true }
 
 [lints]

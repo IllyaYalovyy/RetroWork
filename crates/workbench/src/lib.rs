@@ -12,6 +12,8 @@
 //! Bundled Rust modules do not depend on this crate: they describe content
 //! with the platform's view models.
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods, clippy::disallowed_types))]
+
 mod appearance;
 pub mod automation;
 mod keymap;

@@ -175,6 +175,10 @@ impl PlatformBuilder {
                 .share(EditJournals::in_folder(directory))
                 .share(Arc::clone(&session_files));
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "all works get their place from here"
+        )]
         let place = match self.place {
             Some(place) => place(works),
             None => Place::this_computer(works),

@@ -6,6 +6,8 @@
 //!
 //! - Comments are self-contained: they do not point to documents, design
 //!   records, milestones, tickets or task identifiers.
+//! - Every crate that runs in the window or beside its files refuses to reach files and
+//!   programs directly.
 //! - The license file is present.
 //!
 //! Whether a comment is accurate, clear or worth keeping is a review question.
@@ -111,6 +113,28 @@ fn comments_do_not_point_outside_the_code() {
         "comments must be self-contained:\n{}",
         found.join("\n")
     );
+}
+
+/// Folders of crates that may reach files and programs directly: the one that does so for
+/// all others, the tests, and a program that shares no code with the rest.
+const DIRECT: &[&str] = &[
+    "crates/host/",
+    "crates/testkit/",
+    "plugins/external-sample/",
+];
+
+#[test]
+fn crates_refuse_to_reach_files_directly() {
+    let is_root = |path: &str| {
+        (path.ends_with("/src/lib.rs") || path.ends_with("/src/main.rs"))
+            && !DIRECT.iter().any(|folder| path.starts_with(folder))
+    };
+    let rule = "deny(clippy::disallowed_methods, clippy::disallowed_types)";
+    let (with, without): (Vec<_>, Vec<_>) = (sources().into_iter())
+        .filter(|(path, _)| is_root(path))
+        .partition(|(_, text)| text.contains(rule));
+    let without: Vec<_> = without.into_iter().map(|(path, _)| path).collect();
+    assert!(with.len() > 20 && without.is_empty(), "{without:?}");
 }
 
 #[test]

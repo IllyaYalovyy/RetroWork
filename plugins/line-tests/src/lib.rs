@@ -9,6 +9,8 @@
 //! The tests of the package itself are looked at first. Those of packages that use
 //! it are many, and the user can ask for them as well.
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods, clippy::disallowed_types))]
+
 mod finder;
 mod lines;
 mod view;

@@ -164,6 +164,7 @@ pub struct ExitReport {
 
 /// Writes an [`ExitReport`] for `workbench` to `path` when the application
 /// quits normally. A crash or a killed process writes nothing.
+#[expect(clippy::disallowed_methods, reason = "the window is about to go")]
 pub fn write_exit_report_on_quit(path: PathBuf, workbench: Entity<Workbench>, cx: &mut App) {
     cx.on_app_quit(move |cx| {
         let workbench = workbench.read(cx);
@@ -211,6 +212,10 @@ pub fn reduce_motion(cx: &mut App) {
 }
 
 /// Starts serving `workbench` in `window` on a Unix socket at `socket`.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "it runs before the window is used"
+)]
 pub fn serve(
     socket: &Path,
     window: AnyWindowHandle,

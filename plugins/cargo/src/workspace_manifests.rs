@@ -185,6 +185,10 @@ fn read_manifest(
 
 /// Expands declared patterns on disk to find logical paths of symlinked manifests.
 /// Open destinations can match a pattern before the manifest is written.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Cargo needs these files on a disk as well"
+)]
 fn declared_members(
     root: &Path,
     members: &[String],
