@@ -1,10 +1,19 @@
 //! Language servers and Rust: a server that cannot start, project trees,
 //! completion and workspace edits.
 
+use retrowork_host::work::Works;
+use retrowork_language_server::{ServerRoots, share_roots};
+
 use super::*;
 
-/// Registers a language server whose program does not exist, for `.fake`
-/// files analysed with their own folder.
+const MISSING: &str = "missing-server";
+/// It analyses files with their own folder.
+const OWN_FOLDER: ServerRoots = ServerRoots {
+    folder: |_, file| file.parent().map(Path::to_path_buf),
+    workspace: None,
+};
+
+/// Registers a language server for `.fake` files whose program does not exist.
 struct MissingServer;
 
 impl Module for MissingServer {
@@ -20,6 +29,10 @@ impl Module for MissingServer {
         ))
     }
 
+    fn works(&self, works: &mut Works) {
+        share_roots(works, MISSING, OWN_FOLDER);
+    }
+
     fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
         let servers: Rc<retrowork_language_server::LanguageServers> = cx.require_service()?;
         servers.register(
@@ -28,14 +41,13 @@ impl Module for MissingServer {
                 process: None,
                 workspace_command: None,
                 reload_request: None,
-                name: "missing-server".into(),
+                name: MISSING.into(),
                 language_id: "fake".into(),
                 extensions: vec!["fake".into()],
                 program: "/nonexistent/retrowork-language-server".into(),
                 args: Vec::new(),
                 initialization_options: std::rc::Rc::new(|_, _| serde_json::Value::Null),
-                root: |file| file.parent().map(Path::to_path_buf),
-                workspace_root: None,
+                roots: OWN_FOLDER,
                 start_timeout: Duration::from_secs(5),
                 first_answer_timeout: Duration::from_secs(5),
                 install_hint: "Install it first.".into(),

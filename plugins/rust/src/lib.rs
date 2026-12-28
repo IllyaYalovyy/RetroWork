@@ -37,16 +37,24 @@ use std::{
     time::Duration,
 };
 
+use modules::ReadModules;
 use policy::Policy;
 use retrowork_cargo::{CargoSettings, Toolchain, locate_workspace, workspace_root};
 use retrowork_editor::{ClosingPair, SourceLanguage, SourceLanguages};
-use retrowork_host::{task::ProcessSpec, work::Works};
-use retrowork_language_server::{LanguageServers, MAX_RESULTS, ResolvedWorkspace, ServerSpec};
+use retrowork_host::{
+    files::Files,
+    place::Place,
+    task::ProcessSpec,
+    work::{Cancellation, Works},
+};
+use retrowork_language_server::{
+    LanguageServers, MAX_RESULTS, ResolvedWorkspace, ServerRoots, ServerSpec, share_roots,
+};
 use retrowork_platform::{
-    ActivationContext, ActivationError, Dependency, Module, ModuleManifest, SettingDefinition, here,
+    ActivationContext, ActivationError, Dependency, Module, ModuleManifest, SettingDefinition,
 };
 use retrowork_projects::{BuildConfiguration, Language, ProjectWorkspace, share_language};
-use save_checks::SaveChecks;
+use save_checks::{CheckProject, SaveChecks};
 use semver::Version;
 use serde_json::{Value, json};
 
@@ -54,11 +62,17 @@ use serde_json::{Value, json};
 pub const MODULE_ID: &str = "retrowork.rust";
 
 const LANGUAGE: &str = "rust";
+const ANALYZER: &str = "rust-analyzer";
+const ANALYZER_ROOTS: ServerRoots = ServerRoots {
+    folder: cargo_root,
+    workspace: Some(resolve_analyzer),
+};
 const KNOWN: Language = Language {
     tested_code: tested_code::tested_code,
     test_files: modules::reader::test_files,
     rule: rule::from_example,
     test_place: test_code::test_place,
+    module_parts: module_files::parts,
 };
 const EXTENSIONS: &[&str] = &["rs"];
 const CLOSING_PAIRS: &[ClosingPair] = &[
@@ -153,13 +167,13 @@ pub fn rust_analyzer(
 
 fn server(options_at: impl Fn(&Path) -> Value + 'static) -> ServerSpec {
     ServerSpec {
-        name: "rust-analyzer".into(),
+        name: ANALYZER.into(),
         language_id: LANGUAGE.into(),
         extensions: EXTENSIONS
             .iter()
             .map(|extension| (*extension).into())
             .collect(),
-        program: "rust-analyzer".into(),
+        program: ANALYZER.into(),
         args: Vec::new(),
         process: None,
         initialization_options: Rc::new(move |root, process| {
@@ -179,13 +193,12 @@ fn server(options_at: impl Fn(&Path) -> Value + 'static) -> ServerSpec {
                     // proxy lookup, but available to the commands it runs.
                     environment
                         .entry("CARGO_HOME")
-                        .or_insert_with(|| json!(std::env::var("CARGO_HOME").ok()));
+                        .or_insert_with(|| json!(process.env.get("CARGO_HOME")));
                 }
             }
             value
         }),
-        root: cargo_root,
-        workspace_root: Some(resolve_analyzer),
+        roots: ANALYZER_ROOTS,
         workspace_command: None,
         reload_request: Some("rust-analyzer/reloadWorkspace"),
         start_timeout: Duration::from_secs(30),
@@ -213,16 +226,16 @@ fn workspace_tool_variable(key: &str) -> bool {
 }
 
 fn resolve_analyzer(
+    place: &Place,
     folder: &Path,
     command: Option<ProcessSpec>,
-    cancellation: &retrowork_host::work::Cancellation,
+    cancellation: &Cancellation,
 ) -> Result<ResolvedWorkspace, String> {
-    let place = here();
     let root = match command {
-        Some(command) => locate_workspace(&place, command, cancellation)?,
-        None => workspace_root(&place, folder, cancellation)?,
+        Some(command) => locate_workspace(place, command, cancellation)?,
+        None => workspace_root(place, folder, cancellation)?,
     };
-    let process = Toolchain::probe(&place, &root, cancellation).analyzer(&root);
+    let process = Toolchain::probe(place, &root, cancellation).analyzer(&root);
     Ok(ResolvedWorkspace {
         root,
         process: Some(process),
@@ -231,10 +244,10 @@ fn resolve_analyzer(
 
 /// The nearest folder above `file` that has a `Cargo.toml`. Looks at file
 /// metadata only.
-pub fn cargo_root(file: &Path) -> Option<PathBuf> {
+pub fn cargo_root(files: &Files, file: &Path) -> Option<PathBuf> {
     file.ancestors()
         .skip(1)
-        .find(|folder| folder.join("Cargo.toml").is_file())
+        .find(|folder| files.is_file(&folder.join("Cargo.toml")))
         .map(Path::to_path_buf)
 }
 
@@ -257,6 +270,9 @@ impl Module for RustModule {
         for extension in EXTENSIONS {
             share_language(works, extension, KNOWN);
         }
+        share_roots(works, ANALYZER, ANALYZER_ROOTS);
+        works.add::<ReadModules>().add::<CheckProject>();
+        debugger::add_to(works);
     }
 
     fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
@@ -276,9 +292,8 @@ impl Module for RustModule {
         policy::contribute(cx, &workspace)?;
         debugger::contribute(cx, &workspace)?;
         runnables::contribute(cx, &servers, &workspace)?;
-        let checks = Rc::new(SaveChecks::new(Rc::clone(&workspace), cx.inbox()));
+        let checks = Rc::new(SaveChecks::new(Rc::clone(&workspace), cx.host()));
         cx.provide(Rc::clone(&checks))?;
-        cx.manage(checks.clone());
         let projects = Rc::downgrade(&workspace);
         let prime_caches = cx.setting(
             SettingDefinition::new(
@@ -325,7 +340,7 @@ impl Module for RustModule {
                 spec
             });
             Some(launch.inspect(|spec| {
-                projects.record_tool_command(root, "rust-analyzer", &toolchain.summary(), spec);
+                projects.record_tool_command(root, ANALYZER, &toolchain.summary(), spec);
             }))
         }));
         let projects = Rc::downgrade(&workspace);
@@ -341,7 +356,7 @@ impl Module for RustModule {
         let assist = cx.require_service()?;
         workspace.register_references(cx, Rc::new(module_files::ModuleFiles(assist)))?;
         macro_expansion::contribute(cx, &servers, &workspace)?;
-        let modules = modules::contribute(cx, &workspace, &servers)?;
+        modules::contribute(cx, &workspace, &servers)?;
         test_code::contribute(cx)?;
         let projects = Rc::downgrade(&workspace);
         servers.register_project_names(cx, move || {
@@ -399,15 +414,9 @@ impl Module for RustModule {
         )?;
         let checks = Rc::downgrade(&checks);
         let analysis = Rc::clone(&servers);
-        let modules = Rc::downgrade(&modules);
         workspace.observe_refresh(
             cx,
-            Rc::new(move |root, members, cx| {
-                if let Some(modules) = modules.upgrade() {
-                    modules.files_changed();
-                }
-                analysis.refresh_workspace(root, members, cx);
-            }),
+            Rc::new(move |root, members, _| analysis.refresh_workspace(root, members)),
         )?;
         workspace.observe_configurations(
             cx,

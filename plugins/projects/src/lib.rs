@@ -81,7 +81,7 @@ pub use dep_info::{CompilerInputs, DependencyFiles};
 pub use dependencies::DependencyPackage;
 pub use files::{COMMAND_NEW_FILE, COMMAND_SELECT_OPENED};
 pub use health::ProjectIssue;
-pub use languages::{Language, ReadSource, share_language};
+pub use languages::{Language, ModuleParts, ReadSource, share_language};
 pub use references::{References, RenameAlone};
 pub use registry::ProjectRegistry;
 pub use session::MAX_RECENT_PROJECTS;
@@ -468,6 +468,8 @@ pub struct ProjectWorkspace {
     source_trees: retrowork_platform::Registry<SourceTrees>,
     languages: BTreeMap<&'static str, Language>,
     references: retrowork_platform::Registry<Rc<dyn References>>,
+    /// Finds out what the open question for a name still has to say.
+    explaining: RefCell<Option<Running>>,
     coverage_editor: RefCell<coverage::Editor>,
 }
 
@@ -518,6 +520,7 @@ impl ProjectWorkspace {
             source_trees: retrowork_platform::Registry::new(ModuleId::literal(MODULE_ID)),
             languages,
             references: retrowork_platform::Registry::new(ModuleId::literal(MODULE_ID)),
+            explaining: RefCell::default(),
             state: RefCell::new(State {
                 last_launch: None,
                 last_debug: None,

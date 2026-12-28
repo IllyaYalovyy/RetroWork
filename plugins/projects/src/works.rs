@@ -10,7 +10,7 @@ use crate::{
     configurations::{KeepLocal, ReadLocal},
     dependencies::FindManifests,
     discovery::OpenFolder,
-    files::{FindDestination, MakeFolder, Trash},
+    files::{FindDestination, FindModule, MakeFolder, Trash},
     git,
     languages::FindTest,
     launch_save::CheckLinks,
@@ -45,6 +45,7 @@ pub(crate) fn add_to(works: &mut Works) {
         .add::<CheckLinks>()
         .add::<MakeFolder>()
         .add::<FindDestination>()
+        .add::<FindModule>()
         .add::<Trash>()
         .add::<RunTool>()
         .add::<ShowDocumentation>()

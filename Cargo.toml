@@ -96,6 +96,8 @@ fastrand = "2.3"
 yamux = "0.14.1"
 # How messages to a helper program are written. Unlike JSON it holds any bytes.
 rmp-serde = "1.3.1"
+# Writes bytes in one piece, and not as a list of numbers.
+serde_bytes = "0.11"
 # Debug Adapter Protocol message types for the client direction.
 dap = { version = "=0.4.1-alpha1", features = ["client"] }
 # Language Server Protocol message types.

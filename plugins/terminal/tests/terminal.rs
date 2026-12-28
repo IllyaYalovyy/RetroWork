@@ -199,6 +199,23 @@ impl App {
             .unwrap();
     }
 
+    /// Runs a command that ends a terminal, once the user has agreed or not. Returns what
+    /// was asked.
+    fn end(&mut self, command: &'static str, is_agreed: bool) -> String {
+        self.run(command);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let asked = loop {
+            if let Some(asked) = self.platform.shell_mut().take_confirmation() {
+                break asked;
+            }
+            assert!(Instant::now() < deadline, "nothing was asked");
+            self.platform.wait(Duration::from_millis(20));
+            self.platform.pump();
+        };
+        self.platform.answer_confirmation(&asked, is_agreed);
+        asked.question().detail.clone()
+    }
+
     fn refusal(&self, command: &'static str) -> Option<String> {
         (self.platform).command_disabled_reason(&CommandId::literal(command), None)
     }
@@ -279,7 +296,7 @@ fn a_shell_runs_in_the_project_and_its_text_leads_to_files() {
         Some(DesktopRequest::Copy("xterm".into()))
     );
 
-    let link = screen.links(&screen.picture()).pop().unwrap();
+    let link = app.until("link", |_| screen.links(&screen.picture()).pop());
     assert_eq!(link.name, "notes/one.txt:2:3");
     let file = app.root.join("notes/one.txt");
     assert_eq!(link.target, Target::File(file, TextPoint::new(2, 3)));
@@ -385,21 +402,14 @@ fn a_terminal_closes_with_its_shell_and_asks_while_a_program_runs() {
     });
     // Only the line that the program is writing stays.
     app.run(COMMAND_CLEAR);
-    let picture = first.picture();
-    assert!(picture.text().lines().count() < 2 && picture.above == 0);
-    app.run(COMMAND_CLOSE);
-    let asked = app.platform.shell_mut().take_confirmation().unwrap();
-    assert!(
-        asked
-            .question()
-            .detail
-            .starts_with("sleep is still running")
-    );
-    app.platform.answer_confirmation(&asked, false);
+    app.until("an empty screen", |_| {
+        let picture = first.picture();
+        (picture.text().is_empty() && picture.above == 0).then_some(())
+    });
+    let asked = app.end(COMMAND_CLOSE, false);
+    assert!(asked.starts_with("sleep is still running"), "{asked}");
     assert_eq!(model(&app.platform).tabs.len(), 1);
-    app.run(COMMAND_CLOSE);
-    let asked = app.platform.shell_mut().take_confirmation().unwrap();
-    app.platform.answer_confirmation(&asked, true);
+    app.end(COMMAND_CLOSE, true);
     assert!(model(&app.platform).tabs.is_empty());
     assert!(!app.is_shown());
 }
@@ -510,11 +520,10 @@ fn a_program_of_the_project_runs_in_a_terminal() {
         app.root.join("notes/one.txt"),
         TextPoint { line: 2, column: 1 },
     );
-    assert_eq!(first.links(&picture)[0].target, place);
+    let link = app.until("link", |_| first.links(&picture).pop());
+    assert_eq!(link.target, place);
 
-    app.run(COMMAND_RERUN_LAST);
-    let asked = app.platform.shell_mut().take_confirmation().unwrap();
-    app.platform.answer_confirmation(&asked, true);
+    app.end(COMMAND_RERUN_LAST, true);
     let second = app.until("question", asks);
     assert_ne!(second, first);
     second.input(b"\r".into());
@@ -540,8 +549,6 @@ fn a_program_of_the_project_runs_in_a_terminal() {
     app.run(COMMAND_RUN_HERE);
     app.until("question", asks);
     assert_eq!(model(&app.platform).tabs.len(), 2);
-    app.run(COMMAND_CLOSE);
-    let asked = app.platform.shell_mut().take_confirmation().unwrap();
-    app.platform.answer_confirmation(&asked, true);
+    app.end(COMMAND_CLOSE, true);
     assert_eq!(model(&app.platform).tabs.len(), 1);
 }

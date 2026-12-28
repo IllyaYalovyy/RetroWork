@@ -117,9 +117,7 @@ impl ViewProvider for View {
                 }
                 session.inspection.row = Some(key.clone());
                 drop(active);
-                self.debugger
-                    .wait_a_moment()
-                    .map_err(CommandError::failed)?;
+                self.debugger.wait_a_moment();
                 if matches!(event, ViewEvent::TreeActivate(_)) {
                     cx.shell.request_focus(FocusTarget::DocumentEditor);
                 }

@@ -1322,6 +1322,11 @@ impl Platform {
         self.save_if_changed();
     }
 
+    /// The computer that has the project, for questions of a front end.
+    pub fn host(&self) -> crate::host::Host {
+        self.services.access(None).host()
+    }
+
     /// Runs completions posted to the inbox by background threads. Returns
     /// how many ran. Called by the front end when the inbox waker fires.
     pub fn pump(&mut self) -> usize {
@@ -1649,7 +1654,7 @@ impl Platform {
 
     /// Deletes the journals whose unsaved texts this session's file has by now.
     fn forget_covered_edits(&mut self) {
-        let host = self.services.access(None).host();
+        let host = self.host();
         for edit in &mut self.shell.finished_edits {
             if !edit.is_covered() || std::mem::replace(&mut edit.is_asked, true) {
                 continue;
@@ -1714,7 +1719,7 @@ impl Platform {
             ),
         }
         let found = Rc::clone(&self.recovery.found);
-        let host = self.services.access(None).host();
+        let host = self.host();
         let adopt = move |edits: <RecoveredEdits as Question>::Answer,
                           cx: &mut CommandContext<'_>| {
             show_notices(&edits.notices, cx.shell);
@@ -1864,7 +1869,6 @@ impl Platform {
             return;
         };
         stored.progress = Progress::Exporting(reason.clone());
-        let host = self.services.access(None).host();
         let exports = Rc::clone(&self.recovery.exports);
         let text = stored.document.text.clone();
         let asked = path.clone();
@@ -1892,7 +1896,7 @@ impl Platform {
             let created = move |result, _: &mut CommandContext<'_>| finish(path, result);
             cx.services.host().ask(question, created).detach();
         };
-        host.ask(FindNewPath(asked), create).detach();
+        self.host().ask(FindNewPath(asked), create).detach();
     }
 
     /// Applies the results of draft copies: a written copy retires its draft.

@@ -31,7 +31,14 @@ pub struct Language {
     /// Returns where the program or library with this main file declares the test
     /// with this full name.
     pub test_place: fn(&Files, &Path, &str, ReadSource<'_>) -> Option<Location>,
+    /// Returns the files and folders of the module that has the name of this file or
+    /// folder, each with the path that it gets when that one gets the second path. The
+    /// source of the module comes first. There are none if no module has the name.
+    pub module_parts: ModuleParts,
 }
+
+/// Returns pairs of an old and a new path.
+pub type ModuleParts = fn(&Files, &Path, &Path) -> Vec<(PathBuf, PathBuf)>;
 
 /// Returns the text of a source, which can be one that is not saved yet.
 pub type ReadSource<'a> = &'a dyn Fn(&Path) -> Option<String>;
@@ -60,6 +67,19 @@ pub(crate) fn language(place: &Place, file: &Path) -> Option<Language> {
     (place.shared::<Shared>())
         .find(|Shared(known, _)| extension == *known)
         .map(|Shared(_, language)| *language)
+}
+
+/// What gets another path with `path` when that gets the path `destination`, because it
+/// belongs to the module with that name in any language. Its source comes first.
+pub(crate) fn module_parts(
+    place: &Place,
+    path: &Path,
+    destination: &Path,
+) -> Vec<(PathBuf, PathBuf)> {
+    (place.shared::<Shared>())
+        .map(|Shared(_, language)| (language.module_parts)(place.files(), path, destination))
+        .find(|parts| !parts.is_empty())
+        .unwrap_or_default()
 }
 
 /// Asks where a program or library declares a test.
@@ -121,6 +141,7 @@ mod tests {
                     column: 1,
                 })
             },
+            module_parts: |_, _, _| Vec::new(),
         };
         let mut works = Works::default();
         share_language(&mut works, "txt", language);

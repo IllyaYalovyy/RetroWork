@@ -1,33 +1,29 @@
-//! Renames the file of a module together with the code that names the module.
+//! Knows the files of a module, and renames them together with the code that names it.
 
 use std::{
     path::{Path, PathBuf},
     rc::Rc,
 };
 
+use retrowork_host::files::Files;
 use retrowork_language_server::Assist;
 use retrowork_platform::{CommandContext, CommandError};
 use retrowork_projects::{References, RenameAlone};
 
-const STAY: &str = "References in code stay as they are";
-
 pub(crate) struct ModuleFiles(pub(crate) Rc<Assist>);
 
 impl References for ModuleFiles {
-    fn check(&self, path: &Path) -> Result<(), String> {
-        let source = parts(path, path).into_iter().next();
-        let (source, _) = source.ok_or_else(|| format!("{STAY}."))?;
-        (self.0.can_rename_file(&source)).map_err(|reason| format!("{STAY}: {reason}."))
+    fn check(&self, source: &Path) -> Result<(), String> {
+        self.0.can_rename_file(source)
     }
 
     fn rename(
         &self,
-        path: &Path,
-        destination: &Path,
+        parts: Vec<(PathBuf, PathBuf)>,
         alone: RenameAlone,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
-        self.0.rename_files(parts(path, destination), alone, cx)
+        self.0.rename_files(parts, alone, cx)
     }
 }
 
@@ -35,17 +31,18 @@ impl References for ModuleFiles {
 /// folder `path` gets the path `destination`: its own source, if that is not
 /// `mod.rs`, and then the folder with the sources of its child modules. There is
 /// nothing if `path` does not belong to a module.
-fn parts(path: &Path, destination: &Path) -> Vec<(PathBuf, PathBuf)> {
+pub(crate) fn parts(files: &Files, path: &Path, destination: &Path) -> Vec<(PathBuf, PathBuf)> {
     let name = |path: &Path| path.file_name().unwrap_or_default().to_owned();
     let pair = (path.to_owned(), destination.to_owned());
-    if path.is_dir() {
+    if files.is_dir(path) {
         let source = |folder: &Path| {
             let mut name = name(folder);
             name.push(".rs");
             folder.with_file_name(name)
         };
         let own = (source(path), source(destination));
-        return match (path.join("mod.rs").is_file(), own.0.is_file()) {
+        let has_source = files.is_file(&path.join("mod.rs"));
+        return match (has_source, files.is_file(&own.0)) {
             (true, _) => vec![pair],
             (false, true) => vec![own, pair],
             (false, false) => Vec::new(),
@@ -59,7 +56,7 @@ fn parts(path: &Path, destination: &Path) -> Vec<(PathBuf, PathBuf)> {
         return Vec::new();
     }
     let folder = (path.with_extension(""), destination.with_extension(""));
-    let has_folder = folder.0.is_dir() && !folder.0.join("mod.rs").is_file();
+    let has_folder = files.is_dir(&folder.0) && !files.is_file(&folder.0.join("mod.rs"));
     [Some(pair), has_folder.then_some(folder)]
         .into_iter()
         .flatten()
@@ -68,14 +65,16 @@ fn parts(path: &Path, destination: &Path) -> Vec<(PathBuf, PathBuf)> {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use std::sync::Arc;
+
+    use retrowork_host::files::Memory;
 
     use super::*;
 
     #[test]
     fn a_module_moves_with_the_folder_of_its_children() {
-        let root = tempfile::tempdir().unwrap();
-        let root = root.path();
+        let files: Files = Arc::new(Memory::new());
+        let root = Path::new("/src");
         for file in [
             "lib.rs",
             "a.rs",
@@ -86,11 +85,11 @@ mod tests {
             "d/x.rs",
         ] {
             let file = root.join(file);
-            fs::create_dir_all(file.parent().unwrap()).unwrap();
-            fs::write(file, "").unwrap();
+            files.create_dir_all(file.parent().unwrap()).unwrap();
+            files.write(&file, b"").unwrap();
         }
         let moved = |from: &str, to: &str| -> Vec<_> {
-            let parts = parts(&root.join(from), &root.join(to)).into_iter();
+            let parts = parts(&files, &root.join(from), &root.join(to)).into_iter();
             let name = |path: PathBuf| path.strip_prefix(root).unwrap().display().to_string();
             parts.map(|(from, to)| (name(from), name(to))).collect()
         };

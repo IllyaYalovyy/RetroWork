@@ -7,9 +7,10 @@
 use lsp_types::{Position, PositionEncodingKind};
 use retrowork_platform::TextPoint;
 use ropey::{LineType, Rope, RopeSlice};
+use serde::{Deserialize, Serialize};
 
 /// How a server counts columns.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Encoding {
     /// UTF-16 code units, the protocol's default.
     #[default]

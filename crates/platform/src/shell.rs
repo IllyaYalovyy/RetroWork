@@ -715,7 +715,11 @@ impl Shell {
     /// nothing can be renamed. A name that the user has changed stays. After the answer
     /// this does nothing.
     pub fn change_name_request(&mut self, request: NameRequest) {
-        self.name_change = Some(request);
+        match &mut self.path_request {
+            // The front end has not taken it yet.
+            Some(PathRequest::Name(asked)) if asked.kind == request.kind => *asked = request,
+            _ => self.name_change = Some(request),
+        }
     }
 
     /// Takes the changed question for the front end.
@@ -866,6 +870,12 @@ impl Shell {
     /// Whether a pending Save As or workspace edit holds the file.
     pub fn file_reserved(&self, path: &Path, identity: Option<FileIdentity>) -> bool {
         self.file_reservation_reason(path, identity).is_some()
+    }
+
+    /// Whether a pending operation holds the file or folder, or a folder around it.
+    pub fn path_reserved(&self, path: &Path) -> bool {
+        let is_idle = self.resource_changes.is_empty() && self.edit_lease.strong_count() == 0;
+        !is_idle && (path.ancestors()).any(|path| self.file_reserved(path, None))
     }
 
     /// Explains which pending operation holds the path or file identity.

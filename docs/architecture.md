@@ -107,7 +107,8 @@ the window only sees messages.
   project and `ServiceAccess::own_host` for the files of the user, such as the
   settings. `Host::ask` and `Host::start` return at once and call back on the
   window's thread, with the services of the module. Dropping the returned `Running`
-  ends the work.
+  ends the work. `Host::start_aside` calls back where the news arrive, for news that
+  take long to be worked in.
 
 Debug builds send the messages of works in this program through their encoding as
 well, and refuse a work that its module does not name. A work that panics, or whose
@@ -118,7 +119,9 @@ At most eight messages of a work wait for the window; the work waits with the ne
 one. Requests to a work never wait: one that takes none for 4,096 requests is ended.
 
 A place knows its programs and works. `Route::close` asks all to end and waits for that;
-`Route::kill_programs` kills the programs at once. What has to come before all works,
+`Route::kill_programs` kills the programs at once. A work that starts a program without
+`retrowork_host::task`, such as one on a terminal device, tells the place with
+`Place::start_program`. What has to come before all works,
 such as taking back an edit that a crash has interrupted, is named with
 `Works::before_all`. `programs::launch` starts what goes on without RetroWork, such as
 the terminal of the desktop.
@@ -138,6 +141,8 @@ file before they write it. One that is written all the time is told once a secon
 holds a watcher of the system only while it has files to watch, because each user has
 few of them. If there is none left, it asks again a second later.
 
+`Alarm` calls code of the window at a time that it chose, for all that is due by then.
+
 Before the window opens, the platform reads its settings, packages and state itself.
 
 Tests hand a platform other files with `PlatformBuilder::files`. `Memory` is a file
@@ -148,21 +153,28 @@ the write to a full disk, or one during which another program changes the file.
 
 ## Terminal
 
-`plugins/terminal` runs shells, and `plugins/terminal-view` draws them. A `Screen`
-is one program on a pseudoterminal of its own. The terminal library reads its
-output on a thread and keeps the grid of cells; the view takes a `Picture` of the
-visible rows when it draws. The thread posts to the platform's inbox once until
-the next picture, so a program that writes a lot causes one redraw at a time.
-It never waits for the window, which may wait for the grid, except to report
-the end of the program.
+`plugins/terminal` runs shells, and `plugins/terminal-view` draws them. The program and
+its pseudoterminal are beside the files, in the work `RunInTerminal`. It sends what the
+program writes in blocks, and who is at work there when that changes: the name of the
+program in front and the folder of the shell. The screen is in the window. A `Screen`
+keeps the grid of cells with the terminal library, which takes in the blocks on the
+thread where they arrive; the view takes a `Picture` of the visible rows when it draws.
+The window hears of new text once until the next picture, so a program that writes a lot
+causes one redraw at a time, and the program waits when the window falls behind.
+
+Closing the window of a terminal hangs up, as other terminals do, and kills what is
+still there two seconds later. Before a terminal is closed or cleared, the work is asked
+who is at work there, so that the user is asked first if a program would end.
 
 Projects finds beside the files where a shell starts, what it is and which variables it
 gets (`FindTerminalCommand`), for the terminals in the window and those of the
 desktop. The view gives every key
 to the terminal that has the keyboard before the shortcuts are looked up;
 `KeyPress::meaning` decides which ones the application keeps. Names of files are
-looked up from the folder of the shell and the eight above it, because Cargo
-names files from the root of the workspace.
+looked up from the folder of the shell and the seven above it, because Cargo
+names files from the root of the workspace. The question `FindNamedFiles` does that
+beside the files, for the output of tasks as well, and a name becomes a link when its
+answer is there. `NamedFiles` keeps the answers.
 
 A program that is to run in a terminal starts with the Build action on the
 same scope, so its problems are listed and a failure ends it there. When the
@@ -1955,15 +1967,17 @@ arrows, scrollbars and the padding of fields in the library do not grow.
 `plugins/language-server` (module `retrowork.language-server`) is the
 language-independent client. Adapter modules depend on it and register a
 `ServerSpec` with the `LanguageServers` service: name, language id, file
-extensions, program and arguments, initialization options, a root function,
-an optional workspace resolver, a start timeout and an install hint.
-`plugins/rust` supplies the nearest `Cargo.toml` as the candidate. The
-resolver runs Cargo's offline workspace lookup on a worker, one candidate
-at a time. Its results are cached while their documents are open. A
+extensions, program and arguments, initialization options, `ServerRoots`,
+a start timeout and an install hint. The roots are two functions, which run beside
+the files: one finds the candidate folder of a file, and an optional one finds the
+workspace of a candidate. A module shares them with `share_roots` in `Module::works`.
+`plugins/rust` supplies the nearest `Cargo.toml` as the candidate, and
+Cargo's offline lookup finds its workspace (`ResolveWorkspace`), one candidate
+at a time. The results are cached while their documents are open. A
 lookup is cancelled when its last document closes. Failed lookups retain
 the reason for Output and Project Health. The nearest open project owns
 a failed candidate under its root. Retry Workspace Lookup drops that
-candidate's cached error and queues it on the same worker. Reopening a file
+candidate's cached error and looks it up again. Reopening a file
 after closing the candidate's tabs also retries discovery. Workspace membership
 is resolved on open and looked up again for affected documents after a
 project refresh.
@@ -2007,28 +2021,29 @@ The status message includes the effective procedural macro policy when
 applicable.
 
 Projects shows the modules of a target below its row when the Rust plugin has
-registered a source-tree provider for Cargo. A thread of the plugin reads them:
+registered a source-tree provider for Cargo. The work `ReadModules` reads them:
 it parses the root file of the target, follows each declaration to its file by
-the rules of the compiler, and goes on from there. It uses the text of open
-editors in place of the saved files and keeps what each file declares until the
-file changes. The same thread tells which targets a file belongs to, for the
-badges on their rows and to open the target of the active file.
+the rules of the compiler, and goes on from there. It uses the unsaved text of open
+editors in place of the saved files, which it gets once for each change, and keeps what
+each file declares until the file changes. The same work tells which targets a file
+belongs to, for the badges on their rows and to open the target of the active file.
 
 A question names the targets on screen, the files whose targets are wanted, the
 features of each target and the versions of all texts. The plugin asks again
-when one of these differs from the last question: when a document changes, when
-files are added or removed, when rust-analyzer notices that another program
-changed a file, and when the build configuration changes. Only the newest
-question waits. While only the text changes, the thread waits until it has
-stayed the same for 400 ms. An answer replaces the rows of a target only if its
-modules differ, so that the tree keeps its place. A crate is limited to 10,000
+when one of these differs from the last question: when a document changes or is read
+again from the disk, when files are added or removed, when rust-analyzer notices that
+another program changed a file, and when the build configuration changes. While only
+the text changes, the plugin waits until it has stayed the same for 400 ms. An answer
+replaces the rows of a target only if its modules differ, so that the tree keeps its
+place. While an edit holds the file of a row, answers wait: when a module gets another
+name, Projects finds its row by the file that it had. A crate is limited to 10,000
 modules and a file to 8 MiB.
 
 After the editor publishes a successful save and delivers its baseline, the
 platform notifies document observers. The Rust plugin matches Rust sources
 and manifests to open Cargo workspaces and runs the selected Cargo check
-through the platform task runner. Its active task and single pending request
-are independent of explicit project actions. A newer eligible save
+in the work `CheckProject`, one for each project. Its active task and single pending
+request are independent of explicit project actions. A newer eligible save
 supersedes the running task and replaces the pending request. Only an
 unsuperseded result is published, and the pending check starts after process
 cleanup. Closing the project or changing the check mode or build
@@ -2038,10 +2053,9 @@ Save checks use the active profile, features, target and environment, and
 cover the workspace's targets, including members outside its root. The first
 check allocates a private temporary directory for Cargo's build and target
 artifacts. Later checks reuse it and omit additional build-command arguments.
-Disabling checks or closing the project releases the directory. If a check
-is still running, it retains the directory until its process group is stopped.
-The cleanup worker removes released directories independently of the UI inbox,
-including during module shutdown.
+Disabling checks or closing the project ends the work. It removes the directory once
+the process group of a check that still runs is stopped, and the window waits for that
+before it closes.
 Cargo invocations still share their package cache. The task runner limits the
 size of Cargo records. Problems reports an incomplete result when a record
 is too large or Cargo reports more than 1,000 diagnostics.
@@ -2093,9 +2107,9 @@ The Cargo provider asks rustup for the active toolchain at the workspace root
 and its reason, then queries that compiler for its version, host and targets.
 Discovery and workspace lookup use bounded subprocess captures. Configuration
 facts carry the selected toolchain and availability into project health,
-explicit actions, automatic checks and the Rust server adapter. The lookup
-worker uses the open workspace's selected Cargo for known members and resolves
-standalone launches itself. An explicit restart repeats the standalone lookup
+explicit actions, automatic checks and the Rust server adapter. The lookup of a
+server's workspace uses the open workspace's selected Cargo for known members and
+resolves standalone launches itself. An explicit restart repeats the standalone lookup
 before launching a replacement. Rustup launches use an explicit toolchain and
 executable. Managed and system toolchains put only the selected Rust
 executable names on a private PATH prefix. Each launcher execs the original
@@ -2159,7 +2173,7 @@ Health. The tree can still follow source changes using the last good
 metadata. The Rust adapter restarts the affected workspace server after
 successful changes to discovery inputs, and the new process receives the
 current open editor revisions. Open documents whose membership may have changed
-resolve their root again on the serialized lookup worker. A document that changes
+have their root looked up again. A document that changes
 roots closes on the old server and opens on its new server with its current text.
 The previous server stops once it has neither a routed document nor an open
 project. Ordinary source edits use existing editor
@@ -2178,10 +2192,12 @@ protocol payloads. A replacement process starts a fresh log.
 The protocol is not implemented here: `lsp-server` frames and serializes
 messages and `lsp-types` supplies their types. The client reads frames itself
 only to enforce a 64 MiB message limit before allocating, because
-`lsp-server` sizes its buffer from the untrusted `Content-Length`. The process
-is a platform `task::Process`: its own process group, piped standard streams,
-the last 20 lines of error output kept for messages, and the group killed
-before the leader is reaped. The error output is read on its own thread, so
+`lsp-server` sizes its buffer from the untrusted `Content-Length`. A server runs in the
+work `RunServer`, beside the files, as a `task::Process` of `retrowork-host`: its own
+process group, piped standard streams, the last 20 lines of error output kept for
+messages, and the group killed before the leader is reaped. The work puts the id of its
+own process into `initialize`, with which the server ends if nobody is left to stop it.
+The error output is read on its own thread, so
 the report of a server's end first waits, up to the stop grace period, for
 that output to end; a process that left the group and still holds it can
 therefore delay the report and its last lines are then not waited for.
@@ -2192,28 +2208,27 @@ sent and queues `didOpen`, `didChange` (full text) or `didClose`; Save As is a
 close and an open under the new URI. Each notification is sent only if the
 server asked for it in `initialize`: open and close support and change
 support are tracked separately. Versions grow by one for every message
-that was queued, also across restarts and renames. Text moves to the writer
-thread as a rope snapshot and is serialized there. The Editor installs a
+that was queued, also across restarts and renames. Text goes to the work as a rope
+snapshot, which it makes a message of the protocol. The Editor installs a
 loaded file's session when the read completes, so documents are sent before
 they are first drawn. Documents without a session (read-only files) are not
 sent.
 
-Each server has one writer thread with a queue of 64 messages, one reader
-thread, a start timer and the platform's error-output reader. A full queue
-refuses the message without waiting; the document is sent again with its
-latest text in a later turn, and the writer wakes the UI once it has caught
+The window counts the messages that a server has not read yet, and the work tells it
+each time 16 more are written. With 64 of them the window sends no more; the document is
+sent again with its latest text in a later turn, once the server has caught
 up, so stuck servers delay synchronization but never block input and changes
-coalesce instead of piling up. Requests to the client are answered with
-`MethodNotFound`. The server waits for that answer, so if it does not fit in
-the queue the connection ends and the server is marked Failed with the
+coalesce instead of piling up. Requests to the client are answered beside the server with
+`MethodNotFound`. The server waits for that answer, so if 64 of them wait to be
+written, the connection ends and the server is marked Failed with the
 request's method. If writing fails, a server that is crashing is described
 by its exit; one that only closed its input is stopped and described by the
 write error. Either way its process group is killed, which also ends output a
 descendant may hold open, so the reader reports the end exactly once.
 `window/showMessage` errors and warnings go to the Output.
 
-Lifecycle is driven from the UI thread. The adapter's root function picks
-the root for each file, and the first document for a root starts its server;
+Lifecycle is driven from the UI thread. The question `FindFolders` finds the root of
+each file that was opened, and the first document for a root starts its server;
 files with the same root share it, so nested projects get their own server
 whatever order they open in. `initialize` is the first queued message and nothing else is sent
 until it is answered; `initialized` follows. A missing program, an `initialize`
@@ -2228,8 +2243,8 @@ often, waits for the user, so nothing loops. **Tools > Restart Language Servers*
 every server and starts a new process, which receives the open documents
 again. Stopping sends `shutdown`; the reader sends `exit` only after the
 server has answered it. The process group is killed after two seconds at the
-latest, also when the server never answers; platform shutdown does the same
-without waiting.
+latest, also when the server never answers. The same happens to all servers when the
+window closes.
 
 `LanguageServers::request` first sends pending text, then a request for one
 document; at most 64 requests per server wait. Each process has a generation.
@@ -2403,9 +2418,9 @@ create, rename and delete operations with `lsp-types`. A folder that is renamed
 becomes one operation for each file in it. It checks the
 open-document revisions recorded when the request was sent and the optional
 versions returned by the server. Before sending rename or code-action
-requests, a cancellable worker fingerprints bounded, non-ignored files
-within the server's root. The shared file reader charges the aggregate
-budget for every byte consumed, including invalid text and growth probes.
+requests, the work `KeepBaseline` fingerprints bounded, non-ignored files
+within the server's root, and keeps that until the edit is carried out or given up. The
+budget is charged for every byte consumed, including invalid text and growth probes.
 The initial response discovers the closed targets. If their contents and
 identities match the snapshot, the adapter queues temporary document opens
 and the retry in order on the same server generation. The adapter closes
@@ -2864,10 +2879,11 @@ text layout, selection, navigation or clipboard handling in the workbench.
 
 ## Debugging Rust
 
-The platform DAP client uses the task runner's owned stdio process and the
-same bounded Content-Length framing as the language-server connection.
-Its writer queues typed requests and its reader publishes typed responses
-and events through the inbox. The Rust module owns adapter selection,
+The platform's work `RunAdapter` runs a debug adapter beside the files, with the
+same bounded Content-Length framing as the connection to a language server. The window
+sends typed requests with the `Client` and hears typed responses and events. An adapter
+gives a debugged program only the variables that it is told, so the work first tells
+those of its own process. The Rust module owns adapter selection,
 initialization, breakpoint synchronization and execution commands. GDB and
 CodeLLDB use the same transport and have separate launch arguments.
 
@@ -2890,8 +2906,9 @@ directory, or the selected result's configured working directory, with a
 single exact libtest filter. Documentation tests, custom harnesses and
 module-wide debugging are outside this workflow.
 
-On Linux, the Rust plugin lists live processes from procfs for the IDE's
-effective user and uses the workbench's filtered table dialog. Submitting a
+On Linux, the Rust plugin lists live processes from procfs for the effective
+user beside the files (`ListProcesses`). The workbench's filtered table dialog opens at
+once and shows them when they are there. Submitting a
 row checks its PID and start time before sending a typed attach request.
 GDB resolves the executable by PID. A target can still exit before GDB
 attaches. Permission errors preserve GDB's reason with ptrace guidance.
@@ -2909,8 +2926,9 @@ supports it; else the Breakpoints pane says what is missing. The adapter
 evaluates the expressions.
 
 On a stop the Rust plugin requests threads and the stopped thread's stack.
-The top frame opens in the existing editor when it has an existing local
-path and a line. Frame selection requests scopes, loads arguments and
+The work leaves out sources of frames that are no files there, since a program can name
+those of the computer that built it. The top frame opens in the existing editor when it
+has a source and a line. Frame selection requests scopes, loads arguments and
 locals, and reevaluates watches. Expanding a value uses its adapter
 reference to request children. The adapter supplies value text, including
 optimized-out markers. An aggregate with children can show its type
@@ -2936,7 +2954,7 @@ Stop both send a non-terminating disconnect for attached processes. The Linux
 supervisor owns the adapter and its descendants, so the external target
 remains outside its cleanup scope.
 A failed protocol write closes the session with the write error. Stop has a
-deadline even when disconnect cannot be queued. On Linux a per-launch
+deadline, after which the adapter is killed. On Linux a per-launch
 supervisor runs the adapter in a private session and adopts orphaned
 descendants of that launch. It reaps those that exit during the session and
 kills and reaps survivors after disconnect, adapter exit or forced teardown,

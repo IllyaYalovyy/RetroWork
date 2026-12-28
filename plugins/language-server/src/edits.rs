@@ -12,16 +12,15 @@ use lsp_types::{
 use retrowork_editor::MAX_SOURCE_BYTES;
 use retrowork_platform::{
     DocumentId, Shell, TextPoint,
-    document_file::{Baseline, Digest, DocumentFile, FileIdentity},
     document_session::Blank as Places,
-    here,
-    workspace_edit::{Captured, FileImage, Target, WorkspaceEdit as CheckedEdit},
+    workspace_edit::{FileImage, Target, WorkspaceEdit as CheckedEdit},
 };
 use ropey::Rope;
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::{
+    baseline::{Concerned, Looked, Moved},
     servers::{file_name, open_session, path_of},
     snippet::{Blank, Snippet},
     text::{self, Encoding, Misplaced},
@@ -29,10 +28,8 @@ use crate::{
 
 pub(crate) const OVERLAY_VERSION: i32 = 0;
 const MAX_EDITS: usize = 10_000;
-const MAX_PATHS: usize = 256;
-const MAX_WORKSPACE_ENTRIES: usize = 25_000;
-const MAX_SNAPSHOT_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_PREVIEW_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_PATHS: usize = 256;
+pub(crate) const MAX_PREVIEW_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum EditError {
@@ -100,6 +97,7 @@ pub(crate) struct FileEdit {
 pub(crate) enum Operation {
     Edit(FileEdit),
     Create(PathBuf),
+    /// Gives a file another path, or a folder until [`one_by_one`] looked into it.
     Rename(PathBuf, PathBuf),
     Delete(PathBuf),
     /// Says that a folder gets another path. Its files are renamed one by one.
@@ -131,135 +129,75 @@ pub(crate) struct KnownDocument {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Known(pub(crate) Vec<KnownDocument>);
 
-/// Disk fingerprints from before the discovery request. They guard the
-/// subsequent synchronization and keep newly occupied destinations ineligible.
-#[derive(Default)]
-pub(crate) struct DiskSnapshot {
-    root: PathBuf,
-    files: BTreeMap<PathBuf, Option<(FileIdentity, Digest)>>,
-    complete: bool,
-    directories: BTreeSet<PathBuf>,
+/// The files that no longer have their paths after `operations`.
+fn gone(operations: &[Operation]) -> BTreeSet<&Path> {
+    (operations.iter())
+        .filter_map(|operation| match operation {
+            Operation::Delete(path) | Operation::Rename(path, _) => Some(path.as_path()),
+            _ => None,
+        })
+        .collect()
 }
 
-impl DiskSnapshot {
-    /// Reads bounded fingerprints for regular, non-ignored workspace files.
-    pub(crate) fn capture(root: PathBuf, cancelled: impl Fn() -> bool) -> Self {
-        let mut remaining = MAX_SNAPSHOT_BYTES;
-        Self::capture_with_budget(root, &mut remaining, cancelled)
-    }
-
-    fn capture_with_budget(
-        root: PathBuf,
-        remaining: &mut u64,
-        cancelled: impl Fn() -> bool,
-    ) -> Self {
-        let mut snapshot = Self {
-            root,
-            complete: true,
-            ..Self::default()
-        };
-        let here = here();
-        let files = here.files();
-        let walk = ignore::WalkBuilder::new(&snapshot.root)
-            .hidden(false)
-            .require_git(false)
-            .git_global(false)
-            .filter_entry(|entry| {
-                !matches!(
-                    entry.file_name().to_str(),
-                    Some(".git" | "target" | ".retrowork")
-                )
-            })
-            .build();
-        for (index, entry) in walk.enumerate() {
-            if cancelled() || index >= MAX_WORKSPACE_ENTRIES {
-                snapshot.complete = false;
-                break;
-            }
-            let Ok(entry) = entry else {
-                snapshot.complete = false;
-                continue;
-            };
-            if entry.file_type().is_some_and(|kind| kind.is_dir()) {
-                snapshot.directories.insert(entry.into_path());
-                continue;
-            }
-            let fingerprint = entry
-                .file_type()
-                .filter(|kind| kind.is_file())
-                .and_then(|_| {
-                    DocumentFile::open_budgeted(files, entry.path(), MAX_SOURCE_BYTES, remaining)
-                        .ok()
-                })
-                .map(|file| (file.file_identity(), *file.digest()));
-            snapshot.files.insert(entry.into_path(), fingerprint);
-        }
-        snapshot
-    }
-
-    /// Loads only existing closed targets named by the discovery response.
-    pub(crate) fn overlays(
-        &self,
-        shell: &Shell,
-        operations: &[Operation],
-    ) -> Result<Vec<(PathBuf, Rope)>, EditError> {
-        let paths: BTreeSet<_> = operations
-            .iter()
-            .flat_map(Operation::paths)
-            .flatten()
-            .collect();
-        if paths.len() > MAX_PATHS {
-            return Err(EditError::TooMany);
-        }
-        let mut total = 0;
-        let mut overlays = Vec::new();
-        for path in paths {
-            if open_session(shell, path).is_some() {
-                continue;
-            }
-            if self.root.as_os_str().is_empty() || !path.starts_with(&self.root) {
-                return Err(EditError::Changed(path.display().to_string()));
-            }
-            let target = target_with_file(shell, path)?;
-            self.check(path, &target)?;
-            if let Some((_, image)) = target.closed() {
-                total += image.text().len();
-                if total > MAX_PREVIEW_BYTES {
-                    return Err(EditError::PreviewTooLarge);
-                }
-                overlays.push((path.to_owned(), Rope::from_str(image.text())));
-            }
-        }
-        Ok(overlays)
-    }
-
-    fn check(&self, path: &Path, target: &Target) -> Result<(), EditError> {
-        let matches = if let Some((file, _)) = target.closed() {
-            self.matches_file(path, file)
-        } else {
-            // The file is created together with its folder if that is missing.
-            let folder = path.ancestors().skip(1).find(|folder| folder.exists());
-            self.complete
-                && !self.files.contains_key(path)
-                && folder.is_some_and(|folder| self.directories.contains(folder))
-        };
-        if path.starts_with(&self.root) && !self.root.as_os_str().is_empty() && matches {
-            Ok(())
-        } else {
-            Err(EditError::Changed(path.display().to_string()))
-        }
-    }
-
-    fn matches_file(&self, path: &Path, file: &Baseline) -> bool {
-        let known = self.files.get(path).and_then(Option::as_ref);
-        known.is_some_and(|known| *known == (file.file_identity(), *file.digest()))
+/// The files of `operations` that have to be read: those that are closed or go away.
+pub(crate) fn concerned(shell: &Shell, operations: &[Operation]) -> Concerned {
+    let gone = gone(operations);
+    let paths = operations.iter().flat_map(Operation::paths).flatten();
+    let moves = operations.iter().filter_map(|operation| match operation {
+        Operation::Rename(from, to) => Some((from.as_path().into(), to.as_path().into())),
+        _ => None,
+    });
+    Concerned {
+        files: paths
+            .filter(|path| gone.contains(path) || open_session(shell, path).is_none())
+            .map(Into::into)
+            .collect(),
+        moves: moves.collect(),
     }
 }
 
-/// What is at `path`, with its file, so that it can be moved or removed.
-fn target_with_file(shell: &Shell, path: &Path) -> Result<Target, EditError> {
-    let captured = Captured::read(here().files(), path.to_owned(), MAX_SOURCE_BYTES);
-    Ok(Target::new(shell, captured)?)
+/// Has each file in a folder that gets another path renamed by itself, so that it can be
+/// checked, shown and put back.
+pub(crate) fn one_by_one(operations: Vec<Operation>, looked: &Looked) -> Vec<Operation> {
+    let mut each = Vec::with_capacity(operations.len());
+    for operation in operations {
+        let folder = match &operation {
+            Operation::Rename(from, _) => looked.folders.get(from.as_path()),
+            _ => None,
+        };
+        let Some(moved) = folder else {
+            each.push(operation);
+            continue;
+        };
+        each.extend(moved.iter().map(|moved| {
+            let Moved { from, to, .. } = moved.clone();
+            if moved.is_folder {
+                Operation::RenameFolder(from.into(), to.into())
+            } else {
+                Operation::Rename(from.into(), to.into())
+            }
+        }));
+    }
+    each
+}
+
+/// The texts of the closed files in `operations`, which must be as they were.
+pub(crate) fn overlays(
+    shell: &Shell,
+    looked: &Looked,
+    operations: &[Operation],
+) -> Result<Vec<(PathBuf, Rope)>, EditError> {
+    let paths = operations.iter().flat_map(Operation::paths).flatten();
+    let paths: BTreeSet<_> = paths
+        .filter(|path| open_session(shell, path).is_none())
+        .collect();
+    let mut overlays = Vec::new();
+    for path in paths {
+        if let Some((_, image)) = looked.closed(shell, path)?.closed() {
+            overlays.push((path.to_owned(), Rope::from_str(image.text())));
+        }
+    }
+    Ok(overlays)
 }
 
 /// Converts the response, keeping the server's operation order. The legacy
@@ -300,7 +238,10 @@ pub(crate) fn files(edit: WorkspaceEdit) -> Result<Vec<Operation>, EditError> {
                 changes.push(Operation::Create(path(create.uri)?));
             }
             DocumentChange::Files(ResourceOp::Rename(rename)) => {
-                changes.extend(renamed(&path(rename.old_uri)?, &path(rename.new_uri)?)?);
+                changes.push(Operation::Rename(
+                    path(rename.old_uri)?,
+                    path(rename.new_uri)?,
+                ));
             }
             DocumentChange::Files(ResourceOp::Delete(delete)) => {
                 changes.push(Operation::Delete(path(delete.uri)?));
@@ -336,46 +277,6 @@ fn expanded(edits: Vec<DocumentEdit>) -> (Vec<TextEdit>, Vec<(usize, Blank)>) {
     (edits, blanks)
 }
 
-/// Renames a file, or one by one the files in a folder, so that each can be
-/// checked, shown and put back.
-pub(crate) fn renamed(from: &Path, to: &Path) -> Result<Vec<Operation>, EditError> {
-    if !from.is_dir() {
-        return Ok(vec![Operation::Rename(from.to_owned(), to.to_owned())]);
-    }
-    if to.exists() {
-        return Err(invalid(
-            &to.display().to_string(),
-            "the folder exists already",
-        ));
-    }
-    let entries = ignore::WalkBuilder::new(from)
-        .standard_filters(false)
-        .build();
-    let mut operations = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|error| {
-            EditError::Checked(retrowork_platform::workspace_edit::EditError::at(
-                from, error,
-            ))
-        })?;
-        if operations.len() >= MAX_PATHS {
-            return Err(EditError::TooMany);
-        }
-        let is_folder = entry.file_type().is_some_and(|kind| kind.is_dir());
-        let old = entry.into_path();
-        let within = old
-            .strip_prefix(from)
-            .expect("the walk stays in the folder");
-        let new = to.join(within);
-        operations.push(if is_folder {
-            Operation::RenameFolder(old, new)
-        } else {
-            Operation::Rename(old, new)
-        });
-    }
-    Ok(operations)
-}
-
 fn path(uri: lsp_types::Uri) -> Result<PathBuf, EditError> {
     path_of(&uri).ok_or(EditError::Unsupported(
         "changes something that is not a file",
@@ -399,24 +300,19 @@ impl Planned {
     fn capture(
         shell: &Shell,
         known: &Known,
-        disk: &DiskSnapshot,
+        looked: &Looked,
         synchronized: &BTreeSet<PathBuf>,
         path: &Path,
         goes_away: bool,
     ) -> Result<Self, EditError> {
         let name = file_name(path);
-        if (disk.root.as_os_str().is_empty() || !path.starts_with(&disk.root))
-            && open_session(shell, path).is_none()
-        {
-            return Err(EditError::Changed(path.display().to_string()));
-        }
         // Only the text of an open document counts, unless its file goes away.
         let open = if goes_away {
             None
         } else {
             Target::of_open_document(shell, path, MAX_SOURCE_BYTES)?
         };
-        let target = open.map_or_else(|| target_with_file(shell, path), Ok)?;
+        let target = open.map_or_else(|| looked.target(shell, path), Ok)?;
         let (image, version) = match target.open() {
             Some((document, session, revision)) => {
                 let at = known
@@ -439,8 +335,9 @@ impl Planned {
                 if known.0.iter().any(|at| at.path == path) {
                     return Err(EditError::Changed(name));
                 }
-                disk.check(path, &target)?;
-                if target.closed().is_some() && !synchronized.contains(path) {
+                // The server must have had the text of a closed file.
+                let is_known = target.closed().is_none() || synchronized.contains(path);
+                if !is_known || !looked.is_unchanged(path) {
                     return Err(EditError::Changed(path.display().to_string()));
                 }
                 (
@@ -505,7 +402,7 @@ impl Planned {
     }
 }
 
-fn invalid(file: &str, reason: &'static str) -> EditError {
+pub(crate) fn invalid(file: &str, reason: &'static str) -> EditError {
     EditError::Invalid {
         file: file.to_owned(),
         reason,
@@ -517,7 +414,7 @@ fn invalid(file: &str, reason: &'static str) -> EditError {
 pub(crate) fn plan(
     shell: &Shell,
     known: &Known,
-    disk: &DiskSnapshot,
+    looked: &Looked,
     synchronized: &BTreeSet<PathBuf>,
     encoding: Encoding,
     operations: &[Operation],
@@ -533,12 +430,7 @@ pub(crate) fn plan(
     {
         return Err(EditError::TooMany);
     }
-    let gone: BTreeSet<_> = (operations.iter())
-        .filter_map(|operation| match operation {
-            Operation::Delete(path) | Operation::Rename(path, _) => Some(path.as_path()),
-            _ => None,
-        })
-        .collect();
+    let gone = gone(operations);
     let mut planned = BTreeMap::<PathBuf, Planned>::new();
     let mut before_bytes = 0;
     let mut at = |path: &Path| {
@@ -547,7 +439,7 @@ pub(crate) fn plan(
                 return Err(EditError::TooMany);
             }
             let goes_away = gone.contains(path);
-            let file = Planned::capture(shell, known, disk, synchronized, path, goes_away)?;
+            let file = Planned::capture(shell, known, looked, synchronized, path, goes_away)?;
             before_bytes += file.file.as_ref().map_or(0, |file| file.image.text().len());
             if before_bytes > MAX_PREVIEW_BYTES {
                 return Err(EditError::PreviewTooLarge);
@@ -601,19 +493,13 @@ pub(crate) fn plan(
             (origin != path).then(|| (origin.clone(), path.clone()))
         })
         .collect();
-    let relative = |path: &Path| {
-        path.strip_prefix(&disk.root)
-            .unwrap_or(path)
-            .display()
-            .to_string()
-    };
     let changes = planned
         .into_iter()
         .map(|(path, entry)| {
             let change = if let Some(file) = entry.file {
                 let label = match file.origin {
                     Some(origin) if origin == path => None,
-                    Some(origin) => Some(format!("Rename from {}", relative(&origin))),
+                    Some(origin) => Some(format!("Rename from {}", looked.name(&origin))),
                     None => Some("Create".into()),
                 };
                 (entry.target).change(Some(file.image), entry.blanks, label)?
@@ -621,15 +507,13 @@ pub(crate) fn plan(
                 let destination = destinations.get(&path);
                 let label = destination.map_or_else(
                     || "Delete".into(),
-                    |to| format!("Rename to {}", relative(to)),
+                    |to| format!("Rename to {}", looked.name(to)),
                 );
                 entry.target.remove(destination.cloned(), label)?
             } else {
                 entry.target.change(None, Vec::new(), None)?
             };
-            if let Some(saved) = change.removed_file()
-                && !disk.matches_file(&path, saved)
-            {
+            if change.removed_file().is_some() && !looked.is_unchanged(&path) {
                 return Err(EditError::Changed(path.display().to_string()));
             }
             Ok(change)
@@ -745,7 +629,6 @@ fn blanks(ranges: &[(usize, usize, &String, usize)], blanks: &[(usize, Blank)]) 
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::fs;
 
     #[test]
     fn a_file_takes_a_limited_number_of_changes() {
@@ -797,26 +680,5 @@ mod tests {
             after.blanks.concat(),
             [todo("b => "), todo("c => "), end..end]
         );
-    }
-
-    #[test]
-    fn rejected_reads_count_against_the_workspace_budget() {
-        let root = tempfile::tempdir().unwrap();
-        for index in 0..8 {
-            fs::write(root.path().join(format!("{index}.rs")), [0xff; 4]).unwrap();
-        }
-        fs::write(root.path().join("large.rs"), [0; 20]).unwrap();
-        let mut remaining = 10;
-        let scan =
-            DiskSnapshot::capture_with_budget(root.path().to_owned(), &mut remaining, || false);
-        assert!(scan.files.values().all(Option::is_none));
-        assert_eq!(remaining, 2);
-        for index in 0..8 {
-            fs::write(root.path().join(format!("{index}.rs")), "text").unwrap();
-        }
-        let mut remaining = 10;
-        let scan =
-            DiskSnapshot::capture_with_budget(root.path().to_owned(), &mut remaining, || false);
-        assert_eq!(scan.files.values().flatten().count(), 2);
     }
 }

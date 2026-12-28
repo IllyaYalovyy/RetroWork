@@ -14,6 +14,8 @@ use retrowork_host::{
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+use crate::languages::module_parts;
+
 /// The longest message of the desktop's trash that is kept.
 const MAX_REASON: usize = 4096;
 /// How long moving something to the trash may take. It is copied if the trash is on
@@ -70,11 +72,20 @@ pub(crate) struct FindDestination {
     pub(super) goes_into: bool,
 }
 
+/// A path that a file or folder can get.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Destination {
+    /// The path without links.
+    pub(super) path: PathBuf,
+    /// If only the name changes, all that belongs to the module with that name, each
+    /// with its new path.
+    pub(super) parts: Vec<(PathBuf, PathBuf)>,
+}
+
 impl Question for FindDestination {
     const NAME: &'static str = "find a destination";
-    /// The path without links, or `None` if it is there already. The error tells what
-    /// is wrong with the path.
-    type Answer = Result<Option<PathBuf>, String>;
+    /// There is none if the path is that of now. The error tells what is wrong with it.
+    type Answer = Result<Option<Destination>, String>;
 
     fn answer(self, place: &Place) -> Self::Answer {
         let files = place.files();
@@ -98,11 +109,36 @@ impl Question for FindDestination {
         let made = files.create_dir_all(folder);
         let folder = (made.and_then(|()| files.canonicalize(folder)))
             .map_err(|error| format!("Cannot use {}: {error}", shown(folder)))?;
-        Ok(Some(folder.join(name)))
+        let path = folder.join(name);
+        let parts = if path.parent() == self.source.parent() {
+            module_parts(place, &self.source, &path)
+        } else {
+            Vec::new()
+        };
+        Ok(Some(Destination { path, parts }))
     }
 
     fn lost(lost: Lost) -> Self::Answer {
         Err(lost.into())
+    }
+}
+
+/// Finds the source of the module that has the name of a file or folder. There is none if
+/// no module has it.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct FindModule(pub(super) PathBuf);
+
+impl Question for FindModule {
+    const NAME: &'static str = "find a module";
+    type Answer = Option<PathBuf>;
+
+    fn answer(self, place: &Place) -> Self::Answer {
+        let (source, _) = module_parts(place, &self.0, &self.0).into_iter().next()?;
+        Some(source)
+    }
+
+    fn lost(_: Lost) -> Self::Answer {
+        None
     }
 }
 
@@ -144,7 +180,7 @@ fn move_to_trash(place: &Place, spec: &ProcessSpec) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use std::{ffi::OsStr, fs, os::unix::ffi::OsStrExt as _, sync::Arc};
+    use std::{collections::BTreeSet, ffi::OsStr, fs, os::unix::ffi::OsStrExt as _, sync::Arc};
 
     use retrowork_host::{
         files::{FileSystem as _, Memory},
@@ -152,6 +188,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::{Language, share_language};
 
     /// A computer with the folders and files at these paths. Folders end with `/`.
     fn computer(paths: &[&str]) -> Place {
@@ -214,7 +251,10 @@ mod tests {
             };
             question.answer(&place)
         };
-        let found = |path: &str| Ok(Some(PathBuf::from(path)));
+        let found = |path: &str| {
+            let (path, parts) = (path.into(), Vec::new());
+            Ok(Some(Destination { path, parts }))
+        };
         assert_eq!(find("/work/src/c.rs", false), found("/work/src/c.rs"));
         assert_eq!(find("/work/alias/c.rs", true), found("/work/lib/c.rs"));
         assert_eq!(
@@ -236,6 +276,56 @@ mod tests {
         }
         let error = find("/work/lib/b.rs/c.rs", true).unwrap_err();
         assert!(error.starts_with("Cannot use lib/b.rs: "), "{error}");
+    }
+
+    #[test]
+    fn a_module_gets_another_name_with_all_its_parts() {
+        let mut works = Works::default();
+        let language = Language {
+            tested_code: str::to_owned,
+            test_files: |_, _| BTreeSet::new(),
+            rule: |_, _| None,
+            test_place: |_, _, _, _| None,
+            // A module is a file and the folder of the same name.
+            module_parts: |files, path, destination| {
+                let folder = (path.with_extension(""), destination.with_extension(""));
+                if !files.is_dir(&folder.0) {
+                    return Vec::new();
+                }
+                vec![(path.into(), destination.into()), folder]
+            },
+        };
+        share_language(&mut works, "src", language);
+        let files = Memory::new();
+        files.create_dir_all(Path::new("/work/a")).unwrap();
+        files.create_dir_all(Path::new("/work/other")).unwrap();
+        for file in ["/work/a.src", "/work/b.src"] {
+            files.write(Path::new(file), b"text").unwrap();
+        }
+        let place = Place::without_programs(Arc::new(files), works);
+        let parts = |source: &str, path: &str| {
+            let question = FindDestination {
+                root: "/work".into(),
+                source: source.into(),
+                path: path.into(),
+                goes_into: false,
+            };
+            question.answer(&place).unwrap().unwrap().parts
+        };
+        let pair = |from: &str, to: &str| (PathBuf::from(from), PathBuf::from(to));
+        assert_eq!(
+            parts("/work/a.src", "/work/c.src"),
+            [
+                pair("/work/a.src", "/work/c.src"),
+                pair("/work/a", "/work/c")
+            ]
+        );
+        assert_eq!(parts("/work/b.src", "/work/c.src"), []);
+        // In another folder it is another module.
+        assert_eq!(parts("/work/a.src", "/work/other/a.src"), []);
+        let module = |path: &str| FindModule(path.into()).answer(&place);
+        assert_eq!(module("/work/a.src"), Some("/work/a.src".into()));
+        assert_eq!(module("/work/b.src"), None);
     }
 
     #[test]

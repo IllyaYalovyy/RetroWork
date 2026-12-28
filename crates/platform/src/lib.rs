@@ -44,6 +44,8 @@
 //! [`Platform::contributions`] and [`Platform::shell`] describe.
 
 pub mod activation;
+mod alarm;
+pub use alarm::Alarm;
 pub mod brackets;
 pub mod buttons;
 pub mod changes;
@@ -168,6 +170,8 @@ pub fn works(works: &mut Works) {
     works
         .add::<host::Rest>()
         .add::<external::PluginProcess>()
+        .add::<dap::RunAdapter>()
+        .add::<places::FindNamedFiles>()
         .add::<watch::WatchFiles>()
         .add::<document_file::FindNewPath>()
         .add::<document_file::CreateFile>()

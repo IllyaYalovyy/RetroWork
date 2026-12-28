@@ -1,21 +1,18 @@
-//! One language server process and the threads that carry its messages.
+//! One language server process, which runs beside the files of a project.
 //!
-//! The UI thread never touches the pipes. It queues messages for a writer
-//! thread through a bounded channel and learns what the server said through
-//! [`Event`]s, which a reader thread hands to a delivery callback.
+//! The window queues messages for it and learns what the server said through
+//! [`Event`]s. All that touches the pipes is done where the server runs.
 
-use retrowork_platform::here;
 use std::{
+    cell::Cell,
     io::{self, BufRead, BufReader, BufWriter},
-    sync::{
-        Arc, Condvar, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, Ordering},
-        mpsc::{self, SyncSender, TrySendError},
-    },
+    iter,
+    sync::{Mutex, MutexGuard, PoisonError},
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
+use crossbeam_channel::{Receiver, Sender, TrySendError, bounded, never, select, unbounded};
 use lsp_server::{ErrorCode, Message, Notification, RequestId, Response};
 use lsp_types::{
     DidChangeTextDocumentParams, DidOpenTextDocumentParams, MessageType, ProgressParams,
@@ -27,22 +24,32 @@ use lsp_types::{
     },
     request::{Request as _, Shutdown, WorkDoneProgressCreate},
 };
-use retrowork_host::task::{Process, ProcessSpec, TaskOutcome};
+use retrowork_host::{
+    place::Place,
+    task::{Process, ProcessSpec, STDERR_TAIL_LINES, TaskOutcome},
+    work::{Link, Lost, Never, Told, Work},
+};
+use retrowork_platform::{
+    CommandContext, EditorText,
+    host::{Host, Running},
+};
+use serde::{Deserialize, Serialize};
 
-use ropey::Rope;
-use serde::Deserialize;
-
-/// Messages waiting for the writer thread. A full queue refuses more, so a
+/// Messages that a server has not read yet. A full queue refuses more, so a
 /// server that stops reading cannot make the application grow without bound.
 pub(crate) const QUEUE_CAPACITY: usize = 64;
+/// The window hears of messages that were written when there are so many. Hearing of each
+/// one would wake it as often as the user types.
+const WRITTEN: usize = QUEUE_CAPACITY / 4;
 
 /// How long a stopping server may take to exit before its process group is
 /// killed.
 pub(crate) const STOP_GRACE: Duration = Duration::from_secs(2);
 
-/// A message for the server. Document text travels as a rope snapshot and is
-/// copied into the message on the writer thread, so the UI thread never
+/// A message for the server. Document text travels as a snapshot and is
+/// copied into the message where the server runs, so the window's thread never
 /// serializes a whole file.
+#[derive(Debug, Serialize, Deserialize)]
 pub(crate) enum Outgoing {
     Batch(Vec<Outgoing>),
     Message(Message),
@@ -50,12 +57,12 @@ pub(crate) enum Outgoing {
         uri: Uri,
         language: String,
         version: i32,
-        text: Rope,
+        text: EditorText,
     },
     Change {
         uri: Uri,
         version: i32,
-        text: Rope,
+        text: EditorText,
     },
 }
 
@@ -115,8 +122,8 @@ impl Outgoing {
     }
 }
 
-/// What a connection reports to the UI thread.
-#[derive(Debug)]
+/// What a server says, as far as the window uses it.
+#[derive(Debug, Serialize, Deserialize)]
 pub(crate) enum Event {
     /// The server answered a request.
     Response(Response),
@@ -124,10 +131,6 @@ pub(crate) enum Event {
     Message { error: bool, text: String },
     /// The server published the diagnostics of a document.
     Diagnostics(PublishDiagnosticsParams),
-    /// The writer caught up after the queue had been full.
-    Drained,
-    /// The next request deadline elapsed.
-    Deadline,
     /// A work-done progress update from the server.
     Progress(ProgressParams),
     /// Rust analysis health and background work state.
@@ -136,12 +139,23 @@ pub(crate) enum Event {
     SemanticRefresh,
     /// A server log or trace message, cut before delivery.
     Trace(String),
+    /// Lines of its error output.
+    Errors(Vec<String>),
+    /// The server got [`WRITTEN`] more messages.
+    Written,
+}
+
+/// What became of a server.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) enum Ended {
+    /// It could not be started.
+    NotStarted(String),
     /// The server's output ended and its process group was stopped. The text
     /// says how it ended, with its last error output.
     Exited { reason: String, stderr: Vec<String> },
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum AnalyzerHealth {
     Ok,
@@ -149,207 +163,230 @@ pub(crate) enum AnalyzerHealth {
     Error,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct AnalyzerStatus {
     pub health: AnalyzerHealth,
     pub quiescent: bool,
     pub message: Option<String>,
 }
 
-/// Why [`Connection::send`] did not queue a message.
+/// Why [`Connection::send`] did not send a message.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Refused {
     /// The server is not reading as fast as messages arrive.
     Full,
-    /// The connection is ending; [`Event::Exited`] says why.
+    /// The server has ended; [`Ended`] says why.
     Closed,
 }
 
-/// A running server process.
+/// Runs a server until its output ends. When the window lets go of it, or asks for its end,
+/// it is asked to shut down and to exit, and its process group is killed [`STOP_GRACE`]
+/// later at the latest.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct RunServer {
+    spec: ProcessSpec,
+    /// The first message, which gets the id of the process that runs the server.
+    initialize: lsp_server::Request,
+}
+
+/// What the window sends to a server.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) enum Order {
+    Send(Outgoing),
+    /// Ends the server.
+    Stop,
+}
+
+impl Work for RunServer {
+    const NAME: &'static str = "run a language server";
+    type Request = Order;
+    type Event = Event;
+    type Answer = Ended;
+
+    fn run(self, place: &Place, link: &Link<Order, Event>) -> Ended {
+        let Self {
+            spec,
+            mut initialize,
+        } = self;
+        let (errors, heard) = bounded(STDERR_TAIL_LINES);
+        let oldest = heard.clone();
+        let started = Process::start_and_hear(place, &spec, move |line| {
+            let mut line = line.to_owned();
+            // Only the last ones count when the window does not take them fast enough.
+            while let Err(TrySendError::Full(refused)) = errors.try_send(line) {
+                line = refused;
+                let _ = oldest.try_recv();
+            }
+        });
+        let (process, stdin, stdout) = match started {
+            Ok(started) => started,
+            Err(reason) => return Ended::NotStarted(reason),
+        };
+        let input_ended = Mutex::new(None);
+        // The window keeps the number of its messages small, and the server that of the
+        // replies to it.
+        let (messages, queue) = unbounded();
+        let (replies, answers) = bounded(QUEUE_CAPACITY);
+        // The server ends with the process that it is told here.
+        initialize.params["processId"] = std::process::id().into();
+        let (is_open, closed) = bounded::<Never>(0);
+        thread::scope(|scope| {
+            let write = || {
+                let written = write_messages(stdin, initialize, &queue, &answers, link);
+                if let Err(error) = written {
+                    end_input(&process, &input_ended, &error);
+                }
+            };
+            let manage = || manage(&process, link, messages, &heard, &closed);
+            let threads: [(_, Box<dyn FnOnce() + Send>); 2] = [
+                ("language-server-writer", Box::new(write)),
+                ("language-server-orders", Box::new(manage)),
+            ];
+            for (name, work) in threads {
+                let thread = thread::Builder::new().name(name.into());
+                if let Err(error) = thread.spawn_scoped(scope, work) {
+                    process.kill();
+                    let program = &spec.program;
+                    let reason = format!("cannot start a thread for `{program}`: {error}");
+                    return Ended::NotStarted(reason);
+                }
+            }
+            let stopped = read_messages(BufReader::new(stdout), &replies, link);
+            let outcome = process.wait(STOP_GRACE);
+            process.kill();
+            drop(is_open);
+            let input = lock(&input_ended).take();
+            // Let the stderr reader drain buffered bytes after exit.
+            // A descendant outside the group can still hold the pipe open.
+            let stderr = process.stderr_tail(STOP_GRACE);
+            Ended::Exited {
+                reason: describe_end(stopped, outcome, input, &stderr),
+                stderr,
+            }
+        })
+    }
+
+    fn lost(lost: Lost) -> Ended {
+        Ended::Exited {
+            reason: lost.into(),
+            stderr: Vec::new(),
+        }
+    }
+}
+
+/// The window's end of a server.
 ///
-/// Dropping a connection stops the server: it is asked to shut down and exit,
-/// and its process group is killed [`STOP_GRACE`] later at the latest.
+/// Dropping it stops the server like [`Self::stop`], but nobody hears any more what became
+/// of it.
 pub(crate) struct Connection {
-    sender: Option<SyncSender<Outgoing>>,
-    process: Process,
-    /// Set when a message was refused because the queue was full.
-    jammed: Arc<AtomicBool>,
-    timer: Arc<Timer>,
+    running: Running<Order>,
+    /// How many messages the server may not have read yet.
+    unread: Cell<usize>,
 }
 
 impl Connection {
-    /// Starts `spec`, queues `initialize` as its first message and starts the
-    /// threads that serve it. The timer wakes the UI at the initialization deadline.
+    /// Starts `spec` with `initialize` as its first message. `told` hears what the server
+    /// says, and at the end what became of it.
     pub(crate) fn start(
-        spec: &ProcessSpec,
-        initialize: Message,
-        timeout: Duration,
-        deliver: impl Fn(Event) + Clone + Send + 'static,
-    ) -> Result<Self, String> {
-        let (process, stdin, stdout) = Process::start(&here(), spec)?;
-        let (sender, queue) = mpsc::sync_channel::<Outgoing>(QUEUE_CAPACITY);
-        sender
-            .try_send(Outgoing::Message(initialize))
-            .expect("a new queue has room");
-        let jammed = Arc::new(AtomicBool::new(false));
-        let input_ended = Arc::new(Mutex::new(None));
-        let timer = Arc::new(Timer::default());
-        timer.arm(Some(Instant::now() + timeout));
-        let threads = [
-            spawn("language-server-writer", {
-                let jammed = Arc::clone(&jammed);
-                let input_ended = Arc::clone(&input_ended);
-                let process = process.clone();
-                let deliver = deliver.clone();
-                move || {
-                    let mut stdin = BufWriter::new(stdin);
-                    for outgoing in queue {
-                        if let Err(error) = outgoing.write(&mut stdin) {
-                            end_input(&process, &input_ended, &error);
-                            break;
-                        }
-                        if jammed.swap(false, Ordering::AcqRel) {
-                            deliver(Event::Drained);
-                        }
-                    }
-                }
-            }),
-            spawn("language-server-reader", {
-                let replies = sender.clone();
-                let process = process.clone();
-                let deliver = deliver.clone();
-                move || {
-                    let stopped = read_messages(BufReader::new(stdout), &replies, &deliver);
-                    drop(replies);
-                    let outcome = process.wait(STOP_GRACE);
-                    process.kill();
-                    let input = lock(&input_ended).take();
-                    // Let the stderr reader drain buffered bytes after exit.
-                    // A descendant outside the group can still hold the pipe open.
-                    let stderr = process.stderr_tail(STOP_GRACE);
-                    deliver(Event::Exited {
-                        reason: describe_end(stopped, outcome, input, &stderr),
-                        stderr,
-                    });
-                }
-            }),
-            spawn("language-server-timer", {
-                let timer = Arc::clone(&timer);
-                move || timer.run(|| deliver(Event::Deadline))
-            }),
-        ];
-        if let Some(error) = threads.into_iter().find_map(Result::err) {
-            timer.close();
-            process.kill();
-            return Err(format!(
-                "cannot start a thread for `{}`: {error}",
-                spec.program
-            ));
+        host: &Host,
+        spec: ProcessSpec,
+        initialize: lsp_server::Request,
+        told: impl FnMut(Told<Event, Ended>, &mut CommandContext<'_>) + 'static,
+    ) -> Self {
+        Self {
+            running: host.start(RunServer { spec, initialize }, told),
+            unread: Cell::new(0),
         }
-        Ok(Self {
-            sender: Some(sender),
-            process,
-            jammed,
-            timer,
-        })
     }
 
-    /// Schedules the earliest outstanding deadline, or parks the timer.
-    pub(crate) fn set_deadline(&self, deadline: Option<Instant>) {
-        self.timer.arm(deadline);
-    }
-
-    /// Copies the bounded error output read so far.
-    pub(crate) fn stderr(&self) -> Vec<String> {
-        self.process.stderr_snapshot()
-    }
-
-    /// Queues `message` without waiting. A full queue delivers
-    /// [`Event::Drained`] once the writer has caught up.
+    /// Sends `message` without waiting. When it is refused because the queue is full,
+    /// [`Event::Written`] follows once the server has caught up.
     pub(crate) fn send(&self, message: Outgoing) -> Result<(), Refused> {
-        let sender = self.sender.as_ref().ok_or(Refused::Closed)?;
-        sender.try_send(message).map_err(|error| match error {
-            TrySendError::Full(_) => {
-                self.jammed.store(true, Ordering::Release);
-                Refused::Full
-            }
-            TrySendError::Disconnected(_) => Refused::Closed,
-        })
-    }
-
-    /// Asks the server to shut down; the reader sends `exit` once the server
-    /// has answered. Kills the process group once the server has exited or
-    /// [`STOP_GRACE`] has passed, also if it never answers. Returns at once.
-    fn stop(&mut self) {
-        let shutdown = lsp_server::Request::new(shutdown_id(), Shutdown::METHOD.into(), ());
-        let asked = self.send(Outgoing::Message(shutdown.into())).is_ok();
-        self.sender.take();
-        if !asked {
-            // The server is not reading; nothing gentler will reach it.
-            self.process.kill();
-            return;
+        if self.unread.get() == QUEUE_CAPACITY {
+            return Err(Refused::Full);
         }
-        // The application may exit before the stopper thread has reaped it.
-        self.process.release_tools();
-        let process = self.process.clone();
-        let stopper = spawn("language-server-stop", move || {
-            process.wait(STOP_GRACE);
-            process.kill();
-        });
-        if stopper.is_err() {
-            self.process.kill();
+        if !self.running.send(Order::Send(message)) {
+            return Err(Refused::Closed);
+        }
+        self.unread.set(self.unread.get() + 1);
+        Ok(())
+    }
+
+    /// Takes note of [`Event::Written`]: there is room for as many messages again.
+    pub(crate) fn note_written(&self) {
+        self.unread.set(self.unread.get().saturating_sub(WRITTEN));
+    }
+
+    /// Asks the server to end and returns at once. Its end is still told.
+    pub(crate) fn stop(&self) {
+        self.running.send(Order::Stop);
+    }
+}
+
+/// Follows the window until the server has ended or is to end, and tells what the server
+/// writes to its error output.
+fn manage(
+    process: &Process,
+    link: &Link<Order, Event>,
+    messages: Sender<Outgoing>,
+    errors: &Receiver<String>,
+    closed: &Receiver<Never>,
+) {
+    let mut errors = errors.clone();
+    loop {
+        select! {
+            recv(link.requests()) -> order => match order {
+                Ok(Order::Send(message)) => {
+                    let _ = messages.send(message);
+                }
+                Ok(Order::Stop) | Err(_) => break,
+            },
+            recv(errors) -> line => match line {
+                Ok(line) => {
+                    let more = errors.try_iter().take(STDERR_TAIL_LINES - 1);
+                    link.tell(Event::Errors(iter::once(line).chain(more).collect()));
+                }
+                Err(_) => errors = never(),
+            },
+            recv(closed) -> _ => return,
         }
     }
+    let shutdown = lsp_server::Request::new(shutdown_id(), Shutdown::METHOD.into(), ());
+    let _ = messages.send(Outgoing::Message(shutdown.into()));
+    process.wait(STOP_GRACE);
+    process.kill();
 }
 
-impl Drop for Connection {
-    fn drop(&mut self) {
-        self.timer.close();
-        self.stop();
-    }
-}
-
-/// A single timer per process. Replacing its deadline does not queue work.
-#[derive(Default)]
-struct Timer {
-    state: Mutex<(Option<Instant>, bool)>,
-    changed: Condvar,
-}
-
-impl Timer {
-    fn arm(&self, deadline: Option<Instant>) {
-        lock(&self.state).0 = deadline;
-        self.changed.notify_one();
-    }
-
-    fn close(&self) {
-        lock(&self.state).1 = true;
-        self.changed.notify_one();
-    }
-
-    fn run(&self, expired: impl Fn()) {
-        let mut state = lock(&self.state);
-        while !state.1 {
-            match state.0 {
-                Some(deadline) if deadline <= Instant::now() => {
-                    state.0 = None;
-                    drop(state);
-                    expired();
-                    state = lock(&self.state);
-                }
-                Some(deadline) => {
-                    (state, _) = self
-                        .changed
-                        .wait_timeout(state, deadline.saturating_duration_since(Instant::now()))
-                        .unwrap_or_else(PoisonError::into_inner);
-                }
-                None => {
-                    state = self
-                        .changed
-                        .wait(state)
-                        .unwrap_or_else(PoisonError::into_inner);
+/// Writes `initialize`, then the messages of the window and the answers to the server until
+/// the window has no more messages.
+fn write_messages(
+    input: impl io::Write,
+    initialize: lsp_server::Request,
+    messages: &Receiver<Outgoing>,
+    answers: &Receiver<Message>,
+    link: &Link<Order, Event>,
+) -> io::Result<()> {
+    let mut input = BufWriter::new(input);
+    Outgoing::Message(initialize.into()).write(&mut input)?;
+    let mut answers = answers.clone();
+    let mut written = 0;
+    loop {
+        select! {
+            recv(messages) -> message => {
+                let Ok(message) = message else {
+                    return Ok(());
+                };
+                message.write(&mut input)?;
+                written += 1;
+                if written == WRITTEN {
+                    written = 0;
+                    link.tell(Event::Written);
                 }
             }
+            recv(answers) -> answer => match answer {
+                Ok(answer) => Outgoing::Message(answer).write(&mut input)?,
+                Err(_) => answers = never(),
+            },
         }
     }
 }
@@ -380,13 +417,6 @@ fn shutdown_id() -> RequestId {
     RequestId::from("shutdown".to_owned())
 }
 
-fn spawn(name: &str, work: impl FnOnce() + Send + 'static) -> io::Result<()> {
-    thread::Builder::new()
-        .name(name.into())
-        .spawn(work)
-        .map(drop)
-}
-
 /// Reads messages until the output ends. Answers supported server requests,
 /// sends `exit` once `shutdown` is
 /// answered, and passes on other responses and messages meant for the user.
@@ -394,15 +424,18 @@ fn spawn(name: &str, work: impl FnOnce() + Send + 'static) -> io::Result<()> {
 /// answer did not fit in the queue, since the server would wait for it.
 fn read_messages(
     mut output: impl BufRead,
-    replies: &SyncSender<Outgoing>,
-    deliver: &impl Fn(Event),
+    replies: &Sender<Message>,
+    link: &Link<Order, Event>,
 ) -> Option<String> {
+    let deliver = |event| {
+        link.tell(event);
+    };
     loop {
         match read_message(&mut output) {
             Ok(Some(Message::Response(response))) if response.id == shutdown_id() => {
                 let exit = Notification::new(Exit::METHOD.into(), ());
                 // Without room for `exit`, the stop deadline ends the server.
-                let _ = replies.try_send(Outgoing::Message(exit.into()));
+                let _ = replies.try_send(exit.into());
             }
             Ok(Some(Message::Response(response))) => deliver(Event::Response(response)),
             Ok(Some(Message::Request(request))) => {
@@ -428,10 +461,7 @@ fn read_messages(
                         format!("`{method}` is not supported by this client"),
                     )
                 };
-                if replies
-                    .try_send(Outgoing::Message(response.into()))
-                    .is_err()
-                {
+                if replies.try_send(response.into()).is_err() {
                     return Some(format!(
                         "sent a `{method}` request whose answer did not fit in the full queue to it"
                     ));

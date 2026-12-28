@@ -416,7 +416,7 @@ impl Assist {
             return Ok(());
         };
         let action = Action::Complete;
-        let asked = (self.capture(action, spot, DiskSnapshot::default(), cx.shell))
+        let asked = (self.capture(action, spot, None, cx.shell))
             .map_err(|error| CommandError::failed(error.to_string()))?;
         let document = asked.spot.document;
         let position = text::position(&fragment.text, asked.spot.point, asked.spot.encoding);
@@ -762,7 +762,7 @@ impl Assist {
             }
         }
         let Some(raw) = raw else {
-            return self.offer_choice(&asked, &choice, cx);
+            return self.offer_choice(&asked, &choice, &Looked::default(), cx);
         };
 
         let target = asked.spot.clone();
@@ -792,7 +792,7 @@ impl Assist {
                         baseline.rebase(&fragment, &mut edit, target.encoding, false)?;
                         file.edits.push(edit);
                     }
-                    this.offer_choice(&asked, &choice, cx)
+                    this.offer_choice(&asked, &choice, &Looked::default(), cx)
                         .map_err(|error| error.to_string())
                 });
                 if let Err(error) = applied {

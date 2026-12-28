@@ -37,6 +37,7 @@ use std::{
 };
 
 use retrowork_host::{
+    RawPath,
     files::Files,
     place::Place,
     task::{
@@ -54,6 +55,7 @@ use retrowork_projects::{
     RelatedInformation, Request, Scope, SettingField, Severity, Target, TargetKind, Tools,
 };
 use semver::Version;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Module id of Cargo support.
@@ -205,11 +207,11 @@ impl<'a> Sources<'a> {
     }
 
     /// The file and the start of a span of a compiler message.
-    fn place(self, span: &Value) -> Option<(PathBuf, TextPoint)> {
+    fn place(self, span: &Value) -> Option<(RawPath, TextPoint)> {
         let file = span.get("file_name")?.as_str()?;
         Some((
             // Open documents are known by their paths without links.
-            identity(self.files, &self.root.join(file)),
+            identity(self.files, &self.root.join(file)).into(),
             TextPoint::new(number(span, "line_start"), number(span, "column_start")),
         ))
     }
@@ -238,7 +240,7 @@ fn compiler_diagnostic(sources: Sources<'_>, message: &Value) -> Option<Diagnost
         .and_then(Value::as_array)
         .and_then(|spans| spans.iter().find(|span| is_primary(span)))?;
     let location = sources.place(primary).map(|(file, start)| Location {
-        file,
+        file: file.into(),
         line: start.line,
         column: start.column,
     });
@@ -348,7 +350,7 @@ fn suggested_fixes(sources: Sources<'_>, child: &Value, message: &str, file: &Pa
         let (place, start) = sources.place(span)?;
         let lines = entries(span, "text").filter_map(|line| line["text"].as_str());
         let is_whole = ["MachineApplicable", "MaybeIncorrect"].contains(&certainty);
-        (is_whole && place == file).then(|| FixPart {
+        (is_whole && *place == *file).then(|| FixPart {
             start,
             end: TextPoint::new(number(span, "line_end"), number(span, "column_end")),
             lines: lines.map(str::to_owned).collect(),
@@ -470,7 +472,7 @@ pub fn collect_dependency_files(project: &Project, line: &OutputLine, files: &mu
 }
 
 /// The Cargo command used by an automatic check.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CheckTool {
     /// `cargo check`.
     Check,
@@ -2563,7 +2565,8 @@ mod tests {
             |kind: &str, message: &str, place: Option<(usize, usize)>| RelatedInformation {
                 kind: kind.into(),
                 message: message.into(),
-                place: place.map(|(line, column)| (file.clone(), TextPoint::new(line, column))),
+                place: place
+                    .map(|(line, column)| (file.clone().into(), TextPoint::new(line, column))),
             };
         let report = TextLine::styled(REPORT);
         assert_eq!(report[0].text, "error[E0308]: mismatched types");

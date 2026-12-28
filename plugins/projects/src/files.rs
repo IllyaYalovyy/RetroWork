@@ -4,7 +4,7 @@
 
 mod paths;
 
-pub(crate) use paths::{FindDestination, MakeFolder, Trash};
+pub(crate) use paths::{Destination, FindDestination, FindModule, MakeFolder, Trash};
 
 use super::*;
 use retrowork_editor::move_source;
@@ -57,13 +57,13 @@ impl Item {
         (path.strip_prefix(&self.root).unwrap_or(path).display()).to_string()
     }
 
-    /// The question for another name, with what becomes of the code that refers
-    /// to it.
-    fn name_request(&self, code: String) -> NameRequest {
+    /// The question for another name. It does not say yet what becomes of the code that
+    /// refers to it.
+    fn name_request(&self) -> NameRequest {
         NameRequest {
             kind: "rename-file",
             title: format!("Rename {}", self.name()),
-            detail: code,
+            detail: String::new(),
             confirm: "Rename",
             name: self.name(),
             selected: if self.is_folder {
@@ -284,17 +284,34 @@ impl ProjectWorkspace {
         module.map_or_else(|| self.movable(), Ok)
     }
 
+    /// Asks for another name or path of `item`. If the question does not say yet what
+    /// becomes of the code that refers to it, that follows once it is known.
+    fn ask_about(&self, item: &Item, request: NameRequest, cx: &mut CommandContext<'_>) {
+        cx.shell.ask_name(request.clone());
+        // This ends the search for a question that is no longer open.
+        *self.explaining.borrow_mut() = request.detail.is_empty().then(|| {
+            let explain = move |module: Option<PathBuf>, cx: &mut CommandContext<'_>| {
+                let Some(workspace) = cx.services.get::<Self>() else {
+                    return;
+                };
+                let detail = match workspace.references(module.as_deref()) {
+                    Ok(_) => "The code that refers to it changes, too. You see that first.".into(),
+                    Err(stays) => stays,
+                };
+                cx.shell
+                    .change_name_request(NameRequest { detail, ..request });
+            };
+            (cx.services.host()).ask(FindModule(item.path.clone()), explain)
+        });
+    }
+
     /// Asks for another name, and with an answer gives it to the highlighted module,
     /// file or folder.
     fn rename(&self, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
         let item = self.renamable().map_err(CommandError::failed)?;
-        let code = match self.references(&item.path) {
-            Ok(_) => "The code that refers to it changes, too. You see that first.".into(),
-            Err(reason) => reason,
-        };
-        let request = item.name_request(code);
+        let request = item.name_request();
         let Some(name) = item.answer(cx)? else {
-            cx.shell.ask_name(request);
+            self.ask_about(&item, request, cx);
             return Ok(());
         };
         let mut parts = Path::new(&name).components();
@@ -315,7 +332,7 @@ impl ProjectWorkspace {
         let item = self.movable().map_err(CommandError::failed)?;
         let request = item.path_request(&item.path, None);
         let Some(name) = item.answer(cx)? else {
-            cx.shell.ask_name(request);
+            self.ask_about(&item, request, cx);
             return Ok(());
         };
         let mut destination = item.root.join(name.trim());
@@ -328,24 +345,20 @@ impl ProjectWorkspace {
         Ok(())
     }
 
-    /// Gives `item` the path `destination`, which has no links and a folder. The code
-    /// that refers to it can change with its name. Open editors follow it with their
-    /// text and history, and so does its row.
+    /// Gives `item` another path. The code that refers to its module can change with the
+    /// name. Open editors follow it with their text and history, and so does its row.
     fn move_to(
         &self,
         item: Item,
-        destination: PathBuf,
+        Destination { path, parts }: Destination,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
-        let path = item.path;
-        if path.parent() == destination.parent()
-            && let Ok(references) = self.references(&path)
-        {
-            let (from, to) = (path.clone(), destination.clone());
-            let alone = move |cx: &mut CommandContext<'_>| move_source(&from, &to, cx);
-            return references.rename(&path, &destination, Box::new(alone), cx);
+        let references = self.references(parts.first().map(|(source, _)| &**source));
+        let alone = move |cx: &mut CommandContext<'_>| move_source(&item.path, &path, cx);
+        match references {
+            Ok(references) => references.rename(parts, Box::new(alone), cx),
+            Err(_) => alone(cx),
         }
-        move_source(&path, &destination, cx)
     }
 
     /// Asks whether to move the file or folder of the row `node` into the folder
@@ -367,7 +380,7 @@ impl ProjectWorkspace {
         let destination = folder.join(item.path.file_name().unwrap_or_default());
         let request = item.path_request(&destination, None);
         let confirm =
-            move |_: &Self, item: Item, destination: PathBuf, cx: &mut CommandContext<'_>| {
+            move |_: &Self, item: Item, found: Destination, cx: &mut CommandContext<'_>| {
                 let into = folder.file_name().unwrap_or_default().to_string_lossy();
                 let question = Question {
                     kind: "move-file",
@@ -380,7 +393,7 @@ impl ProjectWorkspace {
                     let workspace = cx.services.get::<Self>();
                     let workspace =
                         workspace.ok_or_else(|| CommandError::failed("Projects is closed"))?;
-                    workspace.move_to(item, destination, cx)
+                    workspace.move_to(item, found, cx)
                 })
                 .map_err(CommandError::failed)
             };
@@ -730,11 +743,17 @@ fn creation_request(is_folder: bool, directory: &str) -> NameRequest {
 
 /// Asks once more for a name, because the one in `request` cannot be used.
 pub(crate) fn ask_again(request: NameRequest, problem: String, shell: &mut Shell) {
+    let request = refused(request, problem, shell);
+    shell.ask_name(request);
+}
+
+/// The question once more, with what is wrong with the name in it.
+fn refused(request: NameRequest, problem: String, shell: &mut Shell) -> NameRequest {
     shell.trace_mut().record("name.refused", &problem);
-    shell.ask_name(NameRequest {
+    NameRequest {
         problem: Some(problem),
         ..request
-    });
+    }
 }
 
 /// The path of a folder that gets a file or folder.
@@ -754,7 +773,7 @@ fn find_destination(
     then: impl FnOnce(
         &ProjectWorkspace,
         Item,
-        PathBuf,
+        Destination,
         &mut CommandContext<'_>,
     ) -> Result<(), CommandError>
     + 'static,
@@ -766,14 +785,18 @@ fn find_destination(
         goes_into,
     };
     let found = move |found, cx: &mut CommandContext<'_>| {
+        let Some(workspace) = cx.services.get::<ProjectWorkspace>() else {
+            return;
+        };
         let destination = match found {
             Ok(Some(destination)) => destination,
             Ok(None) => return,
-            Err(problem) => return ask_again(request, problem, cx.shell),
+            Err(problem) => {
+                let request = refused(request, problem, cx.shell);
+                return workspace.ask_about(&item, request, cx);
+            }
         };
-        if let Some(workspace) = cx.services.get::<ProjectWorkspace>()
-            && let Err(error) = then(&workspace, item, destination, cx)
-        {
+        if let Err(error) = then(&workspace, item, destination, cx) {
             cx.shell.report_failure(error.to_string());
         }
     };

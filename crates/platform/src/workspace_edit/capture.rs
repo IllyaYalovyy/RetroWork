@@ -64,6 +64,13 @@ impl Captured {
         let found = look(files, &path, limit).map_err(|error| EditError::at(&path, error));
         Self { path, limit, found }
     }
+
+    /// What is known about the file that was there, and what it was. There is none if
+    /// nothing was there, or if it is no file for an edit.
+    pub fn file(&self) -> Option<(&Baseline, &FileImage)> {
+        let (found, image) = self.found.as_ref().ok()?;
+        found.file.as_ref().zip(image.as_ref())
+    }
 }
 
 fn look(files: &Files, path: &Path, limit: u64) -> Result<(Found, Option<FileImage>), FileError> {

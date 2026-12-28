@@ -24,16 +24,7 @@ impl Adapter {
             "args": program.arguments,
             "env": program.environment,
         });
-        if self.name == "gdb" {
-            // GDB treats env as a replacement, unlike CodeLLDB.
-            let mut inherited: BTreeMap<_, _> = std::env::vars_os()
-                .filter_map(|(key, value)| {
-                    Some((key.into_string().ok()?, value.into_string().ok()?))
-                })
-                .collect();
-            inherited.extend(program.environment.clone());
-            config["env"] = json!(inherited);
-        } else {
+        if self.name != "gdb" {
             config["terminal"] = Value::String("console".into());
             config["sourceLanguages"] = json!(["rust"]);
         }
@@ -100,6 +91,21 @@ impl Adapter {
         ]);
         spec.env.insert("RUSTUP_AUTO_INSTALL".into(), "0".into());
         spec
+    }
+}
+
+/// Adds to `start` the variables that a program has where `adapter` runs, if the adapter
+/// would give it none but its own.
+pub(super) fn complete(adapter: &str, start: &mut Command, inherited: BTreeMap<String, String>) {
+    // GDB takes them as a replacement, unlike CodeLLDB.
+    if adapter == "gdb"
+        && let Command::Launch(launch) = start
+        && let Some(config) = &mut launch.additional_data
+        && let Some(own) = config["env"].as_object_mut()
+    {
+        for (name, value) in inherited {
+            own.entry(name).or_insert_with(|| value.into());
+        }
     }
 }
 

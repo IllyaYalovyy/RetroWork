@@ -235,6 +235,7 @@ impl Module for MadeModule {
                     column: 1,
                 })
             },
+            module_parts: |_, _, _| Vec::new(),
         };
         share_language(works, "txt", language);
     }

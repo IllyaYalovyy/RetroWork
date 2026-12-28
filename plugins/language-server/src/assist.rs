@@ -19,7 +19,6 @@ use std::{
     path::PathBuf,
     rc::Rc,
     sync::Arc,
-    thread,
     time::{Duration, Instant},
 };
 
@@ -29,7 +28,6 @@ use lsp_types::{
     TextDocumentIdentifier, TextDocumentPositionParams, TextEdit,
     request::{CodeActionRequest, Completion, Rename, Request as _},
 };
-use retrowork_host::work::Cancellation;
 use retrowork_platform::{
     CommandContext, CommandError, DocumentId, DocumentObserver as _, FocusTarget, InputModel,
     ModuleResource, Severity, Shell, SourceChoice, SourceChoiceEvent, SourceChoices, TextPoint,
@@ -44,7 +42,8 @@ use rename::question;
 use crate::{
     LanguageServers, RequestError, RequestHandle, VIEW_ASSIST, answers,
     answers::{Choice, Choices},
-    edits::{self, DiskSnapshot, EditError, FileEdit, Known, Operation},
+    baseline::{Baseline, Looked},
+    edits::{self, EditError, FileEdit, Known, Operation},
     navigation::{active_session, available, served},
     servers::{OrganizeImports, file_name},
     text::{self, Encoding},
@@ -219,13 +218,28 @@ struct Asked {
     action: Action,
     spot: Spot,
     known: Known,
-    disk: Arc<DiskSnapshot>,
+    /// How the closed files were, unless the request changes none.
+    baseline: Option<Rc<Baseline>>,
     generation: u64,
     synchronized: BTreeSet<PathBuf>,
     /// The word at the cursor or the code to replace, for messages.
     word: String,
     /// The code that a replacement leaves alone.
     done: replace::Done,
+}
+
+/// The files that a rename changes, and what to say if none of them would.
+type Renames = (Vec<Operation>, Option<String>);
+
+/// The answer to a rename, while the files are read that it is about.
+struct Renaming {
+    /// The new name if closed files may be among them, whose texts the server gets for a
+    /// second answer.
+    name: Option<String>,
+    /// How many files refer to what gets another name.
+    referring: usize,
+    /// What to say if nothing would change.
+    nothing: Option<String>,
 }
 
 /// What the Assistance view shows.
@@ -342,7 +356,8 @@ pub struct Assist {
     last_edit: RefCell<Option<Preview>>,
     /// The last rule, which the user may want to correct.
     rule: RefCell<String>,
-    snapshot: RefCell<Option<Cancellation>>,
+    /// Reads files for the request under way.
+    reading: RefCell<Option<Rc<Baseline>>>,
     /// Whether an edit is being made or taken back.
     is_editing: Cell<bool>,
 }
@@ -359,7 +374,7 @@ impl Assist {
             shown: RefCell::default(),
             last_edit: RefCell::default(),
             rule: RefCell::default(),
-            snapshot: RefCell::default(),
+            reading: RefCell::default(),
             is_editing: Cell::default(),
         }
     }
@@ -459,8 +474,8 @@ impl Assist {
     }
 
     fn cancel_requests(&self) {
-        if let Some(snapshot) = self.snapshot.take() {
-            snapshot.cancel();
+        if let Some(baseline) = self.reading.take() {
+            baseline.forget();
         }
         if let Some(previous) = self.pending.take() {
             self.servers.cancel(&previous);
@@ -486,40 +501,30 @@ impl Assist {
                 | Action::OrganizeImports
         ) && let Some(root) = self.servers.root(spot.document)
         {
-            let cancellation = Cancellation::default();
-            let worker = cancellation.clone();
-            // Another module that asks to rename files cannot reach this service.
-            let inbox = self.servers.inbox();
             let name = name.to_owned();
             let status = format!("{}: reading the workspace…", action.title());
-            thread::Builder::new()
-                .name("language-edit-baseline".into())
-                .spawn(move || {
-                    let disk = DiskSnapshot::capture(root, || worker.is_cancelled());
-                    if worker.is_cancelled() {
-                        return;
+            let baseline = Baseline::note(self.servers.host(), root, move |noted, cx| {
+                let Some(assist) = cx.services.get::<Self>() else {
+                    return;
+                };
+                let baseline = assist.reading.take();
+                let sent = noted.and_then(|_| {
+                    (assist.send(action, spot.clone(), &name, baseline, cx))
+                        .map_err(|error| error.to_string())
+                });
+                if let Err(error) = sent {
+                    if action == Action::CodeActions {
+                        cx.shell.set_source_choices(None);
                     }
-                    let _ = inbox.post_blocking(Box::new(move |cx| {
-                        if let Some(assist) = cx.services.get::<Assist>()
-                            && !worker.is_cancelled()
-                        {
-                            assist.snapshot.take();
-                            if let Err(error) = assist.send(action, spot.clone(), &name, disk, cx) {
-                                if action == Action::CodeActions {
-                                    cx.shell.set_source_choices(None);
-                                }
-                                assist.fail(action, &error, cx);
-                                assist.return_name(action, &spot, &name, &error, cx.shell);
-                            }
-                        }
-                    }));
-                })
-                .map_err(|error| CommandError::failed(error.to_string()))?;
-            *self.snapshot.borrow_mut() = Some(cancellation);
+                    assist.fail(action, &error, cx);
+                    assist.return_name(action, &spot, &name, &error, cx.shell);
+                }
+            });
+            *self.reading.borrow_mut() = Some(Rc::new(baseline));
             cx.shell.set_status(status);
             return Ok(());
         }
-        (self.send(action, spot, name, DiskSnapshot::default(), cx))
+        (self.send(action, spot, name, None, cx))
             .map_err(|error| CommandError::failed(error.to_string()))
     }
 
@@ -528,10 +533,10 @@ impl Assist {
         action: Action,
         spot: Spot,
         name: &str,
-        disk: DiskSnapshot,
+        baseline: Option<Rc<Baseline>>,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), RequestError> {
-        let asked = self.capture(action, spot, disk, cx.shell)?;
+        let asked = self.capture(action, spot, baseline, cx.shell)?;
         if action == Action::Replace {
             return self.find_replaced(asked, name, cx);
         }
@@ -574,7 +579,7 @@ impl Assist {
         &self,
         action: Action,
         mut spot: Spot,
-        disk: DiskSnapshot,
+        baseline: Option<Rc<Baseline>>,
         shell: &Shell,
     ) -> Result<Asked, RequestError> {
         let session = spot.session(shell).ok_or(RequestError::Outdated)?;
@@ -592,7 +597,7 @@ impl Assist {
         let asked = Asked {
             action,
             known: self.servers.known(shell, spot.document),
-            disk: Arc::new(disk),
+            baseline,
             generation: self.servers.generation(spot.document).unwrap_or_default(),
             synchronized: BTreeSet::new(),
             word: match spot.moves.first() {
@@ -605,25 +610,58 @@ impl Assist {
         Ok(asked)
     }
 
+    /// Finds out how the files are now that `operations` are about, and gives both to
+    /// `then`. Each file in a folder that gets another path has an operation of its own
+    /// there. An error of `then` is reported if it comes later.
+    fn look(
+        self: &Rc<Self>,
+        asked: Asked,
+        operations: Vec<Operation>,
+        cx: &mut CommandContext<'_>,
+        then: impl FnOnce(
+            &Rc<Self>,
+            Asked,
+            Result<(Vec<Operation>, Looked), String>,
+            &mut CommandContext<'_>,
+        ) -> Result<(), CommandError>
+        + 'static,
+    ) -> Result<(), CommandError> {
+        let concerned = edits::concerned(cx.shell, &operations);
+        let baseline = (asked.baseline.clone()).filter(|_| !concerned.files.is_empty());
+        let Some(baseline) = baseline else {
+            return then(self, asked, Ok((operations, Looked::default())), cx);
+        };
+        *self.reading.borrow_mut() = Some(Rc::clone(&baseline));
+        baseline.look(concerned, cx, move |looked, cx| {
+            let Some(assist) = cx.services.get::<Self>() else {
+                return;
+            };
+            assist.reading.take();
+            let found = looked.map(|looked| (edits::one_by_one(operations, &looked), looked));
+            let action = asked.action;
+            if let Err(error) = then(&assist, asked, found, cx) {
+                report(cx.shell, action, &error);
+            }
+        });
+        Ok(())
+    }
+
     /// Uses the first answer only to find closed targets. The second answer
     /// supplies the edit, while the exact target text is open on the same server.
     fn retry(
         self: &Rc<Self>,
         mut asked: Asked,
-        action: Action,
         name: &str,
         choice: Option<Choice>,
-        files: &[Operation],
+        (files, looked): (&[Operation], &Looked),
         cx: &mut CommandContext<'_>,
     ) -> Result<bool, CommandError> {
+        let action = asked.action;
         let fail = |error: &dyn std::fmt::Display| CommandError::failed(error.to_string());
         if self.servers.generation(asked.spot.document) != Some(asked.generation) {
             return Err(fail(&RequestError::Outdated));
         }
-        let overlay = asked
-            .disk
-            .overlays(cx.shell, files)
-            .map_err(|error| fail(&error))?;
+        let overlay = edits::overlays(cx.shell, looked, files).map_err(|error| fail(&error))?;
         if overlay.is_empty() {
             return Ok(false);
         }
@@ -659,10 +697,8 @@ impl Assist {
                         let shown = result
                             .map_err(|error| error.to_string())
                             .and_then(|answer| answers::retried_code_action(answer.value, &choice))
-                            .and_then(|found| {
-                                this.offer_choice(&asked, &found, cx)
-                                    .map_err(|error| error.to_string())
-                            });
+                            .map_err(CommandError::failed)
+                            .and_then(|found| this.look_and_offer(asked, found, cx));
                         if let Err(error) = shown {
                             report(cx.shell, action, &error);
                         }
@@ -683,97 +719,139 @@ impl Assist {
     fn rename_reply(
         self: &Rc<Self>,
         asked: Asked,
-        discovery_name: Option<&str>,
+        name: Option<&str>,
         result: Result<crate::servers::Answered, RequestError>,
         cx: &mut CommandContext<'_>,
     ) {
         self.pending.take();
-        let (action, spot) = (asked.action, asked.spot.clone());
-        let result = (|| {
-            let answer = result.map_err(|error| error.to_string())?;
-            let nothing = || {
-                let loading = answer.loading.clone().map(RequestError::Loading);
-                let replaced = || {
-                    (action == Action::Replace).then(|| "no other code has this form".to_owned())
-                };
-                loading.map(|error| error.to_string()).or_else(replaced)
+        let name = name.map(str::to_owned);
+        let (files, nothing) = match self.files_to_rename(&asked, result, cx) {
+            Ok(Some(found)) => found,
+            Ok(None) => return,
+            Err(error) => return self.fail_rename(&asked, name.as_deref(), &error, cx),
+        };
+        let renaming = Renaming {
+            name,
+            referring: files.len(),
+            nothing,
+        };
+        let moves = asked.spot.moves.iter().cloned();
+        let moves = moves.map(|(from, to)| Operation::Rename(from, to));
+        let files = files.into_iter().chain(moves).collect();
+        let looking = self.look(asked, files, cx, move |assist, asked, found, cx| {
+            let shown = found.and_then(|found| assist.offer_rename(&asked, &renaming, &found, cx));
+            match shown {
+                Ok(Some(shown)) => assist.show(shown, cx.shell),
+                Ok(None) => {}
+                Err(error) => assist.fail_rename(&asked, renaming.name.as_deref(), &error, cx),
+            }
+            Ok(())
+        });
+        looking.expect("the failure of a rename is shown");
+    }
+
+    /// What the server wants to change for a new name, and what to say if that is
+    /// nothing. Returns `None` when the rename goes on in another way.
+    fn files_to_rename(
+        self: &Rc<Self>,
+        asked: &Asked,
+        result: Result<crate::servers::Answered, RequestError>,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<Option<Renames>, String> {
+        let action = asked.action;
+        let answer = result.map_err(|error| error.to_string())?;
+        let is_loading = answer.loading.is_some();
+        let loading = answer.loading.map(RequestError::Loading);
+        let nothing = match loading {
+            Some(error) => Some(error.to_string()),
+            None => (action == Action::Replace).then(|| "no other code has this form".to_owned()),
+        };
+        let found = answers::rename(answer.value)?;
+        let found = found.filter(|files| action != Action::RenameFiles || !files.is_empty());
+        if action == Action::RenameFiles
+            && found.is_none()
+            && !is_loading
+            && let Some(alone) = self.alone.take()
+        {
+            return alone(cx).map(|()| None).map_err(|error| error.to_string());
+        }
+        let Some(mut files) = found else {
+            return Err(nothing.unwrap_or_else(|| "there is nothing to rename here".into()));
+        };
+        if action == Action::Rename
+            && let Some(moves) = moved::only_moves(&files)
+            && (self.servers.check(asked.spot.document, moved::METHOD)).is_ok()
+        {
+            let spot = Spot {
+                moves: moves.into(),
+                ..asked.spot.clone()
             };
-            let found = answers::rename(answer.value)?;
-            let found = found.filter(|files| action != Action::RenameFiles || !files.is_empty());
-            if action == Action::RenameFiles
-                && found.is_none()
-                && answer.loading.is_none()
-                && let Some(alone) = self.alone.take()
-            {
-                return alone(cx).map(|()| None).map_err(|error| error.to_string());
-            }
-            let mut files = found.ok_or_else(|| {
-                nothing().unwrap_or_else(|| "there is nothing to rename here".into())
-            })?;
-            if action == Action::Rename
-                && let Some(moves) = moved::only_moves(&files)
-                && (self.servers.check(asked.spot.document, moved::METHOD)).is_ok()
-            {
-                let spot = Spot {
-                    moves: moves.into(),
-                    ..asked.spot
-                };
-                let asking = self.ask(Action::RenameFiles, spot, "", cx);
-                return asking.map(|()| None).map_err(|error| error.to_string());
-            }
-            asked.done.leave_out(&mut files);
-            let referring = files.len();
-            for (from, to) in asked.spot.moves.iter() {
-                files.extend(edits::renamed(from, to).map_err(|error| error.to_string())?);
-            }
-            if let Some(name) = discovery_name
-                && self
-                    .retry(asked.clone(), action, name, None, &files, cx)
-                    .map_err(|error| error.to_string())?
-            {
-                return Ok(None);
-            }
-            let plan = self
-                .plan(&asked, &files, cx.shell)
-                .map_err(|error| error.to_string())?;
-            if plan.is_empty()
-                && let Some(message) = nothing()
-            {
-                return Err(message);
-            }
-            let word = asked.word;
-            let summary = match plan.len() {
-                0 => format!("Renaming `{word}` changed nothing"),
-                _ if action == Action::RenameFiles => format!(
-                    "Renamed `{word}` and changed what refers to it in {}",
-                    counted(referring, "file")
-                ),
-                changed => format!(
-                    "{} in {}",
-                    action.summary(0, &word),
-                    counted(changed, "file")
-                ),
-            };
-            // A rule can find more than the user thinks of.
-            if action == Action::Replace {
-                return Ok(Some(Shown::preview(plan, summary)));
-            }
-            let in_tree = self.alone.take().is_some();
-            let mut shown = (self.offer(plan, summary, cx.shell)).map_err(|e| e.to_string())?;
-            if let Some(preview) = &mut shown.preview {
-                preview.in_tree = in_tree;
-            }
-            Ok(Some(shown))
-        })();
-        match result {
-            Ok(Some(shown)) => self.show(shown, cx.shell),
-            Ok(None) => {}
-            Err(error) => {
-                self.fail(action, &error, cx);
-                if let Some(name) = discovery_name {
-                    self.return_name(action, &spot, name, &error, cx.shell);
-                }
-            }
+            let asking = self.ask(Action::RenameFiles, spot, "", cx);
+            return asking.map(|()| None).map_err(|error| error.to_string());
+        }
+        asked.done.leave_out(&mut files);
+        Ok(Some((files, nothing)))
+    }
+
+    /// Makes the changes of a rename or lets the user check them. Returns `None` when the
+    /// server is asked once more, with the texts of closed files.
+    fn offer_rename(
+        self: &Rc<Self>,
+        asked: &Asked,
+        renaming: &Renaming,
+        (files, looked): &(Vec<Operation>, Looked),
+        cx: &mut CommandContext<'_>,
+    ) -> Result<Option<Shown>, String> {
+        let action = asked.action;
+        if let Some(name) = &renaming.name
+            && (self.retry(asked.clone(), name, None, (files, looked), cx))
+                .map_err(|error| error.to_string())?
+        {
+            return Ok(None);
+        }
+        let plan = (self.plan(asked, files, looked, cx.shell)).map_err(|e| e.to_string())?;
+        if plan.is_empty()
+            && let Some(message) = &renaming.nothing
+        {
+            return Err(message.clone());
+        }
+        let word = &asked.word;
+        let summary = match plan.len() {
+            0 => format!("Renaming `{word}` changed nothing"),
+            _ if action == Action::RenameFiles => format!(
+                "Renamed `{word}` and changed what refers to it in {}",
+                counted(renaming.referring, "file")
+            ),
+            changed => format!(
+                "{} in {}",
+                action.summary(0, word),
+                counted(changed, "file")
+            ),
+        };
+        // A rule can find more than the user thinks of.
+        if action == Action::Replace {
+            return Ok(Some(Shown::preview(plan, summary)));
+        }
+        let in_tree = self.alone.take().is_some();
+        let mut shown = (self.offer(plan, summary, cx.shell)).map_err(|e| e.to_string())?;
+        if let Some(preview) = &mut shown.preview {
+            preview.in_tree = in_tree;
+        }
+        Ok(Some(shown))
+    }
+
+    /// Tells why a rename came to nothing. The user can correct the `name`, if this was
+    /// the first try.
+    fn fail_rename(
+        &self,
+        asked: &Asked,
+        name: Option<&str>,
+        error: &str,
+        cx: &mut CommandContext<'_>,
+    ) {
+        self.fail(asked.action, &error, cx);
+        if let Some(name) = name {
+            self.return_name(asked.action, &asked.spot, name, &error, cx.shell);
         }
     }
 
@@ -1003,12 +1081,13 @@ impl Assist {
         &self,
         asked: &Asked,
         operations: &[Operation],
+        looked: &Looked,
         shell: &Shell,
     ) -> Result<WorkspaceEdit, EditError> {
         crate::edits::plan(
             shell,
             &asked.known,
-            &asked.disk,
+            looked,
             &asked.synchronized,
             asked.spot.encoding,
             operations,
@@ -1193,29 +1272,40 @@ impl Assist {
             )));
         }
         self.cancel_requests();
-        if !matches!(choice.files.as_slice(), [Operation::Edit(file)] if file.path == asked.spot.path)
-            && self.retry(
-                asked.clone(),
-                if asked.action == Action::OrganizeImports {
-                    asked.action
-                } else {
-                    Action::CodeActions
-                },
-                "",
-                Some(choice.clone()),
-                &choice.files,
-                cx,
-            )?
+        if matches!(choice.files.as_slice(), [Operation::Edit(file)] if file.path == asked.spot.path)
         {
-            return Ok(());
+            return self.offer_choice(&asked, &choice, &Looked::default(), cx);
         }
-        self.offer_choice(&asked, &choice, cx)
+        let files = choice.files.clone();
+        self.look(asked, files, cx, move |assist, asked, found, cx| {
+            let (files, looked) = found.map_err(CommandError::failed)?;
+            let retried = Some(choice.clone());
+            if assist.retry(asked.clone(), "", retried, (&files, &looked), cx)? {
+                return Ok(());
+            }
+            assist.offer_choice(&asked, &Choice { files, ..choice }, &looked, cx)
+        })
+    }
+
+    /// Offers a choice once the files are read that it is about.
+    fn look_and_offer(
+        self: &Rc<Self>,
+        asked: Asked,
+        choice: Choice,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<(), CommandError> {
+        let files = choice.files.clone();
+        self.look(asked, files, cx, move |assist, asked, found, cx| {
+            let (files, looked) = found.map_err(CommandError::failed)?;
+            assist.offer_choice(&asked, &Choice { files, ..choice }, &looked, cx)
+        })
     }
 
     fn offer_choice(
         &self,
         asked: &Asked,
         choice: &Choice,
+        looked: &Looked,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
         let not_applied = |reason: &dyn std::fmt::Display| {
@@ -1228,7 +1318,7 @@ impl Assist {
             return Err(not_applied(&RequestError::Outdated));
         }
         let plan = self
-            .plan(asked, &choice.files, cx.shell)
+            .plan(asked, &choice.files, looked, cx.shell)
             .map_err(|e| not_applied(&e))?;
         let summary = if plan.is_empty() {
             format!("`{}` changed nothing", choice.label)

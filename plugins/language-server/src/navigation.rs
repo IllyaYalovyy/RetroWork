@@ -2,16 +2,16 @@
 //!
 //! One search runs at a time; a new one withdraws the one still waiting. An
 //! answer for text that changed meanwhile is refused by
-//! [`LanguageServers::request`]. The worker reads the lines that the answer
-//! names, from the text that the server had: the one of an open document when it
-//! was asked, or else the file. From then on the list follows the edits (see
+//! [`LanguageServers::request`]. The lines that the answer names are read from the
+//! text that the server had: the one of an open document when it was asked, or
+//! else the file. From then on the list follows the edits (see
 //! [`retrowork_editor::found`]), so every result leads to its line.
 
 pub(crate) mod symbol_search;
 
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
     rc::Rc,
 };
@@ -27,18 +27,19 @@ use lsp_types::{
         Request as _,
     },
 };
-use retrowork_editor::found::{FoundFile, FoundLine, FoundList, FoundLists, SeenText};
+use retrowork_editor::found::{FoundFile, FoundList, FoundLists, SeenText};
 use retrowork_platform::{
-    BarModel, CodeMark, CommandContext, CommandError, DocumentId, DocumentObserver as _,
-    FocusTarget, Followed, RowKind, Shell, TextPoint, Tone, TreeModel, ViewContent, ViewEvent,
-    ViewId, ViewProvider, document_session::DocumentSession,
+    BarModel, CommandContext, CommandError, DocumentId, DocumentObserver as _, FocusTarget,
+    Followed, RowKind, Shell, TextPoint, Tone, TreeModel, ViewContent, ViewEvent, ViewId,
+    ViewProvider,
+    document_session::DocumentSession,
+    host::{Host, Running},
 };
-use ropey::{LineType, Rope};
 use serde_json::Value;
 
 use crate::{
     LanguageServers, RequestError, RequestHandle, VIEW_LOCATIONS,
-    files::{FileWorker, Looked},
+    places::{self, At, ReadFile, ReadPlaces},
     servers::{file_name, path_of},
     symbols,
     text::{self, Encoding},
@@ -163,17 +164,14 @@ pub struct Navigation {
     summary: RefCell<String>,
     lists: Rc<FoundLists>,
     symbols: RefCell<Option<SymbolSearch>>,
+    host: Host,
     /// Reads the lines of the latest answer.
-    files: FileWorker,
+    reading: RefCell<Option<Running>>,
 }
 
 impl Navigation {
-    /// Searches through `servers`. `files` reads the lines of the answers.
-    pub(crate) fn new(
-        servers: Rc<LanguageServers>,
-        lists: Rc<FoundLists>,
-        files: FileWorker,
-    ) -> Self {
+    /// Searches through `servers`. The files of the answers are on `host`.
+    pub(crate) fn new(servers: Rc<LanguageServers>, lists: Rc<FoundLists>, host: Host) -> Self {
         Self {
             servers,
             pending: RefCell::default(),
@@ -182,7 +180,8 @@ impl Navigation {
             summary: RefCell::default(),
             lists,
             symbols: RefCell::default(),
-            files,
+            host,
+            reading: RefCell::default(),
         }
     }
 
@@ -197,14 +196,12 @@ impl Navigation {
     }
 
     /// Cancels the pending request and file reads before replacing their results.
-    fn begin_search(&self) -> u64 {
+    fn begin_search(&self) {
         if let Some(previous) = self.pending.take() {
             self.servers.cancel(&previous);
         }
-        let serial = self.serial.get() + 1;
-        self.serial.set(serial);
-        self.files.cancel();
-        serial
+        self.serial.set(self.serial.get() + 1);
+        self.reading.take();
     }
 
     /// Starts a search from the cursor or a supplied definition position.
@@ -370,7 +367,7 @@ impl Navigation {
         }
     }
 
-    /// Has the worker read the lines of the results, and then shows them.
+    /// Has the lines of the results read, and then shows them.
     fn read_results(
         &self,
         answer: Answer,
@@ -383,32 +380,63 @@ impl Navigation {
             Ok(places) => places,
             Err(error) => return query.report(&error, cx),
         };
-        let (encoding, inbox) = (answer.encoding, cx.services.inbox());
-        let submitted = self.files.submit(
-            by_file(places),
-            move |places, looked| read_file(places, looked, &open, encoding),
-            move |mut files| {
-                answer.arrange(&mut files);
-                let _ = inbox.post_blocking(Box::new(move |cx| {
-                    if let Some(navigation) = cx.services.get::<Navigation>() {
-                        navigation.show(&answer, files, cx);
-                    }
-                }));
+        let encoding = answer.encoding;
+        self.read_lines(
+            places,
+            open,
+            encoding,
+            move |navigation, files, cx| match files {
+                Ok(mut files) => {
+                    answer.arrange(&mut files);
+                    navigation.show(&answer, files, cx);
+                }
+                Err(error) => {
+                    let error = format!("cannot read the files of the results: {error}");
+                    query.report(&error, cx);
+                }
             },
         );
-        if let Err(error) = submitted {
-            let error = format!("cannot read the files of the results: {error}");
-            query.report(&error, cx);
-        }
+    }
+
+    /// Reads the lines of `places` and gives them to `then`, unless a new search begins
+    /// before. A text in `open` counts instead of the file that has it.
+    fn read_lines(
+        &self,
+        places: Vec<Place>,
+        open: OpenDocuments,
+        encoding: Encoding,
+        then: impl FnOnce(&Self, Result<Vec<FoundFile>, String>, &mut CommandContext<'_>) + 'static,
+    ) {
+        let (groups, files): (Vec<_>, Vec<_>) = by_file(places).into_iter().unzip();
+        let read = ReadPlaces {
+            files: (files.iter())
+                .map(|(path, places)| (path.as_path().into(), places.clone()))
+                .collect(),
+            open: open.keys().map(|path| path.as_path().into()).collect(),
+            encoding,
+        };
+        let reading = self.host.ask(read, move |read, cx| {
+            let Some(navigation) = cx.services.get::<Self>() else {
+                return;
+            };
+            navigation.reading.take();
+            let found = read.map(|read| {
+                let asked = groups.into_iter().zip(files);
+                (asked.zip(read))
+                    .map(|((group, (_, places)), read)| {
+                        found_file(group, &places, read, &open, encoding)
+                    })
+                    .collect()
+            });
+            then(&navigation, found, cx);
+        });
+        *self.reading.borrow_mut() = Some(reading);
     }
 
     /// Goes to a single definition, or lists what was found. Nothing is shown if
     /// the document asked about was edited, saved under another name or closed
     /// while the lines were read.
     fn show(&self, answer: &Answer, mut files: Vec<FoundFile>, cx: &mut CommandContext<'_>) {
-        if answer.serial != self.serial.get() {
-            return;
-        }
         let query = answer.query;
         if !answer.is_current(&self.servers, cx.shell) {
             query.report(&RequestError::Outdated.to_string(), cx);
@@ -446,82 +474,41 @@ impl Navigation {
     }
 }
 
-/// The places of each file, in the order in which the files were named first.
-fn by_file(places: Vec<Place>) -> Vec<(PathBuf, Vec<Place>)> {
-    let mut files: Vec<(PathBuf, Vec<Place>)> = Vec::new();
+/// The places in each file, in the order in which the files were named first, with the
+/// row above them.
+fn by_file(places: Vec<Place>) -> Vec<(&'static str, (PathBuf, Vec<At>))> {
+    let mut files: Vec<(&'static str, (PathBuf, Vec<At>))> = Vec::new();
     let mut known = HashMap::new();
     for place in places {
         let file = *known
             .entry((place.group, place.path.clone()))
             .or_insert_with(|| {
-                files.push((place.path.clone(), Vec::new()));
+                files.push((place.group, (place.path, Vec::new())));
                 files.len() - 1
             });
-        files[file].1.push(place);
+        files[file].1.1.push(place.at);
     }
     files
 }
 
-/// Reads the lines of `places`, which are in the file that was looked at, from
-/// the text that the server had of it.
-fn read_file(
-    places: Vec<Place>,
-    looked: Looked,
+/// The file with the lines of `places` in the text that the server had of it.
+fn found_file(
+    group: &str,
+    places: &[At],
+    read: ReadFile,
     open: &OpenDocuments,
     encoding: Encoding,
 ) -> FoundFile {
-    let seen = open.get(&looked.identity).cloned();
-    let text = match &seen {
-        Some(seen) => seen.text.clone(),
-        None => Rope::from_str(&looked.text.unwrap_or_default()),
-    };
-    let group = places.first().map_or("", |place| place.group);
-    let count = text.len_lines(LineType::LF_CR);
-    let mut lines: BTreeMap<usize, (Vec<CodeMark>, Option<String>)> = BTreeMap::new();
-    for place in places {
-        let row = place.range.start.line as usize;
-        let (marks, detail) = lines.entry(row).or_default();
-        *detail = detail.take().or(place.detail);
-        if row < count {
-            let start = text.line_to_byte_idx(row, LineType::LF_CR);
-            let end = text::line_content(&text, row).len();
-            let byte = |position| {
-                text::offset(&text, position, encoding)
-                    .map_or(end, |offset| (offset - start).min(end))
-            };
-            marks.push(CodeMark {
-                range: byte(place.range.start)..byte(place.range.end),
-                replacement: None,
-            });
-        }
-    }
-    let lines = lines.into_iter().map(|(row, (mut marks, detail))| {
-        marks.sort_by_key(|mark| mark.range.start);
-        let mut end = 0;
-        marks.retain(|mark| {
-            let is_apart = mark.range.start >= end;
-            end = end.max(mark.range.end);
-            is_apart
-        });
-        let line = if row < count {
-            text::line_content(&text, row).to_string()
-        } else {
-            String::new()
-        };
-        let line = FoundLine::new(row, &line, marks);
-        match detail {
-            Some(detail) => line.with_detail(detail),
-            None => line,
-        }
-    });
+    let seen = open.get(&*read.path);
+    let from_window = || seen.map(|seen| places::lines(&seen.text, places, encoding));
     FoundFile {
-        path: looked.identity,
         name: String::new(),
         group: group.to_owned(),
         kind: RowKind::File,
-        lines: lines.collect(),
-        seen,
+        lines: read.lines.or_else(from_window).unwrap_or_default(),
+        seen: seen.cloned(),
         workspace: None,
+        path: read.path.into(),
     }
 }
 
@@ -621,9 +608,12 @@ impl Direction {
                 .filter_map(|call| Some((path_of(&call.from.uri)?, call)))
                 .flat_map(|(path, call)| {
                     (call.from_ranges.into_iter()).map(move |range| Place {
+                        path: path.clone(),
                         group: "Called from",
-                        detail: Some(format!("in {}", call.from.name)),
-                        ..Place::new(path.clone(), range)
+                        at: At {
+                            range,
+                            detail: Some(format!("in {}", call.from.name)),
+                        },
                     })
                 })
                 .take(limit)
@@ -718,20 +708,20 @@ type OpenDocuments = HashMap<PathBuf, SeenText>;
 #[derive(Clone, Debug)]
 struct Place {
     path: PathBuf,
-    range: Range,
     /// The row above the files that belong together.
     group: &'static str,
-    /// What to say behind its line.
-    detail: Option<String>,
+    at: At,
 }
 
 impl Place {
     fn new(path: PathBuf, range: Range) -> Self {
         Self {
             path,
-            range,
             group: "",
-            detail: None,
+            at: At {
+                range,
+                detail: None,
+            },
         }
     }
 }
@@ -856,37 +846,22 @@ impl ViewProvider for LocationsView {
 mod tests {
     use std::{
         fs,
-        sync::Arc,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
         time::{Duration, Instant},
     };
 
     use retrowork_editor::{COMMAND_BACK, COMMAND_SAVE, COMMAND_SAVE_AS, DOCUMENT_SOURCE};
+    use retrowork_host::files::{Access, Guarded, Paused};
     use retrowork_platform::{
         CommandId, DocumentKind, Platform, ViewTarget, document_session::SourceEvent,
     };
     use serde_json::json;
 
     use super::*;
-    use crate::{
-        files::{Look, tests::Controlled},
-        servers::open_session,
-    };
-
-    /// The module with a controlled way of looking at the files of results.
-    struct ControlledFiles(Look);
-
-    impl retrowork_platform::Module for ControlledFiles {
-        fn manifest(&self) -> retrowork_platform::ModuleManifest {
-            crate::LanguageServerModule.manifest()
-        }
-
-        fn activate(
-            &self,
-            cx: &mut retrowork_platform::ActivationContext<'_>,
-        ) -> Result<(), retrowork_platform::ActivationError> {
-            crate::activate(cx, FileWorker::new(Arc::clone(&self.0)))
-        }
-    }
+    use crate::servers::open_session;
 
     const PATIENCE: Duration = Duration::from_secs(20);
 
@@ -907,13 +882,12 @@ mod tests {
         }
     }
 
-    /// `main.rs` open in a platform whose searches wait until the test lets the
-    /// worker look at each file.
+    /// `main.rs` open in a platform whose files the test can hold.
     struct Asked {
         _directory: tempfile::TempDir,
         folder: PathBuf,
         platform: Platform,
-        files: Controlled,
+        files: Guarded,
         main: DocumentId,
     }
 
@@ -922,10 +896,11 @@ mod tests {
             let directory = tempfile::tempdir().unwrap();
             let folder = fs::canonicalize(directory.path()).unwrap();
             fs::write(folder.join("main.rs"), "fn main() { greet(); }\n").unwrap();
-            let (files, look) = Controlled::new();
+            let files = Guarded::disk();
             let mut platform = Platform::builder()
+                .files(Arc::new(files.clone()))
                 .module(retrowork_editor::EditorModule)
-                .module(ControlledFiles(look))
+                .module(crate::LanguageServerModule)
                 .build();
             assert!(platform.modules().iter().all(|module| module.is_active()));
             let main = open(&mut platform, &folder.join("main.rs"));
@@ -942,6 +917,17 @@ mod tests {
 
         fn file(&self, name: &str) -> PathBuf {
             self.folder.join(name)
+        }
+
+        /// Makes a link that only the answer of the server names. The first use of it, by
+        /// the work that reads the lines, is held.
+        fn hold_link(&self, name: &str, file: &Path) -> (PathBuf, Paused) {
+            let link = self.file(name);
+            std::os::unix::fs::symlink(file, &link).unwrap();
+            let held = link.clone();
+            let paused =
+                (self.files).pause(move |access, path| access == Access::Read && path == held);
+            (link, paused)
         }
 
         /// The front end reports each caret that it is asked to show.
@@ -978,15 +964,15 @@ mod tests {
         }
 
         /// Hands the answer `value` to a search for `query` in `main.rs`, as the
-        /// reply of a server does. The search looks at `looks` files.
-        fn answer(&mut self, query: Query, value: Value, looks: usize) {
-            let before = self.files.looks().len();
+        /// reply of a server does.
+        fn answer(&mut self, query: Query, value: Value) {
             let main = self.main;
             let navigation = self.platform.services().get::<Navigation>().unwrap();
             let session = self.platform.shell().document(main).unwrap();
             let session = session.provider.session().unwrap();
+            navigation.begin_search();
             let answer = Answer {
-                serial: navigation.begin_search(),
+                serial: navigation.serial.get(),
                 query,
                 subject: "greet".into(),
                 document: main,
@@ -1007,10 +993,6 @@ mod tests {
             let inbox = self.platform.services().inbox();
             inbox.try_post(Box::new(reply)).unwrap();
             self.platform.pump();
-            for look in 1..=looks {
-                self.files.wait_for_looks(before + look);
-                self.files.release();
-            }
         }
 
         fn tree(&self) -> TreeModel {
@@ -1064,16 +1046,16 @@ mod tests {
     #[test]
     fn a_slow_look_at_a_linked_file_keeps_the_ui_responsive_and_ends_at_its_place() {
         let mut asked = Asked::new();
-        let (lib, link) = (asked.file("lib.rs"), asked.file("link.rs"));
+        let lib = asked.file("lib.rs");
         let line = "pub const ROCKET: &str = \"🚀\"; pub fn greet() {}";
         fs::write(&lib, format!("{line}\n")).unwrap();
-        std::os::unix::fs::symlink(&lib, &link).unwrap();
+        let (link, held) = asked.hold_link("link.rs", &lib);
         let before = &line[..line.find("greet").unwrap()];
         let units = before.encode_utf16().count() as u32;
 
-        asked.answer(Query::Definition, location(&link, 0, units), 0);
-        asked.files.wait_for_looks(1);
-        // The UI goes on while the worker looks at the link.
+        asked.answer(Query::Definition, location(&link, 0, units));
+        held.wait(PATIENCE);
+        // The UI goes on while the link is looked at.
         asked.platform.shell().output().append("Row", Tone::Normal);
         let clear = CommandId::literal(retrowork_platform::core::COMMAND_CLEAR_OUTPUT);
         asked.platform.execute(&clear, None).unwrap();
@@ -1084,9 +1066,8 @@ mod tests {
             "nothing opened"
         );
 
-        asked.files.release();
+        drop(held);
         asked.until_shown("lib.rs", 1, before.chars().count() + 1);
-        assert_eq!(asked.files.looks(), [link]);
         let back = CommandId::literal(COMMAND_BACK);
         asked.platform.execute(&back, None).unwrap();
         asked.until("the search is shown", |asked| asked.shown().0 == "main.rs");
@@ -1109,7 +1090,7 @@ mod tests {
             location(&lib, 0, 7),
             location(&main, 0, 12),
         ]);
-        asked.answer(Query::References, references, 2);
+        asked.answer(Query::References, references);
         asked.until("the references are listed", |asked| {
             !asked.rows().is_empty()
         });
@@ -1167,11 +1148,12 @@ mod tests {
         let mut asked = Asked::new();
         let lib = asked.file("lib.rs");
         fs::write(&lib, "pub fn greet() {}\n").unwrap();
-        // The open target gets a line while the worker resolves its path.
+        // The open target gets a line while its path is resolved.
         open(&mut asked.platform, &lib);
         asked.platform.activate_document(asked.main);
-        asked.answer(Query::Definition, location(&lib, 0, 7), 0);
-        asked.files.wait_for_looks(1);
+        let (link, held) = asked.hold_link("link.rs", &lib);
+        asked.answer(Query::Definition, location(&link, 0, 7));
+        held.wait(PATIENCE);
         asked.edit("lib.rs", "// Moved down.\npub fn greet() {}\n");
         let save = CommandId::literal(COMMAND_SAVE);
         let (document, session) = open_session(asked.platform.shell(), &lib).unwrap();
@@ -1182,14 +1164,14 @@ mod tests {
             !status.dirty && !status.saving
         });
         asked.platform.activate_document(asked.main);
-        asked.files.release();
+        drop(held);
         asked.until_shown("lib.rs", 2, 8);
 
-        // The closed target changed after the worker read it.
+        // The closed target changed after it was read.
         let other = asked.file("other.rs");
         fs::write(&other, "pub fn greet() {}\n").unwrap();
         let references = json!([location(&other, 0, 7), location(&lib, 1, 7)]);
-        asked.answer(Query::References, references, 2);
+        asked.answer(Query::References, references);
         asked.until("the references are listed", |asked| asked.rows().len() == 2);
         fs::write(&other, "// One.\n// Two.\npub fn greet() {}\n").unwrap();
         asked.select("other.rs:1");
@@ -1202,9 +1184,16 @@ mod tests {
         let (first, second) = (asked.file("a.rs"), asked.file("b.rs"));
         fs::write(&first, "fn a() { greet(); }\n").unwrap();
         fs::write(&second, "fn b() { greet(); }\n").unwrap();
-        let references = json!([location(&first, 0, 9), location(&second, 0, 9)]);
-        asked.answer(Query::References, references, 0);
-        asked.files.wait_for_looks(1);
+        let (link, held) = asked.hold_link("link.rs", &first);
+        let references = json!([location(&link, 0, 9), location(&second, 0, 9)]);
+        asked.answer(Query::References, references);
+        held.wait(PATIENCE);
+        let is_read = Arc::new(AtomicBool::new(false));
+        let reads = Arc::clone(&is_read);
+        asked.files.set_guard(move |_, path| {
+            reads.fetch_or(path == second, Ordering::Relaxed);
+            Ok(())
+        });
 
         // Document symbols of the open file name only that file.
         let symbols = json!([{
@@ -1213,16 +1202,17 @@ mod tests {
             "range": location(&first, 0, 0)["range"],
             "selectionRange": location(&first, 0, 3)["range"],
         }]);
-        asked.answer(Query::Symbols, symbols, 0);
-        asked.files.release();
-        asked.files.wait_for_looks(2);
-        asked.files.release();
+        asked.answer(Query::Symbols, symbols);
         asked.until("the symbols are listed", |asked| asked.rows().len() == 1);
-        let looks = [first, asked.file("main.rs")];
-        assert_eq!(asked.files.looks(), looks, "the second was never read");
         assert_eq!(asked.rows(), ["1: fn main() { greet(); }"]);
         let summary = asked.tree().bar.unwrap().summary;
         assert_eq!(summary.unwrap(), "1 symbol in `greet`");
+
+        // Once the first search has ended, nothing can read a file any more.
+        drop(held);
+        let closing = asked.platform.begin_shutdown().unwrap();
+        closing.shutdown(PATIENCE).unwrap();
+        assert!(!is_read.load(Ordering::Relaxed), "nobody needs the second");
     }
 
     #[test]
@@ -1246,10 +1236,11 @@ mod tests {
             let mut asked = Asked::new();
             let lib = asked.file("lib.rs");
             fs::write(&lib, "pub fn greet() {}\n").unwrap();
-            asked.answer(Query::Definition, location(&lib, 0, 7), 0);
-            asked.files.wait_for_looks(1);
+            let (link, held) = asked.hold_link("link.rs", &lib);
+            asked.answer(Query::Definition, location(&link, 0, 7));
+            held.wait(PATIENCE);
             change(&mut asked);
-            asked.files.release();
+            drop(held);
             asked.until("the answer is refused", |asked| {
                 asked.platform.shell().status().ends_with(refused)
             });

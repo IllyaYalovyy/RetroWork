@@ -1,68 +1,133 @@
 //! A scripted adapter checks framing, typed replies, recovery and cleanup.
 
-use std::{fs, sync::mpsc, time::Duration};
-
-use retrowork_host::task::ProcessSpec;
-use retrowork_platform::{
-    dap::{
-        Client, Sendable, Update,
-        events::Event,
-        requests::{Command, InitializeArguments},
-        responses::ResponseBody,
+use std::{
+    fs,
+    path::Path,
+    sync::{
+        Arc,
+        mpsc::{self, Receiver},
     },
-    here,
+    time::Duration,
 };
 
-const SCRIPT: &str = r#"
+use retrowork_host::{
+    place::Place,
+    task::ProcessSpec,
+    work::{Handle, Told, Works},
+};
+use retrowork_platform::dap::{
+    Order, RunAdapter, Said, Sendable,
+    events::Event,
+    requests::{Command, InitializeArguments, Request, StackTraceArguments},
+    responses::ResponseBody,
+};
+
+const RECEIVE: &str = r#"
 import json, sys
 def receive():
     length = int(sys.stdin.buffer.readline().split(b':')[1])
     assert sys.stdin.buffer.readline() == b'\r\n'
     return json.loads(sys.stdin.buffer.read(length))
-def send(message):
+def send(**message):
     body = json.dumps(message).encode()
     sys.stdout.buffer.write(b'Content-Length: %d\r\n\r\n' % len(body) + body)
     sys.stdout.buffer.flush()
+"#;
 
+/// An adapter with all that it says.
+struct Adapter {
+    place: Place,
+    handle: Handle<Order>,
+    said: Receiver<Told<Said, Result<String, String>>>,
+    pid: String,
+}
+
+impl Adapter {
+    fn start(spec: ProcessSpec) -> Result<Self, String> {
+        let mut works = Works::default();
+        retrowork_platform::works(&mut works);
+        let place = Place::this_computer(works);
+        let (tell, said) = mpsc::channel();
+        let handle = place
+            .start(
+                RunAdapter(spec),
+                Arc::new(move |told| tell.send(told).is_ok()),
+            )
+            .unwrap();
+        match said.recv_timeout(Duration::from_secs(5)).unwrap() {
+            Told::Event(Said::Started { pid, environment }) => {
+                assert_eq!(environment.get("PATH"), std::env::var("PATH").ok().as_ref());
+                Ok(Self {
+                    place,
+                    handle,
+                    said,
+                    pid: pid.to_string(),
+                })
+            }
+            Told::Event(Said::Message(message)) => panic!("{message:?} came first"),
+            Told::Ended(ended) => Err(ended.expect_err("an adapter that runs says so")),
+        }
+    }
+
+    /// Starts `script` with Python, which can `receive` and `send` messages.
+    fn run(folder: &Path, script: &str, args: &[&str]) -> Self {
+        let script = format!("{RECEIVE}{script}");
+        let spec = ProcessSpec::new("python3", folder).args(["-c", script.as_str()]);
+        Self::start(spec.args(args.iter().copied())).unwrap()
+    }
+
+    fn ask(&self, seq: i64, command: Command) {
+        let request = Order::Ask(Box::new(Request { seq, command }));
+        assert!(self.handle.send(request));
+    }
+
+    fn initialize(&self) {
+        let arguments = InitializeArguments {
+            adapter_id: "test".into(),
+            ..Default::default()
+        };
+        self.ask(1, Command::Initialize(arguments));
+    }
+
+    fn message(&self) -> Sendable {
+        match self.said.recv_timeout(Duration::from_secs(5)).unwrap() {
+            Told::Event(Said::Message(message)) => *message,
+            other => panic!("{other:?} is no message"),
+        }
+    }
+
+    /// Why the connection closed.
+    fn end(&self) -> String {
+        match self.said.recv_timeout(Duration::from_secs(5)).unwrap() {
+            Told::Ended(Ok(reason)) => reason,
+            other => panic!("{other:?} is not the end"),
+        }
+    }
+}
+
+fn is_running(pid: &str) -> bool {
+    Path::new("/proc").join(pid.trim()).exists()
+}
+
+#[test]
+fn a_scripted_adapter_answers_initialize_then_crashes_and_can_be_restarted() {
+    let folder = tempfile::tempdir().unwrap();
+    let script = r#"
 request = receive()
 assert request['type'] == 'request'
 assert request['command'] == 'initialize'
 assert request['arguments']['adapterID'] == 'test'
 assert 'supportsRunInTerminalRequest' not in request['arguments']
-send(dict(seq=1, type='response', command='initialize', request_seq=request['seq'],
-          success=True, body={'supportsConfigurationDoneRequest':True}))
-send(dict(seq=2, type='event', event='futureEvent', body={}))
-send(dict(seq=3, type='event', event='initialized'))
+send(seq=1, type='response', command='initialize', request_seq=request['seq'],
+     success=True, body={'supportsConfigurationDoneRequest':True})
+send(seq=2, type='event', event='futureEvent', body={})
+send(seq=3, type='event', event='initialized')
 raise SystemExit(27)
 "#;
-
-fn init(client: &Client) {
-    let seq = client
-        .request(Command::Initialize(InitializeArguments {
-            adapter_id: "test".into(),
-            ..Default::default()
-        }))
-        .unwrap();
-    assert_eq!(seq, 1);
-}
-
-#[test]
-fn a_scripted_adapter_answers_initialize_then_crashes_and_can_be_restarted() {
-    let tmp = tempfile::tempdir().unwrap();
-    let spec = ProcessSpec::new("python3", tmp.path()).args(["-c", SCRIPT]);
     for _ in 0..2 {
-        let (send, receive) = mpsc::channel();
-        let client = Client::start(&spec, move |event| {
-            let _ = send.send(event);
-        })
-        .unwrap();
-        let pid = client.pid();
-        init(&client);
-        let next = || receive.recv_timeout(Duration::from_secs(5)).unwrap();
-        let Update::Message(message) = next() else {
-            panic!("missing initialize response")
-        };
-        let Sendable::Response(response) = *message else {
+        let adapter = Adapter::run(folder.path(), script, &[]);
+        adapter.initialize();
+        let Sendable::Response(response) = adapter.message() else {
             panic!("not a response")
         };
         assert_eq!(response.request_seq, 1);
@@ -71,39 +136,84 @@ fn a_scripted_adapter_answers_initialize_then_crashes_and_can_be_restarted() {
             matches!(response.body, Some(ResponseBody::Initialize(capabilities))
             if capabilities.supports_configuration_done_request == Some(true))
         );
-        assert!(
-            matches!(next(), Update::Message(event) if matches!(*event, Sendable::Event(Event::Initialized)))
-        );
-        assert!(matches!(next(), Update::Closed(reason) if reason.contains("status 27")));
-        assert!(fs::metadata(format!("/proc/{pid}")).is_err());
+        let event = adapter.message();
+        assert!(matches!(event, Sendable::Event(Event::Initialized)));
+        let reason = adapter.end();
+        assert!(reason.contains("status 27"), "{reason}");
+        assert!(!is_running(&adapter.pid));
     }
 }
 
 #[test]
 fn a_missing_adapter_and_a_broken_frame_have_distinct_reasons() {
-    let tmp = tempfile::tempdir().unwrap();
-    assert!(
-        Client::start(
-            &ProcessSpec::new("/nonexistent/debug-adapter", tmp.path()),
-            |_| {}
-        )
-        .err()
-        .unwrap()
-        .contains("cannot start")
-    );
-    let (send, receive) = mpsc::channel();
-    let spec =
-        ProcessSpec::new("sh", tmp.path()).args(["-c", "printf 'bad framing\\n'; exec sleep 10"]);
-    let client = Client::start(&spec, move |event| {
-        let _ = send.send(event);
-    })
-    .unwrap();
-    let pid = client.pid();
-    assert!(
-        matches!(receive.recv_timeout(Duration::from_secs(3)).unwrap(), Update::Closed(reason)
-        if reason.contains("invalid adapter output"))
-    );
-    assert!(fs::metadata(format!("/proc/{pid}")).is_err());
+    let folder = tempfile::tempdir().unwrap();
+    let missing = ProcessSpec::new("/nonexistent/debug-adapter", folder.path());
+    let reason = Adapter::start(missing).err().unwrap();
+    assert!(reason.contains("cannot start"), "{reason}");
+
+    let broken = "printf 'bad framing\\n'; exec sleep 10";
+    let broken = ProcessSpec::new("sh", folder.path()).args(["-c", broken]);
+    let adapter = Adapter::start(broken).unwrap();
+    let reason = adapter.end();
+    assert!(reason.contains("invalid adapter output"), "{reason}");
+    assert!(!is_running(&adapter.pid));
+}
+
+/// A program can name sources of the computer that built it.
+#[test]
+fn a_stack_names_only_sources_that_are_there() {
+    let folder = tempfile::tempdir().unwrap();
+    let there = folder.path().join("there.rs");
+    fs::write(&there, "").unwrap();
+    let script = r#"
+request = receive()
+frames = [dict(id=1, name='f', line=1, column=1, source=dict(name='s', path=path))
+          for path in [sys.argv[1], 'there.rs', '', '/rustc/0123/library/core.rs']]
+frames.append(dict(id=2, name='g', line=0, column=0))
+send(seq=1, type='response', command='stackTrace', request_seq=request['seq'],
+     success=True, body=dict(stackFrames=frames))
+"#;
+    let there = there.to_str().unwrap();
+    let adapter = Adapter::run(folder.path(), script, &[there]);
+    adapter.ask(1, Command::StackTrace(StackTraceArguments::default()));
+    let Sendable::Response(response) = adapter.message() else {
+        panic!("not a response")
+    };
+    let Some(ResponseBody::StackTrace(stack)) = response.body else {
+        panic!("not a stack")
+    };
+    let sources: Vec<_> = (stack.stack_frames.into_iter())
+        .map(|frame| frame.source.map(|source| source.path))
+        .collect();
+    let known = |path: &str| Some(Some(path.to_owned()));
+    let expected = [
+        known(there),
+        known("there.rs"),
+        Some(None),
+        Some(None),
+        None,
+    ];
+    assert_eq!(sources, expected);
+}
+
+/// What the user asked for last still reaches an adapter when the window closes.
+#[test]
+fn an_adapter_ends_by_itself_after_the_window_let_go() {
+    let folder = tempfile::tempdir().unwrap();
+    let script = r#"
+from pathlib import Path
+while (request := receive())['command'] != 'disconnect':
+    pass
+Path('disconnected').write_text('by itself')
+"#;
+    let adapter = Adapter::run(folder.path(), script, &[]);
+    adapter.initialize();
+    adapter.ask(2, Command::Disconnect(Default::default()));
+    drop(adapter.handle);
+    assert!(adapter.place.close(Duration::from_secs(5)));
+    let left = fs::read_to_string(folder.path().join("disconnected")).unwrap();
+    assert_eq!(left, "by itself");
+    assert!(!is_running(&adapter.pid));
 }
 
 #[cfg(target_os = "linux")]
@@ -126,12 +236,10 @@ fn forced_teardown_keeps_its_supervisor_past_the_grace_period() {
 
 #[cfg(target_os = "linux")]
 fn separate_tree(mode: &str, expected: &str) {
-    let tmp = tempfile::tempdir().unwrap();
+    let folder = tempfile::tempdir().unwrap();
     let script = r#"
-import json, os, pathlib, signal, subprocess, sys, time
-length = int(sys.stdin.buffer.readline().split(b':')[1])
-assert sys.stdin.buffer.readline() == b'\r\n'
-assert json.loads(sys.stdin.buffer.read(length))["command"] == "initialize"
+import os, pathlib, signal, subprocess, time
+assert receive()["command"] == "initialize"
 leader_exits = sys.argv[1] == "exit-first"
 child = subprocess.Popen([sys.executable, "-c", """
 import pathlib, subprocess, sys, time
@@ -148,33 +256,23 @@ if leader_exits:
 else:
     while not pathlib.Path("child").exists():
         time.sleep(0.01)
-body = json.dumps(dict(seq=1, type="event", event="process", body=dict(
-    name="inferior", systemProcessId=child.pid, isLocalProcess=True, startMethod="process"))).encode()
-sys.stdout.buffer.write(b'Content-Length: %d\r\n\r\n' % len(body) + body)
-sys.stdout.buffer.flush()
+send(seq=1, type="event", event="process", body=dict(
+    name="inferior", systemProcessId=child.pid, isLocalProcess=True, startMethod="process"))
 if sys.argv[1] == "crash":
     os.kill(os.getpid(), signal.SIGKILL)
 if sys.argv[1] == "force":
     time.sleep(30)
 "#;
-    let (send, receive) = mpsc::channel();
-    let spec = ProcessSpec::new("python3", tmp.path()).args(["-c", script, mode]);
-    let client = Client::start(&spec, move |event| {
-        let _ = send.send(event);
-    })
-    .unwrap();
-    init(&client);
-    let Update::Message(event) = receive.recv_timeout(Duration::from_secs(5)).unwrap() else {
-        panic!("missing process event");
-    };
-    let Sendable::Event(Event::Process(inferior)) = *event else {
+    let adapter = Adapter::run(folder.path(), script, &[mode]);
+    adapter.initialize();
+    let Sendable::Event(Event::Process(inferior)) = adapter.message() else {
         panic!("not a process event");
     };
     let pids = [
-        client.pid().to_string(),
-        fs::read_to_string(tmp.path().join("adapter")).unwrap(),
+        adapter.pid.clone(),
+        fs::read_to_string(folder.path().join("adapter")).unwrap(),
         inferior.system_process_id.unwrap().to_string(),
-        fs::read_to_string(tmp.path().join("child")).unwrap(),
+        fs::read_to_string(folder.path().join("child")).unwrap(),
     ];
     if mode == "force" {
         use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
@@ -191,23 +289,18 @@ if sys.argv[1] == "force":
             pidfd_send_signal(&supervisor, Signal::CONT)
         });
         let start = Instant::now();
-        drop(client);
+        assert!(adapter.handle.send(Order::Kill));
         let elapsed = start.elapsed();
         resume
             .join()
             .unwrap()
             .expect("supervisor was killed before it could reap its tree");
-        assert!(elapsed < CANCEL_GRACE, "drop blocked on debugger cleanup");
+        assert!(elapsed < CANCEL_GRACE, "the window waited for the cleanup");
     }
-    assert!(
-        matches!(receive.recv_timeout(Duration::from_secs(5)).unwrap(), Update::Closed(reason)
-        if reason.contains(expected))
-    );
+    let reason = adapter.end();
+    assert!(reason.contains(expected), "{reason}");
     for pid in pids {
-        assert!(
-            fs::metadata(format!("/proc/{pid}")).is_err(),
-            "PID {pid} was not reaped"
-        );
+        assert!(!is_running(&pid), "PID {pid} was not reaped");
     }
 }
 
@@ -216,13 +309,9 @@ if sys.argv[1] == "force":
 fn adopted_helpers_are_reaped_while_the_adapter_runs() {
     use std::{thread, time::Instant};
 
-    let tmp = tempfile::tempdir().unwrap();
+    let folder = tempfile::tempdir().unwrap();
     let script = r#"
-import json, os, subprocess, sys
-def receive():
-    size = int(sys.stdin.buffer.readline().split(b':')[1])
-    assert sys.stdin.buffer.readline() == b'\r\n'
-    return json.loads(sys.stdin.buffer.read(size))
+import os, subprocess
 receive()
 helpers = subprocess.check_output([sys.executable, "-c", """
 import subprocess
@@ -233,43 +322,28 @@ with open("helpers", "wb") as output:
     output.write(helpers)
 with open("adapter", "w") as output:
     output.write(str(os.getpid()))
-body = json.dumps(dict(seq=1, type="event", event="initialized")).encode()
-sys.stdout.buffer.write(b'Content-Length: %d\r\n\r\n' % len(body) + body)
-sys.stdout.buffer.flush()
+send(seq=1, type="event", event="initialized")
 assert receive()["command"] == "threads"
 sys.exit(29)
 "#;
-    let (send, receive) = mpsc::channel();
-    let spec = ProcessSpec::new("python3", tmp.path()).args(["-c", script]);
-    let client = Client::start(&spec, move |event| {
-        let _ = send.send(event);
-    })
-    .unwrap();
-    init(&client);
-    assert!(matches!(
-        receive.recv_timeout(Duration::from_secs(5)).unwrap(),
-        Update::Message(_)
-    ));
-    let helpers = fs::read_to_string(tmp.path().join("helpers")).unwrap();
+    let adapter = Adapter::run(folder.path(), script, &[]);
+    adapter.initialize();
+    adapter.message();
+    let helpers = fs::read_to_string(folder.path().join("helpers")).unwrap();
     assert_eq!(helpers.lines().count(), 8);
     let deadline = Instant::now() + Duration::from_secs(5);
-    while helpers
-        .lines()
-        .any(|pid| fs::metadata(format!("/proc/{pid}")).is_ok())
-    {
+    while helpers.lines().any(is_running) {
         assert!(
             Instant::now() < deadline,
             "adopted helpers were not reaped live"
         );
         thread::sleep(Duration::from_millis(10));
     }
-    let adapter = fs::read_to_string(tmp.path().join("adapter")).unwrap();
-    assert!(fs::metadata(format!("/proc/{adapter}")).is_ok());
-    client.request(Command::Threads).unwrap();
-    assert!(
-        matches!(receive.recv_timeout(Duration::from_secs(5)).unwrap(), Update::Closed(reason)
-        if reason.contains("status 29"))
-    );
+    let pid = fs::read_to_string(folder.path().join("adapter")).unwrap();
+    assert!(is_running(&pid));
+    adapter.ask(2, Command::Threads);
+    let reason = adapter.end();
+    assert!(reason.contains("status 29"), "{reason}");
 }
 
 #[cfg(target_os = "linux")]
@@ -279,15 +353,9 @@ fn a_debugger_does_not_adopt_an_unrelated_tasks_orphan() {
 
     use retrowork_host::task::Process;
 
-    let tmp = tempfile::tempdir().unwrap();
-    let (send, receive) = mpsc::channel();
-    let debugger = Client::start(
-        &ProcessSpec::new("sleep", tmp.path()).args(["30"]),
-        move |event| {
-            let _ = send.send(event);
-        },
-    )
-    .unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let sleeps = ProcessSpec::new("sleep", folder.path()).args(["30"]);
+    let debugger = Adapter::start(sleeps).unwrap();
     let orphan = r#"setsid sh -c '
         echo $$
         n=0
@@ -295,11 +363,8 @@ fn a_debugger_does_not_adopt_an_unrelated_tasks_orphan() {
             sleep 0.05
             n=$((n+1))
         done' &"#;
-    let (unrelated, _, output) = Process::start(
-        &here(),
-        &ProcessSpec::new("sh", tmp.path()).args(["-c", orphan]),
-    )
-    .unwrap();
+    let orphan = ProcessSpec::new("sh", folder.path()).args(["-c", orphan]);
+    let (unrelated, _, output) = Process::start(&debugger.place, &orphan).unwrap();
     let mut output = BufReader::new(output);
     let mut pid = String::new();
     output.read_line(&mut pid).unwrap();
@@ -316,13 +381,10 @@ fn a_debugger_does_not_adopt_an_unrelated_tasks_orphan() {
         .parse()
         .unwrap();
     assert_ne!(parent, std::process::id());
-    drop(debugger);
-    assert!(matches!(
-        receive.recv_timeout(Duration::from_secs(3)).unwrap(),
-        Update::Closed(_)
-    ));
-    assert!(fs::metadata(format!("/proc/{}", pid.trim())).is_ok());
-    fs::write(tmp.path().join("release"), "").unwrap();
+    assert!(debugger.handle.send(Order::Kill));
+    debugger.end();
+    assert!(is_running(&pid));
+    fs::write(folder.path().join("release"), "").unwrap();
     pid.clear();
     assert_eq!(output.read_line(&mut pid).unwrap(), 0);
 }

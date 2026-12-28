@@ -10,7 +10,6 @@ use crate::{
     files::{Disk, Files},
     lock,
     running::{Running, RunningWork},
-    task::Group,
     work::{Cancellation, Handle, Lost, Sink, Work, Works, start},
 };
 
@@ -35,10 +34,16 @@ struct Inner {
 /// The programs that works have started.
 #[derive(Default)]
 struct Programs {
-    running: Vec<Weak<Group>>,
+    running: Vec<Weak<dyn Program>>,
     /// Those that are being started and cannot be killed yet.
     starting: usize,
     is_closed: bool,
+}
+
+/// A program that runs at a place, with all that it has started.
+pub trait Program: Send + Sync {
+    /// Kills it without waiting for its end.
+    fn kill(&self);
 }
 
 impl Place {
@@ -121,14 +126,16 @@ impl Place {
     pub fn kill_programs(&self) -> bool {
         let mut programs = lock(&self.0.programs);
         programs.is_closed = true;
-        for group in programs.running.iter().filter_map(Weak::upgrade) {
-            group.stop_now();
+        for program in programs.running.iter().filter_map(Weak::upgrade) {
+            program.kill();
         }
         programs.starting == 0
     }
 
-    /// Announces a program. Until the result is dropped, it counts as starting.
-    pub(crate) fn start_program(&self) -> Result<StartingProgram, String> {
+    /// Announces a program that a work starts by itself, which [`crate::task`] does for
+    /// most of them. Until the result is dropped, it counts as starting. Fails when no
+    /// programs run here, or none may start any more.
+    pub fn start_program(&self) -> Result<StartingProgram, String> {
         if !self.0.has_programs {
             return Err("there are only files here".into());
         }
@@ -156,13 +163,14 @@ impl Place {
 pub struct StartingProgram(Place);
 
 impl StartingProgram {
-    /// Lets the program be killed with all others, which may be right now.
-    pub(crate) fn has_started(self, group: &Arc<Group>) {
+    /// Lets the program be killed with all others, which may be right now. That goes on
+    /// until the last hold on it is dropped.
+    pub fn has_started(self, program: &Arc<dyn Program>) {
         let mut programs = lock(&self.0.0.programs);
-        programs.running.retain(|group| group.strong_count() > 0);
-        programs.running.push(Arc::downgrade(group));
+        programs.running.retain(|other| other.strong_count() > 0);
+        programs.running.push(Arc::downgrade(program));
         if programs.is_closed {
-            group.stop_now();
+            program.kill();
         }
     }
 }

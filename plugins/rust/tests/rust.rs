@@ -9,7 +9,10 @@ use std::{
     os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
     rc::Rc,
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -17,8 +20,7 @@ use lsp_types::request::{Completion, Request as _};
 use retrowork_cargo::{CargoModule, CargoProvider};
 use retrowork_editor::{DOCUMENT_SOURCE, EditorModule};
 use retrowork_host::{
-    files::Files,
-    files::{Access, Guarded},
+    files::{Access, Files, Guarded, Memory},
     task::{Captured, OutputLine, ProcessSpec},
     work::Works,
 };
@@ -62,20 +64,16 @@ fn package() -> tempfile::TempDir {
 
 #[test]
 fn rust_files_are_analysed_with_their_nearest_cargo_package() {
-    let package = package();
-    let root = package.path();
-    fs::create_dir_all(root.join("member/src")).unwrap();
-    fs::write(root.join("member/Cargo.toml"), "").unwrap();
-    assert_eq!(
-        cargo_root(&root.join("src/lib.rs")),
-        Some(root.to_path_buf())
-    );
-    assert_eq!(
-        cargo_root(&root.join("member/src/main.rs")),
-        Some(root.join("member"))
-    );
-    let outside = tempfile::tempdir().unwrap();
-    assert_eq!(cargo_root(&outside.path().join("main.rs")), None);
+    let files: Files = Arc::new(Memory::new());
+    for folder in ["/app", "/app/member"].map(Path::new) {
+        files.create_dir_all(folder).unwrap();
+        files.write(&folder.join("Cargo.toml"), b"").unwrap();
+    }
+    let package = |file| cargo_root(&files, Path::new(file));
+    assert_eq!(package("/app/src/lib.rs"), Some("/app".into()));
+    let member = "/app/member/src/main.rs";
+    assert_eq!(package(member), Some("/app/member".into()));
+    assert_eq!(package("/other/main.rs"), None);
 }
 
 #[test]
@@ -1651,10 +1649,13 @@ fn module_is_highlighted(platform: &mut Platform, name: &str) {
 /// module another name as `ask` does it. Returns the crate root and the module.
 fn rename_module(
     root: &Path,
-    platform: &mut Platform,
     name: &str,
     ask: impl Fn(&mut Platform, DocumentId),
-) -> [DocumentId; 2] {
+) -> (Platform, [DocumentId; 2]) {
+    let files = Guarded::disk();
+    let builder = platform_builder().files(Arc::new(files.clone()));
+    let mut app = builder.build();
+    let platform = &mut app;
     fs::create_dir_all(root.join("src/parser")).unwrap();
     for (path, text) in NESTED_MODULES {
         fs::write(root.join(path), text).unwrap();
@@ -1685,7 +1686,26 @@ fn rename_module(
             platform.answer_confirmation(&question, false);
         }
     }
+    // The modules are read once more after the files moved and before the edit is made.
+    let looks = Arc::new(AtomicUsize::new(0));
+    let (looked, moved) = (Arc::clone(&looks), root.join(format!("src/{name}.rs")));
+    let held = files.pause(move |access, path| {
+        if path.ends_with("parser/mod.rs") {
+            looked.fetch_add(1, Ordering::Relaxed);
+        }
+        access == Access::Read && path == moved && path.exists()
+    });
     assistance_event(platform, PreviewDecision::Apply.into()).unwrap();
+    settle(platform, "the files have moved", |_| held.has_come());
+    let before = looks.load(Ordering::Relaxed);
+    settle(platform, "the modules are read", |_| {
+        looks.load(Ordering::Relaxed) > before
+    });
+    for _ in 0..10 {
+        platform.wait(Duration::from_millis(20));
+        platform.pump();
+    }
+    drop(held);
     settle(platform, "the module has its new name", |platform| {
         platform.shell().status().starts_with("Renamed `parser.rs`")
     });
@@ -1695,17 +1715,16 @@ fn rename_module(
     assert_eq!(fs::read_to_string(moved).unwrap(), child);
     assert!(root.join(format!("src/{name}.rs")).exists());
     assert!(!root.join("src/parser.rs").exists());
-    [main, module]
+    (app, [main, module])
 }
 
 #[test]
 fn a_module_is_renamed_in_projects_with_its_children_and_the_code() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().canonicalize().unwrap();
-    let mut platform = platform();
     let child = |module: &str| format!("{}/tree:1", module_row(module));
     let is_open = |platform: &Platform, module| project_rows(platform).1.contains(&child(module));
-    let [main, module] = rename_module(&root, &mut platform, "syntax", |platform, main| {
+    let (mut platform, [main, module]) = rename_module(&root, "syntax", |platform, main| {
         platform.activate_document(main);
         settle(platform, "the target's row is highlighted", |platform| {
             project_rows(platform).0.as_deref() == Some("p1/target:sample:lib:sample")
@@ -1719,6 +1738,8 @@ fn a_module_is_renamed_in_projects_with_its_children_and_the_code() {
         platform.view_event(&tree.into(), pick).unwrap();
         let command = CommandId::literal(retrowork_projects::COMMAND_RENAME_FILE);
         platform.execute(&command, None).unwrap();
+        // The question says what becomes of the code once that is known.
+        platform.settle(Duration::from_secs(20));
         let Some(PathRequest::Name(request)) = platform.shell_mut().take_path_request() else {
             panic!("expected the question for a name");
         };
@@ -1753,7 +1774,7 @@ fn a_module_is_renamed_in_projects_with_its_children_and_the_code() {
 fn a_new_name_for_a_module_in_the_code_moves_its_files() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().canonicalize().unwrap();
-    rename_module(&root, &mut platform(), "reader", |platform, main| {
+    rename_module(&root, "reader", |platform, main| {
         platform.activate_document(main);
         let session = platform.shell().document(main).unwrap().provider.session();
         session.unwrap().set_cursor(TextPoint::new(1, 6));
@@ -1923,6 +1944,12 @@ fn an_extracted_function_is_named() {
     assert!(text(&platform, doc).ends_with(named));
 }
 
+/// Whether changes wait for a decision.
+fn has_preview(platform: &Platform) -> bool {
+    let content = platform.view_content(&ViewId::literal(VIEW_ASSIST));
+    matches!(content, Some(ViewContent::EditPreview(_)))
+}
+
 /// Asks for code actions at the cursor until one titled `title`, or starting
 /// with it, is offered, and accepts it.
 fn code_action(platform: &mut Platform, title: &str) -> SourceChoiceEvent {
@@ -1974,6 +2001,7 @@ fn rust_analyzer_extracts_an_inline_module_after_confirmation() {
         .set_cursor(TextPoint::new(1, 6));
     let choice = code_action(&mut platform, "Extract module to file");
     assistance_event(&mut platform, choice.into()).unwrap();
+    settle(&mut platform, "the extraction can be reviewed", has_preview);
     let Some(ViewContent::EditPreview(files)) =
         platform.view_content(&ViewId::literal(VIEW_ASSIST))
     else {
@@ -5820,20 +5848,21 @@ while True:
     );
     let target = ViewTarget::View(ViewId::literal("rust.debug.processes"));
     debug_command(&mut platform, "rust.debug.attach");
+    // The filter also counts for processes that are still being looked for.
     platform
         .view_event(&target, ViewEvent::FilterChanged(pid.clone()))
         .unwrap();
-    let ViewContent::Table(table) = platform
-        .view_content(&ViewId::literal("rust.debug.processes"))
-        .unwrap()
-    else {
-        panic!("expected a process table");
+    let row_of_program = |platform: &Platform| {
+        let content = platform.view_content(&ViewId::literal("rust.debug.processes"));
+        let Some(ViewContent::Table(table)) = content else {
+            panic!("expected a process table");
+        };
+        table.rows.iter().position(|row| row.cells[1] == pid)
     };
-    let row = table
-        .rows
-        .iter()
-        .position(|row| row.cells[1] == pid)
-        .unwrap();
+    settle(&mut platform, "the program is offered", |platform| {
+        row_of_program(platform).is_some()
+    });
+    let row = row_of_program(&platform).unwrap();
     platform
         .view_event(&target, ViewEvent::RowSelect(row))
         .unwrap();
@@ -6438,6 +6467,7 @@ fn projects_follow_the_active_file_into_closed_modules_and_to_a_created_one() {
     };
     let preview = |platform: &mut Platform, action| {
         pick(platform, action);
+        settle(platform, "the module can be created", has_preview);
         // The user looks around in the tree before deciding.
         toggle_library(platform);
         assert!(!shows(platform, &nested));
@@ -6452,7 +6482,9 @@ fn projects_follow_the_active_file_into_closed_modules_and_to_a_created_one() {
     });
     toggle_library(&mut platform);
     pick(&mut platform, ("Generate impl for", 3));
-    assert!(text(&platform, parent).contains("impl Plain"));
+    settle(&mut platform, "the impl is there", |platform| {
+        text(platform, parent).contains("impl Plain")
+    });
     settle(&mut platform, "the tree follows after an edit", |p| {
         shows(p, &nested)
     });
@@ -6508,8 +6540,11 @@ fn crate_module_trees_follow_unsaved_declarations_and_the_build_configuration() 
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().canonicalize().unwrap();
     copy_module_tree_fixture(&root);
-    let mut platform = platform();
+    let files = Guarded::disk();
+    let mut platform = platform_builder().files(Arc::new(files.clone())).build();
     open_project(&mut platform, &root);
+    // No server starts for a source while it is not known which package that belongs to.
+    let analyzer = files.pause(|_, path| path.ends_with("src/alternate/Cargo.toml"));
     let view = ViewId::literal(retrowork_projects::VIEW_TREE);
     let send = |platform: &mut Platform, event: ViewEvent| {
         platform
@@ -6561,7 +6596,6 @@ fn crate_module_trees_follow_unsaved_declarations_and_the_build_configuration() 
         &format!("{BIN}/mod/executable:1"),
         "executable",
     );
-    assert!(state(&platform).is_none());
     for (id, text) in [
         (format!("{LIB}/mod/inline:1/child:1"), "child".to_owned()),
         (format!("{renamed}/inside:1"), "inside".to_owned()),
@@ -6600,18 +6634,6 @@ fn crate_module_trees_follow_unsaved_declarations_and_the_build_configuration() 
     let edited = "/* 🔧 */ mod updated { mod new_child {} }\nmod gone;\n";
     edit_policy_source(&mut platform, id, edited);
     let child = format!("{LIB}/mod/updated:1/new_child:1");
-    for _ in 0..200 {
-        platform.wait(Duration::from_millis(20));
-        platform.pump();
-    }
-    if let Some(ViewContent::Tree(tree)) = platform.view_content(&view) {
-        eprintln!("{:#?}", tree.roots);
-    }
-    eprintln!(
-        "STATUS {} DIRTY {:?}",
-        platform.shell().status(),
-        active(&platform).1.map(|s| s.text().to_string())
-    );
     comes(&mut platform, &child, "new_child");
     comes(
         &mut platform,
@@ -6644,7 +6666,20 @@ fn crate_module_trees_follow_unsaved_declarations_and_the_build_configuration() 
         });
     }
 
-    // rust-analyzer notices what other programs do to files that are closed.
+    // They follow other programs that remove, add and change files.
+    let deeper = root.join("src/nested/deeper.rs");
+    fs::remove_file(&deeper).unwrap();
+    let row = format!("{nested}/deeper:1");
+    comes(&mut platform, &row, "deeper (file not found)");
+    fs::write(&deeper, "").unwrap();
+    comes(&mut platform, &row, "deeper");
+    let open_one = root.join("src/alternate/implementation.rs");
+    fs::write(open_one, "pub mod reloaded {}\n").unwrap();
+    comes(&mut platform, &format!("{renamed}/reloaded:1"), "reloaded");
+
+    // rust-analyzer notices also what they write into files that are closed.
+    assert!(state(&platform).is_none() && analyzer.has_come());
+    drop(analyzer);
     open(&mut platform, &root.join("src/main.rs"));
     ready(&mut platform);
     fs::write(root.join("src/nested/mod.rs"), "pub mod changed {}\n").unwrap();

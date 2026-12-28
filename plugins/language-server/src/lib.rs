@@ -47,15 +47,16 @@
 
 mod answers;
 mod assist;
+mod baseline;
 mod connection;
 mod deep_symbols;
 mod documentation;
 mod edits;
-mod files;
 mod formatting;
 mod navigation;
 mod occurrences;
 mod outline;
+mod places;
 mod progress;
 mod roots;
 mod semantic;
@@ -75,9 +76,9 @@ use std::{
 };
 
 use assist::{Action, AssistView};
-use files::FileWorker;
 use navigation::{LocationsView, Query};
 use retrowork_editor::found::FoundLists;
+use retrowork_host::{task::ProcessSpec, work::Works};
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, CommandDefinition, CommandError, CommandId,
     Dependency, MenuContext, MenuId, Module, ModuleManifest, Shell, SourceDefinition, StatusAction,
@@ -85,12 +86,14 @@ use retrowork_platform::{
     ViewProvider, core::MENU_TOOLS, counted,
 };
 use semver::Version;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub use assist::Assist;
 pub use edits::text_edits;
 pub use formatting::{COMMAND_FORMAT_DOCUMENT, COMMAND_FORMAT_SELECTION};
 pub use navigation::{MAX_RESULTS, Navigation};
+pub use roots::{ServerRoots, WorkspaceRoot, share_roots};
 pub use servers::WorkspaceAnalysis;
 pub use servers::{
     LanguageServers, MAX_DIAGNOSTICS, MAX_PENDING_REQUESTS, REQUEST_TIMEOUT, RequestError,
@@ -201,12 +204,13 @@ pub const COMMAND_ORGANIZE_IMPORTS: &str = "language-server.organize-imports";
 /// it changed (Code > Undo Language Edit).
 pub const COMMAND_UNDO_EDIT: &str = "language-server.undo-edit";
 
-/// The folder a language server owns and a launch selected on a worker.
+/// The folder that a language server owns, and how to start it there.
+#[derive(Debug, Serialize, Deserialize)]
 pub struct ResolvedWorkspace {
     /// Canonical workspace folder.
     pub root: PathBuf,
     /// A launch for standalone use, or a selection error to show on the server.
-    pub process: Option<Result<retrowork_host::task::ProcessSpec, String>>,
+    pub process: Option<Result<ProcessSpec, String>>,
 }
 
 impl From<PathBuf> for ResolvedWorkspace {
@@ -218,19 +222,11 @@ impl From<PathBuf> for ResolvedWorkspace {
     }
 }
 
-/// Resolves a workspace from a candidate folder on a background thread.
-pub type WorkspaceRoot = fn(
-    &Path,
-    Option<retrowork_host::task::ProcessSpec>,
-    &retrowork_host::work::Cancellation,
-) -> Result<ResolvedWorkspace, String>;
-
 /// Constructs a launch from open project state on the UI thread, when available.
-pub type ServerProcess =
-    Rc<dyn Fn(&Path) -> Option<Result<retrowork_host::task::ProcessSpec, String>>>;
+pub type ServerProcess = Rc<dyn Fn(&Path) -> Option<Result<ProcessSpec, String>>>;
 
 /// Configures a server from its workspace and the resolved launch, if available.
-pub type ServerOptions = Rc<dyn Fn(&Path, Option<&retrowork_host::task::ProcessSpec>) -> Value>;
+pub type ServerOptions = Rc<dyn Fn(&Path, Option<&ProcessSpec>) -> Value>;
 
 /// How to run and configure a language server, registered by an adapter.
 pub struct ServerSpec {
@@ -245,21 +241,16 @@ pub struct ServerSpec {
     pub program: String,
     /// Command-line arguments passed to `program`.
     pub args: Vec<String>,
-    /// Overrides the worker-selected launch when the project is open.
+    /// Overrides the launch of the [`ResolvedWorkspace`] when the project is open.
     pub process: Option<ServerProcess>,
     /// The initialization options sent with `initialize` to the server of
     /// a root folder. Called on the UI thread when the server starts and by
     /// [`LanguageServers::reconfigure`], so it must be cheap.
     pub initialization_options: ServerOptions,
-    /// The file's candidate folder, or the server root without a resolver.
-    /// `None` means no server handles the file. Called on the UI thread when a
-    /// document first opens, so it may look at file metadata but must not
-    /// read files.
-    pub root: fn(&Path) -> Option<PathBuf>,
-    /// Resolves a candidate folder to the shared workspace root. Servers
-    /// with this resolver follow the open roots supplied by the adapter.
-    pub workspace_root: Option<WorkspaceRoot>,
-    /// Selects the worker's lookup command from a known open project.
+    /// How to find the folder that the server for a file is started for. The adapter also
+    /// [shares](share_roots) it with the works, which do this.
+    pub roots: ServerRoots,
+    /// Selects the command that locates a workspace from a known open project.
     pub workspace_command: Option<ServerProcess>,
     /// The request that makes a running server read its workspace again. A
     /// server without one is replaced instead.
@@ -274,6 +265,12 @@ pub struct ServerSpec {
     pub install_hint: String,
 }
 
+impl ServerSpec {
+    fn resolves_workspaces(&self) -> bool {
+        self.roots.workspace.is_some()
+    }
+}
+
 /// The Language Servers module. It opens search results through the Editor
 /// module, which it depends on.
 #[derive(Default)]
@@ -285,155 +282,159 @@ impl Module for LanguageServerModule {
             .depends_on(Dependency::literal(retrowork_editor::MODULE_ID, "^0.1"))
     }
 
-    fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
-        activate(cx, FileWorker::from_disk())
+    fn works(&self, works: &mut Works) {
+        works
+            .add::<connection::RunServer>()
+            .add::<roots::FindFolders>()
+            .add::<roots::ResolveWorkspace>()
+            .add::<baseline::KeepBaseline>()
+            .add::<places::ReadPlaces>();
     }
-}
 
-/// Activates the module with `files` looking at the files of search results.
-fn activate(cx: &mut ActivationContext<'_>, files: FileWorker) -> Result<(), ActivationError> {
-    let servers = Rc::new(LanguageServers::new(cx));
-    let selected = Rc::new(SelectedServer::default());
-    cx.provide(Rc::clone(&servers))?;
-    cx.manage(servers.clone());
-    cx.observe_documents(servers.clone());
-    semantic::contribute(cx, &servers)?;
-    occurrences::contribute(cx, &servers)?;
-    outline::contribute(cx, Rc::clone(&servers))?;
-    let status = Rc::clone(&servers);
-    let show = CommandId::literal("language-server.show-status");
-    let shown = Rc::clone(&servers);
-    cx.command(show.clone(), "Show Analysis Status", move |cx| {
-        cx.shell
-            .show_view(ViewId::literal(if shown.has_active_project() {
-                "projects.health"
-            } else {
-                VIEW_SERVERS
-            }));
-        Ok(())
-    })?;
-    cx.status_indicator(
-        "status.analysis",
-        40,
-        Some(StatusAction::Command(show)),
-        move |shell| status.status_label(shell),
-    );
-    cx.view(
-        ViewId::literal(VIEW_LOG),
-        "Language Server Log",
-        ViewLocation::Bottom,
-        66,
-        Rc::new(ServerLog(Rc::clone(&servers))),
-    )?;
-    cx.view_on_demand(&ViewId::literal(VIEW_LOG))?;
-    let for_log = Rc::clone(&servers);
-    cx.register_command(
-        CommandDefinition::new(
-            CommandId::literal(COMMAND_SHOW_LOG),
+    fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+        let servers = Rc::new(LanguageServers::new(cx));
+        let selected = Rc::new(SelectedServer::default());
+        cx.provide(Rc::clone(&servers))?;
+        cx.manage(servers.clone());
+        cx.observe_documents(servers.clone());
+        semantic::contribute(cx, &servers)?;
+        occurrences::contribute(cx, &servers)?;
+        outline::contribute(cx, Rc::clone(&servers))?;
+        let status = Rc::clone(&servers);
+        let show = CommandId::literal("language-server.show-status");
+        let shown = Rc::clone(&servers);
+        cx.command(show.clone(), "Show Analysis Status", move |cx| {
+            cx.shell
+                .show_view(ViewId::literal(if shown.has_active_project() {
+                    "projects.health"
+                } else {
+                    VIEW_SERVERS
+                }));
+            Ok(())
+        })?;
+        cx.status_indicator(
+            "status.analysis",
+            40,
+            Some(StatusAction::Command(show)),
+            move |shell| status.status_label(shell),
+        );
+        cx.view(
+            ViewId::literal(VIEW_LOG),
+            "Language Server Log",
+            ViewLocation::Bottom,
+            66,
+            Rc::new(ServerLog(Rc::clone(&servers))),
+        )?;
+        cx.view_on_demand(&ViewId::literal(VIEW_LOG))?;
+        let for_log = Rc::clone(&servers);
+        cx.register_command(
+            CommandDefinition::new(
+                CommandId::literal(COMMAND_SHOW_LOG),
+                "Show Language Server Log",
+                |cx| {
+                    cx.shell.show_view(ViewId::literal(VIEW_LOG));
+                    Ok(())
+                },
+            )
+            .available_when(move |shell, _, _| {
+                for_log
+                    .has_log(shell)
+                    .then_some(())
+                    .ok_or_else(|| "Open a source file served by the active project first".into())
+            }),
+        )?;
+        cx.menu_item(
+            MenuId::literal(MENU_TOOLS),
+            "show-language-server-log",
             "Show Language Server Log",
-            |cx| {
-                cx.shell.show_view(ViewId::literal(VIEW_LOG));
-                Ok(())
-            },
-        )
-        .available_when(move |shell, _, _| {
-            for_log
-                .has_log(shell)
-                .then_some(())
-                .ok_or_else(|| "Open a source file served by the active project first".into())
-        }),
-    )?;
-    cx.menu_item(
-        MenuId::literal(MENU_TOOLS),
-        "show-language-server-log",
-        "Show Language Server Log",
-        CommandId::literal(COMMAND_SHOW_LOG),
-        None,
-        61,
-    )?;
-    cx.view(
-        ViewId::literal(VIEW_SERVERS),
-        "Language Servers",
-        ViewLocation::Bottom,
-        40,
-        Rc::new(ServersView {
-            servers: Rc::clone(&servers),
-            selected: Rc::clone(&selected),
-        }),
-    )?;
-    cx.view_on_demand(&ViewId::literal(VIEW_SERVERS))?;
-    let (restarted, started) = (Rc::clone(&servers), Rc::clone(&servers));
-    let restart = CommandDefinition::new(
-        CommandId::literal(COMMAND_RESTART),
-        "Restart Language Servers",
-        move |cx| {
-            restarted.restart(None, cx);
-            Ok(())
-        },
-    )
-    .available_when(move |_, _, _| {
-        if started.any() {
-            Ok(())
-        } else {
-            Err("No language server has started; open a file that one handles".into())
-        }
-    });
-    cx.register_command(restart)?;
-    cx.menu_item(
-        MenuId::literal(MENU_TOOLS),
-        "restart-language-servers",
-        "Restart Language Servers",
-        CommandId::literal(COMMAND_RESTART),
-        None,
-        60,
-    )?;
-    let (restarted, checked) = (Rc::clone(&servers), Rc::clone(&servers));
-    let (chosen, shown) = (Rc::clone(&selected), selected);
-    cx.register_command(
-        CommandDefinition::new(
-            CommandId::literal(COMMAND_RESTART_SERVER),
-            "Restart Language Server",
+            CommandId::literal(COMMAND_SHOW_LOG),
+            None,
+            61,
+        )?;
+        cx.view(
+            ViewId::literal(VIEW_SERVERS),
+            "Language Servers",
+            ViewLocation::Bottom,
+            40,
+            Rc::new(ServersView {
+                servers: Rc::clone(&servers),
+                selected: Rc::clone(&selected),
+            }),
+        )?;
+        cx.view_on_demand(&ViewId::literal(VIEW_SERVERS))?;
+        let (restarted, started) = (Rc::clone(&servers), Rc::clone(&servers));
+        let restart = CommandDefinition::new(
+            CommandId::literal(COMMAND_RESTART),
+            "Restart Language Servers",
             move |cx| {
-                let server = chosen
-                    .resolve(&restarted, cx.args)
-                    .ok_or_else(|| CommandError::failed(NO_SERVER_SELECTED))?;
-                match server {
-                    RestartTarget::Server(server) => restarted.restart(Some(&server), cx),
-                    RestartTarget::Lookup { name, folder } => {
-                        restarted.retry_lookup(&name, &folder, cx)
-                    }
-                }
+                restarted.restart(None, cx);
                 Ok(())
             },
         )
-        .available_when(move |_, _, args| {
-            shown
-                .resolve(&checked, args)
-                .map(drop)
-                .ok_or_else(|| NO_SERVER_SELECTED.into())
-        }),
-    )?;
-    cx.context_menu_item(
-        MenuContext::ListRow(ViewId::literal(VIEW_SERVERS)),
-        "restart-server",
-        "Restart Language Server",
-        CommandId::literal(COMMAND_RESTART_SERVER),
-        None,
-        0,
-    )?;
-    let lists = cx.require_service::<FoundLists>()?;
-    let navigation = Rc::new(Navigation::new(Rc::clone(&servers), lists, files));
-    cx.provide(Rc::clone(&navigation))?;
-    activate_navigation(cx, navigation)?;
-    uses::contribute(cx, Rc::clone(&servers))?;
-    let assist = Rc::new(Assist::new(Rc::clone(&servers)));
-    cx.provide(Rc::clone(&assist))?;
-    cx.manage(assist.clone());
-    cx.observe_documents(assist.clone());
-    activate_assist(cx, assist)?;
-    documentation::contribute(cx, Rc::clone(&servers))?;
-    types::contribute(cx, Rc::clone(&servers))?;
-    formatting::activate(cx, servers)
+        .available_when(move |_, _, _| {
+            if started.any() {
+                Ok(())
+            } else {
+                Err("No language server has started; open a file that one handles".into())
+            }
+        });
+        cx.register_command(restart)?;
+        cx.menu_item(
+            MenuId::literal(MENU_TOOLS),
+            "restart-language-servers",
+            "Restart Language Servers",
+            CommandId::literal(COMMAND_RESTART),
+            None,
+            60,
+        )?;
+        let (restarted, checked) = (Rc::clone(&servers), Rc::clone(&servers));
+        let (chosen, shown) = (Rc::clone(&selected), selected);
+        cx.register_command(
+            CommandDefinition::new(
+                CommandId::literal(COMMAND_RESTART_SERVER),
+                "Restart Language Server",
+                move |cx| {
+                    let server = chosen
+                        .resolve(&restarted, cx.args)
+                        .ok_or_else(|| CommandError::failed(NO_SERVER_SELECTED))?;
+                    match server {
+                        RestartTarget::Server(server) => restarted.restart(Some(&server), cx),
+                        RestartTarget::Lookup { name, folder } => {
+                            restarted.retry_lookup(&name, &folder, cx)
+                        }
+                    }
+                    Ok(())
+                },
+            )
+            .available_when(move |_, _, args| {
+                shown
+                    .resolve(&checked, args)
+                    .map(drop)
+                    .ok_or_else(|| NO_SERVER_SELECTED.into())
+            }),
+        )?;
+        cx.context_menu_item(
+            MenuContext::ListRow(ViewId::literal(VIEW_SERVERS)),
+            "restart-server",
+            "Restart Language Server",
+            CommandId::literal(COMMAND_RESTART_SERVER),
+            None,
+            0,
+        )?;
+        let lists = cx.require_service::<FoundLists>()?;
+        let navigation = Rc::new(Navigation::new(Rc::clone(&servers), lists, cx.host()));
+        cx.provide(Rc::clone(&navigation))?;
+        activate_navigation(cx, navigation)?;
+        uses::contribute(cx, Rc::clone(&servers))?;
+        let assist = Rc::new(Assist::new(Rc::clone(&servers)));
+        cx.provide(Rc::clone(&assist))?;
+        cx.manage(assist.clone());
+        cx.observe_documents(assist.clone());
+        activate_assist(cx, assist)?;
+        documentation::contribute(cx, Rc::clone(&servers))?;
+        types::contribute(cx, Rc::clone(&servers))?;
+        formatting::activate(cx, servers)
+    }
 }
 
 struct ServerLog(Rc<LanguageServers>);

@@ -23,6 +23,7 @@ use retrowork_platform::{
     document_file::moved_path,
 };
 use ropey::{LineType, Rope};
+use serde::{Deserialize, Serialize};
 
 /// Shows the next place of the list that was used last.
 pub const COMMAND_NEXT_RESULT: &str = "editor.next-result";
@@ -37,7 +38,7 @@ const CHARACTERS_BEFORE: usize = 40;
 const NEAR_ROWS: usize = 2_000;
 
 /// A line of a file in which something was found.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FoundLine {
     /// The number of the line, counted from 0.
     row: usize,

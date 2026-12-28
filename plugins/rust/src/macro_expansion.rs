@@ -2,7 +2,7 @@
 
 use std::{
     cell::{Cell, RefCell},
-    path::{Path, PathBuf},
+    path::PathBuf,
     rc::Rc,
     sync::Arc,
 };
@@ -17,7 +17,7 @@ use retrowork_projects::ProjectWorkspace;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{cargo_root, policy::Policy};
+use crate::policy::Policy;
 
 const COMMAND: &str = "rust.expand-macro";
 const KIND: &str = "rust.macro-expansion";
@@ -37,6 +37,8 @@ struct ExpandedMacro {
 struct Origin {
     document: DocumentId,
     path: PathBuf,
+    /// The folder of its package.
+    package: PathBuf,
     revision: u64,
     point: TextPoint,
 }
@@ -52,10 +54,7 @@ impl Origin {
     }
 
     fn label(&self) -> String {
-        let package = cargo_root(&self.path);
-        let path = package
-            .as_deref()
-            .and_then(Path::parent)
+        let path = (self.package.parent())
             .and_then(|parent| self.path.strip_prefix(parent).ok())
             .unwrap_or(&self.path);
         format!("{}:{}", path.display(), self.point.line)
@@ -104,9 +103,8 @@ struct Expansions {
 }
 
 impl Expansions {
-    fn proc_macros(&self, path: &Path) -> bool {
-        cargo_root(path)
-            .and_then(|folder| self.projects.project_for_package("cargo", &folder))
+    fn proc_macros(&self, origin: &Origin) -> bool {
+        (self.projects.project_for_package("cargo", &origin.package))
             .is_some_and(|project| Policy::at(&self.projects, &project.root).proc_macros)
     }
 
@@ -126,13 +124,13 @@ impl Expansions {
         self.servers
             .analysis_epoch(doc.id, METHOD)
             .map_err(|error| error.to_string())?;
-        let (_, position) = self
-            .servers
-            .document_position(shell, doc.id)
+        let position = self.servers.document_position(shell, doc.id);
+        let ((_, position), package) = (position.zip(self.servers.folder(doc.id)))
             .ok_or("rust-analyzer has no position for this document")?;
         let origin = Origin {
             document: doc.id,
             path: session.path(),
+            package,
             revision: session.revision(),
             point: session.cursor(),
         };
@@ -141,7 +139,7 @@ impl Expansions {
 
     fn expand(self: &Rc<Self>, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
         let (origin, position) = self.target(cx.shell).map_err(CommandError::failed)?;
-        let proc_macros = self.proc_macros(&origin.path);
+        let proc_macros = self.proc_macros(&origin);
         if let Some(previous) = self.pending.take() {
             self.servers.cancel(&previous);
         }
@@ -180,7 +178,7 @@ impl Expansions {
             }
             return;
         }
-        if !origin.is_current(cx.shell) || proc_macros != self.proc_macros(&origin.path) {
+        if !origin.is_current(cx.shell) || proc_macros != self.proc_macros(&origin) {
             cx.shell
                 .set_status("Source or project policy changed. Run Expand Macro again.");
             return;

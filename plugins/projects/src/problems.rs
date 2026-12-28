@@ -795,7 +795,8 @@ impl ProjectWorkspace {
                 .zip(number.parse::<usize>().ok())
                 .and_then(|(current, number)| {
                     let remarks = &problems[current.row].details.related;
-                    remarks.get(number)?.place.clone()
+                    let (file, point) = remarks.get(number)?.place.clone()?;
+                    Some((file.into(), point))
                 })
         };
         if let Some(place) = place {

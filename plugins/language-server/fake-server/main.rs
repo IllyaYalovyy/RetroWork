@@ -35,7 +35,7 @@
 //! - `--talk`: after `initialized`, show an error message and ask the client
 //!   for its configuration;
 //! - `--jam FILE`: after `initialized`, stop reading; once FILE exists, ask
-//!   the client for its configuration and wait to be killed;
+//!   the client for its configuration again and again and wait to be killed;
 //! - `--slow-shutdown MS`: answer `shutdown` MS milliseconds later while
 //!   still reading, and log `{"answered":"shutdown"}` when it does. An `exit`
 //!   before that answer is logged as `{"early":"exit"}`;
@@ -535,7 +535,9 @@ fn main() {
                         while !Path::new(trigger).exists() {
                             std::thread::sleep(Duration::from_millis(10));
                         }
-                        send(configuration_request());
+                        let mut stdout = io::stdout().lock();
+                        let request = Message::from(configuration_request());
+                        while request.write(&mut stdout).is_ok() {}
                         loop {
                             std::thread::sleep(Duration::from_secs(60));
                         }

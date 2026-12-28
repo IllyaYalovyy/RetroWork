@@ -1,95 +1,82 @@
 //! Lists the modules of each crate in the Projects tree, and tells which
 //! crates a source belongs to.
 //!
-//! A worker reads the declarations from the sources, with the text of open
-//! files as it is in their editors. It is asked again when what it read may
-//! have changed.
+//! The declarations are read beside the sources, with the text that editors have not saved
+//! yet. That happens again whenever something of it may have changed.
 
+mod ask;
 pub(crate) mod reader;
 
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
-    io,
     path::{Path, PathBuf},
-    rc::Rc,
-    sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
-        mpsc::{self, Receiver, SyncSender},
-    },
-    thread,
+    rc::{Rc, Weak},
     time::Duration,
 };
 
 use retrowork_cargo::CargoSettings;
+use retrowork_host::work::Told;
 use retrowork_language_server::{LanguageServers, WorkspaceAnalysis};
 use retrowork_platform::{
-    ActivationContext, ActivationError, DocumentObserver, Inbox, ModuleResource, RowKind, Shell,
-    TreeNode,
+    ActivationContext, ActivationError, CommandContext, DocumentObserver, EditorText, RowKind,
+    Shell, Tone, TreeNode,
+    host::{Host, Rest, Running},
 };
 use retrowork_projects::{
     BuildConfiguration, Project, ProjectWorkspace, SourceLink, SourceTreeTarget, SourceTrees,
     TargetSourceTree, Unit, module_id,
 };
 
-use reader::{Body, Build, Module, OpenTexts, Reader, Revision};
+pub(crate) use ask::ReadModules;
+use ask::{Ask, Found, Key, Modules, Question};
+use reader::{Body, Build, Module, Revision, UnsavedTexts};
 
 const SERVER: &str = "rust-analyzer";
 /// How long the text stays as it is before its modules are read again.
 const REST: Duration = Duration::from_millis(400);
 
-/// A target of the project at a root.
-type Key = (PathBuf, SourceTreeTarget);
-type Modules = Result<Vec<Module>, String>;
-
-/// What the worker is to find out, and all that its answer depends on.
-#[derive(Clone, Default, PartialEq)]
-struct Question {
-    /// Targets whose modules are on screen.
-    shown: BTreeSet<Key>,
-    /// Files of each project whose targets are wanted.
-    files: BTreeMap<PathBuf, Vec<PathBuf>>,
-    /// Every target of the open projects.
-    targets: BTreeMap<Key, Build>,
-    /// Counts how often files were added, removed or renamed.
-    refreshes: u64,
+/// A question, and what else its answer depends on.
+#[derive(Default, PartialEq)]
+struct Wanted {
+    question: Question,
+    files: FileChanges,
     texts: Texts,
 }
 
-/// The versions of the texts that editors and language servers know.
-#[derive(Clone, Default, PartialEq)]
+/// Counts how often files were added, removed or renamed, and how often an editor has
+/// taken over what another program wrote.
+#[derive(Clone, Copy, Default, PartialEq)]
+struct FileChanges {
+    projects: u64,
+    reloads: u64,
+}
+
+/// The versions of the texts that are not saved and of those that language servers know.
+#[derive(Default, PartialEq)]
 struct Texts {
-    open: BTreeMap<PathBuf, Revision>,
+    unsaved: BTreeMap<PathBuf, Revision>,
     analyzed: BTreeMap<PathBuf, WorkspaceAnalysis>,
 }
 
-struct Answer {
-    modules: BTreeMap<Key, Modules>,
-    owned: BTreeMap<Key, Vec<PathBuf>>,
-}
-
-/// The newest question and the newest answer.
-#[derive(Default)]
-struct Exchange {
-    question: Option<(Question, OpenTexts)>,
-    answer: Option<Answer>,
-}
-
-struct Shown {
-    modules: Modules,
-    tree: Rc<TargetSourceTree>,
-}
-
 pub(super) struct CrateModules {
+    me: Weak<Self>,
     projects: Rc<ProjectWorkspace>,
     servers: Rc<LanguageServers>,
-    inbox: Inbox,
-    refreshes: Cell<u64>,
-    asked: RefCell<Question>,
-    exchange: Arc<Mutex<Exchange>>,
-    /// Wakes the worker, which starts with the first question.
-    worker: RefCell<Option<SyncSender<()>>>,
-    shown: RefCell<BTreeMap<Key, Shown>>,
+    /// Where the sources are.
+    host: Host,
+    own_host: Host,
+    reloads: Cell<u64>,
+    wanted: RefCell<Rc<Wanted>>,
+    /// What was asked last. Only while the text is edited it is not what is wanted.
+    asked: RefCell<Rc<Wanted>>,
+    /// Starts with the first question.
+    reading: RefCell<Option<Running<Ask>>>,
+    /// Asks once the text stays as it is.
+    resting: RefCell<Option<Running>>,
+    /// What was told and is not shown yet.
+    found: RefCell<Option<Found>>,
+    shown: RefCell<BTreeMap<Key, Rc<TargetSourceTree>>>,
     owned: RefCell<BTreeMap<Key, Rc<[PathBuf]>>>,
 }
 
@@ -98,15 +85,19 @@ pub(super) fn contribute(
     cx: &mut ActivationContext<'_>,
     projects: &Rc<ProjectWorkspace>,
     servers: &Rc<LanguageServers>,
-) -> Result<Rc<CrateModules>, ActivationError> {
-    let modules = Rc::new(CrateModules {
+) -> Result<(), ActivationError> {
+    let modules = Rc::new_cyclic(|me| CrateModules {
+        me: me.clone(),
         projects: projects.clone(),
         servers: servers.clone(),
-        inbox: cx.inbox(),
-        refreshes: Cell::default(),
+        host: cx.host(),
+        own_host: cx.own_host(),
+        reloads: Cell::default(),
+        wanted: RefCell::default(),
         asked: RefCell::default(),
-        exchange: Arc::default(),
-        worker: RefCell::default(),
+        reading: RefCell::default(),
+        resting: RefCell::default(),
+        found: RefCell::default(),
         shown: RefCell::default(),
         owned: RefCell::default(),
     });
@@ -119,8 +110,7 @@ pub(super) fn contribute(
                 (trees.upgrade())
                     .and_then(|modules| {
                         let shown = modules.shown.borrow();
-                        let shown = shown.get(&(root.to_owned(), target.clone()))?;
-                        Some(shown.tree.clone())
+                        shown.get(&(root.to_owned(), target.clone())).cloned()
                     })
                     .unwrap_or_else(|| Rc::new(message("Reading modules…".into())))
             }),
@@ -134,18 +124,12 @@ pub(super) fn contribute(
             }),
         },
     )?;
-    cx.manage(modules.clone());
-    cx.observe_documents(modules.clone());
-    Ok(modules)
+    cx.observe_documents(modules);
+    Ok(())
 }
 
 impl CrateModules {
-    /// Files of a project were added, removed or renamed.
-    pub(super) fn files_changed(&self) {
-        self.refreshes.set(self.refreshes.get() + 1);
-    }
-
-    fn question(&self, shell: &Shell, open: &OpenTexts) -> Question {
+    fn wanted(&self, shell: &Shell, unsaved: &UnsavedTexts) -> Wanted {
         let mut targets = BTreeMap::new();
         let mut roots = BTreeSet::new();
         self.projects
@@ -165,14 +149,15 @@ impl CrateModules {
         let configurations: BTreeMap<_, _> = (roots.iter())
             .map(|root| (root, self.projects.build_configuration_for_root(root)))
             .collect();
-        let mut files = self.projects.source_diagnostic_paths("cargo", shell);
-        files.retain(|_, files| {
-            files.retain(|file| is_rust(file));
-            !files.is_empty()
+        let files = self.projects.source_diagnostic_paths("cargo", shell);
+        let files = files.into_iter().filter_map(|(root, files)| {
+            let files = files.into_iter().filter(|file| is_rust(file));
+            let files: Vec<_> = files.map(Into::into).collect();
+            (!files.is_empty()).then_some((root, files))
         });
-        Question {
+        let question = Question {
             shown: self.projects.expanded_source_trees("cargo"),
-            files,
+            files: files.collect(),
             targets: targets
                 .into_iter()
                 .map(|(key, (root, features, unit))| {
@@ -180,101 +165,139 @@ impl CrateModules {
                     (key, build)
                 })
                 .collect(),
-            refreshes: self.refreshes.get(),
-            texts: Texts {
-                open: (open.iter())
-                    .map(|(file, (revision, _))| (file.clone(), *revision))
-                    .collect(),
-                analyzed: (roots.iter())
-                    .filter_map(|root| {
-                        let analysis = self.servers.running_workspace_analysis(SERVER, root);
-                        Some((root.clone(), analysis.ok()?))
-                    })
-                    .collect(),
+        };
+        let texts = Texts {
+            unsaved: (unsaved.iter())
+                .map(|(file, (revision, _))| (file.clone(), *revision))
+                .collect(),
+            analyzed: (roots.iter())
+                .filter_map(|root| {
+                    let analysis = self.servers.running_workspace_analysis(SERVER, root);
+                    Some((root.clone(), analysis.ok()?))
+                })
+                .collect(),
+        };
+        Wanted {
+            question,
+            files: FileChanges {
+                projects: self.projects.files_revision(),
+                reloads: self.reloads.get(),
             },
+            texts,
         }
     }
 
-    fn take_answer(&self) {
-        let Some(answer) = lock(&self.exchange).answer.take() else {
+    /// Asks for `wanted`, with the texts that were not sent yet.
+    fn ask(&self, wanted: Rc<Wanted>, unsaved: UnsavedTexts) {
+        self.resting.take();
+        self.wanted.replace(Rc::clone(&wanted));
+        let asked = self.asked.replace(Rc::clone(&wanted));
+        let mut reading = self.reading.borrow_mut();
+        let is_first = reading.is_none();
+        let reading = reading.get_or_insert_with(|| self.start());
+        let unsaved = unsaved.into_iter().map(|(file, (revision, text))| {
+            let is_known = !is_first && asked.texts.unsaved.get(&file) == Some(&revision);
+            let text = (!is_known).then_some(EditorText(text));
+            (file.into(), (revision, text))
+        });
+        let is_other = is_first || asked.question != wanted.question;
+        // The end of the work is told if it cannot answer.
+        let _ = reading.send(Ask {
+            question: is_other.then(|| wanted.question.clone()),
+            unsaved: unsaved.collect(),
+        });
+    }
+
+    fn start(&self) -> Running<Ask> {
+        let me = self.me.clone();
+        self.host.start(ReadModules, move |told, cx| {
+            let Some(me) = me.upgrade() else {
+                return;
+            };
+            match told {
+                Told::Event(found) => {
+                    let mut untold = me.found.borrow_mut();
+                    untold.get_or_insert_default().add(found);
+                }
+                Told::Ended(ended) => {
+                    me.reading.take();
+                    if let Err(reason) = ended {
+                        let text = format!("The modules of Rust crates cannot be read: {reason}");
+                        cx.shell.output().append(text, Tone::Error);
+                    }
+                }
+            }
+        })
+    }
+
+    /// Shows what was told. While an operation holds the file of a row, the rows stay as
+    /// they are: when it has moved the file, Projects finds the row by its old path.
+    fn show(&self, shell: &Shell) {
+        let mut shown = self.shown.borrow_mut();
+        let found = self.found.borrow_mut().take_if(|_| {
+            let mut files = shown.values().flat_map(|tree| tree.sources.values());
+            !files.any(|file| shell.path_reserved(file))
+        });
+        let Some(found) = found else {
             return;
         };
-        let asked = self.asked.borrow();
-        let mut shown = self.shown.borrow_mut();
-        for (key, modules) in answer.modules {
-            let known = shown
-                .get(&key)
-                .is_some_and(|known| known.modules == modules);
-            if !known && asked.shown.contains(&key) {
+        let wanted = self.wanted.borrow();
+        for (key, modules) in found.modules {
+            if wanted.question.shown.contains(&key) {
                 let tree = Rc::new(tree(&key.1, &modules));
-                shown.insert(key, Shown { modules, tree });
+                shown.insert(key, tree);
             }
         }
-        *self.owned.borrow_mut() = (answer.owned.into_iter())
-            .map(|(key, files)| (key, files.into()))
+        let owned = found.owned.into_iter();
+        *self.owned.borrow_mut() = owned
+            .map(|(key, files)| (key, files.into_iter().map(PathBuf::from).collect()))
             .collect();
-    }
-
-    /// Lets the worker answer the newest question.
-    fn wake(&self) -> io::Result<()> {
-        let mut worker = self.worker.borrow_mut();
-        if worker.is_none() {
-            let (send, receive) = mpsc::sync_channel(1);
-            let (exchange, inbox) = (self.exchange.clone(), self.inbox.clone());
-            thread::Builder::new()
-                .name("rust-modules".into())
-                .spawn(move || work(&exchange, &receive, &inbox))?;
-            *worker = Some(send);
-        }
-        // A queued wake already covers the newest question.
-        let _ = (worker.as_ref()).map(|worker| worker.try_send(()));
-        Ok(())
-    }
-}
-
-impl ModuleResource for CrateModules {
-    fn shutdown(&self) {
-        self.worker.take();
     }
 }
 
 impl DocumentObserver for CrateModules {
     fn documents_changed(&self, shell: &Shell) {
-        self.take_answer();
+        self.show(shell);
         // The target of the active file opens, and then its modules are read.
         self.projects.source_trees_changed(shell);
-        let open = open_texts(shell);
-        let question = self.question(shell, &open);
-        if *self.asked.borrow() == question {
+        let unsaved = unsaved_texts(shell);
+        let wanted = Rc::new(self.wanted(shell, &unsaved));
+        if self.wanted.replace(Rc::clone(&wanted)) == wanted {
             return;
         }
-        (self.shown.borrow_mut()).retain(|key, _| question.shown.contains(key));
-        *self.asked.borrow_mut() = question.clone();
-        lock(&self.exchange).question = Some((question, open));
-        if let Err(error) = self.wake() {
-            shell.output().append(
-                format!("The modules of Rust crates cannot be read: {error}"),
-                retrowork_platform::Tone::Error,
-            );
+        let asked = Rc::clone(&self.asked.borrow());
+        if (&asked.question, asked.files) != (&wanted.question, wanted.files) {
+            (self.shown.borrow_mut()).retain(|key, _| wanted.question.shown.contains(key));
+            return self.ask(wanted, unsaved);
         }
+        // Nobody waits for the modules while the text is edited.
+        let me = self.me.clone();
+        let rested = move |(), cx: &mut CommandContext<'_>| {
+            if let Some(me) = me.upgrade() {
+                let unsaved = unsaved_texts(cx.shell);
+                me.ask(Rc::new(me.wanted(cx.shell, &unsaved)), unsaved);
+            }
+        };
+        *self.resting.borrow_mut() = Some(self.own_host.ask(Rest(REST), rested));
     }
-}
 
-fn lock(exchange: &Mutex<Exchange>) -> MutexGuard<'_, Exchange> {
-    exchange.lock().unwrap_or_else(PoisonError::into_inner)
+    fn document_reloaded(&self, path: &Path, _cx: &mut CommandContext<'_>) {
+        self.reloads
+            .set(self.reloads.get() + u64::from(is_rust(path)));
+    }
 }
 
 fn is_rust(file: &Path) -> bool {
     file.extension().is_some_and(|extension| extension == "rs")
 }
 
-fn open_texts(shell: &Shell) -> OpenTexts {
+fn unsaved_texts(shell: &Shell) -> UnsavedTexts {
     (shell.documents().iter())
         .filter_map(|document| {
             let file = document.backing_file().filter(|file| is_rust(file))?;
             let session = document.provider.analysis_session()?;
             let revision = (document.id, session.revision());
-            Some((file.to_owned(), (revision, session.text())))
+            (session.status().dirty).then(|| (file.to_owned(), (revision, session.text())))
         })
         .collect()
 }
@@ -323,89 +346,6 @@ fn build(
     }
 }
 
-/// Answers the newest question after each wake.
-fn work(exchange: &Mutex<Exchange>, wake: &Receiver<()>, inbox: &Inbox) {
-    let mut reader = Reader::new(retrowork_platform::here().files());
-    let mut answered = Question::default();
-    while wake.recv().is_ok() {
-        // Nobody waits for the modules while the text is edited.
-        let edited = |exchange: &Mutex<Exchange>| {
-            (lock(exchange).question.as_ref()).is_some_and(|(question, _)| {
-                let texts = answered.texts.clone();
-                Question {
-                    texts,
-                    ..question.clone()
-                } == answered
-            })
-        };
-        while edited(exchange) && wake.recv_timeout(REST).is_ok() {}
-        let Some((question, open)) = lock(exchange).question.take() else {
-            continue;
-        };
-        let answer = question.answer(&mut reader, &open);
-        lock(exchange).answer = Some(answer);
-        answered = question;
-        if inbox.post_blocking(Box::new(|_| {})).is_err() {
-            return;
-        }
-    }
-}
-
-impl Question {
-    fn answer(&self, reader: &mut Reader, open: &OpenTexts) -> Answer {
-        let mut read = BTreeMap::new();
-        let mut modules = |key: &Key, build: &Build| -> Rc<Modules> {
-            (read.entry(key.clone()))
-                .or_insert_with(|| Rc::new(reader.modules(&key.1.source, build, open)))
-                .clone()
-        };
-        let mut owned = BTreeMap::<Key, Vec<PathBuf>>::new();
-        for (root, files) in &self.files {
-            for file in files {
-                // The files of a crate are nearly always below the folder of
-                // its root. All crates are read only if that finds nothing.
-                let (near, far): (Vec<_>, Vec<_>) = (self.targets.iter())
-                    .filter(|((project, _), _)| project == root)
-                    .partition(|((_, target), _)| {
-                        (target.source.parent()).is_some_and(|folder| file.starts_with(folder))
-                    });
-                for group in [near, far] {
-                    let owners: Vec<_> = (group.into_iter())
-                        .filter(|(key, build)| {
-                            key.1.source == *file
-                                || (modules(key, build).as_ref())
-                                    .as_ref()
-                                    .is_ok_and(|modules| contain(modules, file))
-                        })
-                        .collect();
-                    if !owners.is_empty() {
-                        for (key, _) in owners {
-                            owned.entry(key.clone()).or_default().push(file.clone());
-                        }
-                        break;
-                    }
-                }
-            }
-        }
-        let shown = (self.shown.iter())
-            .filter_map(|key| {
-                let modules = modules(key, self.targets.get(key)?);
-                Some((key.clone(), (*modules).clone()))
-            })
-            .collect();
-        Answer {
-            modules: shown,
-            owned,
-        }
-    }
-}
-
-fn contain(modules: &[Module], file: &Path) -> bool {
-    modules.iter().any(|module| {
-        matches!(&module.body, Body::File(body) if body == file) || contain(&module.modules, file)
-    })
-}
-
 fn message(text: String) -> TargetSourceTree {
     TargetSourceTree {
         rows: vec![TreeNode {
@@ -445,23 +385,23 @@ fn rows(modules: &[Module], above: &str, tree: &mut TargetSourceTree) -> Vec<Tre
             let count = names.entry(&module.name).or_insert(0);
             *count += 1;
             let id = module_id(above, &module.name, &count.to_string());
-            let (file, point) = module.declared.clone();
+            let (file, point) = (module.declared.0.to_path_buf(), module.declared.1);
             let declaration: SourceLink = Rc::new({
                 let file = file.clone();
                 move |shell| retrowork_editor::open_source(shell, &file, point)
             });
             let link = if let Body::File(body) = &module.body {
+                let body = body.to_path_buf();
                 tree.files.insert(id.clone(), vec![body.clone()]);
-                if let Some(path) = named_after(&module.name, body) {
+                if let Some(path) = named_after(&module.name, &body) {
                     tree.names.insert(id.clone(), path.to_owned());
                 }
-                let body = body.clone();
                 Rc::new(move |shell: &mut Shell| retrowork_editor::open_source_file(shell, &body))
             } else {
                 declaration.clone()
             };
             let source = match &module.body {
-                Body::File(body) => body.clone(),
+                Body::File(body) => body.to_path_buf(),
                 Body::Braces | Body::Missing => file,
             };
             tree.sources.insert(id.clone(), source);

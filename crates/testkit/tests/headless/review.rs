@@ -176,6 +176,7 @@ impl Module for Tests {
             test_files: |_, _| Default::default(),
             rule: |_, _| None,
             test_place: |_, _, _, _| None,
+            module_parts: |_, _, _| Vec::new(),
         };
         share_language(works, "txt", language);
     }

@@ -9,15 +9,19 @@ publish.workspace = true
 
 [dependencies]
 alacritty_terminal = { workspace = true }
+crossbeam-channel = { workspace = true }
 retrowork-editor = { workspace = true }
+retrowork-host = { workspace = true }
 retrowork-platform = { workspace = true }
 retrowork-projects = { workspace = true }
-rustix = { workspace = true, features = ["termios"] }
+rustix = { workspace = true, features = ["event", "termios"] }
 semver = { workspace = true }
+serde = { workspace = true }
+serde_bytes = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
-retrowork-host = { workspace = true }
+retrowork-platform = { workspace = true, features = ["test-support"] }
 tempfile = { workspace = true }
 
 [lints]

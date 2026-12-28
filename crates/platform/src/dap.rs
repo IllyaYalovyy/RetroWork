@@ -1,30 +1,169 @@
-//! A bounded stdio connection to a local Debug Adapter Protocol server.
+//! Talks the Debug Adapter Protocol with an adapter that runs beside the files of a
+//! project.
 
 use std::{
     cell::Cell,
-    io::{BufReader, BufWriter},
-    sync::{
-        Arc, OnceLock,
-        mpsc::{self, SyncSender},
-    },
+    collections::BTreeMap,
+    io::{self, BufReader, BufWriter, Read, Write},
+    sync::OnceLock,
     thread,
     time::Duration,
 };
 
+use crossbeam_channel::{Receiver, bounded, select};
+use retrowork_host::{
+    place::Place,
+    task::{Process, ProcessSpec, TaskOutcome},
+    work::{Link, Lost, Never, Told, Work},
+};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{framing, here};
-use retrowork_host::task::{Process, ProcessSpec, TaskOutcome};
+use crate::{
+    CommandContext, framing,
+    host::{Host, Running},
+};
 
 pub use ::dap::{base_message::Sendable, events, requests, responses, types};
 
-/// A message from the adapter or the reason its connection closed.
-#[derive(Debug)]
-pub enum Update {
-    /// A protocol message sent by the adapter.
+/// How long an adapter may still take to end when the window has let go of it.
+const GRACE: Duration = Duration::from_secs(2);
+
+/// Runs an adapter until its connection closes. When the window lets go of it, it may
+/// still do what it was asked last.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RunAdapter(pub ProcessSpec);
+
+/// What an adapter gets from the window.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Order {
+    /// A request of the protocol.
+    Ask(Box<requests::Request>),
+    /// The end, at once.
+    Kill,
+}
+
+/// What the window hears of an adapter.
+#[derive(Debug, Serialize, Deserialize)]
+pub enum Said {
+    /// It runs.
+    Started {
+        /// The id of its process.
+        pid: u32,
+        /// The variables that programs have there, for an adapter that gives a program
+        /// only those that it is told.
+        environment: BTreeMap<String, String>,
+    },
+    /// A message of the protocol. The frames of a stack name their source only if it is a
+    /// file there.
     Message(Box<Sendable>),
-    /// The connection ended; the text says why.
-    Closed(String),
+}
+
+impl Work for RunAdapter {
+    const NAME: &'static str = "run a debug adapter";
+    type Request = Order;
+    type Event = Said;
+    /// Why the connection closed, or why the adapter could not be started.
+    type Answer = Result<String, String>;
+
+    fn run(self, place: &Place, link: &Link<Order, Said>) -> Self::Answer {
+        let Self(spec) = self;
+        #[cfg(target_os = "linux")]
+        let started = Process::start_debug_adapter(place, &spec);
+        #[cfg(not(target_os = "linux"))]
+        let started = Process::start(place, &spec);
+        let (process, stdin, stdout) = started?;
+        link.tell(Said::Started {
+            pid: process.pid(),
+            environment: environment(),
+        });
+        let is_source =
+            |path: &str| !path.is_empty() && place.files().is_file(&spec.cwd.join(path));
+
+        let failure = OnceLock::new();
+        let (is_open, closed) = bounded::<Never>(0);
+        let outcome = thread::scope(|scope| {
+            let write = || {
+                let written = write_requests(&process, stdin, link.requests(), &closed);
+                if let Err(error) = written {
+                    let _ = failure.set(format!("cannot write debugger request: {error}"));
+                    process.stop_debugger();
+                }
+            };
+            let writer = thread::Builder::new().name("dap-writer".into());
+            if let Err(error) = writer.spawn_scoped(scope, write) {
+                process.kill();
+                return Err(format!("cannot start debugger writer: {error}"));
+            }
+            if let Err(error) = read_messages(BufReader::new(stdout), is_source, link) {
+                let _ = failure.set(format!("invalid adapter output: {error}"));
+                process.stop_debugger();
+            }
+            let outcome = process.finish_debugger();
+            drop(is_open);
+            Ok(outcome)
+        })?;
+
+        let reason = failure.into_inner().unwrap_or_else(|| match outcome {
+            Some(TaskOutcome::Exited(code)) => format!("adapter exited with status {code}"),
+            Some(TaskOutcome::Signalled(signal)) => format!("adapter died from signal {signal}"),
+            _ => "adapter closed its output stream".into(),
+        });
+        let errors = process.stderr_tail(Duration::from_millis(100));
+        Ok(match errors.last() {
+            Some(line) => format!("{reason}: {line}"),
+            None => reason,
+        })
+    }
+
+    fn lost(lost: Lost) -> Self::Answer {
+        Err(lost.into())
+    }
+}
+
+/// The variables of this program that are text.
+fn environment() -> BTreeMap<String, String> {
+    std::env::vars_os()
+        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
+        .collect()
+}
+
+/// Writes what the window asks for until the adapter has ended or gets its end.
+fn write_requests(
+    process: &Process,
+    input: impl Write,
+    orders: &Receiver<Order>,
+    closed: &Receiver<Never>,
+) -> io::Result<()> {
+    let mut input = BufWriter::new(input);
+    loop {
+        let order = select! {
+            recv(orders) -> order => order,
+            recv(closed) -> _ => return Ok(()),
+        };
+        match order {
+            Ok(Order::Ask(request)) => write_request(&mut input, &request)?,
+            Ok(Order::Kill) => break,
+            Err(_) => {
+                process.wait(GRACE);
+                break;
+            }
+        }
+    }
+    process.stop_debugger();
+    Ok(())
+}
+
+fn write_request(input: &mut impl Write, request: &requests::Request) -> io::Result<()> {
+    // The type of the library has the number and the command, but not the word that tells
+    // requests from other messages.
+    let mut message = serde_json::to_value(request)?;
+    message["type"] = json!("request");
+    name_as_the_protocol(&mut message);
+    if let Some(arguments) = message["arguments"].as_object_mut() {
+        arguments.retain(|_, value| !value.is_null());
+    }
+    framing::write(input, &message)
 }
 
 /// Gives the rules of line breakpoints in `request` the names of the protocol,
@@ -44,149 +183,77 @@ fn name_as_the_protocol(request: &mut Value) {
     }
 }
 
-/// A connection that owns the adapter process. Dropping it requests teardown.
-/// The reader waits for cleanup and the writer sends requests in order.
+/// Tells the messages of an adapter until its output ends. `is_source` says whether a
+/// path is that of a file.
+fn read_messages(
+    mut output: BufReader<impl Read>,
+    is_source: impl Fn(&str) -> bool,
+    link: &Link<Order, Said>,
+) -> io::Result<()> {
+    while let Some(mut value) = framing::read::<Value>(&mut output)? {
+        // The launch method is optional metadata. Keep the process
+        // identity when an adapter sends an extension value here.
+        if value.get("event").and_then(Value::as_str) == Some("process")
+            && let Some(body) = value["body"].as_object_mut()
+            && body.get("startMethod").is_some_and(|method| {
+                serde_json::from_value::<types::ProcessEventStartMethod>(method.clone()).is_err()
+            })
+        {
+            body.remove("startMethod");
+        }
+        // An adapter may send events outside this library's version.
+        if let Ok(message) = serde_json::from_value::<::dap::base_message::BaseMessage>(value) {
+            let mut message = message.message;
+            // A program can name the sources of the computer that built it.
+            if let Sendable::Response(response) = &mut message
+                && let Some(responses::ResponseBody::StackTrace(stack)) = &mut response.body
+            {
+                let sources =
+                    (stack.stack_frames.iter_mut()).filter_map(|frame| frame.source.as_mut());
+                for source in sources {
+                    source.path = source.path.take().filter(|path| is_source(path));
+                }
+            }
+            link.tell(Said::Message(Box::new(message)));
+        }
+    }
+    Ok(())
+}
+
+/// The window's connection to an adapter. Dropping it ends the adapter, which gets a
+/// moment to do what it was asked last.
 pub struct Client {
-    process: Process,
+    running: Running<Order>,
     next: Cell<i64>,
-    outgoing: SyncSender<requests::Request>,
 }
 
 impl Client {
-    /// Starts the adapter and delivers updates from the reader thread.
+    /// Starts an adapter. `told` is called with all that it says, last with the reason why
+    /// the connection closed or why it could not be started.
     pub fn start(
-        spec: &ProcessSpec,
-        deliver: impl Fn(Update) + Send + 'static,
-    ) -> Result<Self, String> {
-        #[cfg(target_os = "linux")]
-        let (process, stdin, stdout) = Process::start_debug_adapter(&here(), spec)?;
-        #[cfg(not(target_os = "linux"))]
-        let (process, stdin, stdout) = Process::start(&here(), spec)?;
-        let (outgoing, commands) = mpsc::sync_channel::<requests::Request>(64);
-        let writer_process = process.clone();
-        let failure = Arc::new(OnceLock::new());
-        let write_failure = failure.clone();
-        thread::Builder::new()
-            .name("dap-writer".into())
-            .spawn(move || {
-                let mut stdin = BufWriter::new(stdin);
-                while let Ok(request) = commands.recv() {
-                    // The crate's Request contains seq and command but omits the
-                    // shared protocol discriminator for client-to-server messages.
-                    let result = serde_json::to_value(request)
-                        .map_err(std::io::Error::from)
-                        .and_then(|mut message| {
-                            message["type"] = json!("request");
-                            name_as_the_protocol(&mut message);
-                            if let Some(arguments) = message["arguments"].as_object_mut() {
-                                arguments.retain(|_, value| !value.is_null());
-                            }
-                            framing::write(&mut stdin, &message)
-                        });
-                    if let Err(error) = result {
-                        let _ =
-                            write_failure.set(format!("cannot write debugger request: {error}"));
-                        drop(commands);
-                        writer_process.stop_debugger();
-                        break;
-                    }
-                }
-            })
-            .map_err(|error| format!("cannot start debugger writer: {error}"))?;
-
-        let reader_process = process.clone();
-        let reader = thread::Builder::new()
-            .name("dap-reader".into())
-            .spawn(move || {
-                let mut stdout = BufReader::new(stdout);
-                loop {
-                    match framing::read::<Value>(&mut stdout) {
-                        Ok(Some(mut value)) => {
-                            // The launch method is optional metadata. Keep the process
-                            // identity when an adapter sends an extension value here.
-                            if value.get("event").and_then(Value::as_str) == Some("process")
-                                && let Some(body) = value["body"].as_object_mut()
-                                && body.get("startMethod").is_some_and(|method| {
-                                    serde_json::from_value::<types::ProcessEventStartMethod>(
-                                        method.clone(),
-                                    )
-                                    .is_err()
-                                })
-                            {
-                                body.remove("startMethod");
-                            }
-                            // An adapter may send events outside this library's version.
-                            if let Ok(message) =
-                                serde_json::from_value::<::dap::base_message::BaseMessage>(value)
-                            {
-                                deliver(Update::Message(Box::new(message.message)));
-                            }
-                        }
-                        Ok(None) => break,
-                        Err(error) => {
-                            let _ = failure.set(format!("invalid adapter output: {error}"));
-                            reader_process.stop_debugger();
-                            break;
-                        }
-                    }
-                }
-                let outcome = reader_process.finish_debugger();
-                let reason = failure.get().cloned().unwrap_or_else(|| match outcome {
-                    Some(TaskOutcome::Exited(code)) => {
-                        format!("adapter exited with status {code}")
-                    }
-                    Some(TaskOutcome::Signalled(signal)) => {
-                        format!("adapter died from signal {signal}")
-                    }
-                    _ => "adapter closed its output stream".into(),
-                });
-                let stderr = reader_process.stderr_tail(Duration::from_millis(100));
-                let detail = stderr
-                    .last()
-                    .map_or(reason.clone(), |line| format!("{reason}: {line}"));
-                deliver(Update::Closed(detail));
-            });
-        if let Err(error) = reader {
-            process.kill();
-            return Err(format!("cannot start debugger reader: {error}"));
-        }
-        Ok(Self {
-            process,
+        host: &Host,
+        spec: ProcessSpec,
+        told: impl FnMut(Told<Said, Result<String, String>>, &mut CommandContext<'_>) + 'static,
+    ) -> Self {
+        Self {
+            running: host.start(RunAdapter(spec), told),
             next: Cell::new(1),
-            outgoing,
-        })
+        }
     }
 
-    /// Queues a request and returns the sequence number used to match its response.
+    /// Sends a request and returns the number that its response has.
     pub fn request(&self, command: requests::Command) -> Result<i64, String> {
         let seq = self.next.get();
-        self.outgoing
-            .try_send(requests::Request { seq, command })
-            .map_err(|error| format!("cannot send debugger request: {error}"))?;
+        let request = requests::Request { seq, command };
+        if !self.running.send(Order::Ask(Box::new(request))) {
+            return Err("cannot send debugger request: the connection is closed".into());
+        }
         self.next.set(seq + 1);
         Ok(seq)
     }
 
-    /// Gives disconnect a grace period, then forces and waits for cleanup.
-    /// Call from a worker because reaping may outlast the disconnect timeout.
-    pub fn wait_for_exit(&self, timeout: Duration) {
-        let _ = self.process.wait(timeout);
-        self.process.kill();
-    }
-
-    /// Forces teardown. The reader reports closure after cleanup completes.
+    /// Ends the adapter at once. The connection closes when it is cleaned up.
     pub fn stop(&self) {
-        self.process.stop_debugger();
-    }
-
-    /// Returns the process group leader for this connection.
-    pub fn pid(&self) -> u32 {
-        self.process.pid()
-    }
-}
-
-impl Drop for Client {
-    fn drop(&mut self) {
-        self.stop();
+        self.running.send(Order::Kill);
     }
 }

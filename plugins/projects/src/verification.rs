@@ -75,7 +75,7 @@ impl CargoOutput {
 }
 
 /// The result of one check or build, independent of the Problems table.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VerificationOutcome {
     /// Cargo finished without errors.
     Passed,

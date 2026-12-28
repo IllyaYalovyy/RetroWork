@@ -72,7 +72,11 @@ use rustix::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::{codes::EscapeCodes, place::Place, work::Cancellation};
+use crate::{
+    codes::EscapeCodes,
+    place::{Place, Program},
+    work::Cancellation,
+};
 
 /// Default number of bytes kept from an output line.
 pub const MAX_LINE_BYTES: usize = 8 * 1024;
@@ -400,6 +404,16 @@ type Launched = (
     Option<ChildStderr>,
 );
 
+impl Program for Group {
+    fn kill(&self) {
+        if self.adapter_status.is_some() {
+            self.stop_supervisor();
+        } else {
+            self.signal(Signal::KILL);
+        }
+    }
+}
+
 impl Group {
     /// Starts `spec` with piped output as the leader of a new group. With
     /// [`ProcessSpec::merge_output`], standard error shares the returned
@@ -463,7 +477,8 @@ impl Group {
                 format!("cannot start `{}`: {error}", spec.program)
             }
         })?;
-        starting.has_started(&launched.0);
+        let group: Arc<dyn Program> = Arc::clone(&launched.0) as _;
+        starting.has_started(&group);
         Ok(launched)
     }
 
@@ -521,15 +536,6 @@ impl Group {
     fn remove_tools(&self) {
         let tools = &self.tool_path;
         drop(tools.lock().unwrap_or_else(PoisonError::into_inner).take());
-    }
-
-    /// Signals the end to everything in the group without waiting for it.
-    pub(crate) fn stop_now(&self) {
-        if self.adapter_status.is_some() {
-            self.stop_supervisor();
-        } else {
-            self.signal(Signal::KILL);
-        }
     }
 
     /// How the leader ended, without reaping it. With `block`, waits for it.
@@ -726,13 +732,15 @@ impl ErrorTail {
         self.read.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Reads `output` to its end, keeping the last [`STDERR_TAIL_LINES`].
-    fn fill(&self, output: impl Read) {
+    /// Reads `output` to its end, keeping the last [`STDERR_TAIL_LINES`]. `heard` gets
+    /// each line at once.
+    fn fill(&self, output: impl Read, mut heard: impl FnMut(&str)) {
         let mut reader = BufReader::new(output);
         let mut codes = EscapeCodes::default();
         while let Ok(Some(line)) =
             read_line(&mut reader, &mut codes, Stream::Stderr, MAX_LINE_BYTES)
         {
+            heard(&line.text);
             let lines = &mut self.read().0;
             if lines.len() == STDERR_TAIL_LINES {
                 lines.pop_front();
@@ -752,7 +760,17 @@ impl Process {
         place: &Place,
         spec: &ProcessSpec,
     ) -> Result<(Self, ChildStdin, ChildStdout), String> {
-        Self::start_with_pipes(place, spec, false)
+        Self::start_and_hear(place, spec, |_| {})
+    }
+
+    /// Does the same as [`start`](Self::start). `heard` gets each line of the error output
+    /// when it is read, on the thread that does that.
+    pub fn start_and_hear(
+        place: &Place,
+        spec: &ProcessSpec,
+        heard: impl FnMut(&str) + Send + 'static,
+    ) -> Result<(Self, ChildStdin, ChildStdout), String> {
+        Self::start_with_pipes(place, spec, false, heard)
     }
 
     /// Starts an adapter with a Linux supervisor that adopts only this launch's descendants.
@@ -768,13 +786,14 @@ impl Process {
             accessat(CWD, &path, Access::EXEC_OK, AtFlags::EACCESS)
                 .map_err(|error| format!("cannot start `{}`: {error}", spec.program))?;
         }
-        Self::start_with_pipes(place, spec, true)
+        Self::start_with_pipes(place, spec, true, |_| {})
     }
 
     fn start_with_pipes(
         place: &Place,
         spec: &ProcessSpec,
         supervised: bool,
+        heard: impl FnMut(&str) + Send + 'static,
     ) -> Result<(Self, ChildStdin, ChildStdout), String> {
         let (group, stdin, stdout, stderr) = Group::launch(place, spec, true, None, supervised)?;
         let (stdout, stderr) = (
@@ -785,7 +804,7 @@ impl Process {
         let kept = Arc::clone(&tail);
         thread::Builder::new()
             .name("process-stderr".into())
-            .spawn(move || kept.fill(stderr))
+            .spawn(move || kept.fill(stderr, heard))
             .map_err(|error| {
                 group.finish();
                 format!(
@@ -1390,17 +1409,20 @@ mod tests {
         }
 
         let tail = ErrorTail::default();
-        tail.fill(InterruptedPipe {
+        let pipe = InterruptedPipe {
             chunks: [
                 Ok(&b"earlier message\nfinal "[..]),
                 Err(std::io::ErrorKind::Interrupted.into()),
                 Ok(&b"diagnostic"[..]),
             ]
             .into_iter(),
-        });
+        };
+        let mut heard = Vec::new();
+        tail.fill(pipe, |line| heard.push(line.to_owned()));
         let read = tail.read();
         assert!(read.1);
         assert_eq!(read.0, ["earlier message", "final diagnostic"]);
+        assert_eq!(heard, ["earlier message", "final diagnostic"]);
     }
 
     #[test]
@@ -1504,7 +1526,7 @@ mod tests {
         // The one that was starting is not left behind either.
         let late = ProcessSpec::new("sleep", directory.path()).args(["60"]);
         let (late, ..) = Group::launch(&here(), &late, false, None, false).unwrap();
-        starting.has_started(&late);
+        starting.has_started(&(Arc::clone(&late) as Arc<dyn Program>));
         assert!(late.exit(true).is_some_and(|exit| exit.signal.is_some()));
         assert!(place.kill_programs());
         drop(group);

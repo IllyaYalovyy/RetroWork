@@ -316,7 +316,7 @@ pub struct CodeLine {
 }
 
 /// A part of a line of code that stands out.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodeMark {
     /// Its bytes in the text of the row.
     pub range: Range<usize>,

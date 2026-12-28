@@ -296,10 +296,7 @@ impl Session {
         let project = &self.current.as_ref().expect("open project").project;
         let row = self.selected.as_deref().and_then(|row| row.split_once('/'));
         let path = row.and_then(|(_, id)| navigation::file_id_path(id));
-        path.is_some_and(|path| {
-            let path = project.root.join(path);
-            path.ancestors().any(|path| shell.file_reserved(path, None))
-        })
+        path.is_some_and(|path| shell.path_reserved(&project.root.join(path)))
     }
 
     pub(super) fn reconcile_selection(&mut self, cx: &mut CommandContext<'_>) {
@@ -645,6 +642,14 @@ impl ProjectWorkspace {
             self.update_dependency_workspaces(cx);
             self.project_refreshed(&previous, &project, cx);
         }
+    }
+
+    /// Changes when files of an open project were added, removed or renamed, or the
+    /// project itself. By then it was read again.
+    pub fn files_revision(&self) -> u64 {
+        let state = self.state.borrow();
+        let sessions = std::iter::once(&state.active).chain(state.others.values());
+        sessions.map(|session| session.refresh.published).sum()
     }
 
     /// Observes successful discovery that may change workspace analysis.

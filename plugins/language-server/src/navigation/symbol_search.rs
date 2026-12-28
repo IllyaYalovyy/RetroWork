@@ -23,9 +23,7 @@ use retrowork_platform::{
 };
 use serde_json::Value;
 
-use super::{
-    MAX_RESULTS, Navigation, OpenDocuments, Place, by_file, invalid, listed_from, read_file,
-};
+use super::{MAX_RESULTS, Navigation, OpenDocuments, Place, invalid, listed_from};
 use crate::{
     COMMAND_WORKSPACE_SYMBOLS, RequestError, VIEW_SYMBOLS,
     outline::name_kind,
@@ -329,25 +327,25 @@ impl Navigation {
             return Ok(());
         };
         cx.shell.close_dialog();
-        let (serial, inbox) = (self.begin_search(), cx.services.inbox());
-        let deliver = move |mut files: Vec<FoundFile>| {
-            let _ = inbox.post_blocking(Box::new(move |cx| {
-                if let Some(navigation) = cx.services.get::<Navigation>()
-                    && navigation.serial.get() == serial
-                    && let Some(mut file) = files.pop()
-                {
-                    file.workspace = Some(server.root);
-                    navigation.lists.jump(file, cx.shell);
+        self.begin_search();
+        let encoding = server.encoding;
+        self.read_lines(
+            vec![place],
+            open,
+            encoding,
+            move |navigation, files, cx| match files {
+                Ok(files) => {
+                    for file in files {
+                        let workspace = Some(server.root.clone());
+                        navigation
+                            .lists
+                            .jump(FoundFile { workspace, ..file }, cx.shell);
+                    }
                 }
-            }));
-        };
-        (self.files)
-            .submit(
-                by_file(vec![place]),
-                move |places, looked| read_file(places, looked, &open, server.encoding),
-                deliver,
-            )
-            .map_err(|error| CommandError::failed(format!("Cannot read its file: {error}")))
+                Err(error) => (cx.shell).report_failure(format!("Cannot read its file: {error}")),
+            },
+        );
+        Ok(())
     }
 }
 
@@ -399,7 +397,7 @@ fn ranked(text: &str, found: Vec<Symbol>) -> Vec<(Symbol, Vec<usize>)> {
     let mut places = HashSet::new();
     let mut ranked: Vec<_> = found
         .into_iter()
-        .filter(|found| places.insert((found.place.path.clone(), found.place.range.start)))
+        .filter(|found| places.insert((found.place.path.clone(), found.place.at.range.start)))
         .map(|found| {
             let (mut letters, mut buffer) = (Vec::new(), Vec::new());
             let label = Utf32Str::new(&found.name, &mut buffer);
@@ -423,13 +421,13 @@ fn ranked(text: &str, found: Vec<Symbol>) -> Vec<(Symbol, Vec<usize>)> {
 }
 
 fn row(found: &Symbol, letters: Vec<usize>, base: &Path) -> ChooserRow {
-    let Place { path, range, .. } = &found.place;
+    let Place { path, at, .. } = &found.place;
     let file = path.strip_prefix(base).unwrap_or(path);
     ChooserRow {
         label: found.name.clone(),
         letters,
         note: found.container.clone(),
-        detail: format!("{}:{}", file.display(), range.start.line + 1),
+        detail: format!("{}:{}", file.display(), at.range.start.line + 1),
         kind: Some(RowKind::Name(found.kind)),
         ..ChooserRow::default()
     }

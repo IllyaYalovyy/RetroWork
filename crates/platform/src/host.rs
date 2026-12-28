@@ -120,6 +120,16 @@ impl Host {
         running
     }
 
+    /// Starts a work whose news go to `sink` on the thread where they arrive, and not to
+    /// the window. This is for news that take long to be worked in. The work ends when the
+    /// result is dropped, or with the window.
+    pub fn start_aside<W: Work>(&self, work: W, sink: Sink<W>) -> Result<Handle<W::Request>, Lost> {
+        match self.started.route(self.is_own) {
+            Some(route) => route.start(work, sink),
+            None => Err(Lost::NotStarted("the window is closing".into())),
+        }
+    }
+
     /// Calls `then` once so much time has passed, unless the result is dropped before.
     fn rest(&self, rest: Duration, then: Box<dyn FnOnce()>) -> Running {
         let own = Self::new(&self.started, self.inbox.clone(), true);
@@ -199,9 +209,9 @@ impl Host {
     }
 }
 
-/// Lets some time pass on the computer of the user.
+/// Lets some time pass. Asked on the computer of the user, it is a timer.
 #[derive(Debug, Serialize, Deserialize)]
-pub(crate) struct Rest(Duration);
+pub struct Rest(pub Duration);
 
 impl Work for Rest {
     const NAME: &'static str = "rest";

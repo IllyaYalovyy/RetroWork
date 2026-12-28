@@ -133,7 +133,7 @@ impl Debugger {
                     (cx.shell.trace_mut()).record("debug.variables.toggle", id);
                 }
                 drop(active);
-                self.wait_a_moment().map_err(CommandError::failed)?;
+                self.wait_a_moment();
             }
             _ => {}
         }
@@ -158,7 +158,8 @@ impl Debugger {
         if let Some(session) = self.session.borrow_mut().as_mut() {
             session.evaluate_watch(number);
         }
-        self.wait_a_moment().map_err(CommandError::failed)
+        self.wait_a_moment();
+        Ok(())
     }
 
     fn has_watch(&self, _: Option<Pane>) -> Result<(), String> {
@@ -216,7 +217,8 @@ impl Debugger {
         if let Some(session) = self.session.borrow_mut().as_mut() {
             (session.set_value(slot, value)).map_err(CommandError::failed)?;
         }
-        self.wait_a_moment().map_err(CommandError::failed)
+        self.wait_a_moment();
+        Ok(())
     }
 
     /// Puts the chosen watch into the field above the watches.

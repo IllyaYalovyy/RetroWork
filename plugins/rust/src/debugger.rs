@@ -17,18 +17,20 @@ use std::{
     cell::{Cell, RefCell},
     path::{Path, PathBuf},
     rc::Rc,
-    sync::mpsc::{self, Sender},
-    thread,
     time::Duration,
 };
 
-use retrowork_host::task::ProcessSpec;
+use retrowork_host::{
+    task::ProcessSpec,
+    work::{Told, Works},
+};
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, CommandDefinition, CommandError, CommandId,
-    DocumentObserver, GutterClick, GutterMark, GutterShape, Inbox, MenuContext, MenuId,
-    ModuleResource, SessionState, Setting, SettingDefinition, Settings, Shell, Tone, ViewId,
+    DocumentObserver, GutterClick, GutterMark, GutterShape, MenuContext, MenuId, ModuleResource,
+    SessionState, Setting, SettingDefinition, Settings, Shell, Tone, ViewId,
     core::VIEW_OUTPUT,
-    dap::{Client, Update, requests::Command},
+    dap::{Client, Said, requests::Command},
+    host::{Host, Rest, Running},
 };
 use retrowork_projects::{DebugProgram, ProjectWorkspace};
 use serde_json::Value;
@@ -123,14 +125,17 @@ pub(super) struct Debugger {
     adapter: Setting<String>,
     executable: Setting<String>,
     panics: Setting<bool>,
-    inbox: Inbox,
+    /// The computer with the project.
+    host: Host,
+    /// The computer of the user.
+    own: Host,
     breakpoints: RefCell<Breakpoints>,
     session: RefCell<Option<Session>>,
     /// What the last session wrote, with its folder, until the next one starts.
     written: RefCell<Option<(Console, PathBuf)>>,
     panes: Panes,
     generation: Cell<u64>,
-    timer: RefCell<Option<Sender<()>>>,
+    timer: RefCell<Option<Running>>,
     ending: RefCell<Option<(String, bool)>>,
     /// Whether the end of the session, and then of a build, is followed by a new
     /// session.
@@ -237,7 +242,7 @@ impl Debugger {
                     return;
                 }
                 let result = adapter.run(&program).and_then(|(spec, request)| {
-                    debugger.launch(&adapter, program.root, &spec, request, cx)
+                    debugger.launch(&adapter, program.root, spec, request, cx)
                 });
                 if let Err(reason) = result {
                     debugger.finish(format!("Debug launch failed: {reason}"), true, cx);
@@ -259,19 +264,12 @@ impl Debugger {
 
     fn attach(&self, pid: u32, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
         self.attach_available().map_err(CommandError::failed)?;
-        let root = self
-            .workspace
-            .project()
-            .map(|project| project.root.clone())
-            .map_or_else(std::env::current_dir, Ok)
-            .map_err(|error| {
-                CommandError::failed(format!(
-                    "cannot resolve debugger working directory: {error}"
-                ))
-            })?;
+        // Without a project, any folder will do that is surely there.
+        let root = (self.workspace.project())
+            .map_or_else(|| PathBuf::from("/"), |project| project.root.clone());
         let adapter = self.adapter();
         let (spec, request) = adapter.attach(&root, pid);
-        self.launch(&adapter, root, &spec, request, cx)
+        self.launch(&adapter, root, spec, request, cx)
             .map_err(CommandError::failed)?;
         cx.shell.trace_mut().record("debug.attach", pid.to_string());
         Ok(())
@@ -281,7 +279,7 @@ impl Debugger {
         &self,
         adapter: &Adapter,
         root: PathBuf,
-        spec: &ProcessSpec,
+        spec: ProcessSpec,
         request: Command,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), String> {
@@ -293,57 +291,43 @@ impl Debugger {
         }
         let generation = self.generation.get() + 1;
         self.generation.set(generation);
-        let inbox = self.inbox.clone();
-        let client = Client::start(spec, move |update| {
-            let _ = inbox.post_blocking(Box::new(move |cx| {
-                if let Some(debugger) = cx.services.get::<Debugger>() {
-                    debugger.update(generation, update, cx);
-                }
-            }));
-        })?;
+        let client = Client::start(&self.host, spec, move |told, cx| {
+            if let Some(debugger) = cx.services.get::<Debugger>() {
+                debugger.update(generation, told, cx);
+            }
+        });
         let (panes, panics) = (self.panes.clone(), self.panics.clone());
         let session = Session::new(client, root, request, adapter.name.clone(), panes, panics)?;
-        self.deadline(Phase::Starting, Duration::from_secs(20))?;
+        self.deadline(Phase::Starting, Duration::from_secs(20));
         cx.shell.set_status(if session.attached {
             "Attaching debugger…"
         } else {
             "Starting debugger…"
         });
-        cx.shell
-            .trace_mut()
-            .record("debug.starting", session.client.pid().to_string());
         self.session.replace(Some(session));
         self.written.take();
         Ok(())
     }
 
-    fn deadline(&self, phase: Phase, duration: Duration) -> Result<(), String> {
+    /// Ends `phase` when it takes longer than `duration`. This takes the place of an
+    /// earlier deadline.
+    fn deadline(&self, phase: Phase, duration: Duration) {
         let generation = self.generation.get();
-        let inbox = self.inbox.clone();
-        let (cancel, timer) = mpsc::channel();
-        thread::Builder::new()
-            .name("debug-deadline".into())
-            .spawn(move || {
-                if timer.recv_timeout(duration) == Err(mpsc::RecvTimeoutError::Timeout) {
-                    let _ = inbox.post_blocking(Box::new(move |cx| {
-                        if let Some(debugger) = cx.services.get::<Debugger>() {
-                            debugger.timed_out(generation, phase, cx);
-                        }
-                    }));
-                }
-            })
-            .map_err(|error| format!("cannot start debugger deadline: {error}"))?;
-        self.timer.replace(Some(cancel));
-        Ok(())
+        let resting = self.own.ask(Rest(duration), move |(), cx| {
+            if let Some(debugger) = cx.services.get::<Debugger>() {
+                debugger.timed_out(generation, phase, cx);
+            }
+        });
+        self.timer.replace(Some(resting));
     }
 
     /// Lets the panes keep what they show for a moment, or until the new values
     /// are here.
-    fn wait_a_moment(&self) -> Result<(), String> {
+    fn wait_a_moment(&self) {
         let phase = self.session.borrow().as_ref().map(|session| session.phase);
         match phase {
             // The deadline of the start or the end stays.
-            None | Some(Phase::Starting | Phase::Stopping) => Ok(()),
+            None | Some(Phase::Starting | Phase::Stopping) => {}
             Some(_) => self.deadline(Phase::Stopped, MOMENT),
         }
     }
@@ -385,7 +369,12 @@ impl Debugger {
         cx.shell.set_status("Stopping debugger…");
     }
 
-    fn update(&self, generation: u64, update: Update, cx: &mut CommandContext<'_>) {
+    fn update(
+        &self,
+        generation: u64,
+        told: Told<Said, Result<String, String>>,
+        cx: &mut CommandContext<'_>,
+    ) {
         if self.generation.get() != generation {
             return;
         }
@@ -395,8 +384,14 @@ impl Debugger {
         };
         let breakpoints = self.breakpoints.borrow();
         let desired = breakpoints.of(&session.root);
-        let result = match update {
-            Update::Closed(reason) => {
+        let result = match told {
+            Told::Event(Said::Started { pid, environment }) => {
+                (cx.shell.trace_mut()).record("debug.starting", pid.to_string());
+                session.runs_with(environment);
+                return;
+            }
+            Told::Ended(ended) => {
+                let reason = ended.unwrap_or_else(|reason| reason);
                 let attached = session.attached;
                 let was_stopping = session.phase == Phase::Stopping;
                 drop(active);
@@ -421,7 +416,7 @@ impl Debugger {
                 self.finish(message, error, cx);
                 return;
             }
-            Update::Message(message) => session.update(*message, desired, cx),
+            Told::Event(Said::Message(message)) => session.update(*message, desired, cx),
         };
         if session.attached
             && let Err(reason) = result
@@ -439,12 +434,9 @@ impl Debugger {
     /// Does what follows from a message of the adapter or from the end of a
     /// moment.
     fn follow(&self, result: Result<Effect, String>, cx: &mut CommandContext<'_>) {
-        let result = result.and_then(|effect| {
-            if matches!(effect, Effect::Running | Effect::Stopped) {
-                self.wait_a_moment()?;
-            }
-            Ok(effect)
-        });
+        if matches!(result, Ok(Effect::Running | Effect::Stopped)) {
+            self.wait_a_moment();
+        }
         match result {
             Ok(Effect::Running) => {
                 cx.shell
@@ -516,12 +508,11 @@ impl Debugger {
                 } else {
                     "Stopping debugger…"
                 });
-                self.deadline(Phase::Stopping, Duration::from_secs(2))
-                    .map_err(CommandError::failed)?;
+                self.deadline(Phase::Stopping, Duration::from_secs(2));
             }
             Control::Pause => cx.shell.set_status("Pausing debugger…"),
             _ if waits => {}
-            _ => self.wait_a_moment().map_err(CommandError::failed)?,
+            _ => self.wait_a_moment(),
         }
         Ok(())
     }
@@ -541,7 +532,8 @@ impl Debugger {
         cx.shell
             .trace_mut()
             .record("debug.control", format!("Run to line {line}"));
-        self.wait_a_moment().map_err(CommandError::failed)
+        self.wait_a_moment();
+        Ok(())
     }
 
     fn toggle(&self, click: GutterClick, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
@@ -680,20 +672,13 @@ impl SessionState for Debugger {
 
 impl ModuleResource for Debugger {
     fn shutdown(&self) {
-        drop(self.begin_shutdown());
-    }
-
-    fn begin_shutdown(&self) -> Option<retrowork_platform::ShutdownWorker> {
         self.timer.take();
-        let mut session = self.session.take()?;
-        if session.phase != Phase::Stopping {
+        // The adapter still gets this, and a moment to do it.
+        if let Some(mut session) = self.session.take()
+            && session.phase != Phase::Stopping
+        {
             let _ = session.control(Control::Stop);
         }
-        thread::Builder::new()
-            .name("debug-shutdown".into())
-            .spawn(move || session.client.wait_for_exit(Duration::from_secs(2)))
-            .ok()
-            .map(Into::into)
     }
 }
 
@@ -760,6 +745,13 @@ fn contribute_restart(
     cx.key_binding("alt-f5", command, None)
 }
 
+/// Adds the works of the debugger.
+pub(super) fn add_to(works: &mut Works) {
+    works
+        .add::<processes::ListProcesses>()
+        .add::<processes::FindProcess>();
+}
+
 pub(super) fn contribute(
     cx: &mut ActivationContext<'_>,
     workspace: &Rc<ProjectWorkspace>,
@@ -794,7 +786,8 @@ pub(super) fn contribute(
         adapter,
         executable,
         panics,
-        inbox: cx.inbox(),
+        host: cx.host(),
+        own: cx.own_host(),
         breakpoints: RefCell::default(),
         session: RefCell::default(),
         written: RefCell::default(),

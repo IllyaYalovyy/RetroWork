@@ -13,25 +13,30 @@ use ra_ap_syntax::{
     AstNode, Edition, SourceFile,
     ast::{self, HasAttrs, HasModuleItem, HasName},
 };
-use retrowork_host::files::{Files, Moment};
+use retrowork_host::{
+    RawPath,
+    files::{Files, Moment},
+    work::Cancellation,
+};
 use retrowork_platform::{DocumentId, TextPoint, document_file::identity};
 use ropey::Rope;
+use serde::{Deserialize, Serialize};
 
 /// The most modules that are listed for one crate.
 const MAX_MODULES: usize = 10_000;
 /// A longer source is not read.
 const MAX_SOURCE_BYTES: u64 = 8 * 1024 * 1024;
 
-/// The text of each open source, which may not be saved, and its revision.
-pub(super) type OpenTexts = HashMap<PathBuf, (Revision, Rope)>;
+/// The text of each source that an editor has not saved yet, and its revision.
+pub(super) type UnsavedTexts = HashMap<PathBuf, (Revision, Rope)>;
 pub(super) type Revision = (DocumentId, u64);
 
 /// A module as its crate declares it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Module {
     pub(super) name: String,
     /// The file and the place where its declaration names it.
-    pub(super) declared: (PathBuf, TextPoint),
+    pub(super) declared: (RawPath, TextPoint),
     pub(super) body: Body,
     /// What its `cfg` attributes ask for, as written.
     pub(super) conditions: Vec<String>,
@@ -41,36 +46,38 @@ pub(super) struct Module {
 }
 
 /// Where the items of a module are.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum Body {
     /// In braces after its name.
     Braces,
-    File(PathBuf),
+    File(RawPath),
     /// In a file that does not exist.
     Missing,
 }
 
 /// What is known about the build that the modules are read for.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Build {
     /// Features that are on.
     pub(super) features: BTreeSet<String>,
     /// Whether the other features are off. They may be on as well if not.
     pub(super) only_these: bool,
-    /// Whether it is built for the kind of machine that this program runs on.
+    /// Whether it is built for the kind of machine that has the sources.
     pub(super) native: bool,
 }
 
 /// Reads sources and remembers what each one declares until it changes.
 pub(super) struct Reader {
     files: Files,
+    /// Ends the reading. What was found until then is not needed.
+    over: Cancellation,
     sources: HashMap<PathBuf, (Version, Arc<Declarations>)>,
 }
 
 /// Tells one text of a source from another.
 #[derive(PartialEq)]
 enum Version {
-    Open(Revision),
+    Unsaved(Revision),
     Saved(Moment, u64),
 }
 
@@ -98,9 +105,10 @@ impl Module {
 }
 
 impl Reader {
-    pub(super) fn new(files: &Files) -> Self {
+    pub(super) fn new(files: &Files, over: Cancellation) -> Self {
         Self {
             files: Arc::clone(files),
+            over,
             sources: HashMap::new(),
         }
     }
@@ -111,12 +119,12 @@ impl Reader {
         &mut self,
         source: &Path,
         build: &Build,
-        open: &OpenTexts,
+        unsaved: &UnsavedTexts,
     ) -> Result<Vec<Module>, String> {
-        let root = self.read(source, open)?;
+        let root = self.read(source, unsaved)?;
         let mut walk = Walk {
             reader: self,
-            open,
+            unsaved,
             build,
             left: MAX_MODULES,
             through: vec![source.to_owned()],
@@ -124,9 +132,9 @@ impl Reader {
         Ok(walk.modules(&root.modules, source, &Folder::of(source)))
     }
 
-    fn read(&mut self, file: &Path, open: &OpenTexts) -> Result<Arc<Declarations>, String> {
-        let version = match open.get(file) {
-            Some((revision, _)) => Version::Open(*revision),
+    fn read(&mut self, file: &Path, unsaved: &UnsavedTexts) -> Result<Arc<Declarations>, String> {
+        let version = match unsaved.get(file) {
+            Some((revision, _)) => Version::Unsaved(*revision),
             None => {
                 let found = self
                     .files
@@ -140,7 +148,7 @@ impl Reader {
         {
             return Ok(declarations.clone());
         }
-        let text = match open.get(file) {
+        let text = match unsaved.get(file) {
             Some((_, text)) => text.to_string(),
             None => {
                 let bytes = self.files.read_up_to(file, MAX_SOURCE_BYTES);
@@ -161,7 +169,7 @@ impl Reader {
 /// Follows the declarations of one crate from file to file.
 struct Walk<'a> {
     reader: &'a mut Reader,
-    open: &'a OpenTexts,
+    unsaved: &'a UnsavedTexts,
     build: &'a Build,
     /// How many more modules are listed.
     left: usize,
@@ -173,7 +181,7 @@ impl Walk<'_> {
     fn modules(&mut self, declared: &[Declaration], file: &Path, folder: &Folder) -> Vec<Module> {
         let mut modules = Vec::new();
         for declaration in declared {
-            if self.left == 0 {
+            if self.left == 0 || self.reader.over.is_cancelled() {
                 break;
             }
             self.left -= 1;
@@ -190,21 +198,21 @@ impl Walk<'_> {
             Body::Braces
         } else if let Some((path, folder)) = self.find(declaration, folder) {
             if !self.through.contains(&path)
-                && let Ok(found) = self.reader.read(&path, self.open)
+                && let Ok(found) = self.reader.read(&path, self.unsaved)
             {
                 conditions.extend(found.conditions.iter().cloned());
                 self.through.push(path.clone());
                 modules = self.modules(&found.modules, &path, &folder);
                 self.through.pop();
             }
-            Body::File(path)
+            Body::File(path.into())
         } else {
             Body::Missing
         };
         let inactive = (conditions.iter()).any(|given| self.build.meets(given) == Some(false));
         Module {
             name: declaration.name.clone(),
-            declared: (file.to_owned(), declaration.point),
+            declared: (file.into(), declaration.point),
             body,
             conditions,
             inactive,
@@ -217,7 +225,7 @@ impl Walk<'_> {
         let files = &self.reader.files;
         let exists = |path: &Path| {
             let file = identity(files, path);
-            (self.open.contains_key(&file) || files.is_file(&file)).then_some(file)
+            (self.unsaved.contains_key(&file) || files.is_file(&file)).then_some(file)
         };
         for (condition, path) in &module.paths {
             let met = (condition.as_ref()).map_or(Some(true), |given| self.build.meets(given));
@@ -367,11 +375,12 @@ pub(crate) fn test_files(files: &Files, main: &Path) -> BTreeSet<PathBuf> {
             if let Body::File(file) = module.body
                 && is_for_tests
             {
-                files.insert(file);
+                files.insert(file.into());
             }
         }
     }
-    let modules = Reader::new(files).modules(main, &Build::default(), &OpenTexts::default());
+    let mut reader = Reader::new(files, Cancellation::default());
+    let modules = reader.modules(main, &Build::default(), &UnsavedTexts::default());
     let mut found = BTreeSet::new();
     collect(modules.unwrap_or_default(), false, &mut found);
     found
@@ -389,8 +398,8 @@ pub fn module_file(
 ) -> Option<PathBuf> {
     let declaration = Declaration::of(module, text).filter(|found| found.braces.is_none())?;
     let walk = Walk {
-        reader: &mut Reader::new(files),
-        open: &OpenTexts::default(),
+        reader: &mut Reader::new(files, Cancellation::default()),
+        unsaved: &UnsavedTexts::default(),
         build: &Build::default(),
         left: 0,
         through: Vec::new(),
@@ -501,8 +510,8 @@ mod tests {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, text).unwrap();
         }
-        let modules = (Reader::new(here().files()))
-            .modules(&root.join(files[0].0), build, &OpenTexts::new())
+        let modules = (Reader::new(here().files(), Cancellation::default()))
+            .modules(&root.join(files[0].0), build, &UnsavedTexts::new())
             .unwrap();
         let mut lines = Vec::new();
         describe(&modules, &root, "", &mut lines);
@@ -632,23 +641,23 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let root = folder.path().canonicalize().unwrap().join("lib.rs");
         fs::write(&root, "mod saved {}").unwrap();
-        let mut reader = Reader::new(here().files());
-        let mut names = |open: &OpenTexts| {
-            let modules = reader.modules(&root, &Build::default(), open).unwrap();
+        let mut reader = Reader::new(here().files(), Cancellation::default());
+        let mut names = |unsaved: &UnsavedTexts| {
+            let modules = reader.modules(&root, &Build::default(), unsaved).unwrap();
             let module = &modules[0];
             (module.name.clone(), module.declared.1)
         };
         assert_eq!(
-            names(&OpenTexts::new()),
+            names(&UnsavedTexts::new()),
             ("saved".into(), TextPoint::new(1, 5))
         );
         let text = Rope::from_str("// ü\n/* ü */ mod typed {");
         let document = serde_json::from_str("1").unwrap();
-        let open = HashMap::from([(root.clone(), ((document, 1), text))]);
-        assert_eq!(names(&open), ("typed".into(), TextPoint::new(2, 13)));
+        let unsaved = HashMap::from([(root.clone(), ((document, 1), text))]);
+        assert_eq!(names(&unsaved), ("typed".into(), TextPoint::new(2, 13)));
         fs::write(&root, "mod longer_name {}").unwrap();
         assert_eq!(
-            names(&OpenTexts::new()),
+            names(&UnsavedTexts::new()),
             ("longer_name".into(), TextPoint::new(1, 5))
         );
     }

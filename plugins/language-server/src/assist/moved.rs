@@ -29,17 +29,13 @@ pub(super) fn params(moves: &[(PathBuf, PathBuf)]) -> RenameFilesParams {
 /// nothing else. A server leaves the code out when it expects to be asked for that
 /// before files are renamed.
 pub(super) fn only_moves(operations: &[Operation]) -> Option<Vec<(PathBuf, PathBuf)>> {
-    let mut moves = Vec::<(PathBuf, PathBuf)>::new();
-    for operation in operations {
-        let (Operation::Rename(from, to) | Operation::RenameFolder(from, to)) = operation else {
-            return None;
-        };
-        // What is in a folder goes along with it.
-        if !moves.iter().any(|(folder, _)| from.starts_with(folder)) {
-            moves.push((from.clone(), to.clone()));
-        }
-    }
-    (!moves.is_empty()).then_some(moves)
+    let moves: Option<Vec<_>> = (operations.iter())
+        .map(|operation| match operation {
+            Operation::Rename(from, to) => Some((from.clone(), to.clone())),
+            _ => None,
+        })
+        .collect();
+    moves.filter(|moves| !moves.is_empty())
 }
 
 impl Assist {

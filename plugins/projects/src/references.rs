@@ -1,7 +1,10 @@
 //! Lets a module change the code that refers to a file when that gets another
 //! name.
 
-use std::{path::Path, rc::Rc};
+use std::{
+    path::{Path, PathBuf},
+    rc::Rc,
+};
 
 use retrowork_platform::{ActivationContext, ActivationError, CommandContext, CommandError};
 
@@ -10,19 +13,17 @@ use crate::ProjectWorkspace;
 /// Gives a file its new name and leaves the code as it is.
 pub type RenameAlone = Box<dyn FnOnce(&mut CommandContext<'_>) -> Result<(), CommandError>>;
 
-/// Renames files and folders together with the code that refers to them.
+/// Renames the files and folders of a module together with the code that refers to it.
 pub trait References {
-    /// Whether that is possible for `path` now. If not, a sentence tells the user
-    /// what becomes of the code instead.
-    fn check(&self, path: &Path) -> Result<(), String>;
+    /// Whether that is possible now for the module with this source, or why not.
+    fn check(&self, source: &Path) -> Result<(), String>;
 
-    /// Finds the code that refers to `path`, which gets the name of `destination`
-    /// in the same folder, and lets the user decide about the changes. Leaves the
-    /// rest to `alone` if there is no such code.
+    /// Finds the code that refers to a module, and lets the user decide about the
+    /// changes. `parts` are the files and folders of the module with their new paths, its
+    /// source first. Leaves the rest to `alone` if there is no such code.
     fn rename(
         &self,
-        path: &Path,
-        destination: &Path,
+        parts: Vec<(PathBuf, PathBuf)>,
         alone: RenameAlone,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError>;
@@ -39,15 +40,19 @@ impl ProjectWorkspace {
         self.references.register(cx, &key, references)
     }
 
-    /// What changes the code that refers to `path`, or else what becomes of it.
-    pub(crate) fn references(&self, path: &Path) -> Result<Rc<dyn References>, String> {
-        let mut reason = "References in code stay as they are.".to_owned();
-        for references in self.references.values() {
-            match references.check(path) {
-                Ok(()) => return Ok(references),
-                Err(why) => reason = why,
+    /// What changes the code that refers to the module with this source, or else what
+    /// becomes of that code.
+    pub(crate) fn references(&self, source: Option<&Path>) -> Result<Rc<dyn References>, String> {
+        const STAY: &str = "References in code stay as they are";
+        let mut stays = format!("{STAY}.");
+        if let Some(source) = source {
+            for references in self.references.values() {
+                match references.check(source) {
+                    Ok(()) => return Ok(references),
+                    Err(reason) => stays = format!("{STAY}: {reason}."),
+                }
             }
         }
-        Err(reason)
+        Err(stays)
     }
 }

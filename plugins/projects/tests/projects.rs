@@ -326,6 +326,7 @@ impl Module for FakeModule {
                 lines.next().is_none().then(|| format!("{old} -> {new}"))
             },
             test_place: |_, _, _, _| None,
+            module_parts: |_, _, _| Vec::new(),
         };
         share_language(works, "src", language);
     }
@@ -1005,7 +1006,7 @@ fn the_chosen_problem_stays_in_full_view_through_refreshes() {
             related: vec![document_session::RelatedInformation {
                 kind: "note".into(),
                 message: "declared here".into(),
-                place: Some((second.path().join("main.src"), TextPoint::new(1, 1))),
+                place: Some((second.path().join("main.src").into(), TextPoint::new(1, 1))),
             }],
             fixes: Vec::new(),
         }),
@@ -2178,8 +2179,16 @@ fn renaming_a_dirty_file_in_files_preserves_the_session_after_a_collision() {
         panic!("expected a file rename prompt");
     };
     assert_eq!(request.name, source.file_name().unwrap().to_string_lossy());
-    assert_eq!(request.detail, "References in code stay as they are.");
     assert_eq!(request.args["source"], source.to_str().unwrap());
+    // The question does not wait until it is known what becomes of the code.
+    assert_eq!(request.detail, "");
+    platform.settle(Duration::from_secs(20));
+    let explained = platform.shell_mut().take_name_change().unwrap();
+    assert_eq!(explained.detail, "References in code stay as they are.");
+    assert_eq!(
+        (explained.kind, &explained.name, &explained.args),
+        (request.kind, &request.name, &request.args)
+    );
 
     let rename = |platform: &mut Platform, name| {
         platform.execute(
@@ -2198,7 +2207,7 @@ fn renaming_a_dirty_file_in_files_preserves_the_session_after_a_collision() {
     assert_eq!(again.name, "occupied.rs");
     assert_eq!(
         (again.kind, &again.args, &again.detail),
-        (request.kind, &request.args, &request.detail)
+        (request.kind, &request.args, &explained.detail)
     );
     assert_eq!(
         files(&platform).selected.as_deref(),

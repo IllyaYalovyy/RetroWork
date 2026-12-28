@@ -51,6 +51,8 @@ pub struct Toolchain {
     missing: Vec<String>,
     path_inputs: Vec<PathBuf>,
     path_tools: BTreeMap<String, PathBuf>,
+    /// The folder of Cargo's cache and settings, if the user has chosen one.
+    cargo_home: Option<String>,
     error: Option<String>,
 }
 
@@ -198,11 +200,15 @@ impl Toolchain {
         Ok(environment)
     }
 
-    /// Pins analyzer launch and records the source tree that it may load.
+    /// Pins analyzer launch and records the source tree that it may load, and the Cargo
+    /// home for the commands that it runs.
     pub fn analyzer(&self, root: &Path) -> Result<ProcessSpec, String> {
         let mut spec = self.analysis_command(ProcessSpec::new("rust-analyzer", root))?;
-        // The analyzer looks in CARGO_HOME/bin before using the pinned CARGO.
-        // Its workspace commands receive the original Cargo home separately.
+        if let Some(home) = &self.cargo_home {
+            spec.env.insert("CARGO_HOME".into(), home.clone());
+        }
+        // The analyzer looks in CARGO_HOME/bin before using the pinned CARGO. So it gets
+        // another folder there, and its workspace commands the original one separately.
         spec.tool_path_env = Some("CARGO_HOME".into());
         Ok(spec)
     }
@@ -341,6 +347,7 @@ fn resolve(root: &Path, path: Option<&OsStr>, tools: &mut Tools<'_>) -> Toolchai
         missing: Vec::new(),
         path_inputs: Vec::new(),
         path_tools: BTreeMap::new(),
+        cargo_home: std::env::var("CARGO_HOME").ok(),
         error: None,
     };
     if toolchain.rustup.is_none() {

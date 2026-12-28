@@ -11,6 +11,7 @@
 //! The view model of the view is native. The module of the terminal view draws
 //! it.
 
+mod device;
 mod keys;
 mod links;
 mod picture;
@@ -25,6 +26,7 @@ pub use alacritty_terminal::{
     term::{TermMode, cell::Flags},
     vte::ansi::{Color, CursorShape, NamedColor, Rgb},
 };
+use retrowork_host::work::Works;
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, CommandDefinition, CommandError, CommandId,
     Dependency, MenuContext, MenuId, Module, ModuleManifest, NativeModel, NativeProvider,
@@ -101,6 +103,10 @@ impl Module for TerminalModule {
             .depends_on(Dependency::literal(retrowork_projects::MODULE_ID, "^0.1"))
     }
 
+    fn works(&self, works: &mut Works) {
+        works.add::<device::RunInTerminal>();
+    }
+
     fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
         let workspace = cx.require_service::<ProjectWorkspace>()?;
         let shell = cx.setting(
@@ -111,7 +117,8 @@ impl Module for TerminalModule {
             )
             .user_only(),
         )?;
-        let terminals = Terminals::new(Rc::clone(&workspace), shell, cx.inbox(), cx.host());
+        let hosts = [cx.host(), cx.own_host()];
+        let terminals = Terminals::new(Rc::clone(&workspace), shell, cx.inbox(), hosts);
         let terminals = Rc::new(terminals);
         let programs = Rc::downgrade(&terminals);
         workspace.show_programs(move |program, shell| {
@@ -272,7 +279,10 @@ impl NativeProvider for Pane {
                 self.0.bring_forward(*id);
                 Ok(())
             }
-            TerminalEvent::Close(id) => self.0.close_one(*id, cx),
+            TerminalEvent::Close(id) => {
+                self.0.close_one(*id, cx);
+                Ok(())
+            }
             TerminalEvent::Open(target) => {
                 terminals::follow(target, cx.shell);
                 Ok(())

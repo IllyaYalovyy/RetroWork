@@ -7696,6 +7696,7 @@ dependencies = [
 name = "retrowork-language-server"
 version = "0.8.9"
 dependencies = [
+ "crossbeam-channel",
  "ignore",
  "lsp-server",
  "lsp-types",
@@ -7889,12 +7890,15 @@ name = "retrowork-terminal"
 version = "0.8.9"
 dependencies = [
  "alacritty_terminal",
+ "crossbeam-channel",
  "retrowork-editor",
  "retrowork-host",
  "retrowork-platform",
  "retrowork-projects",
  "rustix",
  "semver",
+ "serde",
+ "serde_bytes",
  "serde_json",
  "tempfile",
 ]

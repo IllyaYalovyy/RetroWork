@@ -19,9 +19,12 @@ use gpui::{
 };
 use retrowork_platform::{
     MenuContext, TextLine, TextPoint,
-    places::{addresses_in, name_and_place, places_in},
+    places::{NamedFiles, addresses_in, name_and_place, places_in},
 };
-use std::path::PathBuf;
+use std::{
+    cell::RefCell,
+    path::{Path, PathBuf},
+};
 
 /// How many lines before and after those on the screen have their colours
 /// ready. A page further than this has them one frame later.
@@ -56,14 +59,21 @@ pub(in crate::workbench) struct ShownText {
     /// What was selected when the text was last drawn.
     selection: Range<usize>,
     colors: TextDecorationCollection,
-    /// The rows that have their colours, and the theme these are for.
-    colored: Option<(Range<usize>, u32)>,
+    colored: Option<Colored>,
     /// The places that these rows name.
     places: Rc<[Place]>,
     /// Where the files are that the text names.
     folder: Option<PathBuf>,
-    /// The names that were looked up, and whether there is such a file.
-    files: HashMap<String, bool>,
+    files: Rc<RefCell<NamedFiles>>,
+}
+
+/// The rows that have their colours and links.
+struct Colored {
+    rows: Range<usize>,
+    /// The theme that these are for.
+    theme: u32,
+    /// What was known about the files.
+    files: u64,
 }
 
 /// What makes the lines of a log out of the text that shows it so far.
@@ -127,7 +137,7 @@ impl ShownText {
             colored: None,
             places: Rc::from([]),
             folder: None,
-            files: HashMap::new(),
+            files: Rc::default(),
         }
     }
 
@@ -169,7 +179,8 @@ impl ShownText {
         }
         if self.folder != model.folder {
             self.folder.clone_from(&model.folder);
-            self.files.clear();
+            let folder = self.folder.as_deref().unwrap_or(Path::new(""));
+            self.files.borrow_mut().look_in(folder);
         }
         self.color(model, rows, !is_same, cx);
         self.selection = self.input.read(cx).selected_range();
@@ -214,7 +225,7 @@ impl ShownText {
         window: &mut Window,
         cx: &mut App,
     ) -> Range<usize> {
-        self.files.clear();
+        self.files.borrow_mut().look_again();
         self.recorded = 0;
         self.input.update(cx, |state, cx| {
             let text = joined(model.lines.iter().chain(&model.unfinished));
@@ -295,12 +306,16 @@ impl ShownText {
     /// them. Also finds the places that these name.
     fn color(&mut self, model: &TextModel, rows: Range<usize>, is_new: bool, cx: &mut App) {
         let theme = theme_changes();
-        if (self.colored.as_ref()).is_some_and(|(_, change)| *change != theme) {
+        if (self.colored.as_ref()).is_some_and(|colored| colored.theme != theme) {
             self.colored = None;
             self.bar.mark(&self.input, cx);
         }
-        let has_colors = (self.colored.as_ref())
-            .is_some_and(|(colored, _)| colored.start <= rows.start && rows.end <= colored.end);
+        let files = self.files.borrow().changes();
+        let has_colors = (self.colored.as_ref()).is_some_and(|colored| {
+            colored.files == files
+                && colored.rows.start <= rows.start
+                && rows.end <= colored.rows.end
+        });
         if has_colors && !is_new {
             return;
         }
@@ -310,6 +325,7 @@ impl ShownText {
         let (mut colors, mut places) = (Vec::new(), Vec::new());
         let mut start = self.input.read(cx).text().line_start_offset(rows.start);
         let lines = model.lines.iter().chain(&model.unfinished);
+        self.files.borrow_mut().begin();
         for (row, line) in lines.enumerate().take(rows.end).skip(rows.start) {
             colors.extend(looks(line, start).map(|(part, look)| TextDecoration::new(part, look)));
             places.extend(self.places(row, start, &line.text));
@@ -329,18 +345,18 @@ impl ShownText {
         );
         self.colors.set(colors, cx);
         self.places = places.into();
-        self.colored = Some((rows, theme));
+        self.colored = Some(Colored { rows, theme, files });
     }
 
     /// The places that `text` names, which is the line `row` and starts at the
-    /// byte `start` of the whole text.
-    fn places(&mut self, row: usize, start: usize, text: &str) -> Vec<Place> {
-        let folder = self.folder.as_ref();
-        let files = places_in(text).filter_map(|part| {
+    /// byte `start` of the whole text. Those in files are left out until it is known
+    /// that there are such files.
+    fn places(&self, row: usize, start: usize, text: &str) -> Vec<Place> {
+        let mut known = self.files.borrow_mut();
+        let named = self.folder.is_some().then(|| places_in(text));
+        let files = named.into_iter().flatten().filter_map(|part| {
             let (name, point) = name_and_place(&text[part.clone()]);
-            let file = folder?.join(name);
-            let is_file = (self.files.entry(name.to_owned())).or_insert_with(|| file.is_file());
-            is_file.then_some((part, Target::File(file, point?)))
+            Some((part, Target::File(known.file(name)?, point?)))
         });
         let pages = addresses_in(text).map(|part| {
             let address = text[part.clone()].to_owned();
@@ -357,7 +373,7 @@ impl ShownText {
     }
 
     /// The place under the caret, or else the first one in its line.
-    fn place_at_caret(&mut self, cx: &App) -> Option<Place> {
+    fn place_at_caret(&self, cx: &App) -> Option<Place> {
         let state = self.input.read(cx);
         let caret = state.cursor();
         let row = state.text().offset_to_point(caret).row;
@@ -450,6 +466,7 @@ impl Workbench {
         let mut text = (self.texts.remove(prefix))
             .unwrap_or_else(|| ShownText::new(prefix, target, window, cx));
         text.sync(model, window, cx);
+        self.find_files(&text);
         let searched = Searched::Text(prefix.into());
         let input = text.input.clone();
         let state = input.read(cx);
@@ -487,7 +504,7 @@ impl Workbench {
             .child(
                 sources::reading_keys(div().relative().flex_1().min_h_0(), &input)
                     .capture_action(cx.listener(move |this, _: &Enter, window, cx| {
-                        let text = this.texts.get_mut(&of_enter);
+                        let text = this.texts.get(&of_enter);
                         if let Some(place) = text.and_then(|text| text.place_at_caret(cx)) {
                             this.open_place(&of_enter, &place, window, cx);
                         }
@@ -504,6 +521,20 @@ impl Workbench {
             .into_any_element()
     }
 
+    /// Has somebody look for the files that `text` names. They become links when the
+    /// window is drawn after the answer.
+    fn find_files(&self, text: &ShownText) {
+        let question = text.files.borrow_mut().question();
+        if let Some(question) = question {
+            let (files, folder) = (Rc::clone(&text.files), question.folder.clone());
+            let host = self.platform.host();
+            (host.ask(question, move |found, _| {
+                files.borrow_mut().learn(&folder, found)
+            }))
+            .detach();
+        }
+    }
+
     /// What lies over the lines of `text`: a button on each place, and what
     /// automation sees of the lines.
     fn over_lines(
@@ -512,7 +543,7 @@ impl Workbench {
         text: &ShownText,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let colored = (text.colored.clone()).map_or(0..0, |(rows, _)| rows);
+        let colored = (text.colored.as_ref()).map_or(0..0, |colored| colored.rows.clone());
         let (input, places) = (text.input.clone(), Rc::clone(&text.places));
         let (frame, workbench) = (Rc::clone(&self.frame), cx.weak_entity());
         let prefix = prefix.to_owned();

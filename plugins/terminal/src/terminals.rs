@@ -2,15 +2,16 @@
 
 use std::{
     cell::{Cell, RefCell},
-    io,
     path::Path,
     rc::Rc,
-    thread,
+    time::Instant,
 };
 
 use retrowork_platform::{
-    Answer, CommandContext, CommandError, DesktopRequest, DocumentObserver, FocusTarget,
-    ModuleResource, Question, Setting, Shell, Tone, host::Host, services::Inbox,
+    Answer, CommandContext, CommandError, Completion, DesktopRequest, DocumentObserver,
+    FocusTarget, ModuleResource, Question, Setting, Shell, Tone,
+    host::{Host, Rest},
+    services::Inbox,
 };
 use retrowork_projects::{
     FindTerminalCommand, ProjectWorkspace, ShellPlace, TerminalCommand, TerminalProgram,
@@ -31,6 +32,8 @@ pub struct Terminals {
     inbox: Inbox,
     /// The computer with the files of the projects.
     host: Host,
+    /// The computer of the user.
+    own: Host,
     wishes: Rc<Wishes>,
     state: RefCell<State>,
 }
@@ -62,6 +65,17 @@ struct Terminal {
     program: Option<String>,
     /// `None` until the shell or the program runs.
     screen: Option<Screen>,
+    /// The screen of a program that is being started.
+    starting: Option<Screen>,
+    /// What the user wants once it is known who is at work there.
+    wanted: Vec<Wanted>,
+}
+
+/// What depends on who is at work in a terminal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Wanted {
+    Close,
+    Clear,
 }
 
 /// How the view names a terminal.
@@ -85,6 +99,10 @@ impl State {
             .iter()
             .find(|terminal| terminal.id == self.front)
     }
+
+    fn terminal(&mut self, id: u64) -> Option<&mut Terminal> {
+        self.terminals.iter_mut().find(|terminal| terminal.id == id)
+    }
 }
 
 impl Terminals {
@@ -92,13 +110,14 @@ impl Terminals {
         workspace: Rc<ProjectWorkspace>,
         shell: Setting<String>,
         inbox: Inbox,
-        host: Host,
+        [host, own]: [Host; 2],
     ) -> Self {
         Self {
             workspace,
             shell,
             inbox,
             host,
+            own,
             wishes: Rc::default(),
             state: RefCell::default(),
         }
@@ -223,6 +242,8 @@ impl Terminals {
                 folder,
                 program,
                 screen: None,
+                starting: None,
+                wanted: Vec::new(),
             };
             if in_front {
                 state.front = terminal.id;
@@ -237,69 +258,129 @@ impl Terminals {
         let asked = self.host.ask(command, move |command, cx| {
             let terminals = cx.services.get::<Terminals>();
             let terminals = terminals.expect("only its end takes the service");
-            match command {
-                Ok(command) => terminals.start_in(id, command),
-                Err(error) => terminals.started(id, Err(io::Error::other(error)), cx.shell),
+            if let Err(error) = command.and_then(|command| terminals.start_in(id, command)) {
+                terminals.failed(id, &error, cx.shell);
             }
         });
         asked.detach();
     }
 
     /// Starts `command` in the terminal with this id, unless it was closed.
-    fn start_in(&self, id: u64, command: TerminalCommand) {
-        let state = &mut *self.state.borrow_mut();
-        let mut terminals = state.terminals.iter_mut();
-        let Some(terminal) = terminals.find(|terminal| terminal.id == id) else {
-            return;
+    fn start_in(&self, id: u64, command: TerminalCommand) -> Result<(), String> {
+        let mut state = self.state.borrow_mut();
+        let Some(terminal) = state.terminal(id) else {
+            return Ok(());
         };
         terminal.folder = name_of(&command.folder);
         let start = Start {
             command: command.words,
-            folder: command.folder.into(),
+            folder: command.folder,
             environment: command.environment,
             is_shell: terminal.program.is_none(),
         };
         let inbox = self.inbox.clone();
-        let start = move || {
-            let news = inbox.clone();
-            let screen = Screen::start(start, move |it| tell(&news, id, it));
-            let _ = inbox.post_blocking(Box::new(move |cx| {
-                if let Some(terminals) = cx.services.get::<Terminals>() {
-                    terminals.started(id, screen, cx.shell);
-                }
-            }));
-        };
-        let _ = thread::Builder::new()
-            .name("start terminal".into())
-            .spawn(start);
+        let screen = Screen::start(&self.host, start, move |news| tell(&inbox, id, news))?;
+        terminal.starting = Some(screen);
+        Ok(())
     }
 
-    fn started(&self, id: u64, screen: io::Result<Screen>, shell: &mut Shell) {
-        match screen {
-            Ok(screen) => {
-                let mut state = self.state.borrow_mut();
-                match state
-                    .terminals
-                    .iter_mut()
-                    .find(|terminal| terminal.id == id)
-                {
-                    Some(terminal) => terminal.screen = Some(screen.clone()),
-                    // It was closed before the shell ran.
-                    None => return screen.end(),
-                }
-                drop(state);
-                shell.trace_mut().record("terminal.started", id.to_string());
-                if screen.has_ended() {
-                    self.ended(id, shell);
+    /// Goes on with the news of the terminal `id`.
+    fn heard(&self, id: u64, news: News, cx: &mut CommandContext<'_>) {
+        match news {
+            News::Started => {
+                if let Some(terminal) = self.state.borrow_mut().terminal(id) {
+                    terminal.screen = terminal.starting.take();
+                    (cx.shell.trace_mut()).record("terminal.started", id.to_string());
                 }
             }
-            Err(error) => {
-                let message = format!("Cannot open a terminal: {error}");
-                shell.output().append(&message, Tone::Error);
-                let mut state = self.state.borrow_mut();
-                state.terminals.retain(|terminal| terminal.id != id);
-                state.front = state.terminals.last().map_or(0, |terminal| terminal.id);
-                state.problem = Some(message);
+            News::Held(until) => self.release_at(id, until),
+            News::Names => self.find_files(id),
+            News::Looked => self.go_on(id, cx),
+            News::Ended(problem) => {
+                match problem {
+                    Some(problem) => self.failed(id, &problem, cx.shell),
+                    None => self.ended(id, cx.shell),
+                }
+                self.go_on(id, cx);
+            }
+            News::Copied(text) => cx.shell.ask_desktop(DesktopRequest::Copy(text)),
+            // Whatever arrives here makes the window draw again.
+            News::Changed => {}
+        }
+    }
+
+    fn failed(&self, id: u64, problem: &str, shell: &mut Shell) {
+        let message = format!("Cannot open a terminal: {problem}");
+        shell.output().append(&message, Tone::Error);
+        let mut state = self.state.borrow_mut();
+        state.terminals.retain(|terminal| terminal.id != id);
+        state.front = state.terminals.last().map_or(0, |terminal| terminal.id);
+        state.problem = Some(message);
+    }
+
+    /// The screen of the terminal with this id, once something runs there.
+    fn screen(&self, id: u64) -> Option<Screen> {
+        self.state.borrow_mut().terminal(id)?.screen.clone()
+    }
+
+    /// Shows at the latest `until` what a program holds back.
+    fn release_at(&self, id: u64, until: Instant) {
+        let rest = Rest(until.saturating_duration_since(Instant::now()));
+        let resting = self.own.ask(rest, move |(), cx| {
+            if let Some(terminals) = cx.services.get::<Terminals>()
+                && let Some(until) = terminals.screen(id).and_then(|screen| screen.release())
+            {
+                terminals.release_at(id, until);
+            }
+        });
+        resting.detach();
+    }
+
+    /// Looks which names on a screen are files.
+    fn find_files(&self, id: u64) {
+        let Some((screen, question)) = self.screen(id).and_then(|screen| {
+            let question = screen.unknown_files()?;
+            Some((screen, question))
+        }) else {
+            return;
+        };
+        let folder = question.folder.clone();
+        // The answer makes the window draw again.
+        let asked = (self.host).ask(question, move |found, _| screen.learn_files(&folder, found));
+        asked.detach();
+    }
+
+    /// Does what the user wants with a terminal once it is known who is at work there.
+    fn after_look(&self, id: u64, wanted: Wanted, cx: &mut CommandContext<'_>) {
+        let screen = {
+            let mut state = self.state.borrow_mut();
+            let Some(terminal) = state.terminal(id) else {
+                return;
+            };
+            terminal.wanted.push(wanted);
+            terminal.screen.clone().filter(|screen| !screen.has_ended())
+        };
+        match screen {
+            Some(screen) => screen.look(),
+            None => self.go_on(id, cx),
+        }
+    }
+
+    /// Does what waited for a look at a terminal.
+    fn go_on(&self, id: u64, cx: &mut CommandContext<'_>) {
+        let wanted = (self.state.borrow_mut().terminal(id))
+            .map(|terminal| std::mem::take(&mut terminal.wanted))
+            .unwrap_or_default();
+        for wanted in wanted {
+            let done = match wanted {
+                Wanted::Close => self.close_now(id, cx),
+                Wanted::Clear => {
+                    self.screen(id).iter().for_each(Screen::clear);
+                    Ok(())
+                }
+            };
+            if let Err(error) = done {
+                cx.shell.report_failure(error.to_string());
             }
         }
     }
@@ -365,26 +446,22 @@ impl Terminals {
 
     pub(crate) fn close(&self, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
         let front = self.state.borrow().front;
-        self.close_one(front, cx)
+        self.close_one(front, cx);
+        Ok(())
     }
 
     /// Closes a terminal. Asks first when a program would end with it.
-    pub(crate) fn close_one(
-        &self,
-        id: u64,
-        cx: &mut CommandContext<'_>,
-    ) -> Result<(), CommandError> {
-        let program = {
-            let state = self.state.borrow();
-            let terminal = state.terminals.iter().find(|terminal| terminal.id == id);
-            (terminal.and_then(|terminal| terminal.screen.as_ref()))
-                .filter(|screen| screen.is_busy())
-                .map(|screen| screen.program().unwrap_or_else(|| "A program".into()))
-        };
-        let Some(program) = program else {
+    pub(crate) fn close_one(&self, id: u64, cx: &mut CommandContext<'_>) {
+        self.after_look(id, Wanted::Close, cx);
+    }
+
+    fn close_now(&self, id: u64, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
+        let screen = self.screen(id).filter(Screen::is_busy);
+        let Some(screen) = screen else {
             self.remove(id, cx.shell);
             return Ok(());
         };
+        let program = screen.program().unwrap_or_else(|| "A program".into());
         let question = Question {
             kind: "close-terminal",
             title: "Close the terminal?".into(),
@@ -415,10 +492,9 @@ impl Terminals {
         Ok(())
     }
 
-    pub(crate) fn clear(&self, _: &mut CommandContext<'_>) -> Result<(), CommandError> {
-        if let Some(screen) = self.front() {
-            screen.clear();
-        }
+    pub(crate) fn clear(&self, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
+        let front = self.state.borrow().front;
+        self.after_look(front, Wanted::Clear, cx);
         self.wishes.keyboard.set(true);
         Ok(())
     }
@@ -469,9 +545,8 @@ impl DocumentObserver for Terminals {
 impl ModuleResource for Terminals {
     fn shutdown(&self) {
         for terminal in self.state.take().terminals {
-            if let Some(screen) = terminal.screen {
-                screen.end();
-            }
+            let screens = [terminal.screen, terminal.starting];
+            screens.iter().flatten().for_each(Screen::end);
         }
     }
 }
@@ -498,23 +573,16 @@ fn hide(shell: &mut Shell) {
 /// Brings the news of the terminal `id` to the thread of the window. Returns
 /// whether that worked.
 fn tell(inbox: &Inbox, id: u64, news: News) -> bool {
-    match news {
-        // Whatever arrives there makes the window draw again.
-        News::Changed => inbox.try_post(Box::new(|_| {})).is_ok(),
-        News::Copied(text) => {
-            let copy = move |cx: &mut CommandContext<'_>| {
-                cx.shell.ask_desktop(DesktopRequest::Copy(text));
-            };
-            inbox.try_post(Box::new(copy)).is_ok()
+    let may_wait = !matches!(news, News::Changed | News::Copied(_) | News::Names);
+    let hear: Completion = Box::new(move |cx| {
+        if let Some(terminals) = cx.services.get::<Terminals>() {
+            terminals.heard(id, news, cx);
         }
-        News::Ended => {
-            let ended = move |cx: &mut CommandContext<'_>| {
-                if let Some(terminals) = cx.services.get::<Terminals>() {
-                    terminals.ended(id, cx.shell);
-                }
-            };
-            inbox.post_blocking(Box::new(ended)).is_ok()
-        }
+    });
+    if may_wait {
+        inbox.post_blocking(hear).is_ok()
+    } else {
+        inbox.try_post(hear).is_ok()
     }
 }
 

@@ -1,35 +1,44 @@
-//! Selects a live process in the current user's Linux PID namespace.
+//! Selects a live process of the user on the computer with the project.
 
-use std::{cell::RefCell, fs, rc::Rc};
+use std::{cell::RefCell, path::Path, rc::Rc};
 
+use retrowork_host::{
+    files::Files,
+    place::Place,
+    work::{Lost, Question},
+};
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, CommandDefinition, CommandError, CommandId,
     FilterModel, FocusTarget, MenuId, Shell, TableColumn, TableModel, TableRow, Tone, ViewContent,
-    ViewEvent, ViewId, ViewLocation, ViewProvider,
+    ViewEvent, ViewId, ViewLocation, ViewProvider, host::Running,
 };
+use serde::{Deserialize, Serialize};
 
 use super::Debugger;
 
 const VIEW: &str = "rust.debug.processes";
 
 /// The start time distinguishes processes that reuse the same numeric PID.
-#[derive(Debug, PartialEq, Eq)]
-struct Process {
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Process {
     pid: u32,
     start: u64,
     name: String,
 }
 
 impl Process {
-    fn read(pid: u32, uid: u32) -> Option<Self> {
-        let status = fs::read(format!("/proc/{pid}/status")).ok()?;
-        let status = String::from_utf8_lossy(&status);
-        let user = status.lines().find_map(|line| line.strip_prefix("Uid:"))?;
-        if user.split_ascii_whitespace().nth(1)?.parse::<u32>().ok()? != uid {
+    /// The process with this id, if it belongs to the user.
+    fn read(files: &Files, pid: u32, user: u32) -> Option<Self> {
+        let read = |name: &str| {
+            let text = files.read(&Path::new("/proc").join(pid.to_string()).join(name));
+            Some(String::from_utf8_lossy(&text.ok()?).into_owned())
+        };
+        let status = read("status")?;
+        let owner = status.lines().find_map(|line| line.strip_prefix("Uid:"))?;
+        if owner.split_ascii_whitespace().nth(1)?.parse::<u32>().ok()? != user {
             return None;
         }
-        let stat = fs::read(format!("/proc/{pid}/stat")).ok()?;
-        Self::parse(pid, &String::from_utf8_lossy(&stat))
+        Self::parse(pid, &read("stat")?)
     }
 
     fn parse(pid: u32, stat: &str) -> Option<Self> {
@@ -48,6 +57,56 @@ impl Process {
     }
 }
 
+/// Lists the processes that the user can debug, by their names.
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) struct ListProcesses;
+
+impl Question for ListProcesses {
+    const NAME: &'static str = "list processes";
+    type Answer = Result<Vec<Process>, String>;
+
+    fn answer(self, place: &Place) -> Self::Answer {
+        let files = place.files();
+        let entries = (files.read_dir(Path::new("/proc")))
+            .map_err(|error| format!("cannot list processes in /proc: {error}"))?;
+        let own = std::process::id();
+        let mut all: Vec<_> = entries
+            .flatten()
+            .filter_map(|entry| entry.name.to_str()?.parse().ok())
+            .filter(|&pid| pid != own)
+            .filter_map(|pid| Process::read(files, pid, files.user()))
+            .collect();
+        all.sort_unstable_by(|a, b| a.name.cmp(&b.name).then(a.pid.cmp(&b.pid)));
+        Ok(all)
+    }
+
+    fn lost(lost: Lost) -> Self::Answer {
+        Err(lost.into())
+    }
+}
+
+/// Finds out whether a process that was listed is still there. Another one can have its
+/// id by now.
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) struct FindProcess(Process);
+
+impl Question for FindProcess {
+    const NAME: &'static str = "find a process";
+    type Answer = Result<(), String>;
+
+    fn answer(self, place: &Place) -> Self::Answer {
+        let Self(listed) = self;
+        let found = Process::read(place.files(), listed.pid, place.files().user());
+        (found.filter(|found| found.start == listed.start).map(drop)).ok_or_else(|| {
+            "the selected process exited or changed ownership; reopen Attach to Process".into()
+        })
+    }
+
+    fn lost(lost: Lost) -> Self::Answer {
+        Err(lost.into())
+    }
+}
+
 #[derive(Default)]
 struct Processes {
     all: Vec<Process>,
@@ -55,28 +114,19 @@ struct Processes {
     rows: Rc<Vec<TableRow>>,
     query: String,
     selected: Option<usize>,
+    /// Present until the processes are listed.
+    listing: Option<Running>,
+    /// Present while the chosen one is looked for once more.
+    finding: Option<Running>,
+    problem: Option<String>,
 }
 
 impl Processes {
-    fn scan() -> Result<Self, CommandError> {
-        let uid = rustix::process::geteuid().as_raw();
-        let own = std::process::id();
-        let mut all: Vec<_> = fs::read_dir("/proc")
-            .map_err(|error| {
-                CommandError::failed(format!("cannot list processes in /proc: {error}"))
-            })?
-            .flatten()
-            .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
-            .filter(|&pid| pid != own)
-            .filter_map(|pid| Process::read(pid, uid))
-            .collect();
-        all.sort_unstable_by(|a, b| a.name.cmp(&b.name).then(a.pid.cmp(&b.pid)));
-        let mut processes = Self {
-            all,
-            ..Self::default()
-        };
-        processes.filter(String::new());
-        Ok(processes)
+    fn list(&mut self, found: Result<Vec<Process>, String>) {
+        self.listing = None;
+        self.problem = found.as_ref().err().cloned();
+        self.all = found.unwrap_or_default();
+        self.filter(self.query.clone());
     }
 
     fn filter(&mut self, query: String) {
@@ -108,25 +158,72 @@ impl Processes {
         self.query = query;
     }
 
-    fn selected(&self) -> Result<u32, CommandError> {
-        let original = self
-            .selected
-            .and_then(|index| self.filtered.get(index))
-            .map(|&index| &self.all[index])
-            .ok_or_else(|| CommandError::failed("select a process to attach"))?;
-        let current = Process::read(original.pid, rustix::process::geteuid().as_raw());
-        if !current.is_some_and(|process| process.start == original.start) {
-            return Err(CommandError::failed(
-                "the selected process exited or changed ownership; reopen Attach to Process",
-            ));
+    fn selected(&self) -> Result<Process, CommandError> {
+        (self.selected.and_then(|index| self.filtered.get(index)))
+            .map(|&index| self.all[index].clone())
+            .ok_or_else(|| CommandError::failed("select a process to attach"))
+    }
+
+    /// What is said below the list.
+    fn summary(&self) -> String {
+        if self.listing.is_some() {
+            return "Looking for processes…".into();
         }
-        Ok(original.pid)
+        self.problem.clone().unwrap_or_else(|| {
+            let (shown, all) = (self.filtered.len(), self.all.len());
+            format!("{shown} of {all} · Enter to attach")
+        })
     }
 }
 
 struct Picker {
     debugger: Rc<Debugger>,
-    state: RefCell<Processes>,
+    state: Rc<RefCell<Processes>>,
+}
+
+impl Picker {
+    /// Opens the dialog, which lists the processes as soon as they are known.
+    fn open(&self, shell: &mut Shell) {
+        let state = Rc::downgrade(&self.state);
+        let listing = self.debugger.host.ask(ListProcesses, move |found, _| {
+            if let Some(state) = state.upgrade() {
+                state.borrow_mut().list(found);
+            }
+        });
+        self.state.replace(Processes {
+            listing: Some(listing),
+            ..Processes::default()
+        });
+        let view = ViewId::literal(VIEW);
+        shell.show_view(view.clone());
+        shell.request_focus(FocusTarget::ViewInput(view));
+    }
+
+    /// Attaches to the chosen process if it is still there and the dialog as well.
+    fn attach(&self) -> Result<(), CommandError> {
+        let chosen = self.state.borrow().selected()?;
+        let pid = chosen.pid;
+        let (state, debugger) = (Rc::downgrade(&self.state), Rc::clone(&self.debugger));
+        let finding = self
+            .debugger
+            .host
+            .ask(FindProcess(chosen), move |found, cx| {
+                let Some(state) = state.upgrade().filter(|_| cx.shell.is_view_shown(VIEW)) else {
+                    return;
+                };
+                let attached = found
+                    .map_err(CommandError::failed)
+                    .and_then(|()| debugger.attach(pid, cx));
+                let mut state = state.borrow_mut();
+                state.finding = None;
+                match attached {
+                    Ok(()) => cx.shell.close_dialog(),
+                    Err(problem) => state.problem = Some(problem.to_string()),
+                }
+            });
+        self.state.borrow_mut().finding = Some(finding);
+        Ok(())
+    }
 }
 
 impl ViewProvider for Picker {
@@ -143,26 +240,23 @@ impl ViewProvider for Picker {
                 text: state.query.clone(),
                 placeholder: "Filter by name or PID".into(),
             }),
-            summary: format!(
-                "{} of {} · Enter to attach",
-                state.filtered.len(),
-                state.all.len()
-            ),
+            summary: state.summary(),
         })
     }
 
-    fn handle(&self, event: ViewEvent, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
+    fn handle(&self, event: ViewEvent, _: &mut CommandContext<'_>) -> Result<(), CommandError> {
         match event {
-            ViewEvent::FilterChanged(query) => self.state.borrow_mut().filter(query),
+            ViewEvent::FilterChanged(query) => {
+                let mut state = self.state.borrow_mut();
+                state.problem = None;
+                state.filter(query);
+            }
             ViewEvent::RowSelect(index) => {
                 let mut state = self.state.borrow_mut();
+                state.problem = None;
                 state.selected = (index < state.filtered.len()).then_some(index);
             }
-            ViewEvent::InputSubmitted(_) => {
-                let pid = self.state.borrow().selected()?;
-                self.debugger.attach(pid, cx)?;
-                cx.shell.close_dialog();
-            }
+            ViewEvent::InputSubmitted(_) => return self.attach(),
             _ => {}
         }
         Ok(())
@@ -176,10 +270,10 @@ pub(super) fn contribute(
     let view = ViewId::literal(VIEW);
     let picker = Rc::new(Picker {
         debugger: debugger.clone(),
-        state: RefCell::default(),
+        state: Rc::default(),
     });
     cx.view(
-        view.clone(),
+        view,
         "Attach to Process",
         ViewLocation::Dialog,
         0,
@@ -192,9 +286,7 @@ pub(super) fn contribute(
                 .debugger
                 .attach_available()
                 .map_err(CommandError::failed)?;
-            picker.state.replace(Processes::scan()?);
-            cx.shell.show_view(view.clone());
-            cx.shell.request_focus(FocusTarget::ViewInput(view.clone()));
+            picker.open(cx.shell);
             Ok(())
         })
         .available_when({
@@ -214,6 +306,8 @@ pub(super) fn contribute(
 
 #[cfg(test)]
 mod tests {
+    use retrowork_host::work::Works;
+
     use super::*;
 
     #[test]
@@ -231,50 +325,41 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn procfs_uses_effective_ownership_and_excludes_the_ide() {
-        let pid = std::process::id();
-        let uid = rustix::process::geteuid().as_raw();
-        assert!(Process::read(pid, uid).is_some());
-        assert!(Process::read(pid, uid.wrapping_add(1)).is_none());
-        assert!(
-            Processes::scan()
-                .unwrap()
-                .all
-                .iter()
-                .all(|process| process.pid != pid)
+        let place = Place::this_computer(Works::default());
+        let (files, pid) = (place.files(), std::process::id());
+        let mut own = Process::read(files, pid, files.user()).unwrap();
+        assert_eq!(
+            Process::read(files, pid, files.user().wrapping_add(1)),
+            None
         );
+        let listed = ListProcesses.answer(&place).unwrap();
+        assert!(!listed.is_empty() && !listed.contains(&own));
+
+        assert_eq!(FindProcess(own.clone()).answer(&place), Ok(()));
+        own.start += 1;
+        let reused = FindProcess(own.clone()).answer(&place);
+        assert!(reused.unwrap_err().contains("exited"));
+        own.pid = u32::MAX;
+        assert!(FindProcess(own).answer(&place).is_err());
     }
 
     #[test]
     fn filters_names_and_pids_and_clears_ambiguous_selection() {
-        let mut processes = Processes {
-            all: [
-                Process {
-                    pid: 123,
-                    start: 1,
-                    name: "Rust Test".into(),
-                },
-                Process {
-                    pid: 124,
-                    start: 2,
-                    name: "rust helper".into(),
-                },
-            ]
-            .into(),
-            ..Processes::default()
-        };
+        let listed = [(123, "Rust Test"), (124, "rust helper")].map(|(pid, name)| Process {
+            pid,
+            start: 1,
+            name: name.into(),
+        });
+        let mut processes = Processes::default();
+        // The user can type before the processes are known.
         processes.filter("RUST".into());
+        assert!(processes.selected().is_err());
+        processes.list(Ok(listed.into()));
         assert_eq!(processes.filtered, [0, 1]);
         assert!(processes.selected().is_err());
         processes.filter("124".into());
         assert_eq!(processes.filtered, [1]);
-        assert_eq!(processes.selected, Some(0));
-        processes.all[1].pid = u32::MAX;
-        assert!(
-            processes
-                .selected()
-                .unwrap_err()
-                .to_string()
-                .contains("exited")
-        );
+        assert_eq!(processes.selected().unwrap().pid, 124);
+        assert_eq!(processes.summary(), "1 of 2 · Enter to attach");
     }
 }

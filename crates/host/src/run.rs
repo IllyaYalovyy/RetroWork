@@ -88,25 +88,26 @@ impl Work for Run {
 }
 
 /// Runs a program to its end for a work that does something with its output, which
-/// `told` gets. The program ends with the work, and when the window asks for that.
+/// `told` gets. The program ends with the work, and when the window asks for that: each
+/// request that comes while it runs means [`Stop`].
 ///
 /// The output waits for `told`. Fails when the program cannot start.
-pub fn run<E>(
+pub fn run<R, E>(
     place: &Place,
     spec: &ProcessSpec,
     stdout_limit: usize,
-    link: &Link<Stop, E>,
+    link: &Link<R, E>,
     told: impl FnMut(RunEvent),
 ) -> Result<RunEnd, String> {
     run_with(place, spec, stdout_limit, link, AtEnd::Kill, told)
 }
 
 /// Does the same as [`run`] with a program that needs another end.
-pub fn run_with<E>(
+pub fn run_with<R, E>(
     place: &Place,
     spec: &ProcessSpec,
     stdout_limit: usize,
-    link: &Link<Stop, E>,
+    link: &Link<R, E>,
     at_end: AtEnd,
     mut told: impl FnMut(RunEvent),
 ) -> Result<RunEnd, String> {
@@ -131,7 +132,7 @@ pub fn run_with<E>(
                     requests = &nobody;
                 }
                 match (&program, request, at_end) {
-                    (Some(running), Ok(Stop), _) | (Some(running), Err(_), AtEnd::Stop) => {
+                    (Some(running), Ok(_), _) | (Some(running), Err(_), AtEnd::Stop) => {
                         running.cancel();
                     }
                     // Dropping it kills the program.

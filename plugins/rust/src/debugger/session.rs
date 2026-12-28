@@ -222,6 +222,13 @@ impl Session {
         Ok(session)
     }
 
+    /// Tells the program the variables of the place where the adapter runs.
+    pub(super) fn runs_with(&mut self, environment: BTreeMap<String, String>) {
+        if let Some(start) = &mut self.start {
+            adapter::complete(&self.adapter, start, environment);
+        }
+    }
+
     fn request(&mut self, command: Command, pending: Pending) -> Result<(), String> {
         if self.pending.len() >= 512 {
             return Err("the adapter has too many unanswered requests".into());
@@ -408,20 +415,7 @@ impl Session {
                     || result
                         .total_frames
                         .is_some_and(|total| total > MAX_FRAMES as i64);
-                self.inspection.frames = result
-                    .stack_frames
-                    .into_iter()
-                    .take(MAX_FRAMES)
-                    .map(|mut frame| {
-                        if let Some(source) = &mut frame.source {
-                            source.path = source
-                                .path
-                                .take()
-                                .filter(|path| !path.is_empty() && self.root.join(path).is_file());
-                        }
-                        frame
-                    })
-                    .collect();
+                self.inspection.frames = result.stack_frames.into_iter().take(MAX_FRAMES).collect();
                 self.inspection.stack_message = "No stack frames reported".into();
                 // A call that has returned is not made again with these values.
                 let calls = self.inspection.calls(self.thread);

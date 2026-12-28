@@ -7,7 +7,7 @@ use crate::{
     gutter::GutterMarks,
     recovery::RecoveredText,
 };
-use retrowork_host::files::Files;
+use retrowork_host::{RawPath, files::Files};
 use ropey::Rope;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -235,7 +235,7 @@ pub struct RelatedInformation {
     /// What the remark says.
     pub message: String,
     /// The file and the point that the remark is about.
-    pub place: Option<(PathBuf, TextPoint)>,
+    pub place: Option<(RawPath, TextPoint)>,
 }
 
 /// Lines that a plugin sets apart with a light background.

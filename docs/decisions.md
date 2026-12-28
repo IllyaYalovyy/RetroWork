@@ -49,6 +49,13 @@ dependencies is enough to leave out the packages that cannot run a change.
   Crates that only interpret the output, such as `vt100`, leave the
   pseudoterminal and the selection to us. The license is Apache-2.0. The version
   is pinned, because releases change its interface.
+- **Its own event loop is not used.** That loop reads the pseudoterminal and changes the
+  grid on the same thread, but the program runs beside the files and the grid is in the
+  window, which can be another computer. A loop over `poll` of `rustix` reads the device
+  there, and the parser of the library takes the bytes in the window.
+- **`serde_bytes` 0.11 for the bytes on the way.** Without it a message holds each byte as
+  a number of its own, which takes up to twice the space and much longer to write and
+  read. It is by the author of `serde`; its license is MIT or Apache-2.0.
 - **The rows are drawn with GPUI's text shaping.** gpui-component has no
   terminal. Every character has a cell of fixed size, so that tables and frames
   drawn with characters fit together; the editor component cannot do that and

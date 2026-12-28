@@ -16,8 +16,10 @@ use std::{
 
 use retrowork_editor::{DOCUMENT_SOURCE, EditorModule};
 use retrowork_host::{
-    files::{Access, Guarded, Paused},
-    work::Cancellation,
+    files::{Access, Files, Guarded, Paused},
+    place::Place,
+    task::ProcessSpec,
+    work::{Cancellation, Works},
 };
 use retrowork_language_server::{
     Assist, COMMAND_CALL_HIERARCHY, COMMAND_CODE_ACTIONS, COMMAND_COMPLETE, COMMAND_DECLARATION,
@@ -26,8 +28,9 @@ use retrowork_language_server::{
     COMMAND_REVIEW_USES, COMMAND_SIGNATURE, COMMAND_SYMBOLS, COMMAND_TYPE_DEFINITION,
     COMMAND_TYPES, COMMAND_UNDO_EDIT, COMMAND_WORKSPACE_SYMBOLS, LanguageServerModule,
     LanguageServers, MAX_DIAGNOSTICS, MAX_PENDING_REQUESTS, MAX_RESULTS, RequestError,
-    RequestHandle, ServerSpec, ServerState, VIEW_ASSIST, VIEW_DOCUMENTATION, VIEW_LOCATIONS,
-    VIEW_SERVERS, VIEW_SYMBOLS, VIEW_TYPES, WorkspaceRoot,
+    RequestHandle, ResolvedWorkspace, ServerRoots, ServerSpec, ServerState, VIEW_ASSIST,
+    VIEW_DOCUMENTATION, VIEW_LOCATIONS, VIEW_SERVERS, VIEW_SYMBOLS, VIEW_TYPES, WorkspaceRoot,
+    share_roots,
 };
 use retrowork_platform::workspace_edit::PreviewDecision;
 use retrowork_platform::{
@@ -51,10 +54,10 @@ const FAKE: &str = env!("CARGO_BIN_EXE_retrowork-fake-language-server");
 const SOON: Duration = Duration::from_secs(20);
 
 /// The folder above `file` that has a `project.fake`.
-fn fake_root(file: &Path) -> Option<PathBuf> {
+fn fake_root(files: &Files, file: &Path) -> Option<PathBuf> {
     file.ancestors()
         .skip(1)
-        .find(|folder| folder.join("project.fake").is_file())
+        .find(|folder| files.is_file(&folder.join("project.fake")))
         .map(Path::to_path_buf)
 }
 
@@ -69,11 +72,24 @@ struct FakeAdapter {
     reload_request: Option<&'static str>,
 }
 
+impl FakeAdapter {
+    fn roots(&self) -> ServerRoots {
+        ServerRoots {
+            folder: fake_root,
+            workspace: self.workspace_root,
+        }
+    }
+}
+
 impl Module for FakeAdapter {
     fn manifest(&self) -> ModuleManifest {
         ModuleManifest::bundled("test.fake", "Fake", Version::new(1, 0, 0)).depends_on(
             Dependency::literal(retrowork_language_server::MODULE_ID, "^0.1"),
         )
+    }
+
+    fn works(&self, works: &mut Works) {
+        share_roots(works, self.name, self.roots());
     }
 
     fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
@@ -102,8 +118,7 @@ impl Module for FakeAdapter {
                     let mode = if mode.is_empty() { "test" } else { mode.trim() };
                     json!({ "mode": mode })
                 }),
-                root: fake_root,
-                workspace_root: self.workspace_root,
+                roots: self.roots(),
                 start_timeout: self.start_timeout,
                 first_answer_timeout: retrowork_language_server::REQUEST_TIMEOUT,
                 install_hint: "Install the fake.".into(),
@@ -138,7 +153,7 @@ impl Module for FakeAdapter {
         let refreshed = Rc::clone(&servers);
         cx.command(CommandId::literal(REFRESH), "Refresh", move |cx| {
             let root = PathBuf::from(cx.string_arg("root")?);
-            refreshed.refresh_workspace(&root, &BTreeSet::new(), cx);
+            refreshed.refresh_workspace(&root, &BTreeSet::new());
             Ok(())
         })?;
         cx.command(CommandId::literal(RECONFIGURE), "Reconfigure", move |cx| {
@@ -157,10 +172,11 @@ const RENAME_FILES: &str = "test.rename-files";
 const SET_PROJECT: &str = "test.set-project";
 
 fn fake_workspace_root(
+    _: &Place,
     folder: &Path,
-    _: Option<retrowork_host::task::ProcessSpec>,
+    _: Option<ProcessSpec>,
     _: &Cancellation,
-) -> Result<retrowork_language_server::ResolvedWorkspace, String> {
+) -> Result<ResolvedWorkspace, String> {
     folder
         .canonicalize()
         .map(Into::into)
@@ -642,6 +658,9 @@ fn rustfmt_null_replies_keep_concurrent_snapshots_and_late_stderr_separate() {
         .build();
     let main = open_ready(&mut platform, &project);
     let second = open(&mut platform, &second_file);
+    settle(&mut platform, "the second file has a server", |platform| {
+        (servers(platform).document_position(platform.shell(), second)).is_some()
+    });
     edit(&mut platform, main, "first original");
     edit(&mut platform, second, "second original");
     execute(&mut platform, COMMAND_SAVE_ALL);
@@ -1983,8 +2002,10 @@ impl Module for DuplicateAdapter {
                 program: FAKE.into(),
                 args: Vec::new(),
                 initialization_options: Rc::new(|_, _| Value::Null),
-                root: fake_root,
-                workspace_root: None,
+                roots: ServerRoots {
+                    folder: fake_root,
+                    workspace: None,
+                },
                 start_timeout: Duration::from_secs(1),
                 first_answer_timeout: Duration::from_secs(1),
                 install_hint: String::new(),
@@ -2096,6 +2117,9 @@ fn answers_for_a_document_that_moved_are_outdated() {
     settle(&mut platform, "the first answer", |_| {
         replies.borrow().len() == 1
     });
+    settle(&mut platform, "the server has the moved file", |platform| {
+        (servers(platform).document_position(platform.shell(), id)).is_some()
+    });
     request(&platform, id, "fake/held", "other project", &replies).unwrap();
     save_as(&mut platform, other.join("elsewhere.fake"));
     settle(&mut platform, "the second answer", |_| {
@@ -2108,10 +2132,16 @@ fn answers_for_a_document_that_moved_are_outdated() {
             ("other project".to_owned(), Err(RequestError::Outdated)),
         ]
     );
-    let roots: Vec<PathBuf> = (servers(&platform).servers().into_iter())
-        .map(|server| server.root)
-        .collect();
-    assert_eq!(roots, [project.root(), other]);
+    settle(
+        &mut platform,
+        "the other project has a server",
+        |platform| {
+            let started = servers(platform).servers().into_iter();
+            started
+                .map(|server| server.root)
+                .eq([project.root(), other.clone()])
+        },
+    );
 }
 
 #[test]
@@ -2153,7 +2183,8 @@ fn a_server_request_that_cannot_be_answered_ends_the_connection() {
     let replies = Replies::default();
     request(&platform, id, "fake/held", "held", &replies).unwrap();
 
-    // The fake no longer reads, so large edits fill the queue to it.
+    // The fake no longer reads, so large edits fill the queue to it, and answers a second
+    // one.
     let large = "x".repeat(256 * 1024);
     let warning = "is not reading its input";
     for edit_number in 0.. {
@@ -3675,7 +3706,7 @@ fn diagnostics_keep_their_code_explanation_and_related_places() {
     let remark = |name: &str, message: &str, column| RelatedInformation {
         kind: String::new(),
         message: message.into(),
-        place: Some((project.file(name), TextPoint::new(1, column))),
+        place: Some((project.file(name).into(), TextPoint::new(1, column))),
     };
     assert_eq!(
         details,
@@ -5098,11 +5129,8 @@ fn retry_cannot_substitute_an_unselected_action_with_the_same_title_and_kind() {
         &pair.project,
         &json!({ "textDocument/codeAction": [other] }),
     );
-    let error = pick_code_action(&mut pair.platform, 0).unwrap_err();
-    assert!(
-        error.contains("more than one `Fix greeting` action"),
-        "{error}"
-    );
+    pick_code_action(&mut pair.platform, 0).unwrap();
+    pair.wait_for_status("Code Actions: The server offered more than one `Fix greeting` action");
     assert_eq!(
         project_requests(&pair.project, "textDocument/codeAction"),
         1
@@ -6683,6 +6711,9 @@ fn symbols_of_a_project_are_found_without_an_open_file() {
         Some("No open project or file has a language server")
     );
     open_project(&mut platform, &project);
+    settle(&mut platform, "the project has a server", |platform| {
+        platform.command_disabled_reason(&command, None).is_none()
+    });
     assert!(servers(&platform).servers().is_empty());
 
     execute(&mut platform, COMMAND_WORKSPACE_SYMBOLS);
@@ -6741,11 +6772,11 @@ fn other_project_progress_is_visible_while_the_selected_lookup_has_failed() {
         &["--progress-until", "loaded"],
         Duration::from_secs(20),
     );
-    adapter.workspace_root = Some(|folder, command, cancellation| {
-        if folder.join("broken-lookup").exists() {
+    adapter.workspace_root = Some(|place, folder, command, cancellation| {
+        if place.files().exists(&folder.join("broken-lookup")) {
             return Err("workspace manifest is invalid".into());
         }
-        fake_workspace_root(folder, command, cancellation)
+        fake_workspace_root(place, folder, command, cancellation)
     });
     let mut platform = platform_with_projects(adapter);
     let projects = platform.services().get::<ProjectWorkspace>().unwrap();
