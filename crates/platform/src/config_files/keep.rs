@@ -13,7 +13,7 @@ use notify::RecursiveMode;
 use retrowork_host::{
     files::{Files, Watcher},
     place::Place,
-    work::{Link, Lost, Work},
+    work::{Link, Lost, Told, Work},
 };
 use serde::{Deserialize, Serialize};
 
@@ -109,6 +109,21 @@ pub(crate) enum NotWritten {
     Failed(String),
 }
 
+impl NotWritten {
+    /// The reason in words.
+    pub(super) fn reason(&self) -> String {
+        match self {
+            Self::Changed => "another program has just changed it".into(),
+            Self::Failed(reason) => reason.clone(),
+        }
+    }
+}
+
+/// Tells the user that a file keeps its text.
+pub(super) fn unwritten(path: &Path, reason: &str) -> String {
+    format!("Cannot change {}: {reason}", path.display())
+}
+
 impl Work for KeepTexts {
     const NAME: &'static str = "keep texts";
     type Request = Keep;
@@ -176,6 +191,18 @@ impl Work for KeepTexts {
 
     fn lost(lost: Lost) -> Self::Answer {
         Err(lost.into())
+    }
+
+    fn unheard(told: Told<&Kept, &Self::Answer>) -> Option<String> {
+        match told {
+            Told::Event(Kept::Rewritten(path, Err(problem))) => {
+                Some(unwritten(path, &problem.reason()))
+            }
+            Told::Ended(Err(reason)) => Some(format!(
+                "The last changes of settings can be lost: {reason}"
+            )),
+            _ => None,
+        }
     }
 }
 

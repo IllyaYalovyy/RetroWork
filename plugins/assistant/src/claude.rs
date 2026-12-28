@@ -6,13 +6,12 @@ use std::{
 };
 
 use retrowork_host::task::ProcessSpec;
-use retrowork_platform::Inbox;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
     Answer, Heard, Topic, hidden,
-    listener::{Line, Listener, last_words},
+    talk::{Talk, last_words},
 };
 
 /// Runs the program for messages on its standard streams, without
@@ -46,14 +45,15 @@ struct Outcome {
     total_cost_usd: Option<f64>,
 }
 
-/// Starts `program`, which waits for the question then.
-pub(crate) fn listen(
+/// Starts `program`, which waits for the question then, and has the model with
+/// this `name` answer it.
+pub(crate) fn answer(
+    talk: &Talk<'_>,
     program: &str,
-    model: &str,
+    name: &str,
     topic: &Topic,
     opened: &[String],
-    inbox: Inbox,
-) -> Result<Listener, String> {
+) -> Result<Answer, String> {
     let schema = topic.schema.to_string();
     let tools = if topic.folder.is_some() { READING } else { "" };
     // A model that reads nothing has no business in a project.
@@ -72,34 +72,31 @@ pub(crate) fn listen(
     let spec = ProcessSpec::new(program, folder)
         .args(ARGUMENTS)
         .args(["--disallowedTools", &closed.join(",")])
-        .args(["--tools", tools, "--model", model])
+        .args(["--tools", tools, "--model", name])
         .args(["--system-prompt", &instructions])
         .args(["--json-schema", &schema]);
-    let line = Line::default();
-    let (process, input, output) = line.start(&spec)?;
-    Listener::new(line, inbox, move |question, tell| {
-        let message = json!({
-            "type": "user",
-            "message": { "role": "user", "content": question },
-        });
-        converse(input, output, &message, tell).unwrap_or_else(|| Err(last_words(&process)))
-    })
+    let (process, input, output) = talk.start(&spec)?;
+    let message = json!({
+        "type": "user",
+        "message": { "role": "user", "content": talk.question()? },
+    });
+    converse(talk, input, output, &message).unwrap_or_else(|| Err(last_words(&process)))
 }
 
-/// Sends `message` and reads what comes back up to the outcome. `tell` gets
+/// Sends `message` and reads what comes back up to the outcome. The window hears
 /// what the model does until then. Returns `None` if the program ends without
 /// an outcome.
 fn converse(
+    talk: &Talk<'_>,
     mut input: ChildStdin,
     output: ChildStdout,
     message: &Value,
-    tell: &dyn Fn(Heard),
 ) -> Option<Result<Answer, String>> {
     (writeln!(input, "{message}").and_then(|()| input.flush())).ok()?;
     let lines = BufReader::new(output.take(MAX_OUTPUT)).lines();
     let outcome = (lines.map_while(Result::ok))
         .filter_map(|line| serde_json::from_str::<Value>(&line).ok())
-        .inspect(|message| steps(message).for_each(tell))
+        .inspect(|message| steps(message).for_each(|step| talk.tell(Some(step))))
         .find(|message| message["type"] == "result")?;
     Some(match serde_json::from_value(outcome) {
         Ok(Outcome {

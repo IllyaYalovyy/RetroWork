@@ -9,7 +9,7 @@ use retrowork_projects::OpenProject;
 use super::*;
 use crate::{
     VIEW_REVIEW,
-    code::{self, Listing, Subject, Told},
+    code::{self, ListCode, Listing, ReadCode, Subject, Told as ToldFile},
     pane::Reviewed,
     review::Finding,
 };
@@ -63,8 +63,9 @@ struct Part {
     number: u64,
     files: Vec<String>,
     /// The files as the assistant got them, once they were read.
-    told: Vec<Told>,
+    told: Vec<ToldFile>,
     question: Option<Question>,
+    _reading: Running,
 }
 
 impl CodeReview {
@@ -144,8 +145,6 @@ impl Report {
 /// The dialog in which the user chooses code for a review.
 #[derive(Default)]
 pub(super) struct Choice {
-    /// Tells what was found for it from what was found for an earlier one.
-    number: u64,
     /// The selected rows of the file that comes first.
     rows: Option<Range<usize>>,
     /// The name of the project, if the user works in one.
@@ -153,7 +152,11 @@ pub(super) struct Choice {
     /// Whether it is known what a review is worth.
     is_priced: bool,
     typed: String,
-    /// The code of the project, once that was looked through.
+    /// Looks through the project.
+    _looking: Option<Running>,
+    /// The code of the project, while the comments on it are still read.
+    found: Option<Listing>,
+    /// The code of the project after that.
     listing: Option<Listing>,
     /// What is listed.
     subjects: Vec<Subject>,
@@ -256,16 +259,15 @@ impl Comments {
             may_see(file)?;
         }
         // The user can be in another repository when the answer comes.
-        let home = match state.directories.get(root) {
-            Some(Some((home, _))) => Home::clone(home),
-            _ => return Err(LOADING.into()),
-        };
+        let home = (state.directories.get(root))
+            .and_then(|directory| Some(Home::clone(directory.home()?)))
+            .ok_or(LOADING)?;
         let kept = state.kept.get(&home.name).ok_or(LOADING)?;
         let threads =
             (kept.threads.values()).filter(|thread| self.assistant.may_see(&thread.path).is_ok());
         let question = review::question(&files, threads)?;
         let topic = review::topic(root.to_owned(), review::CHANGES);
-        let mut listener = self.assistant.listen(&topic, self.inbox.clone())?;
+        let mut listener = self.assistant.listen(&topic, &self.host)?;
         let sent = Sent {
             home,
             files,
@@ -336,12 +338,16 @@ impl Comments {
             .and_then(|document| state.documents.get(&document.id)?.file.as_ref())
             .filter(|file| file.home.name == home.name)
             .map(|file| file.path.clone());
+        let mut unread = Vec::new();
         for finding in findings {
             if let Some(path) = finding.path_below(&home.root) {
                 if in_front.as_ref() != Some(&path) {
                     state.scope = Scope::All;
                 }
-                self.place(state, home, &report.by, told(&path), path, finding);
+                match told(&path) {
+                    Some(text) => self.place(state, home, &report.by, text, path, finding),
+                    None => unread.push((path, finding)),
+                }
                 report.remarks += 1;
             } else {
                 let line = format!("{} on {}: {}", report.by, finding.file, finding.text);
@@ -349,24 +355,42 @@ impl Comments {
                 report.outside += 1;
             }
         }
+        if !unread.is_empty() {
+            self.place_in_files(home, &report.by, unread);
+        }
         Ok(())
     }
 
+    /// Starts threads with what the assistant found in files that it was not told.
+    fn place_in_files(&self, home: &Home, by: &str, findings: Vec<(String, Finding)>) {
+        let question = ReadCode {
+            root: home.root.clone(),
+            files: findings.iter().map(|(path, _)| path.clone()).collect(),
+        };
+        let (home, by) = (home.clone(), by.to_owned());
+        ask_host(&self.host, question, move |comments, texts, _| {
+            let mut state = comments.state.borrow_mut();
+            for (path, finding) in findings {
+                // Without any text the remark still counts, and is listed with the name.
+                let text = texts.get(&path).map_or("", String::as_str);
+                comments.place(&mut state, &home, &by, text, path, finding);
+            }
+        })
+        .detach();
+    }
+
     /// Starts a thread with what the assistant found in lines of the file at
-    /// `path`, whose text it was `told` unless it found the file itself.
+    /// `path` that has this `text`.
     fn place(
         &self,
         state: &mut State,
         home: &Home,
         by: &str,
-        told: Option<&str>,
+        text: &str,
         path: String,
         finding: Finding,
     ) {
-        // Without any text the remark still counts, and is listed with the name.
-        let read = || code::read_source(&home.root.join(&path)).unwrap_or_default();
-        let text = told.map_or_else(read, str::to_owned);
-        let source = Source::new(&text);
+        let source = Source::new(text);
         let lines = source.anchor(finding.rows(source.len()));
         let remark = Remark {
             by: by.to_owned(),
@@ -442,28 +466,28 @@ impl Comments {
                     .filter(|project| at.starts_with(&project.root))
                     .max_by_key(|project| project.root.components().count());
                 let mut state = self.state.borrow_mut();
-                state.asked += 1;
-                let number = state.asked;
-                state.choice = Choice {
-                    number,
-                    rows,
-                    project: project.as_ref().map(|project| project.name.clone()),
-                    is_priced: self.assistant.signature(ask::MODEL).as_deref()
-                        == Some(code::PRICED),
-                    ..Choice::default()
-                };
                 let not_own = |project: &OpenProject| {
                     (project.generated.iter().chain(&project.dependencies))
                         .map(|path| project.root.join(path))
                         .collect()
                 };
-                self.send(Job::List {
-                    number,
-                    at,
+                let question = ListCode {
+                    at: at.into(),
                     skipped: project.as_ref().map(not_own).unwrap_or_default(),
-                    project: project.map(|project| project.root),
+                    project: project.as_ref().map(|project| project.root.clone()),
                     projects: Arc::clone(&state.projects),
+                };
+                let looking = ask_host(&self.host, question, |comments, listing, cx| {
+                    comments.listed(listing, cx.shell);
                 });
+                state.choice = Choice {
+                    rows,
+                    project: project.map(|project| project.name),
+                    is_priced: self.assistant.signature(ask::MODEL).as_deref()
+                        == Some(code::PRICED),
+                    _looking: Some(looking),
+                    ..Choice::default()
+                };
                 shell.show_view(ViewId::literal(VIEW_REVIEW));
             })
             .map_err(CommandError::failed)
@@ -499,16 +523,32 @@ impl Comments {
     }
 
     /// Takes over which code a project has.
-    pub(super) fn listed(
-        &self,
-        state: &mut State,
-        number: u64,
-        listing: Listing,
-        shell: &mut Shell,
-    ) {
-        if state.choice.number != number {
-            return;
+    fn listed(&self, listing: Result<Listing, String>, shell: &mut Shell) {
+        let mut state = self.state.borrow_mut();
+        let state = &mut *state;
+        match listing {
+            Ok(listing) => {
+                self.read_home(state, &listing.home.name);
+                state.choice.found = Some(listing);
+                self.show_listing(state, shell);
+            }
+            Err(problem) => {
+                if shell.is_view_shown(VIEW_REVIEW) {
+                    shell.close_dialog();
+                }
+                shell.report_failure(format!("Cannot look for code: {problem}"));
+            }
         }
+    }
+
+    /// Shows the code that was found once the comments on it were read, which the
+    /// assistant gets with it.
+    pub(super) fn show_listing(&self, state: &mut State, shell: &mut Shell) {
+        let kept = &state.kept;
+        let is_read = |listing: &mut Listing| kept.contains_key(&listing.home.name);
+        let Some(listing) = state.choice.found.take_if(is_read) else {
+            return;
+        };
         state.choice.listing = Some(listing);
         state.choice.update();
         if std::mem::take(&mut state.choice.is_submitted)
@@ -572,25 +612,31 @@ impl Comments {
             && let Some(files) = review.waiting.pop_front()
         {
             state.asked += 1;
+            let number = state.asked;
             let root = &review.home.root;
             let unsaved = |path: &String| {
                 let file = root.join(path);
-                (state.documents.iter())
-                    .find(|(document, open)| open.path == file && is_unsaved(**document, shell))
-                    .map(|(_, open)| open.text.clone())
+                let (_, open) = (state.documents.iter())
+                    .find(|(document, open)| open.path == file && is_unsaved(**document, shell))?;
+                Some((path.clone(), open.text.clone()))
             };
-            self.send(Job::Read {
-                number: state.asked,
+            let unsaved: BTreeMap<_, _> = files.iter().filter_map(unsaved).collect();
+            let on_disk = files.iter().filter(|path| !unsaved.contains_key(*path));
+            let question = ReadCode {
                 root: root.clone(),
-                files: (files.iter())
-                    .map(|path| (path.clone(), unsaved(path)))
-                    .collect(),
-            });
+                files: on_disk.cloned().collect(),
+            };
+            let wanted = files.clone();
+            let read = move |comments: &Self, on_disk, cx: &mut CommandContext<'_>| {
+                let told = ToldFile::new(wanted, unsaved, on_disk);
+                comments.put_part(&mut comments.state.borrow_mut(), number, told, cx.shell);
+            };
             review.working.push(Part {
-                number: state.asked,
+                number,
                 files,
                 told: Vec::new(),
                 question: None,
+                _reading: ask_host(&self.host, question, read),
             });
         }
         let is_over = review.working.is_empty() && review.waiting.is_empty();
@@ -620,13 +666,7 @@ impl Comments {
     }
 
     /// Puts the question about a part once its files were read.
-    pub(super) fn put_part(
-        &self,
-        state: &mut State,
-        number: u64,
-        told: Vec<Told>,
-        shell: &mut Shell,
-    ) {
+    fn put_part(&self, state: &mut State, number: u64, told: Vec<ToldFile>, shell: &mut Shell) {
         let Some((mut review, mut part)) = Self::part(state, number) else {
             return;
         };
@@ -658,13 +698,13 @@ impl Comments {
         state: &State,
         review: &CodeReview,
         number: u64,
-        files: &[Told],
+        files: &[ToldFile],
     ) -> Result<Listener, String> {
         let threads = state.kept.get(&review.home.name).ok_or(LOADING)?;
         let question = code::question(files, review.rows.as_ref(), threads.threads.values());
         let instructions = code::instructions(review.parts);
         let topic = review::topic(review.home.root.clone(), &instructions);
-        let mut listener = self.assistant.listen(&topic, self.inbox.clone())?;
+        let mut listener = self.assistant.listen(&topic, &self.host)?;
         listener.ask(&question, move |heard, cx| {
             if let Some(comments) = cx.services.get::<Comments>() {
                 comments.hear_about_part(number, heard, cx.shell);

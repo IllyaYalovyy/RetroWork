@@ -5,19 +5,25 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     fmt::Write as _,
-    fs,
     ops::{Bound, Range},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
-use ignore::{DirEntry, WalkBuilder};
 use nucleo::{
     Config, Matcher, Utf32Str,
     pattern::{CaseMatching, Normalization, Pattern},
 };
 use retrowork_editor::MAX_SOURCE_BYTES;
+use retrowork_host::{
+    RawPath,
+    files::{Files, Kind, walk::Walk},
+    place::Place,
+    work::{Link, Lost, Never, Question, Work},
+};
 use retrowork_platform::{ChooserRow, RowKind};
 use ropey::Rope;
+use serde::{Deserialize, Serialize};
 
 use crate::{ask::UNSAVED, pane::lines, review::write_made, store::Home, thread::Thread};
 
@@ -113,8 +119,50 @@ impl Subject {
     }
 }
 
+/// Finds the code of the project around a file or folder.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ListCode {
+    pub(crate) at: RawPath,
+    /// The open project around it, and what is not its own code.
+    pub(crate) project: Option<PathBuf>,
+    pub(crate) skipped: Vec<PathBuf>,
+    /// The roots of the open projects.
+    pub(crate) projects: Arc<[PathBuf]>,
+}
+
+impl Work for ListCode {
+    const NAME: &'static str = "list the code of a project";
+    type Request = Never;
+    type Event = Never;
+    type Answer = Result<Listing, String>;
+
+    fn run(self, place: &Place, link: &Link<Never, Never>) -> Self::Answer {
+        let files = place.files();
+        let at = (files.canonicalize(&self.at)).unwrap_or_else(|_| self.at.clone().into());
+        let folder = if files.is_dir(&at) {
+            Some(&*at)
+        } else {
+            at.parent()
+        };
+        let home = Home::find(files, folder.unwrap_or(&at), &self.projects);
+        let is_over = || link.is_over();
+        Ok(Listing::new(
+            files,
+            home,
+            &at,
+            self.project.as_deref(),
+            &self.skipped,
+            is_over,
+        ))
+    }
+
+    fn lost(lost: Lost) -> Self::Answer {
+        Err(lost.into())
+    }
+}
+
 /// The files of a project that have code.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Listing {
     /// Where the comments on the files belong.
     pub(crate) home: Home,
@@ -160,43 +208,43 @@ impl Listing {
     /// Looks through the `project` around the file or folder `at`, or through all
     /// of its `home` if there is none. Leaves out what Git ignores, repositories
     /// in the project, which have comments of their own, and what is `skipped`.
-    pub(crate) fn new(home: Home, at: &Path, project: Option<&Path>, skipped: &[PathBuf]) -> Self {
+    /// Files are missing if it `is_over` before the end.
+    fn new(
+        files: &Files,
+        home: Home,
+        at: &Path,
+        project: Option<&Path>,
+        skipped: &[PathBuf],
+        is_over: impl Fn() -> bool,
+    ) -> Self {
         let project = project.filter(|project| project.starts_with(&home.root));
         let folder = project.unwrap_or(&home.root).to_owned();
-        let skipped = skipped.to_owned();
-        let is_wanted = move |entry: &DirEntry| {
-            let is_folder = entry.file_type().is_some_and(|kind| kind.is_dir());
+        let walk = Walk::new(files, &folder).without_dots().only(|found| {
             let is_other = || {
-                NOT_OWN.iter().any(|name| entry.file_name() == *name)
-                    || skipped.iter().any(|path| path == entry.path())
-                    || entry.path().join(".git").exists()
+                NOT_OWN.iter().any(|name| found.name() == *name)
+                    || skipped.iter().any(|path| *path == found.path)
+                    || files.exists(&found.path.join(".git"))
             };
-            entry.depth() == 0 || !is_folder || !is_other()
-        };
-        // Files whose names start with a dot are left out by themselves.
-        let walk = WalkBuilder::new(&folder)
-            .require_git(false)
-            .git_global(false)
-            .filter_entry(is_wanted)
-            .build();
-        let mut found = (walk.filter_map(Result::ok))
-            .filter(|entry| entry.file_type().is_some_and(|kind| kind.is_file()))
-            .filter(|entry| is_code(entry.path()))
-            .filter_map(|entry| {
-                let size = entry.metadata().ok()?.len();
-                Some((path_in(&home.root, entry.path())?, size))
+            !found.is_folder() || !is_other()
+        });
+        let mut found = (walk.take_while(|_| !is_over()))
+            .filter_map(Result::ok)
+            .filter(|found| found.is_file() && is_code(&found.path))
+            .filter_map(|found| {
+                let size = files.metadata(&found.path).ok()?.size;
+                Some((path_in(&home.root, &found.path)?, size))
             });
-        let files = found.by_ref().take(MAX_FILES).collect();
+        let listed = found.by_ref().take(MAX_FILES).collect();
         let is_cut = found.next().is_some();
         drop(found);
         Self {
             top: path_in(&home.root, &folder).unwrap_or_default(),
-            files,
+            files: listed,
             is_cut,
             at: path_in(&home.root, at).unwrap_or_default(),
-            size: (fs::metadata(at).ok())
-                .filter(fs::Metadata::is_file)
-                .map(|file| file.len()),
+            size: (files.metadata(at).ok())
+                .filter(|file| file.kind == Kind::File)
+                .map(|file| file.size),
             home,
         }
     }
@@ -432,27 +480,57 @@ pub(crate) struct Told {
     is_unsaved: bool,
 }
 
-/// Reads `files` below `root`. One with changes that are not saved comes with its
-/// text. Files that are gone, too large or no text are left out.
-pub(crate) fn read(root: &Path, files: Vec<(String, Option<Rope>)>) -> Vec<Told> {
-    (files.into_iter())
-        .filter_map(|(path, unsaved)| {
-            Some(Told {
+impl Told {
+    /// `files` as they are in the editor, where they are `unsaved`, or on disk. Those
+    /// that have no text there are left out.
+    pub(crate) fn new(
+        files: Vec<String>,
+        mut unsaved: BTreeMap<String, Rope>,
+        mut on_disk: BTreeMap<String, String>,
+    ) -> Vec<Self> {
+        let told = |path: String| {
+            let unsaved = unsaved.remove(&path);
+            Some(Self {
                 is_unsaved: unsaved.is_some(),
                 text: match unsaved {
                     Some(text) => text.to_string(),
-                    None => read_source(&root.join(&path))?,
+                    None => on_disk.remove(&path)?,
                 },
                 path,
             })
-        })
-        .collect()
+        };
+        files.into_iter().filter_map(told).collect()
+    }
+}
+
+/// Reads files below a root. The answer has their texts by their paths, without those
+/// that are gone, too large or no text.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ReadCode {
+    #[serde(with = "retrowork_host::raw_path")]
+    pub(crate) root: PathBuf,
+    pub(crate) files: Vec<String>,
+}
+
+impl Question for ReadCode {
+    const NAME: &'static str = "read code for the assistant";
+    type Answer = BTreeMap<String, String>;
+
+    fn answer(self, place: &Place) -> Self::Answer {
+        let text = |path: &String| read_source(place.files(), &self.root.join(path));
+        (self.files.iter())
+            .filter_map(|path| Some((path.clone(), text(path)?)))
+            .collect()
+    }
+
+    fn lost(_: Lost) -> Self::Answer {
+        BTreeMap::new()
+    }
 }
 
 /// The text of a file, if it has one of the size that an editor opens.
-pub(crate) fn read_source(file: &Path) -> Option<String> {
-    let is_small = fs::metadata(file).is_ok_and(|file| file.len() <= MAX_SOURCE_BYTES);
-    is_small.then(|| fs::read_to_string(file).ok()).flatten()
+pub(crate) fn read_source(files: &Files, file: &Path) -> Option<String> {
+    files.read_to_string_up_to(file, MAX_SOURCE_BYTES).ok()
 }
 
 /// Puts `files` as a question, or only some `rows` of the one that there is, with
@@ -486,6 +564,7 @@ pub(crate) fn question<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use retrowork_host::files::Memory;
 
     fn folder(path: &str) -> Subject {
         Subject::Folder(path.into())
@@ -495,19 +574,19 @@ mod tests {
         Subject::File(path.into())
     }
 
-    /// Writes files of these sizes and lists them, as seen from `at`.
-    fn listing(files: &[(&str, usize)], at: &str) -> Listing {
-        let place = tempfile::tempdir().unwrap();
-        let root = place.path().canonicalize().unwrap();
-        for (path, size) in files {
+    /// Lists files of these sizes, as seen from `at`.
+    fn listing(sizes: &[(&str, usize)], at: &str) -> Listing {
+        let (files, root): (Files, _) = (Arc::new(Memory::new()), Path::new("/repository"));
+        for (path, size) in sizes {
             let path = root.join(path);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, "x".repeat(*size)).unwrap();
+            files.create_dir_all(path.parent().unwrap()).unwrap();
+            files.write(&path, "x".repeat(*size).as_bytes()).unwrap();
         }
-        let home = Home::find(&root, &[]);
-        let project = Some(root.join("app")).filter(|app| app.exists());
+        let home = Home::find(&files, root, &[]);
+        let project = Some(root.join("app")).filter(|app| files.exists(app));
         let skipped = [root.join("app/generated")];
-        Listing::new(home, &root.join(at), project.as_deref(), &skipped)
+        let at = root.join(at);
+        Listing::new(&files, home, &at, project.as_deref(), &skipped, || false)
     }
 
     #[test]

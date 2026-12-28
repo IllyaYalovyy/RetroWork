@@ -40,12 +40,13 @@ mod ask;
 mod code;
 mod comments;
 mod documents;
+mod find;
 mod follow;
+mod keep;
 pub mod pane;
 mod review;
 mod store;
 mod thread;
-mod worker;
 
 use std::{
     path::{Path, PathBuf},
@@ -54,6 +55,7 @@ use std::{
 
 use retrowork_assistant::Assistant;
 use retrowork_editor::{MENU_EDIT, MENU_GO};
+use retrowork_host::work::Works;
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, CommandDefinition, CommandError, CommandId,
     Dependency, MenuContext, MenuId, Module, ModuleManifest, NativeProvider, Shell, ViewContent,
@@ -116,13 +118,24 @@ impl Module for CommentsModule {
             .depends_on(Dependency::literal(retrowork_projects::MODULE_ID, "^0.1"))
     }
 
+    fn works(&self, works: &mut Works) {
+        works
+            .add::<keep::KeepThreads>()
+            .add::<find::FindHome>()
+            .add::<find::FindMoved>()
+            .add::<find::FindLines>()
+            .add::<find::FindInFiles>()
+            .add::<code::ListCode>()
+            .add::<code::ReadCode>();
+    }
+
     fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
         let workspace = cx.require_service::<ProjectWorkspace>()?;
         let assistant = cx.require_service::<Assistant>()?;
         let folder = self.folder.clone();
-        let comments = Rc::new(Comments::new(workspace, assistant, folder, cx.inbox()));
+        let comments = Comments::new(workspace, assistant, folder, cx);
+        let comments = Rc::new(comments);
         cx.provide(Rc::clone(&comments))?;
-        cx.manage(comments.clone());
         cx.observe_documents(comments.clone());
         cx.session_state(comments.clone())?;
         let view = ViewId::literal(VIEW_COMMENTS);
@@ -352,7 +365,7 @@ impl NativeProvider for Pane {
             PaneEvent::Show(scope) => comments.show(*scope),
             PaneEvent::ShowResolved(show) => comments.show_resolved(*show),
             PaneEvent::Add => return comments.add(cx),
-            PaneEvent::Open(id) => return comments.open(id, cx.shell),
+            PaneEvent::Open(id) => comments.open(id, cx.shell),
             PaneEvent::Reply(id) => comments.write_in(id, None),
             PaneEvent::Rewrite(id, written) => comments.write_in(id, Some(*written)),
             PaneEvent::Typed(id, text) => comments.typed(id, text),
@@ -372,7 +385,7 @@ impl NativeProvider for Pane {
             PaneEvent::Resolve(id, resolved) => comments.resolve(id, *resolved),
             PaneEvent::Delete(id, written) => return comments.delete(id, *written, cx),
             PaneEvent::Attach(id) => return comments.attach(id, cx.shell),
-            PaneEvent::Follow(link) => return comments.follow_link(link, cx.shell),
+            PaneEvent::Follow(link) => comments.follow_link(link, cx.shell),
         }
         Ok(())
     }

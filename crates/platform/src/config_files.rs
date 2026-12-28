@@ -16,7 +16,7 @@ use std::{
 use retrowork_host::{files::Files, work::Told};
 
 pub(crate) use keep::KeepTexts;
-use keep::{Keep, Kept, NotWritten, Rewrite, read_all};
+use keep::{Keep, Kept, NotWritten, Rewrite, read_all, unwritten};
 pub use keep::{MAX_CONFIG_BYTES, TextsAt};
 
 use crate::{
@@ -354,13 +354,7 @@ impl ConfigFiles {
         let mut files = self.files.borrow_mut();
         let Some(file) = files.get_mut(path) else {
             // The window follows the file no more, so nothing is changed once more.
-            return result.map_err(|reason| {
-                let reason = match reason {
-                    NotWritten::Failed(reason) => reason,
-                    NotWritten::Changed => "another program has just changed it".into(),
-                };
-                (reason, Vec::new())
-            });
+            return result.map_err(|problem| (problem.reason(), Vec::new()));
         };
         let Some((text, count)) = file.written.take() else {
             return Ok(());
@@ -404,5 +398,5 @@ fn tell_unwatched(reason: &str, shell: &mut Shell) {
 }
 
 fn tell_unwritten(path: &Path, reason: &str, shell: &mut Shell) {
-    shell.report_failure(format!("Cannot change {}: {reason}", path.display()));
+    shell.report_failure(unwritten(path, reason));
 }

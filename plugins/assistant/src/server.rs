@@ -7,13 +7,13 @@
 use std::io::{Read, Write};
 
 use retrowork_host::task::ProcessSpec;
-use retrowork_platform::Inbox;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
     Answer, Heard, Model, Topic,
-    files::{Files, TOOLS, Tool},
-    listener::{LAST_WORDS, Line, Listener},
+    files::{TOOLS, Tool},
+    talk::{LAST_WORDS, Talk},
 };
 
 /// Uses no configuration of the user, which can change the output. An answer can
@@ -44,7 +44,7 @@ You can look at the files of the project with your tools. Do that first, as far 
 When you have seen enough, say only that you are ready. Then you will be asked for your answer.";
 
 /// A model on a server.
-#[derive(Clone)]
+#[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct Server {
     /// Where the server is, such as `http://localhost:11434/v1`.
     pub(crate) url: String,
@@ -55,14 +55,11 @@ pub(crate) struct Server {
     pub(crate) model: String,
 }
 
-/// A talk about one question.
-struct Chat {
-    line: Line,
-    server: Server,
-    kind: Model,
-    instructions: String,
-    schema: Value,
-    files: Option<Files>,
+/// The talk with a model on a server.
+struct Chat<'a> {
+    talk: &'a Talk<'a>,
+    server: &'a Server,
+    topic: &'a Topic,
 }
 
 /// Who answers: a model on the user's machine, or a service.
@@ -97,46 +94,37 @@ pub(crate) fn check_key(name: &str) -> Result<(), String> {
     })
 }
 
-pub(crate) fn listen(
-    server: Server,
-    topic: &Topic,
-    opened: Vec<String>,
-    inbox: Inbox,
-) -> Result<Listener, String> {
-    let files = (topic.folder.as_deref())
-        .map(|folder| Files::new(folder, opened))
-        .transpose()?;
-    let line = Line::default();
+/// Has the model of a server answer the question of a talk.
+pub(crate) fn answer(talk: &Talk<'_>, server: &Server, topic: &Topic) -> Result<Answer, String> {
     let chat = Chat {
-        line: line.clone(),
+        talk,
         server,
-        kind: topic.model,
-        instructions: topic.instructions.clone(),
-        schema: topic.schema.clone(),
-        files,
+        topic,
     };
-    Listener::new(line, inbox, move |question, tell| {
-        chat.answer(question, tell)
-    })
+    chat.answer(talk.question()?)
 }
 
-impl Chat {
+impl Chat<'_> {
     /// Has the model answer `question`. If it may see files, it first looks at
     /// them as long as it wants. The form of the answer is only asked for at the
     /// end, because many servers cannot have both in one request.
-    fn answer(&self, question: &str, tell: &dyn Fn(Heard)) -> Result<Answer, String> {
+    fn answer(&self, question: &str) -> Result<Answer, String> {
+        let Topic {
+            instructions,
+            schema,
+            ..
+        } = self.topic;
         let user = |text: &str| json!({ "role": "user", "content": text });
         let form = format!(
-            "Give your answer now, as JSON that fits this schema, and nothing else:\n{}",
-            self.schema
+            "Give your answer now, as JSON that fits this schema, and nothing else:\n{schema}"
         );
         let mut request = json!({ "model": self.model()? });
-        if self.kind == Model::Quick {
+        if self.topic.model == Model::Quick {
             request[EFFORT] = "none".into();
         }
         let mut messages = Vec::new();
-        if let Some(files) = &self.files {
-            let instructions = format!("{}\n\n{LOOK_FIRST}", self.instructions);
+        if self.topic.folder.is_some() {
+            let instructions = format!("{instructions}\n\n{LOOK_FIRST}");
             messages.push(json!({ "role": "system", "content": instructions }));
             messages.push(user(question));
             let tool = |tool: &Tool| {
@@ -164,8 +152,8 @@ impl Chat {
                 messages.extend(calls.iter().map(|call| {
                     let text = |name: &str| call["function"][name].as_str().unwrap_or_default();
                     let arguments = serde_json::from_str(text("arguments")).unwrap_or_default();
-                    Heard::from_tool(&arguments).into_iter().for_each(tell);
-                    let result = files.call(text("name"), &arguments);
+                    self.talk.tell(Heard::from_tool(&arguments));
+                    let result = self.talk.use_tool(text("name"), &arguments);
                     let result = result.unwrap_or_else(|problem| format!("Error: {problem}"));
                     json!({ "role": "tool", "tool_call_id": call["id"], "content": result })
                 }));
@@ -174,13 +162,13 @@ impl Chat {
             // The tools stay, so that the server knows the beginning of the request.
             request["tool_choice"] = "none".into();
         } else {
-            messages.push(json!({ "role": "system", "content": self.instructions }));
+            messages.push(json!({ "role": "system", "content": instructions }));
             messages.push(user(&format!("{question}\n\n{form}")));
         }
         request["messages"] = messages.into();
         request["response_format"] = json!({
             "type": "json_schema",
-            "json_schema": { "name": "answer", "strict": true, "schema": self.schema },
+            "json_schema": { "name": "answer", "strict": true, "schema": schema },
         });
         let message = self.say(&mut request)?;
         let text = message["content"].as_str().unwrap_or_default();
@@ -206,7 +194,7 @@ impl Chat {
             [name] => Ok(name.into()),
             _ => Err(format!(
                 "Choose a model in {}: {}",
-                self.kind.setting(),
+                self.topic.model.setting(),
                 names.join(", ")
             )),
         }
@@ -248,7 +236,7 @@ impl Chat {
 
     /// Sends a request to the server, and returns what it says.
     fn request(&self, name: &str, body: Option<&Value>) -> Result<Value, String> {
-        let Server { url, key, .. } = &self.server;
+        let Server { url, key, .. } = self.server;
         let mut spec = ProcessSpec::new("curl", std::env::temp_dir())
             .args(CURL)
             .args(["--url", &format!("{}/{name}", url.trim_end_matches('/'))]);
@@ -270,7 +258,7 @@ impl Chat {
                 .args(["--header", "Content-Type: application/json"])
                 .args(["--data-binary", "@-"]);
         }
-        let (process, mut input, output) = self.line.start(&spec)?;
+        let (process, mut input, output) = self.talk.start(&spec)?;
         if let Some(body) = body {
             // If the program ends early, it says why.
             let _ = write!(input, "{body}");

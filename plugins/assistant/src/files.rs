@@ -3,14 +3,21 @@
 //! the project, and find no hidden files except those that the user opened.
 
 use std::{
-    fs,
+    io,
     path::{Path, PathBuf},
 };
 
 use grep_regex::RegexMatcher;
 use grep_searcher::{BinaryDetection, SearcherBuilder, sinks::Lossy};
-use ignore::WalkBuilder;
-use serde::Deserialize;
+use retrowork_host::{
+    files::{
+        File, Files,
+        walk::{Found, Walk},
+    },
+    place::Place,
+    work::{Cancellation, Link, Lost, Never, Work},
+};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::hidden;
@@ -92,11 +99,52 @@ impl Tool {
     }
 }
 
+/// Uses a tool for a model.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct UseTool {
+    /// The folder of the project.
+    pub(crate) folder: PathBuf,
+    /// The hidden files in it that the model may see.
+    pub(crate) opened: Vec<String>,
+    /// The name of the tool.
+    pub(crate) name: String,
+    /// What the model tells it.
+    pub(crate) arguments: Value,
+}
+
+impl Work for UseTool {
+    const NAME: &'static str = "use a tool for a model";
+    type Request = Never;
+    type Event = Never;
+    /// What the tool says, or what is wrong.
+    type Answer = Result<String, String>;
+
+    fn run(self, place: &Place, link: &Link<Never, Never>) -> Self::Answer {
+        let files = place.files();
+        let root = (files.canonicalize(&self.folder))
+            .map_err(|error| format!("Cannot read {}: {error}", self.folder.display()))?;
+        let project = Project {
+            files,
+            root,
+            opened: &self.opened,
+            over: link.over(),
+        };
+        project.call(&self.name, &self.arguments)
+    }
+
+    fn lost(lost: Lost) -> Self::Answer {
+        Err(lost.into())
+    }
+}
+
 /// The files that a model may see.
-pub(crate) struct Files {
+struct Project<'a> {
+    files: &'a Files,
     root: PathBuf,
     /// The hidden ones among them.
-    opened: Vec<String>,
+    opened: &'a [String],
+    /// Tells when nobody waits for a tool any more.
+    over: &'a Cancellation,
 }
 
 /// What a model tells a tool.
@@ -139,15 +187,9 @@ impl Lines {
     }
 }
 
-impl Files {
-    pub(crate) fn new(root: &Path, opened: Vec<String>) -> Result<Self, String> {
-        let root = (root.canonicalize())
-            .map_err(|error| format!("Cannot read {}: {error}", root.display()))?;
-        Ok(Self { root, opened })
-    }
-
+impl Project<'_> {
     /// Does what a model asks of the tool `name`, or says what is wrong.
-    pub(crate) fn call(&self, name: &str, arguments: &Value) -> Result<String, String> {
+    fn call(&self, name: &str, arguments: &Value) -> Result<String, String> {
         let Arguments {
             path,
             first_line,
@@ -164,46 +206,45 @@ impl Files {
 
     /// The file or folder that a model names, if it may see that.
     fn find(&self, path: &str) -> Result<PathBuf, String> {
-        let found = (self.root.join(path).canonicalize())
+        let found = (self.files.canonicalize(&self.root.join(path)))
             .map_err(|error| format!("Cannot read {path}: {error}"))?;
         let below = (found.strip_prefix(&self.root))
             .map_err(|_| format!("{path} is outside of the project"))?;
-        match hidden::is_open(&self.opened, below) {
+        match hidden::is_open(self.opened, below) {
             true => Ok(found),
             false => Err(format!("{path} is hidden, and closed to you")),
         }
     }
 
-    /// The files at and below `path` that Git does not ignore, with their names
-    /// from the folder of the project.
-    fn walk(&self, path: &str) -> Result<impl Iterator<Item = (String, PathBuf)>, String> {
-        let (root, opened) = (self.root.clone(), self.opened.clone());
-        let below = move |path: &Path| path.strip_prefix(&root).unwrap_or(path).to_owned();
-        let name = below.clone();
-        let walk = WalkBuilder::new(self.find(path)?)
-            .hidden(false)
-            .require_git(false)
-            .git_global(false)
-            .sort_by_file_path(Path::cmp)
-            .filter_entry(move |entry| {
-                let path = below(entry.path());
-                // An opened file can be in a closed folder.
-                hidden::is_open(&opened, &path)
-                    || opened.iter().any(|it| Path::new(it).starts_with(&path))
-            })
-            .build();
-        Ok((walk.filter_map(Result::ok))
-            .filter(|entry| entry.file_type().is_some_and(|kind| kind.is_file()))
-            .map(move |entry| (name(entry.path()).display().to_string(), entry.into_path())))
+    /// The path of a file from the folder of the project, as a model knows it.
+    fn below<'b>(&self, path: &'b Path) -> &'b Path {
+        path.strip_prefix(&self.root).unwrap_or(path)
+    }
+
+    /// The files at and below `path` that Git does not ignore. There are no more once
+    /// nobody waits for them.
+    fn walk(&self, path: &str) -> Result<impl Iterator<Item = PathBuf>, String> {
+        let is_open = |found: &Found| {
+            let path = self.below(&found.path);
+            // An opened file can be in a closed folder.
+            hidden::is_open(self.opened, path)
+                || self.opened.iter().any(|it| Path::new(it).starts_with(path))
+        };
+        let walk = Walk::new(self.files, &self.find(path)?).only(is_open);
+        Ok(walk
+            .take_while(|_| !self.over.is_cancelled())
+            .filter_map(Result::ok)
+            .filter(Found::is_file)
+            .map(|found| found.path))
     }
 
     fn read(&self, path: &str, first_line: usize) -> Result<String, String> {
         let file = self.find(path)?;
-        let problem = |error: std::io::Error| format!("Cannot read {path}: {error}");
-        if fs::metadata(&file).map_err(problem)?.len() > MAX_FILE {
-            return Err(format!("{path} is too large"));
-        }
-        let text = fs::read_to_string(&file).map_err(problem)?;
+        let text = self.files.read_to_string_up_to(&file, MAX_FILE);
+        let text = text.map_err(|error| match error.kind() {
+            io::ErrorKind::FileTooLarge => format!("{path} is too large"),
+            _ => format!("Cannot read {path}: {error}"),
+        })?;
         let mut lines = Lines::default();
         let numbered = text.lines().enumerate().skip(first_line - 1);
         let end = (numbered.map(|(row, line)| (row + 1, line)))
@@ -220,13 +261,17 @@ impl Files {
             .binary_detection(BinaryDetection::quit(0))
             .build();
         let mut lines = Lines::default();
-        for (name, file) in self.walk(path)? {
+        for path in self.walk(path)? {
+            // A file that cannot be read has no lines.
+            let Ok(file) = self.files.open(&path) else {
+                continue;
+            };
+            let name = self.below(&path).display();
             let found = Lossy(|number, line| {
                 let line: String = line.trim().chars().take(MAX_LINE).collect();
                 Ok(lines.add(&format!("{name}:{number}: {line}")))
             });
-            // A file that cannot be read has no lines.
-            let _ = searcher.search_path(&matcher, &file, found);
+            let _ = searcher.search_reader(&matcher, Reading(file, self.over), found);
             if lines.is_full {
                 break;
             }
@@ -239,46 +284,77 @@ impl Files {
 
     fn list(&self, path: &str) -> Result<String, String> {
         let mut lines = Lines::default();
-        let _ = self.walk(path)?.all(|(name, _)| lines.add(&name));
+        let mut names = (self.walk(path)?).map(|path| self.below(&path).display().to_string());
+        let _ = names.all(|name| lines.add(&name));
         Ok(lines.finish("There are no files", "There are more. List a folder"))
+    }
+}
+
+/// A file that ends early when nobody waits for what is in it any more.
+struct Reading<'a>(File, &'a Cancellation);
+
+impl io::Read for Reading<'_> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        if self.1.is_cancelled() {
+            return Ok(0);
+        }
+        self.0.read(bytes)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, mpsc};
+
+    use retrowork_host::{
+        files::Memory,
+        work::{Told, Works},
+    };
+
     use super::*;
 
-    /// Files with one line each, and a folder beside them.
-    fn project() -> (tempfile::TempDir, Files) {
-        let folder = tempfile::tempdir().unwrap();
-        let root = folder.path().join("project");
+    /// Files with one line each, and one beside the folder of the project.
+    fn shop() -> Files {
+        let files: Files = Arc::new(Memory::new());
         for (path, line) in [
-            ("src/main.rs", "fn main() { secret(); }"),
-            ("src/deep/part.rs", "fn part() {}"),
-            (".env", "secret=1"),
-            (".cargo/config.toml", "secret = 2"),
-            (".cargo/credentials.toml", "secret = 3"),
-            (".gitignore", "made.rs"),
-            ("made.rs", "fn secret() {}"),
-            ("../outside.rs", "secret"),
+            ("/shop/src/main.rs", "fn main() { secret(); }"),
+            ("/shop/src/deep/part.rs", "fn part() {}"),
+            ("/shop/.env", "secret=1"),
+            ("/shop/.cargo/config.toml", "secret = 2"),
+            ("/shop/.cargo/credentials.toml", "secret = 3"),
+            ("/shop/.gitignore", "made.rs"),
+            ("/shop/made.rs", "fn secret() {}"),
+            ("/outside.rs", "secret"),
         ] {
-            let path = root.join(path);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, format!("{line}\n")).unwrap();
+            let path = Path::new(path);
+            files.create_dir_all(path.parent().unwrap()).unwrap();
+            files.write(path, format!("{line}\n").as_bytes()).unwrap();
         }
-        std::os::unix::fs::symlink("../.env", root.join("src/link")).unwrap();
-        let files = Files::new(&root, vec![".cargo/config.toml".into()]).unwrap();
-        (folder, files)
+        (files.symlink(Path::new("../.env"), Path::new("/shop/src/link"))).unwrap();
+        files
     }
 
     /// What a tool says, whether it can do its work or not.
     fn call(files: &Files, name: &str, arguments: Value) -> String {
-        (files.call(name, &arguments)).unwrap_or_else(|problem| format!("Error: {problem}"))
+        let mut works = Works::default();
+        works.add::<UseTool>();
+        let place = Place::without_programs(Files::clone(files), works);
+        let work = UseTool {
+            folder: "/shop".into(),
+            opened: vec![".cargo/config.toml".into()],
+            name: name.into(),
+            arguments,
+        };
+        let (sender, said) = mpsc::channel();
+        let sink = Arc::new(move |told| sender.send(told).is_ok());
+        let _work = place.start(work, sink).unwrap();
+        let Told::Ended(said) = said.recv().unwrap();
+        said.unwrap_or_else(|problem| format!("Error: {problem}"))
     }
 
     #[test]
     fn a_model_finds_and_reads_the_files_of_the_project() {
-        let (_folder, files) = project();
+        let files = shop();
         assert_eq!(
             call(&files, "list_files", json!({})),
             ".cargo/config.toml\nsrc/deep/part.rs\nsrc/main.rs\n"
@@ -309,13 +385,13 @@ mod tests {
 
     #[test]
     fn a_model_sees_nothing_that_is_closed_to_it() {
-        let (folder, files) = project();
+        let files = shop();
         for (path, reason) in [
             (".env", "is hidden"),
             ("src/link", "is hidden"),
             (".cargo/credentials.toml", "is hidden"),
             ("../outside.rs", "is outside"),
-            ("/etc/passwd", "is outside"),
+            ("/outside.rs", "is outside"),
             ("src/gone.rs", "Cannot read"),
             ("src", "Cannot read"),
         ] {
@@ -326,22 +402,16 @@ mod tests {
             );
         }
         for name in ["search", "list_files"] {
-            let said = call(
-                &files,
-                name,
-                json!({ "pattern": "secret", "path": ".cargo/.." }),
-            );
+            let look = |path: &str| {
+                let arguments = json!({ "pattern": "secret", "path": path });
+                call(&files, name, arguments)
+            };
+            let said = look(".cargo/..");
             assert!(
                 !said.contains("credentials") && !said.contains(".env"),
                 "{said}"
             );
-            let outside = folder.path().display().to_string();
-            let said = call(
-                &files,
-                name,
-                json!({ "pattern": "secret", "path": outside }),
-            );
-            assert!(said.contains("is outside"), "{said}");
+            assert!(look("/").contains("is outside"));
         }
         assert!(call(&files, "delete", json!({})).contains("no tool delete"));
         assert!(call(&files, "read_file", json!({ "path": 1 })).contains("not understood"));
@@ -349,9 +419,9 @@ mod tests {
 
     #[test]
     fn long_results_are_cut() {
-        let (_folder, files) = project();
+        let files = shop();
         let long = "// A line that is long enough\n".repeat(1_000);
-        fs::write(files.root.join("src/long.rs"), long).unwrap();
+        (files.write(Path::new("/shop/src/long.rs"), long.as_bytes())).unwrap();
         let said = call(&files, "read_file", json!({ "path": "src/long.rs" }));
         let (_, line) = said.rsplit_once("The file goes on at line ").unwrap();
         let next = json!({ "path": "src/long.rs", "first_line": line.parse::<usize>().unwrap() });
@@ -359,5 +429,29 @@ mod tests {
         assert!(next.trim_start().starts_with(line), "{next}");
         let said = call(&files, "search", json!({ "pattern": "enough" }));
         assert!(said.len() < MAX_RESULT + 100 && said.contains("There are more"));
+
+        let larger = " ".repeat(MAX_FILE as usize + 1);
+        (files.write(Path::new("/shop/src/long.rs"), larger.as_bytes())).unwrap();
+        let said = call(&files, "read_file", json!({ "path": "src/long.rs" }));
+        assert_eq!(said, "Error: src/long.rs is too large");
+    }
+
+    #[test]
+    fn a_tool_ends_when_nobody_waits_for_it() {
+        let files = shop();
+        let over = Cancellation::default();
+        let project = Project {
+            files: &files,
+            root: "/shop".into(),
+            opened: &[],
+            over: &over,
+        };
+        let main = Path::new("/shop/src/main.rs");
+        let read = || io::read_to_string(Reading(files.open(main).unwrap(), &over)).unwrap();
+        assert_eq!(read(), "fn main() { secret(); }\n");
+        over.cancel();
+        assert_eq!(read(), "");
+        assert_eq!(project.list(""), Ok("There are no files".into()));
+        assert_eq!(project.search("fn", ""), Ok("No line matches".into()));
     }
 }

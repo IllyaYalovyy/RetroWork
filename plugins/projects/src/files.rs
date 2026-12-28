@@ -159,7 +159,7 @@ impl ProjectWorkspace {
     }
 
     /// The [`Self::highlighted_path`], and whether it is a folder.
-    fn highlighted_place(&self) -> Option<(PathBuf, bool)> {
+    pub fn highlighted_place(&self) -> Option<(PathBuf, bool)> {
         if let Ok(item) = self.item() {
             return Some((item.path, item.is_folder));
         }

@@ -11,9 +11,9 @@
 //! **Newer Version** go from one text to the next, and **Restore This Version** gives
 //! the file all of the text again.
 
+mod keep;
 mod store;
 mod versions;
-mod worker;
 
 use std::{
     cell::RefCell,
@@ -25,19 +25,24 @@ use std::{
 };
 
 use retrowork_editor::{DOCUMENT_SOURCE, DefaultStyle};
+use retrowork_host::work::{Told, Works};
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, CommandDefinition, CommandError, CommandId,
-    Dependency, DocumentFactory, DocumentId, DocumentKind, DocumentObserver, Inbox, MenuContext,
-    MenuId, Module, ModuleManifest, ModuleResource, OpenRequest, OpenedDocument, Setting,
-    SettingDefinition, Shell, ShutdownWorker, Tone, ViewId, core::MENU_FILE,
-    document_file::moved_path, document_session::DocumentSession,
+    Dependency, DocumentFactory, DocumentId, DocumentKind, DocumentObserver, MenuContext, MenuId,
+    Module, ModuleManifest, OpenRequest, OpenedDocument, Setting, SettingDefinition, Shell, Tone,
+    ViewId,
+    core::MENU_FILE,
+    document_file::moved_path,
+    document_session::DocumentSession,
+    host::{Host, Running},
 };
 use retrowork_projects::{ProjectWorkspace, VIEW_FILES, VIEW_TREE};
 use ropey::Rope;
 use semver::Version;
 use serde_json::Value;
+
+use keep::{Job, KeepVersions, Kept, ReadPresent, Reply};
 use versions::Versions;
-use worker::{Job, Reply, Worker};
 
 /// Module id.
 pub const MODULE_ID: &str = "retrowork.local-history";
@@ -76,6 +81,10 @@ impl Module for LocalHistoryModule {
             .depends_on(Dependency::literal(retrowork_projects::MODULE_ID, "^0.1"))
     }
 
+    fn works(&self, works: &mut Works) {
+        works.add::<KeepVersions>().add::<ReadPresent>();
+    }
+
     fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
         let days = SettingDefinition::new(
             "local-history.days",
@@ -88,13 +97,13 @@ impl Module for LocalHistoryModule {
             style: cx.require_service::<DefaultStyle>()?,
             days: cx.setting(days.user_only())?,
             folder: self.folder.clone(),
-            inbox: cx.inbox(),
-            worker: RefCell::default(),
+            host: cx.host(),
+            own_host: cx.own_host(),
+            keeper: RefCell::default(),
             open: RefCell::default(),
             shown: RefCell::default(),
         });
         cx.provide(history.clone())?;
-        cx.manage(history.clone());
         cx.observe_documents(history.clone());
         cx.document_factory(DocumentKind::literal(DOCUMENT_HISTORY), history.clone())?;
         contribute(cx, &history)
@@ -205,10 +214,10 @@ impl Open {
         let after = self.session.saved_text();
         let before = std::mem::replace(&mut self.text, after.clone());
         (before != after).then(|| Job::Saved {
-            file: self.path.clone(),
+            file: self.path.as_path().into(),
             time: SystemTime::now(),
-            before,
-            after,
+            before: before.into(),
+            after: after.into(),
         })
     }
 }
@@ -219,8 +228,12 @@ pub struct LocalHistory {
     style: Rc<DefaultStyle>,
     days: Setting<u32>,
     folder: Option<PathBuf>,
-    inbox: Inbox,
-    worker: RefCell<Option<Worker>>,
+    /// Where the files are.
+    host: Host,
+    /// Where their texts are kept.
+    own_host: Host,
+    /// Starts with the first job.
+    keeper: RefCell<Option<Running<Job>>>,
     open: RefCell<BTreeMap<DocumentId, Open>>,
     shown: RefCell<Vec<Weak<Versions>>>,
 }
@@ -232,11 +245,10 @@ impl LocalHistory {
             return Err("Nothing is kept without a folder for the state".into());
         }
         if args.and_then(Value::as_str) == Some(IN_TREE) {
-            let path = self
-                .workspace
-                .highlighted_path()
-                .filter(|path| path.is_file());
-            return path.ok_or_else(|| "Select a file".into());
+            return match self.workspace.highlighted_place() {
+                Some((file, false)) => Ok(file),
+                _ => Err("Select a file".into()),
+            };
         }
         if let Ok(versions) = self.front(shell) {
             return Ok(versions.file());
@@ -261,44 +273,56 @@ impl LocalHistory {
         (shown.iter().filter_map(Weak::upgrade)).find(|versions| versions.file() == file)
     }
 
-    /// Hands a job to the worker, which starts with the first one.
+    /// Hands a job to the keeper, which starts with the first one.
     fn send(&self, job: Job) {
         let Some(folder) = &self.folder else {
             return;
         };
-        let mut worker = self.worker.borrow_mut();
-        if worker.is_none() {
-            let inbox = self.inbox.clone();
-            let deliver = move |reply| {
-                let _ = inbox.post_blocking(Box::new(move |cx| {
-                    if let Some(history) = cx.services.get::<Self>() {
-                        history.receive(reply, cx);
-                    }
-                }));
-            };
-            *worker = Worker::start(folder.clone(), deliver).ok();
-            if let Some(worker) = &*worker {
-                worker.send(Job::Clean(self.days.get()));
-            }
-        }
-        if let Some(worker) = &*worker {
-            worker.send(job);
-        }
+        let mut keeper = self.keeper.borrow_mut();
+        let keeper = keeper.get_or_insert_with(|| {
+            let work = KeepVersions(folder.clone());
+            let keeper = self.own_host.start(work, |told, cx| {
+                if let Some(history) = cx.services.get::<Self>() {
+                    history.hear(told, cx);
+                }
+            });
+            // Its end is told if it cannot take a job.
+            let _ = keeper.send(Job::Clean(self.days.get()));
+            keeper
+        });
+        let _ = keeper.send(job);
     }
 
-    fn receive(&self, reply: Reply, cx: &mut CommandContext<'_>) {
-        match reply {
-            Reply::Versions {
-                file,
-                kept,
-                present,
-            } => {
-                if let Some(shown) = self.of(&file) {
-                    shown.set(self.name(&file), kept, present, cx.shell);
-                }
+    fn hear(&self, told: Told<Reply, Result<(), String>>, cx: &mut CommandContext<'_>) {
+        let reason = match told {
+            Told::Event(Reply::Versions { file, kept }) => return self.show(&file, kept),
+            Told::Event(Reply::Failed(reason)) => reason,
+            Told::Ended(ended) => {
+                self.keeper.take();
+                let Err(reason) = ended else {
+                    return;
+                };
+                reason
             }
-            Reply::Failed(problem) => cx.shell.output().append(problem, Tone::Error),
-        }
+        };
+        (cx.shell.output()).append(keep::problem(&reason), Tone::Error);
+    }
+
+    /// Shows what was kept of `file` beside the text that it has now.
+    fn show(&self, file: &Path, kept: Vec<Kept>) {
+        let Some(shown) = self.of(file) else {
+            return;
+        };
+        let versions = Rc::downgrade(&shown);
+        let reading = (self.host).ask(ReadPresent(file.into()), move |present, cx| {
+            if let Some(history) = cx.services.get::<Self>()
+                && let Some(versions) = versions.upgrade()
+            {
+                let name = history.name(&versions.file());
+                versions.set(name, kept, present, cx.shell);
+            }
+        });
+        shown.wait_for(reading);
     }
 
     /// The path of `file` in its project, or all of it outside of one.
@@ -320,7 +344,7 @@ impl LocalHistory {
     /// Shows what was kept of `file` in the meantime, if its versions are open.
     fn read_again(&self, file: &Path) {
         if self.of(file).is_some() {
-            self.send(Job::Read(file.to_owned()));
+            self.send(Job::Read(file.into()));
         }
     }
 }
@@ -353,7 +377,7 @@ impl DocumentObserver for LocalHistory {
     fn files_replaced(&self, files: &[(PathBuf, Arc<str>)], _: &mut CommandContext<'_>) {
         for (file, before) in files {
             let replaced = Job::Replaced {
-                file: file.clone(),
+                file: file.as_path().into(),
                 time: SystemTime::now(),
                 before: before.clone(),
             };
@@ -363,8 +387,8 @@ impl DocumentObserver for LocalHistory {
 
     fn files_moved(&self, source: &Path, destination: &Path, cx: &mut CommandContext<'_>) {
         self.send(Job::Moved {
-            from: source.to_owned(),
-            to: destination.to_owned(),
+            from: source.into(),
+            to: destination.into(),
         });
         let moved: Vec<_> = (cx.shell.documents().iter())
             .filter(|document| document.kind.as_str() == DOCUMENT_HISTORY)
@@ -383,20 +407,10 @@ impl DocumentObserver for LocalHistory {
             let change = cx.shell.reserve_resource(id, resource, title(&file), None);
             if let Ok(change) = change {
                 cx.shell.finish_resource_change(change, true);
-                versions.move_to(file.clone());
-                self.send(Job::Read(file));
+                self.send(Job::Read(file.as_path().into()));
+                versions.move_to(file);
             }
         }
-    }
-}
-
-impl ModuleResource for LocalHistory {
-    fn shutdown(&self) {
-        drop(self.begin_shutdown());
-    }
-
-    fn begin_shutdown(&self) -> Option<ShutdownWorker> {
-        self.worker.borrow_mut().take().map(Worker::finish)
     }
 }
 
@@ -408,9 +422,9 @@ impl DocumentFactory for LocalHistory {
     ) -> Result<OpenedDocument, CommandError> {
         let file = PathBuf::from(request.resource);
         let title = title(&file);
-        let versions = Rc::new(Versions::new(file.clone(), self.style.get()));
+        self.send(Job::Read(file.as_path().into()));
+        let versions = Rc::new(Versions::new(file, self.style.get()));
         self.shown.borrow_mut().push(Rc::downgrade(&versions));
-        self.send(Job::Read(file));
         Ok(OpenedDocument {
             title,
             provider: versions,

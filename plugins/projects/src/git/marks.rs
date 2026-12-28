@@ -17,7 +17,7 @@ use retrowork_host::{
     RawPath,
     files::Files,
     place::Place,
-    work::{Link, Lost, Question, Work},
+    work::{Link, Lost, Question, Told, Work},
 };
 use retrowork_platform::{
     StateStore,
@@ -359,6 +359,18 @@ impl Work for KeepMarks {
     fn lost(lost: Lost) -> Self::Answer {
         Err(lost.into())
     }
+
+    fn unheard(told: Told<&Kept, &Self::Answer>) -> Option<String> {
+        match told {
+            Told::Event(Kept::Failed(reason)) | Told::Ended(Err(reason)) => Some(unkept(reason)),
+            Told::Event(Kept::Read(..)) | Told::Ended(Ok(())) => None,
+        }
+    }
+}
+
+/// Tells the user that marks are lost.
+pub(super) fn unkept(reason: &str) -> String {
+    format!("Cannot store what was reviewed: {reason}")
 }
 
 impl KeepMarks {

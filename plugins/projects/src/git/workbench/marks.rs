@@ -3,7 +3,7 @@
 use retrowork_host::work::Told;
 
 use super::*;
-use crate::git::marks::{Branch, FindBranches, KeepMarks, Kept};
+use crate::git::marks::{Branch, FindBranches, KeepMarks, Kept, unkept};
 
 impl Git {
     /// Starts to read and to write the marks. Without a folder for them they are lost at
@@ -28,8 +28,7 @@ impl Git {
                 }
             };
             if let Some(reason) = problem {
-                let message = format!("Cannot store what was reviewed: {reason}");
-                cx.shell.report_failure(message);
+                cx.shell.report_failure(unkept(&reason));
             }
         });
         self.marks.keep(keeper);

@@ -1,44 +1,65 @@
-//! The program in its second role: it serves the files of a project to the
-//! program of a model, and opens no window for that.
+//! The program in its second role: it passes the messages between a model and the tools
+//! for the files of a project on, and opens no window for that.
 
 use std::{
-    fs,
-    io::Write,
-    process::{Command, Stdio},
+    io::{BufRead, BufReader, Write},
+    os::unix::net::{UnixListener, UnixStream},
+    process::{Child, Command, Stdio},
+    sync::mpsc,
+    thread,
+    time::Duration,
 };
 
-use serde_json::{Value, json};
-
-#[test]
-fn a_model_reads_the_files_of_a_project_except_hidden_ones() {
-    let project = tempfile::Builder::new().prefix("shop").tempdir().unwrap();
-    fs::write(project.path().join("price.rs"), "fn price() {}\n").unwrap();
-    fs::write(project.path().join(".env"), "KEY=secret\n").unwrap();
-    let mut program = Command::new(env!("CARGO_BIN_EXE_retrowork"))
+/// Starts the program, and returns it with its connection to the tools.
+fn start() -> (Child, BufReader<UnixStream>) {
+    let folder = tempfile::tempdir().unwrap();
+    let socket = folder.path().join("files");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let program = Command::new(env!("CARGO_BIN_EXE_retrowork"))
         .arg("--serve-project-files")
-        .arg(project.path())
+        .arg(&socket)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
+    let (send, connected) = mpsc::channel();
+    thread::spawn(move || send.send(listener.accept().unwrap().0));
+    let tools = connected.recv_timeout(Duration::from_secs(20)).unwrap();
+    (program, BufReader::new(tools))
+}
+
+/// The next line, or an empty text at the end.
+fn line(from: &mut impl BufRead) -> String {
+    let mut line = String::new();
+    from.read_line(&mut line).unwrap();
+    line
+}
+
+#[test]
+fn a_model_talks_to_the_tools_until_it_has_no_more_questions() {
+    let (mut program, mut tools) = start();
     let mut input = program.stdin.take().unwrap();
-    for path in ["price.rs", ".env"] {
-        let call = json!({ "name": "read_file", "arguments": { "path": path } });
-        let message = json!({ "id": path, "method": "tools/call", "params": call });
-        writeln!(input, "{message}").unwrap();
+    let mut output = BufReader::new(program.stdout.take().unwrap());
+    for (question, answer) in [("one?", "one"), ("two?", "two")] {
+        writeln!(input, "{question}").unwrap();
+        assert_eq!(line(&mut tools), format!("{question}\n"));
+        writeln!(tools.get_ref(), "{answer}").unwrap();
+        assert_eq!(line(&mut output), format!("{answer}\n"));
     }
+    writeln!(input, "three?").unwrap();
     drop(input);
-    let output = program.wait_with_output().unwrap();
-    assert!(output.status.success());
-    let answers: Vec<Value> = (output.stdout.split(|byte| *byte == b'\n'))
-        .filter(|line| !line.is_empty())
-        .map(|line| serde_json::from_slice(line).unwrap())
-        .collect();
-    let [price, hidden] = &answers[..] else {
-        panic!("{answers:?}");
-    };
-    assert_eq!(price["result"]["isError"], false);
-    assert!(price.to_string().contains("fn price() {}"));
-    assert_eq!(hidden["result"]["isError"], true);
-    assert!(!hidden.to_string().contains("secret"));
+    assert_eq!([line(&mut tools), line(&mut tools)], ["three?\n", ""]);
+    // An answer after the last question arrives as well.
+    writeln!(tools.get_ref(), "three").unwrap();
+    drop(tools);
+    assert_eq!([line(&mut output), line(&mut output)], ["three\n", ""]);
+    assert!(program.wait().unwrap().success());
+}
+
+#[test]
+fn the_program_ends_with_the_tools() {
+    let (mut program, tools) = start();
+    let _input = program.stdin.take().unwrap();
+    drop(tools);
+    assert!(program.wait().unwrap().success());
 }

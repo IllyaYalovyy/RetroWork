@@ -17,7 +17,7 @@ use retrowork_host::{
     place::Place,
     run_with,
     task::{self, CapturedBytes, MAX_LINE_BYTES, OutputLine, ProcessSpec, TaskOutcome},
-    work::{Cancellation, Link, Lost, Question, Work},
+    work::{Cancellation, Link, Lost, Question, Told, Work},
 };
 use serde::{Deserialize, Serialize};
 
@@ -221,6 +221,18 @@ impl Work for WriteIndex {
     fn lost(lost: Lost) -> Self::Answer {
         Err(lost.into())
     }
+
+    fn unheard(told: Told<&Printed, &Self::Answer>) -> Option<String> {
+        unmade(told)
+    }
+}
+
+/// What the user has to know of a write that nobody waits for any more.
+fn unmade<T>(told: Told<&Printed, &Result<T, String>>) -> Option<String> {
+    match told {
+        Told::Ended(Err(reason)) => Some(format!("The last change in Git was not made: {reason}")),
+        _ => None,
+    }
 }
 
 /// Which of the versions that Git has a file on disk gets.
@@ -279,6 +291,10 @@ impl Work for WriteFile {
 
     fn lost(lost: Lost) -> Self::Answer {
         Err(lost.into())
+    }
+
+    fn unheard(told: Told<&Printed, &Self::Answer>) -> Option<String> {
+        unmade(told)
     }
 }
 

@@ -11,7 +11,7 @@ use crate::anchor::Anchor;
 pub(crate) const SCHEMA: u32 = 1;
 
 /// Names a thread. Its file has the same name with the ending `json`.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct ThreadId(String);
 
 impl ThreadId {
@@ -145,7 +145,7 @@ pub(crate) fn differ(a: &[String], b: &[String]) -> bool {
 /// It is made to the thread in memory and to the one in the file, which
 /// another window or program may have changed meanwhile. Neither loses what
 /// the other one wrote.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Change {
     /// Adds an entry.
     Say(Entry),

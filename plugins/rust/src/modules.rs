@@ -19,9 +19,10 @@ use retrowork_cargo::CargoSettings;
 use retrowork_host::work::Told;
 use retrowork_language_server::{LanguageServers, WorkspaceAnalysis};
 use retrowork_platform::{
-    ActivationContext, ActivationError, CommandContext, DocumentObserver, EditorText, RowKind,
-    Shell, Tone, TreeNode,
+    ActivationContext, ActivationError, CommandContext, DocumentObserver, RowKind, Shell, Tone,
+    TreeNode,
     host::{Host, Rest, Running},
+    unsaved::{Revision, ToldTexts, UnsavedTexts, unsaved_texts},
 };
 use retrowork_projects::{
     BuildConfiguration, Project, ProjectWorkspace, SourceLink, SourceTreeTarget, SourceTrees,
@@ -30,7 +31,7 @@ use retrowork_projects::{
 
 pub(crate) use ask::ReadModules;
 use ask::{Ask, Found, Key, Modules, Question};
-use reader::{Body, Build, Module, Revision, UnsavedTexts};
+use reader::{Body, Build, Module};
 
 const SERVER: &str = "rust-analyzer";
 /// How long the text stays as it is before its modules are read again.
@@ -72,6 +73,8 @@ pub(super) struct CrateModules {
     asked: RefCell<Rc<Wanted>>,
     /// Starts with the first question.
     reading: RefCell<Option<Running<Ask>>>,
+    /// The unsaved texts that it knows.
+    sent: RefCell<ToldTexts>,
     /// Asks once the text stays as it is.
     resting: RefCell<Option<Running>>,
     /// What was told and is not shown yet.
@@ -96,6 +99,7 @@ pub(super) fn contribute(
         wanted: RefCell::default(),
         asked: RefCell::default(),
         reading: RefCell::default(),
+        sent: RefCell::default(),
         resting: RefCell::default(),
         found: RefCell::default(),
         shown: RefCell::default(),
@@ -187,24 +191,23 @@ impl CrateModules {
         }
     }
 
-    /// Asks for `wanted`, with the texts that were not sent yet.
+    /// Asks for `wanted`.
     fn ask(&self, wanted: Rc<Wanted>, unsaved: UnsavedTexts) {
         self.resting.take();
         self.wanted.replace(Rc::clone(&wanted));
         let asked = self.asked.replace(Rc::clone(&wanted));
+        let mut sent = self.sent.borrow_mut();
         let mut reading = self.reading.borrow_mut();
         let is_first = reading.is_none();
-        let reading = reading.get_or_insert_with(|| self.start());
-        let unsaved = unsaved.into_iter().map(|(file, (revision, text))| {
-            let is_known = !is_first && asked.texts.unsaved.get(&file) == Some(&revision);
-            let text = (!is_known).then_some(EditorText(text));
-            (file.into(), (revision, text))
+        let reading = reading.get_or_insert_with(|| {
+            *sent = ToldTexts::default();
+            self.start()
         });
         let is_other = is_first || asked.question != wanted.question;
         // The end of the work is told if it cannot answer.
         let _ = reading.send(Ask {
             question: is_other.then(|| wanted.question.clone()),
-            unsaved: unsaved.collect(),
+            unsaved: sent.news(unsaved),
         });
     }
 
@@ -260,7 +263,7 @@ impl DocumentObserver for CrateModules {
         self.show(shell);
         // The target of the active file opens, and then its modules are read.
         self.projects.source_trees_changed(shell);
-        let unsaved = unsaved_texts(shell);
+        let unsaved = unsaved_texts(shell, is_rust);
         let wanted = Rc::new(self.wanted(shell, &unsaved));
         if self.wanted.replace(Rc::clone(&wanted)) == wanted {
             return;
@@ -274,7 +277,7 @@ impl DocumentObserver for CrateModules {
         let me = self.me.clone();
         let rested = move |(), cx: &mut CommandContext<'_>| {
             if let Some(me) = me.upgrade() {
-                let unsaved = unsaved_texts(cx.shell);
+                let unsaved = unsaved_texts(cx.shell, is_rust);
                 me.ask(Rc::new(me.wanted(cx.shell, &unsaved)), unsaved);
             }
         };
@@ -289,17 +292,6 @@ impl DocumentObserver for CrateModules {
 
 fn is_rust(file: &Path) -> bool {
     file.extension().is_some_and(|extension| extension == "rs")
-}
-
-fn unsaved_texts(shell: &Shell) -> UnsavedTexts {
-    (shell.documents().iter())
-        .filter_map(|document| {
-            let file = document.backing_file().filter(|file| is_rust(file))?;
-            let session = document.provider.analysis_session()?;
-            let revision = (document.id, session.revision());
-            (session.status().dirty).then(|| (file.to_owned(), (revision, session.text())))
-        })
-        .collect()
 }
 
 /// The features of a package that are on, if the dependencies are resolved.

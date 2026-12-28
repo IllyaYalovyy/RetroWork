@@ -146,10 +146,12 @@ impl Connection {
             let mut input = BufReader::new(input);
             while let Ok(Some(message)) = wire::read(&mut input).await {
                 match message.kind {
-                    // Taken as well when nobody listens, as the work waits otherwise.
-                    Kind::Event if over.is_cancelled() => {}
                     Kind::Event => {
-                        sink(Told::Event(message.decode()?));
+                        let event = message.decode()?;
+                        // Taken as well when nobody listens, as the work waits otherwise.
+                        if !over.is_cancelled() || W::unheard(Told::Event(&event)).is_some() {
+                            sink(Told::Event(event));
+                        }
                     }
                     Kind::Answer => return message.decode(),
                     Kind::Lost | Kind::Asked => return Err(message.decode()?),

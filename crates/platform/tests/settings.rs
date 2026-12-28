@@ -1185,3 +1185,15 @@ fn changes_right_before_the_window_closes_are_written() {
     shutdown.shutdown(Duration::from_secs(10)).unwrap();
     assert_eq!(kept.text(), "[sample]\nlimit = 6\n");
 }
+
+#[test]
+fn a_last_change_that_cannot_be_written_is_told_at_the_end() {
+    let mut kept = Kept::start("[sample]\nlimit = 3\n");
+    let paused = kept.files.pause(is_written);
+    kept.set(4);
+    paused.wait(Duration::from_secs(10));
+    let shutdown = kept.platform.begin_shutdown().unwrap();
+    paused.fail(std::io::Error::other("no space left"));
+    let told = shutdown.shutdown(Duration::from_secs(10)).unwrap_err();
+    assert_eq!(told, format!("Cannot change {USER_FILE}: no space left"));
+}

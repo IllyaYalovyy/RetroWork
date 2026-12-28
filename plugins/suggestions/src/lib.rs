@@ -33,7 +33,6 @@
 //! comment by itself, also while the pane is hidden. The model looks for reasons
 //! why such a remark is wrong before anybody gets to see it.
 
-mod alarm;
 mod caret;
 mod code;
 mod facts;
@@ -51,15 +50,17 @@ use std::{path::Path, rc::Rc};
 use retrowork_assistant::Assistant;
 use retrowork_comments::Comments;
 use retrowork_editor::MENU_EDIT;
+use retrowork_host::work::Works;
 use retrowork_language_server::{LanguageServers, MENU_CODE};
 use retrowork_platform::{
-    ActivationContext, ActivationError, CommandDefinition, CommandError, CommandId, Dependency,
-    DocumentId, MenuId, Module, ModuleManifest, Shell, ViewId, ViewLocation, core::MENU_VIEW,
-    document_session::DocumentSession, settings::SettingDefinition,
+    ActivationContext, ActivationError, Alarm, CommandDefinition, CommandError, CommandId,
+    Dependency, DocumentId, MenuId, Module, ModuleManifest, Shell, ViewId, ViewLocation,
+    core::MENU_VIEW, document_session::DocumentSession, host::Host, settings::SettingDefinition,
 };
 use retrowork_projects::ProjectWorkspace;
 use semver::Version;
 
+use known::FindAlike;
 use needs::Needs;
 use pane::Pane;
 use remarks::{Remarks, Services};
@@ -101,6 +102,10 @@ impl Module for SuggestionsModule {
             ))
     }
 
+    fn works(&self, works: &mut Works) {
+        works.add::<FindAlike>();
+    }
+
     fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
         let assistant = cx.require_service::<Assistant>()?;
         let comments = cx.require_service::<Comments>()?;
@@ -120,12 +125,12 @@ impl Module for SuggestionsModule {
             Rc::clone(&assistant),
             Rc::clone(&workspace),
             servers,
-            cx.inbox(),
+            cx.host(),
         );
         let reuse = Rc::new(Reuse::new(
             Rc::clone(&assistant),
             Rc::clone(&workspace),
-            cx.inbox(),
+            cx.host(),
         ));
         let services = Services {
             assistant: Rc::clone(&assistant),
@@ -133,7 +138,7 @@ impl Module for SuggestionsModule {
             workspace,
             settings: cx.require_service()?,
         };
-        let remarks = Rc::new(Remarks::new(services, critical, cx.inbox()));
+        let remarks = Rc::new(Remarks::new(services, critical, cx.host()));
         cx.provide(Rc::clone(&needs))?;
         cx.provide(Rc::clone(&reuse))?;
         cx.provide(Rc::clone(&remarks))?;
@@ -159,6 +164,11 @@ impl Module for SuggestionsModule {
         contribute_pane_commands(cx, pane)?;
         contribute_remark_commands(cx, &remarks)
     }
+}
+
+/// Lets the observers of documents run at a time at which something is due.
+fn alarm(host: &Host) -> Alarm {
+    Alarm::new(host.own(), |_| {})
 }
 
 /// Whether the assistant may be told what is in the file at `path`, or why not.

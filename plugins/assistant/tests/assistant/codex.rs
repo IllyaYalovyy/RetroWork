@@ -53,13 +53,11 @@ fn codex_answers_without_access_to_the_computer() {
 
 #[test]
 fn codex_sees_files_only_through_this_program() {
-    let settings = format!("{CODEX}\nhidden-files = [\".cargo/config.toml\"]");
-    let mut fixture = Fixture::new(&settings, WORK);
-    let project = fixture.project();
+    let mut fixture = Fixture::new(CODEX, WORK);
     let topic = Topic {
         model: Model::Capable,
         instructions: "Say \"no\"\nor nothing.".into(),
-        folder: Some(project.clone()),
+        folder: Some(fixture.project()),
         ..topic()
     };
     let heard = fixture.ask(&topic).unwrap();
@@ -77,10 +75,10 @@ fn codex_sees_files_only_through_this_program() {
         "--model\ngpt-6.2-sol\n",
         "developer_instructions=\"Say \\\"no\\\"\\nor nothing.\"\n",
         &format!(
-            "mcp_servers.files={{command=\"{}/exe\", args=[\"--serve-project-files\", {project:?}, \
-             \".cargo/config.toml\"], required=true, default_tools_approval_mode=\"approve\"}}\n",
+            "mcp_servers.files={{command=\"{}/exe\", args=[\"--serve-project-files\", \"",
             program.display()
         ),
+        "/files\"], required=true, default_tools_approval_mode=\"approve\"}\n",
     ]);
     assert!(
         !fixture
@@ -88,7 +86,43 @@ fn codex_sees_files_only_through_this_program() {
             .unwrap()
             .contains("reasoning_effort")
     );
-    assert_eq!(fixture.file("place").unwrap(), "schema.json\n");
+    assert_eq!(fixture.file("place").unwrap(), "files\nschema.json\n");
+}
+
+/// Uses the tools as `codex` does, and answers with what they say.
+const LOOK: &str = r#"
+printf '%s\n' "$@" > "$FOLDER/arguments"
+cat > /dev/null
+socket=$(sed -n 's/.*"--serve-project-files", "\([^"]*\)".*/\1/p' "$FOLDER/arguments")
+exec python3 - "$socket" <<'END'
+import json, socket, sys
+connection = socket.socket(socket.AF_UNIX)
+connection.connect(sys.argv[1])
+stream = connection.makefile("rw")
+said = []
+for path in ["src/main.rs", ".env"]:
+    call = {"name": "read_file", "arguments": {"path": path}}
+    message = {"id": path, "method": "tools/call", "params": call}
+    print(json.dumps(message), file=stream, flush=True)
+    said.append(json.loads(stream.readline())["result"]["content"][0]["text"])
+answer = {"type": "agent_message", "text": json.dumps(said)}
+print(json.dumps({"type": "item.completed", "item": answer}))
+print(json.dumps({"type": "turn.completed"}))
+END
+"#;
+
+#[test]
+fn codex_gets_the_files_of_the_project_and_no_hidden_ones() {
+    let mut fixture = Fixture::new(CODEX, LOOK);
+    let topic = Topic {
+        folder: Some(fixture.project()),
+        ..topic()
+    };
+    let expected = Answer {
+        value: json!(["     1 fn main() {}\n", ".env is hidden, and closed to you"]),
+        price: None,
+    };
+    assert_eq!(fixture.ask(&topic).unwrap(), [Heard::Answer(Ok(expected))]);
 }
 
 #[test]

@@ -7,31 +7,30 @@
 
 use crate::{
     replace::{Pending, SessionVersions, plan},
-    scan::{FIELD_BYTES, FileHits, Job, Limit, ProjectScan, Scope, SearchOptions, Skipped, Update},
+    scan::{
+        FIELD_BYTES, Job, Limit, Order, ProjectScan, Replaced, Scope, SearchOptions, SearchTexts,
+        Skipped, Update,
+    },
 };
 use retrowork_editor::found::{FoundFile, FoundList, FoundLists, SeenText};
+use retrowork_host::{RawPath, work::Told};
 use retrowork_platform::{
     ActivationContext, ActivationError, BarModel, CommandContext, CommandDefinition, CommandError,
-    CommandId, DocumentObserver, FieldInput, FieldValue, Followed, FormField, InputAction,
-    MenuContext, MenuId, ModuleResource, Shell, Tone, TreeModel, ViewContent, ViewEvent, ViewId,
-    ViewLocation, ViewProvider,
+    CommandId, DocumentObserver, EditorText, FieldInput, FieldValue, Followed, FormField,
+    InputAction, MenuContext, MenuId, RowKind, Shell, Tone, TreeModel, ViewContent, ViewEvent,
+    ViewId, ViewLocation, ViewProvider,
     core::MENU_START,
     counted,
+    host::{Host, Running},
     workspace_edit::{EditError, Finished, How, WorkspaceEdit},
 };
 use retrowork_projects::{OpenProject, ProjectWorkspace};
 use serde_json::Value;
 use std::{
     cell::RefCell,
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
     rc::Rc,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering::Relaxed},
-        mpsc,
-    },
-    time::Duration,
 };
 
 /// The view with the text to look for and the lines that have it.
@@ -59,9 +58,6 @@ const ACTION_STOP: &str = "stop";
 const ACTION_REPLACE: &str = "replace";
 const ACTION_UNDO: &str = "undo";
 
-/// A search starts once the user has not changed anything for this long.
-const PAUSE: Duration = Duration::from_millis(80);
-
 pub(super) fn contribute(
     cx: &mut ActivationContext<'_>,
     workspace: Rc<ProjectWorkspace>,
@@ -69,6 +65,7 @@ pub(super) fn contribute(
     let lists = cx.require_service::<FoundLists>()?;
     let search = Search(Rc::new(Inner {
         workspace,
+        host: cx.host(),
         list: lists.list(),
         state: RefCell::default(),
     }));
@@ -81,7 +78,6 @@ pub(super) fn contribute(
         Rc::new(search.clone()),
     )?;
     cx.view_on_demand(&view)?;
-    cx.manage(Rc::new(search.clone()));
     cx.observe_documents(Rc::new(search.clone()));
     cx.provide(Rc::new(search.clone()))?;
     let edit = MenuId::literal(retrowork_editor::MENU_EDIT);
@@ -157,6 +153,8 @@ pub(super) fn contribute(
 
 struct Inner {
     workspace: Rc<ProjectWorkspace>,
+    /// Where the files are.
+    host: Host,
     /// The lines that were found.
     list: FoundList,
     state: RefCell<State>,
@@ -182,12 +180,16 @@ enum Outcome {
     Replaced(String),
 }
 
-/// A search that goes on.
-struct Running {
-    cancelled: Arc<AtomicBool>,
-    /// Whether it has not told anything yet. The list still has the lines of the
-    /// one before.
-    is_silent: bool,
+/// How far a search is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Progress {
+    /// None goes on.
+    #[default]
+    Ended,
+    /// It has not told anything yet. The list still has the lines of the one before.
+    Silent,
+    /// It has told that it goes on.
+    Listing,
 }
 
 #[derive(Default)]
@@ -196,10 +198,11 @@ struct State {
     /// Whether what is found is to be replaced, and with what.
     replacing: bool,
     replacement: String,
-    worker: Option<Worker>,
+    /// Starts with the first search.
+    work: Option<Running<Order>>,
     /// Numbers the searches. What an earlier one still finds is not listed.
     generation: u64,
-    running: Option<Running>,
+    progress: Progress,
     /// The folders of the projects that were searched. Without them, the search
     /// has to be done again as soon as the user sees the list.
     searched: Option<Vec<PathBuf>>,
@@ -209,8 +212,8 @@ struct State {
     /// What is wrong with what the user typed.
     problem: Option<String>,
     matches: usize,
-    /// The files with matches, without the lines, for a replacement.
-    files: Vec<FileHits>,
+    /// The texts of the open documents that the work has.
+    texts: HashMap<PathBuf, SeenText>,
     versions: SessionVersions,
     /// The rows that stay unchecked in the list of the search that runs.
     unchecked: BTreeSet<String>,
@@ -223,16 +226,20 @@ struct State {
 impl State {
     /// Stops the search that runs. The lines that it found stay.
     fn stop(&mut self) {
-        if let Some(running) = self.running.take() {
-            running.cancelled.store(true, Relaxed);
+        if std::mem::take(&mut self.progress) != Progress::Ended {
+            self.order(Order::Stop);
         }
+    }
+
+    /// Tells the work what to do. It says so if it cannot.
+    fn order(&self, order: Order) {
+        let _ = self.work.as_ref().is_some_and(|work| work.send(order));
     }
 
     /// Forgets what was found.
     fn clear(&mut self) {
         self.outcome = Outcome::Nothing;
         self.matches = 0;
-        self.files.clear();
     }
 
     fn can_undo(&self) -> Result<(), String> {
@@ -355,48 +362,6 @@ impl State {
     }
 }
 
-/// Searches one after the other. Only the latest waits behind the one that runs.
-struct Worker {
-    pending: Arc<Mutex<Option<(u64, Job)>>>,
-    wake: mpsc::SyncSender<()>,
-}
-
-impl Worker {
-    fn new(inbox: retrowork_platform::Inbox) -> std::io::Result<Self> {
-        let pending = Arc::new(Mutex::new(None::<(u64, Job)>));
-        let jobs = pending.clone();
-        let (wake, receive) = mpsc::sync_channel(1);
-        std::thread::Builder::new()
-            .name("project-search".into())
-            .spawn(move || {
-                while receive.recv().is_ok() {
-                    while receive.recv_timeout(PAUSE).is_ok() {}
-                    let next = jobs.lock().expect("project search job slot").take();
-                    let Some((generation, job)) = next else {
-                        continue;
-                    };
-                    let cancelled = job.cancelled.clone();
-                    job.run(|update| {
-                        let deliver = Box::new(move |cx: &mut CommandContext<'_>| {
-                            if let Some(search) = cx.services.get::<Search>() {
-                                search.deliver(generation, update, cx.shell);
-                            }
-                        });
-                        if inbox.post_blocking(deliver).is_err() {
-                            cancelled.store(true, Relaxed);
-                        }
-                    });
-                }
-            })?;
-        Ok(Self { pending, wake })
-    }
-
-    fn submit(&self, generation: u64, job: Job) {
-        *self.pending.lock().expect("project search job slot") = Some((generation, job));
-        let _ = self.wake.try_send(());
-    }
-}
-
 /// What to type to search only `folder`, which is a path in the project. A
 /// character with a meaning of its own there stands for any other.
 fn files_below(folder: &Path) -> String {
@@ -444,8 +409,8 @@ impl Search {
     /// Which files to search for the folder that is highlighted in a project tree.
     fn folder(&self) -> Result<String, String> {
         let workspace = &self.0.workspace;
-        let folder = (workspace.highlighted_path())
-            .filter(|path| path.is_dir())
+        let (folder, _) = (workspace.highlighted_place())
+            .filter(|(_, is_folder)| *is_folder)
             .ok_or("highlight a folder of a project first")?;
         let project = workspace.project().ok_or("no project is open")?;
         let inside = (folder.strip_prefix(&project.root))
@@ -521,24 +486,23 @@ impl Search {
             state.problem = Some("The new text is too long".to_owned());
             return;
         }
-        if state.worker.is_none() {
-            match Worker::new(cx.services.inbox()) {
-                Ok(worker) => state.worker = Some(worker),
-                Err(error) => {
-                    state.problem = Some(format!("Cannot start the search: {error}"));
-                    return;
-                }
-            }
-        }
         state.versions = if state.replacing {
             versions(cx.shell)
         } else {
             SessionVersions::new()
         };
-        let cancelled = Arc::new(AtomicBool::new(false));
-        state.running = Some(Running {
-            cancelled: cancelled.clone(),
-            is_silent: true,
+        if state.work.is_none() {
+            state.texts.clear();
+            state.work = Some(self.start_work());
+        }
+        let texts = SeenText::of_open_documents(cx.shell);
+        let known = std::mem::replace(&mut state.texts, texts);
+        let open = state.texts.iter().map(|(path, seen)| {
+            let is_known = (known.get(path)).is_some_and(|known| {
+                (known.document, known.revision) == (seen.document, seen.revision)
+            });
+            let text = (!is_known).then(|| EditorText(seen.text.clone()));
+            (RawPath::from(path.as_path()), text)
         });
         let projects = projects.into_iter().map(|project| ProjectScan {
             libraries: self.0.workspace.library_roots(&project.root),
@@ -547,55 +511,78 @@ impl Search {
         let job = Job {
             options: state.options.clone(),
             projects: projects.collect(),
-            open: SeenText::of_open_documents(cx.shell),
-            cancelled,
+            open: open.collect(),
             replacement: state.replacing.then(|| state.replacement.clone()),
         };
-        let generation = state.generation;
-        if let Some(worker) = &state.worker {
-            worker.submit(generation, job);
-        }
+        state.progress = Progress::Silent;
+        state.order(Order::Search(state.generation, Box::new(job)));
+    }
+
+    /// Starts the work, which reports to the search.
+    fn start_work(&self) -> Running<Order> {
+        self.0.host.start(SearchTexts, |told, cx| {
+            let Some(search) = cx.services.get::<Self>() else {
+                return;
+            };
+            match told {
+                Told::Event((number, update)) => search.deliver(number, update, cx),
+                Told::Ended(ended) => search.ended(ended),
+            }
+        })
+    }
+
+    /// The work has ended. The next search starts another one.
+    fn ended(&self, ended: Result<(), String>) {
+        let mut state = self.0.state.borrow_mut();
+        state.work = None;
+        state.progress = Progress::Ended;
+        // An edit that is under way goes on.
+        state.pending.take_if(|pending| !pending.is_planned);
+        state.problem = ended.err();
     }
 
     /// Lists what the search with the number `generation` found.
-    fn deliver(&self, generation: u64, update: Update, shell: &mut Shell) {
+    fn deliver(&self, generation: u64, update: Update, cx: &mut CommandContext<'_>) {
+        if let Update::Given(files) = update {
+            return self.given(files, cx);
+        }
         let mut state = self.0.state.borrow_mut();
-        if state.generation != generation {
+        if state.generation != generation || state.progress == Progress::Ended {
             return;
         }
-        let Some(running) = &mut state.running else {
-            return;
-        };
-        let is_first = std::mem::take(&mut running.is_silent);
         let (files, end) = match update {
+            Update::Given(_) => return,
             Update::Error(error) => {
                 // The lines of the last pattern that made sense stay.
-                state.running = None;
+                state.progress = Progress::Ended;
                 state.problem = Some(error);
                 return;
             }
             Update::Files(files) => (files, None),
             Update::Done(limit, skipped) => (Vec::new(), Some(Outcome::Found(limit, skipped))),
         };
+        let shell = &mut *cx.shell;
+        let is_first =
+            std::mem::replace(&mut state.progress, Progress::Listing) == Progress::Silent;
         if is_first {
             state.clear();
             state.outcome = Outcome::Searching;
         }
         let mut found = Vec::with_capacity(files.len());
-        for mut hits in files {
+        for hits in files {
             state.matches += hits.matches;
             found.push(FoundFile {
                 name: name(&hits.path, &hits.root),
                 group: state.names.get(&hits.root).cloned().unwrap_or_default(),
-                kind: hits.kind,
-                lines: std::mem::take(&mut hits.lines),
-                seen: hits.seen.take(),
+                kind: match hits.is_generated {
+                    true => RowKind::GeneratedSource,
+                    false => RowKind::File,
+                },
+                lines: hits.lines,
+                seen: state.texts.get(&*hits.path).cloned(),
                 workspace: None,
-                path: hits.path.clone(),
+                path: hits.path.into(),
             });
-            if hits.replaced.is_some() {
-                state.files.push(hits);
-            }
         }
         if !is_first {
             self.0.list.add(found, shell);
@@ -608,33 +595,58 @@ impl Search {
             }
         }
         if let Some(outcome) = end {
-            state.running = None;
+            state.progress = Progress::Ended;
             state.outcome = outcome;
         }
     }
 
     fn can_replace(&self, state: &State) -> bool {
         state.replacing
-            && state.running.is_none()
+            && state.progress == Progress::Ended
             && state.pending.is_none()
             && state.problem.is_none()
             && matches!(state.outcome, Outcome::Found(..))
             && self.0.list.has_checked()
     }
 
-    /// Replaces what was found in the lines that are checked.
-    fn replace(&self, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
-        let (edit, pending) = {
-            let state = self.0.state.borrow();
-            if !self.can_replace(&state) {
-                return Ok(());
+    /// Replaces what was found in the lines that are checked, once their texts are here.
+    fn replace(&self) {
+        let mut state = self.0.state.borrow_mut();
+        if !self.can_replace(&state) {
+            return;
+        }
+        let mut without = BTreeMap::<RawPath, Vec<usize>>::new();
+        for (path, row) in self.0.list.unchecked_lines() {
+            without.entry(path.into()).or_default().push(row);
+        }
+        state.pending = Some(Pending {
+            forward: true,
+            ..Pending::default()
+        });
+        state.order(Order::Give(without));
+    }
+
+    /// Makes the edit of a replacement in `files`.
+    fn given(&self, files: Vec<Replaced>, cx: &mut CommandContext<'_>) {
+        let planned = {
+            let mut state = self.0.state.borrow_mut();
+            if state
+                .pending
+                .take_if(|pending| !pending.is_planned)
+                .is_none()
+            {
+                return;
             }
-            let unchecked = self.0.list.unchecked_lines();
-            plan(&state.files, &unchecked, &state.versions, cx.shell)
-                .map_err(|error| CommandError::failed(error.to_string()))?
+            let planned = plan(files, &state.texts, &state.versions, cx.shell);
+            if planned.is_err() {
+                state.searched = None;
+            }
+            planned
         };
-        self.carry_out(edit, pending, cx);
-        Ok(())
+        match planned {
+            Ok((edit, pending)) => self.carry_out(edit, pending, cx),
+            Err(error) => cx.shell.report_failure(error.to_string()),
+        }
     }
 
     /// Takes the last replacement back.
@@ -645,7 +657,11 @@ impl Search {
             state.last.take()
         };
         if let Some(last) = last {
-            self.carry_out(last, Pending::default(), cx);
+            let pending = Pending {
+                is_planned: true,
+                ..Pending::default()
+            };
+            self.carry_out(last, pending, cx);
         }
         Ok(())
     }
@@ -724,7 +740,6 @@ impl Search {
                     message.push_str(&format!(", {left_out} left out"));
                 }
                 self.0.list.replace(|path| files.contains(path), shell);
-                state.files.clear();
                 state.outcome = Outcome::Replaced(message.clone());
                 state.last = Some(edit);
                 message
@@ -819,14 +834,6 @@ fn versions(shell: &Shell) -> SessionVersions {
         .collect()
 }
 
-impl ModuleResource for Search {
-    fn shutdown(&self) {
-        let mut state = self.0.state.borrow_mut();
-        state.stop();
-        state.worker.take();
-    }
-}
-
 impl DocumentObserver for Search {
     /// Searches again when the user sees a list that is for other projects than
     /// those that are open, or not what is in the files.
@@ -856,8 +863,7 @@ impl ViewProvider for Search {
             enabled,
         };
         let mut actions = Vec::new();
-        let is_silent = state.running.as_ref().map(|running| running.is_silent);
-        if is_silent == Some(false) {
+        if state.progress == Progress::Listing {
             actions.push(action(ACTION_STOP, "Stop", true));
         }
         let is_replaced = matches!(state.outcome, Outcome::Replaced(_));
@@ -885,12 +891,12 @@ impl ViewProvider for Search {
                     summary
                 }),
                 problem: state.problem.clone(),
-                busy: is_silent == Some(true),
+                busy: state.progress == Progress::Silent,
             }),
             roots,
             selected: self.0.list.selected(),
             follows: Some(Followed::Nothing),
-            busy: is_silent.is_some(),
+            busy: state.progress != Progress::Ended,
             empty_hint,
             ..TreeModel::default()
         })
@@ -904,7 +910,10 @@ impl ViewProvider for Search {
                 Ok(())
             }
             ViewEvent::InputAction { action, .. } => match action.as_str() {
-                ACTION_REPLACE => self.replace(cx),
+                ACTION_REPLACE => {
+                    self.replace();
+                    Ok(())
+                }
                 ACTION_UNDO => self.undo(cx),
                 _ => {
                     let mut state = self.0.state.borrow_mut();

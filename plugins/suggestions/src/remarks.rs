@@ -20,9 +20,10 @@ use retrowork_assistant::{Answer, Assistant, Heard, Listener, Topic};
 use retrowork_comments::{Comments, VIEW_COMMENTS};
 use retrowork_editor::open_source;
 use retrowork_platform::{
-    CommandContext, DocumentId, DocumentObserver, Inbox, Severity, Shell, TextPoint, ViewId,
+    Alarm, CommandContext, DocumentId, DocumentObserver, Severity, Shell, TextPoint, ViewId,
     document_file::moved_path,
     document_session::DocumentSession,
+    host::Host,
     settings::{Setting, Settings},
 };
 use retrowork_projects::ProjectWorkspace;
@@ -30,7 +31,6 @@ use ropey::{LineType, Rope};
 
 use crate::{
     SETTING_CRITICAL, VIEW_SUGGESTIONS,
-    alarm::Alarm,
     code::lines_around,
     edited,
     functions::{Function, Key, functions},
@@ -187,7 +187,8 @@ pub(crate) struct Remarks {
     settings: Rc<Settings>,
     /// Whether critical remarks become comments, also while the pane is hidden.
     critical: Setting<bool>,
-    inbox: Inbox,
+    /// Where the files of the projects are.
+    host: Host,
     alarm: Alarm,
     state: RefCell<State>,
 }
@@ -431,7 +432,7 @@ fn unchecked(claim: Remark) -> Remark {
 }
 
 impl Remarks {
-    pub(crate) fn new(services: Services, critical: Setting<bool>, inbox: Inbox) -> Self {
+    pub(crate) fn new(services: Services, critical: Setting<bool>, host: Host) -> Self {
         let Services {
             assistant,
             comments,
@@ -444,8 +445,8 @@ impl Remarks {
             workspace,
             settings,
             critical,
-            alarm: Alarm::new(inbox.clone()),
-            inbox,
+            alarm: crate::alarm(&host),
+            host,
             state: RefCell::default(),
         }
     }
@@ -745,7 +746,7 @@ impl Remarks {
     ) -> Result<(), String> {
         state.serial += 1;
         let number = state.serial;
-        let mut listener = self.assistant.listen(topic, self.inbox.clone())?;
+        let mut listener = self.assistant.listen(topic, &self.host)?;
         listener.ask(question, move |heard, cx| {
             if let Heard::Answer(answer) = heard
                 && let Some(remarks) = cx.services.get::<Remarks>()

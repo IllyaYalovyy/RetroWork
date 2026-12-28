@@ -59,6 +59,13 @@ pub trait Work: Message {
 
     /// The answer when the work could not give one.
     fn lost(lost: Lost) -> Self::Answer;
+
+    /// What the user has to know of something that nobody heard, because the window let
+    /// go of the work before. That is mostly nothing. It matters if something is lost
+    /// that the user did, such as a last change that cannot be written.
+    fn unheard(_told: Told<&Self::Event, &Self::Answer>) -> Option<String> {
+        None
+    }
 }
 
 /// Work that only gives an answer.
@@ -211,7 +218,8 @@ impl<E> Clone for Teller<E> {
 
 impl<E> Teller<E> {
     /// Hands an event to the window, and waits while it is behind with those
-    /// before. Returns false when nobody listens any more.
+    /// before. Returns false when nobody listens any more. Then only what the user
+    /// [has to know](Work::unheard) still gets there.
     pub fn tell(&self, event: E) -> bool {
         self.0(event)
     }
@@ -448,11 +456,15 @@ fn run<W: Work>(
     let teller = {
         let over = over.clone();
         Teller(Arc::new(move |event| {
-            !over.is_cancelled()
-                && tell(event).unwrap_or_else(|lost| {
-                    over.fail(lost);
-                    false
-                })
+            let is_over = over.is_cancelled();
+            if is_over && W::unheard(Told::Event(&event)).is_none() {
+                return false;
+            }
+            let is_told = tell(event).unwrap_or_else(|lost| {
+                over.fail(lost);
+                false
+            });
+            is_told && !is_over
         }))
     };
     let link = Link {

@@ -845,6 +845,36 @@ mod tests {
     }
 
     #[test]
+    fn a_commit_that_fails_while_the_window_closes_is_told() {
+        use std::fs;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        init(&root);
+        git(&root, &["config", "user.name", "Fixture"]);
+        git(&root, &["config", "user.email", "fixture@example.invalid"]);
+        git(&root, &["config", "core.hooksPath", ".git/hooks"]);
+        let [started, goes_on] = ["started", "goes-on"].map(|name| root.join(".git").join(name));
+        let hook = "touch .git/started; until test -e .git/goes-on; do sleep .02; done; exit 1";
+        git(&root, &["config", "hook.guard.event", "pre-commit"]);
+        git(&root, &["config", "hook.guard.command", hook]);
+        fs::write(root.join("note.txt"), "text\n").unwrap();
+        git(&root, &["add", "."]);
+
+        let mut platform = platform();
+        select_file(&mut platform, &root, Path::new("note.txt"));
+        changes_rows(&platform);
+        let message = ViewEvent::InputSubmitted("First".into());
+        send(&mut platform, message).unwrap();
+        await_git(&mut platform, |_| started.exists());
+        let shutdown = platform.begin_shutdown().unwrap();
+        fs::write(goes_on, "").unwrap();
+        let told = shutdown.shutdown(Duration::from_secs(5));
+        let problem = "The commit was not made: Git ended with Exited(1)";
+        assert_eq!(told, Err(problem.into()));
+    }
+
+    #[test]
     fn configured_index_hook_runs_once_after_publication_and_streams_diagnostics() {
         use std::fs;
 

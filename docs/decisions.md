@@ -37,7 +37,7 @@ dependencies is enough to leave out the packages that cannot run a change.
 - **Cargo tells through its runner setting how it starts a test program.** Its
   messages name the programs, but not their folder and environment, such as the
   variables of build scripts and the paths of shared libraries.
-- **The `ignore` crate finds the sources**, as in other modules, so that files that
+- **`Walk` finds the sources**, as in other modules, so that files that
   Git ignores are left out.
 
 ## Terminal in the window
@@ -420,9 +420,25 @@ The first Search plugin finds files only. Use the high-level
 [Nucleo](https://github.com/helix-editor/nucleo) crate for fuzzy matching and its
 background workers. It is used by Helix and provides Unicode-aware matching.
 It is an in-memory candidate matcher, not a persistent full-text index.
-Use [ignore](https://docs.rs/ignore/latest/ignore/) for file traversal and ignore
+Use [ignore](https://docs.rs/ignore/latest/ignore/) for ignore
 rules. Keep project ownership and relative paths attached to candidates.
 Do not implement a matcher, ignore parser or indexing engine locally.
+
+### Going through folders
+
+**Decision, 2026-12-28.** `retrowork_host::files::walk` goes through folders. `ignore`
+0.4.34 still reads and matches the rules, and nothing else.
+
+The walker of `ignore` calls `std::fs` itself, like `walkdir` that it is built on, and
+neither can be given other files. RetroWork reaches files only through `FileSystem`, so
+that they can be in memory in a test.
+
+Ours has less than 300 lines, as it needs only what the modules use: folders in the order
+of their names, no links, a depth, a test for each entry, and the rules of `.ignore`,
+`.gitignore` and the exclude file of a repository, also of a linked worktree. Rules count
+across the borders of repositories. The settings of Git for the user do not count, so the
+same files are left out on every computer. Six modules had set up the other walker for
+this, each in its own words.
 
 For later persistent text indexing, the leading Rust candidate is
 [Tantivy](https://github.com/quickwit-oss/tantivy): an embedded, MIT-licensed
@@ -460,7 +476,7 @@ disposable experiment that checked the libraries below against real trees; the
 experiment is gone. The lockfile resolves Nucleo 0.5.0, ignore 0.4.34, notify
 8.2.2.
 
-**Decision.** Use Nucleo for fuzzy matching, `ignore` for traversal and ignore
+**Decision.** Use Nucleo for fuzzy matching, `ignore` for ignore
 rules, and `notify` for changes. They cover matching,
 ignore parsing and platform notifications without a custom search engine. This
 is not performance approval and does not select Tantivy for content search.
@@ -530,9 +546,10 @@ Use ripgrep's `grep-searcher` 0.1.18, `grep-regex` 0.1.15 and
 matcher operates on a single loaded document. The ripgrep libraries
 provide buffered binary detection, line numbering and match offsets
 for scanning project files while also accepting editor snapshots.
-Reuse the File Finder's `ignore` 0.4.34 configuration and its parallel
-walker for project traversal and use its override matcher for the user
-globs. Scan on demand and defer an index until measurements justify
+Go through a project like the File Finder does, and use the override
+matcher of `ignore` 0.4.34 for the user globs. One thread finds the files
+and four search them, because that is what takes the time. Scan on demand
+and defer an index until measurements justify
 its storage and update costs. No new external tool is required.
 
 The search is a pane and not a document. As a document it was hidden behind each
@@ -1456,9 +1473,9 @@ allows previews of unsaved buffers and new files. Use the existing
 `lsp-types` workspace and resource operations in the adapter. The
 platform's preview and transaction carry plain text, paths and revisions.
 
-Reuse the `ignore` crate already used by Find File to bound traversal and
-honor workspace ignore rules. It works in projects without Git and avoids
-adding a separate directory walker or invoking a subprocess. Use the
+Go through the workspace like Find File does, with a limit and without what
+ignore rules leave out. That works in projects without Git and
+without invoking a subprocess. Use the
 existing SHA-256 implementation for content comparison. Use the shared
 `DocumentFile` staging path and `tempfile::NamedTempFile::persist_noclobber`
 for complete new-file publication, so an occupied destination stays

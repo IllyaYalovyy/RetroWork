@@ -1,11 +1,10 @@
 //! The files of the open projects, kept current from filesystem changes.
 //!
 //! A [`Catalog`] lists the files of each project in a sorted set and feeds them
-//! to a Nucleo matcher. Directory traversal uses the `ignore` crate, so ignore
-//! files apply as they do for other tools. Changes reach the catalog as a set
-//! of changed paths: only those paths are read again, and a whole project is
-//! read again only when an ignore file that applies to it changes, wherever
-//! that file lies, or events were lost.
+//! to a Nucleo matcher. Ignore files apply as they do for other tools. Changes
+//! reach the catalog as a set of changed paths: only those paths are read again,
+//! and a whole project is read again only when an ignore file that applies to it
+//! changes, wherever that file lies, or events were lost.
 //!
 //! Everything here is bounded. A walk visits at most [`Limits::entries`]
 //! entries, the catalog holds at most that many files and
@@ -13,18 +12,22 @@
 //! most one directory per allowed entry. Reaching a bound marks the project
 //! truncated instead of failing.
 
-use ignore::{
-    WalkBuilder,
-    gitignore::{Gitignore, GitignoreBuilder},
-};
-use notify::{RecommendedWatcher, RecursiveMode, Watcher as _};
+use notify::RecursiveMode;
 use nucleo::{Injector, Nucleo};
+use retrowork_host::{
+    RawPath,
+    files::{
+        Files, Watcher,
+        walk::{self, EXCLUDE_FILE, RULE_FILES, Walk},
+    },
+    place::Place,
+    work::{Lost, Question},
+};
 use retrowork_projects::OpenProject;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
-    fs::File,
-    io::{BufRead as _, BufReader, Read as _},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
 };
@@ -38,7 +41,7 @@ const MAX_DEPTH: usize = 64;
 const MAX_ERRORS: usize = 8;
 
 /// Bounds on discovered entries and retained path text across all projects.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub(crate) struct Limits {
     pub entries: usize,
     pub path_bytes: usize,
@@ -54,26 +57,38 @@ impl Default for Limits {
 }
 
 /// A file with the project that owns it, so equal names in two projects stay apart.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Candidate {
     pub project: Arc<str>,
     pub root: Arc<Path>,
-    pub relative: PathBuf,
+    pub relative: RawPath,
     pub generated: bool,
+}
+
+/// Finds the canonical path of a listed file that is to be opened.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct FindListed(pub Candidate);
+
+impl Question for FindListed {
+    const NAME: &'static str = "find a listed file";
+    type Answer = Result<RawPath, String>;
+
+    fn answer(self, place: &Place) -> Self::Answer {
+        self.0.canonical_path(place.files()).map(RawPath::from)
+    }
+
+    fn lost(lost: Lost) -> Self::Answer {
+        Err(lost.into())
+    }
 }
 
 impl Candidate {
     /// Checks the file on disk and returns its canonical path. Fails when the
     /// file is gone or a symbolic link now leads out of its project.
-    ///
-    /// This reads the filesystem; call it off the UI thread.
-    pub fn canonical_path(&self) -> Result<PathBuf, String> {
-        let canonical = self
-            .root
-            .join(&self.relative)
-            .canonicalize()
+    fn canonical_path(&self, files: &Files) -> Result<PathBuf, String> {
+        let canonical = (files.canonicalize(&self.root.join(&self.relative)))
             .map_err(|error| format!("{}: {error}", self.relative.display()))?;
-        if canonical.starts_with(&self.root) && canonical.is_file() {
+        if canonical.starts_with(&self.root) && files.is_file(&canonical) {
             Ok(canonical)
         } else {
             Err(format!(
@@ -94,11 +109,6 @@ struct Found {
     cancelled: bool,
     errors: Vec<String>,
 }
-
-/// Files that hold ignore rules for the directory they are in and everything below it.
-const RULE_FILES: [&str; 2] = [".gitignore", ".ignore"];
-/// The git exclude file, inside a git directory's `info` directory.
-const EXCLUDE_FILE: &str = "exclude";
 
 fn named_one_of(path: &Path, names: &[&str]) -> bool {
     path.file_name()
@@ -123,56 +133,26 @@ pub(crate) fn excluded(name: &OsStr) -> bool {
     matches!(name.to_str(), Some(".git" | ".retrowork" | "target"))
 }
 
-/// A walk over `root` that never leaves it or follows links. Global git
-/// configuration is not read, so the same files are hidden on every machine.
-fn walker(start: &Path, max_depth: usize, excluded_roots: Vec<PathBuf>) -> ignore::Walk {
-    walk_builder(start)
-        .max_depth(Some(max_depth))
-        .filter_entry(move |entry| {
-            !excluded(entry.file_name()) && !excluded_roots.iter().any(|root| root == entry.path())
-        })
-        .build()
-}
-
-/// The shared ignore and symlink policy for project walks.
-pub(crate) fn walk_builder(root: &Path) -> WalkBuilder {
-    let mut walker = WalkBuilder::new(root);
-    walker
-        .hidden(false)
-        .require_git(false)
-        .git_global(false)
-        .follow_links(false);
-    walker
-}
-
 /// Reads every file below `root` that ignore rules allow. `on_directory` is
 /// told about each directory before its contents are listed, so a watch it
 /// installs cannot miss a file created during the walk.
 fn walk(
+    files: &Files,
     root: &Path,
     dependencies: &[PathBuf],
     limit: usize,
     cancelled: &dyn Fn() -> bool,
     on_directory: &mut dyn FnMut(&Path),
 ) -> Found {
-    collect(
-        walker(
-            root,
-            MAX_DEPTH,
-            dependencies.iter().map(|dir| root.join(dir)).collect(),
-        ),
-        root,
-        0,
-        limit,
-        cancelled,
-        on_directory,
-    )
+    let walk = walker(files, root, MAX_DEPTH, root, dependencies);
+    collect(walk, root, 0, limit, cancelled, on_directory)
 }
 
 /// Reads `target`, a file or directory below `root`, as [`walk`] would. Only
 /// `target` and what it contains are visited: whether ignore rules hide it or
 /// a directory above it is decided from the rule files alone.
 fn walk_path(
+    files: &Files,
     root: &Path,
     target: &Path,
     dependencies: &[PathBuf],
@@ -180,7 +160,7 @@ fn walk_path(
     cancelled: &dyn Fn() -> bool,
     on_directory: &mut dyn FnMut(&Path),
 ) -> Found {
-    let Ok(metadata) = target.symlink_metadata() else {
+    let Ok(metadata) = files.symlink_metadata(target) else {
         return Found::default();
     };
     let relative = target.strip_prefix(root).unwrap_or(target);
@@ -194,26 +174,33 @@ fn walk_path(
             ..Found::default()
         };
     }
-    if !(metadata.is_file() || metadata.is_dir()) || hidden(root, target, metadata.is_dir()) {
+    if !(metadata.is_file() || metadata.is_dir())
+        || walk::is_left_out(files, root, target, metadata.is_dir())
+    {
         return Found::default();
     }
-    collect(
-        walker(
-            target,
-            MAX_DEPTH - depth,
-            dependencies.iter().map(|dir| root.join(dir)).collect(),
-        ),
-        root,
-        depth,
-        limit,
-        cancelled,
-        on_directory,
-    )
+    let walk = walker(files, target, MAX_DEPTH - depth, root, dependencies);
+    collect(walk, root, depth, limit, cancelled, on_directory)
 }
 
-/// Reads what `walker` yields. `depth` is how far the walker's start lies below `root`.
+/// A walk that never leaves `start` or follows links. It leaves out the
+/// directories of `dependencies`, which are relative to `root`.
+fn walker<'a>(
+    files: &'a Files,
+    start: &Path,
+    max_depth: usize,
+    root: &Path,
+    dependencies: &[PathBuf],
+) -> Walk<'a> {
+    let left_out: Vec<_> = dependencies.iter().map(|dir| root.join(dir)).collect();
+    Walk::new(files, start)
+        .max_depth(max_depth)
+        .only(move |found| !excluded(found.name()) && !left_out.contains(&found.path))
+}
+
+/// Reads what `walk` finds. `depth` is how far its start lies below `root`.
 fn collect(
-    walker: ignore::Walk,
+    walk: Walk<'_>,
     root: &Path,
     depth: usize,
     limit: usize,
@@ -221,7 +208,7 @@ fn collect(
     on_directory: &mut dyn FnMut(&Path),
 ) -> Found {
     let mut found = Found::default();
-    for (visited, entry) in walker.enumerate() {
+    for (visited, entry) in walk.enumerate() {
         if cancelled() {
             found.cancelled = true;
             break;
@@ -239,118 +226,20 @@ fn collect(
                 continue;
             }
         };
-        let Some(kind) = entry.file_type() else {
-            continue;
-        };
-        if kind.is_dir() {
-            if entry.depth() + depth == MAX_DEPTH {
+        if entry.is_folder() {
+            if entry.depth + depth == MAX_DEPTH {
                 found.truncated = true;
             } else {
-                on_directory(entry.path());
-                found.directories.insert(entry.path().to_owned());
+                on_directory(&entry.path);
+                found.directories.insert(entry.path);
             }
-        } else if kind.is_file()
-            && let Ok(relative) = entry.path().strip_prefix(root)
+        } else if entry.is_file()
+            && let Ok(relative) = entry.path.strip_prefix(root)
         {
             found.files.insert(relative.to_owned());
         }
     }
     found
-}
-
-/// Longest first line of git metadata accepted, in bytes. Real ones are paths.
-const MAX_METADATA_LINE: u64 = 4096;
-
-/// The first line of `path` without its line ending. `None` when the file
-/// cannot be read, is empty, is not UTF-8 or starts with a longer line than
-/// [`MAX_METADATA_LINE`]; the rest of the file is never read.
-fn first_line(path: &Path) -> Option<String> {
-    let mut reader = BufReader::new(File::open(path).ok()?.take(MAX_METADATA_LINE));
-    let mut line = String::new();
-    if reader.read_line(&mut line).ok()? == 0
-        || (!line.ends_with('\n') && reader.get_ref().limit() == 0)
-    {
-        return None;
-    }
-    Some(line.trim_end_matches(['\r', '\n']).to_owned())
-}
-
-/// The git exclude file the walker reads for `directory`. A linked worktree
-/// has a `.git` file that names its own git directory, whose `commondir` file
-/// leads to the directory that holds the exclude file. `None` when the walker
-/// finds none.
-///
-/// The walker's own lookup is private, so this repeats it.
-fn git_exclude_file(directory: &Path) -> Option<PathBuf> {
-    let dot_git = directory.join(".git");
-    if !dot_git.metadata().ok().is_some_and(|data| data.is_file()) {
-        return Some(dot_git.join("info/exclude"));
-    }
-    let line = first_line(&dot_git)?;
-    let git_dir = PathBuf::from(line.strip_prefix("gitdir: ")?);
-    let common = first_line(&git_dir.join("commondir"))?;
-    let common = if common.starts_with('.') {
-        git_dir.join(common)
-    } else {
-        PathBuf::from(common)
-    };
-    Some(common.join("info/exclude"))
-}
-
-/// The ignore rules in one directory.
-struct DirRules {
-    directory: PathBuf,
-    ignore: Gitignore,
-    git: Gitignore,
-    exclude: Gitignore,
-}
-
-impl DirRules {
-    fn load(directory: &Path) -> Self {
-        let read = |file: Option<PathBuf>| {
-            let mut builder = GitignoreBuilder::new(directory);
-            // A missing rule file is the usual case, not an error.
-            if let Some(file) = file {
-                let _ = builder.add(file);
-            }
-            builder.build().unwrap_or_else(|_| Gitignore::empty())
-        };
-        Self {
-            directory: directory.to_owned(),
-            ignore: read(Some(directory.join(".ignore"))),
-            git: read(Some(directory.join(".gitignore"))),
-            exclude: read(git_exclude_file(directory)),
-        }
-    }
-}
-
-/// Whether ignore rules hide `target`, or a directory between `root` and it.
-/// Uses the walker's rule sources and precedence: `.ignore` files, then
-/// `.gitignore` files, then the git exclude file; the deepest directory with a
-/// matching rule decides, and a directory hidden by a rule hides all it holds.
-/// Like the walker, which is told not to require a repository, it applies the
-/// rules of every directory above, even across a repository's root.
-pub(crate) fn hidden(root: &Path, target: &Path, is_dir: bool) -> bool {
-    let rules: Vec<DirRules> = target.ancestors().skip(1).map(DirRules::load).collect();
-    target
-        .ancestors()
-        .take_while(|path| *path != root)
-        .any(|path| {
-            let above = rules
-                .iter()
-                .filter(|rules| path.starts_with(&rules.directory));
-            let decide = |kind: fn(&DirRules) -> &Gitignore| {
-                above
-                    .clone()
-                    .map(|rules| kind(rules).matched(path, is_dir || path != target))
-                    .find(|matched| !matched.is_none())
-                    .map(|matched| matched.is_ignore())
-            };
-            decide(|rules| &rules.ignore)
-                .or_else(|| decide(|rules| &rules.git))
-                .or_else(|| decide(|rules| &rules.exclude))
-                .unwrap_or(false)
-        })
 }
 
 /// How a changed path affects a project.
@@ -385,15 +274,13 @@ struct RuleSources {
 }
 
 impl RuleSources {
-    fn of(root: &Path) -> Self {
+    fn of(files: &Files, root: &Path) -> Self {
         let excludes = root
             .ancestors()
             .filter_map(|directory| {
-                git_exclude_file(directory)?
-                    .parent()?
-                    .canonicalize()
-                    .ok()
-                    .filter(|directory| directory.is_dir())
+                let file = walk::exclude_file(files, directory)?;
+                (files.canonicalize(file.parent()?).ok())
+                    .filter(|directory| files.is_dir(directory))
             })
             .collect();
         Self {
@@ -462,7 +349,7 @@ impl Tree {
         Candidate {
             project: self.name.clone(),
             root: self.root.clone(),
-            relative: relative.to_owned(),
+            relative: relative.into(),
             generated: self.project.is_generated(relative),
         }
     }
@@ -519,7 +406,7 @@ fn inject(injector: &Injector<Candidate>, include_generated: bool, tree: &Tree, 
 /// Projects can overlap, so a directory stays watched until its last owner
 /// lets go.
 struct Watches {
-    watcher: Option<RecommendedWatcher>,
+    watcher: Option<Box<dyn Watcher>>,
     owners: BTreeMap<PathBuf, usize>,
     notices: Vec<String>,
     roots: Roots,
@@ -586,6 +473,7 @@ impl Watches {
 
 /// Files of the open projects and the matcher that searches them.
 pub(crate) struct Catalog {
+    place: Files,
     limits: Limits,
     trees: Vec<Tree>,
     include_generated: bool,
@@ -603,12 +491,14 @@ pub(crate) struct Catalog {
 impl Catalog {
     /// An empty catalog. Without a `watcher`, changes are found only by rescanning.
     pub fn new(
+        place: Files,
         limits: Limits,
         matcher: Nucleo<Candidate>,
-        watcher: Option<RecommendedWatcher>,
+        watcher: Option<Box<dyn Watcher>>,
         roots: Roots,
     ) -> Self {
         Self {
+            place,
             limits,
             injector: matcher.injector(),
             matcher,
@@ -652,6 +542,11 @@ impl Catalog {
             .chain(self.watches.notices.iter().cloned())
             .chain(self.lost.then(|| LOST_NOTICE.to_owned()))
             .collect()
+    }
+
+    /// Whether all changes are noticed.
+    pub fn is_followed(&self) -> bool {
+        self.watches.watcher.is_some() && self.watches.notices.is_empty()
     }
 
     /// Records a problem with change tracking that lasts.
@@ -766,7 +661,7 @@ impl Catalog {
         let before = self.status();
         let (present, missing): (Vec<_>, Vec<_>) = paths
             .iter()
-            .partition(|path| path.symlink_metadata().is_ok());
+            .partition(|path| self.place.symlink_metadata(path).is_ok());
         for path in missing.into_iter().chain(present) {
             self.apply_change(path, cancelled);
         }
@@ -805,23 +700,20 @@ impl Catalog {
         already: (usize, usize),
         cancelled: &dyn Fn() -> bool,
     ) -> Option<Tree> {
-        let Some(root) = project
-            .root
-            .canonicalize()
-            .ok()
-            .filter(|root| root.is_dir())
-        else {
+        let root = self.place.canonicalize(&project.root).ok();
+        let Some(root) = root.filter(|root| self.place.is_dir(root)) else {
             let mut tree = Tree::new(project, Arc::from(project.root.as_path()));
             tree.errors
                 .push(format!("Project unavailable: {}", project.root.display()));
             return Some(tree);
         };
         self.watches.register(&root);
-        let sources = RuleSources::of(&root);
+        let sources = RuleSources::of(&self.place, &root);
         for directory in sources.directories() {
             self.watches.watch(directory);
         }
         let found = walk(
+            &self.place,
             &root,
             &project.dependencies,
             self.limits.entries,
@@ -848,7 +740,7 @@ impl Catalog {
     /// each new directory before it is listed.
     fn rescan_tree(&mut self, position: usize, cancelled: &dyn Fn() -> bool) -> bool {
         let root = self.trees[position].root.clone();
-        let sources = RuleSources::of(&root);
+        let sources = RuleSources::of(&self.place, &root);
         let moved = sources != self.trees[position].sources;
         if moved {
             for directory in sources.directories() {
@@ -858,6 +750,7 @@ impl Catalog {
         let mut watched = Vec::new();
         let tree = &self.trees[position];
         let found = walk(
+            &self.place,
             &root,
             &tree.project.dependencies,
             self.limits.entries,
@@ -914,6 +807,7 @@ impl Catalog {
         let mut full = false;
         let tree = &self.trees[position];
         let found = walk_path(
+            &self.place,
             &root,
             &target,
             &tree.project.dependencies,
@@ -989,7 +883,12 @@ impl Catalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use retrowork_host::files::Disk;
     use std::fs;
+
+    fn disk() -> Files {
+        Arc::new(Disk)
+    }
 
     fn write(root: &Path, name: &str) {
         let file = root.join(name);
@@ -1002,18 +901,18 @@ mod tests {
     }
 
     fn scan(root: &Path, limit: usize, cancelled: &dyn Fn() -> bool) -> Found {
-        walk(root, &[], limit, cancelled, &mut |_| {})
+        walk(&disk(), root, &[], limit, cancelled, &mut |_| {})
     }
 
     fn scan_path(root: &Path, target: &Path, limit: usize, cancelled: &dyn Fn() -> bool) -> Found {
-        walk_path(root, target, &[], limit, cancelled, &mut |_| {})
+        walk_path(&disk(), root, target, &[], limit, cancelled, &mut |_| {})
     }
 
     fn candidate(root: &Path, relative: &str) -> Candidate {
         Candidate {
             project: "alpha".into(),
             root: root.canonicalize().unwrap().into(),
-            relative: relative.into(),
+            relative: Path::new(relative).into(),
             generated: false,
         }
     }
@@ -1128,7 +1027,7 @@ mod tests {
         write(outside.path(), "secret.rs");
         let inside = candidate(root.path(), "src/a.rs");
         assert_eq!(
-            inside.canonical_path().unwrap(),
+            inside.canonical_path(&disk()).unwrap(),
             root.path().canonicalize().unwrap().join("src/a.rs")
         );
         std::os::unix::fs::symlink(
@@ -1138,14 +1037,18 @@ mod tests {
         .unwrap();
         assert!(
             candidate(root.path(), "link.rs")
-                .canonical_path()
+                .canonical_path(&disk())
                 .unwrap_err()
                 .contains("no longer a file")
         );
-        assert!(candidate(root.path(), "src").canonical_path().is_err());
+        assert!(
+            candidate(root.path(), "src")
+                .canonical_path(&disk())
+                .is_err()
+        );
         assert!(
             candidate(root.path(), "missing.rs")
-                .canonical_path()
+                .canonical_path(&disk())
                 .unwrap_err()
                 .contains("missing.rs")
         );
@@ -1158,7 +1061,7 @@ mod tests {
             Some(1),
             1,
         );
-        Catalog::new(limits, matcher, None, Roots::default())
+        Catalog::new(disk(), limits, matcher, None, Roots::default())
     }
 
     fn open(root: &Path, name: &str) -> OpenProject {
@@ -1347,55 +1250,23 @@ mod tests {
         assert_eq!(files(&catalog, 0), ["ex.rs"]);
     }
 
-    #[test]
-    fn the_git_exclude_file_is_found_as_the_walker_finds_it() {
-        let base = tempfile::tempdir().unwrap();
-        let plain = base.path().join("plain");
-        assert_eq!(
-            git_exclude_file(&plain),
-            Some(plain.join(".git/info/exclude"))
-        );
-        fs::create_dir_all(&plain).unwrap();
-        for dot_git in ["not a git file", "gitdir: /nowhere\n"] {
-            fs::write(plain.join(".git"), dot_git).unwrap();
-            assert_eq!(git_exclude_file(&plain), None);
-        }
-        let git_dir = base.path().join("g");
-        fs::create_dir_all(&git_dir).unwrap();
-        fs::write(
-            plain.join(".git"),
-            format!("gitdir: {}\n", git_dir.display()),
-        )
-        .unwrap();
-        fs::write(
-            git_dir.join("commondir"),
-            format!("{}\n", base.path().display()),
-        )
-        .unwrap();
-        assert_eq!(
-            git_exclude_file(&plain),
-            Some(base.path().join("info/exclude"))
-        );
-        assert!(RuleSources::of(&plain).excludes.is_empty());
-    }
-
     /// A catalog whose watcher reports the paths it sees on the returned channel.
     fn watching_catalog() -> (
         Catalog,
         std::sync::mpsc::Receiver<notify::Result<notify::Event>>,
     ) {
         let (sender, receiver) = std::sync::mpsc::channel();
-        let watcher = notify::recommended_watcher(sender).unwrap();
+        let tell = move |event| drop(sender.send(event));
+        let watcher = disk().watcher(Box::new(tell)).unwrap();
         let matcher = Nucleo::new(
             nucleo::Config::DEFAULT.match_paths(),
             Arc::new(|| {}),
             Some(1),
             1,
         );
-        (
-            Catalog::new(Limits::default(), matcher, Some(watcher), Roots::default()),
-            receiver,
-        )
+        let roots = Roots::default();
+        let catalog = Catalog::new(disk(), Limits::default(), matcher, Some(watcher), roots);
+        (catalog, receiver)
     }
 
     /// Everything the watcher reported for `path`, or a panic after a while.
@@ -1678,42 +1549,6 @@ mod tests {
         assert!(catalog.truncated(), "a staying project keeps its space");
     }
 
-    #[test]
-    fn only_the_first_line_of_git_metadata_is_read_and_it_must_be_short() {
-        let base = tempfile::tempdir().unwrap();
-        let file = base.path().join("metadata");
-        let tail = "x\n".repeat(2 << 20);
-        fs::write(&file, format!("gitdir: /somewhere\r\n{tail}")).unwrap();
-        assert_eq!(first_line(&file).as_deref(), Some("gitdir: /somewhere"));
-        fs::write(&file, "only line").unwrap();
-        assert_eq!(first_line(&file).as_deref(), Some("only line"));
-        fs::write(&file, "\n").unwrap();
-        assert_eq!(first_line(&file).as_deref(), Some(""));
-        fs::write(&file, "").unwrap();
-        assert_eq!(first_line(&file), None);
-        fs::write(&file, [0xff, b'\n']).unwrap();
-        assert_eq!(first_line(&file), None);
-        assert_eq!(first_line(&base.path().join("missing")), None);
-        let long = "a".repeat(MAX_METADATA_LINE as usize);
-        fs::write(&file, format!("{long}\n{tail}")).unwrap();
-        assert_eq!(first_line(&file), None);
-        fs::write(&file, &long).unwrap();
-        assert_eq!(first_line(&file), None);
-    }
-
-    #[test]
-    fn a_worktree_with_oversized_metadata_has_no_exclude_file() {
-        let base = tempfile::tempdir().unwrap();
-        let worktree = linked_worktree(base.path());
-        let tail = "x\n".repeat(2 << 20);
-        let git_file = fs::read_to_string(worktree.join(".git")).unwrap();
-        fs::write(worktree.join(".git"), format!("{git_file}{tail}")).unwrap();
-        assert!(git_exclude_file(&worktree).is_some());
-        let common = base.path().join("main/.git/worktrees/w/commondir");
-        fs::write(&common, format!("{}{tail}", "../..".repeat(1500))).unwrap();
-        assert_eq!(git_exclude_file(&worktree), None);
-    }
-
     /// `repo/crate` is the only open project; `repo/.gitignore` hides its `private.rs`.
     fn child_of_a_repository(rule_file: &str, rule: &str) -> (tempfile::TempDir, PathBuf) {
         let repo = tempfile::tempdir().unwrap();
@@ -1861,7 +1696,7 @@ mod tests {
             Some(1),
             1,
         );
-        let mut catalog = Catalog::new(Limits::default(), matcher, None, roots.clone());
+        let mut catalog = Catalog::new(disk(), Limits::default(), matcher, None, roots.clone());
         let held = || roots.lock().unwrap().clone();
 
         assert!(!catalog.set_projects(std::slice::from_ref(&project), false, &|| true));

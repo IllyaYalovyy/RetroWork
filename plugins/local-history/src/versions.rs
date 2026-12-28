@@ -14,12 +14,13 @@ use retrowork_platform::{
     ViewContent, ViewEvent, ViewProvider,
     changes::{Staged, Whitespace},
     document_session::DocumentSession,
+    host::Running,
     review::{BaseKind, FileChange, ReviewBase, ReviewEvent, ReviewFile, ReviewModel},
 };
 use ropey::Rope;
 
 use crate::{
-    COMMAND_NEWER, COMMAND_OLDER, COMMAND_RESTORE, DOCUMENT_HISTORY, store::Version, worker::Kept,
+    COMMAND_NEWER, COMMAND_OLDER, COMMAND_RESTORE, DOCUMENT_HISTORY, keep::Kept, store::Version,
 };
 
 /// The id of the only file.
@@ -29,6 +30,8 @@ const FILE: &str = "file";
 pub(crate) struct Versions {
     style: SourceStyle,
     state: RefCell<State>,
+    /// Reads the text that the file has now.
+    reading: RefCell<Option<Running>>,
 }
 
 #[derive(Default)]
@@ -40,8 +43,8 @@ struct State {
     kept: Option<Vec<Kept>>,
     /// The position in `kept` of the one that the file is compared with.
     chosen: usize,
-    /// The text on disk.
-    present: Option<Arc<str>>,
+    /// The text on disk, or what follows the name of the file to say why there is none.
+    present: Option<Result<Arc<str>, String>>,
     whitespace: Whitespace,
     model: Rc<ReviewModel>,
 }
@@ -51,6 +54,7 @@ impl Versions {
         let versions = Self {
             style,
             state: RefCell::default(),
+            reading: RefCell::default(),
         };
         versions.move_to(file);
         versions
@@ -62,24 +66,31 @@ impl Versions {
 
     /// The file has another path now.
     pub(crate) fn move_to(&self, file: PathBuf) {
+        self.reading.take();
         self.update(|state| state.file = file);
     }
 
-    /// Takes the versions of the file, the newest first, and the text it has on disk.
-    /// The chosen version stays. The first time it is the newest one that differs from
-    /// what the file has now.
+    /// Waits for the answer to the question about the text of the file. An earlier one
+    /// does not count any more.
+    pub(crate) fn wait_for(&self, reading: Running) {
+        self.reading.replace(Some(reading));
+    }
+
+    /// Takes the versions of the file, the newest first, and the text it has on disk or
+    /// why there is none. The chosen version stays. The first time it is the newest one
+    /// that differs from what the file has now.
     pub(crate) fn set(
         &self,
         name: String,
         kept: Vec<Kept>,
-        present: Option<Arc<str>>,
+        present: Result<Arc<str>, String>,
         shell: &Shell,
     ) {
         let open = self
             .session(shell)
             .map(|session| session.text().to_string());
         self.update(|state| {
-            let text = open.as_deref().or(present.as_deref());
+            let text = open.as_deref().or(present.as_deref().ok());
             let chosen = state.chosen().map(|chosen| chosen.id());
             state.chosen = match chosen {
                 Some(chosen) => kept.iter().position(|kept| kept.version.id() == chosen),
@@ -88,7 +99,7 @@ impl Versions {
             .unwrap_or_default();
             state.name = name;
             state.kept = Some(kept);
-            state.present = present;
+            state.present = Some(present);
         });
     }
 
@@ -177,19 +188,19 @@ impl State {
             base_kind: BaseKind::Version,
             whitespace: self.whitespace,
             style: style.clone(),
-            empty_hint: match &self.kept {
-                None => "Reading the versions…".into(),
-                Some(kept) if kept.is_empty() => {
+            empty_hint: match (&self.kept, &self.present) {
+                (Some(kept), _) if kept.is_empty() => {
                     format!(
                         "There is no earlier version of {} yet. Each save keeps one.",
                         self.name
                     )
                 }
-                Some(_) => format!("{} is no longer there", self.name),
+                (Some(_), Some(Err(problem))) => format!("{} {problem}", self.name),
+                _ => "Reading the versions…".into(),
             },
             ..ReviewModel::default()
         };
-        let (Some(chosen), Some(present)) = (self.chosen(), &self.present) else {
+        let (Some(chosen), Some(Ok(present))) = (self.chosen(), &self.present) else {
             return model;
         };
         model.bases = (self.kept.iter().flatten())

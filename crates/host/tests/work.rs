@@ -134,6 +134,33 @@ impl Work for Flood {
     fn lost(_: Lost) {}
 }
 
+/// Tells two things once nobody listens any more, and whether somebody did.
+#[derive(Serialize, Deserialize)]
+struct Late;
+
+impl Work for Late {
+    const NAME: &'static str = "late";
+    type Request = Never;
+    type Event = String;
+    type Answer = [bool; 2];
+
+    fn run(self, _: &Place, link: &Link<Never, String>) -> [bool; 2] {
+        let _ = link.requests().recv();
+        ["all is well", "the disk is full"].map(|text| link.tell(text.into()))
+    }
+
+    fn lost(_: Lost) -> [bool; 2] {
+        [true; 2]
+    }
+
+    fn unheard(told: Told<&String, &[bool; 2]>) -> Option<String> {
+        match told {
+            Told::Event(text) if text.contains("full") => Some(text.clone()),
+            _ => None,
+        }
+    }
+}
+
 /// Breaks in different ways.
 #[derive(Serialize, Deserialize)]
 enum Broken {
@@ -197,6 +224,7 @@ fn place() -> Place {
         .add::<Names>()
         .add::<Sums>()
         .add::<Flood>()
+        .add::<Late>()
         .add::<Broken>();
     works.share("shared").share("twice");
     Place::without_programs(files, works)
@@ -354,6 +382,17 @@ fn a_work_ends_with_its_handle_while_its_events_are_taken_at_once() {
         wait_until("nothing is told", || taken.load(Ordering::SeqCst) > 50);
         drop(flood);
         assert!(route.close(LIMIT));
+    });
+}
+
+#[test]
+fn what_the_user_has_to_know_is_told_when_nobody_listens_any_more() {
+    both_ways(|route| {
+        let (sink, told) = listen::<Late>();
+        drop(route.start(Late, sink).unwrap());
+        let heard = [(); 2].map(|()| told.recv_timeout(LIMIT).unwrap());
+        let known = Told::Event("the disk is full".to_owned());
+        assert_eq!(heard, [known, Told::Ended([false; 2])]);
     });
 }
 

@@ -18,18 +18,17 @@ use retrowork_host::{
     files::{Files, Moment},
     work::Cancellation,
 };
-use retrowork_platform::{DocumentId, TextPoint, document_file::identity};
-use ropey::Rope;
+use retrowork_platform::{
+    TextPoint,
+    document_file::identity,
+    unsaved::{Revision, UnsavedTexts},
+};
 use serde::{Deserialize, Serialize};
 
 /// The most modules that are listed for one crate.
 const MAX_MODULES: usize = 10_000;
 /// A longer source is not read.
 const MAX_SOURCE_BYTES: u64 = 8 * 1024 * 1024;
-
-/// The text of each source that an editor has not saved yet, and its revision.
-pub(super) type UnsavedTexts = HashMap<PathBuf, (Revision, Rope)>;
-pub(super) type Revision = (DocumentId, u64);
 
 /// A module as its crate declares it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -498,6 +497,7 @@ mod tests {
     use std::fs;
 
     use retrowork_platform::here;
+    use ropey::Rope;
 
     use super::*;
 

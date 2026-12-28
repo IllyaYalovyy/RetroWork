@@ -14,9 +14,8 @@ use std::{
     time::Duration,
 };
 
-use ignore::{DirEntry, WalkBuilder};
 use retrowork_host::{
-    files::{Files, TemporaryFolder},
+    files::{Files, TemporaryFolder, walk::Walk},
     place::Place,
     task::{self, OutputLine, ProcessSpec, Stream},
     work::Cancellation,
@@ -447,14 +446,11 @@ impl<'a> Covering<'a> {
             return BTreeMap::new();
         };
         // Folders that tools build into have this file.
-        let built = {
-            let files = Files::clone(files);
-            move |entry: &DirEntry| files.exists(&entry.path().join("CACHEDIR.TAG"))
-        };
-        let found = (WalkBuilder::new(folder))
-            .filter_entry(move |entry| !built(entry))
-            .build();
-        (found.flatten().map(DirEntry::into_path))
+        let is_built = |path: &Path| files.exists(&path.join("CACHEDIR.TAG"));
+        let walk = Walk::new(files, folder)
+            .without_dots()
+            .only(|found| !(found.is_folder() && is_built(&found.path)));
+        (walk.flatten().map(|found| found.path))
             .filter(|path| path.extension().is_some_and(|extension| extension == "rs"))
             // Another package can be in a folder below.
             .filter(|path| self.project.unit_of(path) == unit)

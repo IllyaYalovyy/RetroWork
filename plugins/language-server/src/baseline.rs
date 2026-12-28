@@ -14,7 +14,7 @@ use std::{
 use retrowork_editor::MAX_SOURCE_BYTES;
 use retrowork_host::{
     RawPath,
-    files::{Files, Kind},
+    files::{Files, Kind, walk::Walk},
     place::Place,
     work::{Link, Lost, Told, Work},
 };
@@ -135,43 +135,35 @@ struct Noted {
 impl Noted {
     /// Reads all files that are not ignored, as long as their size stays within the `budget`.
     fn read(files: &Files, root: RawPath, budget: &mut u64, is_over: impl Fn() -> bool) -> Self {
-        let walk = ignore::WalkBuilder::new(&root)
-            .hidden(false)
-            .require_git(false)
-            .git_global(false)
-            .filter_entry(|entry| {
-                !matches!(
-                    entry.file_name().to_str(),
-                    Some(".git" | "target" | ".retrowork")
-                )
-            })
-            .build();
+        let walk = Walk::new(files, &root).only(|found| {
+            !matches!(
+                found.name().to_str(),
+                Some(".git" | "target" | ".retrowork")
+            )
+        });
         let mut noted = Self {
             root,
             is_complete: true,
             ..Self::default()
         };
-        for (index, entry) in walk.enumerate() {
+        for (index, found) in walk.enumerate() {
             if is_over() || index >= MAX_ENTRIES {
                 noted.is_complete = false;
                 break;
             }
-            let Ok(entry) = entry else {
+            let Ok(found) = found else {
                 noted.is_complete = false;
                 continue;
             };
-            let kind = entry.file_type();
-            let path = entry.into_path();
-            if kind.is_some_and(|kind| kind.is_dir()) {
-                noted.folders.insert(path);
+            if found.is_folder() {
+                noted.folders.insert(found.path);
                 continue;
             }
-            let file = (kind.filter(|kind| kind.is_file()))
-                .and_then(|_| {
-                    DocumentFile::open_budgeted(files, &path, MAX_SOURCE_BYTES, budget).ok()
-                })
+            let file = (found.is_file())
+                .then(|| DocumentFile::open_budgeted(files, &found.path, MAX_SOURCE_BYTES, budget))
+                .and_then(Result::ok)
                 .map(|file| (file.file_identity(), *file.digest()));
-            noted.files.insert(path, file);
+            noted.files.insert(found.path, file);
         }
         noted
     }

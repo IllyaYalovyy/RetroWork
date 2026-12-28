@@ -11,11 +11,11 @@ use retrowork_host::{
     place::Place,
     work::{Link, Lost, Work},
 };
-use retrowork_platform::EditorText;
+use retrowork_platform::unsaved::{UnsavedNews, UnsavedTexts};
 use retrowork_projects::SourceTreeTarget;
 use serde::{Deserialize, Serialize};
 
-use super::reader::{Body, Build, Module, Reader, Revision, UnsavedTexts};
+use super::reader::{Body, Build, Module, Reader};
 
 /// A target of the project at a root.
 pub(super) type Key = (PathBuf, SourceTreeTarget);
@@ -31,8 +31,8 @@ pub(crate) struct ReadModules;
 pub(crate) struct Ask {
     /// What to find out, if that is not the same as before.
     pub(super) question: Option<Question>,
-    /// All sources that are not saved, with the texts that were not sent before.
-    pub(super) unsaved: BTreeMap<RawPath, (Revision, Option<EditorText>)>,
+    /// The sources that are not saved.
+    pub(super) unsaved: UnsavedNews,
 }
 
 /// What to find out.
@@ -82,7 +82,7 @@ impl Work for ReadModules {
                     question = newer;
                     told.retain(|key, _| question.shown.contains(key));
                 }
-                take_up(asked.unsaved, &mut unsaved);
+                asked.unsaved.apply(&mut unsaved);
             }
             link.tell(question.answer(&mut reader, &unsaved, &mut told));
         }
@@ -91,16 +91,6 @@ impl Work for ReadModules {
 
     fn lost(lost: Lost) -> Self::Answer {
         Err(lost.into())
-    }
-}
-
-/// Changes `unsaved` to the texts that are not saved now.
-fn take_up(now: BTreeMap<RawPath, (Revision, Option<EditorText>)>, unsaved: &mut UnsavedTexts) {
-    unsaved.retain(|file, _| now.contains_key(file.as_path()));
-    for (file, (revision, text)) in now {
-        if let Some(EditorText(text)) = text {
-            unsaved.insert(file.into(), (revision, text));
-        }
     }
 }
 
@@ -179,6 +169,7 @@ mod tests {
         files::{FileSystem as _, Memory},
         work::{Told, Works},
     };
+    use retrowork_platform::unsaved::ToldTexts;
     use ropey::Rope;
 
     use super::*;
@@ -225,13 +216,13 @@ mod tests {
             files: [("/work".into(), vec![Path::new("/work/b.rs").into()])].into(),
             targets: [(key("a"), Build::default()), (key("b"), Build::default())].into(),
         };
-        let ask = |question: Option<Question>, unsaved: Option<(u64, Option<&str>)>| {
-            let unsaved = unsaved.map(|(revision, text)| {
+        let mut sent = ToldTexts::default();
+        let mut ask = |question: Option<Question>, unsaved: Option<&str>| {
+            let texts = unsaved.map(|text| {
                 let document = serde_json::from_str("1").unwrap();
-                let text = text.map(|text| EditorText(Rope::from_str(text)));
-                (Path::new("/work/a.rs").into(), ((document, revision), text))
+                ("/work/a.rs".into(), ((document, 1), Rope::from_str(text)))
             });
-            let unsaved = unsaved.into_iter().collect();
+            let unsaved = sent.news(texts.into_iter().collect());
             assert!(reading.send(Ask { question, unsaved }));
         };
 
@@ -242,9 +233,9 @@ mod tests {
         assert_eq!(found.owned, owned.into());
 
         // The text in an editor counts, and stays known until it is saved.
-        ask(None, Some((1, Some("mod typed {}"))));
+        ask(None, Some("mod typed {}"));
         assert_eq!(names(&next()), [("a", vec!["typed"])]);
-        ask(None, Some((1, None)));
+        ask(None, Some("mod typed {}"));
         assert_eq!(names(&next()), []);
         ask(None, None);
         assert_eq!(names(&next()), [("a", vec!["one"])]);

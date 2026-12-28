@@ -4,7 +4,7 @@ mod reviews;
 
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     ops::Range,
     path::{Path, PathBuf},
     rc::Rc,
@@ -14,10 +14,17 @@ use std::{
 use chrono::{DateTime, Utc};
 use retrowork_assistant::{Answer, Assistant, Heard, Listener};
 use retrowork_editor::{go_to_source_file, open_source, reveal_source};
+use retrowork_host::{
+    RawPath,
+    work::{Never, Told, Work},
+};
 use retrowork_platform::{
-    CommandContext, CommandError, CommandId, DesktopRequest, DocumentId, DocumentObserver,
-    FileCount, FocusTarget, GutterClick, Inbox, ModuleResource, SessionState, Shell,
-    ShutdownWorker, TextPoint, Tone, ViewId, counted, review::ReviewFile,
+    ActivationContext, CommandContext, CommandError, CommandId, DesktopRequest, DocumentId,
+    DocumentObserver, EditorText, FileCount, FocusTarget, GutterClick, SessionState, Shell,
+    TextPoint, Tone, ViewId, counted,
+    host::{Host, Running},
+    places::FindNamedFiles,
+    review::ReviewFile,
 };
 use retrowork_projects::ProjectWorkspace;
 use serde::{Deserialize, Serialize};
@@ -29,12 +36,13 @@ use crate::{
     anchor::{Anchor, Source},
     ask,
     documents::{File, ICON, Open},
+    find::{FindHome, FindInFiles, FindLines, FindMoved, Moved, Wanted},
     follow::Place,
+    keep::{self, Keep, KeepThreads, Written},
     pane::{Asked, Card, Draft, FileCards, Lines, PaneModel, Scope, lines, name},
     review,
     store::Home,
     thread::{Author, Change, Entry, Remark, Thread, ThreadId},
-    worker::{Deliver, Job, Reply, Wanted, Worker},
 };
 
 /// The most lines one comment can be about.
@@ -44,8 +52,6 @@ const LOADING: &str = "The comments are still being read";
 const NO_ASSISTANT: &str = "Choose an assistant in the settings first";
 const ASKED: &str = "The assistant works on that already";
 
-type Directories = HashMap<PathBuf, Option<(Rc<Home>, PathBuf)>>;
-
 use reviews::{Choice, Review};
 
 /// Service: the comments of the open repositories.
@@ -54,21 +60,30 @@ pub struct Comments {
     assistant: Rc<Assistant>,
     /// Where the threads are kept; `None` keeps them only in memory.
     folder: Option<PathBuf>,
-    inbox: Inbox,
-    worker: RefCell<Option<Worker>>,
+    /// Where the files are that the comments are on.
+    host: Host,
+    /// The computer of the user, who keeps the threads there.
+    own_host: Host,
     state: RefCell<State>,
 }
 
 #[derive(Default)]
 struct State {
-    /// Where the comments on the files of a directory belong, and the path of
-    /// the directory there. `None` while the worker finds out.
+    /// Where the comments on the files of a directory belong.
     directories: Directories,
     /// The roots of the open projects. Files outside a repository belong to
     /// the project around them.
     projects: Arc<[PathBuf]>,
+    /// Keeps the threads on disk, from the first one on.
+    keeper: Option<Running<Keep>>,
+    /// The names of the homes whose threads are read.
+    read: BTreeSet<String>,
     /// The threads by the name of their home, once they were read.
     kept: BTreeMap<String, Kept>,
+    /// Files that have another path now, and the comments on them not yet.
+    moves: VecDeque<FindMoved>,
+    /// What is done for the file before those.
+    moving: Option<Moving>,
     documents: BTreeMap<DocumentId, Open>,
     /// What the user is writing, by thread.
     drafts: BTreeMap<ThreadId, Draft>,
@@ -89,9 +104,11 @@ struct State {
     focus: Option<(ThreadId, u64)>,
     /// The thread to go to once its file is open and its lines are found.
     going: Option<ThreadId>,
+    /// Looks for the file that the user wants to go to.
+    looking: Option<Running>,
     /// Where threads are in files on disk, for the files that are not open.
     survey: Survey,
-    /// How many changes the worker was asked to write.
+    /// How many changes were made to the threads on disk.
     written: u64,
     /// Grows whenever something that is listed changed.
     revision: u64,
@@ -99,6 +116,33 @@ struct State {
     counted: Option<u64>,
     /// The cards that were built last, and what for.
     cards: RefCell<Option<(Listed, Rc<[FileCards]>)>>,
+}
+
+type Directories = HashMap<PathBuf, Directory>;
+
+/// Where the comments on the files of a directory belong.
+enum Directory {
+    /// That is found out now.
+    Asked { _question: Running },
+    /// To this home, where the directory has this path.
+    Found(Rc<Home>, RawPath),
+}
+
+impl Directory {
+    fn home(&self) -> Option<&Rc<Home>> {
+        match self {
+            Self::Asked { .. } => None,
+            Self::Found(home, _) => Some(home),
+        }
+    }
+}
+
+/// Comments that go along with a file.
+enum Moving {
+    /// It is found out which ones do.
+    Asked { _question: Running },
+    /// These do, once the threads of their home were read.
+    Found(Moved),
 }
 
 /// A question to the assistant.
@@ -166,6 +210,7 @@ struct Survey {
     /// The revision of the threads it was made for.
     revision: u64,
     rows: Option<BTreeMap<ThreadId, Range<usize>>>,
+    _question: Option<Running>,
 }
 
 /// What a list of cards was built for.
@@ -261,8 +306,8 @@ impl State {
 
     /// The open threads in all worktrees that are known, with their files.
     fn open_threads(&self) -> impl Iterator<Item = (PathBuf, &ThreadId, &Thread)> {
-        let homes: BTreeMap<_, _> = (self.directories.values().flatten())
-            .map(|(home, _)| (&home.root, &home.name))
+        let homes: BTreeMap<_, _> = (self.directories.values().filter_map(Directory::home))
+            .map(|home| (&home.root, &home.name))
             .collect();
         (homes.into_iter())
             .filter_map(move |(root, name)| Some((root, &self.kept.get(name)?.threads)))
@@ -315,6 +360,28 @@ impl State {
         self.revision += 1;
     }
 
+    /// Makes a change to a thread here. Returns what to write in which home, unless
+    /// nothing was said in the thread yet. Then it has no file.
+    fn change(&mut self, id: ThreadId, change: Change) -> Option<(String, Written)> {
+        let home = self.home_of(&id)?.to_owned();
+        let kept = self.kept.get_mut(&home)?;
+        let thread = kept.threads.get_mut(&id)?;
+        let is_written = !thread.entries.is_empty() || change.has_text();
+        change.apply(thread);
+        let after = thread.clone();
+        if is_written && after.entries.is_empty() {
+            kept.threads.remove(&id);
+            self.questions.remove(&id);
+        }
+        kept.revision += 1;
+        self.revision += 1;
+        is_written.then(|| {
+            self.written += 1;
+            kept.changed.insert(id.clone(), self.written);
+            (home, Written { id, change, after })
+        })
+    }
+
     /// Forgets a thread that was only in memory.
     fn forget(&mut self, id: &ThreadId) {
         for kept in self.kept.values_mut() {
@@ -333,146 +400,182 @@ impl Comments {
         workspace: Rc<ProjectWorkspace>,
         assistant: Rc<Assistant>,
         folder: Option<PathBuf>,
-        inbox: Inbox,
+        cx: &ActivationContext<'_>,
     ) -> Self {
         Self {
             workspace,
             assistant,
             folder,
-            inbox,
-            worker: RefCell::default(),
+            host: cx.host(),
+            own_host: cx.own_host(),
             state: RefCell::default(),
         }
     }
 
-    /// Hands a job to the worker, which starts with the first one.
-    fn send(&self, job: Job) {
-        let mut worker = self.worker.borrow_mut();
-        if worker.is_none() {
-            let inbox = self.inbox.clone();
-            let deliver: Deliver = Box::new(move |reply| {
-                let receive = move |cx: &mut CommandContext<'_>| {
-                    if let Some(comments) = cx.services.get::<Comments>() {
-                        comments.receive(reply, cx);
+    /// Has a request done by the work that keeps the threads. Nobody does it when they
+    /// are only in memory.
+    fn keep(&self, state: &mut State, request: Keep) {
+        if let Some(folder) = &self.folder {
+            let start = || {
+                let work = KeepThreads(folder.clone());
+                self.own_host.start(work, |told, cx| {
+                    if let Some(comments) = cx.services.get::<Self>() {
+                        comments.hear_keeper(told, cx.shell);
                     }
-                };
-                inbox.post_blocking(Box::new(receive)).is_ok()
-            });
-            *worker = Worker::start(self.folder.clone(), deliver).ok();
-        }
-        if let Some(worker) = &*worker {
-            worker.send(job);
+                })
+            };
+            state.keeper.get_or_insert_with(start).send(request);
         }
     }
 
-    /// Makes a change to a thread, here and in its file.
-    fn change(&self, state: &mut State, id: &ThreadId, change: Change) {
-        let Some(home) = state.home_of(id).map(str::to_owned) else {
-            return;
-        };
-        let Some(kept) = state.kept.get_mut(&home) else {
-            return;
-        };
-        let Some(thread) = kept.threads.get_mut(id) else {
-            return;
-        };
-        let written = !thread.entries.is_empty() || change.has_text();
-        change.apply(thread);
-        let after = Box::new(thread.clone());
-        if written && after.entries.is_empty() {
-            kept.threads.remove(id);
-            state.questions.remove(id);
-        }
-        kept.revision += 1;
-        state.revision += 1;
-        // A thread in which nothing was said yet has no file.
-        if written {
-            state.written += 1;
-            kept.changed.insert(id.clone(), state.written);
-            self.send(Job::Write {
-                home,
-                id: id.clone(),
-                change,
-                after,
-            });
+    /// Has the threads of a home read, once.
+    fn read_home(&self, state: &mut State, home: &str) {
+        if state.read.insert(home.to_owned()) {
+            self.keep(state, Keep::Read(home.to_owned()));
+            if self.folder.is_none() {
+                state.read(home, BTreeMap::new(), Vec::new(), 0);
+            }
         }
     }
 
-    /// Takes what the worker found out.
-    fn receive(&self, reply: Reply, cx: &mut CommandContext<'_>) {
+    /// Makes changes to threads, here and in their files.
+    fn change(&self, state: &mut State, changes: Vec<(ThreadId, Change)>) {
+        let mut written: BTreeMap<String, Vec<Written>> = BTreeMap::new();
+        for (id, change) in changes {
+            if let Some((home, change)) = state.change(id, change) {
+                written.entry(home).or_default().push(change);
+            }
+        }
+        for (home, changes) in written {
+            self.keep(state, Keep::Write(home, changes));
+        }
+    }
+
+    /// Takes what became of the threads on disk.
+    fn hear_keeper(&self, told: Told<keep::Kept, Result<(), String>>, shell: &mut Shell) {
         let mut state = self.state.borrow_mut();
         let state = &mut *state;
-        state.revision += 1;
-        match reply {
-            Reply::Home {
-                directory,
-                home,
-                inside,
-            } => {
-                // Files in one worktree share their home.
-                let home = (state.directories.values().flatten())
-                    .find(|(known, _)| **known == home)
-                    .map_or_else(|| Rc::new(home), |(known, _)| Rc::clone(known));
-                state.directories.insert(directory, Some((home, inside)));
-            }
-            Reply::Threads {
+        match told {
+            Told::Event(keep::Kept::Threads {
                 home,
                 threads,
                 problems,
                 written,
-            } => state.read(&home, threads, problems, written),
-            Reply::Found {
-                document,
-                text,
-                places,
-            } => {
-                let Some(open) = state.documents.get_mut(&document) else {
-                    return;
-                };
-                open.found(&text, places);
-                if let Some(id) = state.going.take_if(|id| open.places.contains_key(id))
-                    && let Some(point) = start(open, &id)
-                {
-                    reveal_source(cx.shell, &open.path, point);
-                }
+            }) => {
+                state.read(&home, threads, problems, written);
+                state.revision += 1;
+                self.finish_move(state);
+                self.show_listing(state, shell);
             }
-            Reply::Surveyed { root, rows } => {
-                if state.survey.root == root {
-                    state.survey.rows = Some(rows);
-                }
+            Told::Event(keep::Kept::Failed(problem)) => shell.report_failure(problem),
+            Told::Ended(Ok(())) => {}
+            Told::Ended(Err(reason)) => {
+                shell.report_failure(format!("Comments are not kept any more: {reason}"));
             }
-            Reply::Moved { home, from, to } => {
-                let threads = state.kept.get(&home).map(|kept| &kept.threads);
-                let moved: Vec<_> = (threads.into_iter().flatten())
-                    .filter_map(|(id, thread)| {
-                        let rest = thread.path.strip_prefix(&from)?;
-                        (rest.is_empty() || rest.starts_with('/'))
-                            .then(|| (id.clone(), format!("{to}{rest}")))
-                    })
-                    .collect();
-                for (id, path) in moved {
-                    self.change(state, &id, Change::Move(path));
-                }
-            }
-            Reply::Listed { number, listing } => self.listed(state, number, listing, cx.shell),
-            Reply::Read { number, files } => self.put_part(state, number, files, cx.shell),
-            Reply::Failed(problem) => cx.shell.report_failure(problem),
         }
     }
 
-    /// Follows the open documents and asks the worker for what is not known
-    /// about them.
+    /// Takes over where the comments on the files of a directory belong.
+    fn found_home(
+        &self,
+        directory: PathBuf,
+        found: Result<(Home, RawPath), String>,
+        shell: &mut Shell,
+    ) {
+        let (home, inside) = match found {
+            Ok(found) => found,
+            Err(problem) => {
+                let folder = directory.display();
+                shell.report_failure(format!("Cannot find the comments of {folder}: {problem}"));
+                return;
+            }
+        };
+        let mut state = self.state.borrow_mut();
+        let state = &mut *state;
+        // Files in one worktree share their home.
+        let known = (state.directories.values().filter_map(Directory::home))
+            .find(|known| ***known == home)
+            .cloned();
+        let home = known.unwrap_or_else(|| Rc::new(home));
+        self.read_home(state, &home.name);
+        (state.directories).insert(directory, Directory::Found(home, inside));
+        state.revision += 1;
+    }
+
+    /// Takes over where threads are in an earlier `text` of a document.
+    fn found_lines(
+        &self,
+        document: DocumentId,
+        text: &EditorText,
+        places: Vec<(ThreadId, Place)>,
+        shell: &mut Shell,
+    ) {
+        let mut state = self.state.borrow_mut();
+        let state = &mut *state;
+        let Some(open) = state.documents.get_mut(&document) else {
+            return;
+        };
+        open.found(text, places);
+        if let Some(id) = state.going.take_if(|id| open.places.contains_key(id))
+            && let Some(point) = start(open, &id)
+        {
+            reveal_source(shell, &open.path, point);
+        }
+        state.revision += 1;
+    }
+
+    /// Has the comments on files that have another path now go along, one file after the
+    /// other.
+    fn move_next(&self, state: &mut State) {
+        if state.moving.is_none()
+            && let Some(question) = state.moves.pop_front()
+        {
+            let _question = ask_host(&self.host, question, |comments, moved, _| {
+                let mut state = comments.state.borrow_mut();
+                let state = &mut *state;
+                if let Some(moved) = &moved {
+                    comments.read_home(state, &moved.home);
+                }
+                state.moving = moved.map(Moving::Found);
+                comments.finish_move(state);
+            });
+            state.moving = Some(Moving::Asked { _question });
+        }
+    }
+
+    /// Gives comments their new path if they were read by now.
+    fn finish_move(&self, state: &mut State) {
+        if let Some(Moving::Found(moved)) = &state.moving {
+            let Some(kept) = state.kept.get(&moved.home) else {
+                return;
+            };
+            let Moved { from, to, .. } = moved;
+            let changes = (kept.threads.iter()).filter_map(|(id, thread)| {
+                let rest = thread.path.strip_prefix(from)?;
+                (rest.is_empty() || rest.starts_with('/'))
+                    .then(|| (id.clone(), Change::Move(format!("{to}{rest}"))))
+            });
+            let changes = changes.collect();
+            state.moving = None;
+            self.change(state, changes);
+        }
+        self.move_next(state);
+    }
+
+    /// Follows the open documents and asks for what is not known about them.
     fn follow_documents(&self, shell: &Shell) {
         let mut state = self.state.borrow_mut();
+        let state = &mut *state;
         let State {
             directories,
             projects,
             documents,
             kept,
+            moves,
             home,
             revision,
             ..
-        } = &mut *state;
+        } = state;
         documents.retain(|id, _| shell.document(*id).is_some());
         let names = self.workspace.project_names();
         if !names.iter().map(|(root, _)| root).eq(projects.iter()) {
@@ -493,11 +596,11 @@ impl Comments {
                 (documents.entry(document.id)).or_insert_with(|| Open::new(path.clone(), &session));
             if open.path != path {
                 let from = std::mem::replace(open, Open::new(path.clone(), &session)).path;
-                self.send(Job::Moved {
-                    from,
-                    to: path.clone(),
+                moves.push_back(FindMoved {
+                    from: from.into(),
+                    to: path.clone().into(),
                     projects: Arc::clone(projects),
-                    saved: true,
+                    is_saved: true,
                 });
             }
             *revision += u64::from(open.follow(&session));
@@ -518,12 +621,13 @@ impl Comments {
             };
             open.places.retain(|id, _| here(id));
             open.asked.retain(here);
-            let wanted: Vec<_> = (kept.threads.iter())
-                .filter(|(id, _)| here(id))
-                .filter(|(id, _)| !open.places.contains_key(*id) && !open.asked.contains(*id))
-                .map(|(id, thread)| Wanted::new(id, thread, None))
+            let wanted: Vec<_> = (kept.threads.keys())
+                .filter(|id| {
+                    here(id) && !open.places.contains_key(*id) && !open.asked.contains(*id)
+                })
+                .cloned()
                 .collect();
-            self.look_for(document.id, open, wanted);
+            self.look_for(document.id, open, kept, wanted);
         }
         let active = (shell.active_document())
             .and_then(|document| documents.get(&document.id)?.file.as_ref())
@@ -532,17 +636,18 @@ impl Comments {
         let review = review::in_front(shell).map(|(root, _)| root);
         let root = review.or_else(|| Some(self.workspace.project()?.root.clone()));
         self.find_home(directories, projects, root.as_deref());
-        let around = || Some(Rc::clone(&directories.get(&root?)?.as_ref()?.0));
+        let around = || directories.get(&root?)?.home().cloned();
         if let Some(now) = active.or_else(around)
             && home.as_ref() != Some(&now)
         {
             *home = Some(now);
             *revision += 1;
         }
-        state.look_through_files(shell, |job| self.send(job));
+        self.move_next(state);
+        self.look_through_files(state, shell);
     }
 
-    /// Asks the worker once where the comments on the files of a directory are.
+    /// Asks once where the comments on the files of a directory belong.
     fn find_home(
         &self,
         directories: &mut Directories,
@@ -552,25 +657,78 @@ impl Comments {
         if let Some(directory) = directory
             && !directories.contains_key(directory)
         {
-            directories.insert(directory.to_owned(), None);
-            self.send(Job::Open {
-                directory: directory.to_owned(),
+            let question = FindHome {
+                directory: directory.into(),
                 projects: Arc::clone(projects),
+            };
+            let asked = directory.to_owned();
+            let _question = ask_host(&self.host, question, move |comments, found, cx| {
+                comments.found_home(asked, found, cx.shell);
             });
+            directories.insert(directory.to_owned(), Directory::Asked { _question });
         }
     }
 
-    fn look_for(&self, document: DocumentId, open: &mut Open, wanted: Vec<Wanted>) {
+    /// Looks for the lines of these threads in an open document, and for those that an
+    /// earlier question has not found yet. The new question takes its place.
+    fn look_for(&self, document: DocumentId, open: &mut Open, kept: &Kept, wanted: Vec<ThreadId>) {
         if wanted.is_empty() {
             return;
         }
-        open.asked
-            .extend(wanted.iter().map(|wanted| wanted.id.clone()));
-        self.send(Job::Find {
-            document,
-            text: open.text.clone(),
+        open.asked.extend(wanted);
+        let wanted = (open.asked.iter())
+            .filter_map(|id| {
+                Some(Wanted::new(
+                    id,
+                    kept.threads.get(id)?,
+                    open.rows(id).cloned(),
+                ))
+            })
+            .collect();
+        let text = EditorText(open.text.clone());
+        let question = FindLines {
+            text: text.clone(),
             wanted,
+        };
+        let found = move |comments: &Self, places, cx: &mut CommandContext<'_>| {
+            comments.found_lines(document, &text, places, cx.shell);
+        };
+        open.question = Some(ask_host(&self.own_host, question, found));
+    }
+
+    /// Looks for the comments in files that are not open, while they are listed.
+    fn look_through_files(&self, state: &mut State, shell: &Shell) {
+        let Some(home) = &state.home else { return };
+        let Some(kept) = state.kept.get(&home.name) else {
+            return;
+        };
+        let is_same = state.survey.root == home.root;
+        if state.scope != Scope::All
+            || !shell.is_view_shown(VIEW_COMMENTS)
+            || (is_same && state.survey.revision == kept.revision)
+        {
+            return;
+        }
+        let mut wanted: BTreeMap<String, Vec<Wanted>> = BTreeMap::new();
+        for (id, thread) in &kept.threads {
+            let file = wanted.entry(thread.path.clone()).or_default();
+            file.push(Wanted::new(id, thread, None));
+        }
+        let question = FindInFiles {
+            root: home.root.clone(),
+            wanted,
+        };
+        let question = ask_host(&self.host, question, |comments, rows, _| {
+            let mut state = comments.state.borrow_mut();
+            state.survey.rows = Some(rows);
+            state.revision += 1;
         });
+        state.survey = Survey {
+            root: home.root.clone(),
+            revision: kept.revision,
+            rows: state.survey.rows.take().filter(|_| is_same),
+            _question: Some(question),
+        };
     }
 
     /// Tells the editors which lines have comments, and marks the first ones.
@@ -736,7 +894,7 @@ impl Comments {
         thread.critical = remark.critical;
         let kept = state.kept.entry(home.name.clone()).or_default();
         kept.threads.insert(id.clone(), thread);
-        self.change(state, &id, Change::Say(remark.entry(now())));
+        self.change(state, vec![(id, Change::Say(remark.entry(now())))]);
     }
 
     /// Opens a text field for a reply, or to change what was `written`.
@@ -800,7 +958,7 @@ impl Comments {
                 }
             }
         }
-        self.change(state, id, change);
+        self.change(state, vec![(id.clone(), change)]);
         shell.request_focus(FocusTarget::DocumentEditor);
         Ok(())
     }
@@ -895,7 +1053,7 @@ impl Comments {
             .collect();
         let question = ask::question(thread, shown.as_ref(), &others);
         let topic = ask::topic(home.root.clone());
-        let mut listener = self.assistant.listen(&topic, self.inbox.clone())?;
+        let mut listener = self.assistant.listen(&topic, &self.host)?;
         let (id, root) = (id.clone(), home.root.clone());
         listener.ask(&question, move |heard, cx| {
             if let Some(comments) = cx.services.get::<Comments>() {
@@ -949,7 +1107,7 @@ impl Comments {
                     edited: None,
                     text,
                 };
-                self.change(state, id, Change::Say(entry));
+                self.change(state, vec![(id.clone(), Change::Say(entry))]);
             }
         }
     }
@@ -963,7 +1121,8 @@ impl Comments {
 
     /// Settles a thread, or takes it up again.
     pub(crate) fn resolve(&self, id: &ThreadId, resolved: bool) {
-        self.change(&mut self.state.borrow_mut(), id, Change::Resolve(resolved));
+        let change = (id.clone(), Change::Resolve(resolved));
+        self.change(&mut self.state.borrow_mut(), vec![change]);
     }
 
     /// The thread at the caret, or why there is none.
@@ -1014,31 +1173,51 @@ impl Comments {
             if (state.drafts.get(&id)).is_some_and(|draft| draft.rewrites == Some(written)) {
                 state.drafts.remove(&id);
             }
-            comments.change(state, &id, Change::Remove(written));
+            comments.change(state, vec![(id, Change::Remove(written))]);
             Ok(())
         })
         .map_err(CommandError::failed)
     }
 
     /// Goes to the lines of a thread, in the review in front if that shows their
-    /// file. Otherwise their file opens.
-    pub(crate) fn open(&self, id: &ThreadId, shell: &mut Shell) -> Result<(), CommandError> {
+    /// file. Otherwise their file opens, if there still is one.
+    pub(crate) fn open(&self, id: &ThreadId, shell: &mut Shell) {
         let mut state = self.state.borrow_mut();
+        let state = &mut *state;
+        state.looking = None;
         if let Some((_, open)) = state.document_of(id) {
             go(open, id, shell);
-            return Ok(());
+        } else if let Some((thread, home)) = state.thread(id).zip(state.home.as_ref()) {
+            let id = id.clone();
+            let file = home.root.join(&thread.path);
+            let missing = format!("There is no file {} now", thread.path);
+            state.looking = Some(self.find_file(file, missing, move |comments, file, shell| {
+                comments.state.borrow_mut().going = Some(id);
+                go_to_source_file(shell, file);
+            }));
         }
-        let Some((thread, home)) = state.thread(id).zip(state.home.as_ref()) else {
-            return Ok(());
+    }
+
+    /// Calls `then` if there is such a file, and otherwise says that it is `missing`.
+    fn find_file(
+        &self,
+        file: PathBuf,
+        missing: String,
+        then: impl FnOnce(&Self, &Path, &mut Shell) + 'static,
+    ) -> Running {
+        let question = FindNamedFiles {
+            folder: RawPath::default(),
+            above: 0,
+            names: vec![file.into()],
         };
-        let path = home.root.join(&thread.path);
-        if !path.is_file() {
-            let problem = format!("There is no file {} now", thread.path);
-            return Err(CommandError::failed(problem));
-        }
-        state.going = Some(id.clone());
-        go_to_source_file(shell, &path);
-        Ok(())
+        ask_host(&self.host, question, move |comments, found, cx| {
+            for (_, file) in found {
+                match file {
+                    Some(file) => return then(comments, &file, cx.shell),
+                    None => cx.shell.report_failure(missing.clone()),
+                }
+            }
+        })
     }
 
     /// Goes to the first open comment of the file at `path`.
@@ -1055,7 +1234,8 @@ impl Comments {
                 .map(|(_, id, _)| id.clone())
         };
         let first = first.ok_or_else(|| CommandError::failed("This file has no open comments"))?;
-        self.open(&first, shell)
+        self.open(&first, shell);
+        Ok(())
     }
 
     /// Goes to the line whose mark was clicked.
@@ -1067,22 +1247,29 @@ impl Comments {
 
     /// Follows a link in a comment: to a file of the repository, perhaps with
     /// a line as in `src/main.rs:12`, or to a page in the browser.
-    pub fn follow_link(&self, link: &str, shell: &mut Shell) -> Result<(), CommandError> {
+    pub fn follow_link(&self, link: &str, shell: &mut Shell) {
+        let mut state = self.state.borrow_mut();
+        state.looking = None;
         if let Ok(address) = Url::parse(link)
             && matches!(address.scheme(), "http" | "https")
         {
             shell.ask_desktop(DesktopRequest::Browse(address.into()));
-            return Ok(());
+            return;
         }
         let (file, line) = linked_line(link);
-        let state = self.state.borrow();
+        let missing = format!("There is no file {file}");
         let path = (state.home.iter())
             .filter_map(|home| Url::from_directory_path(&home.root).ok()?.join(file).ok())
-            .find_map(|address| address.to_file_path().ok())
-            .filter(|path| path.is_file())
-            .ok_or_else(|| CommandError::failed(format!("There is no file {file}")))?;
-        open_source(shell, &path, TextPoint::new(line, 1));
-        Ok(())
+            .find_map(|address| address.to_file_path().ok());
+        match path {
+            Some(path) => {
+                let looking = self.find_file(path, missing, move |_, file, shell| {
+                    open_source(shell, file, TextPoint::new(line, 1));
+                });
+                state.looking = Some(looking);
+            }
+            None => shell.report_failure(missing),
+        }
     }
 
     /// Why there is no comment to go to in the active document.
@@ -1125,10 +1312,13 @@ impl Comments {
         let text = open.text.to_string();
         let lines = Source::new(&text).anchor(target.rows.clone());
         open.places.insert(id.clone(), Place::At(target.rows));
+        // An answer that is still to come does not know of this.
+        open.asked.remove(id);
+        let mut changes = vec![(id.clone(), Change::Lines(lines))];
         if (state.thread(id)).is_some_and(|thread| thread.path != target.file.path) {
-            self.change(state, id, Change::Move(target.file.path));
+            changes.insert(0, (id.clone(), Change::Move(target.file.path)));
         }
-        self.change(state, id, Change::Lines(lines));
+        self.change(state, changes);
         Ok(())
     }
 
@@ -1355,35 +1545,6 @@ impl State {
         *self.cards.borrow_mut() = Some((listed, Rc::clone(&files)));
         files
     }
-
-    /// Has the worker look for the comments in files that are not open, while
-    /// they are listed.
-    fn look_through_files(&mut self, shell: &Shell, send: impl Fn(Job)) {
-        let Some(home) = &self.home else { return };
-        let Some(kept) = self.kept.get(&home.name) else {
-            return;
-        };
-        if self.scope != Scope::All
-            || !shell.is_view_shown(VIEW_COMMENTS)
-            || (self.survey.root == home.root && self.survey.revision == kept.revision)
-        {
-            return;
-        }
-        let mut wanted: BTreeMap<String, Vec<Wanted>> = BTreeMap::new();
-        for (id, thread) in &kept.threads {
-            let file = wanted.entry(thread.path.clone()).or_default();
-            file.push(Wanted::new(id, thread, None));
-        }
-        self.survey = Survey {
-            root: home.root.clone(),
-            revision: kept.revision,
-            rows: self.survey.rows.take(),
-        };
-        send(Job::Survey {
-            root: home.root.clone(),
-            wanted,
-        });
-    }
 }
 
 impl DocumentObserver for Comments {
@@ -1395,12 +1556,14 @@ impl DocumentObserver for Comments {
 
     fn files_moved(&self, source: &Path, destination: &Path, _: &mut CommandContext<'_>) {
         let projects = self.workspace.project_names();
-        self.send(Job::Moved {
-            from: source.to_owned(),
-            to: destination.to_owned(),
+        let mut state = self.state.borrow_mut();
+        state.moves.push_back(FindMoved {
+            from: source.into(),
+            to: destination.into(),
             projects: projects.into_iter().map(|(root, _)| root).collect(),
-            saved: false,
+            is_saved: false,
         });
+        self.move_next(&mut state);
     }
 
     /// Remembers the lines as they are in the file now.
@@ -1436,9 +1599,7 @@ impl DocumentObserver for Comments {
                 }
             }
         }
-        for (id, change) in changes {
-            self.change(state, &id, change);
-        }
+        self.change(state, changes);
     }
 
     /// Looks for the comments anew after another program changed the file.
@@ -1456,16 +1617,8 @@ impl DocumentObserver for Comments {
             let Some(kept) = kept.get(&file.home.name) else {
                 continue;
             };
-            let wanted = (open.places.iter())
-                .filter_map(|(id, place)| {
-                    Some(Wanted::new(
-                        id,
-                        kept.threads.get(id)?,
-                        place.rows().cloned(),
-                    ))
-                })
-                .collect();
-            self.look_for(*document, open, wanted);
+            let wanted = open.places.keys().cloned().collect();
+            self.look_for(*document, open, kept, wanted);
         }
     }
 }
@@ -1505,14 +1658,17 @@ impl SessionState for Comments {
     }
 }
 
-impl ModuleResource for Comments {
-    fn shutdown(&self) {
-        drop(self.begin_shutdown());
-    }
-
-    fn begin_shutdown(&self) -> Option<ShutdownWorker> {
-        self.worker.borrow_mut().take().map(Worker::finish)
-    }
+/// Asks a question and passes the answer on, unless the question is dropped before.
+fn ask_host<W: Work<Request = Never, Event = Never>>(
+    host: &Host,
+    question: W,
+    then: impl FnOnce(&Comments, W::Answer, &mut CommandContext<'_>) + 'static,
+) -> Running {
+    host.ask(question, move |answer, cx| {
+        if let Some(comments) = cx.services.get::<Comments>() {
+            then(&comments, answer, cx);
+        }
+    })
 }
 
 /// Whether the editor of a document has changes that are not on disk.
@@ -1531,7 +1687,9 @@ fn now() -> DateTime<Utc> {
 
 /// The file at `path` as its comments name it, once that is known.
 fn file(directories: &Directories, path: &Path) -> Option<File> {
-    let (home, inside) = directories.get(path.parent()?)?.as_ref()?;
+    let Directory::Found(home, inside) = directories.get(path.parent()?)? else {
+        return None;
+    };
     let parts: Vec<_> = (inside.join(path.file_name()?).iter())
         .map(|part| part.to_string_lossy().into_owned())
         .collect();

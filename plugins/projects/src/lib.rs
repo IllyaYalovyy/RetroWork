@@ -117,6 +117,7 @@ use retrowork_platform::{
     trial::TrialSpace,
 };
 use semver::Version;
+use serde::{Deserialize, Serialize};
 
 pub use crate::model::{
     ActionDefinition, ActionId, BuildConfiguration, Diagnostic, DiagnosticDetails, Fix, FixPart,
@@ -418,7 +419,7 @@ impl Default for Session {
 }
 
 /// An open project as other modules see it: where it is and what it generates.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenProject {
     /// Display name of the project.
     pub name: String,

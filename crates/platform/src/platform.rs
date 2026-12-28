@@ -25,7 +25,7 @@ use crate::{
     core::{CoreModule, VIEW_OUTPUT},
     document_file::{CreateFile, FindNewPath},
     groups::{EditorGroup, GroupId, SplitAxis},
-    host::{Routes, Started},
+    host::{Routes, Started, Unheard},
     id::{CommandId, DocumentKind, ViewId},
     layout::DockLayout,
     model::{Tone, ViewContent, ViewEvent},
@@ -196,7 +196,11 @@ impl PlatformBuilder {
             .collect();
 
         let directory = Rc::new(ModuleDirectory::default());
-        let mut services = Services::new(Started::new(Routes { project, own }));
+        let mut services = Services::new(Started::new(Routes {
+            project,
+            own,
+            unheard: Unheard::default(),
+        }));
         services.insert_erased(
             crate::ModuleId::literal(crate::core::CORE_MODULE_ID),
             std::any::TypeId::of::<ModuleDirectory>(),
@@ -1533,6 +1537,9 @@ impl Platform {
     /// Ends a turn: closes restored documents that failed to load, tells
     /// document observers, then saves state and recovery text that changed.
     fn save_if_changed(&mut self) {
+        for problem in self.services.started().unheard().take() {
+            self.shell.report_failure(problem);
+        }
         if let Some(found) = self.recovery.found.take() {
             self.offer_recovered(found);
         }

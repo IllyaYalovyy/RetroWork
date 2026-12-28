@@ -80,8 +80,7 @@ impl Fixture {
     }
 
     fn listen(&self, topic: &Topic) -> Result<Listener, String> {
-        let inbox = self.platform.services().inbox().clone();
-        self.assistant().listen(topic, inbox)
+        self.assistant().listen(topic, &self.platform.host())
     }
 
     /// Everything that is heard about a question, up to the answer.

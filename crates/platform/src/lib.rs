@@ -101,6 +101,7 @@ pub mod test_support;
 mod text_log;
 pub mod text_search;
 pub mod trial;
+pub mod unsaved;
 pub mod watch;
 mod words;
 pub use words::{ago, counted, size};

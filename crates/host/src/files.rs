@@ -23,6 +23,7 @@ mod disk;
 mod guarded;
 mod memory;
 mod temporary;
+pub mod walk;
 
 pub use disk::Disk;
 pub use guarded::{Access, Guarded, Paused};
@@ -178,14 +179,20 @@ pub trait FileSystem: Send + Sync {
 
     /// Makes a folder and those above it. Does nothing when it is there.
     fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+        self.create_dir_all_with(path, 0o777)
+    }
+
+    /// Makes a folder and those above it, and gives the rights `mode` to those that it
+    /// makes, as far as the user lets new files have them.
+    fn create_dir_all_with(&self, path: &Path, mode: u32) -> io::Result<()> {
         if path.as_os_str().is_empty() || self.is_dir(path) {
             return Ok(());
         }
-        match self.create_dir(path) {
+        match self.create_dir_with(path, mode) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 let parent = path.parent().ok_or(error)?;
-                self.create_dir_all(parent)?;
-                self.create_dir_all(path)
+                self.create_dir_all_with(parent, mode)?;
+                self.create_dir_all_with(path, mode)
             }
             // Somebody else may have made it in the meantime.
             Err(_) if self.is_dir(path) => Ok(()),

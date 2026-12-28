@@ -17,20 +17,25 @@ mod hidden;
 mod listener;
 mod serve;
 mod server;
+mod talk;
 
 use std::{
     path::{Path, PathBuf},
     rc::Rc,
 };
 
+use files::UseTool;
+use retrowork_host::work::Works;
 use retrowork_platform::{
-    ActivationContext, ActivationError, Inbox, Module, ModuleManifest, Shell,
+    ActivationContext, ActivationError, Module, ModuleManifest, Shell,
+    host::Host,
     settings::{Setting, SettingDefinition, Settings},
 };
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use server::Server;
+use talk::{AskModel, Reached};
 
 pub use listener::Listener;
 pub use serve::serve_files;
@@ -86,7 +91,7 @@ impl Provider {
 }
 
 /// Which of the models that the user chose answers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Model {
     /// A quick one, for suggestions while the user writes.
     Quick,
@@ -105,6 +110,7 @@ impl Model {
 }
 
 /// What a kind of question has in common.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Topic {
     /// Who is asked.
     pub model: Model,
@@ -112,13 +118,13 @@ pub struct Topic {
     pub instructions: String,
     /// The JSON schema of the answer.
     pub schema: Value,
-    /// The folder whose files the model may read, except hidden ones that the
+    /// The folder of a project whose files the model may read, except hidden ones that the
     /// user did not open to it. Without one it sees nothing but the question.
     pub folder: Option<PathBuf>,
 }
 
 /// What a model said.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Answer {
     /// The answer in the form of the topic's schema.
     pub value: Value,
@@ -128,7 +134,7 @@ pub struct Answer {
 }
 
 /// What is heard from a model that was asked.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Heard {
     /// It reads this file.
     Reads(String),
@@ -255,25 +261,28 @@ impl Assistant {
     }
 
     /// Gets a model ready for one question about `topic`. That takes a while,
-    /// and can be done before it is clear whether there is a question. What is
-    /// heard comes through `inbox`, the one of the module that asks, so that it
-    /// can use its services then.
-    pub fn listen(&self, topic: &Topic, inbox: Inbox) -> Result<Listener, String> {
+    /// and can be done before it is clear whether there is a question. The
+    /// `project` has the folder of the topic. It is the host of the module that
+    /// asks, which can use its services when it hears something.
+    pub fn listen(&self, topic: &Topic, project: &Host) -> Result<Listener, String> {
         let (provider, name) = self.choice(topic.model);
-        let opened = self.opened.get();
-        match provider {
-            Provider::None => Err("No assistant is chosen in the settings".into()),
-            Provider::Claude => claude::listen(&self.claude.get(), &name, topic, &opened, inbox),
-            Provider::Codex => codex::listen(&self.codex.get(), &name, topic, &opened, inbox),
-            Provider::Server => {
-                let server = Server {
-                    url: self.server.get(),
-                    key: self.key.get(),
-                    model: name,
-                };
-                server::listen(server, topic, opened, inbox)
-            }
-        }
+        let model = match provider {
+            Provider::None => return Err("No assistant is chosen in the settings".into()),
+            Provider::Claude => Reached::Claude {
+                program: self.claude.get(),
+                name,
+            },
+            Provider::Codex => Reached::Codex {
+                program: self.codex.get(),
+                name,
+            },
+            Provider::Server => Reached::Server(Server {
+                url: self.server.get(),
+                key: self.key.get(),
+                model: name,
+            }),
+        };
+        Ok(Listener::new(model, topic, self.opened.get(), project))
     }
 }
 
@@ -283,6 +292,10 @@ pub struct AssistantModule;
 impl Module for AssistantModule {
     fn manifest(&self) -> ModuleManifest {
         ModuleManifest::bundled(MODULE_ID, "Assistant", Version::new(0, 1, 0))
+    }
+
+    fn works(&self, works: &mut Works) {
+        works.add::<AskModel>().add::<UseTool>();
     }
 
     fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {

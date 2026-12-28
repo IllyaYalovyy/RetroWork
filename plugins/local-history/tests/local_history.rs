@@ -2,13 +2,15 @@
 //! real folder that keeps their texts.
 
 use std::{
-    fs,
+    fs, io,
     path::{Path, PathBuf},
     rc::Rc,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use retrowork_editor::{COMMAND_SAVE, DOCUMENT_SOURCE, EditorModule};
+use retrowork_host::files::{Access, Guarded};
 use retrowork_local_history::{
     COMMAND_NEWER, COMMAND_OLDER, COMMAND_RESTORE, COMMAND_SHOW, DOCUMENT_HISTORY,
     LocalHistoryModule,
@@ -24,6 +26,7 @@ use retrowork_projects::ProjectsModule;
 struct Fixture {
     folder: tempfile::TempDir,
     file: PathBuf,
+    files: Guarded,
     platform: Platform,
 }
 
@@ -32,10 +35,12 @@ impl Fixture {
         let folder = tempfile::tempdir().unwrap();
         let file = folder.path().canonicalize().unwrap().join("notes.txt");
         fs::write(&file, "one\n").unwrap();
-        let platform = platform(folder.path());
+        let files = Guarded::disk();
+        let platform = platform(folder.path(), &files);
         Self {
             folder,
             file,
+            files,
             platform,
         }
     }
@@ -87,7 +92,7 @@ impl Fixture {
     fn restart(&mut self) {
         let shutdown = self.platform.begin_shutdown().unwrap();
         shutdown.shutdown(Duration::from_secs(20)).unwrap();
-        self.platform = platform(self.folder.path());
+        self.platform = platform(self.folder.path(), &self.files);
     }
 
     /// Shows the history of the file in front once it has `count` versions.
@@ -106,10 +111,11 @@ impl Fixture {
     }
 }
 
-fn platform(folder: &Path) -> Platform {
+fn platform(folder: &Path, files: &Guarded) -> Platform {
     let history = LocalHistoryModule::with_folder(Some(folder.join("history")));
     let platform = Platform::builder()
         .user_settings(folder.join("settings.toml"))
+        .files(Arc::new(files.clone()))
         .module(EditorModule)
         .module(ProjectsModule::default())
         .module(history)
@@ -215,4 +221,61 @@ fn texts_that_something_else_replaces_are_kept() {
     fixture.restart();
     let history = fs::read_dir(folder.join("history")).unwrap();
     assert_eq!(history.count(), 0);
+}
+
+#[test]
+fn the_user_hears_of_texts_that_cannot_be_kept() {
+    const PROBLEM: &str = "Local History: the disk is full";
+    let full = || io::Error::other("the disk is full");
+    let mut fixture = Fixture::new();
+    let id = fixture.open();
+    fixture.save(id, "two\n");
+    fixture.show(2);
+    fixture.open();
+
+    let history = fixture.folder.path().join("history");
+    let is_kept = move |access, path: &Path| access == Access::Change && path.starts_with(&history);
+    let refused = is_kept.clone();
+    fixture
+        .files
+        .set_guard(move |access, path| match refused(access, path) {
+            true => Err(full()),
+            false => Ok(()),
+        });
+    fixture.save(id, "three\n");
+    fixture.settle("the problem is told", |platform| {
+        let lines = platform.shell().output().lines();
+        lines.iter().any(|line| line.text == PROBLEM)
+    });
+
+    // The last one fails after the window has closed.
+    let paused = fixture.files.pause(is_kept);
+    fixture.save(id, "four\n");
+    paused.wait(Duration::from_secs(20));
+    let shutdown = fixture.platform.begin_shutdown().unwrap();
+    paused.fail(full());
+    let ended = shutdown.shutdown(Duration::from_secs(20));
+    assert_eq!(ended, Err(PROBLEM.into()));
+}
+
+#[test]
+fn a_file_without_a_text_says_why_it_is_not_compared() {
+    let mut fixture = Fixture::new();
+    let id = fixture.open();
+    fixture.save(id, "two\n");
+    fixture.show(2);
+    fixture.platform.close_document(id);
+    let name = fixture.file.display().to_string();
+    let hint = |platform: &Platform| shown(platform).unwrap().empty_hint.clone();
+
+    fs::remove_file(&fixture.file).unwrap();
+    fixture.execute(COMMAND_SHOW);
+    fixture.settle("the file is missed", |platform| {
+        hint(platform) == format!("{name} is no longer there")
+    });
+    fs::write(&fixture.file, [0xff]).unwrap();
+    fixture.execute(COMMAND_SHOW);
+    fixture.settle("the file has no text", |platform| {
+        hint(platform).starts_with(&format!("{name} cannot be read: "))
+    });
 }

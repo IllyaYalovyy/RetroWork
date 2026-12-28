@@ -447,7 +447,10 @@ fn a_reply_that_another_program_writes_shows_up() {
     let request = platform.shell_mut().take_desktop_request();
     let web = DesktopRequest::Browse("https://example.com/answer".into());
     assert_eq!(request, Some(web));
-    assert!(try_send(&mut platform, follow("src/lost.rs:1")).is_err());
+    send(&mut platform, follow("src/lost.rs:1"));
+    settle(&mut platform, "the missing file is told", |platform| {
+        platform.shell().status() == "There is no file src/lost.rs"
+    });
     send(&mut platform, follow("src/other.rs:2"));
     platform.flush_requests().unwrap();
     settle(&mut platform, "the link is followed", |platform| {
@@ -641,7 +644,9 @@ fn files_tell_how_many_open_comments_they_have() {
     // The next session knows it before the file is open.
     let mut platform = fixture.platform();
     open(&mut platform, &other);
-    assert_eq!(words(&platform, &main).as_deref(), Some("1 comment"));
+    settle(&mut platform, "the comments are read", |platform| {
+        words(platform, &main).as_deref() == Some("1 comment")
+    });
     assert_eq!(count_in(&platform, &other), None);
     let error = follow(&mut platform, &other).unwrap_err();
     assert_eq!(error.to_string(), "This file has no open comments");

@@ -17,7 +17,7 @@ use std::{
 use retrowork_host::{
     files::{Files, TemporaryFile},
     place::Place,
-    work::{Link, Lost, Question, Work},
+    work::{Link, Lost, Question, Told, Work},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -774,6 +774,15 @@ impl Work for KeepLocal {
 
     fn lost(lost: Lost) -> Self::Answer {
         Err(lost.into())
+    }
+
+    fn unheard(told: Told<&String, &Self::Answer>) -> Option<String> {
+        match told {
+            Told::Event(reason) | Told::Ended(Err(reason)) => Some(format!(
+                "The last choices for this computer are lost: {reason}"
+            )),
+            Told::Ended(Ok(())) => None,
+        }
     }
 }
 

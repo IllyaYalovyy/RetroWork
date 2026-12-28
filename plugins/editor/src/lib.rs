@@ -189,7 +189,7 @@ pub const COMMAND_FORWARD: &str = "editor.forward";
 pub const MAX_SOURCE_BYTES: u64 = 4 * 1024 * 1024;
 /// The largest file that is shown at all. One over [`MAX_SOURCE_BYTES`] can only be
 /// read, and is plain text.
-const MAX_VIEW_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_VIEW_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Navigates to `point` of `path`: goes to it in the document in front when
 /// that one shows the file, such as a review, and else opens the file in a tab

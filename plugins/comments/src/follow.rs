@@ -9,11 +9,12 @@ use std::ops::Range;
 
 use retrowork_platform::changes::{MovedRows, rows_text};
 use ropey::{LineType, Rope};
+use serde::{Deserialize, Serialize};
 
 use crate::anchor::{Anchor, CONTEXT, Source};
 
 /// Where the lines of a comment are in a text.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Place {
     /// On these rows, counted from zero. There is at least one.
     At(Range<usize>),

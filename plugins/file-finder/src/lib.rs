@@ -16,13 +16,14 @@
 //! - File contents are never read.
 //!
 //! The list follows the Projects module: it covers the projects that are open
-//! now, and a file of a project that was closed cannot be opened. One worker
-//! thread reads directories and matches; a project is read once, and later
-//! file changes update only the paths that changed. All of it is bounded: a
-//! walk visits at most 100,000 entries, the index holds at most that many files
-//! and 32 MiB of relative paths, and at most 200 matches are shown. When a bound
-//! is reached or changes may have been missed, the line below the list says so,
-//! and Refresh reads everything again.
+//! now, and a file of a project that was closed cannot be opened. The folders are
+//! read and the names are matched beside the files; a project is read once, and
+//! later file changes update only the paths that changed. Where changes are not
+//! noticed, the projects are read again with each new search. All of it is
+//! bounded: a walk visits at most 100,000 entries, the index holds at most that
+//! many files and 32 MiB of relative paths, and at most 200 matches are shown. When
+//! a bound is reached or changes may have been missed, the line below the list says
+//! so, and Refresh reads everything again.
 //!
 //! **Find in Projects** (Ctrl+Shift+F) and **Replace in Projects** (Ctrl+Shift+H)
 //! look for a text in the files; see [`project_search`].
@@ -33,22 +34,21 @@ pub mod project_search;
 mod replace;
 mod scan;
 
-use std::{
-    cell::RefCell,
-    path::{Path, PathBuf},
-    rc::Rc,
-    sync::Arc,
-};
+use std::{cell::RefCell, path::Path, rc::Rc};
 
-use catalog::{Candidate, Limits};
-use finder::{Finder, Found, Results};
+use catalog::{Candidate, FindListed};
+use finder::{FindFiles, Finder, Found, Results};
 use retrowork_editor::{BUTTONS_SEARCH, MENU_GO};
+use retrowork_host::{
+    RawPath,
+    work::{Told, Works},
+};
 use retrowork_platform::{
     ActivationContext, ActivationError, ChooserCommand, ChooserModel, ChooserRow, CommandContext,
     CommandDefinition, CommandError, CommandId, Dependency, DocumentObserver, MenuId, Module,
-    ModuleManifest, ModuleResource, ProfileSpec, RowKind, SessionState, Setting, SettingDefinition,
-    Shell, TextPoint, Tone, ViewContent, ViewEvent, ViewId, ViewLocation, ViewProvider,
-    core::MENU_START, document_file::moved_path, places::name_and_place,
+    ModuleManifest, ProfileSpec, RowKind, SessionState, Setting, SettingDefinition, Shell,
+    TextPoint, Tone, ViewContent, ViewEvent, ViewId, ViewLocation, ViewProvider, core::MENU_START,
+    document_file::moved_path, host::Host, places::name_and_place,
 };
 use retrowork_projects::ProjectWorkspace;
 use semver::Version;
@@ -84,6 +84,12 @@ impl Module for FileFinderModule {
             .depends_on(Dependency::literal(retrowork_projects::MODULE_ID, "^0.1"))
     }
 
+    fn works(&self, works: &mut Works) {
+        (works.add::<FindFiles>())
+            .add::<FindListed>()
+            .add::<scan::SearchTexts>();
+    }
+
     fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
         let limit = cx.setting(
             SettingDefinition::new(
@@ -103,6 +109,7 @@ impl Module for FileFinderModule {
         let search = Search(Rc::new(Inner {
             text_search: project_search::contribute(cx, workspace.clone())?,
             workspace,
+            host: cx.host(),
             limit,
             state: RefCell::default(),
         }));
@@ -113,7 +120,6 @@ impl Module for FileFinderModule {
             0,
             Rc::new(search.clone()),
         )?;
-        cx.manage(Rc::new(search.clone()));
         cx.observe_documents(Rc::new(search.clone()));
         cx.session_state(Rc::new(search.clone()))?;
         cx.provide(Rc::new(search.clone()))?;
@@ -159,8 +165,9 @@ struct State {
     include_dependencies: bool,
     /// Where to go in the file, if the typed text says so.
     place: Option<TextPoint>,
-    /// The newest complete answer of the worker.
-    results: Arc<Results>,
+    /// The newest results, until they are shown.
+    arrived: Option<Results>,
+    results: Results,
     /// The first results as rows.
     rows: Rc<Vec<ChooserRow>>,
     /// How many rows there may be, and whether they name their projects.
@@ -168,13 +175,15 @@ struct State {
     /// Enter was pressed before the matches of the typed text were known.
     open_when_found: bool,
     /// Files in the order they were last in front, the newest first.
-    recent: Vec<PathBuf>,
+    recent: Vec<RawPath>,
     /// The activations of documents that `recent` includes.
     activations: u64,
 }
 
 struct Inner {
     workspace: Rc<ProjectWorkspace>,
+    /// Where the files are.
+    host: Host,
     /// What it searched for last is kept for the next start.
     text_search: project_search::Search,
     /// How many matching files are listed; read on every draw, so a changed
@@ -262,20 +271,46 @@ impl Search {
     fn find(&self, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
         let mut state = self.0.state.borrow_mut();
         if state.finder.is_none() {
-            state.finder = Some(start(cx)?);
+            state.finder = Some(self.start());
         }
         state.place = None;
         state.open_when_found = false;
-        state.results = Arc::default();
+        state.arrived = None;
+        state.results = Results::default();
         state.rows = Rc::default();
         self.sync(&state, cx.shell);
         if let Some(finder) = &state.finder {
             let front = (cx.shell.active_document()).and_then(|document| document.backing_file());
-            let recent = (state.recent.iter()).filter(|file| Some(file.as_path()) != front);
+            let recent = (state.recent.iter()).filter(|file| Some(&***file) != front);
             finder.start_over(recent.cloned().collect());
         }
         cx.shell.show_view(ViewId::literal(VIEW_FILES));
         Ok(())
+    }
+
+    /// Starts to look for files, and shows what is found.
+    fn start(&self) -> Finder {
+        let running = self.0.host.start(FindFiles::default(), |told, cx| {
+            let Some(search) = cx.services.get::<Self>() else {
+                return;
+            };
+            match told {
+                Told::Event(results) => {
+                    search.0.state.borrow_mut().arrived = Some(results);
+                    search.results_arrived(cx);
+                }
+                Told::Ended(ended) => {
+                    // The next search starts it again.
+                    let ended_finder = search.0.state.borrow_mut().finder.take();
+                    drop(ended_finder);
+                    if let Err(reason) = ended {
+                        let failure = format!("Files are not found any more: {reason}");
+                        cx.shell.report_failure(failure);
+                    }
+                }
+            }
+        });
+        Finder::new(move |ask| running.send(ask))
     }
 
     /// Ordinary walks exclude caches even before Cargo resolves a graph.
@@ -331,40 +366,39 @@ impl Search {
                 .any(|project| *project.root == *candidate.root))
     }
 
-    /// Takes the newest answer of the worker. Returns whether it is still
-    /// looking for one, and then the rows stay as they are.
+    /// Takes the newest results. Returns whether those of the last request are still to
+    /// come, and then the rows stay as they are.
     fn take_results(&self, state: &mut State, name_projects: bool) -> bool {
-        let results = state.finder.as_ref().map(Finder::poll).unwrap_or_default();
-        if results.busy {
+        let newest = state.arrived.as_ref().unwrap_or(&state.results);
+        let finder = state.finder.as_ref();
+        if finder.is_some_and(|finder| !finder.is_answered_by(newest)) {
             return true;
         }
         let shown = (self.0.limit.get(), name_projects);
-        if !Arc::ptr_eq(&results, &state.results) || shown != state.shown {
-            let rows = (results.files.iter().take(shown.0)).map(|found| row(found, name_projects));
-            state.rows = Rc::new(rows.collect());
-            state.results = results;
+        let arrived = state.arrived.take();
+        if arrived.is_some() || shown != state.shown {
+            state.results = arrived.unwrap_or_else(|| std::mem::take(&mut state.results));
+            let found = state.results.files.iter().take(shown.0);
+            state.rows = Rc::new(found.map(|found| row(found, name_projects)).collect());
             state.shown = shown;
         }
         false
     }
 
     /// Opens the first match of the typed text as soon as it is known.
-    fn submit(&self, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
+    fn submit(&self, cx: &mut CommandContext<'_>) {
         let first = {
             let mut state = self.0.state.borrow_mut();
             let (_, name_projects) = state.shown;
             state.open_when_found = self.take_results(&mut state, name_projects);
             if state.open_when_found {
-                return Ok(());
+                return;
             }
             state.results.files.first().map(|found| found.file.clone())
         };
         match first {
             Some(file) => self.open(file, cx),
-            None => {
-                cx.shell.set_status("No file matches");
-                Ok(())
-            }
+            None => cx.shell.set_status("No file matches"),
         }
     }
 
@@ -372,38 +406,28 @@ impl Search {
     /// was closed.
     fn results_arrived(&self, cx: &mut CommandContext<'_>) {
         let waiting = std::mem::take(&mut self.0.state.borrow_mut().open_when_found);
-        if waiting
-            && cx.shell.is_view_shown(VIEW_FILES)
-            && let Err(error) = self.submit(cx)
-        {
-            cx.shell.report_failure(error.to_string());
+        if waiting && cx.shell.is_view_shown(VIEW_FILES) {
+            self.submit(cx);
         }
     }
 
-    /// Closes the list and opens `file` once a worker has found it on disk.
-    fn open(&self, file: Candidate, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
+    /// Closes the list and opens `file` once it was found on disk.
+    fn open(&self, file: Candidate, cx: &mut CommandContext<'_>) {
         cx.shell.close_dialog();
         let place = self.0.state.borrow().place;
-        let inbox = cx.services.inbox();
-        std::thread::Builder::new()
-            .name("file-finder-open".into())
-            .spawn(move || {
-                let path = file.canonical_path();
-                let _ = inbox.post_blocking(Box::new(move |cx| {
-                    if let Some(search) = cx.services.get::<Search>() {
-                        search.opened(&file, path, place, cx);
-                    }
-                }));
-            })
-            .map(drop)
-            .map_err(|error| CommandError::failed(format!("Cannot open the file: {error}")))
+        let found = self.0.host.ask(FindListed(file.clone()), move |path, cx| {
+            if let Some(search) = cx.services.get::<Self>() {
+                search.opened(&file, path, place, cx);
+            }
+        });
+        found.detach();
     }
 
     /// Finishes opening once the file has been checked.
     fn opened(
         &self,
         candidate: &Candidate,
-        path: Result<PathBuf, String>,
+        path: Result<RawPath, String>,
         place: Option<TextPoint>,
         cx: &mut CommandContext<'_>,
     ) {
@@ -436,26 +460,6 @@ impl Search {
     }
 }
 
-/// Starts the worker, which reports each answer to the finder.
-fn start(cx: &CommandContext<'_>) -> Result<Finder, CommandError> {
-    let inbox = cx.services.inbox();
-    let answered = Arc::new(move || {
-        let _ = inbox.try_post(Box::new(|cx| {
-            if let Some(search) = cx.services.get::<Search>() {
-                search.results_arrived(cx);
-            }
-        }));
-    });
-    Finder::new(Limits::default(), answered)
-        .map_err(|error| CommandError::failed(format!("Cannot start file search: {error}")))
-}
-
-impl ModuleResource for Search {
-    fn shutdown(&self) {
-        self.0.state.borrow_mut().finder.take();
-    }
-}
-
 impl DocumentObserver for Search {
     /// Remembers which file is in front.
     fn documents_changed(&self, shell: &Shell) {
@@ -466,8 +470,8 @@ impl DocumentObserver for Search {
         }
         state.activations = activations;
         if let Some(file) = (shell.active_document()).and_then(|document| document.backing_file()) {
-            state.recent.retain(|known| known != file);
-            state.recent.insert(0, file.to_owned());
+            state.recent.retain(|known| **known != *file);
+            state.recent.insert(0, file.into());
             state.recent.truncate(MAX_RECENT);
         }
     }
@@ -475,7 +479,7 @@ impl DocumentObserver for Search {
     fn files_moved(&self, source: &Path, destination: &Path, _: &mut CommandContext<'_>) {
         for file in &mut self.0.state.borrow_mut().recent {
             if let Some(path) = moved_path(file, source, destination) {
-                *file = path;
+                *file = path.into();
             }
         }
     }
@@ -489,7 +493,7 @@ impl SessionState for Search {
 
     fn restore(&self, saved: &Value, _: bool, _: &mut CommandContext<'_>) {
         self.0.text_search.restore(&saved["search"]);
-        let saved = serde_json::from_value::<Vec<PathBuf>>(saved["recent"].clone());
+        let saved = serde_json::from_value::<Vec<RawPath>>(saved["recent"].clone());
         let mut state = self.0.state.borrow_mut();
         // The documents that were just reopened came to the front in no order
         // that means anything.
@@ -606,16 +610,18 @@ impl ViewProvider for Search {
                 }
                 state.place = place;
                 state.open_when_found = false;
-                Ok(())
             }
             ViewEvent::RowActivate(index) => {
                 let found = (self.0.state.borrow().results.files.get(index))
                     .map(|found| found.file.clone());
-                found.map_or(Ok(()), |file| self.open(file, cx))
+                if let Some(file) = found {
+                    self.open(file, cx);
+                }
             }
             ViewEvent::InputSubmitted(_) => self.submit(cx),
-            _ => Ok(()),
+            _ => {}
         }
+        Ok(())
     }
 }
 
@@ -629,7 +635,7 @@ mod tests {
             file: Candidate {
                 project: "alpha".into(),
                 root: Path::new("/alpha").into(),
-                relative: "src/deep/main.rs".into(),
+                relative: Path::new("src/deep/main.rs").into(),
                 generated: true,
             },
             // The last one belongs to the name of the project.

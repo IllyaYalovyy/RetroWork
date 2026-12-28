@@ -1,119 +1,69 @@
 //! A model that waits for a question, whoever provides it.
 
 use std::{
-    process::{ChildStdin, ChildStdout},
-    sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
-        mpsc::{Sender, channel},
-    },
-    thread,
-    time::Duration,
+    cell::{Cell, RefCell},
+    path::PathBuf,
+    rc::{Rc, Weak},
 };
 
-use retrowork_host::task::{Process, ProcessSpec};
-use retrowork_platform::{CommandContext, Inbox, here};
+use retrowork_host::work::Told;
+use retrowork_platform::{
+    CommandContext,
+    host::{Host, Running},
+};
+use serde_json::Value;
 
-use crate::{Answer, Heard};
+use crate::{
+    Answer, Heard, Topic,
+    files::UseTool,
+    talk::{AskModel, Order, Reached, Said},
+};
 
-/// How long a program may take to say why it stopped.
-pub(crate) const LAST_WORDS: Duration = Duration::from_millis(500);
-
-/// Gets what is heard of a model, on the thread of the window.
-type Reply = Arc<dyn Fn(Heard, &mut CommandContext<'_>) + Send + Sync>;
+/// Gets what is heard of a model.
+type Reply = Box<dyn FnMut(Heard, &mut CommandContext<'_>)>;
 
 /// A model that waits for one question. Dropping it withdraws the question.
-pub struct Listener {
-    /// Takes the question to the thread that talks to the model.
-    question: Option<Sender<(String, Reply)>>,
-    line: Line,
-}
+pub struct Listener(Rc<Asked>);
 
-/// Runs the programs through which a model is reached, one at a time.
-#[derive(Clone, Default)]
-pub(crate) struct Line(Arc<Mutex<LineState>>);
-
-#[derive(Default)]
-struct LineState {
-    /// Whether nobody waits for an answer any more.
-    is_closed: bool,
-    program: Option<Process>,
-}
-
-impl Line {
-    fn state(&self) -> MutexGuard<'_, LineState> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Starts a program, unless the question was withdrawn.
-    pub(crate) fn start(
-        &self,
-        spec: &ProcessSpec,
-    ) -> Result<(Process, ChildStdin, ChildStdout), String> {
-        let mut state = self.state();
-        if state.is_closed {
-            return Err("The question was withdrawn".into());
-        }
-        let started = Process::start(&here(), spec)?;
-        state.program = Some(started.0.clone());
-        Ok(started)
-    }
-
-    fn is_closed(&self) -> bool {
-        self.state().is_closed
-    }
-
-    /// Withdraws the question. The thread that started the program waits for its
-    /// end.
-    fn close(&self) {
-        let mut state = self.state();
-        state.is_closed = true;
-        if let Some(program) = &state.program {
-            program.request_kill();
-        }
-    }
-}
-
-/// Why a program ended without an answer, in its own words.
-pub(crate) fn last_words(program: &Process) -> String {
-    let last = program.stderr_tail(LAST_WORDS).pop();
-    last.unwrap_or_else(|| "The program ended without an answer".into())
+struct Asked {
+    talk: Running<Order>,
+    /// Where the files of the project are.
+    project: Host,
+    /// The folder with the files that the model may see, and the hidden ones among them.
+    folder: Option<PathBuf>,
+    opened: Vec<String>,
+    /// The tool that the model uses.
+    tool: RefCell<Option<Running>>,
+    was_asked: Cell<bool>,
+    /// Whoever asked. Taken out while it hears something.
+    reply: RefCell<Option<Reply>>,
 }
 
 impl Listener {
-    /// Waits for the question on a thread of its own, where `converse` finds the
-    /// answer then. What it tells before arrives through `inbox`.
-    pub(crate) fn new(
-        line: Line,
-        inbox: Inbox,
-        converse: impl FnOnce(&str, &dyn Fn(Heard)) -> Result<Answer, String> + Send + 'static,
-    ) -> Result<Self, String> {
-        let (question, asked) = channel::<(String, Reply)>();
-        let listener = Self {
-            question: Some(question),
-            line: line.clone(),
+    /// Gets a `model` ready on the computer of the user. The files that it may see are on
+    /// that of the `project`.
+    pub(crate) fn new(model: Reached, topic: &Topic, opened: Vec<String>, project: &Host) -> Self {
+        let work = AskModel {
+            model,
+            topic: topic.clone(),
+            opened: opened.clone(),
         };
-        thread::Builder::new()
-            .name("assistant".into())
-            .spawn(move || {
-                if let Ok((question, reply)) = asked.recv() {
-                    let tell = |heard| {
-                        let (reply, line) = (Arc::clone(&reply), line.clone());
-                        // Without a window there is nobody to tell.
-                        let _ = inbox.post_blocking(Box::new(move |cx| {
-                            if !line.is_closed() {
-                                reply(heard, cx);
-                            }
-                        }));
-                    };
-                    tell(Heard::Answer(converse(&question, &tell)));
-                }
-                let program = line.state().program.take();
-                if let Some(program) = program {
-                    program.kill();
-                }
-            })
-            .map_err(|error| format!("Cannot start a thread: {error}"))?;
-        Ok(listener)
+        Self(Rc::new_cyclic(|asked: &Weak<Asked>| {
+            let asked = Weak::clone(asked);
+            Asked {
+                talk: project.own().start(work, move |told, cx| {
+                    if let Some(asked) = asked.upgrade() {
+                        asked.hear(told, cx);
+                    }
+                }),
+                project: project.clone(),
+                folder: topic.folder.clone(),
+                opened,
+                tool: RefCell::default(),
+                was_asked: Cell::default(),
+                reply: RefCell::default(),
+            }
+        }))
     }
 
     /// Asks `question`, the only one of this listener. `reply` gets what is
@@ -121,16 +71,56 @@ impl Listener {
     pub fn ask(
         &mut self,
         question: &str,
-        reply: impl Fn(Heard, &mut CommandContext<'_>) + Send + Sync + 'static,
+        reply: impl FnMut(Heard, &mut CommandContext<'_>) + 'static,
     ) -> Result<(), String> {
-        let asked = self.question.take().ok_or("This was asked already")?;
-        (asked.send((question.to_owned(), Arc::new(reply))))
-            .map_err(|_| "The program has ended".into())
+        if self.0.was_asked.replace(true) {
+            return Err("This was asked already".into());
+        }
+        if !self.0.talk.send(Order::Ask(question.to_owned())) {
+            return Err("The program has ended".into());
+        }
+        *self.0.reply.borrow_mut() = Some(Box::new(reply));
+        Ok(())
     }
 }
 
-impl Drop for Listener {
-    fn drop(&mut self) {
-        self.line.close();
+impl Asked {
+    fn hear(
+        self: &Rc<Self>,
+        told: Told<Said, Result<Answer, String>>,
+        cx: &mut CommandContext<'_>,
+    ) {
+        let heard = match told {
+            Told::Event(Said::Uses { tool, arguments }) => return self.use_tool(tool, arguments),
+            Told::Event(Said::Heard(heard)) => heard,
+            Told::Ended(answer) => Heard::Answer(answer),
+        };
+        let Some(mut reply) = self.reply.take() else {
+            return;
+        };
+        reply(heard, cx);
+        *self.reply.borrow_mut() = Some(reply);
+    }
+
+    /// Uses a tool for the model, beside the files of the project.
+    fn use_tool(self: &Rc<Self>, name: String, arguments: Value) {
+        let Some(folder) = self.folder.clone() else {
+            let refused = Err("There are no files to look at".into());
+            self.talk.send(Order::Used(refused));
+            return;
+        };
+        let work = UseTool {
+            folder,
+            opened: self.opened.clone(),
+            name,
+            arguments,
+        };
+        let asked = Rc::downgrade(self);
+        let using = self.project.ask(work, move |said, _| {
+            if let Some(asked) = asked.upgrade() {
+                asked.talk.send(Order::Used(said));
+            }
+        });
+        *self.tool.borrow_mut() = Some(using);
     }
 }

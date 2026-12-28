@@ -84,7 +84,7 @@ impl Shutdown {
             errors.extend(worker.join().err());
         }
         if let Some(routes) = self.routes {
-            routes.wait();
+            errors.extend(routes.wait());
         }
         if errors.is_empty() {
             Ok(())

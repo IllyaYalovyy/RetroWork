@@ -278,7 +278,8 @@ impl Pane {
             return chosen.map_err(CommandError::failed);
         }
         let Some(action) = link.strip_prefix(LINK) else {
-            return self.comments.follow_link(link, cx.shell);
+            self.comments.follow_link(link, cx.shell);
+            return Ok(());
         };
         let number = |prefix| action.strip_prefix(prefix)?.parse::<u64>().ok();
         let done = if let Some(number) = number(KNOWN) {

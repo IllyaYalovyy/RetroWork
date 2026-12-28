@@ -141,7 +141,17 @@ file before they write it. One that is written all the time is told once a secon
 holds a watcher of the system only while it has files to watch, because each user has
 few of them. If there is none left, it asks again a second later.
 
+`Walk` goes through a folder and all below it without what ignore files leave out, on
+any `FileSystem`. It reads a folder only when what comes after it is asked for, so whoever
+watches each folder that it names misses no change. `Rules` tells of a single path whether
+it is left out.
+
 `Alarm` calls code of the window at a time that it chose, for all that is due by then.
+
+A work can go on for a while after its window has let go of it, and find out then that
+something is lost that the user did, such as a last change that cannot be written.
+`Work::unheard` says what the user has to know of a message that nobody heard. The window
+shows that, or tells it in a dialog before it closes.
 
 Before the window opens, the platform reads its settings, packages and state itself.
 
@@ -1586,16 +1596,16 @@ read.
 ### Text search in projects
 
 `plugins/file-finder/src/project_search.rs` contributes the Search view: a tree
-with a bar and a `FoundList`. Every change of the bar starts a search. The job has
-the options, the projects, and the texts of the open documents, which are shared
-and not copied. A dedicated worker waits until nothing changed for 80 ms and then
-takes the latest job; an earlier one that still runs is cancelled. Updates name the
-number of their search, and only those of the latest are listed. The old lines stay
-until the first update comes: at the end of a short search, and every 250 ms in a
-longer one, which can then be stopped.
+with a bar and a `FoundList`. Every change of the bar starts a search. This happens
+beside the files, in the work `SearchTexts`. It is told the options, the projects and
+which documents are open, with those texts that it does not have yet. It waits until
+nothing changed for 80 ms and then does the latest search; an earlier one that still
+goes on ends. Updates name the number of their search, and only those of the latest are
+listed. The old lines stay until the first update comes: at the end of a short search,
+and every 250 ms in a longer one, which can then be stopped.
 
-`scan.rs` walks each project with the shared ignore configuration and four
-threads. It reads files through the editor's checked UTF-8 reader and takes the
+`scan.rs` goes through one project after the other, and four threads search the files
+that it comes to. It reads files through the editor's checked UTF-8 reader and takes the
 text of open documents in place of theirs. A path in several projects belongs to
 the deepest root. The names, folders and paths that limit a search become one
 `ignore` override per search. A search ends at 1,000 lines. No index is stored.
@@ -1604,9 +1614,10 @@ The provider compares the projects that were searched with those that it would
 search now after every platform turn, and searches again when they differ and the
 view is shown. So a list never has lines of a closed project.
 
-For a replacement the worker also expands the template at every match, from the
+For a replacement the work also expands the template at every match, from the
 same captures, and keeps the text of the file, the parts to replace and the
-identity of the file on the disk. For an open document the provider remembers the
+identity of the file on the disk. The window gets that only when the user replaces, and
+without the lines that are not checked. For an open document the provider remembers the
 document, its revision and its saved state. Each part is shown in its line, so the
 list is the preview, and the check boxes belong to the list.
 
@@ -1660,7 +1671,8 @@ with a name.
 a folder for each repository, and in that a JSON file for each thread. The
 name of a repository's folder comes from the path of its main worktree, so all
 worktrees share it. Files outside a repository belong to the open project
-around them, or to their folder. One thread for one makes a change, reads the
+around them, or to their folder. The work `KeepThreads` has them on the computer of
+the user, also when the code is on another one. For each change it reads the
 file again, applies the change to what is there now and replaces the file, so
 two windows and other programs do not lose each other's remarks. The folders are
 watched, and changes made elsewhere show up at once. A file that cannot be
@@ -1723,8 +1735,8 @@ missing. One about a file outside the worktree goes to the output, and the statu
 bar says so. Changes of more than 256 KB are refused.
 
 **Remarks on code.** The user can also have code reviewed that did not change.
-`code.rs` lists the files of the open project with code, on the thread that also
-reads the comments: only those with an ending from a fixed list, because others
+`code.rs` lists the files of the open project with code, with the question
+`ListCode`: only those with an ending from a fixed list, because others
 can hold secrets, and none that Git ignores, that are hidden or generated, or that
 belong to a dependency or to a repository inside of the project. The dialog
 offers what is around the user first. A folder and the file beside it that has its
@@ -1753,13 +1765,13 @@ module describes a kind of question as a `Topic`: what the model is to do, the
 JSON schema of the answer, and whether a quick model or a capable one is wanted.
 `Assistant::listen` gets a model ready for one question, and `Listener::ask` asks
 it. Dropping the listener withdraws the question. The answer arrives on the thread
-of the window, through the inbox of the module that asked, which can use its own
-services then. The settings of the module apply to the user only, so a project
-cannot choose who gets the code.
+of the window, with the services of the module that asked. The settings of the module
+apply to the user only, so a project cannot choose who gets the code.
 
-A `Listener` has a thread and a `Line`, which runs the programs that reach the
-model, one at a time, and ends them when the question is withdrawn. There are three
-kinds:
+The talk with a model is the work `AskModel`. It is always on the computer of the user,
+because the user has a login there and need not trust another one with it. Its `Line`
+runs the programs that reach the model, one at a time, and ends them when the question
+is withdrawn. There are three kinds:
 
 - `claude.rs` runs `claude`, which waits for the question.
 - `codex.rs` runs `codex` in an empty folder, without its shell, network or access
@@ -1772,9 +1784,13 @@ kinds:
 
 **Files.** A topic can name a folder that the model may read. Claude has its own
 tools for reading and searching, limited to that folder. For the others, `files.rs`
-has such tools. The server gets their results as messages. Codex uses them through
-the Model Context Protocol: `serve.rs` answers it when RetroWork is started with
-`--serve-project-files`, which `main` looks for before anything else.
+has such tools. The files can be on another computer than the talk. So the talk tells
+the window which tool the model uses, the window has the work `UseTool` do it beside the
+files, and what that says goes back the same way. The server gets it as a message. Codex
+wants a program for its tools that speaks the Model Context Protocol. It starts RetroWork
+with `--serve-project-files`, which `main` looks for before anything else. That second
+RetroWork only passes the messages on, through a socket in a folder that nobody else can
+open, to `serve.rs` in the talk.
 
 **Hidden files.** Nobody gets one unless the user lists its path in the settings,
 because files such as `.env` hold secrets. `hidden.rs` has this rule once, in two
@@ -1806,10 +1822,11 @@ as one edit that Undo takes back, and `DocumentSession::replace_selecting` lets
 the editor select its value.
 
 **What is there already.** A function is new if it had no body when the user came to
-its file. While the caret is in one, `reuse.rs` has a thread look for functions of
-the project that are like it. `known.rs` reads the Rust files for that, without
+its file. While the caret is in one, `reuse.rs` has the work `FindAlike` look for
+functions of the project that are like it. `known.rs` reads the Rust files for that, without
 tests, hidden files and what Git ignores, and after the first time only those that
-changed. Open files count as they are in the editor. Two functions are alike if the
+changed. Open files count as they are in the editor: `UnsavedTexts` has the texts that
+are not saved, and the work gets those that it does not have. Two functions are alike if the
 same words are in their names, types and documentation, and a word counts the more
 the fewer functions have it. Without a model, up to three are shown that are much
 alike. A model gets the 20 best once the signature stays as it is for a second and
@@ -1879,7 +1896,9 @@ Nothing runs before the user asks for it, and a new search ends the one before.
 open source documents, and at those that the turn closed, because a file can be saved
 to close its tab. `DocumentSession::baseline` counts how often the saved text was
 replaced, by a save or by a change on disk. When that number grew, the text before and
-the one after go to a worker. A closed file has no session, so whoever changes one
+the one after go to the work `KeepVersions`, which has the texts on the computer of the
+user, also when the file is on another one. A closed file has no session, so whoever
+changes one
 reports the old text with `Shell::files_replaced`: a workspace edit and its undo, and
 the discard of a change. `DocumentObserver::files_replaced` hears of it, and
 `files_moved` takes the versions along with a file.
@@ -1888,9 +1907,9 @@ The store has a folder in the state directory, `history`, with one folder for ea
 file. That has the name of the file and a digest of its path, and holds the path and
 one plain file for each text, named after its time. A text is written beside the others
 and renamed, so a crash leaves only whole ones. They can be found and read without the
-application, and only by the user, because a text may have secrets. The worker deletes
+application, and only by the user, because a text may have secrets. The work deletes
 what is too old or too much: for one file after each save, for all of them at its
-start.
+start. A text that cannot be kept is told in Output.
 
 The view is a review with a single file, whose bases are the versions. It holds the
 file's ordinary document like the review of a project, so the comparison follows what

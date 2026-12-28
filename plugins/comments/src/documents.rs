@@ -10,6 +10,7 @@ use std::{
 use retrowork_platform::{
     GutterMark, GutterShape, Tone,
     document_session::{DocumentSession, LineTint},
+    host::Running,
 };
 use ropey::Rope;
 
@@ -48,14 +49,15 @@ pub(crate) struct Shown {
 #[derive(Debug)]
 pub(crate) struct Open {
     pub(crate) path: PathBuf,
-    /// `None` until the worker has found out where the comments belong.
+    /// `None` until it is known where the comments belong.
     pub(crate) file: Option<File>,
     /// The state of the text that the places are for.
     pub(crate) revision: u64,
     pub(crate) text: Rope,
     pub(crate) places: BTreeMap<ThreadId, Place>,
-    /// The threads whose lines the worker looks for.
+    /// The threads whose lines are looked for, all by one question.
     pub(crate) asked: BTreeSet<ThreadId>,
+    pub(crate) question: Option<Running>,
     /// The revision of the threads that were last looked through for ones on
     /// this file.
     pub(crate) checked: Option<u64>,
@@ -71,6 +73,7 @@ impl Open {
             text: session.text(),
             places: BTreeMap::new(),
             asked: BTreeSet::new(),
+            question: None,
             checked: None,
             shown: Shown::default(),
         }
@@ -89,10 +92,11 @@ impl Open {
         true
     }
 
-    /// Takes over the places that the worker found in an earlier `text`.
+    /// Takes over the places that were found in an earlier `text`.
     pub(crate) fn found(&mut self, text: &Rope, places: Vec<(ThreadId, Place)>) {
+        let asked = std::mem::take(&mut self.asked);
         let mut places: BTreeMap<_, _> = (places.into_iter())
-            .filter(|(id, _)| self.asked.remove(id))
+            .filter(|(id, _)| asked.contains(id))
             .collect();
         follow(text, &self.text, places.values_mut());
         self.places.append(&mut places);

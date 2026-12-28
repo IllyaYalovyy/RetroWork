@@ -10,7 +10,7 @@ use retrowork_host::{
     AtEnd, Stop,
     place::Place,
     task::{self, TaskOutcome},
-    work::{Cancellation, Link, Lost, Question, Work},
+    work::{Cancellation, Link, Lost, Question, Told, Work},
 };
 use serde::{Deserialize, Serialize};
 
@@ -52,6 +52,17 @@ impl Work for MakeCommit {
 
     fn lost(lost: Lost) -> Self::Answer {
         Err(lost.into())
+    }
+
+    fn unheard(told: Told<&Printed, &Self::Answer>) -> Option<String> {
+        let reason = match told {
+            Told::Ended(Err(reason)) => reason.clone(),
+            Told::Ended(Ok(outcome)) if !outcome.succeeded() => {
+                format!("Git ended with {outcome:?}")
+            }
+            _ => return None,
+        };
+        Some(format!("The commit was not made: {reason}"))
     }
 }
 

@@ -12,7 +12,7 @@ use retrowork_host::{
     Route,
     files::{Files, Memory},
     place::Place,
-    work::{Link, Lost, Question, Told, Work, Works},
+    work::{Link, Lost, Never, Question, Told, Work, Works},
 };
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandError, Module, ModuleManifest, Platform,
@@ -74,6 +74,35 @@ impl Work for Count {
     }
 }
 
+/// Tells that something is lost, at once or when nobody listens any more.
+#[derive(Serialize, Deserialize)]
+struct Lose {
+    is_late: bool,
+}
+
+impl Work for Lose {
+    const NAME: &'static str = "lose";
+    type Request = Never;
+    type Event = String;
+    type Answer = ();
+
+    fn run(self, _: &Place, link: &Link<Never, String>) {
+        if self.is_late {
+            let _ = link.requests().recv();
+        }
+        link.tell("the last change is lost".into());
+    }
+
+    fn lost(_: Lost) {}
+
+    fn unheard(told: Told<&String, &()>) -> Option<String> {
+        match told {
+            Told::Event(problem) => Some(problem.clone()),
+            Told::Ended(()) => None,
+        }
+    }
+}
+
 /// Offers its services to the test.
 struct Tester(Rc<RefCell<Vec<Host>>>);
 
@@ -86,7 +115,7 @@ impl Module for Tester {
     }
 
     fn works(&self, works: &mut Works) {
-        works.add::<Read>().add::<Count>();
+        works.add::<Read>().add::<Count>().add::<Lose>();
     }
 
     fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
@@ -110,7 +139,7 @@ impl Fixture {
         files.write(Path::new("/a"), b"/b").unwrap();
         files.write(Path::new("/b"), b"the end").unwrap();
         let mut works = Works::default();
-        works.add::<Read>().add::<Count>();
+        works.add::<Read>().add::<Count>().add::<Lose>();
         let project = Route::Here(Place::without_programs(Arc::clone(&files), works));
         let hosts = Rc::default();
         let platform = Platform::builder()
@@ -236,6 +265,39 @@ fn nobody_is_told_after_letting_go() {
     fixture.pump_until_let_go();
     fixture.platform.settle(LIMIT);
     assert_eq!(*heard.borrow(), ["Event(0)", "Event(1)"]);
+}
+
+#[test]
+fn the_user_hears_what_is_lost_after_letting_go() {
+    let problem = "the last change is lost";
+    for is_late in [false, true] {
+        println!("late: {is_late}");
+        // While the window is open.
+        let mut fixture = Fixture::new();
+        drop(
+            fixture
+                .project
+                .start(Lose { is_late }, |_, _| panic!("nobody listens")),
+        );
+        let end = Instant::now() + LIMIT;
+        while fixture.platform.shell().status() != problem {
+            assert!(Instant::now() < end, "the user heard nothing");
+            fixture.platform.wait(Duration::from_millis(5));
+            fixture.platform.pump();
+        }
+        let shutdown = fixture.platform.begin_shutdown().unwrap();
+        assert_eq!(shutdown.shutdown(LIMIT), Ok(()), "it was told once");
+
+        // When it closes, also if the window was told and had no turn since.
+        let fixture = Fixture::new();
+        let work = fixture
+            .project
+            .start(Lose { is_late }, |_, _| panic!("it had no turn"));
+        assert!(is_late || fixture.platform.wait(LIMIT));
+        let shutdown = fixture.platform.begin_shutdown().unwrap();
+        assert_eq!(shutdown.shutdown(LIMIT), Err(problem.into()));
+        drop(work);
+    }
 }
 
 #[test]

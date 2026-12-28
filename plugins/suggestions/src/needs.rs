@@ -13,7 +13,8 @@ use std::{
 use retrowork_assistant::{Answer, Assistant, Heard, Listener};
 use retrowork_language_server::{LanguageServers, RequestError, RequestHandle};
 use retrowork_platform::{
-    CommandContext, DocumentId, DocumentObserver, Inbox, Shell, document_session::DocumentSession,
+    Alarm, CommandContext, DocumentId, DocumentObserver, Shell, document_session::DocumentSession,
+    host::Host,
 };
 use retrowork_projects::ProjectWorkspace;
 use ropey::Rope;
@@ -21,7 +22,6 @@ use serde_json::Value;
 
 use crate::{
     VIEW_SUGGESTIONS,
-    alarm::Alarm,
     caret::{Caret, Place},
     code::{Addition, Code, Kind, Part, lines_around},
     edited,
@@ -135,7 +135,8 @@ pub(crate) struct Needs {
     assistant: Rc<Assistant>,
     workspace: Rc<ProjectWorkspace>,
     servers: Rc<LanguageServers>,
-    inbox: Inbox,
+    /// Where the files of the projects are.
+    host: Host,
     alarm: Alarm,
     state: RefCell<State>,
     /// For the answers of a language server, which arrive later.
@@ -282,14 +283,14 @@ impl Needs {
         assistant: Rc<Assistant>,
         workspace: Rc<ProjectWorkspace>,
         servers: Rc<LanguageServers>,
-        inbox: Inbox,
+        host: Host,
     ) -> Rc<Self> {
         Rc::new_cyclic(|me| Self {
             assistant,
             workspace,
             servers,
-            alarm: Alarm::new(inbox.clone()),
-            inbox,
+            alarm: crate::alarm(&host),
+            host,
             state: RefCell::default(),
             me: me.clone(),
         })
@@ -579,7 +580,7 @@ impl Needs {
         let ready = ready.filter(|(other, _)| discriminant(other) == discriminant(&kind));
         let mut listener = match ready {
             Some((_, listener)) => listener,
-            None => match (self.assistant).listen(&fields::topic(&kind), self.inbox.clone()) {
+            None => match (self.assistant).listen(&fields::topic(&kind), &self.host) {
                 Ok(listener) => listener,
                 Err(problem) => return state.remember(key, Err(problem)),
             },

@@ -1,45 +1,48 @@
-//! The background worker that owns the catalog and the matcher.
+//! Finds files of the open projects by their names.
 //!
-//! The UI thread only posts requests and copies finished results. Reading
-//! directories, applying file changes and matching happen on one worker thread,
-//! so the UI never waits on the filesystem or on Nucleo. Requests are
-//! coalesced: only the newest project set and query are acted on, and a
-//! result is published only if no request arrived while it was computed.
+//! The list of the files and the matcher are beside the files, in the work [`FindFiles`].
+//! The window tells it what to look for and gets the best matches, so nothing there waits
+//! for the files or for Nucleo. Requests that arrive while something is read are joined:
+//! only the newest projects and the newest text count.
 
 use crate::catalog::{Candidate, Catalog, Limits, Roots, concerns_a_project};
-use notify::{Event, EventKind, RecommendedWatcher};
+use crossbeam_channel::{Receiver, after, bounded, never, select};
+use notify::{Event, EventKind};
 use nucleo::{
     Matcher, Nucleo,
     pattern::{CaseMatching, Normalization},
 };
+use retrowork_host::{
+    RawPath,
+    files::Files,
+    place::Place,
+    work::{Link, Lost, Work},
+};
 use retrowork_projects::OpenProject;
+use serde::{Deserialize, Serialize};
 use std::{
+    cell::{Cell, RefCell},
     cmp::Reverse,
     collections::BTreeSet,
     path::PathBuf,
-    sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc,
-    },
-    thread,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
 };
 
-/// Most matches copied to the UI per query.
+/// Most matches told per query.
 pub(crate) const RESULT_LIMIT: usize = 200;
 /// Longest query used, in characters.
 const MAX_QUERY: usize = 1024;
 /// How long a change waits for others before it is applied, so that a burst
 /// of them is applied once.
 const DEBOUNCE: Duration = Duration::from_millis(100);
-/// How often the worker checks a running match when it has no notification.
+/// How often a running match is looked at when nothing tells about it.
 const MATCH_POLL: Duration = Duration::from_millis(16);
 /// Most changed paths remembered; more mean a full rescan.
 const MAX_CHANGED_PATHS: usize = 10_000;
 
 /// A file that matches a query.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Found {
     pub file: Candidate,
     /// Which characters of its path match, in order. Higher positions belong to
@@ -47,30 +50,331 @@ pub(crate) struct Found {
     pub letters: Vec<usize>,
 }
 
-/// The latest completed query. While `busy`, nothing else is meaningful.
-#[derive(Debug, Default)]
+/// What was found.
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Results {
+    /// How many requests this takes into account, counted from the first one.
+    pub answers: u64,
     pub files: Vec<Found>,
     pub total: u32,
     pub matched: u32,
-    pub busy: bool,
     /// Whether these are the files used last, because nothing is searched for.
     pub recent: bool,
     pub truncated: bool,
     pub errors: Vec<String>,
 }
 
-#[derive(Default)]
-struct Request {
-    projects: Vec<OpenProject>,
-    include_generated: bool,
-    query: String,
-    /// The files used before, the last one first.
-    recent: Arc<[PathBuf]>,
-    /// Counts requests to read every project again.
-    rescans: u64,
+/// Finds files of projects by their names, as often as the window asks, until it ends
+/// this. New results come also when the files have changed.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub(crate) struct FindFiles {
+    pub limits: Limits,
 }
 
+/// What [`FindFiles`] is asked for.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) enum Ask {
+    /// Lists the files of exactly these projects, with generated ones if that is set.
+    Projects(Vec<OpenProject>, bool),
+    /// Reads every project again, recovering from changes that were never reported.
+    Refresh,
+    /// Finds this text. Smart case applies.
+    Text(String),
+    /// Forgets the text. The answer has those of these files that still exist, or all
+    /// files if there are none. In later answers they come before the files that match
+    /// as well as they do.
+    StartOver(Vec<RawPath>),
+}
+
+/// The window's end of [`FindFiles`]. The work ends when this is dropped.
+pub(crate) struct Finder {
+    /// Hands a request to the work, unless that has ended.
+    send: Box<dyn Fn(Ask) -> bool>,
+    asked: Cell<u64>,
+    projects: RefCell<(Vec<OpenProject>, bool)>,
+    text: RefCell<String>,
+}
+
+impl Finder {
+    pub fn new(send: impl Fn(Ask) -> bool + 'static) -> Self {
+        Self {
+            send: Box::new(send),
+            asked: Cell::new(0),
+            projects: RefCell::default(),
+            text: RefCell::default(),
+        }
+    }
+
+    fn ask(&self, ask: Ask) {
+        if (self.send)(ask) {
+            self.asked.set(self.asked.get() + 1);
+        }
+    }
+
+    /// Whether these are the results of all that was asked for.
+    pub fn is_answered_by(&self, results: &Results) -> bool {
+        results.answers == self.asked.get()
+    }
+
+    /// Sets the open projects. Does nothing when nothing changed, so it can
+    /// be called on every render.
+    pub fn set_projects(&self, projects: Vec<OpenProject>, include_generated: bool) {
+        let wanted = (projects, include_generated);
+        if *self.projects.borrow() != wanted {
+            self.projects.replace(wanted.clone());
+            self.ask(Ask::Projects(wanted.0, wanted.1));
+        }
+    }
+
+    /// Reads every project again.
+    pub fn refresh(&self) {
+        self.ask(Ask::Refresh);
+    }
+
+    /// Finds a text, of which only so much counts as somebody would type.
+    pub fn query(&self, text: &str) {
+        let text: String = text.chars().take(MAX_QUERY).collect();
+        if *self.text.borrow() != text {
+            self.text.replace(text.clone());
+            self.ask(Ask::Text(text));
+        }
+    }
+
+    /// Forgets the text. The files of `recent`, the last one first, come first from now on.
+    pub fn start_over(&self, recent: Vec<RawPath>) {
+        self.text.take();
+        self.ask(Ask::StartOver(recent));
+    }
+}
+
+impl Work for FindFiles {
+    const NAME: &'static str = "find files by name";
+    type Request = Ask;
+    type Event = Results;
+    /// Why nothing is found any more.
+    type Answer = Result<(), String>;
+
+    fn run(self, place: &Place, link: &Link<Ask, Results>) -> Self::Answer {
+        let (wake, woken) = bounded(1);
+        let changes = Arc::new(Mutex::new(Changes::default()));
+        let roots = Roots::default();
+        let paths = nucleo::Config::DEFAULT.match_paths();
+        let matcher = {
+            let wake = wake.clone();
+            let wake = move || {
+                let _ = wake.try_send(());
+            };
+            Nucleo::new(paths.clone(), Arc::new(wake), Some(1), 1)
+        };
+        let files = place.files();
+        let watcher = {
+            let (roots, changes) = (Arc::clone(&roots), Arc::clone(&changes));
+            files.watcher(Box::new(move |event| {
+                record(&roots, &changes, event);
+                let _ = wake.try_send(());
+            }))
+        };
+        let problem = watcher.as_ref().err().map(ToString::to_string);
+        let mut catalog = Catalog::new(
+            Files::clone(files),
+            self.limits,
+            matcher,
+            watcher.ok(),
+            roots,
+        );
+        if let Some(problem) = problem {
+            catalog.note(format!("Changes are not tracked: {problem}"));
+        }
+        let mut search = Search {
+            link,
+            asked: RefCell::default(),
+            catalog,
+            changes,
+            marker: Matcher::new(paths),
+            applied: 0,
+            refreshes: 0,
+            text: String::new(),
+            is_matching: false,
+            revision: 0,
+            told: None,
+        };
+        while search.wait(&woken) {
+            if search.read() {
+                search.answer();
+            }
+        }
+        Ok(())
+    }
+
+    fn lost(lost: Lost) -> Self::Answer {
+        Err(lost.into())
+    }
+}
+
+/// All that the window has asked for, as it counts now.
+#[derive(Default)]
+struct Asked {
+    /// How many requests there were.
+    count: u64,
+    projects: Vec<OpenProject>,
+    include_generated: bool,
+    /// Another number when the projects are others or are to be read again. Then a
+    /// read that goes on is of no use.
+    generation: u64,
+    refreshes: u64,
+    text: String,
+    recent: Vec<RawPath>,
+    /// Whether the user has just begun to search.
+    is_begun: bool,
+}
+
+impl Asked {
+    fn take(&mut self, ask: Ask) {
+        self.count += 1;
+        match ask {
+            Ask::Projects(projects, include_generated) => {
+                self.projects = projects;
+                self.include_generated = include_generated;
+                self.generation += 1;
+            }
+            Ask::Refresh => {
+                self.refreshes += 1;
+                self.generation += 1;
+            }
+            Ask::Text(text) => self.text = text,
+            Ask::StartOver(recent) => {
+                self.text.clear();
+                self.recent = recent;
+                self.is_begun = true;
+            }
+        }
+    }
+}
+
+struct Search<'a> {
+    link: &'a Link<Ask, Results>,
+    asked: RefCell<Asked>,
+    catalog: Catalog,
+    /// What the files tell about themselves.
+    changes: Arc<Mutex<Changes>>,
+    /// Finds the letters that match.
+    marker: Matcher,
+    /// Which generation of requests the catalog is for.
+    applied: u64,
+    refreshes: u64,
+    /// The text that the matcher looks for.
+    text: String,
+    is_matching: bool,
+    /// Another number whenever the list may be another one.
+    revision: u64,
+    /// The requests and the list that the last results were for.
+    told: Option<(u64, u64)>,
+}
+
+impl Search<'_> {
+    /// Waits until there may be something to do. Returns false once the window has ended
+    /// this.
+    fn wait(&mut self, woken: &Receiver<()>) -> bool {
+        let pause = if self.asked.get_mut().generation != self.applied {
+            Some(Duration::ZERO)
+        } else if self.is_matching {
+            Some(MATCH_POLL)
+        } else {
+            lock(&self.changes).due_in()
+        };
+        select! {
+            recv(self.link.requests()) -> ask => match ask {
+                Ok(ask) => self.asked.get_mut().take(ask),
+                Err(_) => return false,
+            },
+            recv(woken) -> _ => {}
+            recv(pause.map_or_else(never, after)) -> _ => {}
+        }
+        !self.link.is_over()
+    }
+
+    /// Has the list say what is asked for and what the files are now. Returns false when
+    /// a newer request makes that useless, and then it is still to be done.
+    fn read(&mut self) -> bool {
+        let (link, asked) = (self.link, &self.asked);
+        let take_all = || {
+            let mut asked = asked.borrow_mut();
+            link.requests().try_iter().for_each(|ask| asked.take(ask));
+        };
+        take_all();
+        let generation = asked.borrow().generation;
+        let is_useless = || {
+            take_all();
+            link.is_over() || asked.borrow().generation != generation
+        };
+        if self.applied != generation {
+            let (projects, include_generated) = {
+                let asked = asked.borrow();
+                (asked.projects.clone(), asked.include_generated)
+            };
+            if !(self.catalog).set_projects(&projects, include_generated, &is_useless) {
+                return false;
+            }
+            self.applied = generation;
+        }
+        let refreshes = asked.borrow().refreshes;
+        let mut changes = lock(&self.changes).take_due();
+        let is_read_again = refreshes != self.refreshes || changes.lost || changes.rescan;
+        if is_read_again {
+            if !self.catalog.rescan(&is_useless) {
+                changes.rescan = true;
+                lock(&self.changes).restore(changes);
+                return false;
+            }
+            if changes.lost {
+                self.catalog.note_lost();
+            }
+            self.refreshes = refreshes;
+        } else if !changes.paths.is_empty() {
+            self.catalog.apply_changes(&changes.paths, &is_useless);
+            if is_useless() {
+                lock(&self.changes).restore(changes);
+                return false;
+            }
+        }
+        if self.catalog.flush() || is_read_again {
+            self.revision += 1;
+        }
+        true
+    }
+
+    /// Tells what matches as soon as that is known, unless the window knows it. So what
+    /// changes nothing, such as events of other files, does not make it draw again.
+    fn answer(&mut self) {
+        let asked = self.asked.get_mut();
+        if self.text != asked.text {
+            self.catalog.matcher().pattern.reparse(
+                0,
+                &asked.text,
+                CaseMatching::Smart,
+                Normalization::Smart,
+                false,
+            );
+            self.text.clone_from(&asked.text);
+        }
+        self.is_matching = self.catalog.matcher().tick(0).running;
+        let now = (asked.count, self.revision);
+        if self.is_matching || self.told == Some(now) {
+            return;
+        }
+        self.link.tell(Results {
+            answers: asked.count,
+            ..results(&mut self.catalog, &asked.recent, &mut self.marker)
+        });
+        self.told = Some(now);
+        if std::mem::take(&mut asked.is_begun) && !self.catalog.is_followed() {
+            // The files can have changed since the user searched last.
+            lock(&self.changes).read_again();
+        }
+    }
+}
+
+/// What the files have told and the list does not have yet.
 #[derive(Default)]
 struct Changes {
     paths: BTreeSet<PathBuf>,
@@ -89,6 +393,11 @@ impl Changes {
 
     fn lose(&mut self) {
         self.lost = true;
+        self.touch();
+    }
+
+    fn read_again(&mut self) {
+        self.rescan = true;
         self.touch();
     }
 
@@ -131,41 +440,13 @@ impl Changes {
     }
 }
 
-struct Shared {
-    request: Mutex<Request>,
-    /// Advances whenever published results become outdated.
-    revision: AtomicU64,
-    /// Advances when the project set changes; ends any directory read in progress.
-    projects: AtomicU64,
-    stopped: AtomicBool,
-    changes: Mutex<Changes>,
-    /// Roots of the projects the worker holds, for dropping events that concern none.
-    roots: Roots,
-    /// How often the worker read files again or applied changes after a
-    /// request; tests use it to show that idle events cause no work.
-    #[cfg(test)]
-    reads: AtomicU64,
-    result: Mutex<(u64, Arc<Results>)>,
-}
-
-/// Makes the results published so far obsolete, as a changed file list does.
-/// Returns the revision of the answer being computed: `seen` plus one, or
-/// `seen` unchanged when a newer request arrived meanwhile, so that this
-/// answer is never published for that request.
-fn outdate(revision: &AtomicU64, seen: u64) -> u64 {
-    match revision.compare_exchange(seen, seen + 1, Ordering::AcqRel, Ordering::Acquire) {
-        Ok(_) => seen + 1,
-        Err(_) => seen,
-    }
-}
-
 /// Remembers the paths a watcher reported that concern an open project, and
 /// that some were missed when it reports an error or too many paths. Opening
 /// or reading a file is not a change. Events for other files, such as those of
 /// a busy parent directory, cost nothing and never cause a rescan.
-fn record(shared: &Shared, event: notify::Result<Event>) {
-    let roots = lock(&shared.roots);
-    let mut changes = lock(&shared.changes);
+fn record(roots: &Roots, changes: &Mutex<Changes>, event: notify::Result<Event>) {
+    let roots = lock(roots);
+    let mut changes = lock(changes);
     match event {
         Err(_) => changes.lose(),
         Ok(event) if matches!(event.kind, EventKind::Access(_)) => {}
@@ -186,273 +467,9 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Handle to the worker. Dropping it stops the worker without waiting for it.
-pub(crate) struct Finder {
-    shared: Arc<Shared>,
-    wake: mpsc::SyncSender<()>,
-}
-
-impl Finder {
-    /// Starts the worker. `changed` runs on the worker after each completed
-    /// query; it must schedule a UI refresh without blocking.
-    pub fn new(limits: Limits, changed: Arc<dyn Fn() + Send + Sync>) -> std::io::Result<Self> {
-        Self::start(limits, changed, true)
-    }
-
-    fn start(
-        limits: Limits,
-        changed: Arc<dyn Fn() + Send + Sync>,
-        watch: bool,
-    ) -> std::io::Result<Self> {
-        let shared = Arc::new(Shared {
-            request: Mutex::new(Request::default()),
-            revision: AtomicU64::new(0),
-            projects: AtomicU64::new(0),
-            stopped: AtomicBool::new(false),
-            changes: Mutex::new(Changes::default()),
-            roots: Roots::default(),
-            #[cfg(test)]
-            reads: AtomicU64::new(0),
-            result: Mutex::new((0, Arc::default())),
-        });
-        let (wake, receive) = mpsc::sync_channel(1);
-        let worker = Worker {
-            shared: shared.clone(),
-            receive,
-            wake: wake.clone(),
-            limits,
-            changed,
-            watch,
-        };
-        thread::Builder::new()
-            .name("file-finder".into())
-            .spawn(move || worker.run())?;
-        Ok(Self { shared, wake })
-    }
-
-    /// Sets the open projects. Does nothing when nothing changed, so it can
-    /// be called on every render. Candidates of closed projects stop being
-    /// results immediately.
-    pub fn set_projects(&self, projects: Vec<OpenProject>, include_generated: bool) {
-        {
-            let mut request = lock(&self.shared.request);
-            if request.projects == projects && request.include_generated == include_generated {
-                return;
-            }
-            request.projects = projects;
-            request.include_generated = include_generated;
-            self.shared.projects.fetch_add(1, Ordering::AcqRel);
-            self.shared.revision.fetch_add(1, Ordering::AcqRel);
-        }
-        let _ = self.wake.try_send(());
-    }
-
-    /// Reads every project again, recovering from changes that were never reported.
-    pub fn refresh(&self) {
-        {
-            let mut request = lock(&self.shared.request);
-            request.rescans += 1;
-            self.shared.projects.fetch_add(1, Ordering::AcqRel);
-            self.shared.revision.fetch_add(1, Ordering::AcqRel);
-        }
-        let _ = self.wake.try_send(());
-    }
-
-    /// Sets the fuzzy pattern; smart case applies. Superseded queries are skipped.
-    pub fn query(&self, text: &str) {
-        self.search(text.chars().take(MAX_QUERY).collect(), None);
-    }
-
-    /// Clears the pattern. The answer then holds the files of `recent` that
-    /// still exist, or all files if there are none. In later answers they come
-    /// before the files that match as well as they do.
-    pub fn start_over(&self, recent: Vec<PathBuf>) {
-        self.search(String::new(), Some(recent.into()));
-    }
-
-    fn search(&self, query: String, recent: Option<Arc<[PathBuf]>>) {
-        {
-            let mut request = lock(&self.shared.request);
-            let recent = recent.unwrap_or_else(|| request.recent.clone());
-            if request.query == query && request.recent == recent {
-                return;
-            }
-            request.query = query;
-            request.recent = recent;
-            self.shared.revision.fetch_add(1, Ordering::AcqRel);
-        }
-        let _ = self.wake.try_send(());
-    }
-
-    /// The latest results, or a busy marker while a request is being answered.
-    /// Never waits for the worker.
-    pub fn poll(&self) -> Arc<Results> {
-        let result = lock(&self.shared.result);
-        if result.0 == self.shared.revision.load(Ordering::Acquire) {
-            result.1.clone()
-        } else {
-            Arc::new(Results {
-                busy: true,
-                ..Results::default()
-            })
-        }
-    }
-}
-
-impl Drop for Finder {
-    fn drop(&mut self) {
-        self.shared.stopped.store(true, Ordering::Release);
-        self.shared.projects.fetch_add(1, Ordering::AcqRel);
-        let _ = self.wake.try_send(());
-    }
-}
-
-struct Worker {
-    shared: Arc<Shared>,
-    receive: mpsc::Receiver<()>,
-    wake: mpsc::SyncSender<()>,
-    limits: Limits,
-    changed: Arc<dyn Fn() + Send + Sync>,
-    watch: bool,
-}
-
-impl Worker {
-    /// Reports changes to the worker as they happen.
-    fn watcher(&self) -> Result<RecommendedWatcher, notify::Error> {
-        let shared = self.shared.clone();
-        let wake = self.wake.clone();
-        notify::recommended_watcher(move |event| {
-            record(&shared, event);
-            let _ = wake.try_send(());
-        })
-    }
-
-    fn run(self) {
-        let shared = &self.shared;
-        let wake = self.wake.clone();
-        let matcher = Nucleo::new(
-            nucleo::Config::DEFAULT.match_paths(),
-            Arc::new(move || {
-                let _ = wake.try_send(());
-            }),
-            Some(1),
-            1,
-        );
-        let mut notice = None;
-        let watcher = if self.watch {
-            self.watcher()
-                .map_err(|error| notice = Some(format!("Changes are not tracked: {error}")))
-                .ok()
-        } else {
-            None
-        };
-        let mut catalog = Catalog::new(self.limits, matcher, watcher, shared.roots.clone());
-        let mut marker = Matcher::new(nucleo::Config::DEFAULT.match_paths());
-        if let Some(notice) = notice {
-            catalog.note(notice);
-        }
-        let mut applied_projects = 0;
-        let mut rescanned = 0;
-        let mut query = String::new();
-        let mut pending = false;
-        loop {
-            let wait = if pending {
-                Some(MATCH_POLL)
-            } else {
-                lock(&shared.changes).due_in()
-            };
-            let woken = match wait {
-                Some(wait) => self.receive.recv_timeout(wait),
-                None => self
-                    .receive
-                    .recv()
-                    .map_err(|_| mpsc::RecvTimeoutError::Disconnected),
-            };
-            if let Err(mpsc::RecvTimeoutError::Disconnected) = woken {
-                break;
-            }
-            if shared.stopped.load(Ordering::Acquire) {
-                break;
-            }
-            let (request, mut revision, generation) = {
-                let request = lock(&shared.request);
-                let snapshot = Request {
-                    projects: request.projects.clone(),
-                    include_generated: request.include_generated,
-                    query: request.query.clone(),
-                    recent: request.recent.clone(),
-                    rescans: request.rescans,
-                };
-                (
-                    snapshot,
-                    shared.revision.load(Ordering::Acquire),
-                    shared.projects.load(Ordering::Acquire),
-                )
-            };
-            let cancelled = || {
-                shared.stopped.load(Ordering::Acquire)
-                    || shared.projects.load(Ordering::Acquire) != generation
-            };
-            if applied_projects != generation {
-                if !catalog.set_projects(&request.projects, request.include_generated, &cancelled) {
-                    continue;
-                }
-                applied_projects = generation;
-            }
-            let mut changes = lock(&shared.changes).take_due();
-            let mut read_again = false;
-            if request.rescans != rescanned || changes.lost || changes.rescan {
-                if !catalog.rescan(&cancelled) {
-                    // A newer request interrupted it; the work stays due.
-                    changes.rescan = true;
-                    lock(&shared.changes).restore(changes);
-                    continue;
-                }
-                if changes.lost {
-                    catalog.note_lost();
-                }
-                rescanned = request.rescans;
-                read_again = true;
-                #[cfg(test)]
-                shared.reads.fetch_add(1, Ordering::AcqRel);
-            } else if !changes.paths.is_empty() {
-                #[cfg(test)]
-                shared.reads.fetch_add(1, Ordering::AcqRel);
-                catalog.apply_changes(&changes.paths, &cancelled);
-                if cancelled() {
-                    lock(&shared.changes).restore(changes);
-                    continue;
-                }
-            }
-            if catalog.flush() || read_again {
-                revision = outdate(&shared.revision, revision);
-            }
-            if query != request.query {
-                catalog.matcher().pattern.reparse(
-                    0,
-                    &request.query,
-                    CaseMatching::Smart,
-                    Normalization::Smart,
-                    false,
-                );
-                query = request.query;
-            }
-            pending = catalog.matcher().tick(0).running;
-            // Wake-ups that changed nothing, such as events on other files,
-            // must not make the UI draw again.
-            let published = lock(&shared.result).0 == revision;
-            if !pending && !published && revision == shared.revision.load(Ordering::Acquire) {
-                let results = results(&mut catalog, &request.recent, &mut marker);
-                *lock(&shared.result) = (revision, Arc::new(results));
-                (self.changed)();
-            }
-        }
-    }
-}
-
 /// What the matcher found. `marker` finds the letters that match. Of equally
 /// good matches the files used last come first, then those with short paths.
-fn results(catalog: &mut Catalog, recent: &[PathBuf], marker: &mut Matcher) -> Results {
+fn results(catalog: &mut Catalog, recent: &[RawPath], marker: &mut Matcher) -> Results {
     let recent: Vec<_> = (recent.iter())
         .filter_map(|path| catalog.file(path))
         .collect();
@@ -502,197 +519,204 @@ fn results(catalog: &mut Catalog, recent: &[PathBuf], marker: &mut Matcher) -> R
 mod tests {
     use super::*;
     use notify::event::{AccessKind, AccessMode, CreateKind, ModifyKind, RemoveKind};
-    use std::{fs, path::Path, time::Instant};
+    use retrowork_host::{
+        files::{Access, Guarded, Memory},
+        work::{Told, Works},
+    };
+    use std::{
+        fs,
+        path::Path,
+        sync::{
+            atomic::{AtomicUsize, Ordering::Relaxed},
+            mpsc,
+        },
+    };
 
-    fn project(path: &Path, name: &str) -> OpenProject {
+    const SOON: Duration = Duration::from_secs(20);
+
+    fn project(root: impl Into<PathBuf>, name: &str) -> OpenProject {
         OpenProject {
             dependencies: Vec::new(),
             name: name.into(),
-            root: path.into(),
+            root: root.into(),
             generated: vec!["generated".into()],
         }
     }
 
-    fn write(root: &Path, name: &str) {
-        let file = root.join(name);
-        fs::create_dir_all(file.parent().unwrap()).unwrap();
-        fs::write(file, "source").unwrap();
+    fn write(files: &Files, path: &str) {
+        let path = Path::new(path);
+        files.create_dir_all(path.parent().unwrap()).unwrap();
+        files.write(path, b"source").unwrap();
     }
 
-    fn finder(limits: Limits, watch: bool) -> Finder {
-        Finder::start(limits, Arc::new(|| {}), watch).unwrap()
+    /// Files in memory at these paths.
+    fn files(paths: &[&str]) -> Files {
+        let files: Files = Arc::new(Memory::new());
+        paths.iter().for_each(|path| write(&files, path));
+        files
     }
 
-    fn wait(finder: &Finder, condition: impl Fn(&Results) -> bool) -> Arc<Results> {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            let results = finder.poll();
-            if !results.busy && condition(&results) {
-                return results;
+    /// The work as a window has it.
+    struct Started {
+        finder: Finder,
+        place: Place,
+        told: mpsc::Receiver<Told<Results, Result<(), String>>>,
+    }
+
+    impl Started {
+        fn new(files: &Files, limits: Limits) -> Self {
+            let mut works = Works::default();
+            works.add::<FindFiles>();
+            let place = Place::without_programs(Arc::clone(files), works);
+            let (tell, told) = mpsc::channel();
+            let tell = move |news| tell.send(news).is_ok();
+            let handle = place.start(FindFiles { limits }, Arc::new(tell)).unwrap();
+            Self {
+                finder: Finder::new(move |ask| handle.send(ask)),
+                place,
+                told,
             }
-            assert!(Instant::now() < deadline, "last results: {results:?}");
-            thread::sleep(Duration::from_millis(5));
+        }
+
+        /// The next results that are told.
+        fn next(&self) -> Results {
+            match self.told.recv_timeout(SOON).unwrap() {
+                Told::Event(results) => results,
+                Told::Ended(ended) => panic!("ended with {ended:?}"),
+            }
+        }
+
+        /// The next results that answer everything and pass the test.
+        fn until(&self, is_it: impl Fn(&Results) -> bool) -> Results {
+            loop {
+                let results = self.next();
+                if self.finder.is_answered_by(&results) && is_it(&results) {
+                    return results;
+                }
+            }
+        }
+
+        /// Lets the files change and gives the results that follow.
+        fn after(&self, change: impl FnOnce()) -> Results {
+            change();
+            self.next()
+        }
+
+        /// Fails if something is told, for longer than it takes to notice a change.
+        fn is_quiet(&self) {
+            let told = self.told.recv_timeout(5 * DEBOUNCE);
+            assert!(told.is_err(), "{told:?}");
         }
     }
 
-    #[test]
-    fn a_changed_file_list_never_outdates_a_newer_request() {
-        let revision = AtomicU64::new(5);
-        assert_eq!(outdate(&revision, 5), 6);
-        assert_eq!(revision.load(Ordering::Acquire), 6);
-        // A query arrived while the files were being read.
-        revision.fetch_add(1, Ordering::AcqRel);
-        assert_eq!(outdate(&revision, 6), 6);
-        assert_eq!(revision.load(Ordering::Acquire), 7);
-    }
-
-    /// A finder without a watcher that counts how often it announces results.
-    fn counting_finder(limits: Limits) -> (Finder, Arc<AtomicU64>) {
-        let published = Arc::new(AtomicU64::new(0));
-        let count = published.clone();
-        let finder = Finder::start(
-            limits,
-            Arc::new(move || {
-                count.fetch_add(1, Ordering::AcqRel);
-            }),
-            false,
-        )
-        .unwrap();
-        (finder, published)
-    }
-
-    /// Waits until `condition` holds, polling the state the worker leaves behind.
-    fn until(what: &str, condition: impl Fn() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !condition() {
-            assert!(Instant::now() < deadline, "timed out waiting until {what}");
-            thread::sleep(Duration::from_millis(2));
-        }
-    }
-
-    /// Reports `paths` as a watcher would and wakes the worker.
-    fn report(finder: &Finder, paths: impl IntoIterator<Item = PathBuf>) {
-        for path in paths {
-            record(&finder.shared, Ok(modified(path)));
-        }
-        let _ = finder.wake.try_send(());
-    }
-
-    fn modified(path: PathBuf) -> Event {
-        Event::new(EventKind::Modify(ModifyKind::Any)).add_path(path)
-    }
-
-    /// Ends `finder` and waits for its worker, after which every callback has run.
-    fn finish(finder: Finder) {
-        let worker = Arc::downgrade(&finder.shared);
-        drop(finder);
-        until("the worker ends", || worker.upgrade().is_none());
+    fn paths(results: &Results) -> Vec<String> {
+        let path = |found: &Found| found.file.relative.display().to_string();
+        results.files.iter().map(path).collect()
     }
 
     #[test]
-    fn wake_ups_that_change_nothing_publish_nothing() {
-        let root = tempfile::tempdir().unwrap();
-        write(root.path(), "file.rs");
-        let (finder, published) = counting_finder(Limits::default());
-        finder.set_projects(vec![project(root.path(), "alpha")], false);
-        until("the first result is announced", || {
-            published.load(Ordering::Acquire) == 1
-        });
-        // A change inside the project that leaves the files as they are.
-        report(
-            &finder,
-            [root.path().canonicalize().unwrap().join("ghost.rs")],
-        );
-        until("the change is read", || {
-            lock(&finder.shared.changes).paths.is_empty()
-        });
-        finder.refresh();
-        wait(&finder, |r| r.total == 1);
-        finish(finder);
-        assert_eq!(
-            published.load(Ordering::Acquire),
-            2,
-            "first read and refresh"
-        );
+    fn only_what_is_new_is_told() {
+        let files = files(&["/p/file.rs"]);
+        let search = Started::new(&files, Limits::default());
+        search
+            .finder
+            .set_projects(vec![project("/p", "alpha")], false);
+        assert_eq!(search.until(|_| true).total, 1);
+        // A file that comes and goes leaves the list as it is.
+        write(&files, "/p/ghost.rs");
+        files.remove_file(Path::new("/p/ghost.rs")).unwrap();
+        search.is_quiet();
+        let later = search.after(|| write(&files, "/p/later.rs"));
+        assert_eq!((later.answers, later.total), (1, 2));
+        search.finder.refresh();
+        assert_eq!(search.next().answers, 2);
+        search.is_quiet();
     }
 
     #[test]
-    fn reaching_a_bound_during_an_update_is_published_without_a_new_query() {
-        let root = tempfile::tempdir().unwrap();
-        write(root.path(), "a.rs");
-        write(root.path(), "b.rs");
+    fn reaching_a_bound_during_an_update_is_told_without_a_new_query() {
+        let files = files(&["/p/a.rs", "/p/b.rs"]);
         let limits = Limits {
             entries: 100,
             path_bytes: "a.rs".len() + "b.rs".len(),
         };
-        let (finder, _) = counting_finder(limits);
-        finder.set_projects(vec![project(root.path(), "alpha")], false);
-        let complete = wait(&finder, |r| r.total == 2);
+        let search = Started::new(&files, limits);
+        search
+            .finder
+            .set_projects(vec![project("/p", "alpha")], false);
+        let complete = search.until(|_| true);
         assert!(!complete.truncated);
-        write(root.path(), "c.rs");
-        report(&finder, [root.path().canonicalize().unwrap().join("c.rs")]);
-        let limited = wait(&finder, |r| r.truncated);
-        assert_eq!(limited.files, complete.files);
-        assert_eq!(limited.total, 2);
+        let limited = search.after(|| write(&files, "/p/c.rs"));
+        assert!(limited.truncated);
+        assert_eq!((limited.total, limited.files), (2, complete.files));
+    }
+
+    #[test]
+    fn rules_above_a_project_count_and_its_neighbours_do_not() {
+        let files = files(&["/work/crate/private.rs", "/work/crate/public.rs"]);
+        let rules = Path::new("/work/.gitignore");
+        files.write(rules, b"private.rs\n").unwrap();
+        let search = Started::new(&files, Limits::default());
+        let projects = vec![project("/work/crate", "crate")];
+        search.finder.set_projects(projects, false);
+        assert_eq!(search.until(|_| true).total, 1);
+        write(&files, "/work/notes.txt");
+        search.is_quiet();
+        let shown = search.after(|| files.write(rules, b"").unwrap());
+        assert_eq!((shown.total, shown.errors.len()), (2, 0));
+    }
+
+    fn modified(path: impl Into<PathBuf>) -> Event {
+        Event::new(EventKind::Modify(ModifyKind::Any)).add_path(path.into())
     }
 
     #[test]
     fn events_that_concern_no_project_are_dropped_before_they_are_counted() {
-        let parent = tempfile::tempdir().unwrap();
-        let parent_path = parent.path().canonicalize().unwrap();
-        write(&parent_path, "crate/private.rs");
-        write(&parent_path, "crate/public.rs");
-        fs::write(parent_path.join(".gitignore"), "private.rs\n").unwrap();
-        let (finder, _) = counting_finder(Limits::default());
-        finder.set_projects(vec![project(&parent_path.join("crate"), "crate")], false);
-        let hidden = wait(&finder, |r| r.total == 1);
-        assert!(hidden.errors.is_empty());
-
-        // More unrelated entries than a notification queue holds.
-        let burst = (0..MAX_CHANGED_PATHS + 10).map(|n| parent_path.join(format!("other{n}")));
-        for path in burst {
-            record(&finder.shared, Ok(modified(path)));
+        let roots: Roots = Arc::new(Mutex::new(vec!["/work/crate".into()]));
+        let changes = Mutex::new(Changes::default());
+        // More than are remembered.
+        for n in 0..MAX_CHANGED_PATHS + 10 {
+            record(&roots, &changes, Ok(modified(format!("/work/other{n}"))));
         }
-        {
-            let changes = lock(&finder.shared.changes);
-            assert!(!changes.lost && changes.paths.is_empty());
+        assert!(lock(&changes).due_in().is_none());
+        record(&roots, &changes, Ok(modified("/work/.gitignore")));
+        assert_eq!(lock(&changes).paths.len(), 1);
+        for n in 0..MAX_CHANGED_PATHS {
+            assert!(!lock(&changes).lost);
+            record(&roots, &changes, Ok(modified(format!("/work/crate/{n}"))));
         }
-        // The parent's rule file still gets through.
-        fs::write(parent_path.join(".gitignore"), "").unwrap();
-        report(&finder, [parent_path.join(".gitignore")]);
-        let shown = wait(&finder, |r| r.total == 2);
-        assert!(shown.errors.is_empty(), "{:?}", shown.errors);
+        assert!(lock(&changes).lost);
     }
 
     #[test]
     fn opening_and_reading_files_is_not_a_change() {
-        let root = tempfile::tempdir().unwrap();
-        let inside = root.path().canonicalize().unwrap();
-        let (finder, _) = counting_finder(Limits::default());
-        finder.set_projects(vec![project(&inside, "alpha")], false);
-        wait(&finder, |_| true);
-        let event = |kind| Event::new(kind).add_path(inside.join("src/a.rs"));
+        let roots: Roots = Arc::new(Mutex::new(vec!["/p".into()]));
+        let changes = Mutex::new(Changes::default());
+        let event = |kind| Ok(Event::new(kind).add_path("/p/src/a.rs".into()));
         for kind in [
             EventKind::Access(AccessKind::Open(AccessMode::Any)),
             EventKind::Access(AccessKind::Close(AccessMode::Read)),
             EventKind::Access(AccessKind::Any),
         ] {
-            record(&finder.shared, Ok(event(kind)));
+            record(&roots, &changes, event(kind));
         }
-        assert!(lock(&finder.shared.changes).paths.is_empty());
+        assert!(lock(&changes).due_in().is_none());
         for kind in [
             EventKind::Create(CreateKind::File),
             EventKind::Modify(ModifyKind::Any),
             EventKind::Remove(RemoveKind::File),
         ] {
-            record(&finder.shared, Ok(event(kind)));
+            record(&roots, &changes, event(kind));
         }
-        assert_eq!(lock(&finder.shared.changes).paths.len(), 1, "one path");
+        assert_eq!(lock(&changes).paths.len(), 1, "one path");
         // A report that events were dropped is a loss; a repeated path is not.
         let overflow = Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan);
-        assert!(!lock(&finder.shared.changes).lost);
-        record(&finder.shared, Ok(overflow));
-        assert!(lock(&finder.shared.changes).lost);
+        assert!(!lock(&changes).lost);
+        record(&roots, &changes, Ok(overflow));
+        assert!(lock(&changes).lost);
+        let changes = Mutex::new(Changes::default());
+        record(&roots, &changes, Err(notify::Error::generic("overflow")));
+        assert!(lock(&changes).lost);
     }
 
     #[test]
@@ -708,232 +732,263 @@ mod tests {
     }
 
     #[test]
-    fn a_quiet_project_with_rule_files_does_no_work_however_its_files_are_read() {
-        let parent = tempfile::tempdir().unwrap();
-        let parent_path = parent.path().canonicalize().unwrap();
-        write(&parent_path, "crate/src/a.rs");
-        write(&parent_path, "crate/private.rs");
-        fs::write(parent_path.join(".gitignore"), "private.rs\n").unwrap();
-        fs::write(parent_path.join("crate/.gitignore"), "none.rs\n").unwrap();
-        let finder = Finder::start(Limits::default(), Arc::new(|| {}), true).unwrap();
-        finder.set_projects(vec![project(&parent_path.join("crate"), "crate")], false);
-        wait(&finder, |r| r.total == 2);
-        // Everything the finder itself reads, read again from outside.
+    fn a_quiet_project_does_no_work_however_its_files_are_read() {
+        let folder = tempfile::tempdir().unwrap();
+        let parent = folder.path().canonicalize().unwrap();
+        fs::create_dir_all(parent.join("crate/src")).unwrap();
+        for (name, text) in [
+            ("crate/src/a.rs", "source"),
+            ("crate/private.rs", "source"),
+            (".gitignore", "private.rs\n"),
+            ("crate/.gitignore", "none.rs\n"),
+        ] {
+            fs::write(parent.join(name), text).unwrap();
+        }
+        let guard = Guarded::disk();
+        let search = Started::new(&(Arc::new(guard.clone()) as Files), Limits::default());
+        let projects = vec![project(parent.join("crate"), "crate")];
+        search.finder.set_projects(projects, false);
+        assert_eq!(search.until(|_| true).total, 2);
+        let uses = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&uses);
+        guard.set_guard(move |_, _| {
+            count.fetch_add(1, Relaxed);
+            Ok(())
+        });
+        // Everything that it reads, read again from outside.
         for _ in 0..3 {
-            let _ = fs::read_to_string(parent_path.join("crate/src/a.rs")).unwrap();
-            let _ = fs::read_dir(parent_path.join("crate/src")).unwrap().count();
-            let _ = fs::read_to_string(parent_path.join(".gitignore")).unwrap();
-            let _ = fs::read_to_string(parent_path.join("crate/.gitignore")).unwrap();
+            for name in ["crate/src/a.rs", ".gitignore", "crate/.gitignore"] {
+                fs::read_to_string(parent.join(name)).unwrap();
+            }
+            assert_eq!(fs::read_dir(parent.join("crate/src")).unwrap().count(), 1);
         }
-        // Several quiet periods, long enough for any change to have been applied.
-        for _ in 0..(DEBOUNCE * 5).as_millis() / 20 {
-            thread::sleep(Duration::from_millis(20));
-            assert!(lock(&finder.shared.changes).paths.is_empty());
-        }
-        assert_eq!(finder.shared.reads.load(Ordering::Acquire), 0);
-
-        // Real changes are still followed, including a parent's rule file.
-        fs::write(parent_path.join(".gitignore"), "").unwrap();
-        wait(&finder, |r| r.total == 3);
-        assert!(finder.shared.reads.load(Ordering::Acquire) > 0);
+        search.is_quiet();
+        assert_eq!(uses.load(Relaxed), 0);
+        // Real changes are still followed, also those of a rule above the project.
+        let shown = search.after(|| fs::write(parent.join(".gitignore"), "").unwrap());
+        assert_eq!(shown.total, 3);
     }
 
     #[test]
-    fn an_interrupted_update_is_applied_later_without_a_loss_notice() {
+    fn an_update_that_a_newer_request_ends_is_done_later() {
         let mut changes = Changes::default();
         changes.add(PathBuf::from("/p/a"));
-        let mut unapplied = std::mem::take(&mut changes);
-        unapplied.rescan = true;
+        changes.read_again();
         let mut queue = Changes::default();
-        queue.restore(unapplied);
+        queue.restore(changes);
         assert!(queue.rescan && !queue.lost && queue.paths.len() == 1);
         assert!(queue.due_in().is_some());
 
-        let root = tempfile::tempdir().unwrap();
-        write(root.path(), "a.rs");
-        let other = tempfile::tempdir().unwrap();
-        write(other.path(), "b.rs");
-        let (finder, _) = counting_finder(Limits::default());
-        finder.set_projects(vec![project(root.path(), "alpha")], false);
-        wait(&finder, |r| r.total == 1);
-        write(root.path(), "late.rs");
-        report(
-            &finder,
-            [root.path().canonicalize().unwrap().join("late.rs")],
-        );
-        // A newer request may arrive before, during or after the update.
-        finder.set_projects(
-            vec![project(root.path(), "alpha"), project(other.path(), "beta")],
-            false,
-        );
-        let results = wait(&finder, |r| r.total == 3);
-        assert!(results.errors.is_empty(), "{:?}", results.errors);
-    }
-
-    #[test]
-    fn too_many_changes_in_a_project_mean_some_were_missed() {
-        let root = tempfile::tempdir().unwrap();
-        let (finder, _) = counting_finder(Limits::default());
-        let inside = root.path().canonicalize().unwrap();
-        finder.set_projects(vec![project(&inside, "alpha")], false);
-        wait(&finder, |_| true);
-        let burst = (0..MAX_CHANGED_PATHS + 10).map(|n| inside.join(format!("f{n}")));
-        for path in burst {
-            record(&finder.shared, Ok(modified(path)));
-        }
-        assert!(lock(&finder.shared.changes).lost);
-    }
-
-    #[test]
-    fn setting_the_same_request_again_changes_nothing() {
-        let root = tempfile::tempdir().unwrap();
-        write(root.path(), "file.rs");
-        let finder = finder(Limits::default(), false);
-        let projects = vec![project(root.path(), "alpha")];
-        finder.set_projects(projects.clone(), false);
-        wait(&finder, |r| r.total == 1);
-        let revision = finder.shared.revision.load(Ordering::Acquire);
-        finder.set_projects(projects, false);
-        finder.query("");
-        assert_eq!(finder.shared.revision.load(Ordering::Acquire), revision);
-        assert!(!finder.poll().busy);
-    }
-
-    #[test]
-    fn long_queries_are_cut_and_rapid_queries_end_with_the_last() {
-        let root = tempfile::tempdir().unwrap();
-        for n in 0..500 {
-            write(root.path(), &format!("file{n}.rs"));
-        }
-        let finder = finder(Limits::default(), false);
-        finder.set_projects(vec![project(root.path(), "alpha")], false);
-        wait(&finder, |r| r.total == 500);
-        for query in ["file1", "file33", "nonsense", "file499"] {
-            finder.query(query);
-        }
-        let results = wait(&finder, |r| r.matched == 1);
-        assert_eq!(results.files[0].file.relative, Path::new("file499.rs"));
-        finder.query(&"x".repeat(5000));
-        assert_eq!(
-            lock(&finder.shared.request).query.chars().count(),
-            MAX_QUERY
-        );
-        wait(&finder, |r| r.matched == 0);
-    }
-
-    #[test]
-    fn files_used_before_come_first() {
-        let folder = tempfile::tempdir().unwrap();
-        let root = folder.path().canonicalize().unwrap();
-        for name in ["a/lib.rs", "b/lib.rs", "c/lib.rs", "library/x.rs"] {
-            write(&root, name);
-        }
-        let finder = finder(Limits::default(), false);
-        finder.set_projects(vec![project(&root, "alpha")], false);
-        let paths = |condition: fn(&Results) -> bool| -> Vec<String> {
-            let results = wait(&finder, condition);
-            let path = |found: &Found| found.file.relative.display().to_string();
-            results.files.iter().map(path).collect()
-        };
-        finder.start_over(vec![root.join("c/lib.rs"), root.join("gone.rs")]);
-        assert_eq!(paths(|results| results.recent), ["c/lib.rs"]);
-        finder.query("lib.rs");
-        let found = paths(|results| !results.recent);
-        assert_eq!(found[..3], ["c/lib.rs", "a/lib.rs", "b/lib.rs"]);
-        assert_eq!(finder.poll().files[0].letters, [2, 3, 4, 5, 6, 7]);
-        finder.start_over(Vec::new());
-        assert_eq!(paths(|results| !results.recent).len(), 4);
-    }
-
-    #[test]
-    fn closing_projects_withdraws_their_candidates() {
-        let root = tempfile::tempdir().unwrap();
-        write(root.path(), "file.rs");
-        let finder = finder(Limits::default(), false);
-        finder.query("file");
-        for _ in 0..30 {
-            finder.set_projects(vec![project(root.path(), "alpha")], false);
-            wait(&finder, |r| r.matched == 1);
-            finder.set_projects(vec![], false);
-            assert!(finder.poll().files.is_empty());
-            wait(&finder, |r| r.total == 0);
-        }
-    }
-
-    #[test]
-    fn bounds_and_missing_projects_are_visible() {
-        let root = tempfile::tempdir().unwrap();
-        for n in 0..20 {
-            write(root.path(), &format!("file{n}.rs"));
-        }
-        for limits in [
-            Limits {
-                entries: 4,
-                path_bytes: 10_000,
-            },
-            Limits {
-                entries: 100,
-                path_bytes: 1,
-            },
-        ] {
-            let finder = finder(limits, false);
-            finder.set_projects(vec![project(root.path(), "alpha")], false);
-            assert!(wait(&finder, |_| true).truncated);
-        }
-        let finder = finder(Limits::default(), false);
-        finder.set_projects(vec![project(&root.path().join("missing"), "gone")], false);
-        let results = wait(&finder, |_| true);
-        assert!(results.errors[0].contains("Project unavailable"));
-    }
-
-    #[test]
-    fn dropping_the_finder_releases_the_worker_and_its_watches() {
-        let root = tempfile::tempdir().unwrap();
-        for n in 0..500 {
-            write(root.path(), &format!("sub{}/file{n}.rs", n % 5));
-        }
-        let finder = finder(Limits::default(), true);
-        let worker = Arc::downgrade(&finder.shared);
-        finder.set_projects(vec![project(root.path(), "alpha")], false);
-        drop(finder);
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while worker.upgrade().is_some() {
-            assert!(Instant::now() < deadline, "worker leaked");
-            thread::sleep(Duration::from_millis(5));
-        }
-    }
-
-    #[test]
-    fn this_workspace_is_found_without_build_output() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let finder = finder(Limits::default(), false);
-        finder.set_projects(
-            vec![project(&root.canonicalize().unwrap(), "RetroWork")],
-            false,
-        );
-        finder.query("cr/pl/src/lib");
-        let results = wait(&finder, |r| r.matched > 0);
-        assert!(
-            results
-                .files
-                .iter()
-                .any(|found| found.file.relative == Path::new("crates/platform/src/lib.rs"))
-        );
-        assert!(!results.truncated);
+        let guard = Guarded::new(files(&["/p/a.rs", "/q/b.rs"]), |_, _| Ok(()));
+        let files: Files = Arc::new(guard.clone());
+        let search = Started::new(&files, Limits::default());
+        search
+            .finder
+            .set_projects(vec![project("/p", "alpha")], false);
+        assert_eq!(search.until(|_| true).total, 1);
+        let held = guard.pause(|access, path| access == Access::Read && path == "/p/late.rs");
+        write(&files, "/p/late.rs");
+        held.wait(SOON);
+        let both = vec![project("/p", "alpha"), project("/q", "beta")];
+        search.finder.set_projects(both, false);
+        drop(held);
+        let results = search.until(|results| results.total == 3);
         assert!(results.errors.is_empty(), "{:?}", results.errors);
     }
 
     #[test]
     fn lost_notifications_read_everything_again() {
-        let root = tempfile::tempdir().unwrap();
-        write(root.path(), "old.rs");
-        let finder = finder(Limits::default(), false);
-        finder.set_projects(vec![project(root.path(), "alpha")], false);
-        wait(&finder, |r| r.total == 1);
-        write(root.path(), "unreported.rs");
-        record(&finder.shared, Err(notify::Error::generic("overflow")));
-        let _ = finder.wake.try_send(());
-        let results = wait(&finder, |r| r.total == 2);
-        assert!(results.errors.iter().any(|e| e.contains("were lost")));
+        let guard = Guarded::new(files(&["/p/old.rs"]), |_, _| Ok(()));
+        let files: Files = Arc::new(guard.clone());
+        let search = Started::new(&files, Limits::default());
+        search
+            .finder
+            .set_projects(vec![project("/p", "alpha")], false);
+        search.until(|results| results.total == 1);
+        let held = guard.pause(|access, path| access == Access::Read && path == "/p/first.rs");
+        write(&files, "/p/first.rs");
+        held.wait(SOON);
+        // More than are remembered while it is busy.
+        for n in 0..=MAX_CHANGED_PATHS {
+            files
+                .write(&Path::new("/p").join(n.to_string()), b"")
+                .unwrap();
+        }
+        drop(held);
+        let all = MAX_CHANGED_PATHS as u32 + 3;
+        let results = search.until(|results| results.total == all);
+        assert!(
+            results
+                .errors
+                .iter()
+                .any(|error| error.contains("were lost"))
+        );
+        // Reading everything again when asked to clears the notice.
+        search.finder.refresh();
+        assert!(search.until(|_| true).errors.is_empty());
+    }
+
+    #[test]
+    fn without_notifications_each_search_reads_the_files_again() {
+        let guard = Guarded::new(files(&["/p/old.rs"]), |access, _| match access {
+            Access::Watch => Err(std::io::Error::other("too many watches")),
+            _ => Ok(()),
+        });
+        let files: Files = Arc::new(guard);
+        let search = Started::new(&files, Limits::default());
+        search
+            .finder
+            .set_projects(vec![project("/p", "alpha")], false);
+        let results = search.until(|_| true);
+        assert!(results.errors[0].contains("too many watches"));
+        write(&files, "/p/new.rs");
+        search.is_quiet();
+        // The list that is known is there at once.
+        search.finder.start_over(Vec::new());
+        assert_eq!(search.next().total, 1);
+        assert_eq!(search.next().total, 2);
+    }
+
+    #[test]
+    fn the_same_request_is_not_sent_again() {
+        let asked = std::rc::Rc::new(Cell::new(0));
+        let count = std::rc::Rc::clone(&asked);
+        let finder = Finder::new(move |_| {
+            count.set(count.get() + 1);
+            true
+        });
+        let nothing = Results::default();
+        finder.set_projects(Vec::new(), false);
+        finder.query("");
+        assert!(finder.is_answered_by(&nothing));
+        let projects = vec![project("/p", "alpha")];
+        finder.set_projects(projects.clone(), false);
+        finder.set_projects(projects.clone(), false);
+        finder.query("a");
+        finder.query("a");
+        assert_eq!(asked.get(), 2);
+        assert!(!finder.is_answered_by(&nothing));
+        finder.set_projects(projects, true);
+        finder.start_over(Vec::new());
+        finder.start_over(Vec::new());
+        finder.query("");
+        assert_eq!(asked.get(), 5);
+    }
+
+    #[test]
+    fn long_queries_are_cut_and_rapid_queries_end_with_the_last() {
+        let names: Vec<_> = (0..500).map(|n| format!("/p/file{n}.rs")).collect();
+        let files = files(&names.iter().map(String::as_str).collect::<Vec<_>>());
+        let search = Started::new(&files, Limits::default());
+        search
+            .finder
+            .set_projects(vec![project("/p", "alpha")], false);
+        for query in ["file1", "file33", "nonsense", "file499"] {
+            search.finder.query(query);
+        }
+        let results = search.until(|_| true);
+        assert_eq!((results.answers, results.total), (5, 500));
+        assert_eq!(paths(&results), ["file499.rs"]);
+        // Nothing can match a text that long. A cut one is not longer than this.
+        search.finder.query(&"x".repeat(5000));
+        assert_eq!(search.until(|_| true).matched, 0);
+        let asked = search.finder.text.borrow().chars().count();
+        assert_eq!(asked, MAX_QUERY);
+    }
+
+    #[test]
+    fn files_used_before_come_first() {
+        let names = [
+            "/p/a/lib.rs",
+            "/p/b/lib.rs",
+            "/p/c/lib.rs",
+            "/p/library/x.rs",
+        ];
+        let search = Started::new(&files(&names), Limits::default());
+        search
+            .finder
+            .set_projects(vec![project("/p", "alpha")], false);
+        let recent = ["/p/c/lib.rs", "/p/gone.rs"].map(|path| Path::new(path).into());
+        search.finder.start_over(recent.into());
+        let used = search.until(|_| true);
+        assert!(used.recent);
+        assert_eq!(paths(&used), ["c/lib.rs"]);
+        search.finder.query("lib.rs");
+        let found = search.until(|_| true);
+        assert!(!found.recent);
+        assert_eq!(paths(&found)[..3], ["c/lib.rs", "a/lib.rs", "b/lib.rs"]);
+        assert_eq!(found.files[0].letters, [2, 3, 4, 5, 6, 7]);
+        search.finder.start_over(Vec::new());
+        let all = search.until(|_| true);
+        assert_eq!((all.recent, all.files.len()), (false, 4));
+    }
+
+    #[test]
+    fn closing_projects_withdraws_their_files() {
+        let search = Started::new(&files(&["/p/file.rs"]), Limits::default());
+        search.finder.query("file");
+        for _ in 0..30 {
+            search
+                .finder
+                .set_projects(vec![project("/p", "alpha")], false);
+            assert_eq!(search.until(|_| true).matched, 1);
+            search.finder.set_projects(Vec::new(), false);
+            assert_eq!(search.until(|_| true).total, 0);
+        }
+    }
+
+    #[test]
+    fn bounds_and_missing_projects_are_visible() {
+        let names: Vec<_> = (0..20).map(|n| format!("/p/file{n}.rs")).collect();
+        let files = files(&names.iter().map(String::as_str).collect::<Vec<_>>());
+        for (entries, path_bytes) in [(4, 10_000), (100, 1)] {
+            let limits = Limits {
+                entries,
+                path_bytes,
+            };
+            let search = Started::new(&files, limits);
+            search
+                .finder
+                .set_projects(vec![project("/p", "alpha")], false);
+            assert!(search.until(|_| true).truncated);
+        }
+        let search = Started::new(&files, Limits::default());
+        search
+            .finder
+            .set_projects(vec![project("/gone", "gone")], false);
+        let results = search.until(|_| true);
+        assert!(results.errors[0].contains("Project unavailable"));
+    }
+
+    #[test]
+    fn the_work_ends_when_the_window_lets_go_of_it() {
+        let names: Vec<_> = (0..500).map(|n| format!("/p/{}/{n}.rs", n % 5)).collect();
+        let files = files(&names.iter().map(String::as_str).collect::<Vec<_>>());
+        let search = Started::new(&files, Limits::default());
+        search
+            .finder
+            .set_projects(vec![project("/p", "alpha")], false);
+        let Started { finder, place, .. } = search;
+        drop(finder);
+        assert!(place.close(SOON));
+    }
+
+    #[test]
+    fn this_workspace_is_found_without_build_output() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let files: Files = Arc::new(retrowork_host::files::Disk);
+        let search = Started::new(&files, Limits::default());
+        let projects = vec![project(root.canonicalize().unwrap(), "RetroWork")];
+        search.finder.set_projects(projects, false);
+        search.finder.query("cr/pl/src/lib");
+        let results = search.until(|_| true);
+        let found = paths(&results);
+        assert!(
+            found
+                .iter()
+                .any(|path| path == "crates/platform/src/lib.rs")
+        );
+        assert!(!results.truncated);
+        assert!(results.errors.is_empty(), "{:?}", results.errors);
     }
 }

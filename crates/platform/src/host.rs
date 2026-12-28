@@ -9,7 +9,7 @@ use std::{
     collections::BTreeMap,
     marker::PhantomData,
     rc::{Rc, Weak},
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
 
@@ -49,6 +49,11 @@ impl Host {
             inbox,
             is_own,
         }
+    }
+
+    /// Reaches what belongs to the user of the window, for the same module.
+    pub fn own(&self) -> Self {
+        Self::new(&self.started, self.inbox.clone(), true)
     }
 
     /// What the modules [share](retrowork_host::work::Works::share) with all works.
@@ -132,7 +137,7 @@ impl Host {
 
     /// Calls `then` once so much time has passed, unless the result is dropped before.
     fn rest(&self, rest: Duration, then: Box<dyn FnOnce()>) -> Running {
-        let own = Self::new(&self.started, self.inbox.clone(), true);
+        let own = self.own();
         let mut then = Some(then);
         let resting = own.enter::<Rest>(Box::new(move |told, _| match told {
             Told::Ended(()) => {
@@ -174,9 +179,10 @@ impl Host {
         };
         match route.start(work, self.sink::<W>(id)) {
             Ok(handle) => self.hold(id, handle),
-            Err(lost) => (self.inbox).post_from_window(Box::new(move |cx| {
-                deliver::<W>(id, Told::Ended(W::lost(lost)), cx);
-            })),
+            Err(lost) => {
+                let letter = Letter::<W>::new(Told::Ended(W::lost(lost)), &self.started.unheard());
+                (self.inbox).post_from_window(Box::new(move |cx| deliver(id, letter, cx)));
+            }
         }
     }
 
@@ -194,14 +200,16 @@ impl Host {
     /// Hands what a work tells to the window's thread.
     fn sink<W: Work>(&self, id: u64) -> Sink<W> {
         let inbox = self.inbox.clone();
+        let unheard = self.started.unheard();
         let (waiting, handled) = bounded(MAX_WAITING);
         Arc::new(move |told| {
+            let letter = Letter::<W>::new(told, &unheard);
             if waiting.send(()).is_err() {
                 return false;
             }
             let message = Waiting(handled.clone());
             let posted = inbox.post_blocking(Box::new(move |cx| {
-                deliver::<W>(id, told, cx);
+                deliver(id, letter, cx);
                 drop(message);
             }));
             posted.is_ok()
@@ -236,10 +244,51 @@ impl Drop for Waiting {
     }
 }
 
+/// What a work told, on its way to the window's thread. If nobody gets it there, what the
+/// user has to know of it is noted.
+struct Letter<W: Work> {
+    told: Option<Told<W::Event, W::Answer>>,
+    unheard: Unheard,
+}
+
+impl<W: Work> Letter<W> {
+    fn new(told: Told<W::Event, W::Answer>, unheard: &Unheard) -> Self {
+        Self {
+            told: Some(told),
+            unheard: unheard.clone(),
+        }
+    }
+}
+
+impl<W: Work> Drop for Letter<W> {
+    fn drop(&mut self) {
+        let told = self.told.as_ref().map(|told| match told {
+            Told::Event(event) => Told::Event(event),
+            Told::Ended(answer) => Told::Ended(answer),
+        });
+        self.unheard.lock().extend(told.and_then(W::unheard));
+    }
+}
+
+/// What the user has to know of works that the window had let go of.
+#[derive(Clone, Default)]
+pub(crate) struct Unheard(Arc<Mutex<Vec<String>>>);
+
+impl Unheard {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<String>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Everything that was noted since the last time.
+    pub(crate) fn take(&self) -> Vec<String> {
+        std::mem::take(&mut *self.lock())
+    }
+}
+
 /// Calls the callback of a work, unless nobody holds the work any more.
-fn deliver<W: Work>(id: u64, told: Told<W::Event, W::Answer>, cx: &mut CommandContext<'_>) {
+fn deliver<W: Work>(id: u64, mut letter: Letter<W>, cx: &mut CommandContext<'_>) {
     let started = Rc::clone(cx.services.started());
-    let has_ended = matches!(told, Told::Ended(_));
+    let has_ended = matches!(letter.told, Some(Told::Ended(_)));
     // Taken out of the table while it runs, as it may start and drop works.
     let taken = if has_ended {
         let ended = started.works.borrow_mut().remove(&id);
@@ -251,7 +300,9 @@ fn deliver<W: Work>(id: u64, told: Told<W::Event, W::Answer>, cx: &mut CommandCo
     let Some(mut callback) = taken.and_then(|told| told.downcast::<Callback<W>>().ok()) else {
         return;
     };
-    callback(told, cx);
+    if let Some(told) = letter.told.take() {
+        callback(told, cx);
+    }
     if !has_ended && let Some(work) = started.works.borrow_mut().get_mut(&id) {
         work.told = Some(callback);
     }
@@ -323,6 +374,8 @@ pub(crate) struct Routes {
     pub(crate) project: Route,
     /// To the files of the user, such as the settings.
     pub(crate) own: Route,
+    /// What the user has to know of what happened there.
+    pub(crate) unheard: Unheard,
 }
 
 struct StartedWork {
@@ -346,6 +399,12 @@ impl Started {
     fn route(&self, is_own: bool) -> Option<Route> {
         let routes = (self.routes.as_ref()).filter(|_| !self.is_closed.get())?;
         Some(if is_own { &routes.own } else { &routes.project }.clone())
+    }
+
+    /// Where to note what the user has to know of works.
+    pub(crate) fn unheard(&self) -> Unheard {
+        let routes = self.routes.as_ref();
+        routes.map_or_else(Unheard::default, |routes| routes.unheard.clone())
     }
 
     /// The questions without an answer.
@@ -375,10 +434,11 @@ impl Started {
 }
 
 impl Routes {
-    /// Waits for the end of all works.
-    pub(crate) fn wait(&self) {
+    /// Waits for the end of all works. Returns what the user has to know of them.
+    pub(crate) fn wait(&self) -> Vec<String> {
         self.project.close(Duration::MAX);
         self.own.close(Duration::MAX);
+        self.unheard.take()
     }
 }
 

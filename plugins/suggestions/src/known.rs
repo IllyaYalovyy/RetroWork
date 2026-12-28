@@ -7,21 +7,32 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
-    fs, mem,
+    io::ErrorKind,
+    iter, mem,
     path::{Path, PathBuf},
-    time::SystemTime,
 };
 
 use heck::ToSnakeCase;
-use ignore::{DirEntry, WalkBuilder};
 use ra_ap_syntax::{
     AstNode, Edition, SourceFile, SyntaxNode,
     ast::{self, HasAttrs, HasGenericParams, HasName},
 };
-use ropey::Rope;
+use retrowork_host::{
+    files::{
+        Files, Moment,
+        walk::{Found, Walk},
+    },
+    place::Place,
+    work::{Cancellation, Link, Lost, Work},
+};
+use retrowork_platform::unsaved::{Revision, UnsavedNews, UnsavedTexts};
+use retrowork_projects::OpenProject;
+use serde::{Deserialize, Serialize};
 
 use crate::functions::each;
 
+/// How many functions are found, for a model to choose from.
+const MAX_CHOICE: usize = 20;
 /// The most files of a project that are read.
 const MAX_FILES: usize = 5000;
 /// The largest one, in bytes.
@@ -42,7 +53,7 @@ const AROUND: f64 = 0.15;
 const TYPE: f64 = 1.5;
 
 /// What can be read of a function without its body.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Head {
     /// With the type or the trait that it belongs to, such as `Rope::len`.
     pub(crate) name: String,
@@ -56,7 +67,7 @@ pub(crate) struct Head {
 }
 
 /// The words that tell what a function does, each once.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Words {
     name: Vec<String>,
     /// Those of its documentation and of the type that it belongs to, unless its
@@ -68,27 +79,97 @@ struct Words {
 }
 
 /// A function of the project.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Known {
+    #[serde(with = "retrowork_host::raw_path")]
     pub(crate) path: PathBuf,
     /// The row of its name.
     pub(crate) row: usize,
     pub(crate) head: Head,
 }
 
-/// Where the files of a project are, and what they have in the editor.
-#[derive(Default)]
-pub(crate) struct Sources {
-    pub(crate) root: PathBuf,
-    /// Folders with generated code or other projects.
-    pub(crate) left_out: Vec<PathBuf>,
-    /// The texts of the open files with their revisions.
-    pub(crate) open: HashMap<PathBuf, (u64, Rope)>,
+/// Finds the functions of a project that are most like a new one, each time the window
+/// asks. What it has read of a file counts until that changes.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct FindAlike;
+
+/// Asks for functions.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct Search {
+    /// The file with the new function.
+    #[serde(with = "retrowork_host::raw_path")]
+    pub(crate) path: PathBuf,
+    /// The new function.
+    pub(crate) head: Head,
+    /// Where to look for others.
+    pub(crate) project: OpenProject,
+    /// The sources that are not saved.
+    pub(crate) unsaved: UnsavedNews,
+}
+
+/// The functions of the project that are most like a new one.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct Alike {
+    /// The file with the new function.
+    #[serde(with = "retrowork_host::raw_path")]
+    pub(crate) path: PathBuf,
+    /// The new function.
+    pub(crate) head: Head,
+    /// The others, and how alike they are.
+    pub(crate) functions: Vec<(f64, Known)>,
+}
+
+impl Work for FindAlike {
+    const NAME: &'static str = "find functions that are alike";
+    type Request = Search;
+    type Event = Alike;
+    /// Why nothing is found any more.
+    type Answer = Result<(), String>;
+
+    fn run(self, place: &Place, link: &Link<Search, Alike>) -> Self::Answer {
+        let mut index = Index::default();
+        let mut texts = UnsavedTexts::new();
+        for search in link.requests() {
+            let Search {
+                path,
+                head,
+                project,
+                unsaved,
+            } = search;
+            unsaved.apply(&mut texts);
+            index.refresh(&Sources {
+                files: place.files(),
+                project: &project,
+                unsaved: &texts,
+                over: link.over(),
+            });
+            let functions = index.like(&path, &head, MAX_CHOICE);
+            link.tell(Alike {
+                path,
+                head,
+                functions,
+            });
+        }
+        Ok(())
+    }
+
+    fn lost(lost: Lost) -> Self::Answer {
+        Err(lost.into())
+    }
+}
+
+/// Where the sources of a project are.
+struct Sources<'a> {
+    files: &'a Files,
+    project: &'a OpenProject,
+    unsaved: &'a UnsavedTexts,
+    /// Tells when nobody waits for what is read any more.
+    over: &'a Cancellation,
 }
 
 /// The functions of a project that other code can call, file by file.
 #[derive(Default)]
-pub(crate) struct Index {
+struct Index {
     root: PathBuf,
     files: BTreeMap<PathBuf, File>,
 }
@@ -103,9 +184,9 @@ struct File {
 #[derive(PartialEq, Eq)]
 enum Version {
     /// The size and the time of the file on disk.
-    Saved(u64, Option<SystemTime>),
+    Saved(u64, Moment),
     /// The revision of the text in the editor.
-    Open(u64),
+    Unsaved(Revision),
 }
 
 /// How many functions have a word, by which its weight is reckoned.
@@ -250,49 +331,55 @@ fn functions(text: &str) -> Vec<(usize, Head)> {
     functions
 }
 
-impl Sources {
-    /// The Rust files of the project, without what Git ignores and what is hidden.
-    fn files(&self) -> impl Iterator<Item = DirEntry> + use<> {
-        let left_out = self.left_out.clone();
-        let is_wanted = move |entry: &DirEntry| {
-            let name = entry.path().file_stem();
+impl Sources<'_> {
+    /// The Rust files of the project, without what Git ignores and what is hidden, and
+    /// without folders with generated code or other projects.
+    fn paths(&self) -> impl Iterator<Item = PathBuf> {
+        let OpenProject {
+            root,
+            generated,
+            dependencies,
+            ..
+        } = self.project;
+        let left_out = iter::chain(generated, dependencies);
+        let left_out: Vec<_> = left_out.map(|folder| root.join(folder)).collect();
+        let is_wanted = move |found: &Found| {
+            let name = found.path.file_stem();
             let is = |left_out: &str| name == Some(left_out.as_ref());
-            let is_folder = entry.file_type().is_some_and(|kind| kind.is_dir());
             let is_left_out = LEFT_OUT.into_iter().any(is)
-                || (is_folder && is(BUILD_FOLDER))
-                || left_out.iter().any(|folder| folder == entry.path());
-            entry.depth() == 0 || !is_left_out
+                || (found.is_folder() && is(BUILD_FOLDER))
+                || left_out.contains(&found.path);
+            !is_left_out
         };
-        let files = WalkBuilder::new(&self.root)
-            .require_git(false)
-            .git_global(false)
-            .filter_entry(is_wanted)
-            .build();
-        files.filter_map(Result::ok).filter(|entry| {
-            let is_rust = (entry.path().extension()).is_some_and(|extension| extension == "rs");
-            is_rust && entry.file_type().is_some_and(|kind| kind.is_file())
-        })
+        let walk = Walk::new(self.files, root).without_dots().only(is_wanted);
+        let is_rust = |path: &Path| path.extension().is_some_and(|extension| extension == "rs");
+        walk.take_while(|_| !self.over.is_cancelled())
+            .filter_map(Result::ok)
+            .filter(move |found| found.is_file() && is_rust(&found.path))
+            .map(|found| found.path)
     }
 
     /// Reads a file, unless it is `known` and still the same.
-    fn read(&self, entry: &DirEntry, known: Option<File>) -> Option<File> {
-        let open = self.open.get(entry.path());
-        let version = match open {
-            Some((revision, _)) => Version::Open(*revision),
+    fn read(&self, path: &Path, known: Option<File>) -> Option<File> {
+        let unsaved = self.unsaved.get(path);
+        let version = match unsaved {
+            Some((revision, _)) => Version::Unsaved(*revision),
             None => {
-                let file = entry.metadata().ok()?;
-                Version::Saved(file.len(), file.modified().ok())
+                let file = self.files.metadata(path).ok()?;
+                Version::Saved(file.size, file.modified)
             }
         };
         if known.as_ref().is_some_and(|known| known.version == version) {
             return known;
         }
-        let text = match (open, &version) {
-            (Some((_, text)), _) if text.len() <= MAX_FILE => text.to_string(),
-            (None, Version::Saved(size, _)) if *size <= MAX_FILE as u64 => {
-                fs::read_to_string(entry.path()).ok()?
-            }
-            _ => String::new(),
+        let text = match unsaved {
+            Some((_, text)) if text.len() > MAX_FILE => String::new(),
+            Some((_, text)) => text.to_string(),
+            None => match self.files.read_to_string_up_to(path, MAX_FILE as u64) {
+                // It is looked at again when it has changed.
+                Err(error) if error.kind() == ErrorKind::FileTooLarge => String::new(),
+                text => text.ok()?,
+            },
         };
         let functions = functions(&text);
         Some(File { version, functions })
@@ -301,23 +388,23 @@ impl Sources {
 
 impl Index {
     /// Reads the files that are new or have changed.
-    pub(crate) fn refresh(&mut self, sources: &Sources) {
-        if self.root != sources.root {
-            self.root.clone_from(&sources.root);
+    fn refresh(&mut self, sources: &Sources<'_>) {
+        if self.root != sources.project.root {
+            self.root.clone_from(&sources.project.root);
             self.files.clear();
         }
         let mut before = mem::take(&mut self.files);
-        for entry in sources.files().take(MAX_FILES) {
-            let known = before.remove(entry.path());
-            if let Some(file) = sources.read(&entry, known) {
-                self.files.insert(entry.into_path(), file);
+        for path in sources.paths().take(MAX_FILES) {
+            let known = before.remove(&path);
+            if let Some(file) = sources.read(&path, known) {
+                self.files.insert(path, file);
             }
         }
     }
 
     /// The functions that are most like `new` in the file at `path`, and how
     /// alike they are: 1 is as good as the same. The first is the best.
-    pub(crate) fn like(&self, path: &Path, new: &Head, count: usize) -> Vec<(f64, Known)> {
+    fn like(&self, path: &Path, new: &Head, count: usize) -> Vec<(f64, Known)> {
         let functions = (self.files.iter()).flat_map(|(path, file)| {
             (file.functions.iter()).map(move |(row, head)| (path, *row, head))
         });
@@ -388,6 +475,12 @@ impl<'a> Counts<'a> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use retrowork_host::files::Memory;
+    use retrowork_platform::DocumentId;
+    use ropey::Rope;
+
     use super::*;
 
     const TIME: &str = "\
@@ -426,6 +519,36 @@ mod tests {
             panic!("{code} is one function");
         };
         head.clone()
+    }
+
+    /// Files with these texts.
+    fn disk<const N: usize>(texts: [(&str, &str); N]) -> Files {
+        let files: Files = Arc::new(Memory::new());
+        for (path, text) in texts {
+            let path = Path::new(path);
+            files.create_dir_all(path.parent().unwrap()).unwrap();
+            files.write(path, text.as_bytes()).unwrap();
+        }
+        files
+    }
+
+    fn project(root: &str) -> OpenProject {
+        OpenProject {
+            name: "shop".into(),
+            root: root.into(),
+            generated: vec!["made".into()],
+            dependencies: Vec::new(),
+        }
+    }
+
+    /// Reads what changed on the disk and in the editor.
+    fn refresh(index: &mut Index, files: &Files, root: &str, unsaved: &UnsavedTexts) {
+        index.refresh(&Sources {
+            files,
+            project: &project(root),
+            unsaved,
+            over: &Cancellation::default(),
+        });
     }
 
     /// The names of the functions in `index`.
@@ -487,14 +610,10 @@ fn duration_of(film: &Film) -> Duration {}
 fn wait(duration: Duration) {}
 fn close(file: File) {}
 ";
-        let folder = tempfile::tempdir().unwrap();
-        let path = folder.path().join("time.rs");
-        fs::write(&path, text).unwrap();
+        let path = Path::new("/shop/time.rs");
+        let files = disk([("/shop/time.rs", text)]);
         let mut index = Index::default();
-        index.refresh(&Sources {
-            root: folder.path().to_owned(),
-            ..Sources::default()
-        });
+        refresh(&mut index, &files, "/shop", &UnsavedTexts::new());
         let like = |code: &str, count| -> Vec<(f64, String)> {
             let found = index
                 .like(Path::new("new.rs"), &head(code), count)
@@ -515,65 +634,56 @@ fn close(file: File) {}
         let (row, itself) = functions(text).swap_remove(1);
         let twin = index.like(Path::new("new.rs"), &itself, 1).remove(0);
         assert!((twin.0 - 1.).abs() < 1e-9);
-        assert_eq!((twin.1.path.as_path(), twin.1.row), (path.as_path(), row));
-        assert_ne!(index.like(&path, &itself, 1)[0].1.head, itself);
+        assert_eq!((twin.1.path.as_path(), twin.1.row), (path, row));
+        assert_ne!(index.like(path, &itself, 1)[0].1.head, itself);
         assert_eq!(like("fn unheard() {}", 1), []);
     }
 
     #[test]
     fn only_what_changed_in_the_project_is_read_again() {
-        let folder = tempfile::Builder::new().prefix("shop").tempdir().unwrap();
-        let path = |name: &str| folder.path().join(name);
-        for (name, function) in [
-            ("a.rs", "a"),
-            ("src/b.rs", "b"),
-            ("src/target.rs", "aim"),
-            ("src/tests.rs", "of_tests"),
-            ("target/c.rs", "built"),
-            ("tests/c.rs", "in_tests"),
-            (".cache/d.rs", "hidden"),
-            ("made/e.rs", "generated"),
-            ("ignored.rs", "ignored"),
-        ] {
-            fs::create_dir_all(path(name).parent().unwrap()).unwrap();
-            fs::write(path(name), format!("fn {function}() {{}}")).unwrap();
-        }
-        fs::write(path("a.txt"), "fn no_rust() {}").unwrap();
-        fs::write(path(".gitignore"), "ignored.rs").unwrap();
-        let mut sources = Sources {
-            root: folder.path().to_owned(),
-            left_out: vec![path("made")],
-            open: HashMap::new(),
-        };
+        let files = disk([
+            ("/shop/a.rs", "fn a() {}"),
+            ("/shop/src/b.rs", "fn b() {}"),
+            ("/shop/src/target.rs", "fn aim() {}"),
+            ("/shop/src/tests.rs", "fn of_tests() {}"),
+            ("/shop/target/c.rs", "fn built() {}"),
+            ("/shop/tests/c.rs", "fn in_tests() {}"),
+            ("/shop/.cache/d.rs", "fn hidden() {}"),
+            ("/shop/made/e.rs", "fn generated() {}"),
+            ("/shop/ignored.rs", "fn ignored() {}"),
+            ("/shop/a.txt", "fn no_rust() {}"),
+            ("/shop/.gitignore", "ignored.rs"),
+            ("/other/f.rs", "fn elsewhere() {}"),
+        ]);
+        let write = |path: &str, text: &str| files.write(Path::new(path), text.as_bytes());
         let mut index = Index::default();
-        index.refresh(&sources);
+        let mut unsaved = UnsavedTexts::new();
+        refresh(&mut index, &files, "/shop", &unsaved);
         assert_eq!(names(&index), ["a", "b", "aim"]);
 
-        fs::write(path("a.rs"), "fn a() {}\nfn more() {}").unwrap();
-        let open = (1, Rope::from_str("fn unsaved() {}"));
-        sources.open.insert(path("src/b.rs"), open);
-        index.refresh(&sources);
+        write("/shop/a.rs", "fn a() {}\nfn more() {}").unwrap();
+        let id: DocumentId = serde_json::from_str("1").unwrap();
+        let edit = |unsaved: &mut UnsavedTexts, revision, text: &str| {
+            let text = ((id, revision), Rope::from_str(text));
+            unsaved.insert("/shop/src/b.rs".into(), text);
+        };
+        edit(&mut unsaved, 1, "fn unsaved() {}");
+        refresh(&mut index, &files, "/shop", &unsaved);
         assert_eq!(names(&index), ["a", "more", "unsaved", "aim"]);
 
         // A text that has the same revision is not looked at.
-        let same = (1, Rope::from_str("fn unseen() {}"));
-        sources.open.insert(path("src/b.rs"), same);
-        fs::remove_file(path("a.rs")).unwrap();
-        index.refresh(&sources);
+        edit(&mut unsaved, 1, "fn unseen() {}");
+        files.remove_file(Path::new("/shop/a.rs")).unwrap();
+        refresh(&mut index, &files, "/shop", &unsaved);
         assert_eq!(names(&index), ["unsaved", "aim"]);
 
         let large = format!("fn large() {{}}\n{}", "//\n".repeat(MAX_FILE / 3));
-        sources
-            .open
-            .insert(path("src/b.rs"), (2, Rope::from_str(&large)));
-        fs::write(path("a.rs"), &large).unwrap();
-        index.refresh(&sources);
+        edit(&mut unsaved, 2, &large);
+        write("/shop/a.rs", &large).unwrap();
+        refresh(&mut index, &files, "/shop", &unsaved);
         assert_eq!(names(&index), ["aim"]);
 
-        let other = tempfile::Builder::new().prefix("other").tempdir().unwrap();
-        fs::write(other.path().join("f.rs"), "fn elsewhere() {}").unwrap();
-        sources.root = other.path().to_owned();
-        index.refresh(&sources);
+        refresh(&mut index, &files, "/other", &unsaved);
         assert_eq!(names(&index), ["elsewhere"]);
     }
 }

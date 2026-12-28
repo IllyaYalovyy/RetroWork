@@ -1,7 +1,7 @@
 //! Whether a function that the user begins to write is there already.
 //!
 //! While the caret is in a new function, the functions of the project that are
-//! like it are looked for, on another thread. If the user chose a model, it
+//! like it are looked for, beside its files. If the user chose a model, it
 //! tells which of them does the same, or which one of the standard library.
 
 use std::{
@@ -9,8 +9,6 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
     rc::Rc,
-    sync::{Arc, Mutex, PoisonError},
-    thread,
     time::{Duration, Instant},
 };
 
@@ -20,9 +18,12 @@ use ra_ap_syntax::{
 };
 use retrowork_assistant::{Answer, Assistant, Heard, Listener, Model, Topic};
 use retrowork_editor::open_source;
+use retrowork_host::work;
 use retrowork_platform::{
-    CommandContext, DocumentId, DocumentObserver, Inbox, Shell, TextPoint,
+    Alarm, CommandContext, DocumentId, DocumentObserver, Shell, TextPoint, Tone,
     document_file::moved_path,
+    host::{Host, Running},
+    unsaved::{ToldTexts, unsaved_texts},
 };
 use retrowork_projects::ProjectWorkspace;
 use serde::Deserialize;
@@ -30,11 +31,10 @@ use serde_json::json;
 
 use crate::{
     VIEW_SUGGESTIONS,
-    alarm::Alarm,
     caret::{Caret, Place},
     edited,
     functions::{self, Key, each, functions},
-    known::{Head, Index, Known, Sources, is_of_trait},
+    known::{Alike, FindAlike, Head, Known, Search, is_of_trait},
     needs::{LATE, LIMIT},
 };
 
@@ -42,8 +42,6 @@ use crate::{
 const REST: Duration = Duration::from_millis(150);
 /// How long a signature stays as it is before a model is asked.
 const PAUSE: Duration = Duration::from_secs(1);
-/// How many functions of the project a model gets to choose from.
-const MAX_CHOICE: usize = 20;
 /// How alike functions are that are shown without a model. Of new functions
 /// that no other can stand for, a quarter still has one that is so much alike.
 const ALIKE: f64 = 0.65;
@@ -83,13 +81,6 @@ struct New {
     has_body: bool,
     /// The names that its body uses.
     uses: HashSet<String>,
-}
-
-/// The functions of the project that are most like a new one.
-struct Found {
-    path: PathBuf,
-    head: Head,
-    functions: Vec<(f64, Known)>,
 }
 
 /// A question that a model works on.
@@ -147,8 +138,13 @@ struct State {
     /// The function at the caret if it is new, and since when its signature
     /// reads like this.
     new: Option<(New, Instant)>,
-    found: Option<Found>,
-    is_searching: bool,
+    found: Option<Alike>,
+    /// The new function for which others are looked for now, and its file.
+    sought: Option<(PathBuf, Head)>,
+    /// Starts with the first search.
+    searching: Option<Running<Search>>,
+    /// The unsaved texts that the search knows.
+    sent: ToldTexts,
     asked: Option<Asked>,
     told: BTreeMap<(PathBuf, Key), Told>,
     /// How many questions a model was asked, and what the answers cost in US
@@ -161,9 +157,9 @@ struct State {
 pub(crate) struct Reuse {
     assistant: Rc<Assistant>,
     workspace: Rc<ProjectWorkspace>,
-    inbox: Inbox,
+    /// Where the files of the projects are.
+    host: Host,
     alarm: Alarm,
-    index: Arc<Mutex<Index>>,
     state: RefCell<State>,
 }
 
@@ -350,14 +346,13 @@ impl Reuse {
     pub(crate) fn new(
         assistant: Rc<Assistant>,
         workspace: Rc<ProjectWorkspace>,
-        inbox: Inbox,
+        host: Host,
     ) -> Self {
         Self {
             assistant,
             workspace,
-            alarm: Alarm::new(inbox.clone()),
-            inbox,
-            index: Arc::default(),
+            alarm: crate::alarm(&host),
+            host,
             state: RefCell::default(),
         }
     }
@@ -380,7 +375,7 @@ impl Reuse {
             Some(Err(problem)) => shown.problem = Some(problem.clone()),
             None => {}
         }
-        let is_it = |found: &&Found| found.path == new.path && found.head.start == new.head.start;
+        let is_it = |found: &&Alike| found.path == new.path && found.head.start == new.head.start;
         let found = state.found.as_ref().filter(is_it);
         shown.alike = (found.iter().flat_map(|found| &found.functions))
             .filter(|(alike, _)| *alike >= ALIKE)
@@ -429,56 +424,59 @@ impl Reuse {
         let Some((new, _)) = &state.new else { return };
         let is_found = (state.found.as_ref())
             .is_some_and(|found| found.path == new.path && found.head == new.head);
-        if is_found || state.is_searching {
+        if is_found || state.sought.is_some() {
             return;
         }
         let (path, head) = (new.path.clone(), new.head.clone());
         let root = self.workspace.root_of(&path);
         let mut projects = self.workspace.open_projects().into_iter();
         let Some(project) = projects.find(|project| Some(&project.root) == root.as_ref()) else {
-            let functions = Vec::new();
-            state.found = Some(Found {
+            state.found = Some(Alike {
                 path,
                 head,
-                functions,
+                functions: Vec::new(),
             });
             return;
         };
-        let sessions = shell.documents().iter();
-        let sessions = sessions.filter_map(|document| document.provider.session());
-        let sources = Sources {
-            left_out: (project.generated.iter().chain(&project.dependencies))
-                .map(|folder| project.root.join(folder))
-                .collect(),
-            root: project.root,
-            open: sessions
-                .map(|session| (session.path(), (session.revision(), session.text())))
-                .collect(),
-        };
-        let (index, inbox) = (Arc::clone(&self.index), self.inbox.clone());
-        let search = move || {
-            let functions = {
-                let mut index = index.lock().unwrap_or_else(PoisonError::into_inner);
-                index.refresh(&sources);
-                index.like(&path, &head, MAX_CHOICE)
+        let searching = state.searching.get_or_insert_with(|| {
+            state.sent = ToldTexts::default();
+            self.start_search()
+        });
+        let is_rust = |file: &Path| file.extension().is_some_and(|extension| extension == "rs");
+        // The end of the work is told if it cannot answer.
+        let _ = searching.send(Search {
+            path: path.clone(),
+            head: head.clone(),
+            project,
+            unsaved: state.sent.news(unsaved_texts(shell, is_rust)),
+        });
+        state.sought = Some((path, head));
+    }
+
+    fn start_search(&self) -> Running<Search> {
+        self.host.start(FindAlike, |told, cx| {
+            let Some(reuse) = cx.services.get::<Reuse>() else {
+                return;
             };
-            let found = Found {
-                path,
-                head,
-                functions,
-            };
-            let _ = inbox.post_blocking(Box::new(move |cx| {
-                if let Some(reuse) = cx.services.get::<Reuse>() {
-                    let mut state = reuse.state.borrow_mut();
-                    state.is_searching = false;
-                    state.found = Some(found);
+            let mut state = reuse.state.borrow_mut();
+            let sought = state.sought.take();
+            state.found = match told {
+                work::Told::Event(found) => Some(found),
+                work::Told::Ended(ended) => {
+                    state.searching = None;
+                    if let Err(reason) = ended {
+                        let text = format!("Functions that are alike cannot be found: {reason}");
+                        cx.shell.output().append(text, Tone::Error);
+                    }
+                    // It is not looked for again as it is.
+                    sought.map(|(path, head)| Alike {
+                        path,
+                        head,
+                        functions: Vec::new(),
+                    })
                 }
-            }));
-        };
-        let started = thread::Builder::new()
-            .name("suggestions-known".into())
-            .spawn(search);
-        state.is_searching = started.is_ok();
+            };
+        })
     }
 
     /// Asks a model about the new function, once its signature stays as it is.
@@ -535,7 +533,7 @@ impl Reuse {
     }
 
     fn put(&self, number: usize, question: &str) -> Result<Listener, String> {
-        let mut listener = self.assistant.listen(&topic(), self.inbox.clone())?;
+        let mut listener = self.assistant.listen(&topic(), &self.host)?;
         listener.ask(question, move |heard, cx| {
             if let Heard::Answer(answer) = heard
                 && let Some(reuse) = cx.services.get::<Reuse>()
