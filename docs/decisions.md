@@ -921,6 +921,9 @@ provider. The shared ones are `[[build]]` and `[[run]]` tables of the existing
   dialog changes only values that differ and keeps the table of a renamed
   configuration. It is used without its serde feature, with the `parse` and
   `display` features only; the version was already in the dependency tree.
+- **Missing targets.** Branches have different targets, so a run configuration
+  whose target is missing is valid and stays in the set, and only launching it
+  is refused. Leaving it out would delete it with the next write.
 - **Checking names.** Features are checked against `cargo metadata`. Cargo
   metadata has no profiles or targets, so profiles are the built-in ones plus
   the `[profile]` table of the workspace manifest, which is where Cargo reads

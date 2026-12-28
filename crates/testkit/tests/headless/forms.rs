@@ -200,3 +200,74 @@ fn a_form_sends_what_the_user_makes_of_its_fields(cx: &mut TestAppContext) {
     ui.press("escape").unwrap();
     ui.expect_absent(&name).unwrap();
 }
+
+#[gpui::test]
+fn a_configuration_that_the_file_lost_holds_nothing_up(cx: &mut TestAppContext) {
+    // Cargo reads the project on another thread.
+    cx.background_executor.allow_parking();
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().join("workspace");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/projects/workspace");
+    copy_dir(&fixture, &root);
+    let file = root.join(".retrowork/project.toml");
+    let run = |name: &str| {
+        format!("\n[[run]]\nname = \"{name}\"\nunit = \"app\"\ntarget = \"bin:app\"\n")
+    };
+    let rest = fs::read_to_string(&file).unwrap() + &run("Kept");
+    let all = rest.clone() + &run("Branch");
+    fs::write(&file, &all).unwrap();
+    let mut platform = build_platform(&Options {
+        settings: Some(folder.path().join("settings.toml")),
+        ..Options::default()
+    });
+    let open = CommandId::literal(retrowork_projects::COMMAND_OPEN);
+    let args = serde_json::json!({ "directory": root });
+    platform.execute(&open, Some(&args)).unwrap();
+    let mut driver = Headless::launch(cx, platform);
+    let mut ui = Ui::new(&mut driver);
+    let part = |id: &str| format!("view.projects.configurations.{id}");
+    let (kept, branch) = (part("node.r/Kept"), part("node.r/Branch"));
+    let (arguments, title) = (part("field.arguments"), part("form.title"));
+    let reason =
+        ".retrowork/project.toml changed on disk and no longer has Branch. Nothing was saved.";
+    let close = "dialog.projects.configurations.close";
+    ui.allowing(Duration::from_secs(30), |ui| {
+        ui.expect_text("toolbar.projects.run-configuration", "Selection: workspace")
+    })
+    .unwrap();
+
+    // The text is sent by a click on another configuration, whose arguments
+    // are empty, too. They do not get it.
+    ui.press("alt-shift-f10").unwrap();
+    ui.click(&branch).unwrap();
+    ui.click(&arguments).unwrap();
+    ui.type_text("--typed").unwrap();
+    fs::write(&file, &rest).unwrap();
+    ui.click(&kept).unwrap();
+    ui.expect_text(&part("form.problem"), reason).unwrap();
+    ui.expect_absent(&branch).unwrap();
+    ui.click(&kept).unwrap();
+    ui.expect_text(&title, "Kept").unwrap();
+    ui.expect_text(&arguments, "").unwrap();
+    ui.click(close).unwrap();
+    ui.expect_absent(close).unwrap();
+    assert_eq!(fs::read_to_string(&file).unwrap(), rest);
+
+    // The active one, which the dialog shows first, is lost with Enter.
+    fs::write(&file, &all).unwrap();
+    ui.press("alt-shift-f10").unwrap();
+    ui.click(&branch).unwrap();
+    ui.click(&part("button.use")).unwrap();
+    ui.click(close).unwrap();
+    ui.expect_absent(close).unwrap();
+    ui.press("alt-shift-f10").unwrap();
+    ui.expect_text(&title, "Branch").unwrap();
+    ui.click(&arguments).unwrap();
+    ui.type_text("--typed").unwrap();
+    fs::write(&file, &rest).unwrap();
+    ui.press("enter").unwrap();
+    ui.expect_text(&part("form.problem"), reason).unwrap();
+    ui.press("escape").unwrap();
+    ui.expect_absent(close).unwrap();
+    assert_eq!(fs::read_to_string(&file).unwrap(), rest);
+}

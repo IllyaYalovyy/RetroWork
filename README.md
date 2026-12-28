@@ -1224,7 +1224,12 @@ active choices. Build Output shows the configuration and the command, as you
 would type it in a terminal. Names of profiles, features and target triples
 are checked against the workspace manifest, `cargo metadata` and `rustc
 --print target-list`; a hand-edited file with errors is reported and the last
-valid configurations stay in effect. Ninja projects have no build
+valid configurations stay in effect. If the file changes while the dialog is
+open, your next change is refused and the dialog shows the new content.
+
+A run configuration whose target does not exist now, such as on another branch,
+is kept. The dialog marks it *target missing*, and you can change or delete it
+there. The toolbar offers it again when the target is back. Ninja projects have no build
 configurations.
 
 *Test Results* lists the run, its test programs and their tests, each with an

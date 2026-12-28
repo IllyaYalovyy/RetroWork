@@ -176,7 +176,8 @@ root. Edit the TOML and reopen the project to apply changes to logical roots.
 Build and run configurations are `[[build]]` and `[[run]]` tables of the same
 file. Run > Edit Configurations… edits them and keeps comments; hand edits
 take effect before the next action, and a file with errors leaves the last
-valid configurations in effect:
+valid configurations in effect. A run configuration whose target is missing is
+no error; it is kept and cannot run until the target is back:
 
 ```toml
 [[build]]

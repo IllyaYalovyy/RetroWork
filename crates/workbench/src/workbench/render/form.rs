@@ -246,6 +246,9 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let subject = tree.selected.clone().unwrap_or_default();
+        let bar = tree.bar.iter().flat_map(|bar| &bar.fields);
+        let fields = form.sections.iter().flat_map(|section| &section.fields);
+        self.keep_fields(&prefix, bar.chain(fields));
         let form = self.render_form(&prefix, &target, &subject, form, window, cx);
         let parts = h_resizable(eid(format!("{prefix}.beside")));
         let tree = self.render_tree(prefix, target, tree, window, cx);
@@ -895,6 +898,18 @@ impl Workbench {
         self.forms.refused.remove(id);
         cx.notify();
         true
+    }
+
+    /// Forgets the fields of the view named `prefix` other than `fields`, which
+    /// it has now. A text that the user can no longer see must not hold up the
+    /// rest, nor reach what the view is about later.
+    fn keep_fields<'a>(&mut self, prefix: &str, fields: impl Iterator<Item = &'a FormField>) {
+        let prefix = format!("{prefix}.field.");
+        let shown: Vec<&str> = fields.map(|field| field.id.as_str()).collect();
+        let is_kept =
+            |id: &String| (id.strip_prefix(&prefix)).is_none_or(|field| shown.contains(&field));
+        self.forms.texts.retain(|id, _| is_kept(id));
+        self.forms.refused.retain(|id, _| is_kept(id));
     }
 
     /// Forgets the fields of the form in `view`, which is closed.

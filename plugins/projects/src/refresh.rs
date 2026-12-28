@@ -948,6 +948,14 @@ impl Session {
                         .append(format!("Removed package {}", unit.name), Tone::Warning);
                 }
             }
+            for run in &self.configured.set.runs {
+                if run.missing_target(&current.project).is_none()
+                    && let Some(reason) = run.missing_target(&model.project)
+                {
+                    let message = configured::kept(&reason);
+                    cx.shell.output().append(message, Tone::Warning);
+                }
+            }
             if current.project.workspace != model.project.workspace {
                 self.collapsed.retain(|id| !packages::starts_collapsed(id));
                 self.dependency_page = None;
@@ -983,9 +991,6 @@ impl Session {
         self.configured.facts = model.facts;
         self.refresh.error = None;
         let project = &current.project;
-        self.configured.set.drop_missing_runs(project, |message| {
-            cx.shell.output().append(message, Tone::Warning);
-        });
         if let Some(watch) = &self.refresh.watch {
             watch.follow(WatchPaths::new(
                 project,

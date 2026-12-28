@@ -528,12 +528,7 @@ impl ProjectWorkspace {
         let kind = (project.unit(&run.unit))
             .and_then(|unit| unit.targets.iter().find(|target| target.id == run.target))
             .map(|target| target.kind.clone())
-            .ok_or_else(|| {
-                format!(
-                    "run configuration `{}`: the project has no target `{}` in `{}`",
-                    run.name, run.target, run.unit
-                )
-            })?;
+            .ok_or_else(|| run.missing_target(project).unwrap_or_default())?;
         let action = if kind == TargetKind::Test {
             ActionId::TEST
         } else {

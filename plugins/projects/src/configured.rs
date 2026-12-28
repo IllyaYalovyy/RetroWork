@@ -9,6 +9,14 @@ use serde_json::{Value, json};
 /// be read.
 pub(crate) type SharedRead = Result<Option<String>, String>;
 
+/// Why a change is refused that was made from an older version of the shared file.
+const CHANGED_ON_DISK: &str = ".retrowork/project.toml changed on disk, so nothing was saved. The dialog shows its new content now; make the change again.";
+
+/// Tells the user why a run configuration cannot run now, and that it is kept.
+pub(crate) fn kept(reason: &str) -> String {
+    format!("{}: {reason}. It is kept.", config::CONFIG_PATH)
+}
+
 /// A shared file that is not in effect.
 pub(crate) struct Unusable {
     read: SharedRead,
@@ -46,8 +54,15 @@ impl Configured {
         local_folder: Option<&Path>,
     ) -> (Self, Vec<String>) {
         let mut problems = Vec::new();
-        let (set, error) = match Set::read(config, project, provider, &facts, Some(&mut problems)) {
-            Ok(set) => (set, None),
+        let (set, error) = match Set::read(config, project, provider, &facts) {
+            Ok(set) => {
+                let missing = set
+                    .runs
+                    .iter()
+                    .filter_map(|run| run.missing_target(project));
+                problems.extend(missing.map(|reason| kept(&reason)));
+                (set, None)
+            }
             Err(reason) => {
                 let error = format!(
                     "{}: {reason}. The default configurations are in effect.",
@@ -166,6 +181,14 @@ impl State {
     }
 }
 
+impl Session {
+    /// Why run configuration `name` cannot run now, if its target is missing.
+    fn missing_target(&self, name: &str) -> Option<String> {
+        let project = &self.current.as_ref()?.project;
+        self.configured.set.run(name)?.missing_target(project)
+    }
+}
+
 impl ProjectWorkspace {
     /// Returns an extension's local setting for an open project at exactly `root`.
     pub fn local_setting(&self, root: &Path, key: &str) -> Option<String> {
@@ -206,21 +229,22 @@ impl ProjectWorkspace {
     }
 
     /// Rereads the shared file of the active project and applies it if it
-    /// changed since it was applied or reported.
-    pub(crate) fn reload(&self, cx: &mut CommandContext<'_>) {
+    /// changed since it was applied or reported. Returns whether it changed.
+    pub(crate) fn reload(&self, cx: &mut CommandContext<'_>) -> bool {
         let read = {
             let state = self.state.borrow();
             let session = &state.active;
             let Some(current) = &session.current else {
-                return;
+                return false;
             };
             let read = config::ProjectConfig::read_optional_text(&current.project.root);
             if session.configured.is_known(&read) {
-                return;
+                return false;
             }
             read
         };
         self.apply_shared(read, cx);
+        true
     }
 
     /// Puts the shared file of the active project, as `read`, in effect. A
@@ -250,23 +274,20 @@ impl ProjectWorkspace {
                         config.provider, project.provider
                     ));
                 }
-                // The text a project opened with may name targets that are
-                // gone; opening left those configurations out.
-                let mut left_out = Vec::new();
-                let same = read.as_ref().is_ok_and(|text| *text == configured.text);
-                let set = Set::read(
-                    &config,
-                    project,
-                    provider.as_deref(),
-                    &configured.facts,
-                    same.then_some(&mut left_out),
-                )?;
+                let set = Set::read(&config, project, provider.as_deref(), &configured.facts)?;
                 Ok((config.name, set))
             })();
             match result {
                 Ok((name, set)) => {
                     if project.name != name {
                         Arc::make_mut(project).name = name;
+                    }
+                    for run in &set.runs {
+                        if !configured.set.runs.contains(run)
+                            && let Some(reason) = run.missing_target(project)
+                        {
+                            cx.shell.output().append(kept(&reason), Tone::Warning);
+                        }
                     }
                     let changed = set != configured.set;
                     configured.set = set;
@@ -296,9 +317,10 @@ impl ProjectWorkspace {
         }
     }
 
-    /// Applies `change` to the configurations of the active project after
-    /// rereading its shared file, checks the result, writes the shared file
-    /// and the local state, and puts it in effect. A configuration renamed
+    /// Applies `change` to the configurations of the active project, checks
+    /// the result, writes the shared file and the local state, and puts it in
+    /// effect. If the shared file changed since the user saw it, its new content
+    /// is put in effect instead and the change is refused. A configuration renamed
     /// as `renamed` keeps its place in the file. On error nothing changes, in
     /// the files or in effect, unless putting back this machine's state also
     /// fails; then the error says so and what is in effect matches the files.
@@ -308,7 +330,7 @@ impl ProjectWorkspace {
         renamed: Option<(Kind, &str, &str)>,
         change: Box<Change<'_>>,
     ) -> Result<(), CommandError> {
-        self.reload(cx);
+        let changed_on_disk = self.reload(cx);
         let description = {
             let mut state = self.state.borrow_mut();
             let session = &mut state.active;
@@ -324,6 +346,10 @@ impl ProjectWorkspace {
                     "Fix the file first. {}",
                     error.message
                 )));
+            }
+            if changed_on_disk {
+                cx.shell.set_status(CHANGED_ON_DISK);
+                return Err(CommandError::failed(CHANGED_ON_DISK));
             }
             let (mut set, mut local) = (configured.set.clone(), configured.local.clone());
             let description =
@@ -343,20 +369,29 @@ impl ProjectWorkspace {
                 }
             }
             if set != configured.set {
-                if let Err(error) = configurations::write_shared(project, &set, renamed) {
-                    if local_changed {
-                        let written = std::mem::replace(&mut configured.local, previous);
-                        if let Err(restore) = configured.save_local() {
-                            // What is in effect follows what is stored.
-                            configured.local = written;
-                            return Err(CommandError::Failed(format!(
-                                "{error}; this machine's state was already saved and could not be put back: {restore}"
-                            )));
+                let written = configurations::write_shared(
+                    project,
+                    configured.text.as_deref(),
+                    &configured.set,
+                    &set,
+                    renamed,
+                );
+                match written {
+                    Ok(text) => configured.text = Some(text),
+                    Err(error) => {
+                        if local_changed {
+                            let written = std::mem::replace(&mut configured.local, previous);
+                            if let Err(restore) = configured.save_local() {
+                                // What is in effect follows what is stored.
+                                configured.local = written;
+                                return Err(CommandError::Failed(format!(
+                                    "{error}; this machine's state was already saved and could not be put back: {restore}"
+                                )));
+                            }
                         }
+                        return Err(CommandError::Failed(error));
                     }
-                    return Err(CommandError::Failed(error));
                 }
-                configured.text = config::ProjectConfig::read_text(&project.root).ok();
             }
             configured.set = set;
             description
@@ -380,6 +415,11 @@ impl ProjectWorkspace {
         self.reload(cx);
         let description = {
             let mut state = self.state.borrow_mut();
+            if let (Kind::Run, Some(name)) = (kind, &name)
+                && let Some(reason) = state.active.missing_target(name)
+            {
+                return Err(CommandError::Failed(reason));
+            }
             let selection = state.selection().unwrap_or_else(|| "No project".into());
             let configured = &mut state.active.configured;
             let previous = configured.local.clone();
@@ -420,8 +460,8 @@ impl ProjectWorkspace {
     }
 
     /// The configurations a selector of `kind` offers, with the active one
-    /// marked, and run choices whose target cannot be launched marked with
-    /// the reason.
+    /// marked, and run choices that cannot start marked with the reason. A run
+    /// configuration whose target is missing is not offered.
     pub(crate) fn choices(&self, kind: Kind) -> Vec<Choice> {
         let state = self.state.borrow();
         let session = &state.active;
@@ -452,7 +492,9 @@ impl ProjectWorkspace {
                     selected: active.is_none(),
                     unavailable: Self::supported_in(session, &ActionId::RUN, &session.scope).err(),
                 };
-                let configured_runs = configured.set.runs.iter().map(|run| {
+                let present = (configured.set.runs.iter())
+                    .filter(|run| session.missing_target(&run.name).is_none());
+                let configured_runs = present.map(|run| {
                     let unavailable = Self::configured_launch(session, run)
                         .and_then(|(action, launch)| {
                             Self::supported_in(session, &action, &launch.scope)

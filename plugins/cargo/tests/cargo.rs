@@ -2538,29 +2538,20 @@ fn missing_saved_run_target_keeps_other_cargo_configurations() {
     fs::write(&config, &with_missing).unwrap();
     let platform = opened(&root);
     assert_choices(&platform);
-    assert!(
-        platform
-            .shell()
-            .output()
-            .lines()
-            .iter()
-            .any(|line| line.text.contains("Dropped launch configuration Gone"))
-    );
+    assert!(platform.shell().output().lines().iter().any(|line| {
+        line.text
+            .contains("no target `bin:gone` in `app`. It is kept.")
+    }));
     assert_eq!(fs::read_to_string(&config).unwrap(), with_missing);
     drop(platform);
 
-    // Introducing a missing target while editing still rejects the new set.
+    // It is kept, too, when it appears in the file of an open project.
     fs::write(&config, valid).unwrap();
     let mut platform = opened(&root);
     fs::write(&config, &with_missing).unwrap();
     let (header, lines) = act(&mut platform, COMMAND_BUILD);
     assert!(header.contains("succeeded"), "{header}");
-    assert!(
-        lines[0]
-            .contains("run configuration `Gone`: the project has no target `bin:gone` in `app`"),
-        "{lines:#?}"
-    );
-    assert_eq!(lines[1], "Configuration: Odd");
+    assert_eq!(lines[0], "Configuration: Odd");
     assert_choices(&platform);
     assert_eq!(fs::read_to_string(&config).unwrap(), with_missing);
 }
@@ -2730,6 +2721,12 @@ fn cargo_arguments_cannot_override_the_settings_before_anything_runs() {
     assert_eq!(kinds, ["configuration.invalid", "task.started"]);
     // The dialog refuses the same argument without running anything.
     fs::write(&config, &valid).unwrap();
+    platform
+        .execute(
+            &CommandId::literal(retrowork_projects::COMMAND_EDIT_CONFIGURATIONS),
+            None,
+        )
+        .unwrap();
     let mark = platform.shell().trace().last_seq();
     let error = type_into(&mut platform, "b/Debug/set/cargo-arguments", "--release").unwrap_err();
     assert!(

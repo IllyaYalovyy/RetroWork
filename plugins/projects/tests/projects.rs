@@ -3438,6 +3438,7 @@ fn the_dialog_creates_duplicates_renames_edits_and_deletes_configurations() {
         format!("# Shared with the team.\n{config}"),
     )
     .unwrap();
+    execute(&mut platform, COMMAND_EDIT_CONFIGURATIONS).unwrap();
 
     press(&mut platform, "builds", "new-build").unwrap();
     assert_eq!(
@@ -4066,10 +4067,6 @@ fn hand_edited_files_with_errors_keep_the_last_valid_configurations() {
             "two build configurations are named `D`",
         ),
         (
-            "\n[[run]]\nname = \"r\"\nunit = \"core\"\ntarget = \"bin:gone\"\n",
-            "run configuration `r`: the project has no target `bin:gone` in `core`",
-        ),
-        (
             "\n[[run]]\nname = \"r\"\nunit = \"core\"\ntarget = \"lib:core\"\n",
             "run configuration `r`: lib core cannot be launched; choose a binary, an example or a test",
         ),
@@ -4119,6 +4116,161 @@ fn hand_edited_files_with_errors_keep_the_last_valid_configurations() {
         text.iter().any(|line| line.text == ".retrowork/project.toml: build configuration `WARP`: unknown speed \"warp\". The default configurations are in effect."),
         "{text:?}"
     );
+}
+
+/// A run configuration of a target that the fake project does not always have.
+/// It spells out defaults, which a rewrite would leave out.
+const FEATURE_RUN: &str = r#"
+# Shows the new parser. Ask Kim before you change it.
+[[run]] # demo
+name = "Feature"   # as in the talk
+unit = "core"
+target = "bin:feature"
+arguments = [
+    "--depth", # deep enough
+    "3",
+]
+terminal = false # no input
+# FAST cannot show it.
+build = "SLOW" # it is large
+
+# What it needs.
+[run.environment]
+LEVEL = "high" # or low
+"#;
+
+#[test]
+fn changes_keep_a_run_configuration_whose_target_is_missing() {
+    let directory = project("echo ok\n");
+    fs::write(directory.path().join("run.sh"), "echo \"running $*\"\n").unwrap();
+    let manifest = directory.path().join("fake.project");
+    let without = fs::read_to_string(&manifest).unwrap();
+    let path = directory.path().join(".retrowork/project.toml");
+    let builds = "\n[[build]]\nname = \"FAST\"\nspeed = \"fast\"\n\n[[build]]\nname = \"SLOW\"\nspeed = \"slow\"\n";
+    let stable = "\n[[run]]\nname = \"Stable\"\nunit = \"core\"\ntarget = \"bin:tool\"\n";
+    let text = shared_file(directory.path());
+    fs::write(&path, format!("{text}{builds}{FEATURE_RUN}{stable}")).unwrap();
+    let local = tempfile::tempdir().unwrap();
+    let (mut platform, _) = platform_with_local_state(local.path());
+    open(&mut platform, directory.path());
+
+    // Every kind of change to another configuration leaves its table alone.
+    type_into(&mut platform, "b/FAST/environment", "A=1").unwrap();
+    type_into(&mut platform, "r/Stable/arguments", "--quick").unwrap();
+    type_into(&mut platform, "r/Stable/name", "Steady").unwrap();
+    create(&mut platform, "new-run", "Extra");
+    press(&mut platform, "r/Steady", "delete").unwrap();
+    let written = shared_file(directory.path());
+    assert!(written.contains(FEATURE_RUN), "{written}");
+    for part in ["A = \"1\"", "name = \"Extra\""] {
+        assert!(written.contains(part), "{part}: {written}");
+    }
+    assert!(!written.contains("Steady"), "{written}");
+
+    // The toolbar does not offer it, and the dialog says why.
+    let offered = |platform: &Platform| {
+        let choices = choices(platform, COMMAND_SELECT_RUN).into_iter();
+        choices.skip(1).map(|(name, _)| name).collect::<Vec<_>>()
+    };
+    assert_eq!(offered(&platform), ["Extra"]);
+    let (rows, _) = configurations(&platform);
+    assert!(
+        rows.contains(&"Feature [target missing]".to_owned()),
+        "{rows:?}"
+    );
+    dialog(&mut platform, ViewEvent::TreeSelect("r/Feature".into())).unwrap();
+    let form = configurations(&platform).1;
+    let problem = form.problem.unwrap();
+    assert!(
+        problem.starts_with("The project has no target bin:feature in core now."),
+        "{problem}"
+    );
+    assert!(
+        form.actions
+            .iter()
+            .any(|action| action.id == "use" && !action.enabled)
+    );
+    assert_eq!(
+        press(&mut platform, "r/Feature", "use").unwrap_err(),
+        "run configuration `Feature`: the project has no target `bin:feature` in `core`"
+    );
+    // The build configuration that it uses cannot be deleted under it.
+    assert_eq!(
+        press(&mut platform, "b/SLOW", "delete").unwrap_err(),
+        "run configuration Feature uses SLOW"
+    );
+
+    // After a restart the target comes back, and it runs as before.
+    drop(platform);
+    let (mut platform, _) = platform_with_local_state(local.path());
+    open(&mut platform, directory.path());
+    assert!(shared_file(directory.path()).contains(FEATURE_RUN));
+    settle(&mut platform, "the project is watched", |platform| {
+        let trace = platform.shell().trace().since(0);
+        trace.iter().any(|event| event.kind == "project.refreshed")
+    });
+    fs::write(&manifest, format!("{without}bin feature\n")).unwrap();
+    execute(&mut platform, retrowork_projects::COMMAND_RELOAD).unwrap();
+    settle(&mut platform, "the target is back", |platform| {
+        offered(platform) == ["Feature", "Extra"]
+    });
+    select_configuration(&mut platform, COMMAND_SELECT_RUN, "Feature".into()).unwrap();
+    execute(&mut platform, COMMAND_RUN).unwrap();
+    finish(&mut platform);
+    let output = lines(&platform);
+    assert_eq!(
+        output.last().unwrap(),
+        "running target-feature slow --depth 3"
+    );
+
+    // It goes again while it is the active one, which Run says.
+    fs::write(&manifest, &without).unwrap();
+    execute(&mut platform, retrowork_projects::COMMAND_RELOAD).unwrap();
+    settle(&mut platform, "the target is gone", |platform| {
+        offered(platform) == ["Extra"]
+    });
+    let (rows, _) = configurations(&platform);
+    assert!(
+        rows.contains(&"Feature [active, target missing]".to_owned()),
+        "{rows:?}"
+    );
+    let error = execute(&mut platform, COMMAND_RUN).unwrap_err().to_string();
+    assert!(error.contains("no target `bin:feature`"), "{error}");
+
+    // It can be changed, given another target and deleted meanwhile.
+    type_into(&mut platform, "b/SLOW/name", "Slowest").unwrap();
+    let written = shared_file(directory.path());
+    let renamed = FEATURE_RUN.replace("\"SLOW\"", "\"Slowest\"");
+    assert!(written.contains(&renamed), "{written}");
+    type_into(&mut platform, "r/Feature/arguments", "--depth 4").unwrap();
+    press(&mut platform, "r/Feature", "duplicate").unwrap();
+    choose(&mut platform, "r/Feature copy/target", 0).unwrap();
+    assert_eq!(offered(&platform), ["Extra", "Feature copy"]);
+    press(&mut platform, "r/Feature", "delete").unwrap();
+    assert!(!shared_file(directory.path()).contains("bin:feature"));
+}
+
+#[test]
+fn a_change_made_from_an_older_file_is_refused() {
+    let directory = project("echo ok\n");
+    let (mut platform, _) = platform_with_local_state(tempfile::tempdir().unwrap().path());
+    open(&mut platform, directory.path());
+    create(&mut platform, "new-run", "Named");
+    type_into(&mut platform, "r/Named/arguments", "--old").unwrap();
+    let path = directory.path().join(".retrowork/project.toml");
+    let theirs = shared_file(directory.path()).replace("--old", "--theirs");
+    fs::write(&path, &theirs).unwrap();
+
+    let error = type_into(&mut platform, "r/Named/arguments", "--mine").unwrap_err();
+    assert!(
+        error.contains("changed on disk, so nothing was saved"),
+        "{error}"
+    );
+    assert_eq!(shared_file(directory.path()), theirs);
+    // The user sees what the file holds now and can change that.
+    assert_eq!(text(&mut platform, "r/Named/arguments"), "--theirs");
+    type_into(&mut platform, "r/Named/arguments", "--mine").unwrap();
+    assert!(shared_file(directory.path()).contains("--mine"));
 }
 
 #[test]
@@ -5480,7 +5632,7 @@ target = "bin:obsolete"
             .output()
             .lines()
             .iter()
-            .any(|line| line.text.contains("Dropped launch configuration Obsolete"))
+            .any(|line| line.text == ".retrowork/project.toml: run configuration `Obsolete`: the project has no target `bin:obsolete` in `core`. It is kept.")
     );
     assert_eq!(fs::read_to_string(config).unwrap(), text);
 }

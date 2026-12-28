@@ -1221,7 +1221,8 @@ brings the default back.
 - **Storage.** Shared configurations are `[[build]]` and `[[run]]` tables of
   `.retrowork/project.toml`. People may edit them by hand; the dialog writes
   them with `toml_edit`, changing only values that differ, so comments and
-  layout stay. The provider defaults are not written until something
+  layout stay. A change is refused if the file changed since the dialog read
+  it; the dialog then shows the new content. The provider defaults are not written until something
   changes. The active choices, machine-local environment values and
   absolute working directories are stored in
   `$XDG_STATE_HOME/retrowork-demo/projects/<digest>.toml` (in memory with
@@ -1236,6 +1237,10 @@ brings the default back.
   before the next action, and the last valid configurations stay in effect;
   the dialog refuses changes until the file is fixed. A project whose file
   is invalid when it opens uses the defaults and says why.
+- **Missing targets.** A run configuration whose target the project does not
+  have now, such as on another branch, stays in the file. Edit Configurations
+  marks it `target missing`, and it can be changed or deleted there. The Run
+  selector offers it again when the target is back.
 - **Rust analysis.** rust-analyzer gets the features, all-features and
   no-default-features choice, target triple and environment of the active
   build configuration of the project that holds the file. Switching or

@@ -237,17 +237,28 @@ impl RunConfiguration {
             .iter()
             .find(|target| target.id == self.target)
     }
+
+    /// Why it cannot run now, if `project` does not have its target. It may
+    /// exist again later, such as on another branch.
+    pub(crate) fn missing_target(&self, project: &Project) -> Option<String> {
+        self.target(project).is_none().then(|| {
+            format!(
+                "run configuration `{}`: the project has no target `{}` in `{}`",
+                self.name, self.target, self.unit
+            )
+        })
+    }
 }
 
 impl Set {
     /// The configurations `config` lists, or the provider's defaults when it
-    /// lists no build configurations, after checking every one.
+    /// lists no build configurations, after checking every one. A run
+    /// configuration whose target is missing is one of them.
     pub(crate) fn read(
         config: &ProjectConfig,
         project: &Project,
         provider: Option<&dyn ProjectProvider>,
         facts: &Value,
-        omissions: Option<&mut Vec<String>>,
     ) -> Result<Self, String> {
         let mut builds = (config.build.iter().cloned())
             .map(BuildConfiguration::from_table)
@@ -267,32 +278,18 @@ impl Set {
                     .map_err(|error| format!("run configuration `{name}`: {error}"))
             })
             .collect::<Result<Vec<RunConfiguration>, _>>()?;
-        let mut set = Self { builds, runs };
-        set.check_all(project, provider, facts, omissions.is_some())?;
-        if let Some(omissions) = omissions {
-            set.drop_missing_runs(project, |message| omissions.push(message));
-        }
-
+        let set = Self { builds, runs };
+        set.check(project, provider, facts)?;
         Ok(set)
     }
 
     /// Checks every configuration and that names are unique. Errors name
-    /// the configuration and the reason.
+    /// the configuration and the reason. A missing target is no error.
     pub(crate) fn check(
         &self,
         project: &Project,
         provider: Option<&dyn ProjectProvider>,
         facts: &Value,
-    ) -> Result<(), String> {
-        self.check_all(project, provider, facts, false)
-    }
-
-    fn check_all(
-        &self,
-        project: &Project,
-        provider: Option<&dyn ProjectProvider>,
-        facts: &Value,
-        allow_missing: bool,
     ) -> Result<(), String> {
         if self.builds.len() > MAX_CONFIGURATIONS || self.runs.len() > MAX_CONFIGURATIONS {
             return Err(format!(
@@ -318,23 +315,9 @@ impl Set {
             {
                 return Err(format!("two run configurations are named `{}`", run.name));
             }
-            self.check_run_target(run, project, allow_missing)?;
+            self.check_stored_run(run, project)?;
         }
         Ok(())
-    }
-
-    /// Removes choices whose target disappeared and reports each omission.
-    pub(crate) fn drop_missing_runs(&mut self, project: &Project, mut report: impl FnMut(String)) {
-        self.runs.retain(|run| {
-            if run.target(project).is_some() {
-                return true;
-            }
-            report(format!(
-                "Dropped launch configuration {} because its target was removed",
-                run.name
-            ));
-            false
-        });
     }
 
     /// Checks one build configuration; the error starts with its name.
@@ -354,41 +337,33 @@ impl Set {
         checked.map_err(|reason| format!("build configuration `{}`: {reason}", build.name))
     }
 
-    /// Checks one run configuration against the project and the build
+    /// Checks that one run configuration can launch its target with the build
     /// configurations; the error starts with its name.
     pub(crate) fn check_run(
         &self,
         run: &RunConfiguration,
         project: &Project,
     ) -> Result<(), String> {
-        self.check_run_target(run, project, false)
+        match run.missing_target(project) {
+            Some(reason) => Err(reason),
+            None => self.check_stored_run(run, project),
+        }
     }
 
-    fn check_run_target(
-        &self,
-        run: &RunConfiguration,
-        project: &Project,
-        allow_missing: bool,
-    ) -> Result<(), String> {
+    /// Checks one run configuration, whose target may be missing.
+    fn check_stored_run(&self, run: &RunConfiguration, project: &Project) -> Result<(), String> {
         let checked = (|| {
             check_name(&run.name)?;
             check_environment(&run.environment)?;
             check_arguments(&run.arguments)?;
-            match run.target(project) {
-                Some(target) if !crate::configured::launchable(project, &run.unit, target) => {
-                    return Err(format!(
-                        "{} {} cannot be launched; choose a binary, an example or a test",
-                        target.kind.label(),
-                        target.name,
-                    ));
-                }
-                None if !allow_missing => {
-                    return Err(format!(
-                        "the project has no target `{}` in `{}`",
-                        run.target, run.unit,
-                    ));
-                }
-                _ => {}
+            if let Some(target) = run.target(project)
+                && !crate::configured::launchable(project, &run.unit, target)
+            {
+                return Err(format!(
+                    "{} {} cannot be launched; choose a binary, an example or a test",
+                    target.kind.label(),
+                    target.name,
+                ));
             }
             if let Some(directory) = &run.working_directory
                 && (directory.as_os_str().is_empty()
@@ -411,6 +386,24 @@ impl Set {
             Ok(())
         })();
         checked.map_err(|reason| format!("run configuration `{}`: {reason}", run.name))
+    }
+
+    /// The tables that hold the configurations of `kind`.
+    fn tables(&self, kind: Kind) -> Result<Vec<toml::Table>, String> {
+        let run_table = |run: &RunConfiguration| {
+            toml::Table::try_from(run).map_err(|error| {
+                format!(
+                    "run configuration `{}` cannot be written: {error}",
+                    run.name
+                )
+            })
+        };
+        match kind {
+            Kind::Build => (self.builds.iter())
+                .map(BuildConfiguration::to_table)
+                .collect(),
+            Kind::Run => self.runs.iter().map(run_table).collect(),
+        }
     }
 
     pub(crate) fn build(&self, name: &str) -> Option<&BuildConfiguration> {
@@ -447,57 +440,53 @@ impl Kind {
     }
 }
 
-/// Writes `set` into the shared file of the project at `directory`,
-/// changing only what differs so that comments and layout survive. A
-/// configuration renamed from `renamed.1` keeps the table it had. The file
-/// is replaced atomically; a file that cannot be parsed, or that changes
-/// meanwhile, is not written. A project opened without a shared file gets one.
+/// Writes `set` into the shared file of `project` and returns its new text.
+/// `text` is the file that `before` was read from, or `None` for a project
+/// without one, which then gets one. Only the tables of configurations that
+/// differ from `before` change, and in them only the values that differ, so
+/// that comments and layout survive. A configuration renamed from `renamed.1`
+/// keeps the table it had. The file is replaced atomically; a file that cannot
+/// be parsed, or that no longer holds `text`, is not written.
 pub(crate) fn write_shared(
     project: &Project,
+    text: Option<&str>,
+    before: &Set,
     set: &Set,
     renamed: Option<(Kind, &str, &str)>,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let directory = &project.root;
     let path = directory.join(CONFIG_PATH);
-    let Some(text) = ProjectConfig::read_optional_text(directory)? else {
+    let Some(text) = text else {
         let new = ProjectConfig::new(project.name.clone(), project.provider.clone(), Vec::new());
-        let text = update_shared(&path, &new.to_text()?, set, renamed)?;
-        return ProjectConfig::publish(directory, &text);
+        let text = update_shared(&path, &new.to_text()?, before, set, renamed)?;
+        ProjectConfig::publish(directory, &text)?;
+        return Ok(text);
     };
-    let updated = update_shared(&path, &text, set, renamed)?;
+    let updated = update_shared(&path, text, before, set, renamed)?;
     replace_file(&path, updated.as_bytes(), || {
         if ProjectConfig::read_text(directory)? == text {
             Ok(())
         } else {
             Err(format!("{} changed during the save", path.display()))
         }
-    })
+    })?;
+    Ok(updated)
 }
 
 fn update_shared(
     path: &Path,
     text: &str,
+    before: &Set,
     set: &Set,
     renamed: Option<(Kind, &str, &str)>,
 ) -> Result<String, String> {
     let mut document: toml_edit::DocumentMut = text
         .parse()
         .map_err(|error| format!("cannot update {}: {error}", path.display()))?;
-    let builds = (set.builds.iter())
-        .map(BuildConfiguration::to_table)
-        .collect::<Result<Vec<_>, _>>()?;
-    let runs = (set.runs.iter())
-        .map(|run| match toml::Value::try_from(run) {
-            Ok(toml::Value::Table(table)) => Ok(table),
-            _ => Err(format!(
-                "run configuration `{}` cannot be written",
-                run.name
-            )),
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    for (kind, tables) in [(Kind::Build, builds), (Kind::Run, runs)] {
+    for kind in [Kind::Build, Kind::Run] {
         let renamed = renamed.filter(|(of, ..)| *of == kind);
-        update_tables(&mut document, kind.key(), tables, renamed)?;
+        let (before, tables) = (before.tables(kind)?, set.tables(kind)?);
+        update_tables(&mut document, kind.key(), &before, &tables, renamed)?;
     }
     let updated = document.to_string();
     // Checks the result reads back before it replaces the file.
@@ -505,13 +494,14 @@ fn update_shared(
     Ok(updated)
 }
 
-/// Makes the array of tables `key` hold `tables`, reusing the existing
-/// table of each configuration, found by name, and changing only values
-/// that differ.
+/// Makes the array of tables `key`, which holds the configurations `before`,
+/// hold `tables`. The existing table of each configuration, found by name, is
+/// reused.
 fn update_tables(
     document: &mut toml_edit::DocumentMut,
     key: &str,
-    tables: Vec<toml::Table>,
+    before: &[toml::Table],
+    tables: &[toml::Table],
     renamed: Option<(Kind, &str, &str)>,
 ) -> Result<(), String> {
     let mut existing: Vec<toml_edit::Table> = match document.remove(key) {
@@ -525,19 +515,22 @@ fn update_tables(
     };
     let mut array = toml_edit::ArrayOfTables::new();
     for desired in tables {
-        let name = desired
-            .get("name")
-            .and_then(toml::Value::as_str)
-            .unwrap_or_default();
+        let name = table_name(desired);
         let previous = match renamed {
-            Some((_, old, new)) if new == name => old,
+            Some((_, old, new)) if Some(new) == name => Some(old),
             _ => name,
         };
-        let found = existing.iter().position(|table| {
-            table.get("name").and_then(toml_edit::Item::as_str) == Some(previous)
-        });
-        let mut table = found.map_or_else(toml_edit::Table::new, |index| existing.remove(index));
-        sync_table(&mut table, &desired)?;
+        let found = existing
+            .iter()
+            .position(|table| table.get("name").and_then(toml_edit::Item::as_str) == previous);
+        let (mut table, old) = match found {
+            Some(index) => (
+                existing.remove(index),
+                before.iter().find(|table| table_name(table) == previous),
+            ),
+            None => (toml_edit::Table::new(), None),
+        };
+        update_table(&mut table, old, desired)?;
         array.push(table);
     }
     if !array.is_empty() {
@@ -546,35 +539,42 @@ fn update_tables(
     Ok(())
 }
 
-/// Sets the values of `table` to those of `desired`, leaving equal values,
-/// and their comments, untouched.
-fn sync_table(table: &mut toml_edit::Table, desired: &toml::Table) -> Result<(), String> {
-    let stale: Vec<String> = (table.iter())
-        .map(|(key, _)| key.to_owned())
-        .filter(|key| !desired.contains_key(key))
-        .collect();
-    for key in stale {
-        table.remove(&key);
+fn table_name(table: &toml::Table) -> Option<&str> {
+    table.get("name").and_then(toml::Value::as_str)
+}
+
+/// Changes the values of `table` in which `desired` differs from `old`, the
+/// configuration that it holds. The rest stays as it is written, also a default
+/// that is spelled out, and a changed value keeps the comments around it.
+fn update_table(
+    table: &mut toml_edit::Table,
+    old: Option<&toml::Table>,
+    desired: &toml::Table,
+) -> Result<(), String> {
+    for key in old.into_iter().flat_map(toml::Table::keys) {
+        if !desired.contains_key(key) {
+            table.remove(key);
+        }
     }
     for (key, value) in desired {
-        if table.get(key).and_then(item_value).as_ref() == Some(value) {
+        if old.and_then(|old| old.get(key)) == Some(value) {
             continue;
         }
-        let edited: toml_edit::Value = value
+        let mut edited: toml_edit::Value = value
             .to_string()
             .parse()
             .map_err(|error| format!("setting `{key}` cannot be written: {error}"))?;
-        table.insert(key, toml_edit::Item::Value(edited));
+        // Inserting it again would drop the comment lines above the key.
+        if let Some(item) = table.get_mut(key) {
+            if let Some(previous) = item.as_value() {
+                edited.decor_mut().clone_from(previous.decor());
+            }
+            *item = toml_edit::Item::Value(edited);
+        } else {
+            table.insert(key, toml_edit::Item::Value(edited));
+        }
     }
     Ok(())
-}
-
-/// The plain value of a `toml_edit` item, whatever its layout.
-fn item_value(item: &toml_edit::Item) -> Option<toml::Value> {
-    let mut document = toml_edit::DocumentMut::new();
-    document.insert("v", item.clone());
-    let mut table: toml::Table = toml::from_str(&document.to_string()).ok()?;
-    table.remove("v")
 }
 
 /// Replaces `path` with `bytes` through a synced temporary file in the same
@@ -762,7 +762,14 @@ mod tests {
             units: Vec::new(),
             workspace: None,
         };
-        write_shared(&project, &set, Some((Kind::Build, "Release", "Shipped"))).unwrap();
+        let mut release = build("Release", "release");
+        release.environment.insert("A".into(), "1".into());
+        let before = Set {
+            builds: vec![release, build("Debug", "dev")],
+            runs: Vec::new(),
+        };
+        let renamed = Some((Kind::Build, "Release", "Shipped"));
+        write_shared(&project, Some(text), &before, &set, renamed).unwrap();
         let written = fs::read_to_string(directory.path().join(CONFIG_PATH)).unwrap();
         for part in [
             "# Shared with the team.\nversion = 1\n",
@@ -779,7 +786,7 @@ mod tests {
 
         // A file that does not parse is never written.
         fs::write(directory.path().join(CONFIG_PATH), "version = ").unwrap();
-        assert!(write_shared(&project, &set, None).is_err());
+        assert!(write_shared(&project, Some("version = "), &before, &set, None).is_err());
         assert_eq!(
             fs::read_to_string(directory.path().join(CONFIG_PATH)).unwrap(),
             "version = "
@@ -803,12 +810,13 @@ mod tests {
         set.builds[0]
             .environment
             .insert("A".into(), "x".repeat(64 * 1024));
-        let reason = write_shared(&project, &set, None).unwrap_err();
+        let before = Set::default();
+        let reason = write_shared(&project, None, &before, &set, None).unwrap_err();
         assert!(reason.contains("too large"), "{reason}");
         assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
 
         set.builds = vec![build("Release", "release")];
-        write_shared(&project, &set, None).unwrap();
+        write_shared(&project, None, &before, &set, None).unwrap();
         let config = ProjectConfig::load(directory.path()).unwrap();
         assert_eq!((config.name.as_str(), config.build.len()), ("demo", 1));
     }

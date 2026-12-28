@@ -27,6 +27,18 @@ const ACTIVE: RowMark = RowMark {
     tone: Tone::Normal,
 };
 
+/// What a run configuration is whose target the project does not have now.
+const MISSING: RowMark = RowMark {
+    meaning: "target missing",
+    sign: "",
+    tone: Tone::Warning,
+};
+/// The one in use, if its target is missing.
+const ACTIVE_MISSING: RowMark = RowMark {
+    meaning: "active, target missing",
+    ..MISSING
+};
+
 /// The row `row`, which says whether what it stands for is in use.
 fn in_use(row: TreeNode, active: bool) -> TreeNode {
     if !active {
@@ -133,6 +145,9 @@ pub(crate) struct ConfigurationsView {
     selected: RefCell<Option<String>>,
     /// The groups that the user closed.
     closed: RefCell<BTreeSet<String>>,
+    /// Why the last change was refused, if the file lost what it was for. The
+    /// field or button that the user used is gone then and cannot show it.
+    lost: RefCell<Option<String>>,
 }
 
 impl ConfigurationsView {
@@ -141,6 +156,7 @@ impl ConfigurationsView {
             workspace,
             selected: RefCell::default(),
             closed: RefCell::default(),
+            lost: RefCell::default(),
         }
     }
 
@@ -164,15 +180,15 @@ impl ConfigurationsView {
     /// Selects what Run starts now.
     pub(crate) fn select_active(&self) {
         *self.selected.borrow_mut() = None;
+        *self.lost.borrow_mut() = None;
     }
 
-    /// The row that the form is about: the one the user selected as long as it
-    /// exists, or else what Run starts now.
+    /// The row that the form is about: the one the user selected, or else what
+    /// Run starts now. The file may have lost its configuration; the form does
+    /// not turn to another one, which would get what the user types.
     fn selected(&self, snapshot: &Snapshot) -> String {
         let selected = self.selected.borrow().clone();
-        let exists =
-            |row: &String| configuration(row).is_none_or(|(kind, name)| snapshot.has(kind, name));
-        selected.filter(exists).unwrap_or_else(|| {
+        selected.unwrap_or_else(|| {
             let run = snapshot.active_run.as_deref();
             run.map_or_else(|| TARGET.into(), |name| row(Kind::Run, name))
         })
@@ -188,7 +204,19 @@ impl ConfigurationsView {
         let target = TreeNode::leaf(TARGET, "Selected Target");
         let target = in_use(target, snapshot.active_run.is_none());
         let runs = snapshot.set.runs.iter();
-        let runs = runs.map(|run| leaf(Kind::Run, &run.name));
+        let runs = runs.map(|run| {
+            if run.missing_target(&snapshot.project).is_none() {
+                return leaf(Kind::Run, &run.name);
+            }
+            let mark = match snapshot.is_active(Kind::Run, &run.name) {
+                true => ACTIVE_MISSING,
+                false => MISSING,
+            };
+            TreeNode {
+                mark: Some(mark),
+                ..TreeNode::leaf(row(Kind::Run, &run.name), &run.name).with_detail(mark.meaning)
+            }
+        });
         let group = |id: &str, label: &str, rows| {
             TreeNode::folder(id, label, !self.closed.borrow().contains(id), rows)
         };
@@ -201,7 +229,9 @@ impl ConfigurationsView {
                     std::iter::once(target).chain(runs).collect(),
                 ),
             ],
-            selected: Some(self.selected(snapshot)),
+            selected: Some(self.selected(snapshot)).filter(|row| {
+                configuration(row).is_none_or(|(kind, name)| snapshot.has(kind, name))
+            }),
             actions: vec![
                 action("new-run", "New Run Configuration", true),
                 action("new-build", "New Build Configuration", true),
@@ -213,12 +243,22 @@ impl ConfigurationsView {
     fn form(&self, snapshot: &Snapshot) -> FormModel {
         let selected = self.selected(snapshot);
         let form = match configuration(&selected) {
+            Some((kind, name)) if !snapshot.has(kind, name) => FormModel {
+                title: name.to_owned(),
+                problem: Some(format!(
+                    "{} has no configuration {name} now.",
+                    config::CONFIG_PATH
+                )),
+                ..FormModel::default()
+            },
             Some((Kind::Build, name)) => build_form(snapshot, name),
             Some((Kind::Run, name)) => run_form(snapshot, name),
             None => group_form(snapshot, &selected),
         };
         FormModel {
-            problem: snapshot.problem.clone(),
+            problem: (snapshot.problem.clone())
+                .or_else(|| self.lost.borrow().clone())
+                .or(form.problem),
             ..form
         }
     }
@@ -273,6 +313,15 @@ fn configuration_form(
 ) -> FormModel {
     let mut fields = vec![FormField::new(NAME, "Name", FieldValue::text(name, ""))];
     fields.extend(shared);
+    let problem = (snapshot.set.run(name))
+        .filter(|run| kind == Kind::Run && run.missing_target(&snapshot.project).is_some())
+        .map(|run| {
+            format!(
+                "The project has no target {} in {} now. It may be on another branch. This \
+                 configuration is kept, and can run again when the target is back.",
+                run.target, run.unit
+            )
+        });
     let deletable = kind == Kind::Run || snapshot.set.builds.len() > 1;
     FormModel {
         title: name.to_owned(),
@@ -291,11 +340,15 @@ fn configuration_form(
             },
         ],
         actions: vec![
-            action("use", "Use", !snapshot.is_active(kind, name)),
+            action(
+                "use",
+                "Use",
+                problem.is_none() && !snapshot.is_active(kind, name),
+            ),
             action("duplicate", "Duplicate", true),
             action("delete", "Delete", deletable),
         ],
-        ..FormModel::default()
+        problem,
     }
 }
 
@@ -472,6 +525,28 @@ impl ConfigurationsView {
         }
     }
 
+    /// Runs `change`, which the user made in the form. If it is refused and the
+    /// configuration of the form is gone since, the reason is kept.
+    fn attempt(
+        &self,
+        cx: &mut CommandContext<'_>,
+        change: impl FnOnce(&mut CommandContext<'_>) -> Result<(), CommandError>,
+    ) -> Result<(), CommandError> {
+        let edited = self.edited().ok();
+        let result = change(cx);
+        if result.is_ok() {
+            *self.lost.borrow_mut() = None;
+        } else if let Some((_, kind, name)) = edited
+            && self.snapshot().is_some_and(|now| !now.has(kind, &name))
+        {
+            *self.lost.borrow_mut() = Some(format!(
+                "{} changed on disk and no longer has {name}. Nothing was saved.",
+                config::CONFIG_PATH
+            ));
+        }
+        result
+    }
+
     /// The configuration that the form shows.
     fn edited(&self) -> Result<(Snapshot, Kind, String), CommandError> {
         let snapshot =
@@ -479,6 +554,9 @@ impl ConfigurationsView {
         let selected = self.selected(&snapshot);
         let (kind, name) = configuration(&selected)
             .ok_or_else(|| CommandError::failed("select a configuration first"))?;
+        if !snapshot.has(kind, name) {
+            return Err(CommandError::failed(GONE));
+        }
         let name = name.to_owned();
         Ok((snapshot, kind, name))
     }
@@ -494,7 +572,9 @@ impl ConfigurationsView {
             }
             "delete" => {
                 let (_, kind, name) = self.edited()?;
-                return delete(&self.workspace, kind, name, cx);
+                delete(&self.workspace, kind, name, cx)?;
+                *self.selected.borrow_mut() = None;
+                return Ok(());
             }
             _ => {
                 let chosen = self.edited();
@@ -892,8 +972,12 @@ impl ViewProvider for ConfigurationsView {
                 }
                 *self.selected.borrow_mut() = Some(row);
             }
-            ViewEvent::FieldChanged(field, input) => self.change(&field, input, cx)?,
-            ViewEvent::InputAction { action, .. } => self.act(&action, cx)?,
+            ViewEvent::FieldChanged(field, input) => {
+                self.attempt(cx, |cx| self.change(&field, input, cx))?;
+            }
+            ViewEvent::InputAction { action, .. } => {
+                self.attempt(cx, |cx| self.act(&action, cx))?;
+            }
             _ => {}
         }
         Ok(())
