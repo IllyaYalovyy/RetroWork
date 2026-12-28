@@ -7,7 +7,8 @@ use std::{
     thread,
 };
 
-use retrowork_platform::{CommandContext, Inbox, OutputLog, Tone, task::Cancellation};
+use retrowork_host::work::Cancellation;
+use retrowork_platform::{CommandContext, Inbox, OutputLog, Tone};
 
 use crate::{LanguageServers, ResolvedWorkspace, ServerSpec};
 
@@ -18,7 +19,7 @@ pub(crate) struct Candidate {
     pub(crate) spec: Rc<ServerSpec>,
     pub(crate) key: Key,
     /// Lookup with an open project's tools, selected before leaving the UI thread.
-    pub(crate) command: Option<Result<retrowork_platform::task::ProcessSpec, String>>,
+    pub(crate) command: Option<Result<retrowork_host::task::ProcessSpec, String>>,
 }
 
 impl Candidate {
@@ -62,7 +63,7 @@ impl Roots {
     pub(crate) fn process(
         &self,
         candidate: &Candidate,
-    ) -> Option<&Result<retrowork_platform::task::ProcessSpec, String>> {
+    ) -> Option<&Result<retrowork_host::task::ProcessSpec, String>> {
         self.resolved
             .get(&candidate.key)?
             .as_ref()

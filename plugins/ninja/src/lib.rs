@@ -1,8 +1,8 @@
 //! Ninja project support through the shared project and task contracts.
 
+use retrowork_host::task::{Captured, OutputLine, ProcessSpec, TaskOutcome};
 use retrowork_platform::{
-    ActivationContext, ActivationError, Dependency, Module, ModuleManifest, Tone,
-    task::{Captured, OutputLine, ProcessSpec, TaskOutcome},
+    ActivationContext, ActivationError, Dependency, Module, ModuleManifest, TextLine, Tone,
 };
 use retrowork_projects::{
     ActionDefinition, ActionId, Interpretation, Project, ProjectProvider, ProjectRegistry, Request,
@@ -144,7 +144,7 @@ impl ProjectProvider for NinjaProvider {
         Ok(ProcessSpec::new("ninja", &project.root).args(args))
     }
     fn interpret(&self, _: &Project, line: &OutputLine) -> Vec<Interpretation> {
-        vec![Interpretation::Line(line.shown(Tone::Normal))]
+        vec![Interpretation::Line(TextLine::output(line, Tone::Normal))]
     }
 }
 

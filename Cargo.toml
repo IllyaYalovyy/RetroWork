@@ -3,6 +3,7 @@ resolver = "3"
 default-members = ["apps/demo"]
 members = [
     "apps/demo",
+    "crates/host",
     "crates/platform",
     "crates/testkit",
     "crates/workbench",
@@ -45,6 +46,7 @@ retrowork-comments-view = { path = "plugins/comments-view" }
 retrowork-demo = { path = "apps/demo" }
 retrowork-editor = { path = "plugins/editor" }
 retrowork-file-finder = { path = "plugins/file-finder" }
+retrowork-host = { path = "crates/host" }
 retrowork-language-server = { path = "plugins/language-server" }
 retrowork-line-tests = { path = "plugins/line-tests" }
 retrowork-local-history = { path = "plugins/local-history" }
@@ -83,6 +85,17 @@ ec4rs = "1.2"
 encoding_rs = "0.8.44"
 crossbeam-channel = "0.5"
 futures = "0.3.34"
+# Waiting for bytes and messages without a runtime, on the thread that wants them.
+async-channel = "2.5"
+async-executor = "1.14"
+async-io = "2.6"
+futures-lite = "2.6"
+# Names of temporary files.
+fastrand = "2.3"
+# Many independent streams over the one connection to a helper program.
+yamux = "0.14.1"
+# How messages to a helper program are written. Unlike JSON it holds any bytes.
+rmp-serde = "1.3.1"
 # Debug Adapter Protocol message types for the client direction.
 dap = { version = "=0.4.1-alpha1", features = ["client"] }
 # Language Server Protocol message types.
@@ -110,8 +123,9 @@ shlex = "2.0.1"
 similar = "2.7.0"
 # Digests that recognize the saved text recovered edits were based on.
 sha2 = "0.10.9"
-# Rust parser for the source-rule tests.
 tempfile = "3.27"
+# Random steps that are cut down to the few that fail.
+proptest = "1.7"
 thiserror = "2.0.12"
 toml = "0.8.23"
 # Writes `.retrowork/project.toml` while keeping its comments and layout.

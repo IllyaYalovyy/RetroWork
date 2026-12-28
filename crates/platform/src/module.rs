@@ -14,6 +14,7 @@
 
 use std::{cell::RefCell, fmt, path::PathBuf};
 
+use retrowork_host::work::Works;
 use semver::{Version, VersionReq};
 use serde::Serialize;
 use serde_json::Value;
@@ -139,6 +140,12 @@ pub trait Module {
     /// Identity, version, dependencies and extensions. Called once, before
     /// any module is activated, and must not depend on other modules.
     fn manifest(&self) -> ModuleManifest;
+
+    /// Adds the works that this module starts, and what they share. Called once,
+    /// before any module is activated.
+    fn works(&self, works: &mut Works) {
+        let _ = works;
+    }
 
     /// Registers this module's contributions.
     ///

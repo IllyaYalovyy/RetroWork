@@ -6,7 +6,8 @@
 
 use std::io::{Read, Write};
 
-use retrowork_platform::{Inbox, task::ProcessSpec};
+use retrowork_host::task::ProcessSpec;
+use retrowork_platform::Inbox;
 use serde_json::{Value, json};
 
 use crate::{

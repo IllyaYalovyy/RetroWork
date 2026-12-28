@@ -1,7 +1,8 @@
 //! Cargo verification belongs to the session, configuration and saved sources it ran on.
 
+use retrowork_host::task::OutputLine;
 use retrowork_platform::{
-    NativeValue, Severity, StatusAction, StatusLabel, StatusPart, StatusProgress, task::OutputLine,
+    NativeValue, Severity, StatusAction, StatusLabel, StatusPart, StatusProgress,
 };
 
 use super::*;

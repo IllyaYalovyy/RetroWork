@@ -11,9 +11,10 @@ use std::{
     time::Duration,
 };
 
+use retrowork_host::work::Cancellation;
 use retrowork_platform::{
     CommandContext, CommandError, DocumentId, Inbox, ModuleResource, Shell, ShutdownWorker,
-    TableRow, Tone, ViewId, document_session::DocumentSession, task::Cancellation,
+    TableRow, Tone, ViewId, document_session::DocumentSession,
 };
 use retrowork_projects::{CoveringJob, CoveringNews, ProjectWorkspace, Scope, TestsOf};
 use ropey::Rope;

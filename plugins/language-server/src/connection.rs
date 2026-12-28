@@ -4,6 +4,7 @@
 //! thread through a bounded channel and learns what the server said through
 //! [`Event`]s, which a reader thread hands to a delivery callback.
 
+use retrowork_platform::here;
 use std::{
     io::{self, BufRead, BufReader, BufWriter},
     sync::{
@@ -26,7 +27,8 @@ use lsp_types::{
     },
     request::{Request as _, Shutdown, WorkDoneProgressCreate},
 };
-use retrowork_platform::task::{Process, ProcessSpec, TaskOutcome};
+use retrowork_host::task::{Process, ProcessSpec, TaskOutcome};
+
 use ropey::Rope;
 use serde::Deserialize;
 
@@ -184,7 +186,7 @@ impl Connection {
         timeout: Duration,
         deliver: impl Fn(Event) + Clone + Send + 'static,
     ) -> Result<Self, String> {
-        let (process, stdin, stdout) = Process::start(spec)?;
+        let (process, stdin, stdout) = Process::start(&here(), spec)?;
         let (sender, queue) = mpsc::sync_channel::<Outgoing>(QUEUE_CAPACITY);
         sender
             .try_send(Outgoing::Message(initialize))

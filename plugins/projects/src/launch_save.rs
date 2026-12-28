@@ -1,5 +1,6 @@
 //! Saves the editor revisions chosen for a project action before starting its process.
 
+use retrowork_host::work::Cancellation;
 use std::collections::VecDeque;
 
 use super::{
@@ -57,7 +58,7 @@ impl PendingLaunch {
 /// Cancels discovery when Stop, shutdown or a failed save drops the request.
 struct Refresh {
     id: u64,
-    cancellation: task::Cancellation,
+    cancellation: Cancellation,
 }
 
 impl Drop for Refresh {
@@ -88,7 +89,7 @@ impl CheckedAliases {
         provider: &dyn ProjectProvider,
         root: &Path,
         documents: LaunchDocuments,
-        cancellation: &task::Cancellation,
+        cancellation: &Cancellation,
     ) -> Result<Self, String> {
         // A saved root may be invalid or describe membership the editor is replacing.
         let eligible = match provider.workspace_manifest(root) {
@@ -634,7 +635,7 @@ impl ProjectWorkspace {
                 state.active.configured.text.is_none(),
             )
         };
-        let cancellation = task::Cancellation::default();
+        let cancellation = Cancellation::default();
         let worker_cancel = cancellation.clone();
         let original = Arc::clone(&pending.requested.project);
         let provider = Arc::clone(&pending.requested.provider);
@@ -767,7 +768,7 @@ impl ProjectWorkspace {
         let documents = LaunchDocuments::capture(cx.shell);
         let provider = Arc::clone(&pending.requested.provider);
         let root = pending.requested.project.root.clone();
-        let cancellation = task::Cancellation::default();
+        let cancellation = Cancellation::default();
         let worker_cancel = cancellation.clone();
         let inbox = cx.services.inbox();
         std::thread::Builder::new()

@@ -2,6 +2,7 @@
 
 use std::{fs, sync::mpsc, time::Duration};
 
+use retrowork_host::task::ProcessSpec;
 use retrowork_platform::{
     dap::{
         Client, Sendable, Update,
@@ -9,7 +10,7 @@ use retrowork_platform::{
         requests::{Command, InitializeArguments},
         responses::ResponseBody,
     },
-    task::ProcessSpec,
+    here,
 };
 
 const SCRIPT: &str = r#"
@@ -179,7 +180,7 @@ if sys.argv[1] == "force":
         use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
         use std::{thread, time::Instant};
 
-        use retrowork_platform::task::CANCEL_GRACE;
+        use retrowork_host::task::CANCEL_GRACE;
 
         // Delay the owner deterministically while its two descendant levels are live.
         let pid = Pid::from_raw(pids[0].parse().unwrap()).unwrap();
@@ -276,7 +277,7 @@ sys.exit(29)
 fn a_debugger_does_not_adopt_an_unrelated_tasks_orphan() {
     use std::io::{BufRead, BufReader};
 
-    use retrowork_platform::task::Process;
+    use retrowork_host::task::Process;
 
     let tmp = tempfile::tempdir().unwrap();
     let (send, receive) = mpsc::channel();
@@ -294,8 +295,11 @@ fn a_debugger_does_not_adopt_an_unrelated_tasks_orphan() {
             sleep 0.05
             n=$((n+1))
         done' &"#;
-    let (unrelated, _, output) =
-        Process::start(&ProcessSpec::new("sh", tmp.path()).args(["-c", orphan])).unwrap();
+    let (unrelated, _, output) = Process::start(
+        &here(),
+        &ProcessSpec::new("sh", tmp.path()).args(["-c", orphan]),
+    )
+    .unwrap();
     let mut output = BufReader::new(output);
     let mut pid = String::new();
     output.read_line(&mut pid).unwrap();

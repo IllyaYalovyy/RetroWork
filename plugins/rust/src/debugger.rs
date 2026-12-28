@@ -22,13 +22,13 @@ use std::{
     time::Duration,
 };
 
+use retrowork_host::task::ProcessSpec;
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, CommandDefinition, CommandError, CommandId,
     DocumentObserver, GutterClick, GutterMark, GutterShape, Inbox, MenuContext, MenuId,
     ModuleResource, SessionState, Setting, SettingDefinition, Settings, Shell, Tone, ViewId,
     core::VIEW_OUTPUT,
     dap::{Client, Update, requests::Command},
-    task::ProcessSpec,
 };
 use retrowork_projects::{DebugProgram, ProjectWorkspace};
 use serde_json::Value;

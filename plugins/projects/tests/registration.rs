@@ -1,7 +1,7 @@
 //! Provider ownership and activation failure through the public plugin API.
+use retrowork_host::task::{Captured, OutputLine, ProcessSpec};
 use retrowork_platform::{
     ActivationContext, ActivationError, Dependency, Module, ModuleManifest, ModuleState, Platform,
-    task::{Captured, OutputLine, ProcessSpec},
 };
 use retrowork_projects::{
     ActionId, Interpretation, Project, ProjectProvider, ProjectRegistry, ProjectsModule, Scope,

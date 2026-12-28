@@ -6,7 +6,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use retrowork_platform::{MAX_GUTTER_SNAPSHOT_MARKS, task::ProcessSpec};
+use retrowork_host::task::ProcessSpec;
+use retrowork_platform::MAX_GUTTER_SNAPSHOT_MARKS;
 use retrowork_projects::{
     CoverageCounts, CoverageFile, CoverageRead, CoverageReport, Project, Request, SourceLines,
 };

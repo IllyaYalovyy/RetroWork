@@ -10,10 +10,8 @@ use std::{
 };
 
 use retrowork_cargo::{CheckTool, check_diagnostic, collect_dependency_files};
-use retrowork_platform::{
-    CommandContext, Inbox, ModuleResource, Severity, Shell, Tone,
-    task::{self, Stream, TaskEvent, TaskHandle, TaskOutcome},
-};
+use retrowork_host::task::{self, Stream, TaskEvent, TaskHandle, TaskOutcome};
+use retrowork_platform::{CommandContext, Inbox, ModuleResource, Severity, Shell, Tone, here};
 use retrowork_projects::{
     BuildConfiguration, CargoOutput, CompilerInputs, DependencyFiles, Diagnostic, Project,
     ProjectWorkspace, VerificationOutcome, VerificationRun,
@@ -263,113 +261,124 @@ impl SaveChecks {
             let mut error = None;
             let mut output = CargoOutput::default();
             let mut dependencies = DependencyFiles::default();
-            task::spawn_with_stdout_limit(&spec, task::MAX_STDOUT_RECORD_BYTES, move |event| {
-                match event {
-                    TaskEvent::Output(batch) => {
-                        let mut progress = None;
-                        let mut reported_error = None;
-                        for line in batch.lines {
-                            if let Some(reported) = output.observe(&line) {
-                                progress = Some(reported);
-                            }
-                            if line.stream == Stream::Stderr && !line.text.is_empty() {
-                                if line.text.starts_with("error:") {
-                                    error = Some(line.text.clone());
+            task::spawn_with_stdout_limit(
+                &here(),
+                &spec,
+                task::MAX_STDOUT_RECORD_BYTES,
+                move |event| {
+                    match event {
+                        TaskEvent::Output(batch) => {
+                            let mut progress = None;
+                            let mut reported_error = None;
+                            for line in batch.lines {
+                                if let Some(reported) = output.observe(&line) {
+                                    progress = Some(reported);
                                 }
-                                stderr = Some(line.text);
-                            } else if line.stream == Stream::Stdout {
-                                collect_dependency_files(&project, &line, &mut dependencies);
-                                truncated |= line.truncated
-                                    && !line.text.starts_with("{\"reason\":\"compiler-artifact\"");
-                                if (!omitted || !source_errors)
-                                    && let Some(diagnostic) = check_diagnostic(&project, &line)
-                                {
-                                    let first_source_error = !source_errors
-                                        && diagnostic.severity == Severity::Error
-                                        && diagnostic.location.is_some();
-                                    source_errors |= first_source_error;
-                                    if diagnostics.len() == MAX_DIAGNOSTICS {
-                                        omitted = true;
-                                        if !first_source_error {
-                                            continue;
+                                if line.stream == Stream::Stderr && !line.text.is_empty() {
+                                    if line.text.starts_with("error:") {
+                                        error = Some(line.text.clone());
+                                    }
+                                    stderr = Some(line.text);
+                                } else if line.stream == Stream::Stdout {
+                                    collect_dependency_files(&project, &line, &mut dependencies);
+                                    truncated |= line.truncated
+                                        && !line
+                                            .text
+                                            .starts_with("{\"reason\":\"compiler-artifact\"");
+                                    if (!omitted || !source_errors)
+                                        && let Some(diagnostic) = check_diagnostic(&project, &line)
+                                    {
+                                        let first_source_error = !source_errors
+                                            && diagnostic.severity == Severity::Error
+                                            && diagnostic.location.is_some();
+                                        source_errors |= first_source_error;
+                                        if diagnostics.len() == MAX_DIAGNOSTICS {
+                                            omitted = true;
+                                            if !first_source_error {
+                                                continue;
+                                            }
+                                            diagnostics.pop();
                                         }
-                                        diagnostics.pop();
+                                        if first_source_error {
+                                            reported_error = Some(diagnostic.clone());
+                                        }
+                                        diagnostics.push(diagnostic);
                                     }
-                                    if first_source_error {
-                                        reported_error = Some(diagnostic.clone());
-                                    }
-                                    diagnostics.push(diagnostic);
                                 }
+                            }
+                            if progress.is_some() || reported_error.is_some() {
+                                let _ = inbox.post_blocking(Box::new(move |cx| {
+                                    if let Some(checks) = cx.services.get::<SaveChecks>()
+                                        && checks.state.borrow().running.as_ref().is_some_and(
+                                            |run| {
+                                                !run.superseded
+                                                    && run.check.verification == verification
+                                            },
+                                        )
+                                    {
+                                        if let Some(progress) = progress {
+                                            checks
+                                                .workspace
+                                                .verification_progress(verification, progress);
+                                        }
+                                        if let Some(error) = reported_error {
+                                            checks
+                                                .workspace
+                                                .verification_source_error(verification, error);
+                                        }
+                                    }
+                                }));
                             }
                         }
-                        if progress.is_some() || reported_error.is_some() {
+                        TaskEvent::Finished { outcome, .. } => {
+                            let verdict = output.verdict(&outcome, source_errors);
+                            let inputs = if verdict == VerificationOutcome::Passed {
+                                std::mem::take(&mut dependencies).read(&project.root)
+                            } else {
+                                CompilerInputs::default()
+                            };
+                            // Finished is delivered after process-group cleanup, including cancellation.
+                            drop(artifacts.take());
+                            let mut diagnostics = std::mem::take(&mut diagnostics);
+                            if !outcome.succeeded()
+                                && outcome != TaskOutcome::Cancelled
+                                && !diagnostics
+                                    .iter()
+                                    .any(|diagnostic| diagnostic.severity == Severity::Error)
+                            {
+                                let message = error
+                                    .take()
+                                    .or_else(|| stderr.take())
+                                    .unwrap_or_else(|| format!("{outcome:?}"));
+                                diagnostics.push(failure(tool, &message));
+                            }
+                            if truncated {
+                                diagnostics.push(incomplete(
+                                    "a Cargo output record exceeded the size limit",
+                                ));
+                            }
+                            if omitted {
+                                diagnostics.push(incomplete(&format!(
+                                    "Cargo reported more than {MAX_DIAGNOSTICS} diagnostics"
+                                )));
+                            }
                             let _ = inbox.post_blocking(Box::new(move |cx| {
-                                if let Some(checks) = cx.services.get::<SaveChecks>()
-                                    && checks.state.borrow().running.as_ref().is_some_and(|run| {
-                                        !run.superseded && run.check.verification == verification
-                                    })
-                                {
-                                    if let Some(progress) = progress {
-                                        checks
-                                            .workspace
-                                            .verification_progress(verification, progress);
-                                    }
-                                    if let Some(error) = reported_error {
-                                        checks
-                                            .workspace
-                                            .verification_source_error(verification, error);
-                                    }
+                                if let Some(checks) = cx.services.get::<SaveChecks>() {
+                                    checks.finished(
+                                        verification,
+                                        CheckResult {
+                                            verdict,
+                                            diagnostics,
+                                            inputs,
+                                        },
+                                        cx.shell,
+                                    );
                                 }
                             }));
                         }
                     }
-                    TaskEvent::Finished { outcome, .. } => {
-                        let verdict = output.verdict(&outcome, source_errors);
-                        let inputs = if verdict == VerificationOutcome::Passed {
-                            std::mem::take(&mut dependencies).read(&project.root)
-                        } else {
-                            CompilerInputs::default()
-                        };
-                        // Finished is delivered after process-group cleanup, including cancellation.
-                        drop(artifacts.take());
-                        let mut diagnostics = std::mem::take(&mut diagnostics);
-                        if !outcome.succeeded()
-                            && outcome != TaskOutcome::Cancelled
-                            && !diagnostics
-                                .iter()
-                                .any(|diagnostic| diagnostic.severity == Severity::Error)
-                        {
-                            let message = error
-                                .take()
-                                .or_else(|| stderr.take())
-                                .unwrap_or_else(|| format!("{outcome:?}"));
-                            diagnostics.push(failure(tool, &message));
-                        }
-                        if truncated {
-                            diagnostics
-                                .push(incomplete("a Cargo output record exceeded the size limit"));
-                        }
-                        if omitted {
-                            diagnostics.push(incomplete(&format!(
-                                "Cargo reported more than {MAX_DIAGNOSTICS} diagnostics"
-                            )));
-                        }
-                        let _ = inbox.post_blocking(Box::new(move |cx| {
-                            if let Some(checks) = cx.services.get::<SaveChecks>() {
-                                checks.finished(
-                                    verification,
-                                    CheckResult {
-                                        verdict,
-                                        diagnostics,
-                                        inputs,
-                                    },
-                                    cx.shell,
-                                );
-                            }
-                        }));
-                    }
-                }
-            })
+                },
+            )
         })();
         match launched {
             Ok(handle) => {

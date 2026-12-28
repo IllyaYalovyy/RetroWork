@@ -1,18 +1,16 @@
 //! The running platform: resolved modules, their contributions and the shell.
 
 use std::{
-    cell::{Cell, RefCell},
+    cell::Cell,
     collections::{BTreeMap, BTreeSet},
     fmt,
     path::{Path, PathBuf},
     rc::Rc,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
+use retrowork_host::{Route, place::Place, work::Works};
 use serde_json::Value;
 
 use crate::{
@@ -22,6 +20,7 @@ use crate::{
     core::{CoreModule, VIEW_OUTPUT},
     document_file::DocumentFile,
     groups::{EditorGroup, GroupId, SplitAxis},
+    host::{Routes, Started},
     id::{CommandId, DocumentKind, ViewId},
     layout::DockLayout,
     model::{Tone, ViewContent, ViewEvent},
@@ -75,6 +74,8 @@ pub struct PlatformBuilder {
     recovery: Option<PathBuf>,
     user_settings: Option<PathBuf>,
     start_empty: bool,
+    place: Option<Box<dyn FnOnce(Works) -> Place>>,
+    project: Option<Route>,
 }
 
 impl PlatformBuilder {
@@ -93,6 +94,20 @@ impl PlatformBuilder {
     /// Registers a module that is already boxed.
     pub fn boxed_module(mut self, module: Box<dyn Module>) -> Self {
         self.modules.push(module);
+        self
+    }
+
+    /// Has `place` make the place of the user's own files, which are those of this
+    /// computer otherwise. It is given the works of all modules.
+    pub fn place(mut self, place: impl FnOnce(Works) -> Place + 'static) -> Self {
+        self.place = Some(Box::new(place));
+        self
+    }
+
+    /// Finds the files and programs of the project at the end of `route`. Without
+    /// one they are where the user's own files are.
+    pub fn project(mut self, route: Route) -> Self {
+        self.project = Some(route);
         self
     }
 
@@ -136,6 +151,17 @@ impl PlatformBuilder {
             restore_documents: Rc::clone(&restore_documents),
         })];
         modules.extend(self.modules);
+        let mut works = Works::default();
+        crate::works(&mut works);
+        for module in &modules {
+            module.works(&mut works);
+        }
+        let place = match self.place {
+            Some(place) => place(works),
+            None => Place::this_computer(works),
+        };
+        let own = Route::Here(place);
+        let project = self.project.unwrap_or_else(|| own.clone());
 
         let manifests: Vec<_> = modules.iter().map(|module| module.manifest()).collect();
         let resolution = resolve(&manifests, &PLATFORM_API_VERSION);
@@ -150,7 +176,7 @@ impl PlatformBuilder {
             .collect();
 
         let directory = Rc::new(ModuleDirectory::default());
-        let mut services = Services::default();
+        let mut services = Services::new(Started::new(Routes { project, own }));
         services.insert_erased(
             crate::ModuleId::literal(crate::core::CORE_MODULE_ID),
             std::any::TypeId::of::<ModuleDirectory>(),
@@ -257,7 +283,6 @@ impl PlatformBuilder {
             last_save_error: None,
             recovery: Recovery::default(),
             shutting_down: Cell::new(false),
-            process_launches: RefCell::new(Vec::new()),
             restore_documents,
             retained_sessions: BTreeMap::new(),
             restoring: RestoredDocuments::default(),
@@ -404,7 +429,6 @@ pub struct Platform {
     last_save_error: Option<String>,
     recovery: Recovery,
     shutting_down: Cell<bool>,
-    process_launches: RefCell<Vec<Arc<AtomicBool>>>,
     /// The core setting that decides whether `restore_state` reopens documents.
     restore_documents: Option<Setting<bool>>,
     /// Saved sessions of modules that are not loaded, kept for a later start.
@@ -1417,6 +1441,23 @@ impl Platform {
         self.services.reader().wait(timeout)
     }
 
+    /// Answers all questions about files and programs, and those that the answers
+    /// lead to, for a test that has no window. Panics when `limit` passes before.
+    #[cfg(feature = "test-support")]
+    pub fn settle(&mut self, limit: Duration) {
+        let end = Instant::now() + limit;
+        loop {
+            while self.pump() > 0 {}
+            let questions = self.services.started().questions();
+            if questions.is_empty() {
+                return;
+            }
+            let left = end.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "no answer to {questions:?}");
+            self.wait(left);
+        }
+    }
+
     /// A handle for explicit background flushes, including application shutdown.
     pub fn persistence(&self) -> Option<crate::Persistence> {
         (self.state_writer.is_some() || self.recovery.writer.is_some()).then(|| {
@@ -1437,6 +1478,7 @@ impl Platform {
                 writer.submit(self.persisted_state());
             }
         }
+        let mut routes = None;
         let workers = if !self.shutting_down.replace(true) {
             self.services.reader().close();
             for document in self.shell.documents() {
@@ -1445,28 +1487,26 @@ impl Platform {
                 }
             }
             let workers = self.services.shutdown();
-            *self.process_launches.borrow_mut() = workers
-                .iter()
-                .filter_map(crate::ShutdownWorker::process_launch)
-                .collect();
+            routes = self.services.started().close();
             workers
         } else {
             Vec::new()
         };
         let persistence = self.persistence();
-        (persistence.is_some() || !workers.is_empty()).then_some(crate::Shutdown {
-            persistence,
-            workers,
-        })
+        (persistence.is_some() || !workers.is_empty() || routes.is_some()).then_some(
+            crate::Shutdown {
+                persistence,
+                workers,
+                routes,
+            },
+        )
     }
 
-    /// After shutdown begins, reports whether a process package launch still
-    /// needs time to hand off its group or stop it. Reading this never waits.
-    pub fn process_launch_pending(&self) -> bool {
-        self.process_launches
-            .borrow()
-            .iter()
-            .any(|launching| launching.load(Ordering::SeqCst))
+    /// Kills all programs that still run on this computer, for a front end that
+    /// exits without waiting for the end of the shutdown. Returns false while one is
+    /// just being started, as it can only be killed after that. Never waits.
+    pub fn kill_programs(&self) -> bool {
+        self.services.started().kill_programs()
     }
 
     /// Ends a turn: closes restored documents that failed to load, tells

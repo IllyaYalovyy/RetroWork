@@ -10,13 +10,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+use retrowork_host::task::{Captured, OutputLine, ProcessSpec};
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandError, CommandId, Dependency, DesktopRequest,
     DocumentKind, FieldInput, FieldValue, FormModel, MenuContext, Module, ModuleManifest, Platform,
     RowKind, SourceModel, TableModel, TextLine, TextLog, TextModel, TextPoint, Tone, TreeModel,
     ViewContent, ViewEvent, ViewId, ViewLocation, ViewTarget, document_session, nodes_to,
     review::{ReviewFile, Without},
-    task::{Captured, OutputLine, ProcessSpec},
 };
 use retrowork_projects::{
     ActionId, BuildConfiguration, COMMAND_BUILD, COMMAND_CLOSE, COMMAND_EDIT_CONFIGURATIONS,
@@ -221,7 +221,7 @@ impl ProjectProvider for FakeProvider {
             ))
     }
     fn interpret(&self, project: &Project, line: &OutputLine) -> Vec<Interpretation> {
-        let mut items = vec![Interpretation::Line(line.shown(Tone::Normal))];
+        let mut items = vec![Interpretation::Line(TextLine::output(line, Tone::Normal))];
         let test = match line.text.split_once(' ') {
             Some(("PASS", name)) => Some(TestEvent::Finished {
                 name: name.into(),

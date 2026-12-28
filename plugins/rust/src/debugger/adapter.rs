@@ -2,10 +2,8 @@
 
 use std::{collections::BTreeMap, path::Path};
 
-use retrowork_platform::{
-    dap::requests::{AttachRequestArguments, Command, LaunchRequestArguments},
-    task::ProcessSpec,
-};
+use retrowork_host::task::ProcessSpec;
+use retrowork_platform::dap::requests::{AttachRequestArguments, Command, LaunchRequestArguments};
 use retrowork_projects::DebugProgram;
 use serde_json::{Value, json};
 

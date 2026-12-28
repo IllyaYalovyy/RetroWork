@@ -36,6 +36,7 @@ url = { workspace = true }
 ashpd = { version = "0.13", default-features = false, features = ["async-io", "settings"] }
 
 [dev-dependencies]
+retrowork-host = { workspace = true, features = ["test-support"] }
 # GPUI's headless test platform, for unit tests of the editor lifecycle.
 gpui = { workspace = true, features = ["test-support"] }
 tempfile = { workspace = true }

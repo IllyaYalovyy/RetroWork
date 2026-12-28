@@ -7,8 +7,10 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use anstream::adapter::WinconBytes;
-use anstyle::Style;
+use retrowork_host::{
+    codes::{EscapeCodes, Printed, Styles, crop},
+    task::OutputLine,
+};
 
 use crate::model::Tone;
 
@@ -21,7 +23,7 @@ pub struct TextLine {
     pub tone: Tone,
     /// The bytes of the text that the program which printed them gave a look
     /// of their own, in order and without overlap.
-    pub styles: Vec<(Range<usize>, Style)>,
+    pub styles: Styles,
 }
 
 impl TextLine {
@@ -37,47 +39,31 @@ impl TextLine {
     /// The lines of `text`, in which a program put escape codes for colours.
     pub fn styled(text: &str) -> Vec<Self> {
         let mut codes = EscapeCodes::default();
-        text.lines().map(|line| codes.read(line)).collect()
+        text.lines().map(|line| codes.read(line).into()).collect()
+    }
+
+    /// A line of a program's output, with `tone` where the program chose no look.
+    pub fn output(line: &OutputLine, tone: Tone) -> Self {
+        Self {
+            text: line.text.clone(),
+            tone,
+            styles: line.styles.clone(),
+        }
     }
 
     /// Keeps only the bytes `kept` of the text.
     pub fn crop(&mut self, kept: Range<usize>) {
-        self.text.truncate(kept.end);
-        self.text.drain(..kept.start);
-        self.styles.retain_mut(|(part, _)| {
-            let (start, end) = (part.start.max(kept.start), part.end.min(kept.end));
-            *part = start - kept.start..end.max(start) - kept.start;
-            part.start < part.end
-        });
+        crop(&mut self.text, &mut self.styles, kept);
     }
 }
 
-/// Takes the escape codes of a terminal out of what a program prints. A colour
-/// lasts until the program changes it, also over line breaks.
-#[derive(Clone, Debug, Default)]
-pub struct EscapeCodes(WinconBytes);
-
-impl EscapeCodes {
-    /// The next line that the program printed, as a terminal shows it.
-    pub fn read(&mut self, printed: &str) -> TextLine {
-        let mut line = TextLine::default();
-        // The byte after the line ends a code that the line leaves open.
-        for bytes in [printed.as_bytes(), b"\x18"] {
-            for (style, part) in self.0.extract_next(bytes) {
-                let start = line.text.len();
-                line.text.push_str(&part);
-                if !style.is_plain() {
-                    line.styles.push((start..line.text.len(), style));
-                }
-            }
+impl From<Printed> for TextLine {
+    fn from(printed: Printed) -> Self {
+        Self {
+            text: printed.text,
+            tone: Tone::Normal,
+            styles: printed.styles,
         }
-        // After a carriage return the program prints over the line so far.
-        let end = line.text.trim_end_matches('\r').len();
-        let start = line.text[..end].rfind('\r').map_or(0, |at| at + 1);
-        if start > 0 || end < line.text.len() {
-            line.crop(start..end);
-        }
-        line
     }
 }
 
@@ -184,7 +170,7 @@ impl Eq for TextLog {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use anstyle::AnsiColor;
+    use anstyle::{AnsiColor, Style};
 
     /// The text of `line` and what is styled in it.
     fn parts(line: &TextLine) -> (&str, Vec<(&str, Style)>) {
@@ -210,20 +196,6 @@ mod tests {
                 ("second third", vec![("second", indexed)]),
             ]
         );
-    }
-
-    #[test]
-    fn a_line_shows_what_was_printed_last_over_it() {
-        let mut codes = EscapeCodes::default();
-        let green = AnsiColor::Green.on_default();
-        let line = codes.read("10%\r\x1b[32m100%\x1b[0m done\r");
-        assert_eq!(parts(&line), ("100% done", vec![("100%", green)]));
-        // A code that was cut off or never ended takes nothing of the next line.
-        for open in ["cut \x1b[3", "title \x1b]0;name"] {
-            let shown = codes.read(open);
-            assert_eq!(shown.text, open.split('\x1b').next().unwrap());
-            assert_eq!(codes.read("Hello").text, "Hello");
-        }
     }
 
     #[test]

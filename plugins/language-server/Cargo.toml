@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+retrowork-host = { workspace = true }
 ignore = "0.4.34"
 lsp-server = { workspace = true }
 lsp-types = { workspace = true }

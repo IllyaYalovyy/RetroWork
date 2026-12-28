@@ -1,10 +1,8 @@
 //! The second provider exercises discovery, standard actions and a custom action through the platform.
 
+use retrowork_host::task::{self, Captured, TaskOutcome};
 use retrowork_ninja::{NinjaModule, NinjaProvider};
-use retrowork_platform::{
-    CommandId, Platform, ViewContent, ViewEvent, ViewId, ViewTarget,
-    task::{self, Captured, TaskOutcome},
-};
+use retrowork_platform::{CommandId, Platform, ViewContent, ViewEvent, ViewId, ViewTarget, here};
 use retrowork_projects::{
     ActionId, ProjectProvider, ProjectWorkspace, ProjectsModule, Request, Scope, VIEW_TREE,
 };
@@ -119,6 +117,7 @@ fn target_policy_and_invalid_discovery_remain_provider_owned() {
     assert!(NinjaProvider.detect(&root));
     assert!(!NinjaProvider.detect(&root.join("missing")));
     let captured = task::capture(
+        &here(),
         &NinjaProvider.discovery(&root),
         16384,
         Duration::from_secs(10),

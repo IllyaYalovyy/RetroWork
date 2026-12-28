@@ -1,10 +1,11 @@
 //! Dependency commands and their package-scoped input dialog.
 
 use super::{CARGO, Toolchain, without_install};
+use retrowork_host::task::ProcessSpec;
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, CommandDefinition, CommandError, CommandId,
     InputAction, InputModel, MenuContext, Shell, TextLine, Tone, ViewContent, ViewEvent, ViewId,
-    ViewLocation, ViewProvider, task::ProcessSpec,
+    ViewLocation, ViewProvider,
 };
 use retrowork_projects::{ActionDefinition, DependencyPackage, ProjectWorkspace, Unit, VIEW_TREE};
 use std::{cell::RefCell, rc::Rc};

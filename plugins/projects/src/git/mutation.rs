@@ -12,10 +12,11 @@ use std::{
 };
 
 use gix::ObjectId;
-use retrowork_platform::{
-    Inbox, Tone,
-    task::{self, Cancellation, CapturedBytes, ProcessSpec, TaskEvent, TaskOutcome},
+use retrowork_host::{
+    task::{self, CapturedBytes, ProcessSpec, TaskEvent, TaskOutcome},
+    work::Cancellation,
 };
+use retrowork_platform::{Inbox, TextLine, Tone, here};
 
 use super::{merge::Versions, repository::Kind, review::Stamp};
 
@@ -96,6 +97,7 @@ fn query_index(spec: ProcessSpec) -> Result<CapturedBytes, String> {
 
 fn capture(spec: &ProcessSpec, limit: usize) -> Result<CapturedBytes, String> {
     task::capture_bytes(
+        &here(),
         spec,
         limit,
         Duration::from_secs(10),
@@ -152,11 +154,14 @@ impl WriteTask {
         spec.merge_output = true;
         let (send, finished) = mpsc::channel();
         let inbox = self.inbox.clone();
-        let task = task::spawn(&spec, move |event| match event {
+        let task = task::spawn(&here(), &spec, move |event| match event {
             TaskEvent::Output(batch) => {
                 if let Some(inbox) = &inbox {
                     let _ = inbox.post_blocking(Box::new(move |cx| {
-                        let lines = batch.lines.iter().map(|line| line.shown(Tone::Normal));
+                        let lines = batch
+                            .lines
+                            .iter()
+                            .map(|line| TextLine::output(line, Tone::Normal));
                         cx.shell.output().extend(lines);
                     }));
                 }

@@ -7,11 +7,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use retrowork_platform::{
-    Severity,
-    task::{self, Cancellation, OutputLine, ProcessSpec, Stream},
-    trial::Trial,
+use retrowork_host::{
+    task::{self, OutputLine, ProcessSpec, Stream},
+    work::Cancellation,
 };
+use retrowork_platform::{Severity, here, trial::Trial};
 use serde_json::Value;
 
 use crate::{
@@ -190,7 +190,7 @@ impl TestPlan {
             writer: None,
             begun: None,
         };
-        let outcome = task::follow(&spec, task::MAX_STDOUT_RECORD_BYTES, |line| {
+        let outcome = task::follow(&here(), &spec, task::MAX_STDOUT_RECORD_BYTES, |line| {
             line.into_iter().for_each(|line| reader.read(line));
             reader.run.hangs = match reader.begun {
                 Some(begun) => begun.elapsed() > limits.tests,

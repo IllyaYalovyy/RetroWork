@@ -32,18 +32,23 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::ExitCode,
-    sync::mpsc,
+    sync::{Arc, mpsc},
     thread,
     time::{Duration, Instant},
 };
 
 use retrowork_cargo::CargoProvider;
 use retrowork_demo::{Options, build_platform};
+use retrowork_host::{
+    place::Place,
+    task::{self, ProcessSpec, TaskEvent},
+    work::{Handle, Told, Works},
+};
 use retrowork_logs::{query::Query, record::parse_log};
 use retrowork_platform::{
     CommandId, ModuleId,
-    external::ProcessHost,
-    task::{self, ProcessSpec, TaskEvent},
+    external::{Invoke, PluginProcess, Reply},
+    here,
 };
 use retrowork_projects::{DISCOVERY_TIMEOUT, MAX_DISCOVERY_BYTES, ProjectProvider};
 use retrowork_testkit::{
@@ -680,7 +685,7 @@ fn measure_projects(workspace: &Path, metrics: &mut BTreeMap<String, Samples>) -
     let provider = CargoProvider;
     let spec = provider.discovery(workspace);
     let discover = || -> Outcome<usize> {
-        let captured = task::capture(&spec, MAX_DISCOVERY_BYTES, DISCOVERY_TIMEOUT)?;
+        let captured = task::capture(&here(), &spec, MAX_DISCOVERY_BYTES, DISCOVERY_TIMEOUT)?;
         Ok(provider.parse_discovery(workspace, &captured)?.units.len())
     };
     for run in 0..11 {
@@ -704,7 +709,7 @@ fn measure_projects(workspace: &Path, metrics: &mut BTreeMap<String, Samples>) -
 
     let project = provider.parse_discovery(
         workspace,
-        &task::capture(&spec, MAX_DISCOVERY_BYTES, DISCOVERY_TIMEOUT)?,
+        &task::capture(&here(), &spec, MAX_DISCOVERY_BYTES, DISCOVERY_TIMEOUT)?,
     )?;
     let lines = 100_000;
     for run in 0..6 {
@@ -713,6 +718,7 @@ fn measure_projects(workspace: &Path, metrics: &mut BTreeMap<String, Samples>) -
         let started = Instant::now();
         let mut kept = 0usize;
         let _handle = task::spawn(
+            &here(),
             &ProcessSpec::new("seq", workspace).args(["1", &lines.to_string()]),
             move |event| match event {
                 TaskEvent::Output(batch) => {
@@ -788,29 +794,43 @@ fn plugin_context(log: &str) -> Value {
     } })
 }
 
-fn round_trip(host: &ProcessHost, context: &Value) -> Outcome<f64> {
-    let (sender, receiver) = mpsc::channel();
-    let started = Instant::now();
-    host.submit(
-        CommandId::literal("sample.top-components.run"),
-        context.clone(),
-        move |result| {
-            let _ = sender.send(result.map(drop));
-        },
-    );
-    match receiver.recv_timeout(GIVE_UP) {
-        Ok(Ok(())) => Ok(millis(started.elapsed())),
-        Ok(Err(error)) => Err(format!("plugin request failed: {error}")),
-        Err(_) => Err("plugin request got no outcome".to_owned()),
-    }
+/// The process of a plugin and what it replies.
+struct PluginHost {
+    process: Handle<Invoke>,
+    replies: mpsc::Receiver<Reply>,
 }
 
-fn plugin_host(program: &Path) -> ProcessHost {
-    ProcessHost::new(
-        ModuleId::literal("sample.top-components"),
-        program.to_owned(),
-        Duration::from_secs(10),
-    )
+impl PluginHost {
+    fn start(program: &Path) -> Outcome<Self> {
+        let process = PluginProcess {
+            plugin: ModuleId::literal("sample.top-components"),
+            program: program.to_owned(),
+            timeout: Duration::from_secs(10),
+        };
+        let mut works = Works::default();
+        retrowork_platform::works(&mut works);
+        let (sender, replies) = mpsc::channel();
+        let told = move |told| match told {
+            Told::Event(reply) => sender.send(reply).is_ok(),
+            Told::Ended(_) => false,
+        };
+        let process = (Place::this_computer(works).start(process, Arc::new(told)))
+            .map_err(|lost| lost.to_string())?;
+        Ok(Self { process, replies })
+    }
+
+    fn round_trip(&self, context: &Value) -> Outcome<f64> {
+        let started = Instant::now();
+        self.process.send(Invoke {
+            request: 1,
+            command: CommandId::literal("sample.top-components.run"),
+            context: context.clone(),
+        });
+        let reply = (self.replies.recv_timeout(GIVE_UP))
+            .map_err(|_| "plugin request got no outcome".to_owned())?;
+        (reply.result).map_err(|error| format!("plugin request failed: {error}"))?;
+        Ok(millis(started.elapsed()))
+    }
 }
 
 fn measure_platform_and_plugins(
@@ -839,17 +859,17 @@ fn measure_platform_and_plugins(
 
     let context = plugin_context(log);
     for _ in 0..5 {
-        let host = plugin_host(plugin);
+        let host = PluginHost::start(plugin)?;
         record(
             metrics,
             "plugin_cold_start",
             Unit::Milliseconds,
-            round_trip(&host, &context)?,
+            host.round_trip(&context)?,
         );
     }
-    let host = plugin_host(plugin);
+    let host = PluginHost::start(plugin)?;
     for run in 0..33 {
-        let value = round_trip(&host, &context)?;
+        let value = host.round_trip(&context)?;
         if run >= 3 {
             record(metrics, "plugin_round_trip", Unit::Milliseconds, value);
         }
@@ -876,10 +896,10 @@ fn measure_slow_plugin(artifacts: &Path, log: &str) -> Outcome<Samples> {
         return Err("cannot make the slow plugin executable".to_owned());
     }
     let context = plugin_context(log);
-    let host = plugin_host(&script);
+    let host = PluginHost::start(&script)?;
     let mut samples = Samples::new(Unit::Milliseconds);
     for run in 0..8 {
-        let value = round_trip(&host, &context)?;
+        let value = host.round_trip(&context)?;
         if run >= 3 {
             samples.push(value);
         }

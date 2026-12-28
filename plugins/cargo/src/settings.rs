@@ -9,7 +9,8 @@
 
 use std::{collections::BTreeSet, io::Read as _, path::Path};
 
-use retrowork_platform::task::{Captured, ProcessSpec};
+use retrowork_host::task::{Captured, ProcessSpec};
+
 use retrowork_projects::{BuildConfiguration, Project, SettingField, SettingKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};

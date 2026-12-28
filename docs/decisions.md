@@ -396,17 +396,13 @@ binary or enabling child adoption for the whole IDE.
 
 ## Process package cleanup
 
-Use the platform's existing Unix process groups and `rustix` wait operations
-for process packages. A waiter observes leader exit even when helpers still
-hold the protocol pipes. The platform signals the group before reaping its
-leader, which keeps the group ID reserved until signalling is done. This
-covers helpers that stay in the group and retains the package's direct
-executable launch and two-pipe protocol.
+A process package runs in its own process group, as every tool does. When its
+leader exits, the group is killed before the leader is reaped, which keeps the group
+ID reserved until signalling is done. This also covers helpers that still hold the
+protocol pipes, and it retains the package's two-pipe protocol.
 
-Use the already locked `crossbeam-channel` library for bounded process-package
-queues. Its receive selection lets the worker wait for jobs and leader exit
-together. An idle worker can release its pipes as soon as the leader is
-reaped, without polling or reserving job queue capacity for exit notices.
+`crossbeam-channel` waits for requests, the output of the process and the deadline
+together, so nothing polls.
 
 ## Search libraries
 
@@ -2017,3 +2013,34 @@ search such as `ast-grep` does neither. The rule comes from a change that the
 user made, by comparing two syntax trees of the `ra_ap_syntax` crate that the
 Rust module already uses. No language model is asked: the same example always
 gives the same rule, and the user can read and correct it.
+
+## One abstraction for files and programs
+
+**Decision.** All access to files and all programs go through `retrowork-host`: a
+place with a file system, works that run at the place, and a connection to a helper
+program that runs the same works. A project on this computer, on one reached through
+SSH and in a container differ only in the route to the place.
+
+**Why works and not a remote file system.** With one message per file a project of
+228 files takes about seven seconds to read over a line with a delay of 30 ms, and
+35 ms with one message for all. Git, the search and Cargo's data need many files for
+one answer, so the code that needs them runs beside them and sends the answer.
+
+**Why the window's thread gets no place.** A file on a slow disk or another computer
+can take seconds. A module can only ask and is called back, so it cannot hold up the
+window by accident.
+
+**Why a `FileSystem` of our own.** Saving without loss needs links, owners,
+permissions, extended attributes, the identity of a file and locks. The `vfs` crate
+has none of them and takes only names in UTF-8. `sys_traits` describes the calls of
+the system but has neither watches nor a file system in memory with all of these.
+
+**Libraries.** `yamux` carries many streams over one connection, each with its own
+limit on what is under way, and needs no runtime. `rmp-serde` writes the messages: it
+keeps the names of fields, as JSON does, and stores bytes as bytes. `postcard` and
+`bincode` cannot read values whose form is only known in the message, such as JSON
+values and options with defaults. `remoc`, `tarpc` and `irpc` bring calls and streams
+of their own, but need Tokio, which nothing else in the application uses.
+`async-channel`, `async-executor`, `async-io` and `futures-lite` serve the connection;
+GPUI brings them along. `proptest` compares the two file systems with random
+sequences of operations in the tests.

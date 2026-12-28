@@ -1,15 +1,14 @@
 //! The commands of a changed file, the commit field and the work of Git.
 
+use retrowork_host::work::Cancellation;
 use std::cell::Cell;
 
 use gix::bstr::ByteSlice as _;
+use retrowork_host::task::{self, TaskEvent, TaskHandle};
 use retrowork_platform::{
     Answer, CommandDefinition, Completion, InputAction, InputModel, MenuContext, ModuleResource,
-    Question,
-    document_file::FileIdentity,
-    document_session::SaveStatus,
+    Question, document_file::FileIdentity, document_session::SaveStatus, here,
     review::left_to_merge,
-    task::{self, TaskEvent, TaskHandle},
 };
 use serde_json::Value;
 
@@ -417,8 +416,14 @@ impl Git {
         self.work(
             move || {
                 let limit = Duration::from_secs(10);
-                let stop = task::Cancellation::default();
-                mutation::checked(task::capture_bytes(&spec, MAX_MESSAGE_BYTES, limit, &stop)?)
+                let stop = Cancellation::default();
+                mutation::checked(task::capture_bytes(
+                    &here(),
+                    &spec,
+                    MAX_MESSAGE_BYTES,
+                    limit,
+                    &stop,
+                )?)
             },
             move |git, result, cx| {
                 let message = format!("Undid the commit “{}”", last.subject());
@@ -458,12 +463,15 @@ impl Git {
         spec.merge_output = true;
         let inbox = self.inbox.clone();
         let identities = self.repositories.borrow().linked_files(&root);
-        let task = task::spawn(&spec, move |event| {
+        let task = task::spawn(&here(), &spec, move |event| {
             // The file must survive until Git and its hooks have finished reading it.
             let _message = &input;
             let completion: Completion = match event {
                 TaskEvent::Output(batch) => Box::new(move |cx| {
-                    let lines = batch.lines.iter().map(|line| line.shown(Tone::Normal));
+                    let lines = batch
+                        .lines
+                        .iter()
+                        .map(|line| TextLine::output(line, Tone::Normal));
                     cx.shell.output().extend(lines);
                 }),
                 TaskEvent::Finished { outcome, .. } => {

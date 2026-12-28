@@ -2,6 +2,7 @@
 
 use super::*;
 use notify::{Event, EventKind, RecursiveMode};
+use retrowork_host::work::Cancellation;
 use std::{
     fs,
     ops::ControlFlow,
@@ -55,7 +56,7 @@ fn is_cargo_boundary(directory: &Path) -> bool {
 
 fn read_cargo_boundaries(
     directories: impl IntoIterator<Item = PathBuf>,
-    cancellation: &task::Cancellation,
+    cancellation: &Cancellation,
 ) -> CargoBoundaries {
     let mut boundaries = CargoBoundaries::new();
     for directory in directories {
@@ -72,7 +73,7 @@ fn read_cargo_boundaries(
 pub(super) fn cargo_package_boundaries(
     project: &Project,
     paths: &discovery::ProjectPaths,
-    cancellation: &task::Cancellation,
+    cancellation: &Cancellation,
 ) -> CargoBoundaries {
     let workspace = WatchPaths::new(project, paths, None, &serde_json::Value::Null);
     let mut packages = CargoBoundaries::new();
@@ -806,7 +807,7 @@ const WORK: u16 = FULL | MANUAL | CARGO_INPUTS;
 #[derive(Default)]
 pub(super) struct Refresh {
     watch: Option<Watch>,
-    running: Option<task::Cancellation>,
+    running: Option<Cancellation>,
     reload_pending: bool,
     published: u64,
     pub(super) cargo_sources: BTreeMap<PathBuf, PendingCargoSource>,
@@ -856,7 +857,7 @@ impl Model {
     pub(super) fn read(
         original: &Project,
         provider: &dyn ProjectProvider,
-        cancellation: &task::Cancellation,
+        cancellation: &Cancellation,
     ) -> Result<Self, String> {
         let (mut project, paths) =
             discovery::discover_project(provider, &original.root, cancellation)?;
@@ -1259,7 +1260,7 @@ impl ProjectWorkspace {
     }
 
     fn run_refresh(&self, id: u64, flags: u16, cx: &mut CommandContext<'_>) {
-        let cancellation = task::Cancellation::default();
+        let cancellation = Cancellation::default();
         let (
             project,
             provider,
@@ -1760,7 +1761,7 @@ mod tests {
                     provider: None,
                 });
                 // Keep the ownership worker queued until the test releases it.
-                state.active.refresh.running = Some(task::Cancellation::default());
+                state.active.refresh.running = Some(Cancellation::default());
             }
             workspace.observe_cargo_saves(
                 cx,

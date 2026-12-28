@@ -23,7 +23,7 @@ use serde_json::Value;
 
 use crate::{
     activation::ActivationContext,
-    external::{self, ProcessHost},
+    external::{self, PluginProcess, ProcessHost},
     id::{CommandId, MenuId, ModuleId},
     module::{ActivationError, Dependency, Extension, Module, ModuleKind, ModuleManifest},
 };
@@ -245,11 +245,12 @@ impl Module for Package {
         if let Some(process) = &self.process {
             let program = external::resolve_program(&self.directory, &process.command)
                 .map_err(ActivationError::new)?;
-            let host = Rc::new(ProcessHost::new(
-                self.manifest.id.clone(),
+            let process = PluginProcess {
+                plugin: self.manifest.id.clone(),
                 program,
-                Duration::from_millis(process.timeout_ms),
-            ));
+                timeout: Duration::from_millis(process.timeout_ms),
+            };
+            let host = Rc::new(ProcessHost::new(cx.own_host(), process));
             for command in &self.commands {
                 external::register_command(
                     cx,
@@ -259,7 +260,6 @@ impl Module for Package {
                     command.requires_document.clone(),
                 )?;
             }
-            cx.manage(host);
         }
         for item in self.menu_items.iter().cloned() {
             cx.menu_item(

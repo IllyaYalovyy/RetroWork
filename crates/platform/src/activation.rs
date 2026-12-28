@@ -22,6 +22,7 @@ use crate::{
         StatusLabel, ToolbarGroup, ToolbarItem, ViewAction, ViewLocation, ViewSpec,
     },
     core::CORE_MODULE_ID,
+    host::Host,
     id::{CommandId, DocumentKind, MenuId, ModuleId, ViewId},
     model::ViewProvider,
     module::{ActivationError, ModuleManifest},
@@ -121,6 +122,17 @@ impl<'a> ActivationContext<'a> {
                 std::any::type_name::<T>()
             ))
         })
+    }
+
+    /// Reaches the files and programs of the project.
+    pub fn host(&self) -> Host {
+        self.services.access(Some(&self.manifest.id)).host()
+    }
+
+    /// Reaches files that belong to the user of the window, such as settings, and
+    /// programs on their computer.
+    pub fn own_host(&self) -> Host {
+        self.services.access(Some(&self.manifest.id)).own_host()
     }
 
     /// Offers `service` to modules activated later.

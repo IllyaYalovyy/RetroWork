@@ -10,7 +10,8 @@ use std::{
 };
 
 use retrowork_cargo::Toolchain;
-use retrowork_platform::{TraceEvent, task};
+use retrowork_host::{task, work::Cancellation};
+use retrowork_platform::{TraceEvent, here};
 use retrowork_testkit::{
     driver::{Outcome, UiDriver},
     e2e::{App, Setup, USER_SETTINGS, XServer},
@@ -358,11 +359,12 @@ fn require_rust_sources(analyzer: &task::ProcessSpec) -> Outcome {
 }
 
 fn tool_versions(root: &Path) -> Outcome<Value> {
-    let toolchain = Toolchain::probe(root, &task::Cancellation::default());
+    let toolchain = Toolchain::probe(root, &Cancellation::default());
     let analyzer = toolchain.analyzer(root)?;
     require_rust_sources(&analyzer)?;
     let version = |spec: task::ProcessSpec| {
         let captured = task::capture(
+            &here(),
             &spec.args(["--version"]),
             16 * 1024,
             Duration::from_secs(10),

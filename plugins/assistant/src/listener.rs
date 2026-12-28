@@ -10,10 +10,8 @@ use std::{
     time::Duration,
 };
 
-use retrowork_platform::{
-    CommandContext, Inbox,
-    task::{Process, ProcessSpec},
-};
+use retrowork_host::task::{Process, ProcessSpec};
+use retrowork_platform::{CommandContext, Inbox, here};
 
 use crate::{Answer, Heard};
 
@@ -55,7 +53,7 @@ impl Line {
         if state.is_closed {
             return Err("The question was withdrawn".into());
         }
-        let started = Process::start(spec)?;
+        let started = Process::start(&here(), spec)?;
         state.program = Some(started.0.clone());
         Ok(started)
     }

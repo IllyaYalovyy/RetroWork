@@ -35,12 +35,12 @@ use lsp_types::{
         References, Rename, Request as _, WillRenameFiles, WorkspaceSymbolRequest,
     },
 };
+use retrowork_host::task::ProcessSpec;
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, Document, DocumentId, DocumentObserver,
     Inbox, ModuleResource, OutputLog, Registry, Severity, Shell, StatusLabel, StatusPart,
     StatusProgress, TextLine, TextModel, Tone,
     document_session::{Diagnostic, DiagnosticDetails, DocumentSession, RelatedInformation},
-    task::ProcessSpec,
 };
 use serde_json::Value;
 

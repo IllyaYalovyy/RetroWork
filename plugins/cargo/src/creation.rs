@@ -1,12 +1,13 @@
 //! Creates packages with Cargo and hands the result to Projects.
 
 use super::{CARGO, tool_failure, without_install};
+use retrowork_host::task::{self, Captured, ProcessSpec};
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, CommandDefinition, CommandError, CommandId,
     FolderRequest, InputAction, InputModel, MenuId, ModuleResource, Shell, ShutdownWorker,
     TextLine, Tone, ViewContent, ViewEvent, ViewId, ViewLocation, ViewProvider,
     core::{MENU_FILE, MENU_START},
-    task::{self, Captured, ProcessSpec},
+    here,
 };
 use retrowork_projects::ProjectWorkspace;
 use serde::Deserialize;
@@ -235,7 +236,7 @@ impl Creation {
             .name("cargo-new".into())
             .spawn(move || {
                 let result = create(&directory, &name, library, |spec| {
-                    task::capture(spec, 64 * 1024, Duration::from_secs(60))
+                    task::capture(&here(), spec, 64 * 1024, Duration::from_secs(60))
                 });
                 let _ = inbox.post_blocking(Box::new(move |cx| {
                     if let Some(creation) = cx.services.get::<Creation>() {

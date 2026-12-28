@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+retrowork-host = { workspace = true }
 retrowork-platform = { workspace = true }
 retrowork-projects = { workspace = true }
 semver = { workspace = true }

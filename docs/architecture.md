@@ -53,7 +53,7 @@ that line-coverage measurement.
 ## Layers
 
 ```
-apps/demo ──────────────► crates/workbench (GPUI) ──► crates/platform
+apps/demo ──────────────► crates/workbench (GPUI) ──► crates/platform ──► crates/host
    │                                                     ▲
    ├──► plugins/editor ──────────────────────────────────┤
    ├──► plugins/projects ──► plugins/editor ─────────────┤
@@ -69,6 +69,9 @@ plugins/external-sample          separate executable, JSON lines on stdio
 crates/testkit                   tests and gate runners; depends on all of the above
 ```
 
+- **`retrowork-host`** holds everything that touches files or starts programs,
+  as [works](#files-programs-and-the-window) that run beside the files. It knows
+  neither the platform nor a window.
 - **`retrowork-platform`** has no UI toolkit dependency. It resolves modules,
   activates them, holds what they contributed, and keeps workbench state
   (open documents, active views, status, output, event trace). It also
@@ -81,6 +84,42 @@ crates/testkit                   tests and gate runners; depends on all of the a
   table, text, properties, source); they never see GPUI.
 - **The demo** composes these: bundled modules, packages from a directory,
   a state file, one window.
+
+## Files, programs and the window
+
+A window works on files that need not lie on its own computer. All code that
+reads files, writes them or starts programs therefore runs beside the files, and
+the window only sees messages.
+
+- A **`Place`** has files and can start programs. Code can only touch a file with
+  the place that it is handed. `Place::this_computer` has the real ones;
+  `Place::without_programs` takes any other `FileSystem`, such as `Memory`, which
+  tests use.
+- A **`Work`** is a value that a window sends to a place, where `Work::run` gets
+  the place, answers once and may tell events and take requests before that. A
+  `Question` is a work that only answers. A module names its works in
+  `Module::works`, so that a program without the module's window side knows them
+  too.
+- A **`Route`** leads to a place: directly to one in this program, or through a
+  `Connection` to a helper program, which runs the same works. A connection is any
+  pair of byte streams. Each work has a stream of its own on it (yamux), so a slow
+  one holds up no other, and its messages are MessagePack.
+- A **`Host`** is what modules get in the window: `ServiceAccess::host` for the
+  project and `ServiceAccess::own_host` for the files of the user, such as the
+  settings. `Host::ask` and `Host::start` return at once and call back on the
+  window's thread, with the services of the module. Dropping the returned `Running`
+  ends the work.
+
+Debug builds send the messages of works in this program through their encoding as
+well, and refuse a work that its module does not name. A work that panics, or whose
+connection breaks, ends with an answer that says so: `Work::lost` makes it from the
+reason.
+
+At most eight messages of a work wait for the window; the work waits with the next
+one. Requests to a work never wait: one that takes none for 4,096 requests is ended.
+
+A place knows its programs and works. `Route::close` asks all to end and waits for
+that; `Route::kill_programs` kills the programs at once.
 
 ## Terminal
 
@@ -2442,7 +2481,7 @@ called. A single definition, declaration, type or implementation opens at once.
 
 ## Running tools
 
-`retrowork_platform::task` runs a tool in its own process group and streams
+`retrowork_host::task` runs a tool of a place in its own process group and streams
 its stdout and stderr as lines. The escape codes of a terminal are taken out
 of the text, and a line keeps which of its parts got a colour or another look.
 Lines are cut at 8 KiB; at most four batches
@@ -2658,9 +2697,12 @@ Normal File > Exit, the quit shortcut, and window close stop input and close
 the completion inbox. The platform asks modules to stop and takes ownership
 of their cleanup workers without waiting. The exit thread gives session
 persistence up to ten minutes and then waits for those workers, including
-the worker that removes released Cargo check artifacts. This also works
-when the session has no persistence writer. A second quit request skips
-the wait, so the latest session or artifact cleanup may be incomplete.
+the worker that removes released Cargo check artifacts, and for the works of
+all places. This also works
+when the session has no persistence writer. A second quit request kills the
+programs of this computer and skips the wait, so the latest session or artifact
+cleanup may be incomplete. Only a program that is just being started holds it up,
+as it can only be killed after that.
 The status bar shows that shutdown is in progress, and `workbench.quit`
 records how the wait ended.
 The final GPUI quit hook has a shorter fallback wait within GPUI's
@@ -2774,15 +2816,15 @@ untouched beside this session's own file.
 
 ## Process plugins
 
-The host never blocks the UI thread on a plugin. One worker thread per plugin
-owns the process; requests queue in a bounded queue (one running, four
-waiting, more refused at once). One deadline covers queueing, start-up,
+The process of a plugin runs in a work, `external::PluginProcess`, which starts it
+with the first command. One request runs and four wait; more are refused at once.
+One deadline covers waiting, start-up,
 handshake, writing and the reply; writes go through a separate thread so a
-plugin that stops reading cannot hang the host. Plugin output is bounded per
+plugin that stops reading cannot hang the work. Plugin output is bounded per
 line and per buffer; anything but the reply to the current request is a
-protocol violation. A timeout, exit or violation kills and reaps the process;
-the next request starts a new one. Dropping the host kills the process at
-once. Child processes a plugin starts itself are not tracked.
+protocol violation. A timeout, exit or violation kills the process group and reaps
+the process; the next request starts a new one. The end of the work kills it at
+once. Processes that leave the group are not tracked.
 
 ## Bounded UI scheduling and native extensions
 

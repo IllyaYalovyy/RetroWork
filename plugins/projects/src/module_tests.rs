@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 
-use retrowork_platform::Inbox;
+use retrowork_platform::{Inbox, here};
 use task::{OutputLine, ProcessSpec, Stream};
 
 use super::*;
@@ -48,7 +48,7 @@ impl Runner {
         let mut index = None;
         let started = std::time::SystemTime::now();
         let runner = self.clone();
-        task::spawn_with_stdout_limit(spec, limit, move |event| {
+        task::spawn_with_stdout_limit(&here(), spec, limit, move |event| {
             let update = match event {
                 TaskEvent::Output(batch) => {
                     let is_listing = listing.is_some();

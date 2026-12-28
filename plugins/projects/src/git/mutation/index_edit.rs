@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use retrowork_platform::task::ProcessSpec;
+use retrowork_host::task::ProcessSpec;
 
 use super::{WriteTask, checked, git, query, query_index};
 use crate::git::index::{MAX_INDEX_BYTES, native_path};
@@ -129,7 +129,7 @@ impl DeferredHook {
                 base.clone()
                     .args(["config", "--null", "--get-regexp", r"^hook\..*\.event$"]),
             )?;
-        let configured = if config.outcome == retrowork_platform::task::TaskOutcome::Exited(1)
+        let configured = if config.outcome == retrowork_host::task::TaskOutcome::Exited(1)
             && config.stderr.is_empty()
         {
             Vec::new()

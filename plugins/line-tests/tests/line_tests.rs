@@ -10,12 +10,12 @@ use std::{
 };
 
 use retrowork_editor::{DOCUMENT_SOURCE, EditorModule};
+use retrowork_host::task::{Captured, OutputLine, ProcessSpec};
 use retrowork_line_tests::{COMMAND_RUN, COMMAND_SHOW, LineTestsModule, VIEW_TESTS};
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandId, Dependency, DocumentKind, Module,
     ModuleManifest, Platform, TextPoint, ViewContent, ViewEvent, ViewId, ViewTarget,
     document_session::DocumentSession,
-    task::{Captured, OutputLine, ProcessSpec},
 };
 use retrowork_projects::{
     ActionDefinition, ActionId, COMMAND_OPEN, CoveringJob, CoveringNews, CoveringTest,

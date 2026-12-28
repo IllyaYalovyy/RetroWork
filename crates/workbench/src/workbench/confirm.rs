@@ -18,14 +18,10 @@ impl Workbench {
     ) {
         self.dialog_open = true;
         self.leave_menus(window, cx);
-        self.defer_exit_for_plugin_launch(window, cx);
         let owner = cx.weak_entity();
         let frame = self.frame.clone();
         let automation = self.automation_enabled;
-        window.open_dialog(cx, move |dialog, _, cx| {
-            let pending = owner
-                .upgrade()
-                .is_some_and(|owner| owner.read(cx).platform.process_launch_pending());
+        window.open_dialog(cx, move |dialog, _, _| {
             let owner = owner.clone();
             let footer = DialogFooter::new().child(
                 div()
@@ -36,12 +32,8 @@ impl Workbench {
                             .small()
                             .on_click(move |_, window, cx| {
                                 let _ = owner.update(cx, |this, cx| {
-                                    if this.defer_exit_for_plugin_launch(window, cx) {
-                                        return;
-                                    }
-                                    this.record_quit("incomplete");
-                                    window.close_dialog(cx);
-                                    cx.quit();
+                                    this.leave_dialog(window, cx);
+                                    this.exit_now("incomplete", cx);
                                 });
                             }),
                     )
@@ -64,7 +56,6 @@ impl Workbench {
                                 .element(&frame),
                         ),
                 )
-                .when(pending, |dialog| dialog.child(QUIT_LAUNCH_STATUS))
                 .close_button(false)
                 .overlay_closable(false)
                 .footer(footer)
@@ -217,60 +208,20 @@ impl Workbench {
 mod tests {
     use super::*;
     use gpui::{TestAppContext, test::TestWindowExt as _};
-    use retrowork_platform::{
-        ActivationContext, ActivationError, Module, ModuleManifest, ModuleResource, ShutdownWorker,
-    };
-    use std::{
-        cell::RefCell,
-        sync::{
-            Arc,
-            atomic::{AtomicBool, Ordering},
-            mpsc,
-        },
-    };
-
-    /// Holds a launch in the interval when shutdown cannot signal its group.
-    #[derive(Clone)]
-    struct HeldLaunch(Rc<RefCell<Option<ShutdownWorker>>>);
-
-    impl ModuleResource for HeldLaunch {
-        fn shutdown(&self) {
-            drop(self.begin_shutdown());
-        }
-
-        fn begin_shutdown(&self) -> Option<ShutdownWorker> {
-            self.0.take()
-        }
-    }
-
-    impl Module for HeldLaunch {
-        fn manifest(&self) -> ModuleManifest {
-            ModuleManifest::bundled("test.launch", "Held launch", semver::Version::new(0, 1, 0))
-        }
-
-        fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
-            cx.manage(Rc::new(self.clone()));
-            Ok(())
-        }
-    }
+    use retrowork_host::place::Place;
+    use std::cell::RefCell;
 
     #[gpui::test]
-    fn shutdown_wait_start_failure_cannot_exit_during_a_held_launch(cx: &mut TestAppContext) {
-        const LIMIT: Duration = Duration::from_secs(3);
-        let launching = Arc::new(AtomicBool::new(true));
-        let (release, held) = mpsc::channel();
-        let (finished, cleaned) = mpsc::channel();
-        let pending = Arc::clone(&launching);
-        let worker = std::thread::spawn(move || {
-            let _ = held.recv_timeout(3 * LIMIT);
-            pending.store(false, Ordering::SeqCst);
-            let _ = finished.send(());
-        });
-        let launch = HeldLaunch(Rc::new(RefCell::new(Some(ShutdownWorker::Process {
-            worker,
-            launching,
-        }))));
-        let platform = Platform::builder().module(launch).build();
+    fn an_exit_waits_for_a_program_that_is_just_starting(cx: &mut TestAppContext) {
+        let starting = Rc::new(RefCell::new(None));
+        let held = Rc::clone(&starting);
+        let platform = Platform::builder()
+            .place(move |works| {
+                let place = Place::this_computer(works);
+                held.replace(Some(place.hold_program_start()));
+                place
+            })
+            .build();
         let (window, workbench) = open_test_workbench(platform, cx);
         cx.update_window(window, |_, window, cx| {
             workbench.update(cx, |workbench, cx| {
@@ -304,13 +255,12 @@ mod tests {
             })
         };
         click_exit(cx);
+        cx.executor().advance_clock(Duration::from_secs(5));
+        cx.run_until_parked();
         assert_eq!(quit(cx), None);
-        assert!(workbench.read_with(cx, |this, _| this.dialog_open));
-        release.send(()).unwrap();
-        cleaned.recv_timeout(LIMIT).unwrap();
+        starting.take();
         cx.executor().advance_clock(Duration::from_millis(100));
         cx.run_until_parked();
-        click_exit(cx);
         assert_eq!(quit(cx).as_deref(), Some("incomplete"));
     }
 }

@@ -16,10 +16,8 @@ use std::{
 
 pub use crate::configurations::{BuildConfiguration, SettingField, SettingKind};
 
-use retrowork_platform::{
-    TextLine, TextPoint,
-    task::{Captured, OutputLine, ProcessSpec},
-};
+use retrowork_host::task::{Captured, OutputLine, ProcessSpec};
+use retrowork_platform::{TextLine, TextPoint};
 
 /// A project as its build tool reports it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -645,7 +643,7 @@ pub trait ProjectProvider: Send + Sync {
         _root: &Path,
         _open_paths: &[PathBuf],
         _unsaved_paths: &std::collections::BTreeSet<PathBuf>,
-        _cancellation: &retrowork_platform::task::Cancellation,
+        _cancellation: &retrowork_host::work::Cancellation,
     ) -> Result<Option<std::collections::BTreeSet<PathBuf>>, String> {
         Ok(None)
     }

@@ -16,6 +16,7 @@ use std::{
 use lsp_types::request::{Completion, Request as _};
 use retrowork_cargo::{CargoModule, CargoProvider};
 use retrowork_editor::{DOCUMENT_SOURCE, EditorModule};
+use retrowork_host::task::{Captured, OutputLine, ProcessSpec};
 use retrowork_language_server::{
     COMMAND_CODE_ACTIONS, COMMAND_COMPLETE, COMMAND_DEFINITION, COMMAND_DOCUMENTATION,
     COMMAND_REFERENCES, COMMAND_RENAME, COMMAND_RESTART, COMMAND_SIGNATURE, COMMAND_SYMBOLS,
@@ -29,7 +30,6 @@ use retrowork_platform::{
     SourceChoiceEvent, TextPoint, Tone, ViewContent, ViewEvent, ViewId, ViewTarget,
     document_session::{DocumentSession, SourceEvent},
     nodes_to,
-    task::{Captured, OutputLine, ProcessSpec},
 };
 use retrowork_projects::{
     ActionDefinition, ActionId, COMMAND_CLOSE, COMMAND_OPEN, Interpretation, Project,
@@ -3462,7 +3462,7 @@ fn check_on_save_replaces_results_and_respects_the_selected_tool() {
         &competitor,
         format!(
             "#!/bin/sh\n: > {}\nexit 1\n",
-            retrowork_platform::task::shell_word(marker.to_str().unwrap())
+            retrowork_host::task::shell_word(marker.to_str().unwrap())
         ),
     )
     .unwrap();
@@ -3554,7 +3554,7 @@ fn check_on_save_replaces_results_and_respects_the_selected_tool() {
             .any(|row| row[3] == "cargo check")
     );
 
-    let oversized = "x".repeat(retrowork_platform::task::MAX_STDOUT_RECORD_BYTES + 1);
+    let oversized = "x".repeat(retrowork_host::task::MAX_STDOUT_RECORD_BYTES + 1);
     let source = format!(
         "pub fn oversized(items: &[u8]) -> bool {{ items.len() > 0 }} // {oversized}\n{warning}\n"
     );
@@ -5699,7 +5699,7 @@ fn selected_{package}() {{
         let bounded = |line: &str| {
             line.starts_with("verbose: ")
                 && line.ends_with(" …")
-                && line.len() <= retrowork_platform::task::MAX_LINE_BYTES
+                && line.len() <= retrowork_host::task::MAX_LINE_BYTES
                 && !line.contains('�')
         };
         let (_, printed) = shown(&platform);

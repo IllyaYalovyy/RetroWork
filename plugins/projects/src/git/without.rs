@@ -15,10 +15,11 @@ use std::{
     time::Duration,
 };
 
+use retrowork_host::{task::capture_bytes, work::Cancellation};
 use retrowork_platform::{
     changes::{LineChange, Whitespace, undo_changes},
+    here,
     review::{TriedChange, TriedChanges, Without},
-    task::{Cancellation, capture_bytes},
     trial::Trial,
 };
 
@@ -165,7 +166,7 @@ fn sources(root: &Path, stop: &Cancellation) -> Vec<PathBuf> {
         "--others",
         "--exclude-standard",
     ];
-    let listed = capture_bytes(&git(root).args(list), MAX_LIST, LIST_LIMIT, stop);
+    let listed = capture_bytes(&here(), &git(root).args(list), MAX_LIST, LIST_LIMIT, stop);
     let listed = listed.map_or_else(|_| Vec::new(), |listed| listed.stdout);
     let paths = listed
         .split(|byte| *byte == 0)

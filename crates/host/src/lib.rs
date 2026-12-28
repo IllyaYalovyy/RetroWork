@@ -1,0 +1,27 @@
+//! Files and programs of the computer or container a window works on.
+//!
+//! A window only talks to a [`Route`]. At its end is a [`Place`](place::Place),
+//! which has the [`files`] and runs the [works](work::Work) that use them.
+
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+pub mod codes;
+mod connection;
+pub mod files;
+pub mod place;
+mod route;
+mod run;
+mod running;
+pub mod task;
+mod wire;
+pub mod work;
+
+pub use connection::{Connection, serve};
+pub use route::Route;
+pub use run::{Run, RunEnd, RunEvent, Stop};
+
+/// Locks a value. What another thread did to it before it broke off is kept, as
+/// each change of a locked value here is complete in itself.
+fn lock<T: ?Sized>(value: &Mutex<T>) -> MutexGuard<'_, T> {
+    value.lock().unwrap_or_else(PoisonError::into_inner)
+}

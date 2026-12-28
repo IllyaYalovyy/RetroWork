@@ -8,7 +8,8 @@
 
 use std::{path::Path, time::Duration};
 
-use retrowork_platform::task::{OutputLine, Stream};
+use retrowork_host::task::{OutputLine, Stream};
+
 use retrowork_projects::{Location, Project, Scope, TestCounts, TestEvent, TestOutcome};
 
 /// The test event one complete output line of `cargo test` stands for.

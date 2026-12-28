@@ -1,6 +1,8 @@
 //! Project detection, initialization and opening independent sessions.
 
 use super::*;
+use retrowork_host::work::Cancellation;
+use retrowork_platform::here;
 
 /// Logical workspace paths grouped by canonical backing file.
 pub(super) type PathBindings = BTreeMap<PathBuf, BTreeSet<PathBuf>>;
@@ -132,10 +134,16 @@ pub(super) fn resolve_directory(text: &str) -> Result<PathBuf, String> {
 pub(super) fn discover_project(
     provider: &dyn ProjectProvider,
     root: &Path,
-    cancellation: &task::Cancellation,
+    cancellation: &Cancellation,
 ) -> Result<(Project, ProjectPaths), String> {
     let mut query = |spec: &task::ProcessSpec| {
-        task::capture_with_cancel(spec, MAX_DISCOVERY_BYTES, DISCOVERY_TIMEOUT, cancellation)
+        task::capture_with_cancel(
+            &here(),
+            spec,
+            MAX_DISCOVERY_BYTES,
+            DISCOVERY_TIMEOUT,
+            cancellation,
+        )
     };
     let spec = provider.prepare_discovery(root, &mut query)?;
     let captured = query(&spec)?;
@@ -181,10 +189,16 @@ pub(super) fn discover_project(
 pub(super) fn configuration_facts(
     provider: &dyn ProjectProvider,
     project: &Project,
-    cancellation: &task::Cancellation,
+    cancellation: &Cancellation,
 ) -> Result<serde_json::Value, String> {
     provider.configuration_facts(project, &mut |spec| {
-        task::capture_with_cancel(spec, MAX_DISCOVERY_BYTES, DISCOVERY_TIMEOUT, cancellation)
+        task::capture_with_cancel(
+            &here(),
+            spec,
+            MAX_DISCOVERY_BYTES,
+            DISCOVERY_TIMEOUT,
+            cancellation,
+        )
     })
 }
 
@@ -193,10 +207,16 @@ pub(super) fn refresh_configuration_facts(
     provider: &dyn ProjectProvider,
     project: &Project,
     previous: &serde_json::Value,
-    cancellation: &task::Cancellation,
+    cancellation: &Cancellation,
 ) -> Result<serde_json::Value, String> {
     provider.refresh_configuration_facts(project, previous, &mut |spec| {
-        task::capture_with_cancel(spec, MAX_DISCOVERY_BYTES, DISCOVERY_TIMEOUT, cancellation)
+        task::capture_with_cancel(
+            &here(),
+            spec,
+            MAX_DISCOVERY_BYTES,
+            DISCOVERY_TIMEOUT,
+            cancellation,
+        )
     })
 }
 
@@ -242,7 +262,7 @@ impl ProjectWorkspace {
         let saved_selection = self.restoring_selection().flatten();
         let providers = self.registry.providers();
         let local_state = self.local_state.clone();
-        let cancellation = task::Cancellation::default();
+        let cancellation = Cancellation::default();
         let publication = Arc::new(AtomicU8::new(0));
         let (generation, open_roots) = {
             let mut state = self.state.borrow_mut();
@@ -343,6 +363,7 @@ impl ProjectWorkspace {
                                         reason,
                                         &mut |spec| {
                                             task::capture_with_cancel(
+                                                &here(),
                                                 spec,
                                                 MAX_DISCOVERY_BYTES,
                                                 DISCOVERY_TIMEOUT,

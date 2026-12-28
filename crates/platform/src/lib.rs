@@ -36,7 +36,8 @@
 //! | An API for other modules | [`ActivationContext::provide`] / [`ActivationContext::require_service`] |
 //! | A data hook other modules and packages can fill | [`ActivationContext::extension_point`] |
 //! | A setting people can change in a settings file | [`ActivationContext::setting`] |
-//! | Background work | [`Inbox::post_blocking`] from the worker thread |
+//! | Files of the project and its programs | [`Module::works`] and [`ServiceAccess::host`] |
+//! | Other background work | [`Inbox::post_blocking`] from the worker thread |
 //!
 //! A front end drives the platform through [`Platform::execute`],
 //! [`Platform::view_event`] and [`Platform::pump`], and draws what
@@ -58,6 +59,7 @@ mod form;
 pub mod framing;
 pub mod groups;
 mod gutter;
+pub mod host;
 pub mod id;
 pub mod layout;
 mod line_breaks;
@@ -89,7 +91,6 @@ mod source_language;
 pub use source_language::{ClosingPair, SourceLanguage, SourceLanguages};
 pub mod state;
 pub mod steps;
-pub mod task;
 #[cfg(all(unix, feature = "test-support"))]
 pub mod test_support;
 mod text_log;
@@ -153,6 +154,18 @@ pub use shell::{
 };
 pub use state::{LoadOutcome, PersistedState, StateStore, WindowSize};
 pub mod tabs;
-pub use text_log::{EscapeCodes, TextLine, TextLog};
+pub use text_log::{TextLine, TextLog};
 
 pub use persistence::{Persistence, Shutdown, ShutdownWorker};
+
+use retrowork_host::{place::Place, work::Works};
+
+/// Adds the works of the platform itself.
+pub fn works(works: &mut Works) {
+    works.add::<external::PluginProcess>();
+}
+
+/// The files and programs of this computer, for code that is not handed a place.
+pub fn here() -> Place {
+    Place::this_computer(Works::default())
+}

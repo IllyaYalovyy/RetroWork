@@ -1,9 +1,9 @@
 //! Background writers with coalesced snapshots and explicit flushes.
 
-use crate::{Inbox, PersistedState, StateStore};
+use crate::{Inbox, PersistedState, StateStore, host::Routes};
 use std::{
     io,
-    sync::{Arc, Condvar, Mutex, atomic::AtomicBool},
+    sync::{Arc, Condvar, Mutex},
     time::{Duration, Instant},
 };
 
@@ -44,6 +44,7 @@ impl Persistence {
 pub struct Shutdown {
     pub(crate) persistence: Option<Persistence>,
     pub(crate) workers: Vec<ShutdownWorker>,
+    pub(crate) routes: Option<Routes>,
 }
 
 /// A module worker that normal shutdown waits for.
@@ -52,14 +53,6 @@ pub enum ShutdownWorker {
     Cleanup(std::thread::JoinHandle<()>),
     /// Cleanup that can report an operation failure.
     Fallible(std::thread::JoinHandle<Result<(), String>>),
-    /// Process package cleanup. The flag stays set while a launch may produce
-    /// a process group that shutdown has not yet been able to signal.
-    Process {
-        /// Worker that stops and reaps the group.
-        worker: std::thread::JoinHandle<()>,
-        /// Records whether shutdown must keep the application alive for launch.
-        launching: Arc<AtomicBool>,
-    },
 }
 
 impl From<std::thread::JoinHandle<()>> for ShutdownWorker {
@@ -69,16 +62,9 @@ impl From<std::thread::JoinHandle<()>> for ShutdownWorker {
 }
 
 impl ShutdownWorker {
-    pub(crate) fn process_launch(&self) -> Option<Arc<AtomicBool>> {
-        match self {
-            Self::Process { launching, .. } => Some(Arc::clone(launching)),
-            _ => None,
-        }
-    }
-
     fn join(self) -> Result<(), String> {
         match self {
-            Self::Cleanup(worker) | Self::Process { worker, .. } => worker.join().map(|()| Ok(())),
+            Self::Cleanup(worker) => worker.join().map(|()| Ok(())),
             Self::Fallible(worker) => worker.join(),
         }
         .map_err(|_| "a module cleanup worker panicked".to_owned())?
@@ -86,8 +72,9 @@ impl ShutdownWorker {
 }
 
 impl Shutdown {
-    /// Flushes persistence within its timeout, then waits for module cleanup.
-    /// Dropping the handle leaves the workers running without waiting for them.
+    /// Flushes persistence within its timeout, then waits for module cleanup and
+    /// for the end of all works. Dropping the handle leaves them running without
+    /// waiting for them.
     pub fn shutdown(self, persistence_timeout: Duration) -> Result<(), String> {
         let saved = self
             .persistence
@@ -95,6 +82,9 @@ impl Shutdown {
         let mut errors: Vec<_> = saved.err().into_iter().collect();
         for worker in self.workers {
             errors.extend(worker.join().err());
+        }
+        if let Some(routes) = self.routes {
+            routes.wait();
         }
         if errors.is_empty() {
             Ok(())

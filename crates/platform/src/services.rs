@@ -11,7 +11,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{ModuleId, command::CommandContext};
+use crate::{
+    ModuleId,
+    command::CommandContext,
+    host::{Host, Started},
+};
 
 /// Services registered by active modules, looked up by type.
 ///
@@ -25,9 +29,22 @@ pub struct Services {
     resources: RefCell<Vec<(ModuleId, Rc<dyn ModuleResource>)>>,
     dependencies: HashMap<ModuleId, Vec<ModuleId>>,
     inbox: Inbox,
+    started: Rc<Started>,
 }
 
 impl Services {
+    /// Services whose modules start their works through `started`.
+    pub(crate) fn new(started: Started) -> Self {
+        let mut services = Self::default();
+        services.started = Rc::new(started);
+        services
+    }
+
+    /// The works of the window.
+    pub(crate) fn started(&self) -> &Rc<Started> {
+        &self.started
+    }
+
     /// The service of type `T`, if an active module provides one.
     pub fn get<T: 'static>(&self) -> Option<Rc<T>> {
         self.map
@@ -130,6 +147,21 @@ impl ServiceAccess<'_> {
     pub fn inbox(&self) -> Inbox {
         self.services.inbox.scoped(self.owner.cloned())
     }
+
+    /// Reaches the files and programs of the project.
+    pub fn host(&self) -> Host {
+        Host::new(self.started(), self.inbox(), false)
+    }
+
+    /// Reaches files that belong to the user of the window, such as settings, and
+    /// programs on their computer.
+    pub fn own_host(&self) -> Host {
+        Host::new(self.started(), self.inbox(), true)
+    }
+
+    pub(crate) fn started(&self) -> &Rc<Started> {
+        &self.services.started
+    }
 }
 
 /// A service with its activation owner.
@@ -155,6 +187,8 @@ pub trait ModuleResource {
 impl Drop for Services {
     fn drop(&mut self) {
         drop(self.shutdown());
+        // A callback may hold a service, and that the works.
+        self.started.close();
         for key in self.order.iter().rev() {
             self.map.remove(key);
         }
@@ -259,6 +293,23 @@ impl Inbox {
         self.submit(completion, true)
     }
 
+    /// Queues what the window's thread tells itself, which cannot wait for room.
+    pub(crate) fn post_from_window(&self, completion: Completion) {
+        let mut state = self.lock();
+        if state.closed {
+            return;
+        }
+        state.queue.push_back(QueuedCompletion {
+            owner: self.scope.clone(),
+            apply: completion,
+        });
+        let waker = state.waker.clone();
+        drop(state);
+        if let Some(waker) = waker {
+            waker();
+        }
+    }
+
     fn submit(&self, completion: Completion, blocking: bool) -> Result<(), RejectedCompletion> {
         let waker = {
             let mut state = self.lock();
@@ -268,7 +319,7 @@ impl Inbox {
                     completion,
                 });
             }
-            while !state.closed && state.queue.len() == INBOX_CAPACITY {
+            while !state.closed && state.queue.len() >= INBOX_CAPACITY {
                 if !blocking {
                     return Err(RejectedCompletion {
                         reason: PostError::Full,

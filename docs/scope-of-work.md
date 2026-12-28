@@ -7,6 +7,13 @@ with a single language the interface and the plugin contracts come to fit only
 that one. Shared code names no language, and what only one language has comes from
 its plugin. Java, Maven and Gradle implementations stay deferred.
 
+A project can be on this computer, on another one reached through SSH, or in a
+container, and everything works the same there. The window, the text being written
+and what was not saved stay on this computer. The other side needs Linux, a way to
+log in and the project's own tools; RetroWork copies one small helper program there.
+Files and programs have one abstraction for all of these, so that no feature has a
+second version for remote projects.
+
 ## After the Rust MVP
 
 The MVP covers the local Cargo, Rust editing, debugger, search, Git and
@@ -349,9 +356,9 @@ credential services. GitHub must not be required for local Git or change review.
   optional tool adapters, with toolchain/platform availability shown clearly.
 - Cargo package/publish assistance with dry-run validation and explicit publish
   action; never publish or modify registry credentials automatically.
-- Optional remote/container development, cross-compilation runners, embedded
-  targets and WebAssembly workflows. Reuse existing remote/debug/build tooling;
-  these are not blockers for the first complete local Rust IDE.
+- Optional cross-compilation runners, embedded targets and WebAssembly workflows.
+  Reuse existing debug/build tooling; these are not blockers for the first complete
+  Rust IDE.
 - Useful companion-file support for TOML, Markdown, JSON and build/configuration
   files. Full support for programming languages other than Rust and Go comes later.
 

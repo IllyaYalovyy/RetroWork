@@ -6,8 +6,9 @@ use std::{
 };
 
 use glob::{MatchOptions, Pattern};
+use retrowork_host::work::Cancellation;
 use retrowork_platform::document_file::{DocumentFile, identity};
-use retrowork_platform::task::Cancellation;
+
 use retrowork_projects::MAX_DISCOVERY_BYTES;
 use serde::Deserialize;
 use toml::Table;

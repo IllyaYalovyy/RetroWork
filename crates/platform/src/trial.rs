@@ -27,7 +27,7 @@ use std::{
     time::Duration,
 };
 
-use crate::task::ProcessSpec;
+use retrowork_host::task::ProcessSpec;
 
 /// Covers `$1` with `$2`, for which the overlay needs `$3`, puts the folder `$4`
 /// for temporary files at `$5`, and covers the sockets in the table `$9`. One of
@@ -324,10 +324,11 @@ fn sweep(space: &Path) {
 
 #[cfg(test)]
 mod tests {
+    use crate::here;
     use std::{os::unix::net::UnixListener, time::SystemTime};
 
     use super::*;
-    use crate::task::{Captured, capture};
+    use retrowork_host::task::{Captured, capture};
 
     #[test]
     fn only_the_tools_of_a_trial_see_its_changes() {
@@ -356,7 +357,7 @@ mod tests {
             let spec = ProcessSpec::new("sh", root.join("src")).args(["-c", script, "sh", "$x"]);
             let spec = trial.run(spec).unwrap();
             let Captured { stdout, stderr, .. } =
-                capture(&spec, 4096, Duration::from_secs(20)).unwrap();
+                capture(&here(), &spec, 4096, Duration::from_secs(20)).unwrap();
             assert_eq!(stderr, "", "{script}");
             stdout.trim_end().to_owned()
         };
@@ -388,7 +389,7 @@ mod tests {
     fn output(trial: &Trial, root: &Path, script: &str) -> String {
         let spec = ProcessSpec::new("sh", root).args(["-c", script]);
         let spec = trial.run(spec).unwrap();
-        let captured = capture(&spec, 4096, Duration::from_secs(20)).unwrap();
+        let captured = capture(&here(), &spec, 4096, Duration::from_secs(20)).unwrap();
         assert_eq!(captured.stderr, "", "{script}");
         captured.stdout.trim_end().to_owned()
     }

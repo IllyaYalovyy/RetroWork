@@ -1,11 +1,12 @@
 //! Runs Git for the active project's worktree and shows what it prints.
 
+use retrowork_host::work::Cancellation;
 use std::cell::Cell;
 
 use gix::{ObjectId, bstr::ByteSlice as _, config::Boolean};
 use retrowork_platform::{
     Answer, BarModel, FocusTarget, InputAction, Question, counted, document_session::SaveStatus,
-    review::left_to_merge,
+    here, review::left_to_merge,
 };
 
 use super::{
@@ -39,10 +40,11 @@ const NOTHING_WAITS: &str = "No merge or rebase in progress";
 
 fn git_query<const N: usize>(root: &Path, args: [&str; N]) -> Result<Vec<u8>, String> {
     mutation::checked(task::capture_bytes(
+        &here(),
         &mutation::git(root).args(args),
         64 * 1024,
         Duration::from_secs(2),
-        &task::Cancellation::default(),
+        &Cancellation::default(),
     )?)
 }
 
@@ -988,11 +990,14 @@ impl Git {
         let fetch = pull.clone();
         let (finished, receive) = mpsc::channel();
         let mut finished = Some(finished);
-        let task = task::spawn(&spec, move |event| {
+        let task = task::spawn(&here(), &spec, move |event| {
             let completion: retrowork_platform::Completion = match event {
                 TaskEvent::Output(batch) => Box::new(move |cx| {
                     if let Some(git) = cx.services.get::<Git>() {
-                        let lines = batch.lines.iter().map(|line| line.shown(Tone::Normal));
+                        let lines = batch
+                            .lines
+                            .iter()
+                            .map(|line| TextLine::output(line, Tone::Normal));
                         git.sync.output.borrow_mut().extend(lines);
                     }
                 }),
@@ -1265,10 +1270,11 @@ mod tests {
         let run = |spec: &task::ProcessSpec| {
             mutation::checked(
                 task::capture_bytes(
+                    &here(),
                     spec,
                     64 * 1024,
                     Duration::from_secs(5),
-                    &task::Cancellation::default(),
+                    &Cancellation::default(),
                 )
                 .unwrap(),
             )

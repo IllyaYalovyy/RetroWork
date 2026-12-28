@@ -206,7 +206,7 @@ pub struct ResolvedWorkspace {
     /// Canonical workspace folder.
     pub root: PathBuf,
     /// A launch for standalone use, or a selection error to show on the server.
-    pub process: Option<Result<retrowork_platform::task::ProcessSpec, String>>,
+    pub process: Option<Result<retrowork_host::task::ProcessSpec, String>>,
 }
 
 impl From<PathBuf> for ResolvedWorkspace {
@@ -221,16 +221,16 @@ impl From<PathBuf> for ResolvedWorkspace {
 /// Resolves a workspace from a candidate folder on a background thread.
 pub type WorkspaceRoot = fn(
     &Path,
-    Option<retrowork_platform::task::ProcessSpec>,
-    &retrowork_platform::task::Cancellation,
+    Option<retrowork_host::task::ProcessSpec>,
+    &retrowork_host::work::Cancellation,
 ) -> Result<ResolvedWorkspace, String>;
 
 /// Constructs a launch from open project state on the UI thread, when available.
 pub type ServerProcess =
-    Rc<dyn Fn(&Path) -> Option<Result<retrowork_platform::task::ProcessSpec, String>>>;
+    Rc<dyn Fn(&Path) -> Option<Result<retrowork_host::task::ProcessSpec, String>>>;
 
 /// Configures a server from its workspace and the resolved launch, if available.
-pub type ServerOptions = Rc<dyn Fn(&Path, Option<&retrowork_platform::task::ProcessSpec>) -> Value>;
+pub type ServerOptions = Rc<dyn Fn(&Path, Option<&retrowork_host::task::ProcessSpec>) -> Value>;
 
 /// How to run and configure a language server, registered by an adapter.
 pub struct ServerSpec {

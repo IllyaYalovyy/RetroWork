@@ -13,10 +13,8 @@ use std::{
 
 use serde_json::{Value, json};
 
-use crate::{
-    framing,
-    task::{Process, ProcessSpec, TaskOutcome},
-};
+use crate::{framing, here};
+use retrowork_host::task::{Process, ProcessSpec, TaskOutcome};
 
 pub use ::dap::{base_message::Sendable, events, requests, responses, types};
 
@@ -61,9 +59,9 @@ impl Client {
         deliver: impl Fn(Update) + Send + 'static,
     ) -> Result<Self, String> {
         #[cfg(target_os = "linux")]
-        let (process, stdin, stdout) = Process::start_debug_adapter(spec)?;
+        let (process, stdin, stdout) = Process::start_debug_adapter(&here(), spec)?;
         #[cfg(not(target_os = "linux"))]
-        let (process, stdin, stdout) = Process::start(spec)?;
+        let (process, stdin, stdout) = Process::start(&here(), spec)?;
         let (outgoing, commands) = mpsc::sync_channel::<requests::Request>(64);
         let writer_process = process.clone();
         let failure = Arc::new(OnceLock::new());

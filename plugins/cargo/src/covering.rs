@@ -2,6 +2,7 @@
 //! and only writes down how it would start their programs. Then each test runs by
 //! itself, and its coverage tells which lines it ran.
 
+use retrowork_platform::here;
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet, HashSet},
@@ -18,7 +19,11 @@ use std::{
 };
 
 use ignore::{DirEntry, WalkBuilder};
-use retrowork_platform::task::{self, Cancellation, OutputLine, ProcessSpec, Stream};
+use retrowork_host::{
+    task::{self, OutputLine, ProcessSpec, Stream},
+    work::Cancellation,
+};
+
 use retrowork_projects::{
     CoveringNews, CoveringTest, Diagnostic, Project, Request, Scope, Severity, SourceLines,
     TestEvent,
@@ -120,7 +125,7 @@ fn nearness(test: &str, main: &Path, file: &Path) -> usize {
 
 /// Runs a program and returns what it wrote.
 fn ask(spec: &ProcessSpec, stop: &Cancellation) -> Result<String, String> {
-    let answer = task::capture_with_cancel(spec, MAX_OUTPUT, MAX_TIME, stop)?;
+    let answer = task::capture_with_cancel(&here(), spec, MAX_OUTPUT, MAX_TIME, stop)?;
     if answer.outcome.succeeded() {
         return Ok(answer.stdout);
     }
@@ -381,7 +386,7 @@ impl Covering {
         spec.args
             .push(format!("--config={}=[{recorder}]", self.runner));
         let mut log = Log::default();
-        let outcome = task::follow(&spec, task::MAX_STDOUT_RECORD_BYTES, |line| {
+        let outcome = task::follow(&here(), &spec, task::MAX_STDOUT_RECORD_BYTES, |line| {
             if let Some(doing) = line.and_then(|line| log.read(line, &self.project)) {
                 tell(CoveringNews::Building(doing.to_owned()));
             }
@@ -459,7 +464,7 @@ impl Built {
             fs::create_dir(&folder).map_err(|error| error.to_string())?;
             // Each program that the test starts writes a file of its own.
             let spec = program.start(&["--exact", name], &folder.join("%p.profraw"));
-            let ran = task::capture_with_cancel(&spec, MAX_OUTPUT, MAX_TIME, stop)?;
+            let ran = task::capture_with_cancel(&here(), &spec, MAX_OUTPUT, MAX_TIME, stop)?;
             passed = ran.outcome.succeeded();
             self.lines(program, &folder, stop)
         };

@@ -15,6 +15,7 @@ use std::{
 };
 
 use retrowork_editor::{DOCUMENT_SOURCE, EditorModule};
+use retrowork_host::work::Cancellation;
 use retrowork_language_server::{
     Assist, COMMAND_CALL_HIERARCHY, COMMAND_CODE_ACTIONS, COMMAND_COMPLETE, COMMAND_DECLARATION,
     COMMAND_DEFINITION, COMMAND_DOCUMENTATION, COMMAND_IMPLEMENTATIONS, COMMAND_PIN_DOCUMENTATION,
@@ -37,7 +38,6 @@ use retrowork_platform::{
         SourceEdit, SourceEvent,
     },
     review::{FileLine, ReviewEvent, ReviewUse, ReviewUses},
-    task::Cancellation,
 };
 use semver::Version;
 use serde_json::{Value, json};
@@ -152,7 +152,7 @@ const SET_PROJECT: &str = "test.set-project";
 
 fn fake_workspace_root(
     folder: &Path,
-    _: Option<retrowork_platform::task::ProcessSpec>,
+    _: Option<retrowork_host::task::ProcessSpec>,
     _: &Cancellation,
 ) -> Result<retrowork_language_server::ResolvedWorkspace, String> {
     folder

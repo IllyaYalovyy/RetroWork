@@ -81,6 +81,7 @@ pub use health::ProjectIssue;
 pub use languages::{Language, ReadSource};
 pub use references::{References, RenameAlone};
 pub use registry::ProjectRegistry;
+use retrowork_host::work::Cancellation;
 pub use session::MAX_RECENT_PROJECTS;
 pub use source_trees::{SourceLink, SourceTreeTarget, SourceTrees, TargetSourceTree, module_id};
 pub use terminal::{ShellPlace, TerminalProgram};
@@ -101,6 +102,7 @@ use std::{
     time::Duration,
 };
 
+use retrowork_host::task::{self, Batch, TaskEvent, TaskHandle, TaskOutcome};
 use retrowork_platform::{
     ActivationContext, ActivationError, Choice, CommandContext, CommandDefinition, CommandError,
     CommandId, Dependency, MenuContext, MenuId, Module, ModuleId, ModuleManifest, NamedFolder,
@@ -108,7 +110,6 @@ use retrowork_platform::{
     TableModel, TableRow, TextLine, TextLog, TextModel, TextPoint, Tone, TreeModel, TreeNode,
     ViewContent, ViewEvent, ViewId, ViewLocation, ViewProvider,
     core::{MENU_FILE, MENU_START},
-    task::{self, Batch, TaskEvent, TaskHandle, TaskOutcome},
 };
 use semver::Version;
 
@@ -242,7 +243,7 @@ struct Discovery {
     directory: PathBuf,
     /// The failure this operation replaces on completion, even if its path changes.
     retry: Option<u64>,
-    cancellation: task::Cancellation,
+    cancellation: Cancellation,
     /// 0 prepares, 1 cancels, and 2 publishes configuration without further cancellation.
     publication: Arc<AtomicU8>,
 }
@@ -601,7 +602,7 @@ impl ProjectWorkspace {
         root: &Path,
         tool: &'static str,
         toolchain: &str,
-        process: &retrowork_platform::task::ProcessSpec,
+        process: &retrowork_host::task::ProcessSpec,
     ) {
         if let Some(session) = self.state.borrow_mut().session_for_root_mut(root) {
             let command = format!("{toolchain} · {}", process.command_line());

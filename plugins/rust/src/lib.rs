@@ -40,10 +40,10 @@ use std::{
 use policy::Policy;
 use retrowork_cargo::{CargoSettings, Toolchain, locate_workspace, workspace_root};
 use retrowork_editor::{ClosingPair, SourceLanguage, SourceLanguages};
+use retrowork_host::task::ProcessSpec;
 use retrowork_language_server::{LanguageServers, MAX_RESULTS, ResolvedWorkspace, ServerSpec};
 use retrowork_platform::{
     ActivationContext, ActivationError, Dependency, Module, ModuleManifest, SettingDefinition,
-    task::ProcessSpec,
 };
 use retrowork_projects::{BuildConfiguration, Language, ProjectWorkspace};
 use save_checks::SaveChecks;
@@ -215,7 +215,7 @@ fn workspace_tool_variable(key: &str) -> bool {
 fn resolve_analyzer(
     folder: &Path,
     command: Option<ProcessSpec>,
-    cancellation: &retrowork_platform::task::Cancellation,
+    cancellation: &retrowork_host::work::Cancellation,
 ) -> Result<ResolvedWorkspace, String> {
     let root = match command {
         Some(command) => locate_workspace(command, cancellation)?,

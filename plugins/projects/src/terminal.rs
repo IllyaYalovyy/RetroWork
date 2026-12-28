@@ -8,7 +8,8 @@ use std::{
     time::Instant,
 };
 
-use retrowork_platform::{DocumentId, SettingDefinition, task::ProcessSpec};
+use retrowork_host::task::ProcessSpec;
+use retrowork_platform::{DocumentId, SettingDefinition};
 use rustix::fs::{Access, AtFlags, CWD, accessat};
 
 use super::*;

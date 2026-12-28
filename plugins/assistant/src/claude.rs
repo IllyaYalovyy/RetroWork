@@ -5,7 +5,8 @@ use std::{
     process::{ChildStdin, ChildStdout},
 };
 
-use retrowork_platform::{Inbox, task::ProcessSpec};
+use retrowork_host::task::ProcessSpec;
+use retrowork_platform::Inbox;
 use serde::Deserialize;
 use serde_json::{Value, json};
 

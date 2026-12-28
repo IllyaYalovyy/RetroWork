@@ -8,7 +8,8 @@ use std::{
     rc::Rc,
 };
 
-use retrowork_platform::{CommandContext, CommandError, Shell, task::Cancellation};
+use retrowork_host::work::Cancellation;
+use retrowork_platform::{CommandContext, CommandError, Shell};
 
 use crate::{Location, Project, ProjectWorkspace, Scope, State, actions, trial::TestSetup, views};
 

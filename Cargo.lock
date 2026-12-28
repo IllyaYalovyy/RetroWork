@@ -7472,6 +7472,7 @@ dependencies = [
  "grep-regex",
  "grep-searcher",
  "ignore",
+ "retrowork-host",
  "retrowork-platform",
  "semver",
  "serde",
@@ -7487,6 +7488,7 @@ dependencies = [
  "glob",
  "ignore",
  "retrowork-editor",
+ "retrowork-host",
  "retrowork-platform",
  "retrowork-projects",
  "semver",
@@ -7602,6 +7604,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "retrowork-host"
+version = "0.8.9"
+dependencies = [
+ "anstream",
+ "anstyle",
+ "async-channel",
+ "async-executor",
+ "async-io",
+ "crossbeam-channel",
+ "fastrand",
+ "futures-lite",
+ "notify 8.2.2",
+ "proptest",
+ "rmp-serde",
+ "rustix",
+ "serde",
+ "serde_json",
+ "shlex",
+ "tempfile",
+ "thiserror 2.0.21",
+ "yamux",
+]
+
+[[package]]
 name = "retrowork-language-server"
 version = "0.8.9"
 dependencies = [
@@ -7610,6 +7636,7 @@ dependencies = [
  "lsp-types",
  "nucleo",
  "retrowork-editor",
+ "retrowork-host",
  "retrowork-platform",
  "retrowork-projects",
  "ropey",
@@ -7626,6 +7653,7 @@ name = "retrowork-line-tests"
 version = "0.8.9"
 dependencies = [
  "retrowork-editor",
+ "retrowork-host",
  "retrowork-platform",
  "retrowork-projects",
  "ropey",
@@ -7675,6 +7703,7 @@ name = "retrowork-ninja"
 version = "0.8.9"
 dependencies = [
  "retrowork-editor",
+ "retrowork-host",
  "retrowork-platform",
  "retrowork-projects",
  "semver",
@@ -7696,6 +7725,7 @@ dependencies = [
  "nucleo",
  "regex",
  "regex-automata",
+ "retrowork-host",
  "retrowork-platform",
  "ropey",
  "rustix",
@@ -7728,6 +7758,7 @@ dependencies = [
  "gix",
  "notify 8.2.2",
  "retrowork-editor",
+ "retrowork-host",
  "retrowork-platform",
  "ropey",
  "rustix",
@@ -7750,6 +7781,7 @@ dependencies = [
  "ra_ap_syntax",
  "retrowork-cargo",
  "retrowork-editor",
+ "retrowork-host",
  "retrowork-language-server",
  "retrowork-platform",
  "retrowork-projects",
@@ -7790,6 +7822,7 @@ version = "0.8.9"
 dependencies = [
  "alacritty_terminal",
  "retrowork-editor",
+ "retrowork-host",
  "retrowork-platform",
  "retrowork-projects",
  "rustix",
@@ -7816,6 +7849,7 @@ dependencies = [
  "ra_ap_syntax",
  "retrowork-assistant",
  "retrowork-editor",
+ "retrowork-host",
  "retrowork-language-server",
  "retrowork-platform",
  "retrowork-projects",
@@ -7840,6 +7874,7 @@ dependencies = [
  "retrowork-demo",
  "retrowork-editor",
  "retrowork-file-finder",
+ "retrowork-host",
  "retrowork-language-server",
  "retrowork-line-tests",
  "retrowork-local-history",
@@ -7871,6 +7906,7 @@ dependencies = [
  "futures",
  "gpui-kit",
  "lsp-types",
+ "retrowork-host",
  "retrowork-platform",
  "semver",
  "serde",
@@ -7903,6 +7939,25 @@ dependencies = [
  "libc",
  "untrusted",
  "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "rmp"
+version = "0.8.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4ba8be72d372b2c9b35542551678538b562e7cf86c3315773cae48dfbfe7790c"
+dependencies = [
+ "num-traits",
+]
+
+[[package]]
+name = "rmp-serde"
+version = "1.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "72f81bee8c8ef9b577d1681a70ebbc962c232461e397b22c208c43c04b67a155"
+dependencies = [
+ "rmp",
+ "serde",
 ]
 
 [[package]]
@@ -10856,6 +10911,21 @@ name = "y4m"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7a5a4b21e1a62b67a2970e6831bc091d7b87e119e7f9791aef9702e3bef04448"
+
+[[package]]
+name = "yamux"
+version = "0.14.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4f4e661d6ba6f09a768e31c6f3d88f9fac596ad5d376515d598a37b62d220b34"
+dependencies = [
+ "futures",
+ "log",
+ "nohash-hasher",
+ "parking_lot 0.12.5",
+ "pin-project",
+ "static_assertions",
+ "web-time",
+]
 
 [[package]]
 name = "yazi"

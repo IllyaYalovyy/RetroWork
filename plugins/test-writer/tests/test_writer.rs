@@ -10,14 +10,12 @@ use std::{
 
 use retrowork_assistant::AssistantModule;
 use retrowork_editor::{DOCUMENT_SOURCE, EditorModule};
+use retrowork_host::task::{Captured, OutputLine, ProcessSpec};
 use retrowork_language_server::LanguageServerModule;
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandError, CommandId, Dependency, DocumentKind, Module,
     ModuleManifest, Platform, TextPoint, ViewContent, ViewEvent, ViewId, ViewTarget,
-    document_session::DocumentSession,
-    markdown_text,
-    task::{Captured, OutputLine, ProcessSpec},
-    test_support::write_script,
+    document_session::DocumentSession, markdown_text, test_support::write_script,
 };
 use retrowork_projects::{
     ActionDefinition, ActionId, COMMAND_OPEN, Diagnostic, Interpretation, Location, Project,

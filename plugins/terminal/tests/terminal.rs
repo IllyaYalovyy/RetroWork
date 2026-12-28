@@ -9,10 +9,10 @@ use std::{
 };
 
 use retrowork_editor::EditorModule;
+use retrowork_host::task::{Captured, OutputLine, ProcessSpec};
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandId, Dependency, DesktopRequest, Module,
     ModuleManifest, NativeValue, Platform, TextPoint, ViewContent, ViewEvent, ViewId, ViewTarget,
-    task::{Captured, OutputLine, ProcessSpec},
 };
 use retrowork_projects::{
     ActionDefinition, ActionId, BuildConfiguration, COMMAND_OPEN, COMMAND_RERUN_LAST, COMMAND_RUN,

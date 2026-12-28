@@ -1,5 +1,6 @@
 //! Resolves Rust tools without installing toolchains or components.
 
+use retrowork_platform::here;
 use std::{
     collections::BTreeMap,
     ffi::OsStr,
@@ -7,7 +8,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use retrowork_platform::task::{Captured, ProcessSpec, shell_word};
+use retrowork_host::task::{Captured, ProcessSpec, shell_word};
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -52,9 +54,10 @@ pub struct Toolchain {
 
 impl Toolchain {
     /// Inspects the workspace toolchain on a worker before a project is open.
-    pub fn probe(root: &Path, cancellation: &retrowork_platform::task::Cancellation) -> Self {
+    pub fn probe(root: &Path, cancellation: &retrowork_host::work::Cancellation) -> Self {
         inspect(root, &mut |spec| {
-            retrowork_platform::task::capture_with_cancel(
+            retrowork_host::task::capture_with_cancel(
+                &here(),
                 spec,
                 64 * 1024,
                 std::time::Duration::from_secs(10),
@@ -542,7 +545,7 @@ pub(super) fn check_cargo(
 mod tests {
     use std::{fs, time::Duration};
 
-    use retrowork_platform::task::{TaskOutcome, capture};
+    use retrowork_host::task::{TaskOutcome, capture};
 
     use super::*;
 
@@ -574,7 +577,7 @@ mod tests {
         script(&alternate.join("clippy-driver"), "echo unrelated driver");
         let mut query = |spec: &ProcessSpec| {
             assert_eq!(spec.env["RUSTUP_AUTO_INSTALL"], "0");
-            capture(spec, 8192, Duration::from_secs(5))
+            capture(&here(), spec, 8192, Duration::from_secs(5))
         };
         let (toolchain, _) = inspect_on_path(root, Some("bin:run/bin".as_ref()), &mut query);
         assert_eq!(toolchain.summary(), "PATH · rustc 1.95.0 · Found on PATH");
@@ -660,7 +663,7 @@ mod tests {
                 *) exit 1 ;;
             esac"#,
         );
-        let mut query = |spec: &ProcessSpec| capture(spec, 8192, Duration::from_secs(5));
+        let mut query = |spec: &ProcessSpec| capture(&here(), spec, 8192, Duration::from_secs(5));
         let (toolchain, _) = inspect_on_path(root, Some(root.as_os_str()), &mut query);
         let environment = toolchain
             .terminal_environment(root, Some(sdk.as_os_str()))

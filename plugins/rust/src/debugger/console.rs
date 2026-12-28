@@ -1,6 +1,7 @@
 //! Assembles the debugger's output streams into bounded console lines.
 
-use retrowork_platform::{EscapeCodes, TextLine, TextLog, Tone, dap::types::OutputEventCategory};
+use retrowork_host::codes::EscapeCodes;
+use retrowork_platform::{TextLine, TextLog, Tone, dap::types::OutputEventCategory};
 use serde_json::Value;
 
 use super::{names::short, values::bounded};
@@ -55,7 +56,7 @@ impl Stream {
 
     /// The line so far, read with `codes`.
     fn line(&self, codes: &mut EscapeCodes) -> TextLine {
-        let mut line = codes.read(&self.text);
+        let mut line = TextLine::from(codes.read(&self.text));
         if self.truncated {
             line.text.push('…');
         }

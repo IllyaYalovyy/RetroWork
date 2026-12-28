@@ -35,13 +35,15 @@ use std::{
     time::Duration,
 };
 
+use retrowork_host::{
+    task::{
+        Captured, MAX_LINE_BYTES, OutputLine, ProcessSpec, Stream, TaskOutcome, capture_with_cancel,
+    },
+    work::Cancellation,
+};
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandId, Dependency, MenuId, Module, ModuleManifest,
-    TextLine, TextPoint, Tone,
-    task::{
-        Cancellation, Captured, MAX_LINE_BYTES, OutputLine, ProcessSpec, Stream, TaskOutcome,
-        capture_with_cancel,
-    },
+    TextLine, TextPoint, Tone, here,
 };
 use retrowork_projects::{
     ActionId, BuildConfiguration, DependencyFiles, Diagnostic, DiagnosticDetails, Fix, FixPart,
@@ -72,7 +74,13 @@ pub const LOCKED_METADATA_ARGS: [&str; 2] = ["--offline", "--locked"];
 /// `package`. Runs on a worker. Does not resolve dependencies or build code.
 pub fn workspace_root(package: &Path, cancellation: &Cancellation) -> Result<PathBuf, String> {
     let capture = |spec: &ProcessSpec| {
-        capture_with_cancel(spec, 64 * 1024, Duration::from_secs(10), cancellation)
+        capture_with_cancel(
+            &here(),
+            spec,
+            64 * 1024,
+            Duration::from_secs(10),
+            cancellation,
+        )
     };
     let spec = toolchain::check_cargo(package, &mut { capture }, ProcessSpec::new(CARGO, package))?;
     locate_workspace(spec, cancellation)
@@ -87,7 +95,13 @@ pub fn locate_workspace(spec: ProcessSpec, cancellation: &Cancellation) -> Resul
         "--color",
         "never",
     ]);
-    let output = capture_with_cancel(&spec, 64 * 1024, Duration::from_secs(10), cancellation)?;
+    let output = capture_with_cancel(
+        &here(),
+        &spec,
+        64 * 1024,
+        Duration::from_secs(10),
+        cancellation,
+    )?;
     if !output.outcome.succeeded() {
         return Err(tool_failure("locate-project", &output));
     }
@@ -1162,13 +1176,14 @@ impl ProjectProvider for CargoProvider {
                     Vec::new()
                 }
                 _ => {
-                    let record = displayed_line(line.shown(Tone::Normal), line.truncated);
+                    let record =
+                        displayed_line(TextLine::output(line, Tone::Normal), line.truncated);
                     vec![Interpretation::Line(record)]
                 }
             };
         }
         let truncated = line.truncated || line.text.len() > MAX_LINE_BYTES;
-        let shown = displayed_line(line.shown(line_tone(line)), truncated);
+        let shown = displayed_line(TextLine::output(line, line_tone(line)), truncated);
         let mut items = vec![Interpretation::Line(shown)];
         if !truncated {
             items.extend(test_output::event(project, line).map(Interpretation::Test));

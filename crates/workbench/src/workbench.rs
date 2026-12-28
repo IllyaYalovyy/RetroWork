@@ -70,7 +70,7 @@ use crate::{
 /// unless the user asks to quit again.
 const QUIT_FLUSH_LIMIT: Duration = Duration::from_secs(600);
 const QUIT_WAIT_STATUS: &str = "Finishing shutdown; quit again to exit without waiting";
-const QUIT_LAUNCH_STATUS: &str = "Stopping a launching plugin before exit";
+const QUIT_LAUNCH_STATUS: &str = "Waiting for a program that is just starting, to end it";
 
 /// Key context of the workbench root. Module key bindings are bound in it.
 pub const KEY_CONTEXT: &str = "Workbench";
@@ -718,14 +718,10 @@ impl Workbench {
 
     /// Stops input and waits off the UI thread for session persistence and
     /// module cleanup. Persistence has its own deadline. A second quit
-    /// skips the remaining wait once any plugin launch is safe to exit.
+    /// skips the remaining wait.
     fn begin_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.shutdown.is_some() {
-            if self.defer_exit_for_plugin_launch(window, cx) {
-                return;
-            }
-            self.record_quit("without waiting");
-            cx.quit();
+            self.exit_now("without waiting", cx);
             return;
         }
         if let Some(reason) = self.platform.shell().close_blocker() {
@@ -749,39 +745,23 @@ impl Workbench {
         self.watch_shutdown(wait, window, cx);
     }
 
-    /// Keeps the exit controls guarded while a launch is pending and refreshes
-    /// the status even if saving or another cleanup worker is still stalled.
-    fn defer_exit_for_plugin_launch(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        if !self.platform.process_launch_pending() {
-            return false;
-        }
-        self.platform.shell_mut().set_status(QUIT_LAUNCH_STATUS);
-        cx.notify();
-        if self.launch_wait.is_none() {
+    /// Exits without waiting for what has not finished, and leaves no program
+    /// behind. One that is just being started can only be killed after that.
+    fn exit_now(&mut self, outcome: &'static str, cx: &mut Context<Self>) {
+        if self.platform.kill_programs() {
+            self.record_quit(outcome);
+            cx.quit();
+        } else if self.launch_wait.is_none() {
+            self.platform.shell_mut().set_status(QUIT_LAUNCH_STATUS);
+            cx.notify();
             let executor = cx.background_executor().clone();
-            self.launch_wait = Some(cx.spawn_in(window, async move |this, cx| {
-                loop {
+            self.launch_wait = Some(cx.spawn(async move |this, cx| {
+                while (this.update(cx, |this, _| !this.platform.kill_programs())).unwrap_or(false) {
                     executor.timer(Duration::from_millis(50)).await;
-                    let pending = this.update_in(cx, |this, window, cx| {
-                        if this.platform.process_launch_pending() {
-                            return true;
-                        }
-                        this.platform.shell_mut().set_status(QUIT_WAIT_STATUS);
-                        window.refresh();
-                        cx.notify();
-                        false
-                    });
-                    if !pending.unwrap_or(false) {
-                        break;
-                    }
                 }
+                let _ = this.update(cx, |this, cx| this.exit_now(outcome, cx));
             }));
         }
-        true
     }
 
     /// Shows a shutdown error if cleanup reports one or the wait thread

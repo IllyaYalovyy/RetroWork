@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Line coverage of the toolkit-independent crates: retrowork-platform,
+# Line coverage of the toolkit-independent crates: retrowork-host, retrowork-platform,
 # retrowork-editor, retrowork-projects, retrowork-assistant, retrowork-suggestions,
 # retrowork-test-writer, retrowork-line-tests, retrowork-comments,
 # retrowork-local-history, retrowork-file-finder, retrowork-cargo, retrowork-ninja,
@@ -18,8 +18,8 @@ cd "$(dirname "$0")/.."
 
 readonly threshold=90
 
-covered=(retrowork-{platform,editor,logs,log-stats,projects,assistant,suggestions,test-writer,line-tests,comments,local-history,file-finder,cargo,ninja,language-server,rust,terminal})
-required=(retrowork-{platform,projects,cargo,logs,log-stats})
+covered=(retrowork-{host,platform,editor,logs,log-stats,projects,assistant,suggestions,test-writer,line-tests,comments,local-history,file-finder,cargo,ninja,language-server,rust,terminal})
+required=(retrowork-{host,platform,projects,cargo,logs,log-stats})
 if [[ ${1:-} == --list-packages ]]; then
     printf '%s\n' "${covered[@]}"
     exit 0
@@ -50,7 +50,7 @@ cargo llvm-cov --locked "${packages[@]}" --ignore-filename-regex "$excluded" \
             split(required, packages, " ")
             for (i in packages) {
                 name = substr(packages[i], length("retrowork-") + 1)
-                parent = name == "platform" ? "crates/" : "plugins/"
+                parent = name ~ /^(host|platform)$/ ? "crates/" : "plugins/"
                 required_dirs[parent name] = 1
             }
         }

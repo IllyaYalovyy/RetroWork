@@ -29,12 +29,12 @@ use lsp_types::{
     TextDocumentIdentifier, TextDocumentPositionParams, TextEdit,
     request::{CodeActionRequest, Completion, Rename, Request as _},
 };
+use retrowork_host::work::Cancellation;
 use retrowork_platform::{
     CommandContext, CommandError, DocumentId, DocumentObserver as _, FocusTarget, InputModel,
     ModuleResource, Severity, Shell, SourceChoice, SourceChoiceEvent, SourceChoices, TextPoint,
     TreeModel, TreeNode, ViewContent, ViewEvent, ViewId, ViewProvider, counted,
     document_session::{Diagnostic, DocumentSession},
-    task::Cancellation,
     workspace_edit::{self, DiskCompletion, PreviewDecision, PublishedFiles, WorkspaceEdit},
 };
 use serde_json::Value;

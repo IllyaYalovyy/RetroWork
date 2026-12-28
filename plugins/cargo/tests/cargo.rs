@@ -14,12 +14,14 @@ use std::{
 };
 
 use retrowork_cargo::{CargoModule, CargoProvider};
+use retrowork_host::{
+    task::{Captured, OutputLine, ProcessSpec, capture},
+    work::Cancellation,
+};
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandId, Dependency, FieldInput, FieldValue, Module,
     ModuleManifest, Platform, RowKind, TextModel, TextPoint, TreeModel, TreeNode, ViewContent,
-    ViewEvent, ViewId, ViewTarget,
-    task::{Cancellation, Captured, OutputLine, ProcessSpec, capture},
-    trial::Trial,
+    ViewEvent, ViewId, ViewTarget, here, trial::Trial,
 };
 use retrowork_projects::{
     ActionId, BuildConfiguration, COMMAND_BUILD, COMMAND_RERUN_FAILED, COMMAND_RERUN_TESTS,
@@ -203,8 +205,14 @@ fn each_test_tells_the_lines_that_it_runs() {
         fs::create_dir_all(root.join(name).parent().unwrap()).unwrap();
         fs::write(root.join(name), text).unwrap();
     }
-    let ask =
-        |spec: &ProcessSpec| capture(&isolate(spec.clone()), 10 << 20, Duration::from_secs(60));
+    let ask = |spec: &ProcessSpec| {
+        capture(
+            &here(),
+            &isolate(spec.clone()),
+            10 << 20,
+            Duration::from_secs(60),
+        )
+    };
     let provider = CargoProvider;
     let discovery = ask(&provider.discovery(&root)).unwrap();
     let project = Arc::new(provider.parse_discovery(&root, &discovery).unwrap());
@@ -315,7 +323,7 @@ struct Isolated(CargoProvider, IsolatedCargo);
 
 /// Holds a dirty launch inside its membership scan until the test releases it.
 struct HeldScan {
-    entered: std::sync::mpsc::Sender<retrowork_platform::task::Cancellation>,
+    entered: std::sync::mpsc::Sender<retrowork_host::work::Cancellation>,
     release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
     finished: std::sync::mpsc::Sender<Result<(), String>>,
 }
@@ -351,7 +359,7 @@ impl ProjectProvider for Isolated {
         root: &Path,
         open_paths: &[PathBuf],
         unsaved_paths: &std::collections::BTreeSet<PathBuf>,
-        cancellation: &retrowork_platform::task::Cancellation,
+        cancellation: &retrowork_host::work::Cancellation,
     ) -> Result<Option<std::collections::BTreeSet<PathBuf>>, String> {
         if let Some(scan) = &self.1.held_scan {
             if unsaved_paths.is_empty() {
@@ -1262,7 +1270,7 @@ fn debug_build_reports_only_the_requested_test_harness_with_symbols() {
             },
         )
         .unwrap();
-    let result = capture(&isolate(spec), 64 * 1024, Duration::from_secs(45)).unwrap();
+    let result = capture(&here(), &isolate(spec), 64 * 1024, Duration::from_secs(45)).unwrap();
     assert!(result.outcome.succeeded(), "{}", result.stderr);
     assert!(!root.join("selected-ran").exists(), "build ran the test");
     let artifacts: Vec<_> = result
@@ -1270,7 +1278,7 @@ fn debug_build_reports_only_the_requested_test_harness_with_symbols() {
         .lines()
         .filter_map(|text| {
             let line = OutputLine {
-                stream: retrowork_platform::task::Stream::Stdout,
+                stream: retrowork_host::task::Stream::Stdout,
                 text: text.into(),
                 styles: Vec::new(),
                 truncated: false,
@@ -1287,6 +1295,7 @@ fn debug_build_reports_only_the_requested_test_harness_with_symbols() {
     };
     assert!(artifact.starts_with(root.join("custom artifacts/release")));
     let result = capture(
+        &here(),
         &ProcessSpec::new(artifact.to_str().unwrap(), &root).args(["tests::selected", "--exact"]),
         4096,
         Duration::from_secs(10),
@@ -1333,7 +1342,7 @@ fn workspace_clean_preview_leaves_an_existing_build_artifact() {
                 },
             )
             .unwrap();
-        let result = capture(&isolate(spec), 64 * 1024, Duration::from_secs(30)).unwrap();
+        let result = capture(&here(), &isolate(spec), 64 * 1024, Duration::from_secs(30)).unwrap();
         assert!(result.outcome.succeeded(), "{}", result.stderr);
     };
     for preview in ["--dry-run", "-n", "-qn", "--dry-run"] {

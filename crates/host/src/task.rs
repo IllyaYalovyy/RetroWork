@@ -2,9 +2,9 @@
 //!
 //! [`spawn`] starts a process and streams its output, and [`follow`] does so on
 //! the thread that calls it. [`capture`] runs one to completion and returns what
-//! it printed. They are for tools the user asked to run, not for plugins (see
-//! [`crate::external`]). [`Process`] starts a long-running tool, such as a
-//! language server, that a caller talks to over its standard input and output.
+//! it printed. [`Process`] starts a long-running tool, such as a language
+//! server, that a caller talks to over its standard input and output. All run
+//! beside the files, and need a [`Place`] that has programs.
 //!
 //! # What the runner guarantees
 //!
@@ -70,10 +70,9 @@ use rustix::{
     process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid},
 };
 
-use crate::{
-    model::Tone,
-    text_log::{EscapeCodes, TextLine},
-};
+use serde::{Deserialize, Serialize};
+
+use crate::{codes::EscapeCodes, place::Place, work::Cancellation};
 
 /// Default number of bytes kept from an output line.
 pub const MAX_LINE_BYTES: usize = 8 * 1024;
@@ -91,7 +90,7 @@ pub const CANCEL_GRACE: Duration = Duration::from_secs(2);
 pub const EXIT_GRACE: Duration = Duration::from_secs(2);
 
 /// A tool invocation: what to run, where, and with which environment.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProcessSpec {
     /// The program to run.
     pub program: String,
@@ -268,7 +267,7 @@ pub fn shell_word(word: &str) -> std::borrow::Cow<'_, str> {
 }
 
 /// Which pipe a line came from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Stream {
     /// Standard output.
     Stdout,
@@ -277,31 +276,21 @@ pub enum Stream {
 }
 
 /// One line of tool output, without its line ending.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutputLine {
     /// The pipe the line was read from.
     pub stream: Stream,
     /// The line's text, without the escape codes of a terminal.
     pub text: String,
     /// The parts of the text for which the tool chose a look.
+    #[serde(with = "crate::codes::styles")]
     pub styles: Vec<(Range<usize>, anstyle::Style)>,
     /// Whether the line exceeded the limit selected for its stream and was cut.
     pub truncated: bool,
 }
 
-impl OutputLine {
-    /// The line as a view shows it, with `tone` where the tool chose no look.
-    pub fn shown(&self, tone: Tone) -> TextLine {
-        TextLine {
-            text: self.text.clone(),
-            tone,
-            styles: self.styles.clone(),
-        }
-    }
-}
-
 /// How a task ended.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TaskOutcome {
     /// The tool exited by itself with this status code.
     Exited(i32),
@@ -415,15 +404,18 @@ impl Group {
     /// Starts `spec` with piped output as the leader of a new group. With
     /// [`ProcessSpec::merge_output`], standard error shares the returned
     /// output pipe and has none of its own.
-    fn start(spec: &ProcessSpec) -> Result<(Arc<Self>, Output, Option<ChildStderr>), String> {
+    fn start(
+        place: &Place,
+        spec: &ProcessSpec,
+    ) -> Result<(Arc<Self>, Output, Option<ChildStderr>), String> {
         if !spec.merge_output {
-            let (group, _, stdout, stderr) = Self::launch(spec, false, None, false)?;
+            let (group, _, stdout, stderr) = Self::launch(place, spec, false, None, false)?;
             let stdout = stdout.expect("stdout was piped");
             return Ok((group, Box::new(stdout), stderr));
         }
         let (output, writer) =
             std::io::pipe().map_err(|error| format!("cannot create an output pipe: {error}"))?;
-        let (group, ..) = Self::launch(spec, false, Some(writer), false)?;
+        let (group, ..) = Self::launch(place, spec, false, Some(writer), false)?;
         Ok((group, Box::new(output), None))
     }
 
@@ -431,11 +423,15 @@ impl Group {
     /// piped too and returned. With `output`, standard output and standard
     /// error both write to it; otherwise each gets its own pipe.
     fn launch(
+        place: &Place,
         spec: &ProcessSpec,
         input: bool,
         output: Option<PipeWriter>,
         supervised: bool,
     ) -> Result<Launched, String> {
+        let starting = place
+            .start_program()
+            .map_err(|error| format!("cannot start `{}`: {error}", spec.program))?;
         let tool_path = spec.tool_path()?;
         let adapter_status = supervised
             .then(tempfile::NamedTempFile::new)
@@ -457,7 +453,7 @@ impl Group {
                 command.stdout(Stdio::piped()).stderr(Stdio::piped());
             }
         }
-        Self::spawn(command, tool_path, adapter_status).map_err(|error| {
+        let launched = Self::spawn(command, tool_path, adapter_status).map_err(|error| {
             if supervised {
                 format!(
                     "cannot start the Python debugger supervisor for `{}`: {error}",
@@ -466,24 +462,9 @@ impl Group {
             } else {
                 format!("cannot start `{}`: {error}", spec.program)
             }
-        })
-    }
-
-    /// Starts a protocol process with two pipes and discards standard error.
-    pub(crate) fn start_plugin(
-        program: &Path,
-    ) -> std::io::Result<(Arc<Self>, ChildStdin, ChildStdout)> {
-        let mut command = Command::new(program);
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        let (group, stdin, stdout, _) = Self::spawn(command, None, None)?;
-        Ok((
-            group,
-            stdin.expect("stdin was piped"),
-            stdout.expect("stdout was piped"),
-        ))
+        })?;
+        starting.has_started(&launched.0);
+        Ok(launched)
     }
 
     /// Starts the configured command in a new group and takes its pipes.
@@ -524,7 +505,7 @@ impl Group {
 
     /// Sends `signal` to every process in the group, unless the group has
     /// been finished.
-    pub(crate) fn signal(&self, signal: Signal) {
+    fn signal(&self, signal: Signal) {
         let leader = self.leader();
         if leader.is_some() {
             // Fails only when no process is left in the group.
@@ -542,34 +523,19 @@ impl Group {
         drop(tools.lock().unwrap_or_else(PoisonError::into_inner).take());
     }
 
-    /// Waits for the leader to exit, then kills the group and reaps the leader.
-    /// The caller must give this waiter sole responsibility for reaping.
-    pub(crate) fn finish_on_exit(&self) {
-        self.exit(true);
-        self.finish();
+    /// Signals the end to everything in the group without waiting for it.
+    pub(crate) fn stop_now(&self) {
+        if self.adapter_status.is_some() {
+            self.stop_supervisor();
+        } else {
+            self.signal(Signal::KILL);
+        }
     }
 
     /// How the leader ended, without reaping it. With `block`, waits for it.
     /// `None` while it runs, or when it was already reaped.
     fn exit(&self, block: bool) -> Option<Exit> {
-        let mut options = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT;
-        if !block {
-            options |= WaitIdOptions::NOHANG;
-        }
-        loop {
-            match waitid(WaitId::Pid(self.pid), options) {
-                Ok(Some(status)) => {
-                    return Some(Exit {
-                        code: status.exit_status(),
-                        signal: status.terminating_signal(),
-                        at: Instant::now(),
-                    });
-                }
-                Ok(None) => return None,
-                Err(error) if error == rustix::io::Errno::INTR => {}
-                Err(_) => return None,
-            }
-        }
+        exit_of(self.pid, block)
     }
 
     fn stop_supervisor(&self) -> bool {
@@ -605,6 +571,28 @@ impl Group {
 impl Drop for Group {
     fn drop(&mut self) {
         self.finish();
+    }
+}
+
+/// How a child of this program ended, see [`Group::exit`].
+fn exit_of(leader: Pid, block: bool) -> Option<Exit> {
+    let mut options = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT;
+    if !block {
+        options |= WaitIdOptions::NOHANG;
+    }
+    loop {
+        match waitid(WaitId::Pid(leader), options) {
+            Ok(Some(status)) => {
+                return Some(Exit {
+                    code: status.exit_status(),
+                    signal: status.terminating_signal(),
+                    at: Instant::now(),
+                });
+            }
+            Ok(None) => return None,
+            Err(error) if error == rustix::io::Errno::INTR => {}
+            Err(_) => return None,
+        }
     }
 }
 
@@ -760,13 +748,17 @@ impl Process {
     /// Starts `spec` with piped standard streams and returns its input and
     /// output. Fails if the program cannot be started; nothing is left
     /// running then.
-    pub fn start(spec: &ProcessSpec) -> Result<(Self, ChildStdin, ChildStdout), String> {
-        Self::start_with_pipes(spec, false)
+    pub fn start(
+        place: &Place,
+        spec: &ProcessSpec,
+    ) -> Result<(Self, ChildStdin, ChildStdout), String> {
+        Self::start_with_pipes(place, spec, false)
     }
 
     /// Starts an adapter with a Linux supervisor that adopts only this launch's descendants.
     #[cfg(target_os = "linux")]
-    pub(crate) fn start_debug_adapter(
+    pub fn start_debug_adapter(
+        place: &Place,
         spec: &ProcessSpec,
     ) -> Result<(Self, ChildStdin, ChildStdout), String> {
         // Preserve immediate spawn errors for explicit paths. PATH lookup and
@@ -776,14 +768,15 @@ impl Process {
             accessat(CWD, &path, Access::EXEC_OK, AtFlags::EACCESS)
                 .map_err(|error| format!("cannot start `{}`: {error}", spec.program))?;
         }
-        Self::start_with_pipes(spec, true)
+        Self::start_with_pipes(place, spec, true)
     }
 
     fn start_with_pipes(
+        place: &Place,
         spec: &ProcessSpec,
         supervised: bool,
     ) -> Result<(Self, ChildStdin, ChildStdout), String> {
-        let (group, stdin, stdout, stderr) = Group::launch(spec, true, None, supervised)?;
+        let (group, stdin, stdout, stderr) = Group::launch(place, spec, true, None, supervised)?;
         let (stdout, stderr) = (
             stdout.expect("stdout was piped"),
             stderr.expect("stderr was piped"),
@@ -837,6 +830,23 @@ impl Process {
         self.group.finish();
     }
 
+    /// Kills what the tool has started as soon as the tool itself exits, so that
+    /// its output ends then.
+    pub fn end_group_on_exit(&self) -> Result<(), String> {
+        // Does not keep the tool alive when nobody else holds it.
+        let (leader, group) = (self.group.pid, Arc::downgrade(&self.group));
+        thread::Builder::new()
+            .name("process-wait".into())
+            .spawn(move || {
+                exit_of(leader, true);
+                if let Some(group) = group.upgrade() {
+                    group.finish();
+                }
+            })
+            .map(drop)
+            .map_err(|error| format!("cannot start a waiter thread: {error}"))
+    }
+
     /// Signals the tool's process group without waiting. The owner still
     /// reaps the process by dropping its last handle or calling `kill`.
     pub fn request_kill(&self) {
@@ -852,7 +862,7 @@ impl Process {
     }
 
     /// Requests teardown without waiting for the Linux supervisor.
-    pub(crate) fn stop_debugger(&self) {
+    pub fn stop_debugger(&self) {
         if self.group.adapter_status.is_some() {
             self.group.stop_supervisor();
         } else {
@@ -861,7 +871,7 @@ impl Process {
     }
 
     /// Waits for debugger cleanup and returns the adapter's own exit status, if known.
-    pub(crate) fn finish_debugger(&self) -> Option<TaskOutcome> {
+    pub fn finish_debugger(&self) -> Option<TaskOutcome> {
         // Give an adapter that closes stdout as it exits time to report its status.
         let outcome = self.wait(Duration::from_millis(150));
         let status = self.group.finish();
@@ -915,16 +925,18 @@ impl Process {
 /// thread. Fails, without calling `sink`, if the process or one of the
 /// runner's threads cannot be started; the process is then stopped.
 pub fn spawn(
+    place: &Place,
     spec: &ProcessSpec,
     sink: impl FnMut(TaskEvent) + Send + 'static,
 ) -> Result<TaskHandle, String> {
-    spawn_with_stdout_limit(spec, MAX_LINE_BYTES, sink)
+    spawn_with_stdout_limit(place, spec, MAX_LINE_BYTES, sink)
 }
 
 /// Runs a task with a stdout record limit clamped to the supported range.
 /// Larger records reduce the number of queued lines to bound retained output.
 /// Truncated records are flagged and reading resumes at the next line.
 pub fn spawn_with_stdout_limit(
+    place: &Place,
     spec: &ProcessSpec,
     stdout_limit: usize,
     mut sink: impl FnMut(TaskEvent) + Send + 'static,
@@ -933,7 +945,7 @@ pub fn spawn_with_stdout_limit(
     let batch_lines = BATCH_LINES * MAX_LINE_BYTES / stdout_limit;
     let started = Instant::now();
     // From here on, any early return drops the group, which kills and reaps.
-    let (group, stdout, stderr) = Group::start(spec)?;
+    let (group, stdout, stderr) = Group::start(place, spec)?;
     let shared = Arc::new(Shared {
         group: Arc::clone(&group),
         cancelled: AtomicBool::new(false),
@@ -1048,12 +1060,13 @@ const FOLLOW_PAUSE: Duration = Duration::from_millis(50);
 /// Returns how the tool ended, which is [`TaskOutcome::Cancelled`] if it was
 /// stopped. Fails if it cannot start.
 pub fn follow(
+    place: &Place,
     spec: &ProcessSpec,
     stdout_limit: usize,
     mut read: impl FnMut(Option<&OutputLine>) -> bool,
 ) -> Result<TaskOutcome, String> {
     let (sender, events) = mpsc::channel();
-    let tool = spawn_with_stdout_limit(spec, stdout_limit, move |event| {
+    let tool = spawn_with_stdout_limit(place, spec, stdout_limit, move |event| {
         let _ = sender.send(event);
     })?;
     loop {
@@ -1138,7 +1151,7 @@ fn read_line(
 }
 
 /// What a finished [`capture`] produced.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Captured {
     /// Everything the tool wrote to standard output.
     pub stdout: String,
@@ -1146,20 +1159,6 @@ pub struct Captured {
     pub stderr: String,
     /// How the tool ended.
     pub outcome: TaskOutcome,
-}
-
-/// Shared cancellation for bounded blocking operations running on workers.
-#[derive(Clone, Default)]
-pub struct Cancellation(std::sync::Arc<std::sync::atomic::AtomicBool>);
-impl Cancellation {
-    /// Requests cancellation; the worker cleans up its owned process group.
-    pub fn cancel(&self) {
-        self.0.store(true, std::sync::atomic::Ordering::Release);
-    }
-    /// Whether cancellation was requested.
-    pub fn is_cancelled(&self) -> bool {
-        self.0.load(std::sync::atomic::Ordering::Acquire)
-    }
 }
 
 /// Runs `spec` to completion and returns everything it printed, without a
@@ -1172,22 +1171,24 @@ impl Cancellation {
 /// if either stream exceeds `max_bytes`, or if the deadline passes; in every
 /// case the group is killed and the leader reaped before returning.
 pub fn capture(
+    place: &Place,
     spec: &ProcessSpec,
     max_bytes: usize,
     timeout: Duration,
 ) -> Result<Captured, String> {
-    capture_with_cancel(spec, max_bytes, timeout, &Cancellation::default())
+    capture_with_cancel(place, spec, max_bytes, timeout, &Cancellation::default())
 }
 
 /// Captures output with the same bounds as `capture`, stopping on cancellation.
 /// Cancellation kills the owned process group and reaps its leader.
 pub fn capture_with_cancel(
+    place: &Place,
     spec: &ProcessSpec,
     max_bytes: usize,
     timeout: Duration,
     cancellation: &Cancellation,
 ) -> Result<Captured, String> {
-    let captured = capture_bytes(spec, max_bytes, timeout, cancellation)?;
+    let captured = capture_bytes(place, spec, max_bytes, timeout, cancellation)?;
     Ok(Captured {
         stdout: String::from_utf8_lossy(&captured.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&captured.stderr).into_owned(),
@@ -1207,6 +1208,7 @@ pub struct CapturedBytes {
 
 /// Captures bytes using the same limits and cleanup as [`capture_with_cancel`].
 pub fn capture_bytes(
+    place: &Place,
     spec: &ProcessSpec,
     max_bytes: usize,
     timeout: Duration,
@@ -1216,7 +1218,7 @@ pub fn capture_bytes(
         return Err("capture cancelled".into());
     }
     let deadline = Instant::now() + timeout;
-    let (group, stdout, stderr) = Group::start(spec)?;
+    let (group, stdout, stderr) = Group::start(place, spec)?;
     let (sender, results) = mpsc::channel::<(Stream, std::io::Result<Vec<u8>>)>();
     let limit = u64::try_from(max_bytes)
         .unwrap_or(u64::MAX)
@@ -1305,6 +1307,11 @@ pub fn capture_bytes(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::work::Works;
+
+    fn here() -> Place {
+        Place::this_computer(Works::default())
+    }
 
     /// Whether `pid` is a process that has not exited, judged by `/proc`.
     fn running(pid: u32) -> bool {
@@ -1328,7 +1335,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let spec = ProcessSpec::new("/bin/sh", directory.path())
             .args(["-c", "read line; echo \"got $line\"; exit 4"]);
-        let (process, mut stdin, stdout) = Process::start(&spec).unwrap();
+        let (process, mut stdin, stdout) = Process::start(&here(), &spec).unwrap();
         assert_eq!(
             process.wait(Duration::from_millis(20)),
             None,
@@ -1359,7 +1366,7 @@ mod tests {
             "-c",
             "i=1; while [ $i -le 30 ]; do echo line$i >&2; i=$((i+1)); done",
         ]);
-        let (process, _stdin, _stdout) = Process::start(&spec).unwrap();
+        let (process, _stdin, _stdout) = Process::start(&here(), &spec).unwrap();
         assert_eq!(
             process.wait(Duration::from_secs(5)),
             Some(TaskOutcome::Exited(0))
@@ -1407,7 +1414,7 @@ mod tests {
                 echo late >&2' &
             while [ ! -e left ]; do sleep 0.01; done";
         let spec = ProcessSpec::new("/bin/sh", directory.path()).args(["-c", script]);
-        let (process, _stdin, _stdout) = Process::start(&spec).unwrap();
+        let (process, _stdin, _stdout) = Process::start(&here(), &spec).unwrap();
         assert_eq!(
             process.wait(Duration::from_secs(30)),
             Some(TaskOutcome::Exited(0))
@@ -1431,7 +1438,7 @@ mod tests {
                 "-c",
                 &format!("sleep 60 & echo $! > {}; sleep 60", pid_file.display()),
             ]);
-            let (process, stdin, stdout) = Process::start(&spec).unwrap();
+            let (process, stdin, stdout) = Process::start(&here(), &spec).unwrap();
             let deadline = Instant::now() + Duration::from_secs(5);
             let child: u32 = loop {
                 if let Some(pid) = std::fs::read_to_string(&pid_file)
@@ -1461,10 +1468,54 @@ mod tests {
     }
 
     #[test]
+    fn what_a_process_leaves_behind_ends_with_it_when_asked() {
+        let directory = tempfile::tempdir().unwrap();
+        let pid_file = directory.path().join("child.pid");
+        // The child keeps the output open after the leader is gone.
+        let left = format!("sleep 60 & echo $! > {}", pid_file.display());
+        let spec = ProcessSpec::new("/bin/sh", directory.path()).args(["-c", &left]);
+        let (process, _stdin, mut stdout) = Process::start(&here(), &spec).unwrap();
+        process.end_group_on_exit().unwrap();
+        stdout.read_to_end(&mut Vec::new()).unwrap();
+        let child = std::fs::read_to_string(&pid_file).unwrap();
+        wait_gone(child.trim().parse().unwrap());
+        wait_gone(process.pid());
+
+        // Waiting for the exit does not keep a process alive.
+        let spec = ProcessSpec::new("sleep", directory.path()).args(["60"]);
+        let (process, _stdin, _stdout) = Process::start(&here(), &spec).unwrap();
+        process.end_group_on_exit().unwrap();
+        let pid = process.pid();
+        drop(process);
+        wait_gone(pid);
+    }
+
+    #[test]
+    fn a_place_ends_its_programs_and_starts_no_more() {
+        let place = here();
+        let directory = tempfile::tempdir().unwrap();
+        let (group, leader, child) = group_with_child(&place, directory.path());
+        let starting = place.start_program().unwrap();
+        assert!(!place.kill_programs(), "one program is just starting");
+        wait_gone(child);
+        let spec = ProcessSpec::new("true", directory.path());
+        let refused = Process::start(&place, &spec).unwrap_err();
+        assert_eq!(refused, "cannot start `true`: RetroWork is closing");
+        // The one that was starting is not left behind either.
+        let late = ProcessSpec::new("sleep", directory.path()).args(["60"]);
+        let (late, ..) = Group::launch(&here(), &late, false, None, false).unwrap();
+        starting.has_started(&late);
+        assert!(late.exit(true).is_some_and(|exit| exit.signal.is_some()));
+        assert!(place.kill_programs());
+        drop(group);
+        wait_gone(leader);
+    }
+
+    #[test]
     fn a_process_that_cannot_start_names_its_program() {
         let directory = tempfile::tempdir().unwrap();
         let spec = ProcessSpec::new("/nonexistent/language-server", directory.path());
-        let error = Process::start(&spec).unwrap_err();
+        let error = Process::start(&here(), &spec).unwrap_err();
         assert!(
             error.contains("cannot start `/nonexistent/language-server`"),
             "{error}"
@@ -1472,13 +1523,13 @@ mod tests {
     }
 
     /// A group whose leader started a child; returns both pids.
-    fn group_with_child(directory: &std::path::Path) -> (Arc<Group>, u32, u32) {
+    fn group_with_child(place: &Place, directory: &Path) -> (Arc<Group>, u32, u32) {
         let pid_file = directory.join("child.pid");
         let spec = ProcessSpec::new("/bin/sh", directory).args([
             "-c",
             &format!("sleep 60 & echo $! > {}; sleep 60", pid_file.display()),
         ]);
-        let (group, _stdout, _stderr) = Group::start(&spec).unwrap();
+        let (group, _stdout, _stderr) = Group::start(place, &spec).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         let child = loop {
             if let Some(pid) = std::fs::read_to_string(&pid_file)
@@ -1499,7 +1550,7 @@ mod tests {
     #[test]
     fn dropping_a_group_kills_the_whole_group_and_reaps_the_leader() {
         let directory = tempfile::tempdir().unwrap();
-        let (group, leader, child) = group_with_child(directory.path());
+        let (group, leader, child) = group_with_child(&here(), directory.path());
         assert!(running(leader) && running(child));
         drop(group);
         // Reaped: the leader's entry is gone, not left as a zombie.
@@ -1510,7 +1561,7 @@ mod tests {
     #[test]
     fn finishing_is_idempotent_and_releases_a_waiting_waiter() {
         let directory = tempfile::tempdir().unwrap();
-        let (group, leader, child) = group_with_child(directory.path());
+        let (group, leader, child) = group_with_child(&here(), directory.path());
         let waiting = Arc::clone(&group);
         let waiter = thread::spawn(move || waiting.exit(true));
         thread::sleep(Duration::from_millis(50));
@@ -1530,7 +1581,7 @@ mod tests {
     fn the_exit_of_a_leader_is_seen_without_reaping_it() {
         let directory = tempfile::tempdir().unwrap();
         let spec = ProcessSpec::new("/bin/sh", directory.path()).args(["-c", "exit 7"]);
-        let (group, _stdout, _stderr) = Group::start(&spec).unwrap();
+        let (group, _stdout, _stderr) = Group::start(&here(), &spec).unwrap();
         let exit = group.exit(true).unwrap();
         assert_eq!((exit.code, exit.signal), (Some(7), None));
         // Still waitable: the pid stays reserved until the group finishes.
@@ -1581,7 +1632,7 @@ mod tests {
         );
         let spec = ProcessSpec::new("sh", temp.path()).args(["-c", &script]);
         let mut lines = Vec::new();
-        let outcome = follow(&spec, limit, |line| {
+        let outcome = follow(&here(), &spec, limit, |line| {
             lines.extend(line.cloned());
             true
         });
@@ -1599,7 +1650,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let spec = ProcessSpec::new("sh", temp.path()).args(["-c", "echo begun; sleep 60"]);
         let (begun, mut lines) = (Instant::now(), Vec::new());
-        let outcome = follow(&spec, MAX_LINE_BYTES, |line| {
+        let outcome = follow(&here(), &spec, MAX_LINE_BYTES, |line| {
             lines.extend(line.cloned());
             line.is_some() || lines.is_empty()
         });

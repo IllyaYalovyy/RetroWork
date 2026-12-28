@@ -11,9 +11,10 @@ use std::{
 
 use retrowork_assistant::{Answer, Assistant, Heard, Listener};
 use retrowork_editor::open_source_file;
+use retrowork_host::work::Cancellation;
 use retrowork_platform::{
     DocumentId, DocumentObserver, Inbox, ModuleResource, Shell, ShutdownWorker, ViewId,
-    document_session::DocumentSession, task::Cancellation,
+    document_session::DocumentSession,
 };
 use retrowork_projects::ProjectWorkspace;
 use ropey::Rope;

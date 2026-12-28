@@ -6,15 +6,24 @@
 #![cfg(unix)]
 
 use std::{
+    cell::Cell,
+    collections::HashMap,
     fs,
     path::{Path, PathBuf},
-    sync::mpsc::{self, Receiver},
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, Receiver, RecvTimeoutError, Sender},
+    },
     time::{Duration, Instant},
 };
 
+use retrowork_host::{
+    place::Place,
+    work::{Handle, Told, Works},
+};
 use retrowork_platform::{
     CommandId, ModuleId, ModuleState, Package, Platform,
-    external::{Effect, MAX_QUEUED_REQUESTS, PluginError, ProcessHost},
+    external::{Effect, Invoke, MAX_QUEUED_REQUESTS, PluginError, PluginProcess, Reply},
     test_support::write_script,
 };
 use serde_json::{Value, json};
@@ -43,12 +52,44 @@ fn script(directory: &Path, name: &str, body: &str) -> PathBuf {
     path
 }
 
-fn host(program: PathBuf, timeout_ms: u64) -> ProcessHost {
-    ProcessHost::new(
-        ModuleId::literal("test.plugin"),
+/// A plugin that runs, and who waits for its replies.
+struct Plugin {
+    process: Handle<Invoke>,
+    asked: Arc<Mutex<HashMap<u64, Sender<Outcome>>>>,
+    /// Nothing the plugin tells is taken while a test holds it.
+    gate: Arc<Mutex<()>>,
+    next: Cell<u64>,
+}
+
+fn host(program: PathBuf, timeout_ms: u64) -> Plugin {
+    let mut works = Works::default();
+    retrowork_platform::works(&mut works);
+    let process = PluginProcess {
+        plugin: ModuleId::literal("test.plugin"),
         program,
-        Duration::from_millis(timeout_ms),
-    )
+        timeout: Duration::from_millis(timeout_ms),
+    };
+    let asked = Arc::<Mutex<HashMap<u64, Sender<Outcome>>>>::default();
+    let gate = Arc::<Mutex<()>>::default();
+    let (waiting, passed) = (Arc::clone(&asked), Arc::clone(&gate));
+    let told = move |told| {
+        let _passed = passed.lock().unwrap();
+        match told {
+            Told::Event(Reply { request, result }) => {
+                let waits = waiting.lock().unwrap().remove(&request).unwrap();
+                let _ = waits.send(result);
+            }
+            Told::Ended(_) => waiting.lock().unwrap().clear(),
+        }
+        true
+    };
+    let place = Place::this_computer(works);
+    Plugin {
+        process: place.start(process, Arc::new(told)).unwrap(),
+        asked,
+        gate,
+        next: Cell::new(1),
+    }
 }
 
 /// Four times what a pipe holds, so writing it blocks until someone reads.
@@ -56,11 +97,15 @@ const MORE_THAN_A_PIPE: usize = 256 * 1024;
 
 type Outcome = Result<Vec<Effect>, PluginError>;
 
-fn submit(host: &ProcessHost, context: Value) -> Receiver<Outcome> {
+fn submit(plugin: &Plugin, context: Value) -> Receiver<Outcome> {
     let (sender, receiver) = mpsc::channel();
-    host.submit(CommandId::literal("test.run"), context, move |result| {
-        let _ = sender.send(result);
-    });
+    let request = plugin.next.replace(plugin.next.get() + 1);
+    plugin.asked.lock().unwrap().insert(request, sender);
+    assert!(plugin.process.send(Invoke {
+        request,
+        command: CommandId::literal("test.run"),
+        context,
+    }));
     receiver
 }
 
@@ -215,8 +260,7 @@ fn overload_is_refused_at_once_and_time_in_the_queue_counts_against_the_deadline
     let refused_at = Instant::now();
     let refused: Vec<_> = (0..3).map(|_| submit(&host, json!({}))).collect();
     for receiver in &refused {
-        // Refusal is synchronous: the outcome is already there.
-        assert_eq!(receiver.try_recv(), Ok(Err(PluginError::Busy)));
+        assert_eq!(outcome(receiver), Err(PluginError::Busy));
     }
     assert!(refused_at.elapsed() < Duration::from_millis(200));
 
@@ -302,8 +346,10 @@ fn dropping_the_host_stops_a_plugin_that_is_mid_request() {
         started.elapsed()
     );
     assert_stopped(&pid_file);
-    assert_eq!(outcome(&in_flight), Err(PluginError::ShutDown));
-    assert_eq!(outcome(&queued), Err(PluginError::ShutDown));
+    for forgotten in [in_flight, queued] {
+        let ended = forgotten.recv_timeout(Duration::from_secs(3));
+        assert_eq!(ended, Err(RecvTimeoutError::Disconnected));
+    }
     assert_eq!(
         pids(&pid_file).len(),
         1,
@@ -332,10 +378,8 @@ fn crash_is_reported_and_the_next_request_gets_a_fresh_process() {
 #[cfg(target_os = "linux")]
 mod helpers {
     use super::*;
-    use retrowork_platform::{
-        external::READ_BUFFER_MESSAGES,
-        task::{Process, ProcessSpec},
-    };
+    use retrowork_host::task::{Process, ProcessSpec};
+    use retrowork_platform::{external::READ_BUFFER_MESSAGES, here};
     use rustix::{
         fd::OwnedFd,
         fs::{Mode, OFlags, open},
@@ -436,6 +480,16 @@ fi
         }
 
         fn assert_stopped(&self) {
+            self.assert_ended();
+            wait_until("both host pipe ends closed", LIMIT, || {
+                !fs::read_dir("/proc/self/fd")
+                    .unwrap()
+                    .flatten()
+                    .any(|fd| fs::read_link(fd.path()).is_ok_and(|pipe| self.pipes.contains(&pipe)))
+            });
+        }
+
+        fn assert_ended(&self) {
             wait_until("the helper stopped", LIMIT, || {
                 // A zombie holds no pipes. The system reaps orphaned helpers.
                 match fs::read_to_string(format!("/proc/{}/stat", self.pid.as_raw_nonzero())) {
@@ -447,12 +501,6 @@ fi
             });
             wait_until("the host reaped the leader", LIMIT, || {
                 !is_running(self.leader.as_raw_nonzero().get().unsigned_abs())
-            });
-            wait_until("both host pipe ends closed", LIMIT, || {
-                !fs::read_dir("/proc/self/fd")
-                    .unwrap()
-                    .flatten()
-                    .any(|fd| fs::read_link(fd.path()).is_ok_and(|pipe| self.pipes.contains(&pipe)))
             });
         }
     }
@@ -466,7 +514,7 @@ fi
     /// A separate running group must survive plugin cleanup.
     fn unrelated(directory: &Path) -> Process {
         let (process, _, _) =
-            Process::start(&ProcessSpec::new("sleep", directory).args(["60"])).unwrap();
+            Process::start(&here(), &ProcessSpec::new("sleep", directory).args(["60"])).unwrap();
         process
     }
 
@@ -532,7 +580,7 @@ fi
     }
 
     #[test]
-    fn leader_exit_closes_pipes_with_a_full_reader_queue_and_blocked_delivery() {
+    fn leader_exit_stops_the_helper_with_a_full_reader_queue_and_blocked_delivery() {
         let directory = tempfile::tempdir().unwrap();
         // Each extra line exceeds the reader's buffer. If the extra line
         // beyond channel capacity has been read, the earlier lines filled it.
@@ -549,22 +597,19 @@ touch flooded"#,
         let program = script(directory.path(), "plugin", &fixture(&flood));
         let unrelated = unrelated(directory.path());
         let host = host(program, 30_000);
-        let (reported, reply_waiting) = mpsc::channel();
-        let (release, hold) = mpsc::channel();
-        host.submit(CommandId::literal("test.run"), json!({}), move |result| {
-            reported.send(result).unwrap();
-            let _ = hold.recv_timeout(Duration::from_secs(30));
-        });
+        let held = host.gate.lock().unwrap();
+        let warmup = submit(&host, json!({}));
         let helper = Helper::observe(directory.path());
-        assert_eq!(outcome(&reply_waiting), reply(1));
         wait_until("the reader queue is full", LIMIT, || {
             directory.path().join("flooded").is_file() && helper.pipe_bytes(1) == Ok(0)
         });
 
         helper.crash_leader();
-        helper.assert_stopped();
+        helper.assert_ended();
         assert_eq!(pids(&directory.path().join("launches")).len(), 1);
-        release.send(()).unwrap();
+        drop(held);
+        assert_eq!(outcome(&warmup), reply(1));
+        helper.assert_stopped();
         assert_eq!(outcome(&submit(&host, json!({}))), reply(2));
         assert_eq!(unrelated.wait(Duration::ZERO), None);
     }

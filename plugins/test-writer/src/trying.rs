@@ -5,7 +5,8 @@ use std::{
     time::Duration,
 };
 
-use retrowork_platform::{task::Cancellation, trial::Trial};
+use retrowork_host::work::Cancellation;
+use retrowork_platform::trial::Trial;
 use retrowork_projects::{
     TestOutcome,
     trial::{Limits, RanTest, TestPlan, TrialRun},

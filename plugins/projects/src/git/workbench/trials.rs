@@ -3,7 +3,8 @@
 
 use std::thread::{self, JoinHandle};
 
-use retrowork_platform::{review::ReviewFile, task::Cancellation};
+use retrowork_host::work::Cancellation;
+use retrowork_platform::review::ReviewFile;
 
 use super::{
     review::{Review, shown_text},

@@ -9,10 +9,16 @@ use std::{
     time::{Duration, Instant},
 };
 
-use retrowork_platform::task::{
+use retrowork_host::task::{
     self, BATCH_LINES, Batch, CANCEL_GRACE, EXIT_GRACE, MAX_LINE_BYTES, MAX_PENDING_BATCHES,
     OutputLine, ProcessSpec, Stream, TaskEvent, TaskHandle, TaskOutcome, capture, spawn,
 };
+use retrowork_host::{place::Place, work::Works};
+
+/// The programs of this computer.
+fn here() -> Place {
+    Place::this_computer(Works::default())
+}
 
 fn shell(script: &str, cwd: &Path) -> ProcessSpec {
     ProcessSpec::new("/bin/sh", cwd).args(["-c", script])
@@ -20,7 +26,7 @@ fn shell(script: &str, cwd: &Path) -> ProcessSpec {
 
 fn run(spec: &ProcessSpec) -> (TaskHandle, Receiver<TaskEvent>) {
     let (sender, receiver) = mpsc::channel();
-    let handle = spawn(spec, move |event| {
+    let handle = spawn(&here(), spec, move |event| {
         let _ = sender.send(event);
     })
     .unwrap();
@@ -158,7 +164,7 @@ fn selected_executables_use_a_private_path_that_is_removed_after_exit() {
     for configured in [None, Some("/usr/bin:/bin")] {
         spec.env
             .extend(configured.map(|path| ("PATH".to_owned(), path.to_owned())));
-        let result = capture(&spec, 8192, Duration::from_secs(5)).unwrap();
+        let result = capture(&here(), &spec, 8192, Duration::from_secs(5)).unwrap();
         assert!(result.outcome.succeeded());
         let (pinned, remaining) = result
             .stdout
@@ -188,13 +194,13 @@ fn rust_tool_lookup_rejects_noexec_storage_before_starting_the_command() {
 
     // The competitor is executable even on a noexec mount because its link
     // resolves to a binary on executable storage.
-    let result = capture(&spec, 8192, Duration::from_secs(5)).unwrap();
+    let result = capture(&here(), &spec, 8192, Duration::from_secs(5)).unwrap();
     assert!(result.outcome.succeeded());
     fs::remove_file(root.join("alternate-ran")).unwrap();
     fs::remove_file(root.join("command-started")).unwrap();
 
     spec.path_tools.insert("rustc".into(), "/bin/true".into());
-    let result = capture(&spec, 8192, Duration::from_secs(5));
+    let result = capture(&here(), &spec, 8192, Duration::from_secs(5));
     assert!(
         !root.join("alternate-ran").exists(),
         "the competing compiler ran"
@@ -516,6 +522,7 @@ fn dropping_the_handle_after_the_leader_exited_kills_what_is_left() {
 fn a_missing_program_fails_to_start_without_events() {
     let directory = tempfile::tempdir().unwrap();
     let error = spawn(
+        &here(),
         &ProcessSpec::new("/no/such/program", directory.path()),
         |_| panic!("no events for a task that never started"),
     )
@@ -526,6 +533,7 @@ fn a_missing_program_fails_to_start_without_events() {
     );
     assert!(
         capture(
+            &here(),
             &ProcessSpec::new("/no/such/program", directory.path()),
             10,
             Duration::from_secs(1)
@@ -539,6 +547,7 @@ fn capture_keeps_long_lines_whole() {
     let directory = tempfile::tempdir().unwrap();
     let length = MAX_LINE_BYTES * 10;
     let captured = capture(
+        &here(),
         &shell(
             &format!("head -c {length} /dev/zero | tr '\\0' y; echo; echo warn >&2; exit 4"),
             directory.path(),
@@ -558,6 +567,7 @@ fn capture_ends_when_the_leader_exits_but_a_child_keeps_the_pipes() {
     let pid_file = directory.path().join("leftover.pid");
     let started = Instant::now();
     let captured = capture(
+        &here(),
         &shell(
             &format!("sleep 60 & echo $! > {}; echo done", pid_file.display()),
             directory.path(),
@@ -596,6 +606,7 @@ fn capture_keeps_its_deadline_when_a_detached_process_holds_the_pipes() {
     );
     let started = Instant::now();
     let result = capture(
+        &here(),
         &shell(&script, directory.path()),
         1024,
         Duration::from_secs(4),
@@ -612,6 +623,7 @@ fn capture_keeps_its_deadline_when_a_detached_process_holds_the_pipes() {
 fn capture_enforces_its_size_and_time_limits() {
     let directory = tempfile::tempdir().unwrap();
     let too_much = capture(
+        &here(),
         &shell("head -c 5000 /dev/zero", directory.path()),
         1000,
         Duration::from_secs(10),
@@ -622,6 +634,7 @@ fn capture_enforces_its_size_and_time_limits() {
     let pid_file = directory.path().join("pid");
     let started = Instant::now();
     let too_slow = capture(
+        &here(),
         &shell(
             &format!("echo $$ > {}; sleep 30", pid_file.display()),
             directory.path(),
@@ -647,7 +660,7 @@ fn capture_enforces_its_size_and_time_limits() {
 
 #[test]
 fn cancelling_capture_reaps_its_process_and_pre_cancelled_work_never_starts() {
-    use retrowork_platform::task::{Cancellation, capture_with_cancel};
+    use retrowork_host::{task::capture_with_cancel, work::Cancellation};
     let directory = tempfile::tempdir().unwrap();
     let pid_file = directory.path().join("capture.pid");
     let tool_path = directory.path().join("capture.path");
@@ -664,7 +677,13 @@ fn cancelling_capture_reaps_its_process_and_pre_cancelled_work_never_starts() {
     let cancellation = Cancellation::default();
     let worker_cancel = cancellation.clone();
     let worker = std::thread::spawn(move || {
-        capture_with_cancel(&spec, 1024, Duration::from_secs(10), &worker_cancel)
+        capture_with_cancel(
+            &here(),
+            &spec,
+            1024,
+            Duration::from_secs(10),
+            &worker_cancel,
+        )
     });
     let process = Process::from_file(&pid_file);
     let pinned = PathBuf::from(fs::read_to_string(&tool_path).unwrap());
@@ -676,7 +695,9 @@ fn cancelling_capture_reaps_its_process_and_pre_cancelled_work_never_starts() {
     assert!(!process.zombie());
     let marker = directory.path().join("unexpected");
     let spec = shell(&format!("touch {}", marker.display()), directory.path());
-    assert!(capture_with_cancel(&spec, 1024, Duration::from_secs(1), &cancellation).is_err());
+    assert!(
+        capture_with_cancel(&here(), &spec, 1024, Duration::from_secs(1), &cancellation).is_err()
+    );
     assert!(!marker.exists());
 }
 
@@ -720,7 +741,7 @@ fn stopping_a_tool_removes_its_folder_before_any_other_thread_runs() {
         ("released", task::Process::release_tools),
     ] {
         let (spec, path_file) = start(name);
-        let (process, _input, _output) = task::Process::start(&spec).unwrap();
+        let (process, _input, _output) = task::Process::start(&here(), &spec).unwrap();
         let tools = folder(&path_file);
         stop(&process);
         assert!(!tools.exists(), "{name}");
@@ -746,7 +767,7 @@ fn merged_output_keeps_the_order_lines_were_written_in() {
     assert_eq!(texts(&lines, Stream::Stdout), expected);
     assert!(texts(&lines, Stream::Stderr).is_empty());
 
-    let captured = capture(&spec, 1024, Duration::from_secs(20)).unwrap();
+    let captured = capture(&here(), &spec, 1024, Duration::from_secs(20)).unwrap();
     assert_eq!(captured.stdout, format!("{}\n", expected.join("\n")));
     assert_eq!(captured.stderr, "");
 }

@@ -99,8 +99,8 @@ the user sees the error; the next request starts it again. At most one
 request runs and four wait; more are refused. stderr is discarded.
 
 Limits today: plugins run with the user's privileges, cannot add views, and
-cannot cancel requests. Child processes a plugin starts are not stopped with
-it. `plugins/external-sample` is a complete plugin that shares no code with
+cannot cancel requests. Processes that a plugin starts end with it, unless they
+leave its process group. `plugins/external-sample` is a complete plugin that shares no code with
 RetroWork.
 
 ## Build and test the examples
