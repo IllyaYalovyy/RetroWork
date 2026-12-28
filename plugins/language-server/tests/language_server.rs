@@ -322,6 +322,21 @@ fn processes(log: &[Value]) -> Vec<Vec<Value>> {
 /// An orderly stop: `exit` follows the answer to `shutdown`.
 const STOP: [&str; 3] = ["shutdown", "answered shutdown", "exit"];
 
+/// Runs inbox completions until the client has the answer to the last request of `method`.
+fn settle_answer(platform: &mut Platform, project: &Project, method: &str) {
+    let log = ViewId::literal(retrowork_language_server::VIEW_LOG);
+    settle(platform, "the server answers", |platform| {
+        let requests = project.received_of(method);
+        let Some((request, ViewContent::Text(log))) =
+            requests.last().zip(platform.view_content(&log))
+        else {
+            return false;
+        };
+        let received = format!("trace: Received response ({})", request["id"]);
+        log.lines.iter().any(|line| line.text == received)
+    });
+}
+
 /// Runs inbox completions until `condition` holds.
 fn settle(platform: &mut Platform, what: &str, condition: impl Fn(&Platform) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -6720,10 +6735,8 @@ fn symbols_of_a_project_are_found_without_an_open_file() {
     symbol_event(&mut platform, ViewEvent::FilterChanged("gr".into()));
     // Enter waits for the first result.
     symbol_event(&mut platform, ViewEvent::InputSubmitted("gr".into()));
-    settle_log(&mut platform, &project, "the server is asked", |log| {
-        log.iter()
-            .any(|message| message["method"] == "workspace/symbol")
-    });
+    settle_answer(&mut platform, &project, "workspace/symbol");
+    // A server can answer before it tells that it reads.
     settle(&mut platform, "the answer says nothing yet", |platform| {
         symbol_list(platform).empty_hint == "fake is still reading the project"
     });
@@ -6989,17 +7002,8 @@ fn interactive_timeout_cancels_and_restart_accepts_only_the_new_process_answer()
     let cancelled = project.received_of("$/cancelRequest");
     assert_eq!(cancelled[0]["params"]["id"], definitions[0]["id"]);
     assert_eq!(cancelled[1]["params"]["id"], definitions[1]["id"]);
-    let late_response = format!("trace: Received response ({})", definitions[1]["id"]);
-    settle(
-        &mut platform,
-        "the expired request's reply reaches the client",
-        |platform| {
-            matches!(
-                platform.view_content(&ViewId::literal(retrowork_language_server::VIEW_LOG)),
-                Some(ViewContent::Text(log)) if log.lines.iter().any(|line| line.text == late_response)
-            )
-        },
-    );
+    // The expired request's reply reaches the client.
+    settle_answer(&mut platform, &project, "textDocument/definition");
     assert_eq!(platform.shell().active_document().unwrap().id, id);
     assert_eq!(platform.shell().documents().len(), 1);
     assert!(matches!(state(&platform), Some(ServerState::Failed(_))));
