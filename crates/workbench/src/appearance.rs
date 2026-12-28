@@ -11,9 +11,8 @@ pub(crate) use desktop::send_accents;
 use std::{
     cell::{Cell, LazyCell, RefCell},
     collections::HashSet,
-    fs,
     ops::RangeInclusive,
-    path::{Path, PathBuf},
+    path::PathBuf,
     rc::Rc,
     sync::Arc,
 };
@@ -27,8 +26,7 @@ use gpui::{
 };
 use retrowork_platform::{
     ActivationContext, ActivationError, Choice, CommandDefinition, CommandError, CommandId, MenuId,
-    Platform, Setting, SettingDefinition, Settings, Tone, core::MENU_VIEW,
-    settings::read_config_text,
+    Platform, Setting, SettingDefinition, Settings, Tone, config_files::Text, core::MENU_VIEW,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -49,9 +47,6 @@ const COMMAND_ZOOM: &str = "workbench.zoom";
 
 /// The folder with the theme files of the user.
 const FOLDER: &str = "themes";
-/// The most theme files that are read, and the largest one.
-const MAX_FILES: usize = 64;
-const MAX_BYTES: u64 = 256 * 1024;
 
 const HIGH_CONTRAST: &str = include_str!("../themes/high-contrast.json");
 const DESKTOPS: &str = include_str!("../themes/desktops.json");
@@ -273,8 +268,8 @@ impl NamedTheme {
     }
 }
 
-/// The name of a theme file and its text, or why it cannot be read.
-type ThemeFile = (String, Result<String, String>);
+/// A theme file and its text.
+type ThemeFile = (PathBuf, Text);
 
 /// The themes that are chosen by name.
 struct Themes {
@@ -306,11 +301,14 @@ impl Themes {
     /// Reads the files again when one of them changed. New problems with them are
     /// told in Output.
     fn refresh(&self, platform: &Platform) {
-        let revision = platform.settings().file_watch_revision();
+        let settings = platform.settings();
+        let user_files = settings.user_files();
+        let revision = user_files.revision();
         if self.revision.replace(Some(revision)) == Some(revision) {
             return;
         }
-        let files = self.folder.as_deref().map_or_else(Vec::new, theme_files);
+        let folder = self.folder.as_deref();
+        let files = folder.map_or_else(Vec::new, |folder| user_files.in_folder(folder));
         if *self.files.borrow() == files {
             return;
         }
@@ -360,25 +358,6 @@ impl Themes {
     }
 }
 
-/// The theme files in `folder`, by name.
-fn theme_files(folder: &Path) -> Vec<ThemeFile> {
-    let entries = fs::read_dir(folder).into_iter().flatten().flatten();
-    let mut files: Vec<_> = (entries.map(|entry| entry.path()))
-        .filter(|file| {
-            file.extension()
-                .is_some_and(|extension| extension == "json")
-        })
-        .collect();
-    files.sort();
-    files.truncate(MAX_FILES);
-    (files.into_iter())
-        .filter_map(|file| {
-            let text = read_config_text(&file, MAX_BYTES).transpose()?;
-            Some((file.display().to_string(), text))
-        })
-        .collect()
-}
-
 /// The themes with a high contrast and those of `files`, and why the others in the
 /// files cannot be used.
 fn read_themes(files: &[ThemeFile]) -> (Vec<NamedTheme>, Vec<String>) {
@@ -388,10 +367,11 @@ fn read_themes(files: &[ThemeFile]) -> (Vec<NamedTheme>, Vec<String>) {
         .map(|theme| theme.id())
         .to_vec();
     let own = (
-        "high-contrast.json".to_owned(),
+        PathBuf::from("high-contrast.json"),
         Ok(HIGH_CONTRAST.to_owned()),
     );
     for (file, text) in [&own].into_iter().chain(files) {
+        let file = file.display();
         let read = (text.as_deref().map_err(Clone::clone))
             .and_then(|text| theme_set(text).map_err(|error| error.to_string()));
         let set = match read {
@@ -459,7 +439,7 @@ fn zoomed(scale: u32, id: &str) -> Option<u32> {
 /// which change them.
 pub(crate) fn contribute(cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
     let settings = cx.require_service::<Settings>()?;
-    let themes = Rc::new(Themes::new(settings.watch_user_folder(FOLDER)));
+    let themes = Rc::new(Themes::new(settings.watch_user_folder(FOLDER, "json")));
     let theme = contribute_themes(&themes, &settings, cx)?;
     let scale = contribute_zoom(settings, cx)?;
     cx.provide(Rc::new(Appearance {
@@ -581,7 +561,7 @@ mod tests {
             ),
             ("broken.json", "{"),
         ];
-        let files = files.map(|(name, text)| (name.to_owned(), Ok(text.to_owned())));
+        let files = files.map(|(name, text)| (name.into(), Ok(text.to_owned())));
         let (themes, problems) = read_themes(&files);
         let remarks: Vec<_> = (themes.iter())
             .map(|theme| (theme.config.name.as_str(), theme.remark()))

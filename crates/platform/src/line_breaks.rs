@@ -3,13 +3,14 @@
 use std::borrow::Cow;
 
 use ropey::{LineType, Rope};
+use serde::{Deserialize, Serialize};
 
 /// The menu with the commands that change the line breaks of a text. The status bar
 /// opens it, too.
 pub const MENU_LINE_BREAKS: &str = "line-breaks";
 
 /// What ends a line.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LineBreak {
     /// `\n`, also called LF.
     #[default]

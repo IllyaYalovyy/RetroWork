@@ -13,6 +13,7 @@ another.
 | Process-plugin tests | `crates/platform/tests/process_plugin.rs` | real child processes | Deadlines, overload, floods, crashes, shutdown cleanup against misbehaving shell-script plugins. |
 | File system tests | `crates/host/tests/files.rs` | function calls, real files and `Memory` | Both file systems behave the same: links, permissions, exclusive creation, atomic replacement, locks, watches, and random sequences of operations. |
 | Work tests | `crates/host/tests/work.rs` | function calls; a helper at the other end of a socket pair | Works behave the same in this program and at a helper: answers, events, requests, back pressure, cancellation, panics, a broken connection, shutdown. |
+| Tests of edits across files | `crates/platform/tests/workspace_edit.rs` | platform API, files in memory | An edit is interrupted before each of its changes, while the disk keeps everything, only what was synced, only new names or only new contents; the next start finds all of it or nothing. The disk refuses each change in turn, for the edit and for its undo. Changes by other programs before, during and after an edit stay. Unsaved texts of open documents come back once. |
 | Task-runner tests | `crates/host/tests/task.rs` | real child processes | Streaming, line limits, backpressure, process-group cancellation, `SIGKILL` escalation also after the leader exited, leftover descendants killed at task end, drop after the leader exited, capture size limits, one deadline when a child or a detached process holds the pipes, and merged standard output and error keeping their write order. |
 | Projects contract tests | `plugins/projects/tests/projects.rs` | platform API, shell-script provider | Opening, failures, scope, task states, bounded output, diagnostics to source lines, cancellation; build and run configurations: selectors, local state across restart, every dialog edit, comments kept in the shared file, refused deletions, hand-edited errors keeping the last valid set, a failed second write leaving both files and what is in effect unchanged. |
 | Cargo tests | `plugins/cargo/tests/cargo.rs` | platform API, real `cargo` | Discovery, build, run, test and diagnostics on copies of `fixtures/projects`, offline; build and run configurations reaching the commands (profile, features, target triple, Cargo arguments, pinned build configuration, arguments, working directory, machine-local environment), manifests left unchanged, hand-edited configurations refused with their name and reason, Cargo arguments that override settings refused, a test started in its run configuration's working directory, Test Results with the output of the selected test and the places of failures, reruns that keep the package and run only the failure's target, reruns that replace the run's filters, a same-named test rerun in its own target and an ambiguous selection refused, and a stopped test run. |
@@ -120,12 +121,15 @@ the menu and discard controls while the fixture changes on disk, cancel and
 confirm Reload from Disk, and check that Undo cannot restore the discarded
 buffer.
 
-External-change tests cover the watch registry (modification, deletion, atomic
-replacement, unrelated files, directory sharing and release on drop), the
-session rules (clean refresh, retained edits with a visible conflict, deletion,
-own-save echo and stale observations) and the Projects plugin through real
-files. A headless test shows the conflict state in the editor while the buffer
-keeps its text.
+External-change tests cover the watched files (modification, deletion, atomic
+replacement, unrelated files, a shared folder and its end), the session rules (clean
+refresh, retained edits with a visible conflict, deletion, own-save echo and stale
+looks) and the editor through real files. A headless test shows the conflict state in
+the editor while the buffer keeps its text.
+
+Tests hold a work at the point that matters instead of waiting for a moment to come:
+`Guarded::pause` stops the first use of a file that a condition describes, and
+`Paused::has_come` tells the test that it is there.
 
 Rust highlighting tests check that the editor module names the language of
 `.rs` files and drops it after Save As to a `.txt` name, that the bundled
@@ -167,10 +171,11 @@ source with newer edits rejects. Headless tests operate
 the dialog's Restore and Discard buttons and Escape, and check that shortcuts
 behind the modal do nothing.
 
-Refused-draft tests use files whose path became a symlink to another file with
-the same text, including a target whose name is not valid UTF-8. Projects tests check that the other file stays clean and unsaved,
-that an occupied destination keeps the draft through a restart, and that a
-fresh destination receives the exact draft and retires it.
+Tests of texts that cannot be restored use files whose path became a symlink to another
+file with the same text, including a target whose name is not valid UTF-8. They check
+that the other file stays clean and unsaved, that a path that is taken keeps the text
+through a restart, and that a new file receives exactly that text, which then goes.
+Headless tests do the same with the dialog.
 
 The File Finder plugin has unit tests for traversal, ignore rules, bounds and the
 worker, and integration tests through the platform with real projects and real

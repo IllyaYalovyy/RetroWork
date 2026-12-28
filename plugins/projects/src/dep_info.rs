@@ -62,7 +62,10 @@ impl DependencyFiles {
             };
             // Rustc and Cargo put the full dependency list on the first rule.
             for name in paths(rule.trim_end_matches(['\r', '\n'])) {
-                let path = retrowork_platform::document_file::identity(&directory.join(name));
+                let path = retrowork_platform::document_file::identity(
+                    retrowork_platform::here().files(),
+                    &directory.join(name),
+                );
                 if inputs.len() == MAX_INPUTS && !inputs.contains(&path) {
                     complete = false;
                     break 'artifacts;

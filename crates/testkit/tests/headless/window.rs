@@ -29,6 +29,8 @@ impl Headless {
         platform: Platform,
         (width, height): (u16, u16),
     ) -> Self {
+        // Files are read on other threads, whose answers wake the window.
+        cx.background_executor.allow_parking();
         let opening = cx.update(|cx| {
             retrowork_workbench::init(cx);
             open_workbench(
@@ -55,6 +57,26 @@ impl Headless {
             files: None,
             modifiers: Modifiers::default(),
         }
+    }
+
+    /// Quits. Everything is written and the window is gone when this returns, so the
+    /// application can be started again with the same state.
+    pub(crate) fn quit(self) {
+        let Self {
+            mut cx,
+            window,
+            workbench,
+            ..
+        } = self;
+        let shutdown = cx.read(|cx| workbench.read(cx).platform().begin_shutdown());
+        if let Some(shutdown) = shutdown {
+            shutdown.shutdown(Duration::from_secs(5)).unwrap();
+        }
+        drop(workbench);
+        cx.update_window(window, |_, window, _| window.remove_window())
+            .unwrap();
+        // The next update drops the platform, which holds the lock of its recovery file.
+        cx.update(|_| ());
     }
 
     pub(crate) fn frame(&mut self) {

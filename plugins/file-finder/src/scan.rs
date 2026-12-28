@@ -305,21 +305,23 @@ fn scan_file(
         // The editor's document keys require UTF-8 path names.
         return FileResult::Unreadable;
     }
+    let here = retrowork_platform::here();
     let (text, source): (Arc<str>, _) = if let Some(open) = open {
         if open.text.len() > MAX_SOURCE_BYTES as usize {
             return FileResult::Oversized;
         }
         let source = replacement.map(|_| {
-            let version = SearchFileVersion::capture(path).map_err(|error| error.to_string());
+            let version =
+                SearchFileVersion::capture(here.files(), path).map_err(|error| error.to_string());
             ReplacementSource::Open(Arc::new(version))
         });
         (open.text.to_string().into(), source)
     } else {
         let opened = if replacement.is_some() {
-            ScannedFile::read(path, MAX_SOURCE_BYTES)
+            ScannedFile::read(here.files(), path, MAX_SOURCE_BYTES)
                 .map(|file| (file.text(), Some(ReplacementSource::Closed(Arc::new(file)))))
         } else {
-            DocumentFile::open(path, MAX_SOURCE_BYTES).and_then(|file| {
+            DocumentFile::open(here.files(), path, MAX_SOURCE_BYTES).and_then(|file| {
                 if file.path() == path {
                     Ok((file.text(), None))
                 } else {

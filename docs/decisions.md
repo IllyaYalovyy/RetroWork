@@ -1493,13 +1493,12 @@ editor has no tab stops. The workbench therefore follows the blanks with the exa
 edits that the editor reports, and frames them with the editor's range decorations,
 which by themselves would not grow with text typed at their end.
 
-Workspace edit recovery uses the existing owner-only, atomic JSON state
-store and session locks. The journal reuses SHA-256 and the staged
-`DocumentFile` writes to identify the transaction's published files and
-preserve originals when a path changes externally. Drafts pass through the
-existing unsaved-document recovery writer. The native scenario uses the
-existing scripted language server and XTEST harness to interrupt the real
-workbench between writes. No new library is required.
+An edit across files keeps a journal of its own, a folder with plain JSON files. A
+database such as SQLite would bring its own files and locks for what is one list of
+texts and one mark. The journal reuses the staged writes and SHA-256 digests of
+`DocumentFile`, and the unsaved texts pass through the recovery file of the session. A
+file system in memory interrupts the edit before each of its changes, which no test with
+real processes can do. No new library is required.
 
 ## Rust formatting
 
@@ -2034,6 +2033,19 @@ window by accident.
 permissions, extended attributes, the identity of a file and locks. The `vfs` crate
 has none of them and takes only names in UTF-8. `sys_traits` describes the calls of
 the system but has neither watches nor a file system in memory with all of these.
+
+**Why a tab opens before its file is known.** Finding out whether a path leads to a file
+that is open already needs the disk. A window that waited for that would stand still for
+as long as a network drive needs. So the tab comes first, and gives way if the file
+turns out to be open.
+
+**Why settings count before they are written.** The window has the texts of its
+configuration files at hand, so a click on a switch shows its effect at once. Writing
+comes after that, and is taken back with a message if it fails.
+
+**New files get the usual rights.** They were readable by their user only, like the
+temporary files that they came from. A new source file that a colleague, a web server or
+a container cannot read is no safer, only broken.
 
 **Libraries.** `yamux` carries many streams over one connection, each with its own
 limit on what is under way, and needs no runtime. `rmp-serde` writes the messages: it

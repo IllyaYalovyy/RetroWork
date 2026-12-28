@@ -204,7 +204,7 @@ impl Walk<'_> {
     /// The file of a module without braces, and the folder of its modules.
     fn find(&self, module: &Declaration, folder: &Folder) -> Option<(PathBuf, Folder)> {
         let exists = |path: &Path| {
-            let file = identity(path);
+            let file = identity(retrowork_platform::here().files(), path);
             (self.open.contains_key(&file) || file.is_file()).then_some(file)
         };
         for (condition, path) in &module.paths {

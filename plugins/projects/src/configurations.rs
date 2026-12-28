@@ -590,7 +590,8 @@ fn replace_file(
     let mut file = tempfile::NamedTempFile::new_in(parent).map_err(fail)?;
     file.write_all(bytes).map_err(fail)?;
     file.as_file().sync_all().map_err(fail)?;
-    retrowork_platform::document_file::try_file_publication(path, || {
+    let here = retrowork_platform::here();
+    retrowork_platform::document_file::try_file_publication(here.files(), path, || {
         before_replace()?;
         file.persist(path).map_err(|error| fail(error.error))?;
         Ok(())
@@ -835,7 +836,8 @@ mod tests {
         );
         let editor_text = format!("# Editor save\n{text}");
         fs::write(&path, text).unwrap();
-        let mut editor = DocumentFile::open(&path, 64 * 1024).unwrap();
+        let here = retrowork_platform::here();
+        let editor = DocumentFile::open(here.files(), &path, 64 * 1024).unwrap();
         let timeout = Duration::from_secs(5);
         let (checked, wait_for_check) = mpsc::channel();
         let (release, wait_for_release) = mpsc::channel();
@@ -851,7 +853,7 @@ mod tests {
                 })
             });
             wait_for_check.recv_timeout(timeout).unwrap();
-            let competing = editor.save(editor_text.into());
+            let competing = editor.into_baseline().save(here.files(), &editor_text);
             release.send(()).unwrap();
             writer.join().unwrap().unwrap();
             assert!(
@@ -860,9 +862,9 @@ mod tests {
             );
         });
         assert_eq!(fs::read_to_string(&path).unwrap(), arguments);
-        let mut editor = DocumentFile::open(&path, 64 * 1024).unwrap();
+        let editor = DocumentFile::open(here.files(), &path, 64 * 1024).unwrap();
         let merged = format!("# Editor save\n{arguments}");
-        editor.save(merged.clone().into()).unwrap();
+        (editor.into_baseline().save(here.files(), &merged)).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), merged);
     }
 

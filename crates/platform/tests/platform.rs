@@ -1,13 +1,13 @@
 //! Contract tests of the platform through its public API only, the way a
 //! module author and a front end use it.
 
-use std::{cell::RefCell, fs, rc::Rc, time::Duration};
+use std::{cell::RefCell, fs, path::Path, rc::Rc, time::Duration};
 
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, CommandDefinition, CommandError, CommandId,
     Dependency, DocumentFactory, DocumentKind, Extension, MenuContext, MenuId, Module, ModuleId,
-    ModuleManifest, ModuleState, NamePart, NameRequest, OpenedDocument, PathRequest, Platform,
-    RejectReason, SessionState, Shell, SplitAxis, StateStore, TextModel, ViewContent, ViewEvent,
+    ModuleManifest, ModuleState, NamePart, NameRequest, OpenRequest, OpenedDocument, PathRequest,
+    Platform, RejectReason, SessionState, Shell, SplitAxis, TextModel, ViewContent, ViewEvent,
     ViewId, ViewLocation, ViewProvider, ViewTarget,
     core::{
         COMMAND_CLEAR_OUTPUT, COMMAND_CLOSE_DOCUMENT, COMMAND_CLOSE_GROUP, COMMAND_EXIT,
@@ -696,36 +696,20 @@ struct NoteFactory;
 impl DocumentFactory for NoteFactory {
     fn open(
         &self,
-        resource: &str,
+        request: &OpenRequest<'_>,
         _: &mut CommandContext<'_>,
     ) -> Result<OpenedDocument, CommandError> {
-        if resource == "missing" {
+        if request.resource == "missing" {
             return Err(CommandError::failed("file is gone"));
         }
         Ok(OpenedDocument {
-            title: resource.to_uppercase(),
+            title: request.resource.to_uppercase(),
             provider: Rc::new(Note(RefCell::default())),
         })
     }
-    /// Marks the title, so tests can tell which way a document was opened.
-    fn open_restored(
-        &self,
-        resource: &str,
-        cx: &mut CommandContext<'_>,
-    ) -> Result<OpenedDocument, CommandError> {
-        let mut opened = self.open(resource, cx)?;
-        opened.title.push_str(" (restored)");
-        Ok(opened)
-    }
-    fn check_restore(&self, resource: &str) -> Result<(), String> {
-        match resource.strip_prefix("gone-") {
-            Some(_) => Err(format!("{resource} no longer exists")),
-            None => Ok(()),
-        }
-    }
 }
 
-fn notes_platform(store: Option<StateStore>) -> Platform {
+fn notes_platform(state: Option<&Path>) -> Platform {
     let mut builder = Platform::builder().module(module("notes", &[], |cx| {
         cx.document_factory(DocumentKind::literal("notes.note"), Rc::new(NoteFactory))?;
         cx.view(
@@ -742,8 +726,8 @@ fn notes_platform(store: Option<StateStore>) -> Platform {
             Ok(())
         })
     }));
-    if let Some(store) = store {
-        builder = builder.state_store(store);
+    if let Some(state) = state {
+        builder = builder.state_file(state);
     }
     builder.build()
 }
@@ -847,7 +831,7 @@ fn session_is_restored_after_a_restart() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("state/state.json");
     {
-        let mut platform = notes_platform(Some(StateStore::new(&path)));
+        let mut platform = notes_platform(Some(&path));
         assert!(!path.exists(), "nothing is written before anything changes");
         for resource in ["a", "b", "c"] {
             open(&mut platform, resource).unwrap();
@@ -865,7 +849,7 @@ fn session_is_restored_after_a_restart() {
 
     // "Restart": a new platform over the same file. Nothing but the file
     // carries over.
-    let mut platform = notes_platform(Some(StateStore::new(&path)));
+    let mut platform = notes_platform(Some(&path));
     assert_eq!(
         open_documents(&platform),
         [
@@ -875,14 +859,6 @@ fn session_is_restored_after_a_restart() {
         ]
     );
     assert_eq!(platform.shell().active_document().unwrap().resource, "b");
-    let titles: Vec<_> = (platform.shell().documents().iter())
-        .map(|document| document.title.as_str())
-        .collect();
-    assert_eq!(
-        titles,
-        ["A (restored)", "B (restored)", "C (restored)"],
-        "restoring opens through `open_restored`"
-    );
     open(&mut platform, "d").unwrap();
     assert_eq!(platform.shell().active_document().unwrap().title, "D");
     platform.close_document(platform.shell().active_document().unwrap().id);
@@ -909,7 +885,7 @@ fn session_is_restored_after_a_restart() {
     saved["active_views"]["bottom"] = json!("view.of.removed.module");
     fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
     drop(platform);
-    let platform = notes_platform(Some(StateStore::new(&path)));
+    let platform = notes_platform(Some(&path));
     assert_eq!(
         open_documents(&platform),
         [("b".to_owned(), "remember me".to_owned())]
@@ -989,10 +965,10 @@ impl DocumentFactory for Pages {
     }
     fn open(
         &self,
-        resource: &str,
+        request: &OpenRequest<'_>,
         _: &mut CommandContext<'_>,
     ) -> Result<OpenedDocument, CommandError> {
-        let path = std::path::Path::new(resource);
+        let path = std::path::Path::new(request.resource);
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
         Ok(OpenedDocument {
             provider: if path.is_dir() {
@@ -1090,6 +1066,54 @@ fn a_document_shows_files_as_parts_of_itself() {
         assert_eq!(active(&platform), [name, name]);
     }
     assert!(platform.command_disabled_reason(&reopen, None).is_some());
+}
+
+#[test]
+fn a_document_takes_the_path_of_its_file_or_gives_way_to_the_one_that_has_it() {
+    let kind = || DocumentKind::literal("pages.page");
+    let mut platform = Platform::builder()
+        .module(module("pages", &[], move |cx| {
+            cx.document_factory(kind(), Rc::new(Pages))
+        }))
+        .build();
+    let open = |platform: &mut Platform, path: &str| {
+        platform.shell_mut().open_document(kind(), path);
+        platform.flush_requests().unwrap();
+        platform.shell().active_document().unwrap().id
+    };
+    let file = std::path::Path::new("/files/a.rs");
+    let found = |platform: &mut Platform, id, link: &str| {
+        (platform.shell_mut()).file_found(id, file, Some(link.as_ref()))
+    };
+    let first = open(&mut platform, "/links/one.rs");
+    assert_eq!(found(&mut platform, first, "/links/one.rs"), None);
+    let document = platform.shell().document(first).unwrap();
+    assert_eq!(document.resource, "/files/a.rs");
+    assert_eq!(document.title, "a.rs");
+    assert_eq!(document.backing_file(), Some(file));
+
+    // One in the background goes, and the user stays where they are.
+    let second = open(&mut platform, "/links/two.rs");
+    let other = open(&mut platform, "/files/b.rs");
+    assert_eq!(found(&mut platform, second, "/links/two.rs"), Some(first));
+    assert!(platform.shell().document(second).is_none());
+    assert_eq!(platform.shell().active_document().unwrap().id, other);
+
+    // One in front brings the other there.
+    let third = open(&mut platform, "/links/three.rs");
+    assert_eq!(found(&mut platform, third, "/links/three.rs"), Some(first));
+    assert_eq!(platform.shell().active_document().unwrap().id, first);
+    assert_eq!(platform.shell().documents().len(), 2);
+    let document = platform.shell().document(first).unwrap();
+    assert_eq!(
+        document.opened_paths().collect::<Vec<_>>(),
+        ["/links/one.rs", "/links/three.rs", "/links/two.rs"].map(std::path::Path::new)
+    );
+
+    // The user never had these tabs, so they cannot open them again.
+    let reopen = command(COMMAND_REOPEN);
+    assert!(platform.command_disabled_reason(&reopen, None).is_some());
+    assert_eq!(found(&mut platform, third, "/links/three.rs"), None);
 }
 
 /// The trace after `mark` without the commands that ran.
@@ -1220,7 +1244,7 @@ fn pinned_tabs_stay_open_and_come_back_first() {
     let path = directory.path().join("state.json");
     let run = |platform: &mut Platform, name: &'static str| platform.execute(&command(name), None);
     {
-        let mut platform = notes_platform(Some(StateStore::new(&path)));
+        let mut platform = notes_platform(Some(&path));
         for resource in ["a", "b", "c", "d"] {
             open(&mut platform, resource).unwrap();
         }
@@ -1232,7 +1256,7 @@ fn pinned_tabs_stay_open_and_come_back_first() {
         run(&mut platform, COMMAND_MOVE_LEFT).unwrap();
         assert_eq!(groups(&platform), [">d a c* b"]);
     }
-    let mut platform = notes_platform(Some(StateStore::new(&path)));
+    let mut platform = notes_platform(Some(&path));
     assert_eq!(groups(&platform), [">d a c* b"]);
     run(&mut platform, COMMAND_CLOSE_ALL).unwrap();
     assert_eq!(groups(&platform), [">d*"]);
@@ -1245,7 +1269,7 @@ fn a_split_is_restored_after_a_restart() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("state.json");
     {
-        let mut platform = notes_platform(Some(StateStore::new(&path)));
+        let mut platform = notes_platform(Some(&path));
         for resource in ["a", "b", "c"] {
             open(&mut platform, resource).unwrap();
         }
@@ -1257,7 +1281,7 @@ fn a_split_is_restored_after_a_restart() {
         platform.set_split_share(0.3);
         assert_eq!(groups(&platform), [">a b* c", "c*"]);
     }
-    let mut platform = notes_platform(Some(StateStore::new(&path)));
+    let mut platform = notes_platform(Some(&path));
     assert_eq!(groups(&platform), [">a b* c", "c*"]);
     assert_eq!(
         platform.shell().editor_groups().split(),
@@ -1278,7 +1302,7 @@ fn a_split_is_restored_after_a_restart() {
     saved["documents"][2]["resource"] = json!("missing");
     fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
     drop(platform);
-    let platform = notes_platform(Some(StateStore::new(&path)));
+    let platform = notes_platform(Some(&path));
     assert_eq!(groups(&platform), [">a b*"]);
 }
 
@@ -1319,7 +1343,7 @@ fn names_platform(path: &std::path::Path, names: &Rc<Names>, empty: bool) -> Pla
         .module(module("names", &["notes"], move |cx| {
             cx.session_state(names.clone())
         }))
-        .state_store(StateStore::new(path));
+        .state_file(path);
     if empty {
         builder = builder.start_empty();
     }
@@ -1348,7 +1372,7 @@ fn module_sessions_come_back_and_unreadable_documents_are_named() {
     assert_eq!(saved(&path)["modules"]["names"], json!(["c", "late"]));
 
     let mut file = saved(&path);
-    file["documents"][0]["resource"] = json!("gone-a");
+    file["documents"][0]["resource"] = json!("missing");
     file["modules"]["unloaded.module"] = json!({ "kept": true });
     fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
     let names = Rc::new(Names::default());
@@ -1365,7 +1389,7 @@ fn module_sessions_come_back_and_unreadable_documents_are_named() {
         );
         assert_eq!(
             output(&platform),
-            ["Could not reopen notes.note `gone-a`: gone-a no longer exists"]
+            ["Could not reopen notes.note `missing`: file is gone"]
         );
         assert_eq!(
             platform.shell().status(),
@@ -1377,7 +1401,7 @@ fn module_sessions_come_back_and_unreadable_documents_are_named() {
                 .trace()
                 .since(0)
                 .iter()
-                .any(|event| event.kind == "state.document_skipped" && event.detail == "gone-a")
+                .any(|event| event.kind == "state.document_skipped" && event.detail == "missing")
         );
         platform.flush_requests().unwrap();
         platform
@@ -1421,7 +1445,7 @@ fn unreadable_or_newer_state_is_never_destroyed() {
     let path = directory.path().join("state.json");
 
     fs::write(&path, b"{ not json").unwrap();
-    let mut platform = notes_platform(Some(StateStore::new(&path)));
+    let mut platform = notes_platform(Some(&path));
     assert!(platform.shell().documents().is_empty());
     let message = &output(&platform)[0];
     assert!(message.contains("could not be read"), "{message}");
@@ -1440,7 +1464,7 @@ fn unreadable_or_newer_state_is_never_destroyed() {
 
     let newer = br#"{"schema": 99, "documents": "from the future"}"#;
     fs::write(&path, newer).unwrap();
-    let mut platform = notes_platform(Some(StateStore::new(&path)));
+    let mut platform = notes_platform(Some(&path));
     assert!(output(&platform)[0].contains("newer version (schema 99)"));
     open(&mut platform, "a").unwrap();
     platform.close_document(platform.shell().documents()[0].id);
@@ -1659,7 +1683,7 @@ fn unchanged_state_is_retried_after_storage_recovers() {
     let parent = directory.path().join("blocked");
     fs::write(&parent, "not a directory").unwrap();
     let path = parent.join("state.json");
-    let mut platform = notes_platform(Some(StateStore::new(&path)));
+    let mut platform = notes_platform(Some(&path));
     open(&mut platform, "a").unwrap();
     assert!(
         platform
@@ -1931,11 +1955,11 @@ impl DocumentFactory for CaseInsensitiveFactory {
     }
     fn open(
         &self,
-        resource: &str,
+        request: &OpenRequest<'_>,
         _: &mut CommandContext<'_>,
     ) -> Result<OpenedDocument, CommandError> {
         Ok(OpenedDocument {
-            title: resource.to_owned(),
+            title: request.resource.to_owned(),
             provider: Rc::new(Note(RefCell::default())),
         })
     }

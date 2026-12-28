@@ -4,8 +4,6 @@ use super::*;
 
 #[gpui::test]
 fn session_is_restored_into_the_window_after_a_restart(cx: &mut TestAppContext) {
-    // This test includes real filesystem I/O and its worker-thread wakeups.
-    cx.background_executor.allow_parking();
     let packages = sample_packages();
     let state = tempfile::tempdir().unwrap();
     {
@@ -22,19 +20,7 @@ fn session_is_restored_into_the_window_after_a_restart(cx: &mut TestAppContext) 
             .unwrap();
         scenarios::arrange_docks(&mut ui).unwrap();
         scenarios::arrange_groups(&mut ui).unwrap();
-        let persistence = first.cx.read(|cx| {
-            first
-                .workbench
-                .read(cx)
-                .platform()
-                .begin_shutdown()
-                .unwrap()
-        });
-        persistence.shutdown(Duration::from_secs(2)).unwrap();
-        first
-            .cx
-            .update_window(first.window, |_, window, _| window.remove_window())
-            .unwrap();
+        first.quit();
     }
 
     // A second application instance over the same state directory.
@@ -107,7 +93,6 @@ impl Module for HeldCleanup {
 fn normal_exit_waits_for_module_cleanup_with_or_without_persistence(cx: &mut TestAppContext) {
     use std::{cell::RefCell, sync::mpsc, thread};
 
-    cx.background_executor.allow_parking();
     for persist in [true, false] {
         let folder = tempfile::tempdir().unwrap();
         let state = folder.path().join("state.json");
@@ -122,7 +107,7 @@ fn normal_exit_waits_for_module_cleanup_with_or_without_persistence(cx: &mut Tes
         let cleanup = HeldCleanup(Rc::new(RefCell::new(Some(worker.into()))));
         let mut builder = Platform::builder().module(cleanup.clone());
         if persist {
-            builder = builder.state_store(StateStore::new(&state));
+            builder = builder.state_file(&state);
         }
         let mut window = Headless::launch(cx, builder.build());
         let persistence = window
@@ -140,7 +125,8 @@ fn normal_exit_waits_for_module_cleanup_with_or_without_persistence(cx: &mut Tes
         );
         if let Some(writer) = persistence {
             writer.flush(Duration::from_secs(2)).unwrap();
-            let LoadOutcome::Loaded(state) = StateStore::new(&state).load().unwrap() else {
+            let mut store = StateStore::new(retrowork_platform::here().files(), &state);
+            let LoadOutcome::Loaded(state) = store.load().unwrap() else {
                 panic!("no session was saved");
             };
             assert_eq!(state.layout.unwrap()["left"]["visible"], false);
@@ -239,7 +225,6 @@ impl Interrupted {
 
 #[gpui::test]
 fn restore_button_reopens_the_file_with_its_unsaved_text(cx: &mut TestAppContext) {
-    cx.background_executor.allow_parking();
     let interrupted = Interrupted::new("recovered text");
     let mut driver = Headless::launch(cx, recovering_platform(&interrupted.state));
     let mut ui = Ui::new(&mut driver);
@@ -272,7 +257,6 @@ fn restore_button_reopens_the_file_with_its_unsaved_text(cx: &mut TestAppContext
 
 #[gpui::test]
 fn escape_restores_and_discard_deletes_only_the_recovered_text(cx: &mut TestAppContext) {
-    cx.background_executor.allow_parking();
     let interrupted = Interrupted::new("kept by escape");
     let mut driver = Headless::launch(cx, recovering_platform(&interrupted.state));
     scenarios::restore_recovered_source(
@@ -290,4 +274,69 @@ fn escape_restores_and_discard_deletes_only_the_recovered_text(cx: &mut TestAppC
     Ui::new(&mut driver).expect_absent("doc.source").unwrap();
     assert!(discarded.stored(&driver).is_empty());
     assert_eq!(fs::read_to_string(&discarded.path).unwrap(), "original");
+}
+
+#[gpui::test]
+fn recovered_text_without_its_file_is_saved_to_a_new_one(cx: &mut TestAppContext) {
+    const DRAFT: &str = "dialog.recovery.draft.0";
+    let interrupted = Interrupted::new("recovered text");
+    // The path leads to another file by now.
+    let [other, taken, copy] =
+        ["other.rs", "taken.rs", "copy.rs"].map(|name| interrupted.path.with_file_name(name));
+    fs::rename(&interrupted.path, &other).unwrap();
+    std::os::unix::fs::symlink(&other, &interrupted.path).unwrap();
+    fs::write(&taken, "taken").unwrap();
+    let mut driver = Headless::launch(cx, recovering_platform(&interrupted.state));
+    let mut ui = Ui::new(&mut driver);
+    ui.click(scenarios::RECOVERY_RESTORE).unwrap();
+    let what = format!("{}: ", interrupted.resource());
+    ui.expect_text_contains(DRAFT, &what).unwrap();
+
+    // It stays there until it is in a new file, whatever happens to the dialog.
+    let save = |driver: &mut Headless, path: Option<&Path>| {
+        Ui::new(driver)
+            .click("dialog.recovery.draft.save.0")
+            .unwrap();
+        driver.frame();
+        let chosen = path.map(Path::to_owned);
+        driver.cx.simulate_new_path_selection(|_| chosen);
+    };
+    save(&mut driver, None);
+    Ui::new(&mut driver).expect_present(DRAFT).unwrap();
+    save(&mut driver, Some(&taken));
+    let mut ui = Ui::new(&mut driver);
+    ui.expect_text_contains("status.message", "They are kept.")
+        .unwrap();
+    ui.expect_present(DRAFT).unwrap();
+    assert_eq!(fs::read_to_string(&taken).unwrap(), "taken");
+    assert_eq!(interrupted.stored(&driver), ["recovered text"]);
+
+    save(&mut driver, Some(&copy));
+    let mut ui = Ui::new(&mut driver);
+    ui.expect_absent(DRAFT).unwrap();
+    ui.press("escape").unwrap();
+    ui.expect_count("dialog.recovery.", 0).unwrap();
+    assert_eq!(fs::read_to_string(&copy).unwrap(), "recovered text");
+    assert_eq!(fs::read_to_string(&other).unwrap(), "original");
+    assert!(interrupted.stored(&driver).is_empty());
+}
+
+#[gpui::test]
+fn recovered_text_without_its_file_is_offered_again_by_the_next_start(cx: &mut TestAppContext) {
+    let interrupted = Interrupted::new("recovered text");
+    let other = interrupted.path.with_file_name("other.rs");
+    fs::rename(&interrupted.path, &other).unwrap();
+    std::os::unix::fs::symlink(&other, &interrupted.path).unwrap();
+    for _ in 0..2 {
+        let mut driver = Headless::launch(cx, recovering_platform(&interrupted.state));
+        let mut ui = Ui::new(&mut driver);
+        ui.click(scenarios::RECOVERY_RESTORE).unwrap();
+        ui.click("dialog.recovery.drafts.close").unwrap();
+        ui.expect_count("dialog.recovery.", 0).unwrap();
+        // It is offered once, not after every later turn.
+        ui.press("ctrl-b").unwrap();
+        ui.expect_count("dialog.recovery.", 0).unwrap();
+        assert_eq!(interrupted.stored(&driver), ["recovered text"]);
+        driver.quit();
+    }
 }

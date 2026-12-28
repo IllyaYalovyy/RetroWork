@@ -189,7 +189,9 @@ pub(crate) fn write(
     let written = if thread.entries.is_empty() {
         fs::remove_file(&path)
     } else {
-        StateStore::new(path.clone()).save(&thread).map(|_| ())
+        StateStore::new(retrowork_platform::here().files(), path.clone())
+            .save(&thread)
+            .map(|_| ())
     };
     written.map_err(|error| format!("Cannot save the comment in {}: {error}", path.display()))
 }

@@ -15,7 +15,10 @@ use std::{
 };
 
 use retrowork_editor::{DOCUMENT_SOURCE, EditorModule};
-use retrowork_host::work::Cancellation;
+use retrowork_host::{
+    files::{Access, Guarded, Paused},
+    work::Cancellation,
+};
 use retrowork_language_server::{
     Assist, COMMAND_CALL_HIERARCHY, COMMAND_CODE_ACTIONS, COMMAND_COMPLETE, COMMAND_DECLARATION,
     COMMAND_DEFINITION, COMMAND_DOCUMENTATION, COMMAND_IMPLEMENTATIONS, COMMAND_PIN_DOCUMENTATION,
@@ -30,8 +33,8 @@ use retrowork_platform::workspace_edit::PreviewDecision;
 use retrowork_platform::{
     ActivationContext, ActivationError, ChooserModel, CommandContext, CommandError, CommandId,
     Dependency, DesktopRequest, DocumentFactory, DocumentId, DocumentKind, FocusTarget, MenuId,
-    Module, ModuleManifest, NameKind, OpenedDocument, PathRequest, Platform, RowKind, Severity,
-    Shell, SourceChoiceEvent, StatusProgress, TableModel, TextPoint, TreeModel, TreeNode,
+    Module, ModuleManifest, NameKind, OpenRequest, OpenedDocument, PathRequest, Platform, RowKind,
+    Severity, Shell, SourceChoiceEvent, StatusProgress, TableModel, TextPoint, TreeModel, TreeNode,
     ViewContent, ViewEvent, ViewId, ViewLocation, ViewProvider, ViewTarget, counted,
     document_session::{
         Diagnostic, DiagnosticDetails, DocumentSession, Fix, FixPart, RelatedInformation,
@@ -43,6 +46,8 @@ use semver::Version;
 use serde_json::{Value, json};
 
 const FAKE: &str = env!("CARGO_BIN_EXE_retrowork-fake-language-server");
+/// How long a test waits for something that comes at once.
+const SOON: Duration = Duration::from_secs(20);
 
 /// The folder above `file` that has a `project.fake`.
 fn fake_root(file: &Path) -> Option<PathBuf> {
@@ -1606,9 +1611,9 @@ fn semantic_colors_debounce_cancel_and_follow_only_the_active_revision() {
     ));
 
     fs::write(&settings, "[editor]\nsemantic-highlighting = false\n").unwrap();
-    platform.settings().reload(platform.shell_mut());
-    platform.flush_requests().unwrap();
-    assert!(reopened_session.semantic_highlighting().is_none());
+    settle(&mut platform, "the colors are gone", |_| {
+        reopened_session.semantic_highlighting().is_none()
+    });
     edit(&mut platform, reopened, "More");
     let analysis_epoch = servers(&platform)
         .analysis_epoch(reopened, "fake/echo")
@@ -1628,8 +1633,6 @@ fn semantic_colors_debounce_cancel_and_follow_only_the_active_revision() {
     expect_no_request(&mut platform, reopened, 4);
 
     fs::write(&settings, "[editor]\nsemantic-highlighting = true\n").unwrap();
-    platform.settings().reload(platform.shell_mut());
-    platform.flush_requests().unwrap();
     let enabled = wait_request(&mut platform, 5);
     reply(&mut platform, reopened, &enabled, json!([0, 0, 4, 0, 0]));
     assert!(matches!(
@@ -2641,7 +2644,11 @@ impl Module for FakeReview {
 }
 
 impl DocumentFactory for FakeReview {
-    fn open(&self, _: &str, _: &mut CommandContext<'_>) -> Result<OpenedDocument, CommandError> {
+    fn open(
+        &self,
+        _: &OpenRequest<'_>,
+        _: &mut CommandContext<'_>,
+    ) -> Result<OpenedDocument, CommandError> {
         Ok(OpenedDocument {
             title: "Review".into(),
             provider: Rc::new(self.clone()),
@@ -4463,6 +4470,8 @@ fn range_in_line(start: u32, end: u32) -> Value {
 struct Pair {
     project: Project,
     platform: Platform,
+    /// Decides about each use of a file.
+    guard: Guarded,
     main: DocumentId,
     lib: DocumentId,
 }
@@ -4480,7 +4489,13 @@ impl Pair {
         fs::write(&path, "{}").unwrap();
         let mut all = vec!["--answers", path.to_str().unwrap()];
         all.extend_from_slice(flags);
-        let mut platform = project.platform(&all);
+        let guard = Guarded::disk();
+        let mut platform = Platform::builder()
+            .files(Arc::new(guard.clone()))
+            .module(EditorModule)
+            .module(LanguageServerModule)
+            .module(project.adapter(FAKE, &all, Duration::from_secs(20)))
+            .build();
         let main = open_ready(&mut platform, &project);
         let lib = open(&mut platform, &project.file("lib.fake"));
         settle_log(&mut platform, &project, "both are open", |log| {
@@ -4496,9 +4511,16 @@ impl Pair {
         Self {
             project,
             platform,
+            guard,
             main,
             lib,
         }
+    }
+
+    /// Holds the first change of a file from now on.
+    fn pause_change(&self, path: &Path) -> Paused {
+        let held = path.to_owned();
+        (self.guard).pause(move |access, path| access == Access::Change && path == held)
     }
 
     fn text(&self, id: DocumentId) -> String {
@@ -4929,8 +4951,6 @@ fn rename_retries_ranges_stale_before_the_request_using_the_synced_text() {
 
 #[test]
 fn a_paused_disk_edit_keeps_input_live_and_rolls_back_after_a_late_buffer_edit() {
-    use std::sync::{Mutex, mpsc};
-
     for forward in [true, false] {
         let mut pair = Pair::new(&[]);
         let first = pair.project.file("closed.fake");
@@ -4947,29 +4967,13 @@ fn a_paused_disk_edit_keeps_input_live_and_rolls_back_after_a_late_buffer_edit()
             pair.wait_for_status("Renamed");
         }
 
-        let (paused, pause) = mpsc::sync_channel(1);
-        let (resume, resumed) = mpsc::sync_channel(1);
-        let resumed = Mutex::new(resumed);
-        let target = second.clone();
-        pair.platform
-            .shell_mut()
-            .before_workspace_write(move |path| {
-                if path == target {
-                    paused.send(()).unwrap();
-                    resumed
-                        .lock()
-                        .unwrap()
-                        .recv_timeout(Duration::from_secs(10))
-                        .map_err(std::io::Error::other)?;
-                }
-                Ok(())
-            });
+        let paused = pair.pause_change(&second);
         if forward {
             assist_event(&mut pair.platform, PreviewDecision::Apply.into()).unwrap();
         } else {
             run(&mut pair.platform, COMMAND_UNDO_EDIT).unwrap();
         }
-        pause.recv_timeout(Duration::from_secs(10)).unwrap();
+        paused.wait(SOON);
         assert!(pair.platform.shell().file_reserved(&second, None));
         pair.platform.shell_mut().open_document(
             DocumentKind::literal(DOCUMENT_SOURCE),
@@ -4994,7 +4998,7 @@ fn a_paused_disk_edit_keeps_input_live_and_rolls_back_after_a_late_buffer_edit()
         edit(&mut pair.platform, main, "newer buffer contents");
         assert_eq!(pair.text(unrelated), "unrelated keyboard input");
         assert_eq!(pair.text(main), "newer buffer contents");
-        resume.send(()).unwrap();
+        drop(paused);
         pair.wait_for_status(if forward {
             "Cannot apply"
         } else {
@@ -5016,12 +5020,6 @@ fn a_paused_disk_edit_keeps_input_live_and_rolls_back_after_a_late_buffer_edit()
 
 #[test]
 fn listed_actions_cannot_interrupt_disk_undo_and_a_failed_undo_can_retry() {
-    use std::sync::{
-        Mutex,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    };
-
     for fail_undo in [false, true] {
         let mut pair = Pair::new(&[]);
         let closed = pair.project.file("other-package/closed.fake");
@@ -5045,27 +5043,9 @@ fn listed_actions_cannot_interrupt_disk_undo_and_a_failed_undo_can_retry() {
         let applied = pair.text(pair.main);
         run_until(&mut pair.platform, COMMAND_CODE_ACTIONS, "1 code action");
 
-        let (paused, pause) = mpsc::sync_channel(1);
-        let (resume, resumed) = mpsc::sync_channel(1);
-        let resumed = Mutex::new(resumed);
-        let first_write = AtomicBool::new(true);
-        pair.platform.shell_mut().before_workspace_write(move |_| {
-            if first_write.swap(false, Ordering::Relaxed) {
-                paused.send(()).map_err(std::io::Error::other)?;
-                resumed
-                    .lock()
-                    .unwrap()
-                    .recv_timeout(Duration::from_secs(10))
-                    .map_err(std::io::Error::other)?;
-                if fail_undo {
-                    return Err(std::io::Error::other("injected Undo write failure"));
-                }
-            }
-            Ok(())
-        });
-
+        let paused = pair.pause_change(&closed);
         run(&mut pair.platform, COMMAND_UNDO_EDIT).unwrap();
-        pause.recv_timeout(Duration::from_secs(10)).unwrap();
+        paused.wait(SOON);
         for result in [
             pick_code_action(&mut pair.platform, 0),
             pair.rename("later"),
@@ -5078,15 +5058,17 @@ fn listed_actions_cannot_interrupt_disk_undo_and_a_failed_undo_can_retry() {
         }
         assert_eq!(pair.text(pair.main), applied);
         assert_eq!(fs::read_to_string(&closed).unwrap(), "hello");
-        resume.send(()).unwrap();
 
         if fail_undo {
+            paused.fail(std::io::Error::other("injected Undo write failure"));
             pair.wait_for_status("Cannot undo the language edit");
             let error = pair.platform.shell().status();
             assert!(error.contains("injected Undo write failure"), "{error}");
             assert_eq!(pair.text(pair.main), applied);
             assert_eq!(fs::read_to_string(&closed).unwrap(), "hello");
             run(&mut pair.platform, COMMAND_UNDO_EDIT).unwrap();
+        } else {
+            drop(paused);
         }
         pair.wait_for_status("Undid the language edit in 2 files");
         assert_eq!(pair.text(pair.main), "greet(); greet();");
@@ -5272,12 +5254,13 @@ fn a_code_action_opens_the_only_source_it_creates_and_undo_closes_it() {
 
     // An undo that fails keeps the tab, however late the conflict shows.
     let opened = apply(&mut pair);
-    let path = created.clone();
-    (pair.platform.shell_mut()).before_workspace_check(move |_| fs::write(&path, "changed"));
+    let paused = pair.pause_change(&created);
     run(&mut pair.platform, COMMAND_UNDO_EDIT).unwrap();
+    paused.wait(SOON);
+    fs::write(&created, "changed").unwrap();
+    drop(paused);
     pair.wait_for_status("Cannot undo the language edit");
     assert_eq!(active(&pair), opened);
-    pair.platform.shell_mut().before_workspace_check(|_| Ok(()));
     assert_eq!(fs::read_to_string(&created).unwrap(), "changed");
     run(
         &mut pair.platform,
@@ -5294,8 +5277,9 @@ fn a_code_action_opens_the_only_source_it_creates_and_undo_closes_it() {
     pair.wait_for_status("Cannot undo the language edit");
     assert_eq!(active(&pair), opened);
     assert_eq!(fs::read_to_string(&created).unwrap(), "new text");
-    let error = run(&mut pair.platform, COMMAND_UNDO_EDIT).unwrap_err();
-    assert!(error.contains("the document changed"), "{error}");
+    run(&mut pair.platform, COMMAND_UNDO_EDIT).unwrap();
+    let status = pair.platform.shell().status();
+    assert!(status.contains("the document changed"), "{status}");
     assert_eq!(active(&pair), opened);
     assert_eq!(pair.text(opened), "new text, typed");
 }
@@ -5436,8 +5420,10 @@ fn open_resource_operations_keep_dirty_text_and_undo_the_session_moves() {
         assist_event(&mut pair.platform, PreviewDecision::Apply.into()).unwrap();
         pair.wait_for_status("Applied");
         edit(&mut pair.platform, pair.lib, "newer text");
-        let error = run(&mut pair.platform, COMMAND_UNDO_EDIT).unwrap_err();
-        assert!(error.contains("moved.fake"), "{error}");
+        run(&mut pair.platform, COMMAND_UNDO_EDIT).unwrap();
+        pair.wait_for_status("Cannot undo the language edit");
+        let status = pair.platform.shell().status();
+        assert!(status.contains("moved.fake"), "{status}");
         assert_eq!(pair.text(pair.lib), "newer text");
         assert_eq!(fs::read_to_string(&moved).unwrap(), original);
         assert!(!deleted.exists() && !source.exists());
@@ -5625,8 +5611,10 @@ fn a_recreated_path_opens_apart_from_the_deleted_draft() {
     let reopened = open(&mut pair.platform, &former);
     assert_ne!(reopened, pair.lib);
     assert_eq!(pair.text(reopened), replacement);
-    let error = run(&mut pair.platform, COMMAND_UNDO_EDIT).unwrap_err();
-    assert!(error.contains(former.to_str().unwrap()), "{error}");
+    run(&mut pair.platform, COMMAND_UNDO_EDIT).unwrap();
+    pair.wait_for_status("Cannot undo the language edit");
+    let status = pair.platform.shell().status();
+    assert!(status.contains(former.to_str().unwrap()), "{status}");
     assert_eq!(pair.text(pair.lib), draft);
     assert_eq!(pair.text(reopened), replacement);
     assert_eq!(fs::read_to_string(&former).unwrap(), replacement);
@@ -5674,31 +5662,28 @@ fn late_disk_conflicts_preserve_external_work_and_skip_apply_and_undo_buffer_com
             ("hello", "greet")
         };
         let buffer = pair.text(pair.main);
-        let earlier = first.clone();
-        let later = last.clone();
-        let replaced = pair.project.file("external.fake");
-        pair.platform
-            .shell_mut()
-            .before_workspace_write(move |path| {
-                if path == later {
-                    assert_eq!(fs::read_to_string(&earlier).unwrap(), published);
-                    if forward {
-                        fs::write(&earlier, "other").unwrap();
-                    } else {
-                        fs::write(&replaced, published).unwrap();
-                        fs::rename(&replaced, &earlier).unwrap();
-                    }
-                }
-                Ok(())
-            });
-        let external = if forward { "other" } else { published };
+        let paused = pair.pause_change(&last);
         if forward {
             assist_event(&mut pair.platform, PreviewDecision::Apply.into()).unwrap();
-            pair.wait_for_status("Cannot apply the language edit");
         } else {
             run(&mut pair.platform, COMMAND_UNDO_EDIT).unwrap();
-            pair.wait_for_status("Cannot undo the language edit");
         }
+        paused.wait(SOON);
+        assert_eq!(fs::read_to_string(&first).unwrap(), published);
+        let external = "other";
+        if forward {
+            fs::write(&first, external).unwrap();
+        } else {
+            let replaced = pair.project.file("external.fake");
+            fs::write(&replaced, external).unwrap();
+            fs::rename(&replaced, &first).unwrap();
+        }
+        drop(paused);
+        pair.wait_for_status(if forward {
+            "Cannot apply the language edit"
+        } else {
+            "Cannot undo the language edit"
+        });
         assert!(
             pair.platform
                 .shell()
@@ -5714,8 +5699,6 @@ fn late_disk_conflicts_preserve_external_work_and_skip_apply_and_undo_buffer_com
 
 #[test]
 fn a_fake_server_edit_rolls_back_written_files_and_retries_after_a_write_failure() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
     let mut pair = Pair::new(&[]);
     let first = pair.project.file("closed.fake");
     let second = pair.project.file("other-package/closed.fake");
@@ -5726,19 +5709,11 @@ fn a_fake_server_edit_rolls_back_written_files_and_retries_after_a_write_failure
     }}));
     pair.rename("hello").unwrap();
     pair.wait_for_status("Review changes to 3 files");
-    let fail = AtomicBool::new(true);
-    let target = second.clone();
-    let earlier = first.clone();
-    pair.platform
-        .shell_mut()
-        .before_workspace_write(move |path| {
-            if path == target && fail.swap(false, Ordering::Relaxed) {
-                assert_eq!(fs::read_to_string(&earlier).unwrap(), "hello");
-                return Err(std::io::Error::other("injected write failure"));
-            }
-            Ok(())
-        });
+    let paused = pair.pause_change(&second);
     assist_event(&mut pair.platform, PreviewDecision::Apply.into()).unwrap();
+    paused.wait(SOON);
+    assert_eq!(fs::read_to_string(&first).unwrap(), "hello");
+    paused.fail(std::io::Error::other("injected write failure"));
     pair.wait_for_status("Cannot apply the language edit");
     assert!(
         pair.platform
@@ -5914,9 +5889,16 @@ fn a_language_edit_is_not_undone_after_one_of_its_files_changed() {
     // The user types in one file; undoing the rename elsewhere would leave
     // a mix, so nothing is undone.
     let lib = pair.lib;
+    let refuse_undo = |pair: &mut Pair| {
+        run(&mut pair.platform, COMMAND_UNDO_EDIT).unwrap();
+        let status = pair.platform.shell().status();
+        assert!(
+            status.contains("lib.fake: the document changed"),
+            "{status}"
+        );
+    };
     edit(&mut pair.platform, lib, "fn hello() {} // typed");
-    let error = run(&mut pair.platform, COMMAND_UNDO_EDIT).unwrap_err();
-    assert!(error.contains("lib.fake: the document changed"), "{error}");
+    refuse_undo(&mut pair);
     assert_eq!(
         pair.texts(),
         ["hello(); greet();", "fn hello() {} // typed"]
@@ -5924,7 +5906,7 @@ fn a_language_edit_is_not_undone_after_one_of_its_files_changed() {
 
     // Typing the text back does not help: the document has changed since.
     edit(&mut pair.platform, lib, "fn hello() {}");
-    assert!(run(&mut pair.platform, COMMAND_UNDO_EDIT).is_err());
+    refuse_undo(&mut pair);
 }
 
 #[test]

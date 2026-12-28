@@ -203,8 +203,6 @@ fn a_form_sends_what_the_user_makes_of_its_fields(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn a_configuration_that_the_file_lost_holds_nothing_up(cx: &mut TestAppContext) {
-    // Cargo reads the project on another thread.
-    cx.background_executor.allow_parking();
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path().join("workspace");
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/projects/workspace");

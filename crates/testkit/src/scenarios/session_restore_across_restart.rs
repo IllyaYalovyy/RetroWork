@@ -160,6 +160,8 @@ fn restart_three_times(run: &mut Restarts<'_>) -> Outcome {
                 "Restored 2 projects; 1 could not be reopened (see Output)",
             )],
         )?;
+        // The tab of the deleted file goes when nothing was found there.
+        ui.expect_absent(&format!("doc.tab.projects.source:{}", reader.display()))?;
         let tabs = source_tabs(ui)?;
         let expected: Vec<_> = cursors.iter().map(|(tab, ..)| tab.clone()).collect();
         if tabs != expected {
@@ -174,10 +176,7 @@ fn restart_three_times(run: &mut Restarts<'_>) -> Outcome {
             "Could not reopen project {} from the last session",
             beta.display()
         ))?;
-        ui.expect_output_contains(&format!(
-            "`{}`: the file no longer exists",
-            reader.display()
-        ))?;
+        ui.expect_output_contains(&format!("`{}`: Cannot open ", reader.display()))?;
         expect_cursors(ui, &cursors)?;
         ui.checkpoint("restored")?;
         let pane = panes::dock_tab(ViewLocation::Right, "comments.list");

@@ -6,14 +6,16 @@
 //! other edit of that file. A value from the project's settings file comes
 //! before it and is only shown.
 
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, path::PathBuf, rc::Rc};
 
 use retrowork_platform::{
     ActivationContext, ActivationError, BarModel, CommandContext, CommandError, CommandId,
     DocumentFactory, DocumentKind, FieldInput, FieldValue, FocusTarget, FormField, FormModel,
-    FormSection, InputAction, MenuId, OpenedDocument, SettingEntry, SettingSource, Settings, Shell,
-    TreeModel, TreeNode, ViewContent, ViewEvent, ViewProvider, ViewTarget,
+    FormSection, InputAction, MenuId, OpenRequest, OpenedDocument, SettingEntry, SettingSource,
+    Settings, Shell, TreeModel, TreeNode, ViewContent, ViewEvent, ViewProvider, ViewTarget,
     core::{MENU_FILE, MENU_START},
+    document_file::EnsureFile,
+    host::Host,
 };
 use toml::Value;
 
@@ -72,9 +74,10 @@ struct SettingsDocument(Rc<Settings>);
 impl DocumentFactory for SettingsDocument {
     fn open(
         &self,
-        resource: &str,
+        request: &OpenRequest<'_>,
         _: &mut CommandContext<'_>,
     ) -> Result<OpenedDocument, CommandError> {
+        let resource = request.resource;
         if resource != SETTINGS_RESOURCE {
             return Err(CommandError::failed(format!(
                 "there is no settings document `{resource}`"
@@ -191,13 +194,28 @@ impl SettingsPage {
         self.settings.set_user(key, &value, shell)
     }
 
-    fn open_file(&self, source: SettingSource, shell: &mut Shell) -> Result<(), String> {
-        let file = self.settings.create_file(source, shell)?;
-        let kind = DocumentKind::literal(SOURCE_DOCUMENT);
-        shell.open_document(kind, file.display().to_string());
-        shell.request_focus(FocusTarget::DocumentEditor);
+    fn open_file(&self, source: SettingSource, host: &Host) -> Result<(), String> {
+        let file = self.settings.file(source);
+        let file = file.ok_or("There is no such settings file any more")?;
+        open_config_file(host, file, self.settings.template(source));
         Ok(())
     }
+}
+
+/// Opens a configuration file in an editor. A missing one is made with `text`.
+pub(crate) fn open_config_file(host: &Host, path: PathBuf, text: String) {
+    let file = path.display().to_string();
+    let opened = move |made, cx: &mut CommandContext<'_>| match made {
+        Ok(()) => {
+            let kind = DocumentKind::literal(SOURCE_DOCUMENT);
+            cx.shell.open_document(kind, file);
+            cx.shell.request_focus(FocusTarget::DocumentEditor);
+        }
+        Err(reason) => {
+            (cx.shell).report_failure(format!("Cannot create {file}: {reason}"));
+        }
+    };
+    host.ask(EnsureFile { path, text }, opened).detach();
 }
 
 impl ViewProvider for SettingsPage {
@@ -272,8 +290,8 @@ impl ViewProvider for SettingsPage {
                 Ok(())
             }
             ViewEvent::InputAction { action, .. } => match action.as_str() {
-                OPEN_USER => self.open_file(SettingSource::User, cx.shell),
-                OPEN_PROJECT => self.open_file(SettingSource::Project, cx.shell),
+                OPEN_USER => self.open_file(SettingSource::User, &cx.services.own_host()),
+                OPEN_PROJECT => self.open_file(SettingSource::Project, &cx.services.host()),
                 _ => {
                     if let Some(page) = cx.shell.active_document().map(|document| document.id) {
                         (cx.shell).request_field(ViewTarget::Document(page), SEARCH);
@@ -345,7 +363,11 @@ fn typed(like: &Value, text: &str) -> Result<Value, String> {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, path::PathBuf};
+    use std::{
+        fs,
+        path::PathBuf,
+        time::{Duration, Instant},
+    };
 
     use retrowork_platform::{
         Module, ModuleManifest, PLATFORM_API_VERSION, Platform, SettingDefinition,
@@ -447,6 +469,20 @@ mod tests {
                 .form_event(&page, ViewEvent::FieldChanged(field.into(), input))
                 .map_err(|error| error.to_string())
         }
+
+        /// Waits until the user's file has such a text.
+        fn expect_written(&mut self, is_it: impl Fn(&str) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let text = fs::read_to_string(self.file()).unwrap();
+                if is_it(&text) {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "{text}");
+                self.platform.wait(Duration::from_millis(20));
+                self.platform.pump();
+            }
+        }
     }
 
     #[test]
@@ -503,11 +539,9 @@ mod tests {
             .unwrap();
         fixture.change("tool.count", text("5")).unwrap();
         fixture.change("tool.words", text("x 'y z'")).unwrap();
-        assert_eq!(
-            fs::read_to_string(fixture.file()).unwrap(),
-            "# Mine.\n[text]\n# Big.\nsize = 15.5 # px\norder = \"b\"\nwrap-at-end = false\n\n\
-             [tool]\ncount = 5\nwords = [\"x\", \"y z\"]\n"
-        );
+        let written = "# Mine.\n[text]\n# Big.\nsize = 15.5 # px\norder = \"b\"\n\
+                       wrap-at-end = false\n\n[tool]\ncount = 5\nwords = [\"x\", \"y z\"]\n";
+        fixture.expect_written(|text| text == written);
         // This one waits for a restart, and the control shows it already.
         assert_eq!(fixture.shown().2[3], "Count: 5 (Reset to 4)");
 
@@ -522,7 +556,6 @@ mod tests {
         }
         fixture.change("text.size", FieldInput::Default).unwrap();
         assert_eq!(fixture.shown().2[0], "Size: 13");
-        let kept = fs::read_to_string(fixture.file()).unwrap();
-        assert!(kept.starts_with("# Mine.\n[text]\n# Big.\norder"), "{kept}");
+        fixture.expect_written(|text| text.starts_with("# Mine.\n[text]\n# Big.\norder"));
     }
 }

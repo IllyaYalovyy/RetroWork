@@ -154,7 +154,9 @@ fn nobody_is_asked_before_the_user_chose_who_answers() {
         });
         let provider = link.split_once(':').unwrap().1;
         let setting = format!("provider = \"{provider}\"");
-        assert!(fixture.file("settings.toml").unwrap().contains(&setting));
+        fixture.settle("the choice in the file", |fixture| {
+            (fixture.file("settings.toml")?.contains(&setting)).then_some(())
+        });
 
         // Then only the settings can change that.
         let shell = fixture.platform.shell_mut();

@@ -61,7 +61,6 @@ fn a_message_has_its_time_and_a_failure_stays_until_the_next_one(cx: &mut TestAp
 #[gpui::test]
 fn the_status_bar_follows_the_caret_and_goes_to_a_line(cx: &mut TestAppContext) {
     const POSITION: &str = "status.position";
-    cx.background_executor.allow_parking();
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().join("main.rs");
     fs::write(&path, "fn main() {\n    let answer = 42;\n}\n").unwrap();

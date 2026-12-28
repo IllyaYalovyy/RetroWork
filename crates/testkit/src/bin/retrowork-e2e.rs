@@ -456,7 +456,11 @@ fn launch_once<'a>(
         saved["layout"] = serde_json::to_value(layout).map_err(|error| error.to_string())?;
     }
     io(
-        retrowork_platform::StateStore::new(state.join("state.json")).save(&saved),
+        retrowork_platform::StateStore::new(
+            retrowork_platform::here().files(),
+            state.join("state.json"),
+        )
+        .save(&saved),
         "seed the saved project session",
     )?;
     App::launch(server, setup, &state, directory, "app")

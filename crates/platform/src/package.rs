@@ -11,12 +11,13 @@
 //! Unknown keys are errors, so a misspelt key is reported instead of ignored.
 
 use std::{
-    fs, io,
+    io,
     path::{Path, PathBuf},
     rc::Rc,
     time::Duration,
 };
 
+use retrowork_host::files::Files;
 use semver::{Version, VersionReq};
 use serde::Deserialize;
 use serde_json::Value;
@@ -152,26 +153,33 @@ struct RawCommand {
 /// A package loaded from disk, ready to be registered as a module.
 pub struct Package {
     manifest: ModuleManifest,
-    directory: PathBuf,
     menu_items: Vec<RawMenuItem>,
     toolbar_items: Vec<RawToolbarItem>,
     key_bindings: Vec<RawKeyBinding>,
-    process: Option<RawProcess>,
+    process: Option<Process>,
     commands: Vec<RawCommand>,
+}
+
+/// What a process package runs.
+struct Process {
+    /// The executable, or why it cannot be found.
+    program: Result<PathBuf, String>,
+    timeout: Duration,
 }
 
 impl Package {
     /// Loads the package in `directory`.
-    pub fn load(directory: &Path) -> Result<Self, PackageError> {
+    pub fn load(files: &Files, directory: &Path) -> Result<Self, PackageError> {
         let path = directory.join(MANIFEST_FILE);
-        let text = fs::read_to_string(&path).map_err(|source| PackageError::Io {
+        let text = (files.read_to_string(&path)).map_err(|source| PackageError::Io {
             path: path.clone(),
             source,
         })?;
-        Self::parse(&text, directory).map_err(|message| PackageError::Invalid { path, message })
+        Self::parse(files, &text, directory)
+            .map_err(|message| PackageError::Invalid { path, message })
     }
 
-    fn parse(text: &str, directory: &Path) -> Result<Self, String> {
+    fn parse(files: &Files, text: &str, directory: &Path) -> Result<Self, String> {
         let raw: RawManifest = toml::from_str(text).map_err(|error| error.to_string())?;
         let kind = match raw.kind {
             RawKind::Declarative => {
@@ -221,11 +229,13 @@ impl Package {
                     })
                     .collect(),
             },
-            directory: directory.to_owned(),
             menu_items: raw.menu_item,
             toolbar_items: raw.toolbar_item,
             key_bindings: raw.key_binding,
-            process: raw.process,
+            process: raw.process.map(|process| Process {
+                program: external::find_program(files, directory, &process.command),
+                timeout: Duration::from_millis(process.timeout_ms),
+            }),
             commands: raw.command,
         })
     }
@@ -243,12 +253,10 @@ impl Module for Package {
 
     fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
         if let Some(process) = &self.process {
-            let program = external::resolve_program(&self.directory, &process.command)
-                .map_err(ActivationError::new)?;
             let process = PluginProcess {
                 plugin: self.manifest.id.clone(),
-                program,
-                timeout: Duration::from_millis(process.timeout_ms),
+                program: process.program.clone().map_err(ActivationError::new)?,
+                timeout: process.timeout,
             };
             let host = Rc::new(ProcessHost::new(cx.own_host(), process));
             for command in &self.commands {
@@ -293,10 +301,10 @@ impl Module for Package {
 /// A sub-directory without a manifest is skipped. A broken package is
 /// reported and does not stop the others from loading. A missing `directory`
 /// yields nothing.
-pub fn load_packages(directory: &Path) -> (Vec<Package>, Vec<PackageError>) {
+pub fn load_packages(files: &Files, directory: &Path) -> (Vec<Package>, Vec<PackageError>) {
     let mut packages = Vec::new();
     let mut errors = Vec::new();
-    let entries = match fs::read_dir(directory) {
+    let entries = match files.read_dir(directory) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return (packages, errors),
         Err(source) => {
@@ -309,12 +317,12 @@ pub fn load_packages(directory: &Path) -> (Vec<Package>, Vec<PackageError>) {
     };
     let mut directories: Vec<PathBuf> = entries
         .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| path.join(MANIFEST_FILE).is_file())
+        .map(|entry| directory.join(entry.name))
+        .filter(|path| files.is_file(&path.join(MANIFEST_FILE)))
         .collect();
     directories.sort();
     for directory in directories {
-        match Package::load(&directory) {
+        match Package::load(files, &directory) {
             Ok(package) => packages.push(package),
             Err(error) => errors.push(error),
         }
@@ -324,6 +332,10 @@ pub fn load_packages(directory: &Path) -> (Vec<Package>, Vec<PackageError>) {
 
 #[cfg(test)]
 mod tests {
+    use std::{fs, sync::Arc};
+
+    use retrowork_host::files::Disk;
+
     use super::*;
 
     const DECLARATIVE: &str = r#"
@@ -354,8 +366,13 @@ mod tests {
         args = { query = "level:error" }
     "#;
 
+    fn parse(text: &str) -> Result<Package, String> {
+        let files: Files = Arc::new(Disk);
+        Package::parse(&files, text, Path::new("/pkg"))
+    }
+
     fn parse_error(text: &str) -> String {
-        match Package::parse(text, Path::new("/pkg")) {
+        match parse(text) {
             Ok(_) => panic!("manifest unexpectedly parsed"),
             Err(message) => message,
         }
@@ -363,7 +380,7 @@ mod tests {
 
     #[test]
     fn declarative_manifest_parses_into_a_module_manifest() {
-        let package = Package::parse(DECLARATIVE, Path::new("/pkg")).unwrap();
+        let package = parse(DECLARATIVE).unwrap();
         let manifest = package.manifest();
         assert_eq!(manifest.id.as_str(), "sample.filters");
         assert_eq!(manifest.version, Version::new(1, 2, 3));
@@ -405,9 +422,12 @@ mod tests {
         let no_commands = format!("{base}\n[process]\ncommand = \"tool\"\n");
         assert!(parse_error(&no_commands).contains("`[[command]]`"));
         let complete = format!("{no_commands}\n[[command]]\nid = \"tool.run\"\ntitle = \"Run\"\n");
-        let package = Package::parse(&complete, Path::new("/pkg")).unwrap();
+        let package = parse(&complete).unwrap();
         assert_eq!(package.manifest().kind, ModuleKind::Process);
-        assert_eq!(package.process.as_ref().unwrap().timeout_ms, 3000);
+        let process = package.process.unwrap();
+        assert_eq!(process.timeout, Duration::from_secs(3));
+        let reason = process.program.unwrap_err();
+        assert!(reason.starts_with("executable `tool` was not found in /pkg"));
     }
 
     #[test]
@@ -437,13 +457,14 @@ mod tests {
         fs::create_dir(root.path().join("c-not-a-package")).unwrap();
         fs::write(root.path().join("stray-file.toml"), DECLARATIVE).unwrap();
 
-        let (packages, errors) = load_packages(root.path());
+        let files: Files = Arc::new(Disk);
+        let (packages, errors) = load_packages(&files, root.path());
         assert_eq!(packages.len(), 1);
         assert_eq!(packages[0].id().as_str(), "sample.filters");
         assert_eq!(errors.len(), 1);
         assert!(errors[0].to_string().contains("a-broken"));
 
-        let (packages, errors) = load_packages(&root.path().join("missing"));
+        let (packages, errors) = load_packages(&files, &root.path().join("missing"));
         assert!(packages.is_empty() && errors.is_empty());
     }
 }

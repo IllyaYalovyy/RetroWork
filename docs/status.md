@@ -342,11 +342,10 @@ to closed files, but the marks of such a file are right when it is opened.
   shortcuts: Find File, Find in Projects, Go to Symbol, Review Changes, Open Folder,
   New Project, the command palette, the settings and the recent projects that are
   not open.
-- Save As replaces an existing file after **Replace _name_?** is answered with
-  its button; Cancel, Escape and Enter keep both files. Targets that cannot be
-  replaced safely are refused with a reason, and a target that changed since
-  the question was asked is not overwritten. See
-  [Save As over an existing file](#save-as-over-an-existing-file).
+- Save As replaces an existing file after **Replace _name_?** is answered with its
+  button; Cancel, Escape and Enter keep both files. Targets that cannot be replaced
+  safely are refused with a reason, and a target that changed since the question was
+  asked is not overwritten. See [Files and documents](#files-and-documents).
 - Projects, Files and Changes are tabs of the upper left pane, with Outline
   in a pane below them. View > Outline (Ctrl+Alt+U) hides or shows Outline
   alone. The right dock holds the Documentation and Blame panes, and is hidden
@@ -875,27 +874,19 @@ to closed files, but the marks of such a file are right when it is opened.
 - **The window.** It opens as large as it was, maximized if it was that;
   `--window-size` overrides both. The very first window takes 85 % of the
   screen.
-- **Reopening.** Tabs reopen before the first frame in their saved order;
-  the editor checks only metadata and that the file opens for reading, and
-  reads the files on its worker in the same order. First loads wait in a list
-  that the worker reads from only when its queue of saves and reloads is
-  empty. Restored tabs open through `DocumentFactory::open_restored`, which
-  is not limited, so any number of tabs come back and none is refused as busy;
-  an ordinary open is refused as busy while 16 first loads already wait.
-  Projects reopen one at a
-  time through the discovery worker with Open, then the saved active project
-  becomes active again and the status says `Restored N projects`, adding how
-  many could not be reopened. A saved selection that no longer exists is
-  reported and the project item is selected instead.
-- **What is skipped.** A missing, non-regular or unreadable file and a folder
-  that is gone or has no configuration are skipped and named in Output. A
-  reopened file whose first load fails, for example because it is no longer
-  text or exceeds the 64 MiB limit, is closed when the load reports, named in
-  Output with the reason, left out of the next saved session, and taken off
-  the restored count in the status; a neighbouring tab becomes active. A file
-  opened by hand that fails to load keeps its tab and shows why. Stop
-  during the restore leaves the remaining projects closed and says how many.
-  A saved session that cannot be read is treated as empty.
+- **Reopening.** Tabs reopen before the first frame in their saved order, and their
+  files are read after that, side by side. Projects reopen one at a time through the
+  discovery worker with Open, then the saved active project becomes active again and the
+  status says `Restored N projects`, adding how many could not be reopened. A saved
+  selection that no longer exists is reported and the project item is selected instead.
+- **What is skipped.** A folder that is gone or has no configuration is skipped and
+  named in Output. A reopened file that cannot be read, for example because it is
+  missing, no longer text or exceeds the 64 MiB limit, is closed again, named in Output
+  with the reason, left out of the next saved session, and taken off the restored count
+  in the status; a neighbouring tab becomes active. A file opened by hand that fails to
+  load keeps its tab and shows why. Stop during the restore leaves the remaining
+  projects closed and says how many. A saved session that cannot be read is treated as
+  empty.
 - **Empty start.** `--no-restore` (`PlatformBuilder::start_empty`) opens no
   documents or projects, keeps the recent projects and saves the empty
   session as usual, so the next start begins empty too.
@@ -999,23 +990,20 @@ to closed files, but the marks of such a file are right when it is opened.
   values of that file stay in effect; each problem is reported once with file,
   key and reason in the Output and on the Settings page. Start-up continues
   with defaults.
-- **Live changes.** A `notify` watch on the folders of both files, or on their
-  nearest existing ancestors while they are missing, rereads them after each
-  change, including atomic replacement and folders created, removed or
-  recreated while running. Opening and reading are ignored, so a read causes no
-  further reads; bursts are coalesced into one read on the UI thread, and a
-  change made while the inbox is full is read once it drains. A setting that
-  needs a restart keeps its start-up value, says that the new value applies after
-  a restart, and can be set only in the user file, because it is read before any
-  project opens.
-- **Settings page.** File > Settings…, Ctrl+, and Ctrl+Alt+P open it with the
-  keyboard in the field that finds settings. All words must be in the key, the
-  explanation or the name of an option. The list below the field has the sections
-  that have such settings. A setting has a switch, a list of options or a field
-  for a text, a number or words, depending on its type. A value reaches the user's
-  file at once, and a refused one stays in its field with the reason. Reset takes
-  the value out of the file. A value from the project's file is only shown, and
-  so is a list with parts, such as the user's profiles, which commands change.
+- **Live changes.** Both files are followed wherever they are, also while they or their
+  folders do not exist yet, and count again after each change, including atomic
+  replacement and links that lead elsewhere. A setting that needs a restart keeps its
+  start-up value, says that the new value applies after a restart, and can be set only
+  in the user file, because it is read before any project opens.
+- **Settings page.** File > Settings…, Ctrl+, and Ctrl+Alt+P open it with the keyboard
+  in the field that finds settings. All words must be in the key, the explanation or the
+  name of an option. The list below the field has the sections that have such settings.
+  A setting has a switch, a list of options or a field for a text, a number or words,
+  depending on its type. A value counts at once and is written to the user's file, and a
+  refused one stays in its field with the reason. If the file cannot be written, that is
+  said and the former value counts again. Reset takes the value out of the file. A value
+  from the project's file is only shown, and so is a list with parts, such as the user's
+  profiles, which commands change.
 - **Writing the file.** A changed or removed value leaves everything else in the
   file as it is, comments included. A file that could not be applied afterwards,
   because of a mistake elsewhere in it, is not written; the reason names the
@@ -1024,20 +1012,19 @@ to closed files, but the marks of such a file are right when it is opened.
 - **What stays out.** Open documents, active configurations and machine
   values stay in the existing state files. The created files say not to store
   secrets; no setting holds one.
-- **Tests.** `crates/platform/tests/settings.rs` covers registration,
-  precedence, every rejection, live reload through the watcher, that a read
-  causes no further reads, folders created and recreated while running, a
-  save while the inbox is full, restart values across two starts, a FIFO as
-  settings file, created files, written and removed values, and
-  `workbench.restore-documents`; unit tests of the workbench cover the controls of
-  the page and what they write;
-  `plugins/file-finder` and `plugins/projects` tests cover the result limit
-  and the active project's file. The native XTEST scenario
-  `settings-precedence-and-live-reload` opens the page by menu and shortcut, finds
-  settings, changes a number, a choice and a switch, edits the project's file in the
-  editor, and checks Find File's limit, an externally written invalid file and the
-  switch between two projects. The settings code is in the line-coverage scope of the
-  platform. No performance run was made.
+- **Tests.** `crates/platform/tests/settings.rs` covers registration, precedence, every
+  rejection, live reload through the watcher, that a read causes no further reads,
+  folders created and recreated while running, a save while the inbox is full, restart
+  values across two starts, a FIFO as settings file, created files, written and removed
+  values, a change while another program writes the file, on a full disk and right
+  before the window closes, and `workbench.restore-documents`; unit tests of the
+  workbench cover the controls of the page and what they write; `plugins/file-finder`
+  and `plugins/projects` tests cover the result limit and the active project's file. The
+  native XTEST scenario `settings-precedence-and-live-reload` opens the page by menu and
+  shortcut, finds settings, changes a number, a choice and a switch, edits the project's
+  file in the editor, and checks Find File's limit, an externally written invalid file
+  and the switch between two projects. The settings code is in the line-coverage scope
+  of the platform. No performance run was made.
 
 ### Keyboard shortcuts
 
@@ -1063,11 +1050,11 @@ apply. Conflicts between two entries of the file name the commands and scope.
 Menu hints follow the effective binding for their context; of several shortcuts
 of a command they show the first.
 
-The user file accepts single keystrokes and is limited to 64 KiB. Workbench
-and Editor scopes cover contributed commands. The dialog assigns one shortcut
-for both scopes; different ones need the file. Project-specific maps, key
-sequences, and shortcuts internal to widgets are outside this feature. An
-unreadable file leaves the previous bindings in effect until the next change.
+The user file accepts single keystrokes and is limited to 1 MiB. Workbench and Editor
+scopes cover contributed commands. The dialog assigns one shortcut for both scopes;
+different ones need the file. Project-specific maps, key sequences, and shortcuts
+internal to widgets are outside this feature. An unreadable file leaves the previous
+bindings in effect until the next change.
 
 The `keyboard-shortcuts` scenario runs through headless GPUI. It exercises
 the menu, default and edited shortcuts, search, and the file button. It
@@ -1919,398 +1906,50 @@ bracket, and moves the cursor over brackets. Editor tests cover Toggle
 Comment refused for a language without a line comment and every line
 command refused in a read-only source.
 
-### Editor separated from Projects
+### Files and documents
 
-The source document factory, its file worker and watches, and the Save, Save
-As, Save All and Reload from Disk commands moved from Projects into the new
-`retrowork-editor` crate. Its public interface is the module ID, the
-`projects.source` document kind, the four command IDs, the file-size limit and
-`open_source(shell, path, line)`. Projects declares a dependency on the editor
-module and uses only `open_source` for diagnostic and target navigation; it no
-longer depends on `notify`.
+How it works is in [Files as documents](architecture.md#files-as-documents) and [Edits
+across files](architecture.md#edits-across-files).
 
-The document kind and command IDs keep their earlier `projects.*` values, so
-tabs and recovery drafts saved by an earlier build reopen in the editor, and
-menu items and key bindings that name `projects.save` and the other commands
-still work. An editor-only upgrade test restores such a tab and draft and saves
-it.
-
-Editing tests now run in applications without Projects: 24 integration tests
-in `plugins/editor/tests/editor.rs` build a platform from the editor module
-alone, and the headless Save All, Reload and recovery UI tests use only the
-editor. The Projects tests keep diagnostic and target
-navigation into the editor and check that Projects is rejected without it.
-Coverage now includes `retrowork-editor`.
-
-### Reload from Disk
-
-File → Reload from Disk rereads an editable source using the existing bounded
-file worker. Dirty files require explicit discard consent; clean files reload
-directly. The tab and session identities remain stable. Successful reloads
-replace the saved baseline. The new text goes into the editor as one edit that can
-be undone, and the caret and the lines on the screen stay where they are in the
-text. No new dependency was added.
-
-The reusable discard contract now supports provider events as well as closing.
-Its `DiscardRequest` remains bound to one document, revision and single-use
-sequence. Cancellation, newer edits, busy work and superseded requests reject
-consent. Events run with the owning provider's service access. A worker-loaded
-replacement must still match the session's path and edit revision; reads that
-fail or arrive after newer edits leave the buffer intact. Completion applies
-even when another tab is active.
-
-Reload is manual recovery; there is no conflict merge UI. Read-only viewers
-cannot reload manually, and a file becoming read-only is reported without
-replacing the editable buffer.
-
-Manual clarity review covers reuse of the modal and the file worker, single-use
-consent, provider-owned delivery, retained state on errors and stale read
-rejection. Screenshot review caught a stale cancellation status after a
-successful reload; completion now reports the reloaded path or read error, and
-the integration and headless tests check the success message.
-
-Local acceptance passed on 2026-11-19: formatting, strict Clippy, rustdoc and
-246 workspace tests, including 26 headless UI tests. All 22 native workflows,
-57 contributed controls passed. The separate
-file-finder native workflow passed. Native tests
-used XTEST on isolated Xvfb with llvmpipe rendering. The final reload screenshot
-in `target/e2e/source-edit-save-and-close` was reviewed.
-
-Line coverage is 94.09% (8,158 of 8,670 lines) across platform, Projects, Cargo,
-Ninja, logs and log-stats; this does not measure the whole application. Evidence
-is in `target/check.log`, `target/e2e/report.json`,
-`target/file-finder-e2e/report.json` and `target/coverage/summary.txt`.
-Performance tests remain suspended. No commits or pushes were made.
-
-### Save All across projects
-
-File → Save All and Ctrl+Alt+S save dirty, editable source documents across open
-projects without changing the active tab. The action reuses each document's
-save event and the existing bounded worker. It excludes clean, read-only and
-loading documents and leaves outstanding writes alone. Later edits to a file
-already saving require another save. It is not a multi-file transaction.
-
-Admission failures, including concurrent Save As preparation or a full worker
-queue, are reported without preventing attempts on the other documents. Write
-failures retain dirty state and appear in Output with their path, even for a
-background tab. Save also now uses the same captured document identity for its
-availability check and execution.
-
-Manual clarity review covers command routing, bounded queue reuse, independent
-failure handling, UI-thread ownership and retained undo history.
-
-Local acceptance passed on 2026-11-18: formatting, strict Clippy, rustdoc and
-242 workspace tests, including 25 headless UI tests. All 22 native workflows,
-56 contributed controls passed. The separate
-file-finder native workflow also passed. Native
-tests used XTEST on isolated Xvfb with llvmpipe rendering. The two-file save and
-reopen screenshot was reviewed in `target/e2e/source-edit-save-and-close`.
-
-Line coverage is 93.94% (7,953 of 8,466 lines) across platform, Projects, Cargo,
-Ninja, logs and log-stats; this does not measure the whole application. Evidence
-is in `target/check.log`, `target/e2e/report.json`,
-`target/file-finder-e2e/report.json` and `target/coverage/summary.txt`.
-Performance tests remain suspended. No commits or pushes were made.
-
-### Save As to a new file
-
-Editable sources offer File → Save As and Ctrl+Shift+S through GPUI's system
-save dialog. Cancellation invokes no save command. Responses carry the
-original document ID, so a tab change cannot redirect the save.
-Ctrl+Shift+S is reserved for Save As; the optional log demo's Summarize action
-now uses Ctrl+Shift+M. Duplicate shortcut rejection remains enforced.
-
-The existing bounded source worker resolves the destination. The platform
-reserves its resource key before publication and prevents closing that owner;
-opening the reserved key activates the same document. A successful completion
-changes the resource and title before delivering the saved session baseline.
-Failed or stale completions cannot move another document or release its
-reservation. The editor keeps its document ID, text entity and undo history.
-Later edits remain dirty when an older snapshot finishes saving.
-
-Save As opens a new file with exclusive creation, so a file that appears
-after inspection is left intact. On Unix the editor requests owner-only
-permissions. The new entry is visible while it is being written. If writing
-or flushing fails, the editor reports the error and keeps the original tab
-and edits. A partial new file may remain. The 4 MiB save limit still applies.
-[Save As over an existing file](#save-as-over-an-existing-file) uses a
-confirmation and the replacement path. Resource reservations compare normalized
-keys.
-
-Manual clarity review covers worker-only I/O, bounded admission, failed-save
-ownership, stable document routing, exclusive file creation and reuse of
-the existing system-picker and editor APIs.
-
-Local acceptance passed on 2026-11-18: formatting, strict Clippy, rustdoc,
-239 workspace tests (including 24 headless UI tests), 22 native UI scenarios,
-all 54 contributed controls. The separate
-file-finder native workflow also passed. Native
-tests used XTEST input on an isolated Xvfb display with llvmpipe rendering;
-screenshots, state snapshots and event evidence are retained in `target/e2e`
-and `target/file-finder-e2e`.
-
-Line coverage is 93.85% (7,873 of 8,389 lines) across platform, Projects, Cargo,
-Ninja, logs and log-stats. This does not measure the whole application. Details
-are in `target/coverage/summary.txt`; the full gate log is `target/check.log`.
-Performance tests remain suspended. No commits or pushes were made.
-
-### Save As over an existing file
-
-When the chosen name holds a file, the source worker inspects it and the
-workbench asks **Replace _name_?**, giving the full path. Only the Replace
-button agrees. Cancel, Escape and Enter leave both files, the tab and the unsaved
-edits as they were, and the status bar says `Replace cancelled`.
-
-An agreed replacement stages the edit in the target directory and uses the
-same replacement and metadata copy as Save. Unix preserves supported
-ownership and permissions. Linux also preserves supported ACLs and extended
-attributes. Staging skips individual updates the filesystem explicitly reports
-as unsupported and continues copying the remaining metadata.
-The document moves to the target after a successful write. Choosing the
-document's own file asks the same question, which lets the user keep the
-editor's text after recognizing an external change.
-
-Refused without a question, with the reason in the status bar, the document's
-status line and Output: symlinks, directories and other special files, files
-that this user may not write or that have no write permission, and files open
-in another document, including Log Explorer. Before asking and when reserving
-the target, the shell compares captured file identities and normalized paths.
-If those comparisons find no match, the Save As worker checks current
-identities at the open tabs' backing paths before asking and after agreement.
-This detects aliases of rotated logs even when the viewer still shows the
-previous records. The worker reads metadata and leaves the viewer unchanged.
-Logs opens and reloads the path the shell checked. For a hard-linked file that
-is eligible for replacement, Save As replaces the selected name and keeps
-the old contents at the other names. Ordinary Save still refuses hard links.
-
-The worker compares available metadata and the descriptor's file identity.
-Unix uses device and inode. Windows uses volume and file index when available.
-When readable, the worker also streams and hashes the
-entire file, including binary files and files larger than the 4 MiB editor
-limit. A change detected at the final check prevents replacement. The
-document stays at its old path with its edits and reports the conflict.
-
-Limits:
-
-- The final check runs immediately before ordinary replacement. An independent
-  write after the check can still race the rename.
-- Permission, invalid-input and I/O errors during metadata copying stop
-  replacement and are reported with the system's reason. A target in a
-  directory that cannot be written also fails after the answer.
-- A writable target that cannot be read is checked by identity and metadata,
-  or by metadata alone when no usable identity is available. Edits
-  that leave the compared values unchanged can go undetected. After
-  replacement, the watcher uses the published metadata to recognize the
-  file it just saved. Ordinary Save and Reload still require read access.
-- The GTK system save dialog asks about an existing file itself before it
-  returns the name, and the desktop portal offers no way to turn that off, so
-  RetroWork's question is a second one there.
-- Recovered drafts are still saved to new files only.
-
-### Discard confirmation
-
-Closing a dirty document now opens the existing GPUI component dialog. Cancel,
-Escape and Enter keep the edits; the Discard button closes without writing.
-Exit and the window-close request confirm each dirty document individually.
-Cancelling later in that sequence keeps the remaining documents open; earlier
-explicit discards have already closed their documents.
-
-The provider close hook now returns `CloseError`: unsaved edits carry an edit
-revision, while blocked work cannot be discarded. The platform issues an opaque
-single-use discard request bound to document identity and revision, rechecks the provider on
-confirmation and rejects stale consent, including edits that have since been
-saved or a save now in progress. Cancelled and superseded responses cannot be
-replayed. Native providers use the same contract.
-
-The modal, focus trap, backdrop and buttons are library components. The small
-adapter supplies callbacks, semantic observations and the existing frame marker.
-Manual clarity review covers ownership, stale responses, modal lifecycle,
-single-document removal and sequential quit cancellation.
-Local acceptance passed on 2026-11-18: formatting, strict Clippy, rustdoc,
-233 workspace tests (including 23 headless interaction tests), all 22 native
-XTEST workflows and 52/52 contributed controls. The separate file-finder workflow
-also passed. The discard-dialog screenshot was visually reviewed.
-
-Line coverage was 93.83% (7,537 of 8,033 lines) across platform, Projects, Cargo,
-Ninja, logs and log-stats. Workbench, application, testkit and the file-finder
-experiment are outside this measured scope. Evidence is in `target/check.log`,
-`target/e2e/report.json`, `target/file-finder-e2e/report.json` and
-`target/coverage/summary.txt`. The final full gate exited successfully; an
-earlier run terminated with SIGTERM and was rerun, not accepted as passing.
-Native tests used authenticated Xvfb `:97` with Mesa llvmpipe. Performance tests
-remained suspended. No commits or pushes were made.
-
-That slice did not change document paths or add recovery storage. Save As to a
-new file is implemented above; crash recovery remains outstanding.
-
-### Editable document sessions
-
-Writable UTF-8 source files now support typing, undo/redo, dirty tab markers and
-background Save through Ctrl+S or File → Save. The GPUI component owns text
-editing and undo; immutable Rope snapshots feed a toolkit-independent
-`DocumentSession`. Saved text and current edits are tracked separately, so an
-older save cannot mark newer edits clean. Save completion never reloads the
-editor or resets its selection/history. Initial read-only permission bits keep
-the viewer read-only; Save also checks current permissions and filesystem access.
-
-The existing source worker serializes reads and saves through its 16-job queue.
-Each session admits one save at a time. A rejected/dropped request restores the
-file handle and reports cancellation; failed saves retain edits and the old
-baseline. Closure and normal Exit are rejected while changes remain unsaved or a
-save is running. The same `can_close` hook is available to ordinary and typed
-native providers. This initially required Save or undo; the discard-confirmation
-slice above adds explicit consent to close without saving.
-
-Linux replacement now preserves owner/group, permission bits, access ACLs and
-extended attributes through rustix. It removes unwanted inherited attributes
-from the temporary file and fails before publication if preservation fails.
-Metadata buffers and aggregate attribute storage are bounded. The final check
-also rejects detected identity/ctime changes. The check/rename interval still
-cannot prevent every race with another process. Other platforms currently
-reject replacement until their metadata implementation is supplied.
-
-Reuse: Ropey is the same version already used by GPUI; there is no custom buffer,
-undo engine or edit-event bus. Source edits use the existing typed native-event
-transport, avoiding additions to the central view-event enum. The save action
-originally remained in Projects alongside its source factory; it now belongs to
-the Editor module.
-
-Limits: there is no crash recovery, autosave, merge of
-external changes or versioned multi-file editing yet. The 4 MiB file limit still applies to reading and saving;
-oversized edits remain in memory and report a save error. Performance acceptance
-is suspended. Normal close protection is not crash-recovery evidence.
-
-Manual clarity review covers snapshot ownership, single-flight saves, admission
-failure, worker lifetime, nonblocking completion delivery, metadata preservation,
-close/quit protection and reuse of the component's actual edit events/history.
-Local acceptance passed on 2026-11-18:
-
-- Formatting, strict Clippy and rustdoc passed, including a final static check
-  after the last source/documentation adjustments.
-- All 231 workspace tests passed, including 23 headless interaction tests.
-- All 22 native XTEST workflows passed; all 52 contributed controls were
-  exercised. The editing workflow
-  verified shortcut/menu Save, dirty close/quit refusal, undo/redo after Save
-  and reopening the saved file. Its screenshots were visually reviewed.
-- The separate file-finder native workflow passed.
-- Line coverage was 94.04% (7,426 of 7,897 lines) across platform, Projects,
-  Cargo, Ninja, logs and log-stats. Workbench, application, testkit and the
-  file-finder experiment are outside this measured scope.
-
-The full gate exited successfully. Evidence is in `target/check.log`,
-`target/e2e/report.json`, `target/file-finder-e2e/report.json` and
-`target/coverage/summary.txt`. Native tests used authenticated Xvfb `:97` and
-Mesa llvmpipe; these are correctness checks, not performance measurements.
-Performance tests remained suspended. No commits or pushes were made.
-
-### Previous file-persistence slice
-
-The first editing slice adds `platform::document_file::DocumentFile`: a bounded
-UTF-8 snapshot with four operations (`open`, `path`, `text`, `save`). The existing
-Projects source loader now uses it. Immutable `Arc<str>` snapshots cross the
-worker/UI boundary without copying; the GPUI editor still owns its display state.
-At that stage the application remained read-only; Save was only a platform
-operation. The editable-session slice above supersedes that limitation.
-
-Replacement uses the existing `tempfile` dependency. It preserves text bytes and
-ordinary permissions, checks the baseline before replacement, and rejects known
-conflicts, missing files, invalid/oversized contents, read-only files, symlink
-replacement and Unix hard links. Ten filesystem contract tests cover these cases.
-The baseline advances only on success; old snapshots remain valid.
-
-That review identified metadata preservation, document ownership, serialized
-background saves and dirty-close handling as prerequisites for editable files.
-The editable-session slice above implements these. Recovery and directory
-durability remain outstanding. The disk check and rename are not a
-compare-and-swap against other processes.
-The component's `set_value` clears undo and resets selection/scroll, so it now
-runs only for initial content; save completions never reload the active buffer.
-The component keeps text, history and view state together, so two views of one
-file use two editors, of which only the one with the focus holds the history;
-see [Editor groups](#editor-groups).
-
-Manual clarity review covered the four-operation interface, immutable snapshot
-ownership, worker-only I/O, failure ordering, byte limits, replacement semantics
-and the existing loader's cancellation/lifetime handling. No new worker service,
-custom editor buffer, undo engine or file-writing dependency was introduced.
-
-Native validation exposed a separate capture race: pixels encoded frame 41 and
-matched the preceding snapshot, but a subsequent snapshot advanced to frame 43.
-Requiring both snapshots to agree rejected valid evidence during repainting.
-Capture now requires the decoded marker to match the preceding snapshot exactly;
-it does not require the UI to stop repainting afterward. Unmatched capture failures now preserve raw pixels, both
-snapshots and traces, clearly separated from accepted checkpoints. The first
-failed run is retained in `target/document-foundation-first-e2e`, the reproducer
-in `target/document-frame-diagnostic`, and the passing focused regression in
-`target/document-frame-fixed`.
-
-The faster capture also exposed lost focus when a search input opened a source
-document: focus still belonged to the input removed by the next layout, so the
-next shortcut had no workbench key context. Document activation now restores
-workbench focus before honoring explicit plugin focus requests. The headless
-Enter-submission test now switches repeatedly between a filter and a source
-using real key events. The failed native finder evidence is retained in
-`target/document-focus-failure`.
-
-The complete local gate passed on 2026-11-18 after both fixes (verified exit 0):
-
-- **222 workspace tests**, including 22 headless tests and ten new filesystem tests.
-- **21 native workflows**, **50/50 controls**.
-- **One file-finder native workflow**.
-- **94.24% line coverage** across platform, Projects, Cargo, Ninja, logs and
-  log-stats (7,625 lines, 439 missed). The new file module measures **96.77%**
-  (62 lines, two missed). Neither number measures the whole application.
-- Formatting, strict Clippy, rustdoc and manual clarity review passed.
-
-Final evidence is in `target/check.log`, `target/e2e/report.json`,
-`target/file-finder-e2e/report.json` and `target/coverage/summary.txt`.
-The run used authenticated isolated Xvfb with llvmpipe. Performance tests stayed
-disabled. No commits or pushes were made; ktask remains idle.
-
-### Previous accepted baseline
-
-The file-finder experiment, since promoted to `plugins/file-finder`, was a separate
-executable at this point. Its library choice and integration findings are recorded in
-[decisions](decisions.md#file-finder).
-The focused run passed nine correctness/lifecycle tests. Native interaction
-evidence is separate from the normal application in `target/file-finder-e2e`;
-the full gate passed with that experiment included on 2026-11-18 (exit 0).
-
-The required local check is `bash scripts/check.sh`. It includes formatting,
-strict Clippy, rustdoc, unit/integration/headless/source-rule tests, native XTEST
-workflows and line coverage. Its evidence lives in `target/check.log`,
-`target/e2e/report.json`, per-checkpoint images/snapshots/traces and
-`target/coverage/summary.txt`. Performance workloads are excluded.
-
-The complete local checks passed on 2026-11-18 using
-`CARGO_BUILD_JOBS=2 bash scripts/check.sh` to limit link-job memory pressure:
-
-- **212 unit/integration/headless/source-rule tests**, including 22 headless tests
-  and nine file-finder correctness/lifecycle tests.
-- **21 native XTEST workflows**, **50/50 contributed controls** exercised.
-- **One additional file-finder native workflow** passed, with separate evidence in `target/file-finder-e2e`.
-- **94.16% line coverage** over the stated six-crate scope: 7,586 lines, 443 missed.
-- Formatting, strict Clippy and rustdoc passed.
-
-The gate log reaches `check: passed`, both native reports record success, and
-process exit 0 was verified. This run used an authenticated external Xvfb display
-with Mesa llvmpipe, following the desktop-modifier interference documented in
-[testing](testing.md). No performance test was run.
-
-Inspected images show logical project groups, two open projects, a line-numbered
-read-only editor and selected source text. Workbench checkpoints have matching
-frame-tagged semantics and trace. System-picker images capture the external
-portal window and do not carry the workbench frame marker. Earlier exploratory
-runs are retained separately and are not the final evidence.
-
-Manual clarity review covers service/registry ownership, shell event routing,
-bounded task delivery, configuration publication and cancellation, project/task session
-ownership, logical roots, the system-picker adapter and editor lifecycle. The
-file-finder review covered library ownership off the UI thread, coalesced requests,
-catalog generations, cancellation, candidate bounds, watcher errors and the
-shared document-filter Enter event.
-Source scanners and documentation lints complement that review; they do not
-prove semantic clarity.
+- **Opening.** A tab appears at once and shows its file when that has been read, so a
+  slow disk does not hold up the window. A path that leads to an open file over a link
+  shows the tab of that file. A file that cannot be read says why in its tab, with the
+  button Try Again.
+- **Save** (Ctrl+S) keeps the owner, permissions, access lists and extended attributes
+  of the file, and links that lead to it stay links. It refuses to replace what another
+  program has changed since, files with several hard links and read-only files. Typing
+  goes on during a save.
+- **Save All** (Ctrl+Alt+S) saves every document with unsaved edits, also those behind
+  other tabs. A failure of one does not stop the others and is named in Output.
+- **Save As** (Ctrl+Shift+S) names a new file or replaces another one after the question
+  **Replace _name_?**, which only its Replace button answers with yes. A new file gets
+  the rights that every new file of the user has. The document keeps its history. Links,
+  folders, special files, files that cannot be written and files of other tabs are
+  refused. GTK's own dialog asks about an existing file, too, and offers no way to turn
+  that off.
+- **Reload from Disk** asks before it gives up unsaved edits. The new text is one edit
+  that can be undone, and the caret and the lines on the screen stay where they are in
+  the text.
+- **Changes by other programs** appear in a document without unsaved edits, in tabs that
+  are behind others, too. With unsaved edits the document says *Conflict: …* instead,
+  and Save refuses until Reload or Save As. A removed file leaves its text in the tab,
+  which says so. A file that is replaced by a link is not followed.
+- **Closing** a document with unsaved edits asks. Cancel, Escape and Enter keep them,
+  and only Discard gives them up. Exit asks for each such document, one after the other.
+- **Edits across files**, such as a rename, change all of their files or none, also when
+  RetroWork or the computer stops in between.
+- **Texts that cannot be restored** after a crash, because their file is gone or leads
+  elsewhere, stay stored, and a dialog offers to save them to new files.
+- **Tests.** `crates/platform/tests/workspace_edit.rs` interrupts an edit before each of
+  its changes, on a file system in memory that keeps all, or only what was synced, and
+  checks that the next start finds all of the edit or nothing of it. It also refuses
+  each change in turn. `crates/platform/tests/document_file.rs` and
+  `document_session.rs` cover saves, conflicts, links and rights,
+  `plugins/editor/tests/editor.rs` the documents, and the headless tests the dialogs.
+- **Limits.** An independent write between the last check and the rename of a save can
+  still be lost. A file that can be written but not read is told apart by its identity,
+  size and time. Editing stops at 4 MiB. Each view of a file that is split has its own
+  editor; see [Editor groups](#editor-groups).
 
 ## Remaining limits
 
@@ -2324,10 +1963,9 @@ prove semantic clarity.
 - Native UI tests exercise selected X11 workflows on Xwayland and Xvfb. They do not establish
   native Wayland, IME, accessibility, scaling or other-platform support. Declared
   observation checks cannot detect a renderer's undeclared interactive elements.
-- Startup state loading remains synchronous; project discovery runs on a worker.
-  A filesystem call
-  already in progress cannot be forcibly cancelled; a timed-out shutdown write
-  may finish later. State directories assume one live application owner.
+- The saved state is read before the window opens. A filesystem call already in progress
+  cannot be forcibly cancelled; a timed-out shutdown write may finish later. State
+  directories assume one live application owner.
 - Settings have their defaults while modules activate. Only the active
   project's settings file applies; when the active project changes its file is
   read anew, so an invalid file applies nothing. Settings that need a restart
@@ -2340,54 +1978,3 @@ prove semantic clarity.
 
 See [refactoring review](refactoring-review.md) for the disposition of each finding
 and the Cargo adapter decision.
-
-## External file changes
-
-One `notify` watcher (the library the file-finder experiment already uses) serves
-all source documents in the Projects plugin. It watches each open file's parent
-directory without recursion, so modification, deletion and atomic replacement by
-rename are all seen. Events only set a flag on the affected document; the single
-source worker rereads flagged files before its next job. Event handling is
-therefore bounded by the number of open documents, not by the number of events,
-and a lost-event error flags every document. A watch ends when its document is
-dropped and the directory watch ends with its last file. A new watch starts
-flagged, so a change made between loading and watching is noticed.
-
-The worker records the document's baseline counter before it reads. The counter
-advances when a save is delivered or a reload is installed. The UI applies the
-result through `DocumentSession::observe`, which:
-
-- ignores a result whose counter no longer matches (a save or reload overtook
-  it) or that arrives while a save runs, and asks for a fresh read, so a stale
-  look never replaces newer state;
-- treats contents equal to the saved baseline as no change, which is how the
-  echo of the document's own save is ignored;
-- lets a clean document adopt different contents through the same path as
-  Reload from Disk;
-- keeps a document with unsaved edits and records `ExternalChange::Modified`,
-  `Removed` or `Unreadable`, shown by the workbench as *Conflict: …* in the
-  save state; a successful reload or save, or the file matching the baseline
-  again, clears it. A clean document whose file was removed is not in conflict:
-  its tab says so, and nothing else needs the user.
-
-A queue overflow or watcher error flags every document and marks every watched
-directory stale, since a removal event may have been lost. A removed or renamed
-watched directory is marked stale too. The worker tries once a second to watch
-stale directories again and, once it succeeds, rereads their files. Opening,
-closing and recovering a directory watch all run under one lock, and each
-directory counts its invalidations, so a recovery that raced with a second
-removal leaves the directory stale and one that raced with the last close
-registers nothing.
-When Undo returns a conflicted document to its saved text, the document asks for
-a fresh look, so the disk copy it had ignored is adopted. A conflict that ends
-without a reload (the disk matches again) replaces its warning in the status bar.
-The worker reads a batch of changed files and notifies the UI once per batch.
-
-A pending manual reload or Save As defers the observation until it completes.
-Read-only documents have no baseline: they show the file's current text and
-report deletion or unreadable contents in their message.
-
-Limits: a writer that truncates before writing can be seen empty first, and a
-clean buffer then shows the empty text briefly before the final contents arrive.
-Observations apply to background tabs as well as the active one. Unwatchable files (for example when the
-system's inotify limit is reached) are reported in Output and not monitored.

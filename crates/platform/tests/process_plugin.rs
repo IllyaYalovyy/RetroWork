@@ -24,6 +24,7 @@ use retrowork_host::{
 use retrowork_platform::{
     CommandId, ModuleId, ModuleState, Package, Platform,
     external::{Effect, Invoke, MAX_QUEUED_REQUESTS, PluginError, PluginProcess, Reply},
+    here,
     test_support::write_script,
 };
 use serde_json::{Value, json};
@@ -644,7 +645,7 @@ touch flooded"#,
         assert_eq!(unrelated.wait(Duration::ZERO), None);
 
         let mut restarted = Platform::builder()
-            .module(Package::load(directory.path()).unwrap())
+            .module(Package::load(here().files(), directory.path()).unwrap())
             .build();
         restarted.execute(&command, None).unwrap();
         assert!(restarted.wait(LIMIT));
@@ -700,6 +701,12 @@ fn wrong_identity_and_missing_executable_are_rejected() {
 
 fn package(directory: &Path, plugin_body: &str, timeout_ms: u64) -> Package {
     script(directory, "plugin.sh", plugin_body);
+    manifest(directory, timeout_ms);
+    Package::load(here().files(), directory).unwrap()
+}
+
+/// Describes a package whose program is `plugin.sh`.
+fn manifest(directory: &Path, timeout_ms: u64) {
     fs::write(
         directory.join("package.toml"),
         format!(
@@ -727,7 +734,6 @@ fn package(directory: &Path, plugin_body: &str, timeout_ms: u64) -> Package {
         ),
     )
     .unwrap();
-    Package::load(directory).unwrap()
 }
 
 fn output(platform: &Platform) -> Vec<String> {
@@ -801,8 +807,8 @@ fn package_command_failure_is_shown_to_the_user() {
 #[test]
 fn package_with_a_missing_executable_is_rejected_with_the_reason() {
     let directory = tempfile::tempdir().unwrap();
-    let package = package(directory.path(), "exit 0\n", 400);
-    fs::remove_file(directory.path().join("plugin.sh")).unwrap();
+    manifest(directory.path(), 400);
+    let package = Package::load(here().files(), directory.path()).unwrap();
     let platform = Platform::builder().module(package).build();
     let ModuleState::Rejected(reason) = &platform.modules()[1].state else {
         panic!("the package must be rejected");

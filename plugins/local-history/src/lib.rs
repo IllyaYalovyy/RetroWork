@@ -20,7 +20,7 @@ use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
     rc::{Rc, Weak},
-    sync::{Arc, atomic::Ordering},
+    sync::Arc,
     time::SystemTime,
 };
 
@@ -28,9 +28,9 @@ use retrowork_editor::{DOCUMENT_SOURCE, DefaultStyle};
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, CommandDefinition, CommandError, CommandId,
     Dependency, DocumentFactory, DocumentId, DocumentKind, DocumentObserver, Inbox, MenuContext,
-    MenuId, Module, ModuleManifest, ModuleResource, OpenedDocument, Setting, SettingDefinition,
-    Shell, ShutdownWorker, Tone, ViewId, core::MENU_FILE, document_file::moved_path,
-    document_session::DocumentSession,
+    MenuId, Module, ModuleManifest, ModuleResource, OpenRequest, OpenedDocument, Setting,
+    SettingDefinition, Shell, ShutdownWorker, Tone, ViewId, core::MENU_FILE,
+    document_file::moved_path, document_session::DocumentSession,
 };
 use retrowork_projects::{ProjectWorkspace, VIEW_FILES, VIEW_TREE};
 use ropey::Rope;
@@ -190,7 +190,7 @@ impl Open {
     fn new(session: DocumentSession, path: PathBuf) -> Self {
         Self {
             path,
-            count: session.baseline().load(Ordering::Acquire),
+            count: session.baseline(),
             text: session.saved_text(),
             session,
         }
@@ -198,7 +198,7 @@ impl Open {
 
     /// The job that keeps what was saved since the last look, or read from disk.
     fn job(&mut self) -> Option<Job> {
-        let count = self.session.baseline().load(Ordering::Acquire);
+        let count = self.session.baseline();
         if std::mem::replace(&mut self.count, count) == count {
             return None;
         }
@@ -401,8 +401,12 @@ impl ModuleResource for LocalHistory {
 }
 
 impl DocumentFactory for LocalHistory {
-    fn open(&self, file: &str, _: &mut CommandContext<'_>) -> Result<OpenedDocument, CommandError> {
-        let file = PathBuf::from(file);
+    fn open(
+        &self,
+        request: &OpenRequest<'_>,
+        _: &mut CommandContext<'_>,
+    ) -> Result<OpenedDocument, CommandError> {
+        let file = PathBuf::from(request.resource);
         let title = title(&file);
         let versions = Rc::new(Versions::new(file.clone(), self.style.get()));
         self.shown.borrow_mut().push(Rc::downgrade(&versions));

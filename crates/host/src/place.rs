@@ -2,7 +2,7 @@
 
 use std::{
     any::Any,
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex, Once, Weak},
     time::Duration,
 };
 
@@ -26,6 +26,8 @@ struct Inner {
     files: Files,
     has_programs: bool,
     works: Works,
+    /// Done once the works may run.
+    prepared: Once,
     running: Arc<Running>,
     programs: Mutex<Programs>,
 }
@@ -45,6 +47,12 @@ impl Place {
         Self::new(Arc::new(Disk), true, works)
     }
 
+    /// The computer this program runs on, whose files are reached through `files`,
+    /// such as [`Guarded`](crate::files::Guarded) ones. Programs do not notice that.
+    pub fn with_files(files: Files, works: Works) -> Self {
+        Self::new(files, true, works)
+    }
+
     /// Files that no program can see.
     pub fn without_programs(files: Files, works: Works) -> Self {
         Self::new(files, false, works)
@@ -55,6 +63,7 @@ impl Place {
             files,
             has_programs,
             works,
+            prepared: Once::new(),
             running: Arc::default(),
             programs: Mutex::default(),
         }))
@@ -86,6 +95,17 @@ impl Place {
     /// Fails only when this program can start no more threads.
     pub fn start<W: Work>(&self, work: W, sink: Sink<W>) -> Result<Handle<W::Request>, Lost> {
         start(self, work, sink)
+    }
+
+    /// Does what comes [before all works](Works::before_all), or waits until another
+    /// thread has done it. When a step crashes, the first work does as well, and the
+    /// others go on without it.
+    pub(crate) fn prepare(&self) {
+        self.0.prepared.call_once_force(|state| {
+            if !state.is_poisoned() {
+                (self.0.works.steps_before_all().iter()).for_each(|step| step(self));
+            }
+        });
     }
 
     /// Asks all works to end, and those that start later as well. Returns whether

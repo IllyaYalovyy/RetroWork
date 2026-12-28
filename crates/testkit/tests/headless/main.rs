@@ -15,6 +15,7 @@ use std::{
     io::Write as _,
     path::{Path, PathBuf},
     rc::Rc,
+    sync::Arc,
     time::Duration,
 };
 
@@ -24,6 +25,7 @@ use gpui::{
     TestAppContext, VisualTestContext, WindowBounds, WindowOptions, point, px, size,
 };
 use retrowork_demo::{Options, build_platform};
+use retrowork_host::files::{Access, Guarded};
 use retrowork_logs::LogsModule;
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, CommandError, CommandId, Dependency,
@@ -87,7 +89,6 @@ fn pass(module: &str, cx: &mut TestAppContext) {
             (driver, packages)
         }
         HeadlessStart::Settings => {
-            cx.background_executor.allow_parking();
             let fixture = tempfile::tempdir().unwrap();
             let platform = build_platform(&Options {
                 settings: Some(fixture.path().join("config/settings.toml")),
@@ -98,13 +99,10 @@ fn pass(module: &str, cx: &mut TestAppContext) {
             (driver, fixture)
         }
         HeadlessStart::EditorGroups => {
-            // rust-analyzer and Cargo run on their own threads.
-            cx.background_executor.allow_parking();
             let folder = tempfile::tempdir().unwrap();
             (groups_window(cx, folder.path()), folder)
         }
         HeadlessStart::TerminalProject => {
-            cx.background_executor.allow_parking();
             let fixture = tempfile::tempdir().unwrap();
             let mut driver = Headless::launch(cx, terminal_platform(fixture.path()));
             driver.files = Some(fixture.path().to_owned());

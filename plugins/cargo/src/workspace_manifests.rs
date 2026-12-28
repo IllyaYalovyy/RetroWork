@@ -7,11 +7,12 @@ use std::{
 
 use glob::{MatchOptions, Pattern};
 use retrowork_host::work::Cancellation;
-use retrowork_platform::document_file::{DocumentFile, identity};
-
+use retrowork_platform::document_file::DocumentFile;
 use retrowork_projects::MAX_DISCOVERY_BYTES;
 use serde::Deserialize;
 use toml::Table;
+
+use crate::identity;
 
 /// Bounds the paths retained by the preflight walk independently of manifest sizes.
 const MAX_MANIFESTS: usize = 16_384;
@@ -170,7 +171,8 @@ pub(super) fn candidates(
 
 fn read_manifest(path: &Path, remaining: &mut u64) -> Result<Option<Manifest>, String> {
     use retrowork_platform::document_file::FileError;
-    match DocumentFile::open_budgeted(path, MAX_DISCOVERY_BYTES as u64, remaining) {
+    let here = retrowork_platform::here();
+    match DocumentFile::open_budgeted(here.files(), path, MAX_DISCOVERY_BYTES as u64, remaining) {
         Ok(file) => Ok(toml::from_str(&file.text()).ok()),
         Err(FileError::TooLarge(_)) => {
             Err("Cargo workspace manifests exceed the preflight read limit".into())

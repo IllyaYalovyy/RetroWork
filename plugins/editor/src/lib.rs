@@ -51,9 +51,8 @@
 //!   files are read when a document loads and when one of them is saved in the
 //!   editor, not when another program changes them.
 //!
-//! One background worker reads, watches and writes files, so the UI thread
-//! never waits on the disk. Its queue is bounded; a full queue rejects the
-//! request and asks the user to retry.
+//! Files are read, watched and written beside them, by works that the documents ask
+//! for. The window never waits for one, so a document appears before its text does.
 //!
 //! Other modules need only [`open_source`] and a dependency on [`MODULE_ID`].
 //! One that must load a file before it knows the place calls
@@ -72,12 +71,13 @@ mod languages;
 mod line_ends;
 mod settings;
 mod text_view;
-mod watch;
+mod works;
 
 use std::{path::Path, rc::Rc};
 
 use history::Direction;
 
+use retrowork_host::work::Works;
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandDefinition, CommandId, DocumentKind, LineBreak,
     LineCommand, LineEdit, MENU_LINE_BREAKS, MenuContext, MenuId, Module, ModuleManifest, Shell,
@@ -294,6 +294,10 @@ impl Module for EditorModule {
         ModuleManifest::bundled(MODULE_ID, "Editor", Version::new(0, 1, 0))
     }
 
+    fn works(&self, works: &mut Works) {
+        works::add_to(works);
+    }
+
     fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
         cx.provide(Rc::new(SaveFormatters::new(cx.module().clone())))?;
         let languages = Rc::new(SourceLanguages::new(cx.module().clone()));
@@ -307,13 +311,13 @@ impl Module for EditorModule {
         let history = Rc::new(history::History::default());
         cx.observe_documents(history.clone());
         cx.observe_documents(Rc::new(auto_save::Saver::new(settings.auto_save.clone())));
-        let factory = Rc::new(
-            document::SourceFactory::new(rules_of, Rc::clone(&history), Rc::clone(&languages))
-                .map_err(|error| ActivationError::new(error.to_string()))?,
+        let factory = document::SourceFactory::new(
+            rules_of,
+            Rc::clone(&history),
+            Rc::clone(&languages),
+            cx.host(),
         );
-        cx.manage(factory.clone());
-        cx.provide(factory.clone())?;
-        cx.document_factory(DocumentKind::literal(DOCUMENT_SOURCE), factory)?;
+        cx.document_factory(DocumentKind::literal(DOCUMENT_SOURCE), Rc::new(factory))?;
 
         let commands = [
             CommandDefinition::new(
@@ -450,8 +454,11 @@ fn register_history(
         let command = CommandId::literal(id);
         let (walker, checker) = (Rc::clone(&history), Rc::clone(&history));
         cx.register_command(
-            CommandDefinition::new(command.clone(), title, move |cx| walker.go(direction, cx))
-                .available_when(move |_, _, _| checker.available(direction)),
+            CommandDefinition::new(command.clone(), title, move |cx| {
+                walker.go(direction, cx);
+                Ok(())
+            })
+            .available_when(move |_, _, _| checker.available(direction)),
         )?;
         cx.menu_item(
             MenuId::literal(MENU_GO),

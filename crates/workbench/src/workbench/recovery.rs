@@ -119,21 +119,34 @@ impl Workbench {
         );
         self.platform.answer_recovery(restore);
         self.leave_dialog(window, cx);
+    }
+
+    /// Offers to save the recovered changes that could not be restored, once for each.
+    /// That is known only after their files were read.
+    pub(super) fn offer_new_refusals(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let refused = self.platform.refused_drafts();
+        let is_new = |draft: &RefusedDraft| !self.offered_drafts.contains(&draft.id);
+        if self.dialog_open || !refused.iter().any(is_new) {
+            return;
+        }
+        // Another dialog may be closing in this turn.
         let owner = cx.weak_entity();
         window.on_next_frame(move |window, cx| {
             let _ = owner.update(cx, |this, cx| this.offer_refused_drafts(window, cx));
         });
     }
 
-    /// Lists the recovered changes that could not be restored because their
-    /// path now opens a different file, each with a button that saves it to a
+    /// Lists the recovered changes that could not be restored, for example because
+    /// their path leads to a different file now, each with a button that saves it to a
     /// new file. The list follows the platform, so a draft whose copy failed
     /// returns for another try. Enter and Escape close the dialog; the changes
     /// stay stored.
     fn offer_refused_drafts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dialog_open || self.platform.refused_drafts().is_empty() {
+        let refused = self.platform.refused_drafts();
+        if self.dialog_open || refused.is_empty() {
             return;
         }
+        (self.offered_drafts).extend(refused.iter().map(|draft| draft.id));
         self.dialog_open = true;
         self.leave_menus(window, cx);
         let owner = cx.weak_entity();

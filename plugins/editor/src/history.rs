@@ -7,16 +7,17 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::VecDeque,
-    path::Path,
+    collections::{BTreeMap, VecDeque},
+    path::{Path, PathBuf},
+    rc::Rc,
 };
 
 use retrowork_platform::{
-    CommandContext, CommandError, Document, DocumentId, DocumentKind, DocumentObserver, Shell,
-    TextPoint, Tone, ViewEvent, document_file,
+    CommandContext, Document, DocumentId, DocumentKind, DocumentObserver, Shell, TextPoint, Tone,
+    ViewEvent, document_file,
 };
 
-use crate::{DOCUMENT_SOURCE, document};
+use crate::{DOCUMENT_SOURCE, works::CheckFiles};
 
 /// How many places each direction keeps; the oldest is forgotten first.
 pub(crate) const HISTORY_LIMIT: usize = 50;
@@ -62,6 +63,10 @@ pub(crate) struct History {
     forward: RefCell<VecDeque<Location>>,
     /// The file and the place that the user looked at last.
     looked_at: RefCell<Option<(String, TextPoint)>>,
+    /// The steps that were asked for. The first one looks at its files.
+    steps: RefCell<VecDeque<Direction>>,
+    /// Where the last step went.
+    went_to: RefCell<Option<Location>>,
 }
 
 impl History {
@@ -86,14 +91,15 @@ impl History {
     }
 
     /// Where the user is: the cursor of the active source document, or of the
-    /// last one while something else is in front. `None` before that document
-    /// has loaded and shown its cursor.
+    /// last one while something else is in front. Before that document has loaded
+    /// it is the place that a step went to there, or `None`.
     fn current(&self, shell: &Shell) -> Option<Location> {
         let document = (shell.active_document())
             .filter(|document| document.kind.as_str() == DOCUMENT_SOURCE)
             .or_else(|| shell.document(self.last_source.get()?))?;
         if document.provider.loaded() != Some(Ok(())) {
-            return None;
+            let place = self.went_to.borrow().clone();
+            return place.filter(|place| place.resource == document.resource);
         }
         let host = if shell.active_document().map(|active| active.id) == Some(document.id) {
             host_of(shell, document.id)
@@ -172,11 +178,49 @@ impl History {
     /// one and whose file can still be read, and keeps the current place for
     /// the way back. Places of files that are gone are dropped and reported in
     /// the status and Output, also while a tab still shows their text.
-    pub(crate) fn go(
+    ///
+    /// The files have to be looked at first. A step that is asked for in the meantime
+    /// follows this one.
+    pub(crate) fn go(self: &Rc<Self>, direction: Direction, cx: &CommandContext<'_>) {
+        let is_waiting = !self.steps.borrow().is_empty();
+        self.steps.borrow_mut().push_back(direction);
+        if !is_waiting {
+            self.look(direction, cx);
+        }
+    }
+
+    /// Asks which files of the places in `direction` can be read, and moves then.
+    fn look(self: &Rc<Self>, direction: Direction, cx: &CommandContext<'_>) {
+        let here = self.current(cx.shell);
+        let mut files: Vec<PathBuf> = Vec::new();
+        for place in self.places(direction).borrow().iter().rev() {
+            let path = Path::new(&place.resource);
+            if Some(place) != here.as_ref() && !files.iter().any(|file| file == path) {
+                files.push(path.to_owned());
+            }
+        }
+        let history = Rc::clone(self);
+        let looked = move |answer, cx: &mut CommandContext<'_>| {
+            match answer {
+                Ok(unreadable) => history.step(direction, &unreadable, cx),
+                Err(reason) => cx.shell.report_failure(reason),
+            }
+            history.steps.borrow_mut().pop_front();
+            let next = history.steps.borrow().front().copied();
+            if let Some(direction) = next {
+                history.look(direction, cx);
+            }
+        };
+        (cx.services.host()).ask(CheckFiles(files), looked).detach();
+    }
+
+    /// Moves one step in `direction`, past the places in the `unreadable` files.
+    fn step(
         &self,
         direction: Direction,
+        unreadable: &BTreeMap<PathBuf, String>,
         cx: &mut CommandContext<'_>,
-    ) -> Result<(), CommandError> {
+    ) {
         let here = self.current(cx.shell);
         let mut skipped = None;
         loop {
@@ -186,7 +230,7 @@ impl History {
             if Some(&place) == here.as_ref() {
                 continue;
             }
-            if let Err(reason) = document::check_file(&place.resource) {
+            if let Some(reason) = unreadable.get(Path::new(&place.resource)) {
                 let message = format!("Skipped {}:{}: {reason}", place.resource, place.point);
                 cx.shell.output().append(&message, Tone::Warning);
                 skipped = Some(message);
@@ -196,6 +240,7 @@ impl History {
                 self.push(direction.reverse(), here);
             }
             cx.shell.set_status("");
+            self.went_to.replace(Some(place.clone()));
             // A place in a review is shown there while the review is open.
             if let Some(host) = place.host {
                 cx.shell.activate_open_document(host);
@@ -210,7 +255,6 @@ impl History {
         if let Some(message) = skipped {
             cx.shell.set_status(message);
         }
-        Ok(())
     }
 }
 

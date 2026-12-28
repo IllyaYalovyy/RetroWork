@@ -4,10 +4,8 @@ use super::*;
 use retrowork_file_finder::project_search::{
     COMMAND_REPLACE, COMMAND_SEARCH, COMMAND_SEARCH_FOLDER, COMMAND_UNDO_REPLACE, VIEW_SEARCH,
 };
-use retrowork_platform::{
-    BarModel, DocumentId, FieldInput, FieldValue, StateStore, TreeModel, TreeNode,
-};
-use std::{ops::Range, path::PathBuf};
+use retrowork_platform::{BarModel, DocumentId, FieldInput, FieldValue, TreeModel, TreeNode};
+use std::{ops::Range, path::PathBuf, time::SystemTime};
 
 /// The list and the bar above it.
 fn search(platform: &Platform) -> (TreeModel, BarModel) {
@@ -269,10 +267,7 @@ fn the_list_is_about_the_projects_that_are_open() {
 fn a_selected_text_is_searched_and_the_options_outlive_a_restart() {
     let (_folder, root) = files("selected", &[("one.rs", "one (two) three\n(two)\n")]);
     let state = tempfile::tempdir().unwrap();
-    let start = || {
-        let store = StateStore::new(state.path().join("state.json"));
-        start(Platform::builder().state_store(store))
-    };
+    let start = || start(Platform::builder().state_file(state.path().join("state.json")));
     let mut platform = start();
     open_project(&mut platform, &root);
     let one = open(&mut platform, &root.join("one.rs"));
@@ -400,41 +395,19 @@ fn a_replacement_leaves_out_what_it_cannot_change_and_is_taken_back_as_a_whole()
 
 #[test]
 fn a_document_whose_file_changes_during_the_check_is_left_out() {
-    use std::{
-        sync::{
-            Mutex,
-            atomic::{AtomicBool, Ordering},
-            mpsc,
-        },
-        time::SystemTime,
-    };
-
     let (_folder, root) = files("replacement-check", &[("open.txt", "old10")]);
     let path = root.join("open.txt");
-    let mut platform = platform();
+    let guard = Guarded::disk();
+    let mut platform = start(Platform::builder().files(Arc::new(guard.clone())));
     open_project(&mut platform, &root);
     let document = open(&mut platform, &path);
     edit(&platform, document, "draft old20");
     find_numbers(&mut platform);
-    let (entered, checking) = mpsc::sync_channel(1);
-    let (resume, wait) = mpsc::sync_channel(1);
-    let once = AtomicBool::new(true);
-    let wait = Mutex::new(wait);
-    let ui = std::thread::current().id();
-    platform.shell_mut().before_workspace_check(move |_| {
-        assert_ne!(std::thread::current().id(), ui);
-        if once.swap(false, Ordering::Relaxed) {
-            entered.send(()).map_err(std::io::Error::other)?;
-            wait.lock()
-                .unwrap()
-                .recv_timeout(Duration::from_secs(5))
-                .map_err(std::io::Error::other)?;
-        }
-        Ok(())
-    });
+    let checked = path.clone();
+    let paused = guard.pause(move |_, path| path == checked);
 
     press(&mut platform, "replace");
-    checking.recv_timeout(Duration::from_secs(5)).unwrap();
+    settle(&mut platform, "the file is in use", |_| paused.has_come());
     assert_eq!(summary(&platform), "Replacing\u{2026}");
     assert_eq!(text(&platform, document), "draft old20");
     let old = fs::metadata(&path).unwrap().modified().unwrap();
@@ -444,7 +417,7 @@ fn a_document_whose_file_changes_during_the_check_is_left_out() {
         .unwrap()
         .set_modified(earlier.unwrap_or(SystemTime::UNIX_EPOCH))
         .unwrap();
-    resume.send(()).unwrap();
+    drop(paused);
     status(&mut platform, "Nothing was replaced: ");
     assert!(platform.shell().status().contains("open.txt"));
     assert_eq!(text(&platform, document), "draft old20");
@@ -462,35 +435,24 @@ fn a_document_whose_file_changes_during_the_check_is_left_out() {
 
 #[test]
 fn a_write_that_fails_leaves_every_file_as_it_was() {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    };
-
     let texts = [("a.txt", "old10"), ("b.txt", "old20")];
     let (_folder, root) = files("replacement-retry", &texts);
     let [first, second] = texts.map(|(name, _)| root.join(name));
-    let mut platform = platform();
+    let guard = Guarded::disk();
+    let mut platform = start(Platform::builder().files(Arc::new(guard.clone())));
     open_project(&mut platform, &root);
-    let fail = Arc::new(AtomicBool::new(true));
-    platform.shell_mut().before_workspace_write({
-        let (first, second, fail) = (first.clone(), second.clone(), fail.clone());
-        move |path| {
-            if path == second && fail.load(Ordering::Relaxed) {
-                assert_eq!(fs::read_to_string(&first)?, "10-old");
-                return Err(std::io::Error::other("second write refused"));
-            }
-            Ok(())
-        }
-    });
     find_numbers(&mut platform);
+    let target = second.clone();
+    let paused = guard.pause(move |access, path| access == Access::Change && path == target);
     press(&mut platform, "replace");
+    settle(&mut platform, "the file is in use", |_| paused.has_come());
+    assert_eq!(fs::read_to_string(&first).unwrap(), "10-old");
+    paused.fail(std::io::Error::other("second write refused"));
     status(&mut platform, "second write refused");
     assert_eq!(fs::read_to_string(&first).unwrap(), "old10");
     assert_eq!(fs::read_to_string(&second).unwrap(), "old20");
     assert!(command(&mut platform, COMMAND_UNDO_REPLACE).is_err());
 
-    fail.store(false, Ordering::Relaxed);
     platform.pump();
     ends(&mut platform);
     press(&mut platform, "replace");

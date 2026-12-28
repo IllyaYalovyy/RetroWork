@@ -91,14 +91,15 @@ impl CheckedAliases {
         documents: LaunchDocuments,
         cancellation: &Cancellation,
     ) -> Result<Self, String> {
+        let here = retrowork_platform::here();
         // A saved root may be invalid or describe membership the editor is replacing.
         let eligible = match provider.workspace_manifest(root) {
             _ if documents.unsaved_paths.is_empty() && candidates.is_empty() => None,
             Some(manifest)
                 if documents.unsaved_paths.contains(&manifest)
-                    || documents
-                        .unsaved_paths
-                        .contains(&retrowork_platform::document_file::identity(&manifest)) =>
+                    || documents.unsaved_paths.contains(
+                        &retrowork_platform::document_file::identity(here.files(), &manifest),
+                    ) =>
             {
                 Some(BTreeSet::from([manifest]))
             }
@@ -147,7 +148,9 @@ impl CheckedAliases {
                 paths
                     .iter()
                     .take_while(|_| !cancellation.is_cancelled())
-                    .find(|path| retrowork_platform::document_file::identity(path) != *backing)
+                    .find(|path| {
+                        retrowork_platform::document_file::identity(here.files(), path) != *backing
+                    })
                     .map(|path| (path.clone(), backing.clone()))
             });
         let moved_open_alias = candidates

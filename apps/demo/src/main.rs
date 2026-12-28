@@ -59,7 +59,7 @@ fn main() -> ExitCode {
     let application = gpui::application().with_assets(gpui::assets::AllAssets);
     application.run(move |cx| {
         retrowork_workbench::init(cx);
-        let mut platform = build_platform(&options);
+        let platform = build_platform(&options);
         if let Some(window) = first {
             window.serve(&platform);
         }
@@ -68,16 +68,6 @@ fn main() -> ExitCode {
             let message =
                 format!("A part of RetroWork failed the last time. {report}:1 tells more");
             platform.shell().output().append(message, Tone::Error);
-        }
-        if options.automation_socket.is_some()
-            && let Some(marker) = std::env::var_os("RETROWORK_TEST_PAUSE_WORKSPACE_EDIT")
-        {
-            pause_workspace_edit(platform.shell_mut(), marker.into());
-        }
-        if options.automation_socket.is_some()
-            && let Some(marker) = std::env::var_os("RETROWORK_TEST_PAUSE_WORKSPACE_CHECK")
-        {
-            pause_workspace_check(platform.shell_mut(), marker.into());
         }
         let last_size = platform.shell().window_size();
         let window_options = WindowOptions {
@@ -153,51 +143,4 @@ fn opened(
         std::process::exit(1);
     }
     cx.activate(true);
-}
-
-/// Lets a native test hold the worker before it checks the search baselines.
-fn pause_workspace_check(shell: &mut retrowork_platform::Shell, marker: std::path::PathBuf) {
-    use std::{
-        fs, io, thread,
-        time::{Duration, Instant},
-    };
-
-    shell.before_workspace_check(move |_| {
-        if !marker.try_exists()? {
-            return Ok(());
-        }
-        fs::write(&marker, "checking")?;
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while marker.try_exists()? {
-            if Instant::now() >= deadline {
-                return Err(io::Error::other("workspace check gate was never released"));
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
-        Ok(())
-    });
-}
-
-/// Gives the native runner a stable interruption point between disk writes.
-fn pause_workspace_edit(shell: &mut retrowork_platform::Shell, marker: std::path::PathBuf) {
-    use std::{
-        io,
-        sync::atomic::{AtomicUsize, Ordering},
-        time::{Duration, Instant},
-    };
-
-    let writes = AtomicUsize::new(0);
-    shell.before_workspace_write(move |path| {
-        if writes.fetch_add(1, Ordering::Relaxed) != 1 {
-            return Ok(());
-        }
-        std::fs::write(&marker, path.as_os_str().as_encoded_bytes())?;
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while marker.try_exists()? && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        Err(io::Error::other(
-            "native test interrupted before the second workspace write",
-        ))
-    });
 }

@@ -15,8 +15,8 @@ use retrowork_editor::{
 };
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, CommandError, CommandId, DocumentFactory,
-    DocumentId, DocumentKind, MenuId, Module, ModuleManifest, OpenedDocument, Platform, Shell,
-    TextModel, TextPoint, ViewContent, ViewEvent, ViewProvider, ViewTarget,
+    DocumentId, DocumentKind, MenuId, Module, ModuleManifest, OpenRequest, OpenedDocument,
+    Platform, Shell, TextModel, TextPoint, ViewContent, ViewEvent, ViewProvider, ViewTarget,
 };
 
 /// A kind of document that is not a source, such as a file search.
@@ -33,7 +33,7 @@ impl ViewProvider for Other {
 impl DocumentFactory for Other {
     fn open(
         &self,
-        _resource: &str,
+        _request: &OpenRequest<'_>,
         _cx: &mut CommandContext<'_>,
     ) -> Result<OpenedDocument, CommandError> {
         Ok(OpenedDocument {
@@ -158,14 +158,18 @@ impl App {
     }
 
     fn back(&mut self) -> String {
-        self.execute(COMMAND_BACK).unwrap();
-        self.show();
-        self.place()
+        self.walk(COMMAND_BACK)
     }
 
     fn forward(&mut self) -> String {
-        self.execute(COMMAND_FORWARD).unwrap();
-        self.show();
+        self.walk(COMMAND_FORWARD)
+    }
+
+    /// Goes to another place, whose file is looked at first.
+    fn walk(&mut self, command: &str) -> String {
+        self.execute(command).unwrap();
+        self.platform.settle(Duration::from_secs(20));
+        self.turn();
         self.place()
     }
 
@@ -310,6 +314,18 @@ fn a_closed_file_is_reopened() {
     app.close_active();
     // The file used before is in front again, and Forward goes on from there.
     assert_eq!(app.place(), "b.src:20");
+    assert_eq!(app.forward(), "c.src:30");
+}
+
+#[test]
+fn steps_that_are_asked_for_at_once_follow_each_other() {
+    let mut app = three_files_with_the_middle_one_closed();
+    app.execute(COMMAND_BACK).unwrap();
+    app.execute(COMMAND_BACK).unwrap();
+    app.platform.settle(Duration::from_secs(20));
+    app.turn();
+    assert_eq!(app.place(), "a.src:10");
+    assert_eq!(app.forward(), "b.src:20");
     assert_eq!(app.forward(), "c.src:30");
 }
 

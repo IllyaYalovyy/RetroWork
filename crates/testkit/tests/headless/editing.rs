@@ -47,7 +47,6 @@ impl Module for LineAction {
 
 #[gpui::test]
 fn typing_moves_no_text_while_gutter_buttons_are_refreshed(cx: &mut TestAppContext) {
-    cx.background_executor.allow_parking();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("note.txt");
     fs::write(&path, "note\n".repeat(200)).unwrap();
@@ -81,7 +80,6 @@ fn typing_moves_no_text_while_gutter_buttons_are_refreshed(cx: &mut TestAppConte
 
 #[gpui::test]
 fn source_gutter_toggles_with_pointer_input_and_tracks_undo(cx: &mut TestAppContext) {
-    cx.background_executor.allow_parking();
     let directory = tempfile::tempdir().unwrap();
     let source = directory.path().join("sample.txt");
     fs::write(&source, "original\n").unwrap();
@@ -134,7 +132,7 @@ fn editing_preserves_undo_blocks_dirty_close_and_keeps_edits_through_disk_confli
     impl DocumentFactory for Source {
         fn open(
             &self,
-            _: &str,
+            _: &retrowork_platform::OpenRequest<'_>,
             _: &mut retrowork_platform::CommandContext<'_>,
         ) -> Result<OpenedDocument, retrowork_platform::CommandError> {
             Ok(OpenedDocument {
@@ -175,7 +173,7 @@ fn editing_preserves_undo_blocks_dirty_close_and_keeps_edits_through_disk_confli
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("source.txt");
         std::fs::write(&path, original).unwrap();
-        let file = DocumentFile::open(path, 128).unwrap();
+        let file = DocumentFile::open(retrowork_platform::here().files(), &path, 128).unwrap();
         let model = SourceModel {
             text: file.text(),
             editing: Some(DocumentSession::new(file)),
@@ -253,7 +251,8 @@ fn editing_preserves_undo_blocks_dirty_close_and_keeps_edits_through_disk_confli
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("source.txt");
     std::fs::write(&path, "original").unwrap();
-    let file = DocumentFile::open(&path, 128).unwrap();
+    let here = retrowork_platform::here();
+    let file = DocumentFile::open(here.files(), &path, 128).unwrap();
     let session = DocumentSession::new(file);
     let model = SourceModel {
         text: "original".into(),
@@ -278,10 +277,11 @@ fn editing_preserves_undo_blocks_dirty_close_and_keeps_edits_through_disk_confli
     ui.type_text("mine").unwrap();
     ui.expect_text("doc.save-state", "Modified").unwrap();
     std::fs::write(&path, "theirs").unwrap();
-    let baseline = session
-        .baseline()
-        .load(std::sync::atomic::Ordering::Acquire);
-    session.observe(Disk::read(&path, 128), baseline);
+    let observe = || {
+        let found = Disk::read(here.files(), &path, 128, None);
+        session.observe(found, session.baseline());
+    };
+    observe();
     ui.expect_text("doc.save-state", "Conflict: file changed on disk")
         .unwrap();
     ui.expect_text("doc.source", "mine").unwrap();
@@ -289,10 +289,7 @@ fn editing_preserves_undo_blocks_dirty_close_and_keeps_edits_through_disk_confli
     ui.expect_present("dialog.discard.cancel").unwrap();
     ui.press("escape").unwrap();
     std::fs::remove_file(&path).unwrap();
-    let baseline = session
-        .baseline()
-        .load(std::sync::atomic::Ordering::Acquire);
-    session.observe(Disk::read(&path, 128), baseline);
+    observe();
     ui.expect_text("doc.save-state", "Conflict: file deleted on disk")
         .unwrap();
     ui.expect_text("doc.source", "mine").unwrap();
@@ -315,11 +312,11 @@ fn save_picker_cancellation_and_response_keep_the_original_document_identity(
     impl DocumentFactory for Provider {
         fn open(
             &self,
-            resource: &str,
+            request: &retrowork_platform::OpenRequest<'_>,
             _: &mut retrowork_platform::CommandContext<'_>,
         ) -> Result<OpenedDocument, retrowork_platform::CommandError> {
             Ok(OpenedDocument {
-                title: resource.into(),
+                title: request.resource.into(),
                 provider: Rc::new(Provider),
             })
         }
@@ -395,7 +392,6 @@ fn save_picker_cancellation_and_response_keep_the_original_document_identity(
 
 #[gpui::test]
 fn rust_sources_highlight_while_typing_incomplete_code_and_unicode(cx: &mut TestAppContext) {
-    cx.background_executor.allow_parking();
     let directory = tempfile::tempdir().unwrap();
     let notes = directory.path().join("notes.txt");
     let main = directory.path().join("main.rs");
@@ -455,7 +451,6 @@ fn rust_sources_highlight_while_typing_incomplete_code_and_unicode(cx: &mut Test
 
 #[gpui::test]
 fn save_all_operates_background_source_tabs_without_switching_them(cx: &mut TestAppContext) {
-    cx.background_executor.allow_parking();
     let directory = tempfile::tempdir().unwrap();
     let first = directory.path().join("first.rs");
     let second = directory.path().join("second.rs");
@@ -520,7 +515,6 @@ fn save_all_operates_background_source_tabs_without_switching_them(cx: &mut Test
 
 #[gpui::test]
 fn save_as_asks_before_replacing_and_only_its_button_agrees(cx: &mut TestAppContext) {
-    cx.background_executor.allow_parking();
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().canonicalize().unwrap();
     let (original, target) = (root.join("source.rs"), root.join("target.rs"));
@@ -582,7 +576,6 @@ fn save_as_asks_before_replacing_and_only_its_button_agrees(cx: &mut TestAppCont
 
 #[gpui::test]
 fn a_text_from_disk_replaces_the_shown_one_in_its_place(cx: &mut TestAppContext) {
-    cx.background_executor.allow_parking();
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("source.rs");
     fs::write(&path, "original").unwrap();
@@ -652,7 +645,6 @@ fn a_text_from_disk_replaces_the_shown_one_in_its_place(cx: &mut TestAppContext)
 
 #[gpui::test]
 fn commands_act_on_the_cursor_the_editor_shows(cx: &mut TestAppContext) {
-    cx.background_executor.allow_parking();
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("source.rs");
     fs::write(&path, "fn main() {}\nlet value = 1;\n").unwrap();
@@ -706,7 +698,6 @@ fn editing_platform(settings: &Path, files: &[&Path]) -> Platform {
 
 #[gpui::test]
 fn tab_and_enter_insert_the_indentation_in_effect(cx: &mut TestAppContext) {
-    cx.background_executor.allow_parking();
     let directory = tempfile::tempdir().unwrap();
     let settings = directory.path().join("settings.toml");
     fs::write(&settings, "[editor]\ntab-width = 2\n").unwrap();
@@ -774,7 +765,6 @@ fn theme_is_dark(driver: &mut Headless) -> bool {
 fn the_theme_font_and_tab_width_settings_apply_to_open_editors_without_restart(
     cx: &mut TestAppContext,
 ) {
-    cx.background_executor.allow_parking();
     let directory = tempfile::tempdir().unwrap();
     let settings = directory.path().join("settings.toml");
     let file = directory.path().join("main.rs");
@@ -849,7 +839,6 @@ fn the_theme_font_and_tab_width_settings_apply_to_open_editors_without_restart(
 fn desktop_themes_apply_from_view_and_keep_the_open_editor(cx: &mut TestAppContext) {
     use gpui::component::ActiveTheme as _;
 
-    cx.background_executor.allow_parking();
     let directory = tempfile::tempdir().unwrap();
     let settings = directory.path().join("settings.toml");
     let file = directory.path().join("main.rs");
@@ -923,7 +912,6 @@ fn desktop_themes_apply_from_view_and_keep_the_open_editor(cx: &mut TestAppConte
 
 #[gpui::test]
 fn the_window_is_zoomed_as_a_whole(cx: &mut TestAppContext) {
-    cx.background_executor.allow_parking();
     let directory = tempfile::tempdir().unwrap();
     let settings = directory.path().join("settings.toml");
     let file = directory.path().join("main.rs");
@@ -983,7 +971,6 @@ pub(crate) fn open_test_source(mut platform: Platform, path: &Path) -> Platform 
 
 #[gpui::test]
 fn find_and_replace_search_the_source_by_keyboard_and_pointer(cx: &mut TestAppContext) {
-    cx.background_executor.allow_parking();
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("notes.txt");
     fs::write(&path, "one two\nTwo two three\nthree_two two\n").unwrap();
@@ -997,7 +984,6 @@ fn find_and_replace_search_the_source_by_keyboard_and_pointer(cx: &mut TestAppCo
 /// in another file.
 #[gpui::test]
 fn the_last_search_goes_on_without_the_bar_and_in_other_files(cx: &mut TestAppContext) {
-    cx.background_executor.allow_parking();
     let directory = tempfile::tempdir().unwrap();
     let settings = directory.path().join("settings.toml");
     let [first, second] = ["first.txt", "second.txt"].map(|name| directory.path().join(name));
@@ -1051,7 +1037,6 @@ fn the_last_search_goes_on_without_the_bar_and_in_other_files(cx: &mut TestAppCo
 /// text when they are left.
 #[gpui::test]
 fn the_selected_lines_are_searched_and_replaced_alone(cx: &mut TestAppContext) {
-    cx.background_executor.allow_parking();
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("notes.txt");
     fs::write(&path, "red\nred green\nblue red\nred\n").unwrap();
@@ -1095,7 +1080,6 @@ fn the_selected_lines_are_searched_and_replaced_alone(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn line_commands_and_bracket_matching_work_by_keyboard_and_pointer(cx: &mut TestAppContext) {
-    cx.background_executor.allow_parking();
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("main.rs");
     fs::write(&path, "fn main() {}\n").unwrap();
@@ -1109,7 +1093,6 @@ fn line_commands_and_bracket_matching_work_by_keyboard_and_pointer(cx: &mut Test
 
 #[gpui::test]
 fn sample_language_pairs_and_comments_through_editor_input(cx: &mut TestAppContext) {
-    cx.background_executor.allow_parking();
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join(scenarios::SAMPLE_SOURCE);
     fs::write(&path, "start").unwrap();
@@ -1148,7 +1131,6 @@ fn select_first_line(ui: &mut Ui<'_>, reversed: bool, text: &str) {
 /// keep the selection on the same text and its direction, and are one undo each.
 #[gpui::test]
 fn indent_and_outdent_skip_the_line_a_selection_ends_before(cx: &mut TestAppContext) {
-    cx.background_executor.allow_parking();
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("main.rs");
     fs::write(&path, "alpha\nbeta\ngamma\n").unwrap();
@@ -1186,7 +1168,6 @@ fn indent_and_outdent_skip_the_line_a_selection_ends_before(cx: &mut TestAppCont
 /// After the undo of a line command, typing goes on where the caret was.
 #[gpui::test]
 fn undoing_a_line_command_puts_the_caret_back(cx: &mut TestAppContext) {
-    cx.background_executor.allow_parking();
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("main.rs");
     fs::write(&path, "alpha\nbeta\n").unwrap();
@@ -1207,7 +1188,6 @@ fn undoing_a_line_command_puts_the_caret_back(cx: &mut TestAppContext) {
 /// The size of the letters, folding, wrapping and several carets, all by key.
 #[gpui::test]
 fn text_is_zoomed_folded_and_typed_in_several_places(cx: &mut TestAppContext) {
-    cx.background_executor.allow_parking();
     let directory = tempfile::tempdir().unwrap();
     let settings = directory.path().join("settings.toml");
     let path = directory.path().join("main.sh");
@@ -1350,7 +1330,6 @@ impl ViewProvider for Offers {
 fn names_at_the_caret_are_chosen_with_keys_or_the_mouse(cx: &mut TestAppContext) {
     const LIST: &str = "source.choices";
     const ABOUT: &str = "source.choices.text";
-    cx.background_executor.allow_parking();
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().join("note.txt");
     fs::write(&path, "na\n").unwrap();
@@ -1399,7 +1378,6 @@ fn names_at_the_caret_are_chosen_with_keys_or_the_mouse(cx: &mut TestAppContext)
 /// what is typed.
 #[gpui::test]
 fn keys_follow_the_words_lines_and_comments_of_code(cx: &mut TestAppContext) {
-    cx.background_executor.allow_parking();
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("run.sh");
     fs::write(&path, "# one two\nfind() {\n    self.lines.iter()\n}\n").unwrap();
@@ -1446,7 +1424,6 @@ fn keys_follow_the_words_lines_and_comments_of_code(cx: &mut TestAppContext) {
 /// leave the caret in its line.
 #[gpui::test]
 fn the_middle_button_inserts_and_scrolling_leaves_the_caret(cx: &mut TestAppContext) {
-    cx.background_executor.allow_parking();
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("notes.txt");
     fs::write(&path, format!("alpha beta{}", "\n".repeat(200))).unwrap();

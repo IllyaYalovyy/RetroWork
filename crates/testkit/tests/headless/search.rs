@@ -4,7 +4,6 @@ use super::*;
 
 #[gpui::test]
 fn matches_are_replaced_in_the_checked_lines_and_taken_back(cx: &mut TestAppContext) {
-    cx.background_executor.allow_parking();
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path().canonicalize().unwrap();
     retrowork_projects::config::ProjectConfig::new(
@@ -59,7 +58,6 @@ fn matches_are_replaced_in_the_checked_lines_and_taken_back(cx: &mut TestAppCont
 
 #[gpui::test]
 fn each_file_with_a_match_shows_it_in_the_same_tab(cx: &mut TestAppContext) {
-    cx.background_executor.allow_parking();
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path().canonicalize().unwrap();
     let empty = "\n".repeat(200);
@@ -148,8 +146,6 @@ fn finder_window(cx: &mut TestAppContext, folder: &Path) -> Headless {
 
 #[gpui::test]
 fn file_finder_workflow_runs_by_keyboard_menu_and_pointer(cx: &mut TestAppContext) {
-    // The finder reads directories and matches on its own thread.
-    cx.background_executor.allow_parking();
     let folder = tempfile::tempdir().unwrap();
     let mut window = finder_window(cx, folder.path());
     if let Err(error) = scenarios::search_and_open_files(&mut Ui::new(&mut window)) {
@@ -159,7 +155,6 @@ fn file_finder_workflow_runs_by_keyboard_menu_and_pointer(cx: &mut TestAppContex
 
 #[gpui::test]
 fn an_empty_window_offers_what_to_begin_with(cx: &mut TestAppContext) {
-    cx.background_executor.allow_parking();
     let folder = tempfile::tempdir().unwrap();
     let mut driver = finder_window(cx, folder.path());
     let mut ui = Ui::new(&mut driver);
@@ -199,7 +194,6 @@ fn history_window(cx: &mut TestAppContext, folder: &Path) -> Headless {
 
 #[gpui::test]
 fn back_and_forward_walk_the_history_by_keyboard_and_menu(cx: &mut TestAppContext) {
-    cx.background_executor.allow_parking();
     let folder = tempfile::tempdir().unwrap();
     let mut window = history_window(cx, folder.path());
     if let Err(error) = scenarios::walk_navigation_history(&mut Ui::new(&mut window)) {

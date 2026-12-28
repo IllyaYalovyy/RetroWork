@@ -788,7 +788,7 @@ fn open_working_file(shell: &mut Shell, path: &Path) -> Result<bool, CommandErro
     };
     shell.open_document_at_checked_path(
         retrowork_platform::DocumentKind::literal(retrowork_editor::DOCUMENT_SOURCE),
-        resolved,
+        &resolved,
         retrowork_editor::open_event(),
     )?;
     Ok(true)
@@ -832,6 +832,7 @@ fn contribute_profile(cx: &mut ActivationContext<'_>) -> Result<(), ActivationEr
 
 #[cfg(test)]
 mod tests {
+    use retrowork_host::files::Guarded;
     use retrowork_platform::{Platform, ViewTarget};
 
     use super::*;
@@ -852,6 +853,7 @@ mod tests {
         }
     }
 
+    #[track_caller]
     pub(super) fn await_git(platform: &mut Platform, mut ready: impl FnMut(&Platform) -> bool) {
         let deadline = Instant::now() + Duration::from_secs(5);
         while !ready(platform) {
@@ -1641,58 +1643,67 @@ mod tests {
     }
 
     #[test]
-    fn queued_changes_open_rejects_a_replaced_file_or_parent() {
+    fn a_file_that_is_replaced_by_a_link_while_it_opens_is_not_followed() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
-        let project = root.join("project");
-        let outside = root.join("outside");
+        let (project, outside) = (root.join("project"), root.join("outside"));
         let parked = root.join("parked");
         std::fs::create_dir(&project).unwrap();
         std::fs::create_dir(&outside).unwrap();
-        let file = project.join("file.txt");
-        let target = outside.join("file.txt");
+        let (file, target) = (project.join("file.txt"), outside.join("file.txt"));
         std::fs::write(&file, "project\n").unwrap();
         std::fs::write(&target, "outside\n").unwrap();
+        let link = |to: &Path, path: &Path| {
+            std::fs::rename(path, &parked).unwrap();
+            std::os::unix::fs::symlink(to, path).unwrap();
+        };
 
-        let mut platform = platform();
-        let dispatch = |platform: &mut Platform| platform.flush_requests();
-        open_working_file(platform.shell_mut(), &file).unwrap();
-        std::fs::rename(&file, &parked).unwrap();
-        std::os::unix::fs::symlink(&target, &file).unwrap();
-        assert!(
-            dispatch(&mut platform)
-                .unwrap_err()
-                .to_string()
-                .contains("working path changed")
-        );
-        assert!(platform.shell().documents().is_empty());
+        let files = Guarded::disk();
+        let mut platform = (Platform::builder().files(Arc::new(files.clone())))
+            .module(retrowork_editor::EditorModule)
+            .module(ProjectsModule::default())
+            .build();
+        let open = |platform: &mut Platform| {
+            assert!(open_working_file(platform.shell_mut(), &file).unwrap());
+            platform.flush_requests().unwrap();
+        };
+        let shown = |platform: &Platform| {
+            let document = platform.shell().active_document().unwrap();
+            assert_eq!(document.resource, file.to_str().unwrap());
+            (document.provider.session()).map(|session| session.text().to_string())
+        };
+        let message = |platform: &Platform| {
+            let document = platform.shell().active_document().unwrap().id;
+            match platform.document_content(document) {
+                Some(ViewContent::Source(source)) => source.message,
+                _ => panic!("the file must be shown as a source"),
+            }
+        };
+        let looked_at = file.clone();
+        let paused = files.pause(move |_, path| path == looked_at);
+        open(&mut platform);
+        await_git(&mut platform, |_| paused.has_come());
+        link(&target, &file);
+        drop(paused);
+        await_git(&mut platform, |platform| {
+            message(platform).contains("it now resolves to")
+        });
+        assert_eq!(shown(&platform), None);
         std::fs::remove_file(&file).unwrap();
         std::fs::rename(&parked, &file).unwrap();
+        platform
+            .execute(&CommandId::literal(retrowork_editor::COMMAND_RELOAD), None)
+            .unwrap();
+        await_git(&mut platform, |platform| shown(platform).is_some());
+        assert_eq!(shown(&platform).unwrap(), "project\n");
 
-        open_working_file(platform.shell_mut(), &file).unwrap();
-        dispatch(&mut platform).unwrap();
-        assert_eq!(
-            platform.shell().active_document().unwrap().resource,
-            file.to_str().unwrap()
-        );
-        retrowork_editor::open_source_file(platform.shell_mut(), &target);
-        dispatch(&mut platform).unwrap();
-        open_working_file(platform.shell_mut(), &file).unwrap();
-        dispatch(&mut platform).unwrap();
-
-        open_working_file(platform.shell_mut(), &file).unwrap();
-        std::fs::rename(&project, &parked).unwrap();
-        std::os::unix::fs::symlink(&outside, &project).unwrap();
-        assert!(
-            dispatch(&mut platform)
-                .unwrap_err()
-                .to_string()
-                .contains("working path changed")
-        );
-        assert_eq!(
-            platform.shell().active_document().unwrap().resource,
-            file.to_str().unwrap()
-        );
+        // The open document keeps its text when its folder is replaced.
+        open(&mut platform);
+        link(&outside, &project);
+        await_git(&mut platform, |platform| {
+            (platform.shell().status()).contains("cannot read file on disk")
+        });
+        assert_eq!(shown(&platform).unwrap(), "project\n");
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "outside\n");
     }
 

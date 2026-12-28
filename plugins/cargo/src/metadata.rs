@@ -9,10 +9,11 @@ use cargo_metadata::{
     CrateType, DependencyKind, Metadata, Package, Source, TargetKind as CargoKind,
 };
 use retrowork_host::task::Captured;
-use retrowork_platform::document_file::identity;
 use retrowork_projects::model::{
     PackageDependency, Project, Target, TargetKind, Unit, WorkspaceDetails,
 };
+
+use crate::identity;
 
 pub(super) fn read(output: &Captured) -> Result<Metadata, String> {
     if !output.outcome.succeeded() {

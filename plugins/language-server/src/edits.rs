@@ -12,9 +12,10 @@ use lsp_types::{
 use retrowork_editor::MAX_SOURCE_BYTES;
 use retrowork_platform::{
     DocumentId, Shell, TextPoint,
-    document_file::{DocumentFile, FileIdentity, digest},
+    document_file::{Baseline, Digest, DocumentFile, FileIdentity},
     document_session::Blank as Places,
-    workspace_edit::{FileImage, Target, WorkspaceEdit as CheckedEdit},
+    here,
+    workspace_edit::{Captured, FileImage, Target, WorkspaceEdit as CheckedEdit},
 };
 use ropey::Rope;
 use serde::Deserialize;
@@ -135,7 +136,7 @@ pub(crate) struct Known(pub(crate) Vec<KnownDocument>);
 #[derive(Default)]
 pub(crate) struct DiskSnapshot {
     root: PathBuf,
-    files: BTreeMap<PathBuf, Option<(Option<FileIdentity>, String)>>,
+    files: BTreeMap<PathBuf, Option<(FileIdentity, Digest)>>,
     complete: bool,
     directories: BTreeSet<PathBuf>,
 }
@@ -157,6 +158,8 @@ impl DiskSnapshot {
             complete: true,
             ..Self::default()
         };
+        let here = here();
+        let files = here.files();
         let walk = ignore::WalkBuilder::new(&snapshot.root)
             .hidden(false)
             .require_git(false)
@@ -185,12 +188,10 @@ impl DiskSnapshot {
                 .file_type()
                 .filter(|kind| kind.is_file())
                 .and_then(|_| {
-                    DocumentFile::open_budgeted(entry.path(), MAX_SOURCE_BYTES, remaining).ok()
+                    DocumentFile::open_budgeted(files, entry.path(), MAX_SOURCE_BYTES, remaining)
+                        .ok()
                 })
-                .map(|file| {
-                    let text = file.text();
-                    (file.file_identity(), digest(&Rope::from_str(&text)))
-                });
+                .map(|file| (file.file_identity(), *file.digest()));
             snapshot.files.insert(entry.into_path(), fingerprint);
         }
         snapshot
@@ -219,7 +220,7 @@ impl DiskSnapshot {
             if self.root.as_os_str().is_empty() || !path.starts_with(&self.root) {
                 return Err(EditError::Changed(path.display().to_string()));
             }
-            let target = Target::capture(shell, path.to_owned(), MAX_SOURCE_BYTES)?;
+            let target = target_with_file(shell, path)?;
             self.check(path, &target)?;
             if let Some((_, image)) = target.closed() {
                 total += image.text().len();
@@ -233,8 +234,8 @@ impl DiskSnapshot {
     }
 
     fn check(&self, path: &Path, target: &Target) -> Result<(), EditError> {
-        let matches = if let Some((file, image)) = target.closed() {
-            self.matches_file(path, file, image.text())
+        let matches = if let Some((file, _)) = target.closed() {
+            self.matches_file(path, file)
         } else {
             // The file is created together with its folder if that is missing.
             let folder = path.ancestors().skip(1).find(|folder| folder.exists());
@@ -249,14 +250,16 @@ impl DiskSnapshot {
         }
     }
 
-    fn matches_file(&self, path: &Path, file: &DocumentFile, text: &str) -> bool {
-        self.files
-            .get(path)
-            .and_then(Option::as_ref)
-            .is_some_and(|(identity, hash)| {
-                file.file_identity() == *identity && digest(&Rope::from_str(text)) == *hash
-            })
+    fn matches_file(&self, path: &Path, file: &Baseline) -> bool {
+        let known = self.files.get(path).and_then(Option::as_ref);
+        known.is_some_and(|known| *known == (file.file_identity(), *file.digest()))
     }
+}
+
+/// What is at `path`, with its file, so that it can be moved or removed.
+fn target_with_file(shell: &Shell, path: &Path) -> Result<Target, EditError> {
+    let captured = Captured::read(here().files(), path.to_owned(), MAX_SOURCE_BYTES);
+    Ok(Target::new(shell, captured)?)
 }
 
 /// Converts the response, keeping the server's operation order. The legacy
@@ -399,6 +402,7 @@ impl Planned {
         disk: &DiskSnapshot,
         synchronized: &BTreeSet<PathBuf>,
         path: &Path,
+        goes_away: bool,
     ) -> Result<Self, EditError> {
         let name = file_name(path);
         if (disk.root.as_os_str().is_empty() || !path.starts_with(&disk.root))
@@ -406,7 +410,13 @@ impl Planned {
         {
             return Err(EditError::Changed(path.display().to_string()));
         }
-        let target = Target::capture(shell, path.to_owned(), MAX_SOURCE_BYTES)?;
+        // Only the text of an open document counts, unless its file goes away.
+        let open = if goes_away {
+            None
+        } else {
+            Target::of_open_document(shell, path, MAX_SOURCE_BYTES)?
+        };
+        let target = open.map_or_else(|| target_with_file(shell, path), Ok)?;
         let (image, version) = match target.open() {
             Some((document, session, revision)) => {
                 let at = known
@@ -523,6 +533,12 @@ pub(crate) fn plan(
     {
         return Err(EditError::TooMany);
     }
+    let gone: BTreeSet<_> = (operations.iter())
+        .filter_map(|operation| match operation {
+            Operation::Delete(path) | Operation::Rename(path, _) => Some(path.as_path()),
+            _ => None,
+        })
+        .collect();
     let mut planned = BTreeMap::<PathBuf, Planned>::new();
     let mut before_bytes = 0;
     let mut at = |path: &Path| {
@@ -530,7 +546,8 @@ pub(crate) fn plan(
             if planned.len() >= MAX_PATHS {
                 return Err(EditError::TooMany);
             }
-            let file = Planned::capture(shell, known, disk, synchronized, path)?;
+            let goes_away = gone.contains(path);
+            let file = Planned::capture(shell, known, disk, synchronized, path, goes_away)?;
             before_bytes += file.file.as_ref().map_or(0, |file| file.image.text().len());
             if before_bytes > MAX_PREVIEW_BYTES {
                 return Err(EditError::PreviewTooLarge);
@@ -611,7 +628,7 @@ pub(crate) fn plan(
                 entry.target.change(None, Vec::new(), None)?
             };
             if let Some(saved) = change.removed_file()
-                && !disk.matches_file(&path, saved, &saved.text())
+                && !disk.matches_file(&path, saved)
             {
                 return Err(EditError::Changed(path.display().to_string()));
             }

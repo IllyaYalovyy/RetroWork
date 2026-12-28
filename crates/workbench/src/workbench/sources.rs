@@ -1303,7 +1303,8 @@ mod tests {
     use gpui::TestAppContext;
     use retrowork_platform::{
         ActivationContext, ActivationError, CommandContext, CommandError, DocumentFactory,
-        DocumentKind, Module, ModuleManifest, OpenedDocument, Shell, SourceLanguage, ViewProvider,
+        DocumentKind, Module, ModuleManifest, OpenRequest, OpenedDocument, Shell, SourceLanguage,
+        ViewProvider,
     };
 
     /// A read-only Rust document whose text keeps its identity between frames.
@@ -1325,7 +1326,7 @@ mod tests {
     impl DocumentFactory for RustSource {
         fn open(
             &self,
-            _: &str,
+            _: &OpenRequest<'_>,
             _: &mut CommandContext<'_>,
         ) -> Result<OpenedDocument, CommandError> {
             Ok(OpenedDocument {
@@ -1476,14 +1477,14 @@ mod tests {
     impl DocumentFactory for EditableSources {
         fn open(
             &self,
-            resource: &str,
+            request: &OpenRequest<'_>,
             _: &mut CommandContext<'_>,
         ) -> Result<OpenedDocument, CommandError> {
             let (_, source) = (self.0.iter())
-                .find(|(name, _)| name == resource)
+                .find(|(name, _)| name == request.resource)
                 .expect("the test made the document");
             Ok(OpenedDocument {
-                title: resource.into(),
+                title: request.resource.into(),
                 provider: Rc::new(source.clone()),
             })
         }
@@ -1526,6 +1527,7 @@ mod tests {
                 std::fs::write(&path, source).unwrap();
                 let session = DocumentSession::new(
                     retrowork_platform::document_file::DocumentFile::open(
+                        retrowork_platform::here().files(),
                         &path,
                         source.len() as u64,
                     )
@@ -2219,7 +2221,7 @@ mod tests {
     impl DocumentFactory for Switchable {
         fn open(
             &self,
-            _: &str,
+            _: &OpenRequest<'_>,
             _: &mut CommandContext<'_>,
         ) -> Result<OpenedDocument, CommandError> {
             Ok(OpenedDocument {

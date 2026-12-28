@@ -2,15 +2,14 @@
 //! Replace, Go to Line and the line commands.
 //!
 //! The file commands act on the active source document or on the document
-//! named by a `document` argument, and hand the work to that document so its
-//! worker performs all file access. The search commands only ask the front end
+//! named by a `document` argument, and leave the files to that document. The search commands only ask the front end
 //! to show its bar for the active source; the text is searched and changed
 //! there, as the user's own edits. The line commands do the same: they ask the
 //! front end to change the selected lines of the active editable source.
 
 use crate::{
     COMMAND_NEW_FILE, COMMAND_OPEN_FILE, COMMAND_SAVE_AS, DOCUMENT_SOURCE,
-    document::{PathEvent, Reload, SourceFactory},
+    document::{self, Reload, SaveAs},
 };
 use retrowork_platform::{
     CloseError, CommandContext, CommandError, CommandId, Document, DocumentId, FocusTarget,
@@ -23,11 +22,8 @@ use std::path::{Path, PathBuf};
 /// Requests an empty file or creates the path confirmed by the system picker.
 pub(crate) fn new_file(cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
     if let Some(path) = chosen_path(cx)? {
-        return cx
-            .services
-            .get::<SourceFactory>()
-            .ok_or_else(|| CommandError::failed("Source worker is closed"))?
-            .create(path, cx);
+        document::create_file(path, cx);
+        return Ok(());
     }
     let directory = cx
         .shell
@@ -75,7 +71,7 @@ fn chosen_path(cx: &CommandContext<'_>) -> Result<Option<PathBuf>, CommandError>
         .transpose()
 }
 
-/// Saves the target document on its worker.
+/// Saves the target document.
 pub(crate) fn save(cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
     let (document, _) = save_target(cx.shell, cx.args).map_err(CommandError::failed)?;
     deliver(
@@ -118,10 +114,7 @@ pub(crate) fn can_save(shell: &Shell, args: Option<&serde_json::Value>) -> Resul
 pub(crate) fn reload(cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
     let document = reload_target(cx.shell, cx.args).map_err(CommandError::failed)?;
     cx.shell
-        .discard_then(
-            document,
-            ViewEvent::Native(NativeValue::new(Reload(document))),
-        )
+        .discard_then(document, ViewEvent::Native(NativeValue::new(Reload)))
         .map_err(CommandError::failed)
 }
 
@@ -249,7 +242,7 @@ pub(crate) fn save_as(cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
             .map_err(|_| CommandError::failed("Invalid destination path"))?;
         deliver(
             document,
-            ViewEvent::Native(NativeValue::new(PathEvent::Selected { document, path })),
+            ViewEvent::Native(NativeValue::new(SaveAs::Path(path))),
             cx,
         )
     } else {

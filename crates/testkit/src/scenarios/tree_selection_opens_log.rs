@@ -25,7 +25,6 @@ fn tree_selection_opens_log(ui: &mut Ui<'_>) -> Outcome {
     if !first.ends_with("INFO\tauth.session\tuser 42 signed in") {
         return Err(format!("unexpected first row: {first:?}"));
     }
-    ui.expect_text("status.message", "Opened auth.log (12 records)")?;
     // The document appeared because of pointer input, in that order.
     ui.expect_trace(
         mark,

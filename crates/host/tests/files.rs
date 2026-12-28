@@ -13,7 +13,7 @@ use std::{
 use notify::RecursiveMode;
 use proptest::prelude::*;
 use retrowork_host::files::{
-    Disk, Files, Kind, Memory, Moment, Open, TemporaryFile, TemporaryFolder,
+    Access, Disk, Files, Guarded, Kind, Memory, Moment, Open, TemporaryFile, TemporaryFolder,
 };
 
 /// Runs a check with an empty folder on the disk, then with one in memory.
@@ -466,6 +466,17 @@ fn a_temporary_file_goes_unless_it_gets_a_name() {
 }
 
 #[test]
+fn a_temporary_file_can_have_the_rights_of_any_new_file() {
+    everywhere(|files, home| {
+        let usual = home.join("usual");
+        files.write(&usual, b"").unwrap();
+        let file = TemporaryFile::with_usual_rights(files, home, "").unwrap();
+        let mode = |path| files.metadata(path).unwrap().mode;
+        assert_eq!(mode(file.path()), mode(&usual));
+    });
+}
+
+#[test]
 fn a_temporary_folder_goes_with_everything_in_it() {
     everywhere(|files, home| {
         let folder = TemporaryFolder::new(files, home, "work-").unwrap();
@@ -477,6 +488,164 @@ fn a_temporary_folder_goes_with_everything_in_it() {
         let kept = TemporaryFolder::new(files, home, "").unwrap().keep();
         assert!(files.is_dir(&kept));
     });
+}
+
+#[test]
+fn a_guard_decides_about_each_use() {
+    everywhere(|files, home| {
+        let (kept, free) = (home.join("kept"), home.join("free"));
+        files.write(&kept, b"old").unwrap();
+        let of_kept = kept.clone();
+        let guarded: Files = Arc::new(Guarded::new(Files::clone(files), move |access, path| {
+            if access != Access::Read && path == of_kept {
+                return Err(ErrorKind::ReadOnlyFilesystem.into());
+            }
+            Ok(())
+        }));
+        assert_eq!(guarded.read(&kept).unwrap(), b"old");
+        let refused = ErrorKind::ReadOnlyFilesystem;
+        fails(guarded.write(&kept, b"new"), refused);
+        fails(guarded.remove_file(&kept), refused);
+        guarded.write(&free, b"new").unwrap();
+        fails(guarded.rename(&free, &kept), refused);
+        fails(guarded.rename_new(&kept, &home.join("moved")), refused);
+        fails(guarded.set_mode(&kept, 0o600), refused);
+        fails(guarded.symlink(&free, &kept), refused);
+        fails(guarded.create_dir(&kept), refused);
+        assert_eq!(files.read(&kept).unwrap(), b"old");
+        assert_eq!(names(&guarded, home), names(files, home));
+    });
+}
+
+#[test]
+fn a_guard_can_stop_the_writing_of_an_open_file() {
+    everywhere(|files, home| {
+        let guard = Guarded::new(Files::clone(files), |_, _| Ok(()));
+        let guarded: Files = Arc::new(guard.clone());
+        let path = home.join("a.txt");
+        let mut file = guarded.open_with(&path, Open::write()).unwrap();
+        file.write_all(b"one").unwrap();
+        file.set_mode(0o600).unwrap();
+        guard.set_guard(|access, _| match access {
+            Access::Change => Err(ErrorKind::StorageFull.into()),
+            Access::Read | Access::Properties => Ok(()),
+        });
+        fails(file.write_all(b"two"), ErrorKind::StorageFull);
+        fails(file.sync(), ErrorKind::StorageFull);
+        file.set_owner(None, None).unwrap();
+        file.set_mode(0o640).unwrap();
+        assert_eq!(file.metadata().unwrap().size, 3);
+        assert!(file.try_lock().unwrap());
+        assert_eq!(files.read(&path).unwrap(), b"one");
+    });
+}
+
+#[test]
+fn a_use_can_be_held_until_a_test_goes_on() {
+    const SOON: Duration = Duration::from_secs(20);
+    everywhere(|files, home| {
+        let guard = Guarded::new(Files::clone(files), |_, _| Ok(()));
+        let guarded: Files = Arc::new(guard.clone());
+        let (held, other) = (home.join("held"), home.join("other"));
+        for is_refused in [false, true] {
+            let of_held = held.clone();
+            let paused =
+                guard.pause(move |access, path| access == Access::Change && path == of_held);
+            guarded.write(&other, b"new").unwrap();
+            assert!(!guarded.exists(&held));
+            let (writer, path) = (Files::clone(&guarded), held.clone());
+            let writing = std::thread::spawn(move || writer.write(&path, b"new"));
+            paused.wait(SOON);
+            assert!(!files.exists(&held));
+            // Only the first one is held.
+            guarded.write(&held, b"second").unwrap();
+            guarded.remove_file(&held).unwrap();
+            if is_refused {
+                paused.fail(ErrorKind::StorageFull.into());
+                fails(writing.join().unwrap(), ErrorKind::StorageFull);
+            } else {
+                drop(paused);
+                writing.join().unwrap().unwrap();
+                files.remove_file(&held).unwrap();
+            }
+        }
+    });
+}
+
+#[test]
+fn a_crash_leaves_the_files_and_nothing_that_used_them() {
+    let memory = Memory::new();
+    let files: Files = Arc::new(memory.clone());
+    let (kept, removed) = (Path::new("/kept"), Path::new("/removed"));
+    files.write(kept, b"one").unwrap();
+    files.write(removed, b"two").unwrap();
+    let identity = files.metadata(kept).unwrap().identity;
+    let mut open = files.open_with(kept, Open::change()).unwrap();
+    assert!(open.try_lock().unwrap());
+    let _still_open = files.open(removed).unwrap();
+    files.remove_file(removed).unwrap();
+
+    let after: Files = Arc::new(memory.after_crash(|_| true));
+    open.write_all(b"six").unwrap();
+    assert_eq!(
+        names(&after, Path::new("/")),
+        BTreeSet::from(["kept".to_owned()])
+    );
+    assert_eq!(after.read(kept).unwrap(), b"one");
+    assert_eq!(after.metadata(kept).unwrap().identity, identity);
+    assert!(after.open(kept).unwrap().try_lock().unwrap());
+    after.write(kept, b"new").unwrap();
+    assert_eq!(files.read(kept).unwrap(), b"six");
+}
+
+#[test]
+fn what_nobody_has_synced_can_go_with_the_power() {
+    let memory = Memory::new();
+    let files: Files = Arc::new(memory.clone());
+    let folder = Path::new("/folder");
+    let synced = |path: &Path, text: &[u8]| {
+        let mut file = files.open_with(path, Open::write()).unwrap();
+        file.write_all(text).unwrap();
+        file.sync().unwrap();
+    };
+    files.create_dir(folder).unwrap();
+    files.sync_dir(Path::new("/")).unwrap();
+    for name in ["changed", "moved", "removed"] {
+        synced(&folder.join(name), b"old");
+    }
+    files.sync_dir(folder).unwrap();
+    files.write(&folder.join("changed"), b"new").unwrap();
+    synced(&folder.join("made"), b"new");
+    files.write(&folder.join("written"), b"new").unwrap();
+    (files.rename(&folder.join("moved"), &folder.join("away"))).unwrap();
+    files.remove_file(&folder.join("removed")).unwrap();
+
+    let after = |survives: fn(Kind) -> bool| {
+        let files: Files = Arc::new(memory.after_crash(survives));
+        let texts = names(&files, folder).into_iter().map(|name| {
+            let text = files.read_to_string(&folder.join(&name)).unwrap();
+            format!("{name}: {text}")
+        });
+        texts.collect::<Vec<_>>()
+    };
+    let former = ["changed: old", "moved: old", "removed: old"];
+    assert_eq!(after(|_| false), former);
+    let contents = ["changed: new", "moved: old", "removed: old"];
+    assert_eq!(after(|kind| kind == Kind::File), contents);
+    let names = ["away: old", "changed: old", "made: new", "written: "];
+    assert_eq!(after(|kind| kind == Kind::Folder), names);
+    let all = ["away: old", "changed: new", "made: new", "written: new"];
+    assert_eq!(after(|_| true), all);
+
+    // A folder that was not synced itself is not there, whatever is in it.
+    files.create_dir(Path::new("/late")).unwrap();
+    synced(Path::new("/late/file"), b"");
+    files.sync_dir(Path::new("/late")).unwrap();
+    let after: Files = Arc::new(memory.after_crash(|kind| kind == Kind::File));
+    assert!(!after.exists(Path::new("/late")));
+    files.sync_dir(Path::new("/")).unwrap();
+    let after: Files = Arc::new(memory.after_crash(|_| false));
+    assert!(after.exists(Path::new("/late/file")));
 }
 
 #[test]

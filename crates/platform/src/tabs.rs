@@ -90,6 +90,11 @@ impl ClosedDocuments {
         }
     }
 
+    /// Forgets a document, as if it had never been open.
+    pub fn forget(&mut self, kind: &DocumentKind, resource: &str) {
+        (self.0).retain(|closed| closed.kind != *kind || closed.resource != resource);
+    }
+
     /// Opens the files at `source` from `destination` from now on.
     pub fn moved(&mut self, source: &Path, destination: &Path) {
         for closed in &mut self.0 {

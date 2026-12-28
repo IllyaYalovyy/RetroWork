@@ -320,7 +320,10 @@ impl WatchPaths {
         let mut backing = BTreeSet::new();
         let mut resolved = true;
         for path in &self.files {
-            let identity = retrowork_platform::document_file::identity(path);
+            let identity = retrowork_platform::document_file::identity(
+                retrowork_platform::here().files(),
+                path,
+            );
             if identity != *path {
                 backing.insert(identity);
             }
@@ -366,7 +369,8 @@ struct InputStamp {
 
 impl InputStamp {
     fn read(path: &Path) -> Self {
-        let backing = retrowork_platform::document_file::identity(path);
+        let backing =
+            retrowork_platform::document_file::identity(retrowork_platform::here().files(), path);
         let file = fs::metadata(&backing).ok().map(|meta| FileStamp {
             identity: (meta.dev(), meta.ino()),
             size: meta.len(),

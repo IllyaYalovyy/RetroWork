@@ -6,7 +6,6 @@ use std::{
     fs,
     path::Path,
     rc::Rc,
-    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -267,14 +266,14 @@ fn new_file_rejects_a_non_utf8_resolved_parent() {
     settle(&mut platform, "the resolved path is refused", |p| {
         p.shell()
             .status()
-            .contains("Resolved destination path is not UTF-8")
+            .contains("its resolved path is not valid UTF-8")
     });
     assert!(!parent.join("module.rs").exists());
     assert!(platform.shell().documents().is_empty());
 }
 
 #[test]
-fn edited_sources_save_on_the_worker_and_block_close_until_saved() {
+fn edited_sources_block_close_until_they_are_saved() {
     use retrowork_platform::{
         core::{COMMAND_CLOSE_DOCUMENT, COMMAND_EXIT},
         document_session::SourceEvent,
@@ -858,20 +857,19 @@ fn rust_sources_name_their_language_and_follow_save_as() {
     assert_eq!(session_of(&platform, id).path(), notes);
 }
 
-/// Opens `path` as a source document and waits until it has loaded.
+/// Opens `path` as a source document and waits until it has loaded. When a document
+/// has its file already, that one is in front then.
 fn open_source(platform: &mut Platform, path: &Path) -> DocumentId {
     platform.shell_mut().open_document(
         DocumentKind::literal(DOCUMENT_SOURCE),
         path.to_str().unwrap(),
     );
     platform.flush_requests().unwrap();
-    let id = platform.shell().active_document().unwrap().id;
-    settle(
-        platform,
-        "source loaded",
-        |p| matches!(p.document_content(id), Some(ViewContent::Source(ref m)) if m.message != "Loading source…"),
-    );
-    id
+    settle(platform, "source loaded", |platform| {
+        let active = platform.shell().active_document().unwrap().id;
+        source_model(platform, active).message != "Loading source…"
+    });
+    platform.shell().active_document().unwrap().id
 }
 
 fn session_of(platform: &Platform, id: DocumentId) -> DocumentSession {
@@ -1039,7 +1037,7 @@ fn deleted_files_are_flagged_and_a_returning_file_clears_the_flag() {
 }
 
 #[test]
-fn saving_does_not_report_a_change_and_closing_releases_the_watch() {
+fn saving_does_not_report_a_change_and_a_closed_document_keeps_its_text() {
     use retrowork_editor::COMMAND_SAVE;
     use retrowork_platform::document_session::SourceEvent;
     let directory = sources();
@@ -1047,7 +1045,6 @@ fn saving_does_not_report_a_change_and_closing_releases_the_watch() {
     let mut platform = platform();
     let id = open_source(&mut platform, &path);
     let session = session_of(&platform, id);
-    let token = session.baseline();
     platform
         .view_event(
             &ViewTarget::Document(id),
@@ -1068,10 +1065,6 @@ fn saving_does_not_report_a_change_and_closing_releases_the_watch() {
     assert!(session.status().external.is_none());
     assert!(!output_mentions(&platform, "Reloaded"));
     platform.close_document(id);
-    // Only the session and this test keep the counter once the watch is gone.
-    settle(&mut platform, "watch released", |_| {
-        Arc::strong_count(&token) == 2
-    });
     fs::write(&path, "after close").unwrap();
     platform.wait(Duration::from_millis(100));
     platform.pump();
@@ -1219,10 +1212,12 @@ fn a_batch_of_changed_files_reaches_each_open_document_with_its_own_contents() {
 
 /// A platform that keeps unsaved text in recovery files in `state`.
 fn recovering_platform(state: &Path) -> Platform {
-    Platform::builder()
+    let mut platform = Platform::builder()
         .module(EditorModule)
         .recovery_directory(state)
-        .build()
+        .build();
+    platform.settle(Duration::from_secs(20));
+    platform
 }
 
 /// Ends a session whose unsaved text was flushed. Its recovery file is what a
@@ -1310,7 +1305,10 @@ fn a_dirty_source_that_becomes_a_dependency_can_be_recovered_as_a_copy() {
     let [draft] = platform.refused_drafts().try_into().unwrap();
     assert_eq!(draft.resource, file.to_str().unwrap());
     platform.save_draft_copy(draft.id, file.clone());
-    assert_eq!(platform.refused_drafts().len(), 1);
+    settle(&mut platform, "the protected source is refused", |p| {
+        output_mentions(p, "Could not save the recovered changes")
+    });
+    assert_eq!(platform.refused_drafts(), std::slice::from_ref(&draft));
     let copy = root.join("draft-copy.src");
     platform.save_draft_copy(draft.id, copy.clone());
     settle(&mut platform, "the draft is exported", |p| {
@@ -1577,87 +1575,56 @@ fn save_as_keeps_identity_by_destination_and_closed_documents_stay_closed() {
     assert_eq!(platform.shell().documents().len(), 3);
 }
 
+#[test]
+fn an_alias_opened_at_a_place_shows_it_in_the_document_that_has_the_file() {
+    let directory = sources();
+    let root = directory.path().canonicalize().unwrap();
+    let main = root.join("main.src");
+    std::os::unix::fs::symlink(&main, root.join("link.src")).unwrap();
+    let mut platform = platform();
+    let id = open_source(&mut platform, &main);
+    open_source(&mut platform, &root.join("tool.src"));
+
+    let place = TextPoint::new(3, 2);
+    retrowork_editor::open_source(platform.shell_mut(), &root.join("link.src"), place);
+    platform.flush_requests().unwrap();
+    let opened = platform.shell().active_document().unwrap();
+    assert_eq!(
+        opened.title, "link.src",
+        "the tab is there before its file is"
+    );
+    assert_ne!(opened.id, id);
+    platform.settle(Duration::from_secs(20));
+    platform.flush_requests().unwrap();
+    assert_eq!(platform.shell().active_document().unwrap().id, id);
+    assert_eq!(platform.shell().documents().len(), 2);
+    assert_eq!(session_of(&platform, id).cursor(), place);
+    let shown = source_model(&platform, id).reveal;
+    assert_eq!(shown.map(|reveal| reveal.point), Some(place));
+}
+
 #[cfg(target_os = "linux")]
 #[test]
-fn aliases_of_a_file_with_an_unrepresentable_resolved_path_open_nothing() {
+fn a_link_to_a_file_with_an_unrepresentable_path_says_why_it_cannot_be_shown() {
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt, os::unix::fs::symlink};
     let directory = sources();
     let root = directory.path().canonicalize().unwrap();
     let target = root.join(OsStr::from_bytes(b"odd-\xff.src"));
     fs::write(&target, "odd").unwrap();
-    for name in ["first.src", "second.src"] {
-        symlink(&target, root.join(name)).unwrap();
-    }
     let mut platform = platform();
     for name in ["first.src", "second.src"] {
-        platform.shell_mut().open_document(
-            DocumentKind::literal(DOCUMENT_SOURCE),
-            root.join(name).to_str().unwrap(),
+        symlink(&target, root.join(name)).unwrap();
+        let id = open_source(&mut platform, &root.join(name));
+        assert_eq!(platform.shell().document(id).unwrap().title, name);
+        let model = source_model(&platform, id);
+        assert!(
+            model.message.contains("not valid UTF-8"),
+            "{}",
+            model.message
         );
-        let error = platform.flush_requests().unwrap_err();
-        assert!(error.to_string().contains("not valid UTF-8"), "{error}");
-        assert!(platform.shell().documents().is_empty());
+        assert!(model.editing.is_none());
     }
-    let id = open_source(&mut platform, &root.join("main.src"));
-    assert_eq!(platform.shell().documents().len(), 1);
-    assert_eq!(
-        platform.shell().document(id).unwrap().resource,
-        root.join("main.src").to_str().unwrap()
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn a_draft_stored_under_an_alias_is_resolved_once_its_canonical_document_saves_it() {
-    let directory = sources();
-    let root = directory.path().canonicalize().unwrap();
-    let state = root.join("state");
-    let tool = root.join("tool.src");
-    std::os::unix::fs::symlink(&root, root.join("link")).unwrap();
-    interrupted_session(&state, &[(&tool, "recovered")]);
-    // Sessions from before document keys stored the typed spelling and no marker.
-    let alias = root.join("link/tool.src");
-    for entry in fs::read_dir(&state).unwrap() {
-        let path = entry.unwrap().path();
-        let name = path.file_name().unwrap().to_str().unwrap();
-        if !(name.starts_with("recovery") && name.ends_with(".json")) {
-            continue;
-        }
-        let mut file: serde_json::Value =
-            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        for document in file["documents"].as_array_mut().unwrap() {
-            document["resource"] = alias.to_str().unwrap().into();
-            assert!(document.as_object_mut().unwrap().remove("keyed").is_some());
-        }
-        fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
-    }
-
-    let mut platform = recovering_platform(&state);
-    assert_eq!(
-        platform.take_recovery_offer().unwrap().documents,
-        [alias.to_str().unwrap()]
-    );
-    platform.answer_recovery(true);
-    settle(&mut platform, "draft restored", |p| {
-        shown_sessions(p)
-            .iter()
-            .any(|session| session.text() == "recovered")
-    });
-    assert_eq!(
-        platform.shell().active_document().unwrap().resource,
-        tool.to_str().unwrap()
-    );
-    execute(&mut platform, retrowork_editor::COMMAND_SAVE).unwrap();
-    let id = platform.shell().active_document().unwrap().id;
-    settle(&mut platform, "saved", |p| {
-        !session_of(p, id).status().dirty
-    });
-    assert_eq!(fs::read_to_string(&tool).unwrap(), "recovered");
-    end_session(platform);
-
-    let mut platform = recovering_platform(&state);
-    assert!(platform.take_recovery_offer().is_none());
-    assert!(recovered_texts(&state).is_empty());
+    assert_eq!(platform.shell().documents().len(), 2);
 }
 
 #[cfg(unix)]
@@ -1677,21 +1644,32 @@ fn a_draft_is_never_applied_to_the_file_its_path_now_points_to() {
     assert!(platform.take_recovery_offer().is_some());
     platform.answer_recovery(true);
     settle(&mut platform, "the refusal reported", |p| {
-        output_mentions(p, "the file now opens as")
+        output_mentions(p, "it now resolves to")
     });
     let id = platform.shell().active_document().unwrap().id;
+    let model = source_model(&platform, id);
+    assert!(
+        model.message.contains("it now resolves to"),
+        "{}",
+        model.message
+    );
+    assert!(model.editing.is_none());
+    // The user can still ask for the file that is there now.
+    let try_again = ViewEvent::InputAction {
+        action: model.actions[0].id.into(),
+        text: String::new(),
+    };
+    (platform.view_event(&ViewTarget::Document(id), try_again)).unwrap();
+    settle(&mut platform, "the file loaded", |p| {
+        !shown_sessions(p).is_empty()
+    });
     assert_eq!(
         platform.shell().document(id).unwrap().resource,
         target.to_str().unwrap()
     );
-    settle(&mut platform, "the file loaded", |p| {
-        !shown_sessions(p).is_empty()
-    });
     let session = session_of(&platform, id);
     assert!(!session.status().dirty);
     assert_eq!(session.text(), "same\n");
-    execute(&mut platform, retrowork_editor::COMMAND_SAVE).ok();
-    assert_eq!(fs::read_to_string(&target).unwrap(), "same\n");
     // An occupied destination keeps the draft for another try.
     let occupied = root.join("occupied.src");
     fs::write(&occupied, "mine").unwrap();
@@ -1710,6 +1688,9 @@ fn a_draft_is_never_applied_to_the_file_its_path_now_points_to() {
     let mut platform = recovering_platform(&state);
     assert_eq!(recovered_texts(&state), ["edits to a"]);
     platform.answer_recovery(true);
+    settle(&mut platform, "the draft is refused again", |p| {
+        !p.refused_drafts().is_empty()
+    });
     let [refused] = platform.refused_drafts().try_into().unwrap();
     let copy = root.join("copy.src");
     platform.save_draft_copy(refused.id, copy.clone());
@@ -1729,7 +1710,7 @@ fn a_draft_is_never_applied_to_the_file_its_path_now_points_to() {
 
 #[test]
 fn a_deleted_draft_survives_restart_without_opening_the_recreated_file() {
-    use retrowork_platform::workspace_edit::{Target, WorkspaceEdit};
+    use retrowork_platform::workspace_edit::{Captured, How, Target, WorkspaceEdit};
 
     let directory = sources();
     let root = directory.path().canonicalize().unwrap();
@@ -1739,14 +1720,14 @@ fn a_deleted_draft_survives_restart_without_opening_the_recreated_file() {
     let mut platform = recovering_platform(&state);
     let id = open_source(&mut platform, &former);
     replace_text(&mut platform, id, "unsaved draft");
-    let removal = Target::capture(platform.shell(), former.clone(), 1024)
-        .unwrap()
+    let here = retrowork_platform::here();
+    let captured = Captured::read(here.files(), former.clone(), 1024);
+    let removal = (Target::new(platform.shell(), captured).unwrap())
         .remove(None, "Delete".into())
         .unwrap();
-    WorkspaceEdit::new(vec![removal])
-        .unwrap()
-        .apply(platform.shell_mut())
-        .unwrap();
+    let edit = WorkspaceEdit::new(vec![removal]).unwrap();
+    let finished = platform.carry_out(edit, How::default(), Duration::from_secs(20));
+    assert_eq!(finished.result, Ok(1));
     platform.flush_requests().unwrap();
     end_session(platform);
     fs::write(&former, "recreated file").unwrap();
@@ -1789,12 +1770,22 @@ fn a_path_replaced_by_a_symlink_keeps_its_open_document_apart_from_the_new_targe
         platform.shell().document(second).unwrap().resource,
         target.to_str().unwrap()
     );
-    assert_eq!(open_source(&mut platform, &replaced), second);
+    // The document that has the path stays there and tells that its file is gone.
+    assert_eq!(open_source(&mut platform, &replaced), first);
     assert_eq!(
         platform.shell().document(first).unwrap().resource,
         replaced.to_str().unwrap()
     );
+    let session = session_of(&platform, first);
+    settle(&mut platform, "the replacement is told", |_| {
+        session.status().external.is_some()
+    });
+    assert_eq!(session.text(), "tool source\n");
     assert_eq!(platform.shell().documents().len(), 2);
+
+    platform.close_document(first);
+    assert_eq!(open_source(&mut platform, &replaced), second);
+    assert_eq!(platform.shell().documents().len(), 1);
 }
 
 #[cfg(target_os = "linux")]
@@ -1815,7 +1806,10 @@ fn a_draft_whose_path_now_points_to_an_unrepresentable_file_is_still_saved_to_a_
     let mut platform = recovering_platform(&state);
     assert!(platform.take_recovery_offer().is_some());
     platform.answer_recovery(true);
-    assert!(platform.shell().documents().is_empty());
+    settle(&mut platform, "the draft is refused", |p| {
+        !p.refused_drafts().is_empty()
+    });
+    assert!(shown_sessions(&platform).is_empty());
     let [refused] = platform.refused_drafts().try_into().unwrap();
     assert_eq!(refused.resource, draft.to_str().unwrap());
     assert!(refused.reason.contains("not valid UTF-8"), "{refused:?}");
@@ -1848,9 +1842,7 @@ fn a_draft_whose_path_now_points_to_an_unrepresentable_file_is_still_saved_to_a_
 fn restoring_platform(state: &Path) -> Platform {
     Platform::builder()
         .module(EditorModule)
-        .state_store(retrowork_platform::StateStore::new(
-            state.join("state.json"),
-        ))
+        .state_file(state.join("state.json"))
         .recovery_directory(state)
         .build()
 }
@@ -1897,6 +1889,7 @@ fn tabs_drafts_and_commands_saved_by_the_earlier_projects_editor_still_work() {
             .count()
     };
     assert_eq!(tabs(&platform), 1, "the saved tab reopens");
+    platform.settle(Duration::from_secs(20));
     assert_eq!(platform.take_recovery_offer().unwrap().documents.len(), 1);
     platform.answer_recovery(true);
     let id = platform.shell().active_document().unwrap().id;
@@ -1977,6 +1970,11 @@ fn cursors_come_back_and_files_that_cannot_be_read_are_skipped() {
     if readable_anyway {
         expected.push(secret.canonicalize().unwrap());
     }
+    settle(
+        &mut platform,
+        "the tabs of the other files are closed",
+        |p| p.shell().documents().len() == expected.len(),
+    );
     let resources: Vec<_> = (platform.shell().documents().iter())
         .map(|document| Path::new(&document.resource).to_owned())
         .collect();
@@ -1988,7 +1986,7 @@ fn cursors_come_back_and_files_that_cannot_be_read_are_skipped() {
     assert!(output_mentions(
         &platform,
         &format!(
-            "Could not reopen projects.source `{}`: the file no longer exists",
+            "Could not reopen projects.source `{0}`: Cannot open {0}: No such file",
             directory
                 .path()
                 .canonicalize()
@@ -1998,10 +1996,7 @@ fn cursors_come_back_and_files_that_cannot_be_read_are_skipped() {
         )
     ));
     if !readable_anyway {
-        assert!(output_mentions(
-            &platform,
-            "secret.src`: the file cannot be read"
-        ));
+        assert!(output_mentions(&platform, "secret.src: Permission denied"));
     }
     let main_id = id_of(&platform, &main).unwrap();
     let tool_id = id_of(&platform, &tool).unwrap();
@@ -2050,11 +2045,11 @@ fn saved_resources(state: &Path) -> Vec<String> {
 }
 
 #[test]
-fn a_session_larger_than_the_loader_queue_comes_back_whole() {
+fn a_session_with_many_files_comes_back_whole() {
     use retrowork_platform::TextPoint;
     let directory = sources();
     let state = directory.path().join("state");
-    // A large first file keeps the loader reading while the rest are submitted.
+    // The first file takes longer to read than the others.
     let large = directory.path().join("large.src");
     fs::write(
         &large,
@@ -2611,11 +2606,11 @@ impl retrowork_platform::ViewProvider for Notes {
 impl retrowork_platform::DocumentFactory for Notes {
     fn open(
         &self,
-        resource: &str,
+        request: &retrowork_platform::OpenRequest<'_>,
         _: &mut retrowork_platform::CommandContext<'_>,
     ) -> Result<retrowork_platform::OpenedDocument, CommandError> {
         Ok(retrowork_platform::OpenedDocument {
-            title: resource.to_owned(),
+            title: request.resource.to_owned(),
             provider: std::rc::Rc::new(Notes),
         })
     }

@@ -360,11 +360,16 @@ fn is_primary(span: &Value) -> bool {
     span.get("is_primary").and_then(Value::as_bool) == Some(true)
 }
 
+/// The path without links, by which open documents are known.
+fn identity(path: &Path) -> PathBuf {
+    retrowork_platform::document_file::identity(retrowork_platform::here().files(), path)
+}
+
 /// The file and the start of a span of a compiler message.
 fn span_place(project: &Project, span: &Value) -> Option<(PathBuf, TextPoint)> {
     let file = span.get("file_name")?.as_str()?;
     Some((
-        retrowork_platform::document_file::identity(&project.root.join(file)),
+        identity(&project.root.join(file)),
         TextPoint::new(number(span, "line_start"), number(span, "column_start")),
     ))
 }
@@ -1513,8 +1518,7 @@ fn cargo_home(environment: impl Fn(&str) -> Option<std::ffi::OsString>) -> Optio
 }
 
 fn cache_roots(home: &Path) -> [PathBuf; 2] {
-    ["registry/src", "git/checkouts"]
-        .map(|name| retrowork_platform::document_file::identity(&home.join(name)))
+    ["registry/src", "git/checkouts"].map(|name| identity(&home.join(name)))
 }
 
 /// Registers [`CargoProvider`] with the Projects module.

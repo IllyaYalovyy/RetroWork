@@ -277,7 +277,9 @@ fn write(path: PathBuf, file: String, mark: &Mark) -> io::Result<()> {
         new: text(&mark.new),
         facts: mark.facts.clone(),
     };
-    StateStore::new(path).save(&stored).map(drop)
+    StateStore::new(retrowork_platform::here().files(), path)
+        .save(&stored)
+        .map(drop)
 }
 
 /// Removes the marks of the branches and worktrees of `repo` that do not exist

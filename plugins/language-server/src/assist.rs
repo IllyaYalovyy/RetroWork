@@ -35,7 +35,7 @@ use retrowork_platform::{
     ModuleResource, Severity, Shell, SourceChoice, SourceChoiceEvent, SourceChoices, TextPoint,
     TreeModel, TreeNode, ViewContent, ViewEvent, ViewId, ViewProvider, counted,
     document_session::{Diagnostic, DocumentSession},
-    workspace_edit::{self, DiskCompletion, PreviewDecision, PublishedFiles, WorkspaceEdit},
+    workspace_edit::{Finished, How, PreviewDecision, WorkspaceEdit},
 };
 use serde_json::Value;
 
@@ -343,8 +343,8 @@ pub struct Assist {
     /// The last rule, which the user may want to correct.
     rule: RefCell<String>,
     snapshot: RefCell<Option<Cancellation>>,
-    disk_task: RefCell<Option<Preview>>,
-    worker: RefCell<Option<thread::JoinHandle<()>>>,
+    /// Whether an edit is being made or taken back.
+    is_editing: Cell<bool>,
 }
 
 impl Assist {
@@ -360,8 +360,7 @@ impl Assist {
             last_edit: RefCell::default(),
             rule: RefCell::default(),
             snapshot: RefCell::default(),
-            disk_task: RefCell::default(),
-            worker: RefCell::default(),
+            is_editing: Cell::default(),
         }
     }
 
@@ -404,7 +403,7 @@ impl Assist {
     }
 
     fn idle(&self) -> Result<(), String> {
-        if self.disk_task.borrow().is_some() {
+        if self.is_editing.get() {
             Err("A language edit is still running".into())
         } else {
             Ok(())
@@ -1044,21 +1043,86 @@ impl Assist {
 
     fn confirm(&self, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
         self.idle().map_err(CommandError::failed)?;
-        let Some(mut preview) = self.shown.borrow_mut().preview.take() else {
-            return Ok(());
-        };
-        preview.highlight(cx.shell);
-        if preview.edit.has_disk_changes() {
-            return self.start_disk(preview, true, cx);
+        let preview = self.shown.borrow_mut().preview.take();
+        if let Some(preview) = preview {
+            self.carry_out(preview, true, cx);
         }
-        if let Err(error) = preview.edit.apply(cx.shell) {
-            self.shown.borrow_mut().preview = Some(preview);
-            return Err(CommandError::failed(format!(
-                "Cannot apply the language edit: {error}"
-            )));
-        }
-        self.record_applied(preview, cx.shell);
         Ok(())
+    }
+
+    /// Makes the edit of `preview` or takes it back, and tells how that went.
+    fn carry_out(&self, preview: Preview, forward: bool, cx: &mut CommandContext<'_>) {
+        self.cancel_requests();
+        self.is_editing.set(true);
+        cx.shell.set_status(if forward {
+            "Applying language edit…"
+        } else {
+            "Undoing language edit…"
+        });
+        let Preview {
+            edit,
+            applied_summary,
+            created,
+            in_tree,
+        } = preview;
+        let in_front = Rc::new(Cell::new(None));
+        let was_in_front = Rc::clone(&in_front);
+        let how = How {
+            undo: !forward,
+            is_wanted: Some(Box::new(move |cx| {
+                in_front.set(cx.shell.active_document().map(|document| document.id));
+                Ok(())
+            })),
+            ..How::default()
+        };
+        edit.carry_out(how, cx, move |finished, cx| {
+            let Some(assist) = cx.services.get::<Self>() else {
+                return;
+            };
+            assist.is_editing.set(false);
+            let Finished { edit, result, .. } = finished;
+            let preview = Preview {
+                edit,
+                applied_summary,
+                created,
+                in_tree,
+            };
+            assist.finish(preview, forward, result, was_in_front.get(), cx.shell);
+        });
+    }
+
+    /// Takes over an edit that has ended. `was_in_front` had the user's attention when
+    /// it became final. Where that document was closed, the one that the edit was asked
+    /// for in comes to the front.
+    fn finish(
+        &self,
+        preview: Preview,
+        forward: bool,
+        result: Result<usize, retrowork_platform::workspace_edit::EditError>,
+        was_in_front: Option<DocumentId>,
+        shell: &mut Shell,
+    ) {
+        if let Some(Created { origin, .. }) = &preview.created
+            && was_in_front.is_some_and(|id| shell.document(id).is_none())
+        {
+            shell.activate_open_document(*origin);
+            shell.request_focus(FocusTarget::DocumentEditor);
+        }
+        preview.highlight(shell);
+        match result {
+            Ok(_) if forward => self.record_applied(preview, shell),
+            Ok(changed) => self.record_undone(changed, &preview.applied_summary, shell),
+            Err(error) => {
+                let action = if forward { "apply" } else { "undo" };
+                shell.report_failure(format!("Cannot {action} the language edit: {error}"));
+                // It can be tried again.
+                if forward {
+                    self.shown.borrow_mut().preview = Some(preview);
+                } else {
+                    *self.last_edit.borrow_mut() = Some(preview);
+                }
+            }
+        }
     }
 
     fn record_applied(&self, preview: Preview, shell: &mut Shell) {
@@ -1075,71 +1139,6 @@ impl Assist {
         shell.request_focus(FocusTarget::DocumentEditor);
     }
 
-    fn start_disk(
-        &self,
-        preview: Preview,
-        forward: bool,
-        cx: &mut CommandContext<'_>,
-    ) -> Result<(), CommandError> {
-        let start = preview
-            .edit
-            .prepare(cx.shell, forward)
-            .map_err(|error| error.to_string())
-            .and_then(|job| {
-                job.spawn(
-                    cx.services.inbox(),
-                    move |cx, published| {
-                        let assist = cx.services.get::<Assist>()?;
-                        let mut running = assist.disk_task.borrow_mut();
-                        Some(commit(running.as_mut()?, forward, published, cx.shell))
-                    },
-                    move |result, cx| {
-                        if let Some(assist) = cx.services.get::<Assist>() {
-                            assist.finish_disk(result, forward, cx.shell);
-                        }
-                    },
-                )
-                .map_err(|error| error.to_string())
-            });
-        match start {
-            Ok(worker) => {
-                self.cancel_requests();
-                *self.disk_task.borrow_mut() = Some(preview);
-                *self.worker.borrow_mut() = Some(worker);
-                cx.shell.set_status(if forward {
-                    "Applying language edit…"
-                } else {
-                    "Undoing language edit…"
-                });
-                Ok(())
-            }
-            Err(error) => {
-                self.keep_for_retry(preview, forward);
-                Err(transition_error(forward, &error))
-            }
-        }
-    }
-
-    fn finish_disk(&self, result: DiskCompletion, forward: bool, shell: &mut Shell) {
-        self.worker.take();
-        let Some(mut preview) = self.disk_task.take() else {
-            return;
-        };
-        preview.highlight(shell);
-        match preview.edit.finish(result, shell) {
-            Ok(_) if forward => self.record_applied(preview, shell),
-            Ok(changed) => self.record_undone(changed, &preview.applied_summary, shell),
-            Err(error) => {
-                self.keep_for_retry(preview, forward);
-                let message = transition_error(forward, &error.to_string()).to_string();
-                shell
-                    .output()
-                    .append(&message, retrowork_platform::Tone::Warning);
-                shell.set_status(message);
-            }
-        }
-    }
-
     fn record_undone(&self, changed: usize, applied_summary: &str, shell: &mut Shell) {
         let message = format!("Undid the language edit in {}", counted(changed, "file"));
         let mut shown = self.shown.borrow_mut();
@@ -1147,14 +1146,6 @@ impl Assist {
             shown.summary.clone_from(&message);
         }
         shell.set_status(message);
-    }
-
-    fn keep_for_retry(&self, preview: Preview, forward: bool) {
-        if forward {
-            self.shown.borrow_mut().preview = Some(preview);
-        } else {
-            *self.last_edit.borrow_mut() = Some(preview);
-        }
     }
 
     fn cancel_preview(&self, shell: &mut Shell) {
@@ -1318,25 +1309,11 @@ impl Assist {
     pub(crate) fn undo(&self, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
         self.idle().map_err(CommandError::failed)?;
         let applied = self.last_edit.borrow_mut().take();
-        let Some(mut applied) = applied else {
+        let Some(applied) = applied else {
             return Err(CommandError::failed("No language edit to undo"));
         };
-        applied.highlight(cx.shell);
-        if applied.edit.has_disk_changes() {
-            return self.start_disk(applied, false, cx);
-        }
-        match applied.edit.undo(cx.shell) {
-            Ok(changed) => {
-                self.record_undone(changed, &applied.applied_summary, cx.shell);
-                Ok(())
-            }
-            Err(reason) => {
-                *self.last_edit.borrow_mut() = Some(applied);
-                Err(CommandError::failed(format!(
-                    "Cannot undo the language edit: {reason}"
-                )))
-            }
-        }
+        self.carry_out(applied, false, cx);
+        Ok(())
     }
 }
 
@@ -1433,30 +1410,6 @@ impl ModuleResource for Assist {
             self.servers.cancel(&request);
         }
     }
-
-    fn begin_shutdown(&self) -> Option<retrowork_platform::ShutdownWorker> {
-        self.shutdown();
-        self.worker.take().map(Into::into)
-    }
-}
-
-/// Commits the open documents of `running`. Where that closes the current
-/// document, the one that the edit was asked for in comes to the front.
-fn commit(
-    running: &mut Preview,
-    forward: bool,
-    published: &PublishedFiles,
-    shell: &mut Shell,
-) -> Result<(), workspace_edit::EditError> {
-    let current = shell.active_document().map(|document| document.id);
-    let result = running.edit.commit_buffers(shell, forward, published);
-    if let Some(Created { origin, .. }) = &running.created
-        && current.is_some_and(|id| shell.document(id).is_none())
-    {
-        shell.activate_open_document(*origin);
-        shell.request_focus(FocusTarget::DocumentEditor);
-    }
-    result
 }
 
 /// Makes the navigation views follow the current editor again. Whatever comes
@@ -1465,11 +1418,6 @@ fn follow_editor(shell: &mut Shell) {
     if let Some(current) = shell.active_document().map(|document| document.id) {
         shell.activate_open_document(current);
     }
-}
-
-fn transition_error(forward: bool, reason: &str) -> CommandError {
-    let action = if forward { "apply" } else { "undo" };
-    CommandError::failed(format!("Cannot {action} the language edit: {reason}"))
 }
 
 fn report(shell: &mut Shell, action: Action, error: &dyn std::fmt::Display) {

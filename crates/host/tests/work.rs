@@ -396,3 +396,45 @@ fn two_works_cannot_share_a_name() {
         .add::<FirstLine>()
         .add::<Other>();
 }
+
+#[test]
+fn works_wait_for_what_comes_before_all() {
+    static READY: AtomicUsize = AtomicUsize::new(0);
+    fn get_ready(place: &Place) {
+        thread::sleep(Duration::from_millis(50));
+        READY.fetch_add(1, Ordering::SeqCst);
+        place.files().write(Path::new("/note"), b"ready").unwrap();
+    }
+    let mut works = Works::default();
+    works.add::<FirstLine>().before_all(get_ready);
+    let route = Route::Here(Place::without_programs(Arc::new(Memory::new()), works));
+    let (sink, told) = listen::<FirstLine>();
+    let asked: Vec<_> = (0..4)
+        .map(|_| route.start(FirstLine("/note".into()), Arc::clone(&sink)))
+        .collect();
+    for _ in &asked {
+        let answer = told.recv_timeout(LIMIT).unwrap();
+        assert_eq!(answer, Told::Ended(Ok("ready []".to_owned())));
+    }
+    assert_eq!(READY.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_crash_before_all_works_breaks_only_the_first() {
+    let mut works = Works::default();
+    works
+        .add::<FirstLine>()
+        .before_all(|_| panic!("a journal is damaged"));
+    let files: Files = Arc::new(Memory::new());
+    files.write(Path::new("/note"), b"one").unwrap();
+    let route = Route::Here(Place::without_programs(files, works));
+    let reason = "RetroWork made a mistake: a journal is damaged";
+    assert_eq!(
+        ask(&route, FirstLine("/note".into())),
+        Err(reason.to_owned())
+    );
+    assert_eq!(
+        ask(&route, FirstLine("/note".into())),
+        Ok("one []".to_owned())
+    );
+}

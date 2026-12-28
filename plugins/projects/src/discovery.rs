@@ -157,10 +157,11 @@ pub(super) fn discover_project(
     }
     provider.enrich_discovery(&mut project, spec, &mut query);
     let mut paths = ProjectPaths::default();
+    let here = retrowork_platform::here();
     let workspace_manifest = provider.workspace_manifest(root);
     for target in project.units.iter_mut().flat_map(|unit| &mut unit.targets) {
         if let Some(source) = &mut target.source {
-            let backing = retrowork_platform::document_file::identity(source);
+            let backing = retrowork_platform::document_file::identity(here.files(), source);
             if workspace_manifest.is_some() || backing != *source {
                 paths
                     .targets
@@ -176,7 +177,7 @@ pub(super) fn discover_project(
         .chain(project.units.iter().map(|unit| unit.manifest.clone()))
         .filter(|path| provider.affects_discovery(path))
     {
-        let backing = retrowork_platform::document_file::identity(&path);
+        let backing = retrowork_platform::document_file::identity(here.files(), &path);
         paths.manifests.entry(backing).or_default().insert(path);
     }
     if project.provider == "cargo" {

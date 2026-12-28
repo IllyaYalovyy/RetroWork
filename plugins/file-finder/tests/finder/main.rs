@@ -6,10 +6,12 @@ mod text_search;
 use std::{
     fs,
     path::Path,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use retrowork_file_finder::{COMMAND_FIND, FileFinderModule, VIEW_FILES};
+use retrowork_host::files::{Access, Guarded};
 use retrowork_platform::{
     ChooserModel, ChooserRow, CommandId, Platform, PlatformBuilder, TextPoint, ViewContent,
     ViewEvent, ViewId, ViewLocation, ViewTarget,

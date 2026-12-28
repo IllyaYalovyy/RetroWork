@@ -96,10 +96,12 @@ fn settings_precedence_and_live_reload(ui: &mut Ui<'_>) -> Outcome {
     ui.type_text("5")?;
     ui.press("enter")?;
     ui.expect_absent(&refused)?;
-    let written = ui.read_file(crate::e2e::USER_SETTINGS)?;
-    if !written.ends_with("\n[file-finder]\nresult-limit = 5\n") {
-        return Err(format!("the user's settings file is {written:?}"));
-    }
+    let written = "\n[file-finder]\nresult-limit = 5\n";
+    ui.expect_file_with(
+        crate::e2e::USER_SETTINGS,
+        &format!("to end with {written:?}"),
+        |text| text.ends_with(written),
+    )?;
     ui.expect_tooltip(&format!("{RESULT_LIMIT}.reset"), "Reset to 200")?;
     ui.checkpoint("value-changed")?;
 

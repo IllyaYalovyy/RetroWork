@@ -7572,7 +7572,7 @@ name = "retrowork-editor"
 version = "0.8.9"
 dependencies = [
  "ec4rs",
- "notify 8.2.2",
+ "retrowork-host",
  "retrowork-platform",
  "ropey",
  "rustix",
@@ -7594,6 +7594,7 @@ dependencies = [
  "notify 8.2.2",
  "nucleo",
  "retrowork-editor",
+ "retrowork-host",
  "retrowork-platform",
  "retrowork-projects",
  "ropey",
@@ -7692,8 +7693,10 @@ dependencies = [
 name = "retrowork-logs"
 version = "0.8.9"
 dependencies = [
+ "retrowork-host",
  "retrowork-platform",
  "semver",
+ "serde",
  "serde_json",
  "tempfile",
 ]

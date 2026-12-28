@@ -123,8 +123,8 @@ pub(super) fn run(ui: &mut Ui<'_>) -> Outcome {
     // A failed read leaves the last map active. An atomic replacement
     // corrects it, and deleting the file restores both default scopes.
     ui.click(TAB)?;
-    ui.change_file(FILE, FileChange::Replace(&"#".repeat(64 * 1024 + 1)))?;
-    problem(ui, &["keymap.toml", "is larger than 64 KiB"])?;
+    ui.change_file(FILE, FileChange::Replace(&"#".repeat(1024 * 1024 + 1)))?;
+    problem(ui, &["keymap.toml", "is larger than 1024 KiB"])?;
     press_shortcut(ui, CUSTOM)?;
     ui.change_file(
         FILE,

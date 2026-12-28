@@ -151,7 +151,6 @@ impl Module for SidebarPlugin {
 
 #[gpui::test]
 fn a_tree_that_follows_the_caret_keeps_its_node_in_view(cx: &mut TestAppContext) {
-    cx.background_executor.allow_parking();
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("symbols.txt");
     fs::write(&path, symbol_source()).unwrap();
@@ -256,21 +255,23 @@ fn queued_work_yields_to_pointer_and_keyboard_input(cx: &mut TestAppContext) {
     let inbox = platform.services().inbox().clone();
     let mut driver = Headless::launch(cx, platform);
     let completed = Arc::new(AtomicUsize::new(0));
-    let enqueue = |count| {
-        for _ in 0..count {
+    // Fills the queue, beside what other threads have put there.
+    let fill = || {
+        let post = |_: &usize| {
             let completed = completed.clone();
-            inbox
-                .try_post(Box::new(move |_| {
-                    completed.fetch_add(1, Ordering::SeqCst);
-                }))
-                .unwrap();
-        }
+            let work = Box::new(move |_: &mut retrowork_platform::CommandContext<'_>| {
+                completed.fetch_add(1, Ordering::SeqCst);
+            });
+            inbox.try_post(work).is_ok()
+        };
+        (0..INBOX_CAPACITY).take_while(post).count()
     };
-    enqueue(INBOX_CAPACITY);
+    let queued = fill();
+    assert!(queued > INBOX_CAPACITY / 2, "{queued}");
     driver.cx.run_until_parked();
     assert!((1..=32).contains(&completed.load(Ordering::SeqCst)));
     Ui::new(&mut driver).click(SOURCE_AUTH).unwrap();
-    assert!(completed.load(Ordering::SeqCst) < INBOX_CAPACITY);
+    assert!(completed.load(Ordering::SeqCst) < queued);
     assert!(driver.cx.read(|cx| {
         driver
             .workbench
@@ -281,21 +282,20 @@ fn queued_work_yields_to_pointer_and_keyboard_input(cx: &mut TestAppContext) {
             .is_some()
     }));
 
-    let before = completed.load(Ordering::SeqCst);
-    enqueue(before);
+    let queued = queued + fill();
     Ui::new(&mut driver).press("ctrl-f").unwrap();
-    assert!(completed.load(Ordering::SeqCst) < INBOX_CAPACITY + before);
+    assert!(completed.load(Ordering::SeqCst) < queued);
     Ui::new(&mut driver).type_text("level:warn").unwrap();
     Ui::new(&mut driver)
         .expect_text("doc.summary", "2 of 12 records")
         .unwrap();
     for _ in 0..INBOX_CAPACITY {
-        if completed.load(Ordering::SeqCst) == INBOX_CAPACITY + before {
+        if completed.load(Ordering::SeqCst) == queued {
             break;
         }
         driver.frame();
     }
-    assert_eq!(completed.load(Ordering::SeqCst), INBOX_CAPACITY + before);
+    assert_eq!(completed.load(Ordering::SeqCst), queued);
 }
 
 #[gpui::test]
@@ -400,7 +400,7 @@ fn system_folder_cancellation_restores_shortcuts(cx: &mut TestAppContext) {
 fn document_filter_submission_keeps_workbench_shortcuts_working(cx: &mut TestAppContext) {
     use retrowork_platform::{
         CommandContext, CommandError, DocumentFactory, DocumentKind, FilterModel, FocusTarget,
-        OpenedDocument, TableModel, ViewEvent,
+        OpenRequest, OpenedDocument, TableModel, ViewEvent,
     };
     use std::cell::RefCell;
 
@@ -409,12 +409,12 @@ fn document_filter_submission_keeps_workbench_shortcuts_working(cx: &mut TestApp
     impl DocumentFactory for Filter {
         fn open(
             &self,
-            resource: &str,
+            request: &OpenRequest<'_>,
             _: &mut CommandContext<'_>,
         ) -> Result<OpenedDocument, CommandError> {
             Ok(OpenedDocument {
                 title: "Filter".into(),
-                provider: Rc::new(Self(self.0.clone(), resource == "result")),
+                provider: Rc::new(Self(self.0.clone(), request.resource == "result")),
             })
         }
     }
@@ -812,7 +812,6 @@ impl ViewProvider for CaretPane {
 #[gpui::test]
 fn a_pane_on_the_right_follows_the_caret_and_opens_its_links(cx: &mut TestAppContext) {
     const TEXT: &str = "view.test.caret.text";
-    cx.background_executor.allow_parking();
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().join("note.txt");
     fs::write(&path, "one\ntwo\nthree\n").unwrap();

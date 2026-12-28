@@ -17,15 +17,16 @@ use gpui::{
 };
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, CommandError, CommandId, DocumentFactory,
-    DocumentKind, FocusTarget, KeyChord, MenuId, NativeModel, NativeProvider, OpenedDocument,
-    Settings, Shell, Tone,
+    DocumentKind, FocusTarget, KeyChord, MenuId, NativeModel, NativeProvider, OpenRequest,
+    OpenedDocument, Settings, Shell, Tone,
     core::{MENU_START, MENU_TOOLS},
 };
 use serde_json::Value;
 
 use crate::{
-    keymap::{FILE_NAME, Keymap, ShortcutRow},
+    keymap::{FILE_NAME, Keymap, ShortcutRow, TEMPLATE},
     semantics::{Control, Role},
+    settings_view::open_config_file,
     theme::{border_light, hover, px, text, text_muted, tone},
     views::{ViewContext, ViewRenderer, ViewRenderers},
 };
@@ -84,9 +85,10 @@ struct Shortcuts(Rc<Keymap>);
 impl DocumentFactory for Shortcuts {
     fn open(
         &self,
-        resource: &str,
+        request: &OpenRequest<'_>,
         _: &mut CommandContext<'_>,
     ) -> Result<OpenedDocument, CommandError> {
+        let resource = request.resource;
         if resource != RESOURCE {
             return Err(CommandError::failed(format!(
                 "unknown shortcuts document {resource}"
@@ -137,15 +139,9 @@ impl NativeProvider for Shortcuts {
     ) -> Result<(), CommandError> {
         match request {
             Request::OpenFile => {
-                let file = self.0.create_file().map_err(CommandError::failed)?;
-                let resource = file.to_str().ok_or_else(|| {
-                    CommandError::failed(format!(
-                        "Cannot open {}: the editor requires a UTF-8 path",
-                        file.display()
-                    ))
-                })?;
-                cx.shell
-                    .open_document(DocumentKind::literal("projects.source"), resource);
+                let file = (self.0.file.clone())
+                    .ok_or_else(|| CommandError::failed("No user keymap file is configured"))?;
+                open_config_file(&cx.services.own_host(), file, TEMPLATE.to_owned());
             }
             Request::Change(command, args) => {
                 let target = FocusTarget::ShortcutOf(command.clone(), args.clone());

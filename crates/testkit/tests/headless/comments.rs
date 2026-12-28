@@ -11,7 +11,7 @@ fn id(rest: &str) -> String {
 /// Writes a repository with two sources of some length to `folder`, and
 /// opens both. Comments are kept in `folder` too.
 fn comments_window(cx: &mut TestAppContext, folder: &Path) -> Headless {
-    let platform = comments_platform(cx, folder);
+    let platform = comments_platform(folder);
     let root = folder.join("repository");
     let platform = open_test_source(platform, &root.join("src/steps.rs"));
     let platform = open_test_source(platform, &root.join("src/main.rs"));
@@ -21,8 +21,7 @@ fn comments_window(cx: &mut TestAppContext, folder: &Path) -> Headless {
 }
 
 /// The application with that repository, in which nothing is open yet.
-fn comments_platform(cx: &mut TestAppContext, folder: &Path) -> Platform {
-    cx.background_executor.allow_parking();
+fn comments_platform(folder: &Path) -> Platform {
     let root = folder.join("repository");
     fs::create_dir_all(root.join("src")).unwrap();
     git_fixture(&root, &["init"]).unwrap();
@@ -290,7 +289,7 @@ fn the_assistant_comments_on_the_changes_in_the_review(cx: &mut TestAppContext) 
              until [ -e {go:?} ]; do sleep 0.05; done\necho '{answer}'\n"
         ),
     );
-    let platform = comments_platform(cx, folder.path());
+    let platform = comments_platform(folder.path());
     let elsewhere = folder.path().join("elsewhere/other.rs");
     fs::create_dir(elsewhere.parent().unwrap()).unwrap();
     fs::write(&elsewhere, "fn other() {}\n").unwrap();
@@ -376,7 +375,7 @@ fn the_assistant_reviews_code_that_the_user_chooses(cx: &mut TestAppContext) {
         folder.path(),
         &format!("read -r question\nuntil [ -e {go:?} ]; do sleep 0.05; done\necho '{answer}'\n"),
     );
-    let mut platform = comments_platform(cx, folder.path());
+    let mut platform = comments_platform(folder.path());
     let root = folder.path().join("repository").canonicalize().unwrap();
     let test = root.join("tests/all.rs");
     fs::create_dir(root.join("tests")).unwrap();

@@ -9,16 +9,17 @@ publish.workspace = true
 
 [dependencies]
 ec4rs = { workspace = true }
-notify = { workspace = true }
+retrowork-host = { workspace = true }
 retrowork-platform = { workspace = true }
 ropey = { workspace = true }
-rustix = { workspace = true }
 semver = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 toml = { workspace = true }
 
 [dev-dependencies]
+retrowork-platform = { workspace = true, features = ["test-support"] }
+rustix = { workspace = true }
 tempfile = { workspace = true }
 
 [lints]

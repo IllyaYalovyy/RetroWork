@@ -385,6 +385,46 @@ Enter and Space, with headless input tests. GPUI's focused
 `on_click` controls already handle Enter/Space releases; do not add a second
 increment in a key-down listener.
 
+## Files and programs
+
+A module never reads a file or starts a program on the thread of the window. It writes a
+`Work` or a `Question` (`retrowork_host::work`), a small serializable value whose `run`
+or `answer` gets the `Place` with the files, and names it in `Module::works`. In the
+window it asks with `cx.services.host()`, or `own_host()` for files that belong to the
+user and not to the project:
+
+```rust
+#[derive(Debug, Serialize, Deserialize)]
+struct CountLines(PathBuf);
+
+impl Question for CountLines {
+    const NAME: &'static str = "count the lines of a file";
+    type Answer = Result<usize, String>;
+
+    fn answer(self, place: &Place) -> Self::Answer {
+        let text = place.files().read_to_string(&self.0);
+        text.map(|text| text.lines().count()).map_err(|error| error.to_string())
+    }
+
+    fn lost(lost: Lost) -> Self::Answer {
+        Err(lost.into())
+    }
+}
+
+let counting = cx.services.host().ask(CountLines(path), |count, cx| {
+    if let Ok(count) = count {
+        cx.shell.set_status(format!("{count} lines"));
+    }
+});
+```
+
+Keep the returned `Running` as long as the answer is wanted; dropping it ends the work.
+`detach` lets it run to its end. Ask one question for all that an answer needs: each one
+can take a trip over a network. The names of works are plain words and unique in the
+application. `WatchFiles` tells which files change. To change several files at once,
+make a `WorkspaceEdit`. Tests give a platform files in memory with
+`PlatformBuilder::files` and wait for all answers with `Platform::settle`.
+
 ## Services, resources and commands
 
 Services retain their module owner. Activation-time lookup rejects access
@@ -415,22 +455,20 @@ the whole message, or `Shell::set_failure` with the view that shows the details.
 
 ## Settings
 
-Register a setting with `ActivationContext::setting` and a
-`SettingDefinition`: a `section.name` key in lowercase letters, digits and
-hyphens, a typed default and a description. The type is anything `serde` can
-read from and write to TOML. `one_of` lists the values to choose from with their
-names. `offers` makes such a list anew whenever the setting is shown, and other
-values are allowed as well. `check` refuses values that have the right type
-but are not acceptable, with the reason; `restart_required` marks a setting
-that is read only at start-up, which also keeps it out of project files
-because start-up comes before any project opens; `user_only` keeps it out of
-project files. The
-returned `Setting<T>` reads the value in effect with `get`, so read it where
-the value is used and a saved change applies without a restart. A setting has
-its default while modules activate; the files are read once every module is
-active. Registration is staged like other contributions and is removed when
-the module stops. Do not register secrets or machine-local state as settings;
-keep them in the application's state folder.
+Register a setting with `ActivationContext::setting` and a `SettingDefinition`: a
+`section.name` key in lowercase letters, digits and hyphens, a typed default and a
+description. The type is anything `serde` can read from and write to TOML. `one_of`
+lists the values to choose from with their names. `offers` makes such a list anew
+whenever the setting is shown, and other values are allowed as well. `check` refuses
+values that have the right type but are not acceptable, with the reason;
+`restart_required` marks a setting that is read only at start-up, which also keeps it
+out of project files because start-up comes before any project opens; `user_only` keeps
+it out of project files. The returned `Setting<T>` reads the value in effect with `get`,
+so read it where the value is used and a saved change applies without a restart. A
+setting has its default while modules activate; the user file is read once every module
+is active, and the file of a project a moment after that project opens. Registration is
+staged like other contributions and is removed when the module stops. Do not register
+secrets or machine-local state as settings; keep them in the application's state folder.
 
 People write `name = value` inside the `[section]` table of the user file or
 of the active project's `.retrowork/settings.toml`. The project file overrides
@@ -465,6 +503,11 @@ checks again what it asked about.
 request (a one-based line and character column with a serial), and a
 loading/error message. The workbench owns the editor component, cursor,
 selection and scrolling, keyed by stable document ID and released on close.
+
+A `DocumentFactory` returns a document at once, which then asks for its contents.
+`ViewProvider::loaded` says when they are there. A document that shows a file calls
+`Shell::file_found` with the path that it found, so that a file has one tab however its
+path is written.
 
 To open a file from a bundled module, depend on `retrowork.editor` and call
 `retrowork_editor::open_source(shell, path, point)`. It opens the file in a

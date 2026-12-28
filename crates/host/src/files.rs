@@ -20,10 +20,12 @@ use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 
 mod disk;
+mod guarded;
 mod memory;
 mod temporary;
 
 pub use disk::Disk;
+pub use guarded::{Access, Guarded, Paused};
 pub use memory::Memory;
 pub use temporary::{RANDOM_LETTERS, TemporaryFile, TemporaryFolder};
 
@@ -188,6 +190,16 @@ pub trait FileSystem: Send + Sync {
             Err(_) if self.is_dir(path) => Ok(()),
             result => result,
         }
+    }
+
+    /// Makes a folder and those above it, and has them survive a crash of the
+    /// computer.
+    fn create_dir_all_synced(&self, path: &Path) -> io::Result<()> {
+        let folders = path.ancestors();
+        let missing: Vec<_> = folders.take_while(|folder| !self.exists(folder)).collect();
+        self.create_dir_all(path)?;
+        let mut above = missing.iter().filter_map(|folder| folder.parent());
+        above.try_for_each(|folder| self.sync_dir(folder))
     }
 
     /// Removes a folder and everything in it. Links are removed, not followed.

@@ -15,7 +15,9 @@ use retrowork_platform::{
     ActivationContext, ActivationError, CommandError, CommandId, Dependency, DesktopRequest,
     DocumentKind, FieldInput, FieldValue, FormModel, MenuContext, Module, ModuleManifest, Platform,
     RowKind, SourceModel, TableModel, TextLine, TextLog, TextModel, TextPoint, Tone, TreeModel,
-    ViewContent, ViewEvent, ViewId, ViewLocation, ViewTarget, document_session, nodes_to,
+    ViewContent, ViewEvent, ViewId, ViewLocation, ViewTarget,
+    document_session::{self, PendingSave},
+    here, nodes_to,
     review::{ReviewFile, Without},
 };
 use retrowork_projects::{
@@ -4461,9 +4463,7 @@ fn restarted(state: &Path, empty: bool) -> Platform {
         .module(retrowork_editor::EditorModule)
         .module(ProjectsModule::default())
         .module(FakeModule)
-        .state_store(retrowork_platform::StateStore::new(
-            state.join("state.json"),
-        ));
+        .state_file(state.join("state.json"));
     if empty {
         builder = builder.start_empty();
     }
@@ -4710,9 +4710,7 @@ fn stopping_a_restore_leaves_the_rest_closed_and_unreadable_sessions_start_empty
         .module(retrowork_editor::EditorModule)
         .module(ProjectsModule::default())
         .module(FakeModule)
-        .state_store(retrowork_platform::StateStore::new(
-            state.path().join("state.json"),
-        ))
+        .state_file(state.path().join("state.json"))
         .build();
     assert!(
         workspace(&platform).is_discovering(),
@@ -5117,6 +5115,15 @@ fn editor_session(platform: &mut Platform, path: &Path) -> document_session::Doc
     session(platform).unwrap()
 }
 
+/// Writes a save, as its work does, and tells the window.
+fn finish_save(platform: &mut Platform, save: PendingSave, path: PathBuf) {
+    let saved = save.request().write(here().files());
+    let succeeded = saved.is_ok();
+    save.finish(saved);
+    (platform.shell_mut()).document_save_finished(path, succeeded);
+    platform.flush_requests().unwrap();
+}
+
 fn answer_launch(platform: &mut Platform, agree: bool) -> String {
     let question = platform
         .shell_mut()
@@ -5226,20 +5233,7 @@ fn delayed_save_launches_only_after_the_chosen_revision_reaches_disk() {
         let session = editor_session(&mut platform, &source);
 
         session.edit("earlier revision\n".into());
-        let task = session.save().unwrap();
-        let (release, gate) = std::sync::mpsc::channel();
-        let inbox = platform.services().inbox().clone();
-        let path = source.clone();
-        let worker = std::thread::spawn(move || {
-            if gate.recv().is_ok() {
-                let completed = task.run();
-                let _ = inbox.post_blocking(Box::new(move |cx| {
-                    let succeeded = completed.succeeded();
-                    drop(completed);
-                    cx.shell.document_save_finished(path, succeeded);
-                }));
-            }
-        });
+        let save = session.save().unwrap();
         session.edit("chosen revision\n".into());
         let mark = platform.shell().trace().last_seq();
         execute(&mut platform, action).unwrap();
@@ -5260,9 +5254,7 @@ fn delayed_save_launches_only_after_the_chosen_revision_reaches_disk() {
             }
             _ => {}
         }
-        release.send(()).unwrap();
-        worker.join().unwrap();
-        platform.pump();
+        finish_save(&mut platform, save, source.clone());
 
         match interruption {
             "stop" => assert!(platform.shell().status().contains("Launch cancelled")),
@@ -5334,24 +5326,15 @@ fn unrelated_save_completion_does_not_advance_a_batch_and_late_edit_blocks_launc
             .count()
     };
     let attempts = waiting(&platform);
-    let publish = |platform: &mut Platform, path: PathBuf| {
-        let inbox = platform.services().inbox();
-        inbox
-            .try_post(Box::new(move |cx| {
-                cx.shell.document_save_finished(path, true)
-            }))
-            .unwrap();
-        platform.pump();
-    };
-    publish(&mut platform, directory.path().join("unrelated.rs"));
+    let unrelated = directory.path().join("unrelated.rs");
+    (platform.shell_mut()).document_save_finished(unrelated, true);
+    platform.flush_requests().unwrap();
     assert_eq!(waiting(&platform), attempts);
     assert!(!task_started_since(&platform, mark));
 
-    drop(std::thread::spawn(|| first_save.run()).join().unwrap());
-    publish(&mut platform, first_path);
+    finish_save(&mut platform, first_save, first_path);
     first.edit("late edit\n".into());
-    drop(std::thread::spawn(|| last_save.run()).join().unwrap());
-    publish(&mut platform, last_path);
+    finish_save(&mut platform, last_save, last_path);
     assert!(
         platform
             .shell()
@@ -5468,26 +5451,15 @@ fn saving_a_workspace_file_elsewhere_does_not_admit_stale_source() {
             None,
         )
         .unwrap();
-    let task = session.save_as(destination.clone()).unwrap();
+    let save = session.save_as(destination.clone()).unwrap();
 
     let mark = platform.shell().trace().last_seq();
     execute(&mut platform, COMMAND_BUILD).unwrap();
     assert!(answer_launch(&mut platform, true).contains("tool.src"));
     assert!(!task_started_since(&platform, mark));
 
-    let completed = std::thread::spawn(|| task.run()).join().unwrap();
-    assert!(completed.succeeded());
-    let written = destination.clone();
-    platform
-        .services()
-        .inbox()
-        .try_post(Box::new(move |cx| {
-            cx.shell.finish_resource_change(change, true);
-            drop(completed);
-            cx.shell.document_save_finished(written, true);
-        }))
-        .unwrap();
-    platform.pump();
+    (platform.shell_mut()).finish_resource_change(change, true);
+    finish_save(&mut platform, save, destination.clone());
     assert!(
         platform
             .shell()

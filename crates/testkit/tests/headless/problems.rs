@@ -47,7 +47,6 @@ impl Module for Checker {
 
 #[gpui::test]
 fn a_problem_is_found_from_the_editor_and_read_in_full(cx: &mut TestAppContext) {
-    cx.background_executor.allow_parking();
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("note.txt");
     fs::write(&path, "one\ntwo bad words\nthree\nthe odd words\n").unwrap();

@@ -7,7 +7,10 @@ use gix::bstr::ByteSlice as _;
 use retrowork_host::task::{self, TaskEvent, TaskHandle};
 use retrowork_platform::{
     Answer, CommandDefinition, Completion, InputAction, InputModel, MenuContext, ModuleResource,
-    Question, document_file::FileIdentity, document_session::SaveStatus, here,
+    Question,
+    document_file::{FileIdentity, file_identity},
+    document_session::SaveStatus,
+    here,
     review::left_to_merge,
 };
 use serde_json::Value;
@@ -873,7 +876,7 @@ fn write_guard(
 ) -> Result<(PathBuf, Option<FileIdentity>), CommandError> {
     let path = target.file();
     mutation::reject_directory(&path).map_err(CommandError::failed)?;
-    let identity = FileIdentity::at(&path);
+    let identity = file_identity(here().files(), &path);
     if sessions_for_file(shell, &path, identity).any(|session| {
         let status = session.status();
         status.dirty || status.saving

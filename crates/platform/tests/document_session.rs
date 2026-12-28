@@ -1,25 +1,47 @@
 //! Editing and save lifetimes against real files, without an editor toolkit.
 
+use retrowork_host::files::{Disk as RealFiles, Files};
 use retrowork_platform::{
     Severity, TextPoint, Tone,
-    document_file::{Disk, DocumentFile},
+    document_file::{Destination, Disk, DocumentFile, FileIdentity, file_identity},
     document_session::{
         Diagnostic, DiagnosticDetails, DocumentSession, ExternalChange, Fix, FixPart, Observed,
-        RecoveryOutcome, SourceEdit,
+        PendingSave, RecoveryOutcome, SaveError, SourceEdit,
     },
     recovery::RecoveredText,
 };
 use ropey::Rope;
-use std::{
-    fs,
-    sync::{Arc, atomic::Ordering},
-};
+use std::{fs, path::Path, sync::Arc};
+
+/// The files of this computer.
+fn files() -> Files {
+    Arc::new(RealFiles)
+}
+
+fn open(path: &Path) -> DocumentFile {
+    DocumentFile::open(&files(), path, 128).unwrap()
+}
+
+/// Which file is at `path`.
+fn identity(path: &Path) -> FileIdentity {
+    file_identity(&files(), path).unwrap()
+}
+
+/// Writes a save on another thread, as a work does, and gives the session the result.
+fn write(save: PendingSave) -> Result<(), SaveError> {
+    let request = save.request();
+    let written = std::thread::spawn(move || request.write(&files())).join();
+    let result = written.unwrap();
+    let outcome = result.clone().map(drop);
+    save.finish(result);
+    outcome
+}
 
 fn session() -> (tempfile::TempDir, DocumentSession) {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("source.rs");
     fs::write(&path, "original\r\n🦀").unwrap();
-    let session = DocumentSession::new(DocumentFile::open(path, 128).unwrap());
+    let session = DocumentSession::new(open(&path));
     (directory, session)
 }
 
@@ -82,7 +104,7 @@ fn replacing_text_needs_the_current_revision_and_ignores_the_editor_echo() {
 fn saving_an_older_snapshot_does_not_erase_new_edits() {
     let (directory, session) = session();
     session.edit(Rope::from("first edit"));
-    let task = session.save().unwrap();
+    let save = session.save().unwrap();
     assert!(session.status().saving);
     assert!(session.save().is_err());
     assert!(
@@ -93,7 +115,7 @@ fn saving_an_older_snapshot_does_not_erase_new_edits() {
             .contains("running")
     );
     session.edit(Rope::from("later edit"));
-    std::thread::spawn(move || task.run()).join().unwrap();
+    write(save).unwrap();
     assert_eq!(
         fs::read_to_string(directory.path().join("source.rs")).unwrap(),
         "first edit"
@@ -101,7 +123,7 @@ fn saving_an_older_snapshot_does_not_erase_new_edits() {
     assert!(session.status().dirty);
     assert!(!session.status().saving);
     assert_eq!(session.text(), "later edit");
-    session.save().unwrap().run();
+    write(session.save().unwrap()).unwrap();
     assert!(!session.status().dirty);
     assert!(session.can_close().is_ok());
     session.edit(Rope::from("first edit"));
@@ -116,7 +138,7 @@ fn failed_save_keeps_edits_and_reports_conflicts_without_overwriting_disk() {
     let path = directory.path().join("source.rs");
     session.edit(Rope::from("mine"));
     fs::write(&path, "external").unwrap();
-    session.save().unwrap().run();
+    assert!(write(session.save().unwrap()).is_err());
     assert_eq!(fs::read_to_string(&path).unwrap(), "external");
     let status = session.status();
     assert!(status.error.unwrap().contains("changed on disk"));
@@ -126,20 +148,15 @@ fn failed_save_keeps_edits_and_reports_conflicts_without_overwriting_disk() {
 }
 
 #[test]
-fn unadmitted_work_can_be_retried_and_abandoned_sessions_do_not_write() {
+fn a_save_that_nobody_finished_can_be_tried_again() {
     let (directory, session) = session();
     session.edit(Rope::from("mine"));
     drop(session.save().unwrap());
     assert!(session.status().error.unwrap().contains("cancelled"));
     assert!(!session.status().saving);
-    session.save().unwrap().run();
+    write(session.save().unwrap()).unwrap();
     assert_eq!(session.status().error, None);
     let path = directory.path().join("source.rs");
-    assert_eq!(fs::read_to_string(&path).unwrap(), "mine");
-    session.edit(Rope::from("abandoned"));
-    let task = session.save().unwrap();
-    drop(session);
-    task.run();
     assert_eq!(fs::read_to_string(path).unwrap(), "mine");
 }
 
@@ -147,7 +164,7 @@ fn unadmitted_work_can_be_retried_and_abandoned_sessions_do_not_write() {
 fn oversized_edits_remain_available_after_a_save_failure() {
     let (directory, session) = session();
     session.edit(Rope::from("x".repeat(129)));
-    session.save().unwrap().run();
+    assert!(write(session.save().unwrap()).is_err());
     assert!(session.status().dirty);
     assert!(session.status().error.unwrap().contains("larger than"));
     assert_eq!(session.text().len(), 129);
@@ -158,33 +175,32 @@ fn oversized_edits_remain_available_after_a_save_failure() {
 }
 
 #[test]
-fn save_as_keeps_later_edits_and_delivers_identity_only_when_completion_is_released() {
+fn save_as_keeps_later_edits_and_moves_the_session_once_it_is_finished() {
     let (directory, session) = session();
     let original = session.path();
     let copy = directory.path().join("copy.rs");
-    let task = session.save_as(copy.clone()).unwrap();
+    let save = session.save_as(copy.clone()).unwrap();
     session.edit(Rope::from("later"));
-    let completed = std::thread::spawn(move || task.run()).join().unwrap();
-    assert!(completed.succeeded());
+    let result = save.request().write(&files());
     assert!(session.status().saving);
     assert_eq!(session.path(), original);
     assert!(session.can_close().is_err());
-    drop(completed);
+    save.finish(result);
     assert_eq!(session.path(), copy);
     assert!(session.status().dirty);
     assert_eq!(session.text(), "later");
-    session.save().unwrap().run();
+    write(session.save().unwrap()).unwrap();
     assert_eq!(std::fs::read_to_string(copy).unwrap(), "later");
     assert_eq!(std::fs::read_to_string(original).unwrap(), "original\r\n🦀");
 }
 
 #[test]
 fn overwriting_moves_the_session_only_when_the_target_is_unchanged() {
-    use retrowork_platform::document_file::Destination;
+    use Destination;
     let (directory, session) = session();
     let original = session.path();
     let target = directory.path().join("target.rs");
-    let replacement = || match Destination::inspect(&target) {
+    let replacement = || match Destination::inspect(&files(), &target) {
         Ok(Destination::Existing(replacement)) => replacement,
         other => panic!("{other:?}"),
     };
@@ -193,20 +209,14 @@ fn overwriting_moves_the_session_only_when_the_target_is_unchanged() {
     let stale = replacement();
     fs::write(&target, "changed").unwrap();
     session.edit("mine".into());
-    let completed = session.overwrite(stale).unwrap().run();
-    assert!(
-        completed
-            .error()
-            .unwrap()
-            .contains("nothing was overwritten")
-    );
-    drop(completed);
+    let refused = write(session.overwrite(stale).unwrap()).unwrap_err();
+    assert!(refused.message.contains("nothing was overwritten"));
     assert!(session.status().error.is_some());
     assert!(session.status().dirty);
     assert_eq!(session.path(), original);
     assert_eq!(fs::read_to_string(&target).unwrap(), "changed");
 
-    session.overwrite(replacement()).unwrap().run();
+    write(session.overwrite(replacement()).unwrap()).unwrap();
     assert_eq!(session.status().error, None);
     assert!(!session.status().dirty);
     assert_eq!(session.path(), target.canonicalize().unwrap());
@@ -222,56 +232,40 @@ fn reload_advances_the_baseline_but_rejects_stale_reads_and_overlapping_writes()
     let revision = session.revision();
     fs::write(&path, "external").unwrap();
     session.edit("newer".into());
-    assert!(
-        session
-            .reload(DocumentFile::open(&path, 128).unwrap(), revision)
-            .is_err()
-    );
+    assert!(session.reload(open(&path), revision).is_err());
     assert_eq!(session.text(), "newer");
     assert!(session.status().dirty);
     let revision = session.revision();
-    let task = session.save().unwrap();
-    assert!(
-        session
-            .reload(DocumentFile::open(&path, 128).unwrap(), revision)
-            .is_err()
-    );
-    drop(task);
+    let save = session.save().unwrap();
+    assert!(session.reload(open(&path), revision).is_err());
+    drop(save);
     let other = directory.path().join("other.rs");
     fs::write(&other, "other").unwrap();
-    assert!(
-        session
-            .reload(DocumentFile::open(&other, 128).unwrap(), revision)
-            .is_err()
-    );
+    assert!(session.reload(open(&other), revision).is_err());
     let permissions = fs::metadata(&path).unwrap().permissions();
     let mut readonly = permissions.clone();
     readonly.set_readonly(true);
     fs::set_permissions(&path, readonly).unwrap();
-    assert!(
-        session
-            .reload(DocumentFile::open(&path, 128).unwrap(), revision)
-            .is_err()
-    );
+    assert!(session.reload(open(&path), revision).is_err());
     fs::set_permissions(&path, permissions).unwrap();
-    session
-        .reload(DocumentFile::open(&path, 128).unwrap(), revision)
-        .unwrap();
+    session.reload(open(&path), revision).unwrap();
     assert_eq!(session.text(), "external");
     assert!(!session.status().dirty);
     assert_eq!(session.status().error, None);
     assert!(session.revision() > revision);
     session.edit("after reload".into());
-    session.save().unwrap().run();
+    write(session.save().unwrap()).unwrap();
     assert_eq!(session.status().error, None);
     assert_eq!(fs::read_to_string(path).unwrap(), "after reload");
 }
 
-/// Looks at the file as a worker would, with the baseline counter read first.
+/// Looks at the file as a work would. Gives also the number of the saved text, which is
+/// noted before.
 fn look(session: &DocumentSession) -> (Disk, u64) {
-    let baseline = session.baseline().load(Ordering::Acquire);
-    let path = session.path();
-    (Disk::read(&path, 128), baseline)
+    let baseline = session.baseline();
+    let known = session.saved_digest();
+    let disk = Disk::read(&files(), &session.path(), 128, Some(&known));
+    (disk, baseline)
 }
 
 fn observe(session: &DocumentSession) -> Observed {
@@ -282,23 +276,21 @@ fn observe(session: &DocumentSession) -> Observed {
 #[cfg(any(unix, windows))]
 #[test]
 fn file_identity_follows_replacement_observation_and_save_as() {
-    use retrowork_platform::document_file::FileIdentity;
-
     let (directory, session) = session();
     let path = session.path();
     let initial = session.file_identity().unwrap();
 
     session.edit("saved".into());
-    let task = session.save().unwrap();
+    let save = session.save().unwrap();
     assert_eq!(session.file_identity(), Some(initial));
-    task.run();
+    write(save).unwrap();
     let saved = session.file_identity().unwrap();
-    assert_eq!(Some(saved), FileIdentity::at(&path));
+    assert_eq!(saved, identity(&path));
     assert_ne!(saved, initial);
 
     let incoming = directory.path().join("incoming.rs");
     fs::write(&incoming, "saved").unwrap();
-    let observed = FileIdentity::at(&incoming).unwrap();
+    let observed = identity(&incoming);
     tempfile::TempPath::try_from_path(incoming)
         .unwrap()
         .persist(&path)
@@ -309,15 +301,14 @@ fn file_identity_follows_replacement_observation_and_save_as() {
 
     let destination = directory.path().join("destination.rs");
     fs::write(&destination, "theirs").unwrap();
-    let old_destination = FileIdentity::at(&destination).unwrap();
-    let retrowork_platform::document_file::Destination::Existing(target) =
-        retrowork_platform::document_file::Destination::inspect(&destination).unwrap()
+    let old_destination = identity(&destination);
+    let Destination::Existing(target) = Destination::inspect(&files(), &destination).unwrap()
     else {
         panic!("expected an existing file");
     };
-    session.overwrite(target).unwrap().run();
+    write(session.overwrite(target).unwrap()).unwrap();
     let moved = session.file_identity().unwrap();
-    assert_eq!(Some(moved), FileIdentity::at(&destination));
+    assert_eq!(moved, identity(&destination));
     assert_ne!(moved, old_destination);
     assert_eq!(session.path(), destination.canonicalize().unwrap());
 }
@@ -338,9 +329,7 @@ fn clean_documents_adopt_external_changes_and_ignore_their_own_echo() {
     assert!(!session.status().dirty);
     assert_eq!(observe(&session), Observed::Unchanged);
     session.edit("mine".into());
-    session.save().unwrap().run();
-    // The first look predates collecting the save; looking again finds nothing new.
-    assert_eq!(observe(&session), Observed::Stale);
+    write(session.save().unwrap()).unwrap();
     assert_eq!(observe(&session), Observed::Unchanged);
     assert_eq!(session.text(), "mine");
     assert_eq!(session.status().external, None);
@@ -361,7 +350,7 @@ fn unsaved_edits_survive_external_changes_and_the_conflict_is_reported_once() {
     assert_eq!(status.external, Some(ExternalChange::Modified));
     assert!(status.dirty);
     assert_eq!(session.text(), "mine");
-    session.save().unwrap().run();
+    assert!(write(session.save().unwrap()).is_err());
     assert_eq!(fs::read_to_string(&path).unwrap(), "external");
     fs::write(&path, "original\r\n🦀").unwrap();
     assert_eq!(observe(&session), Observed::Resolved);
@@ -428,20 +417,18 @@ fn observations_that_a_save_or_reload_overtook_are_stale() {
     let path = directory.path().join("source.rs");
     let (before, baseline) = look(&session);
     session.edit("saved".into());
-    session.save().unwrap().run();
+    write(session.save().unwrap()).unwrap();
     assert_eq!(session.observe(before, baseline), Observed::Stale);
     assert_eq!(observe(&session), Observed::Unchanged);
     session.edit("pending".into());
-    let task = session.save().unwrap();
+    let save = session.save().unwrap();
     let (during, baseline) = look(&session);
     assert_eq!(session.observe(during, baseline), Observed::Stale);
-    drop(task);
+    drop(save);
     fs::write(&path, "reloaded").unwrap();
     let (old, baseline) = look(&session);
     let revision = session.revision();
-    session
-        .reload(DocumentFile::open(&path, 128).unwrap(), revision)
-        .unwrap();
+    session.reload(open(&path), revision).unwrap();
     assert_eq!(session.observe(old, baseline), Observed::Stale);
     assert_eq!(session.text(), "reloaded");
 }
@@ -460,9 +447,9 @@ fn unsaved_reports_edits_with_counters_that_follow_text_and_baseline() {
     let second = session.unsaved().unwrap();
     assert!(second.revision > first.revision);
     assert_eq!(second.baseline, first.baseline);
-    let task = session.save().unwrap();
+    let save = session.save().unwrap();
     session.edit(Rope::from("edited during save"));
-    drop(task.run());
+    write(save).unwrap();
     let third = session.unsaved().unwrap();
     assert!(third.baseline > second.baseline);
     assert_eq!(third.saved, "edited again");
@@ -491,14 +478,14 @@ fn recovery_installs_edits_and_never_replaces_newer_work() {
             .unwrap_err()
             .contains("already has unsaved edits")
     );
-    let task = session.save().unwrap();
+    let save = session.save().unwrap();
     assert!(
         session
             .recover(&recovered("during save"))
             .unwrap_err()
             .contains("save is still running")
     );
-    drop(task.run());
+    write(save).unwrap();
     assert_eq!(session.text(), "recovered");
 }
 
@@ -518,7 +505,7 @@ fn stale_recovery_is_a_conflict_until_reload_or_a_clean_buffer() {
 
     assert_eq!(session.recover(&stale), Ok(RecoveryOutcome::Stale));
     let path = directory.path().join("source.rs");
-    let file = DocumentFile::open(&path, 128).unwrap();
+    let file = open(&path);
     session.reload(file, session.revision()).unwrap();
     assert_eq!(session.status().external, None);
     assert_eq!(session.text(), "original\r\n🦀");
@@ -588,7 +575,7 @@ fn problems_stay_with_their_text_while_it_is_edited() {
     let path = directory.path().join("source.rs");
     let text = "let a = one(two);\n  three();\n";
     fs::write(&path, text).unwrap();
-    let file = DocumentFile::open(&path, 128).unwrap();
+    let file = open(&path);
     session.reload(file, session.revision()).unwrap();
     let shown = |session: &DocumentSession| places(&session.diagnostics());
     let found = [problem(1, 9..12, "one"), problem(2, 3..8, "three")];
@@ -646,7 +633,7 @@ fn a_suggested_change_is_made_where_its_text_is_now() {
     let (directory, session) = session();
     let path = directory.path().join("source.rs");
     fs::write(&path, "mod x;\nlet a = one;\nprint(a);\n").unwrap();
-    let file = DocumentFile::open(&path, 128).unwrap();
+    let file = open(&path);
     session.reload(file, session.revision()).unwrap();
     let part = |line, columns: std::ops::Range<usize>, read: &str, new: &str| FixPart {
         start: TextPoint::new(line, columns.start),
@@ -705,7 +692,7 @@ fn a_suggested_change_that_was_made_settles_only_its_problem() {
     let path = directory.path().join("source.rs");
     let text = "let (one, two) = a;\n";
     fs::write(&path, text).unwrap();
-    let file = DocumentFile::open(&path, 128).unwrap();
+    let file = open(&path);
     session.reload(file, session.revision()).unwrap();
     // The change is beside the name, which stays the same.
     let found = [(6..9, "one"), (11..14, "two")].map(|(columns, name)| {

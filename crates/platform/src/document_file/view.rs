@@ -2,12 +2,13 @@
 
 use std::{
     borrow::Cow,
-    fs,
     path::{Path, PathBuf},
     sync::Arc,
 };
 
 use encoding_rs::{Encoding, UTF_8, WINDOWS_1252};
+use retrowork_host::files::Files;
+use serde::{Deserialize, Serialize};
 
 use super::{FileError, FileIdentity, read_bytes};
 
@@ -16,30 +17,29 @@ const SAMPLE: usize = 8000;
 
 /// The text of a file that [`DocumentFile::open`](super::DocumentFile::open) refuses,
 /// because it is too large to edit or not UTF-8.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FileView {
     /// The resolved path of the file.
     pub path: PathBuf,
     /// Its text. Bytes that are none are `U+FFFD`.
     pub text: Arc<str>,
     /// Which file it is.
-    pub identity: Option<FileIdentity>,
+    pub identity: FileIdentity,
     /// How its text is written, unless it is UTF-8.
-    pub encoding: Option<&'static str>,
+    pub encoding: Option<String>,
 }
 
 impl FileView {
     /// Reads a file of at most `limit` bytes. Fails if it is not text.
-    /// Performs filesystem I/O; call it on a worker thread.
-    pub fn read(path: &Path, limit: u64) -> Result<Self, FileError> {
-        let path = fs::canonicalize(path)?;
-        let (bytes, file, metadata) = read_bytes(&path, limit, None)?;
+    pub fn read(files: &Files, path: &Path, limit: u64) -> Result<Self, FileError> {
+        let path = files.canonicalize(path)?;
+        let (bytes, _, metadata) = read_bytes(files, &path, limit, None)?;
         let (text, encoding) = decode(bytes).ok_or(FileError::NotText)?;
         Ok(Self {
             path,
             text: text.into(),
-            identity: FileIdentity::from_file(&file, &metadata),
-            encoding,
+            identity: metadata.identity,
+            encoding: encoding.map(str::to_owned),
         })
     }
 }

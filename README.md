@@ -1762,7 +1762,8 @@ comments, strings and character literals do not count, and a document over
 Unsaved edits require explicit discard confirmation. A successful reload adopts
 the disk contents as the saved baseline, and Undo brings the last text back. The
 caret and the lines on the screen stay where they are in the text. Failed reads
-or edits made while reading preserve the buffer.
+or edits made while reading preserve the buffer. A tab whose file cannot be read says
+why and has the button **Try Again**.
 
 Open files are watched for changes made by other programs, including deletion
 and atomic replacement (write a temporary file, then rename it). A document
@@ -1774,7 +1775,7 @@ example because you switched to another branch, its tab says *deleted* and
 keeps the text until you close it or the file comes back. Your own saves are
 not reported as changes. Files that you may not write follow the disk, too.
 Watching ends when the tab closes. If the system cannot watch a file, Output
-says so and that file is not monitored.
+says so, and RetroWork tries it again.
 
 ## Keyboard shortcuts
 
@@ -1805,7 +1806,7 @@ their file and line number, and keys you gave to two commands with the names
 of both. Menus show the binding for the context in which they were opened.
 Deleting the file restores the NetBeans-style defaults.
 
-The keymap is user-wide and limited to 64 KiB. It accepts one keystroke per
+The keymap is user-wide and limited to 1 MiB. It accepts one keystroke per
 binding, using Ctrl or Alt with a key, or a function key spelled `f1` through
 `f12`. Widget shortcuts and context-menu opener keys are outside the command
 keymap.

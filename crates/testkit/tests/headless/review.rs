@@ -311,7 +311,6 @@ impl ProjectProvider for Tests {
 
 /// Opens the review of the repository at `root`.
 fn open_review(cx: &mut TestAppContext, root: &Path) -> Headless {
-    cx.background_executor.allow_parking();
     let mut platform = Platform::builder()
         .module(retrowork_workbench::views::WorkbenchModule)
         .module(retrowork_editor::EditorModule)

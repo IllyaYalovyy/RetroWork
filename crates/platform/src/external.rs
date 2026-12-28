@@ -60,6 +60,7 @@ use std::{
 
 use crossbeam_channel::{Receiver, Sender, TryRecvError, TrySendError, bounded, never, select};
 use retrowork_host::{
+    files::Files,
     place::Place,
     task::{Process, ProcessSpec},
     work::{Link, Lost, Told, Work},
@@ -613,23 +614,27 @@ fn truncate(text: &str, max_bytes: usize) -> String {
 }
 
 /// Finds the executable a process package names.
-pub(crate) fn resolve_program(package_dir: &Path, command: &str) -> Result<PathBuf, String> {
+pub(crate) fn find_program(
+    files: &Files,
+    package_dir: &Path,
+    command: &str,
+) -> Result<PathBuf, String> {
     let direct = Path::new(command);
     if direct.is_absolute() {
-        return direct
-            .is_file()
+        return files
+            .is_file(direct)
             .then(|| direct.to_owned())
             .ok_or_else(|| format!("executable `{command}` does not exist"));
     }
     let in_package = package_dir.join(command);
-    if in_package.is_file() {
+    if files.is_file(&in_package) {
         return Ok(in_package);
     }
     let beside_host = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(|parent| parent.join(command)));
     match beside_host {
-        Some(path) if path.is_file() => Ok(path),
+        Some(path) if files.is_file(&path) => Ok(path),
         _ => Err(format!(
             "executable `{command}` was not found in {} or next to the application",
             package_dir.display()

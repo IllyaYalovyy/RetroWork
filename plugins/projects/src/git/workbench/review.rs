@@ -7,7 +7,7 @@ use std::{ops::Range, rc::Weak};
 use retrowork_editor::{DOCUMENT_SOURCE, DefaultStyle};
 use retrowork_platform::{
     CommandDefinition, Document, DocumentFactory, DocumentKind, GutterClick, MenuContext,
-    NativeValue, OpenedDocument, Settings, SourceStyle,
+    NativeValue, OpenRequest, OpenedDocument, Settings, SourceStyle,
     changes::{Staged, Whitespace, compare_merged, take_changes},
     document_session::SourceEvent,
     review::{
@@ -1598,7 +1598,12 @@ pub(super) fn open_with_base(
 }
 
 impl DocumentFactory for Git {
-    fn open(&self, root: &str, _: &mut CommandContext<'_>) -> Result<OpenedDocument, CommandError> {
+    fn open(
+        &self,
+        request: &OpenRequest<'_>,
+        _: &mut CommandContext<'_>,
+    ) -> Result<OpenedDocument, CommandError> {
+        let root = request.resource;
         let path = PathBuf::from(root);
         if !is_worktree(&path) {
             return Err(CommandError::failed(format!(
@@ -2318,7 +2323,9 @@ mod tests {
         assert_ne!(places(&review.platform).0, front);
         let back = CommandId::literal(retrowork_editor::COMMAND_BACK);
         review.platform.execute(&back, None).unwrap();
-        assert_eq!(places(&review.platform), (front, "two.txt".into()));
+        await_git(&mut review.platform, |platform| {
+            places(platform) == (front, "two.txt".into())
+        });
 
         // Opening a file, unlike a jump, always gives it a tab.
         let file = review.file("two.txt").id.clone();

@@ -356,7 +356,7 @@ fn hard_link_identity(path: &Path) -> Option<retrowork_platform::document_file::
     use std::os::unix::fs::MetadataExt as _;
     let metadata = path.symlink_metadata().ok()?;
     if metadata.is_file() && metadata.nlink() > 1 {
-        retrowork_platform::document_file::FileIdentity::at(path)
+        retrowork_platform::document_file::file_identity(retrowork_platform::here().files(), path)
     } else {
         None
     }

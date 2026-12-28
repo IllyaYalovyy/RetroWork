@@ -62,7 +62,6 @@ impl Module for PrinterModule {
 
 #[gpui::test]
 fn printed_lines_are_copied_searched_and_followed_to_their_places(cx: &mut TestAppContext) {
-    cx.background_executor.allow_parking();
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("note.txt");
     fs::write(&path, "one\ntwo words\nthree\n").unwrap();

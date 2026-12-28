@@ -9,14 +9,11 @@
 //! 2. the `.editorconfig` files that apply to the file;
 //! 3. the editor settings.
 //!
-//! The files are read from disk, each opened without blocking and used only
-//! if it is a regular file of at most 64 KiB, so a caller resolves once and
+//! Only a regular file of at most 64 KiB is used. A caller resolves once and
 //! keeps the result until a file may have changed.
 
 use std::{
-    fs::OpenOptions,
-    io::{self, Cursor, Read as _},
-    os::unix::fs::OpenOptionsExt as _,
+    io::{Cursor, ErrorKind},
     path::{Path, PathBuf},
 };
 
@@ -24,7 +21,9 @@ use ec4rs::{
     ConfigParser, Properties, PropertiesSource as _,
     property::{EndOfLine, FinalNewline, IndentSize, IndentStyle, TabWidth, TrimTrailingWs},
 };
+use retrowork_host::files::Files;
 use retrowork_platform::{Indentation, IndentationOrigin, LineBreak};
+use serde::{Deserialize, Serialize};
 
 use crate::line_ends::{LineEnds, Trimmed};
 
@@ -46,7 +45,7 @@ pub(crate) fn is_config_file(path: &Path) -> bool {
 
 /// What the configuration files of one source file decide. A part they leave
 /// open is `None` and comes from the settings.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct FileConfig {
     width: Option<usize>,
     tabs: Option<bool>,
@@ -60,9 +59,9 @@ pub(crate) struct FileConfig {
 
 impl FileConfig {
     /// Reads the configuration files that apply to `path`.
-    pub(crate) fn read(path: &Path) -> Self {
+    pub(crate) fn read(files: &Files, path: &Path) -> Self {
         let mut found = Self::default();
-        let mut properties = editorconfig_properties(path, &mut found.problems);
+        let mut properties = editorconfig_properties(files, path, &mut found.problems);
         properties.use_fallbacks();
         let width = match properties.get::<IndentSize>() {
             Ok(IndentSize::Value(width)) => Some(width),
@@ -86,7 +85,7 @@ impl FileConfig {
             _ => None,
         };
         if path.extension().is_some_and(|extension| extension == "rs") {
-            found.read_rustfmt(path);
+            found.read_rustfmt(files, path);
         }
         found
     }
@@ -116,8 +115,8 @@ impl FileConfig {
         self.origin = Some(origin);
     }
 
-    fn read_rustfmt(&mut self, path: &Path) {
-        let Some((file, text)) = self.nearest_rustfmt(path) else {
+    fn read_rustfmt(&mut self, files: &Files, path: &Path) {
+        let Some((file, text)) = self.nearest_rustfmt(files, path) else {
             return;
         };
         match text.parse::<toml::Table>() {
@@ -137,11 +136,11 @@ impl FileConfig {
     /// `path` or above it, with its text. In one folder `rustfmt.toml` comes
     /// first, as in rustfmt. A candidate that cannot be read is reported and
     /// skipped.
-    fn nearest_rustfmt(&mut self, path: &Path) -> Option<(PathBuf, String)> {
+    fn nearest_rustfmt(&mut self, files: &Files, path: &Path) -> Option<(PathBuf, String)> {
         for folder in path.ancestors().skip(1) {
             for name in ["rustfmt.toml", ".rustfmt.toml"] {
                 let file = folder.join(name);
-                match read_config(&file) {
+                match read_config(files, &file) {
                     Ok(Some(text)) => return Some((file, text)),
                     Ok(None) => {}
                     Err(error) => self.problems.push(ignoring(&file, &error)),
@@ -172,33 +171,16 @@ impl FileConfig {
 }
 
 /// The text of a configuration file, or `None` if there is no such file.
-/// The file is opened without blocking, so a FIFO with no writer cannot stop
-/// the UI thread; it must be a regular file of at most [`MAX_CONFIG_BYTES`].
-fn read_config(file: &Path) -> Result<Option<String>, String> {
-    let opened = OpenOptions::new()
-        .read(true)
-        .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
-        .open(file);
-    let opened = match opened {
-        Ok(opened) => opened,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.to_string()),
-    };
-    if !opened
-        .metadata()
-        .map_err(|error| error.to_string())?
-        .is_file()
-    {
-        return Err("it is not a regular file".into());
+fn read_config(files: &Files, file: &Path) -> Result<Option<String>, String> {
+    match files.read_to_string_up_to(file, MAX_CONFIG_BYTES) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) => match error.kind() {
+            ErrorKind::NotFound => Ok(None),
+            ErrorKind::FileTooLarge => Err(format!("it is larger than {MAX_CONFIG_BYTES} bytes")),
+            ErrorKind::IsADirectory => Err("it is not a regular file".into()),
+            _ => Err(error.to_string()),
+        },
     }
-    let mut text = String::new();
-    (opened.take(MAX_CONFIG_BYTES + 1))
-        .read_to_string(&mut text)
-        .map_err(|error| error.to_string())?;
-    if text.len() as u64 > MAX_CONFIG_BYTES {
-        return Err(format!("it is larger than {MAX_CONFIG_BYTES} bytes"));
-    }
-    Ok(Some(text))
 }
 
 /// Why `file` is not used, for Output.
@@ -212,11 +194,11 @@ fn ignoring(file: &Path, reason: &str) -> String {
 /// files are found and read here, one folder at a time up to the first with
 /// `root = true`, and parsed by ec4rs; each one that cannot be used is left
 /// out and reported in `problems`.
-fn editorconfig_properties(path: &Path, problems: &mut Vec<String>) -> Properties {
-    let mut files = Vec::new();
+fn editorconfig_properties(files: &Files, path: &Path, problems: &mut Vec<String>) -> Properties {
+    let mut parsers = Vec::new();
     for folder in path.ancestors().skip(1) {
         let file = folder.join(".editorconfig");
-        let text = match read_config(&file) {
+        let text = match read_config(files, &file) {
             Ok(Some(text)) => text,
             Ok(None) => continue,
             Err(error) => {
@@ -227,7 +209,7 @@ fn editorconfig_properties(path: &Path, problems: &mut Vec<String>) -> Propertie
         match ConfigParser::new(Cursor::new(text)) {
             Ok(parser) => {
                 let is_root = parser.is_root;
-                files.push((folder, parser));
+                parsers.push((folder, parser));
                 if is_root {
                     break;
                 }
@@ -237,7 +219,7 @@ fn editorconfig_properties(path: &Path, problems: &mut Vec<String>) -> Propertie
     }
     let mut properties = Properties::new();
     // The outermost file first, so a nearer file overrides it.
-    for (folder, mut parser) in files.into_iter().rev() {
+    for (folder, mut parser) in parsers.into_iter().rev() {
         let relative = path.strip_prefix(folder).unwrap_or(path);
         let mut next = properties.clone();
         match (&mut parser).apply_to(&mut next, relative) {
@@ -253,10 +235,15 @@ fn editorconfig_properties(path: &Path, problems: &mut Vec<String>) -> Propertie
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
+    use std::{fs, sync::Arc};
+
+    fn read(path: &Path) -> FileConfig {
+        let files: Files = Arc::new(retrowork_host::files::Disk);
+        FileConfig::read(&files, path)
+    }
 
     fn resolve(folder: &Path, file: &str) -> (Indentation, Vec<String>) {
-        let found = FileConfig::read(&folder.join(file));
+        let found = read(&folder.join(file));
         (found.apply(4, false), found.problems)
     }
 
@@ -271,7 +258,7 @@ mod tests {
     #[test]
     fn settings_apply_without_configuration_files() {
         let folder = tempfile::tempdir().unwrap();
-        let found = FileConfig::read(&folder.path().join("a.rs"));
+        let found = read(&folder.path().join("a.rs"));
         assert_eq!(
             found.apply(3, true),
             indentation(3, true, IndentationOrigin::Settings)
@@ -316,7 +303,7 @@ mod tests {
             trimmed: Trimmed::Edited,
             ..LineEnds::default()
         };
-        let ends = |file| FileConfig::read(&folder.path().join(file)).line_ends(settings);
+        let ends = |file| read(&folder.path().join(file)).line_ends(settings);
         let expected = |trimmed, final_break, line_break| LineEnds {
             trimmed,
             final_break,
@@ -470,7 +457,7 @@ mod tests {
         let file = folder.join("a.rs");
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let found = FileConfig::read(&file);
+            let found = read(&file);
             let _ = sender.send((found.apply(4, false), found.problems));
         });
         receiver

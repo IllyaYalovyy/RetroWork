@@ -277,6 +277,7 @@ fn travel<T: Message>(message: T) -> Result<T, Lost> {
 pub struct Works {
     starters: BTreeMap<&'static str, (TypeId, Starter)>,
     shared: HashMap<TypeId, Vec<Box<dyn Any + Send + Sync>>>,
+    before_all: Vec<fn(&Place)>,
 }
 
 /// Starts a work for a window at the other end of a connection. The messages for
@@ -306,6 +307,18 @@ impl Works {
     pub fn share<T: Any + Send + Sync>(&mut self, value: T) -> &mut Self {
         (self.shared.entry(TypeId::of::<T>()).or_default()).push(Box::new(value));
         self
+    }
+
+    /// Lets the place do something before its first work. All works wait until it has
+    /// ended, the window does not.
+    pub fn before_all(&mut self, step: fn(&Place)) -> &mut Self {
+        self.before_all.push(step);
+        self
+    }
+
+    /// What [`Self::before_all`] has added, in that order.
+    pub(crate) fn steps_before_all(&self) -> &[fn(&Place)] {
+        &self.before_all
     }
 
     /// The names of all works, in alphabetical order.
@@ -444,7 +457,10 @@ fn run<W: Work>(
         teller,
         over,
     };
-    let answer = catch_unwind(AssertUnwindSafe(|| work.run(place, &link)));
+    let answer = catch_unwind(AssertUnwindSafe(|| {
+        place.prepare();
+        work.run(place, &link)
+    }));
     // Nothing is told after the answer, also by threads that the work leaves behind.
     link.over.cancel();
     if let Some(lost) = lock(&link.over.0.failure).take() {

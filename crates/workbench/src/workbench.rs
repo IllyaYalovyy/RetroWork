@@ -26,7 +26,7 @@ mod view_input;
 mod window_size;
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     ops::Range,
     rc::Rc,
     time::Duration,
@@ -186,6 +186,8 @@ pub struct Workbench {
     dialog_open: bool,
     /// Whether the open dialog shows a view of a module, other than a list.
     dialog_view: bool,
+    /// The recovered changes that the user was offered to save to a new file.
+    offered_drafts: BTreeSet<usize>,
     /// The selector on the toolbar whose choices are on the screen.
     open_selector: Option<String>,
     message: render::ShownMessage,
@@ -460,6 +462,7 @@ impl Workbench {
             window_rest: None,
             dialog_open: false,
             dialog_view: false,
+            offered_drafts: BTreeSet::new(),
             open_selector: None,
             message: render::ShownMessage::default(),
             menu: None,
@@ -1047,6 +1050,8 @@ impl Workbench {
             self.offer_recovery(offer, window, cx);
         } else if let Some(view) = self.platform.shell().active_view(ViewLocation::Dialog) {
             self.show_dialog_view(view.clone(), window, cx);
+        } else {
+            self.offer_new_refusals(window, cx);
         }
         cx.notify();
     }

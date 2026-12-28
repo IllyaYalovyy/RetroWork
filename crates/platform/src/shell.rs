@@ -23,6 +23,7 @@ use crate::{
     line_edit::LineCommand,
     model::{FileCount, SourceChoices, TextPoint, Tone, ViewEvent, ViewProvider},
     profiles::{Arrangement, Profiles},
+    recovery::FinishedEdit,
     review::ReviewCommand,
     state::WindowSize,
     tabs::ClosedDocuments,
@@ -149,6 +150,12 @@ impl Document {
     }
 }
 
+/// The title of a document that shows the file at `path`.
+fn file_title(path: &Path) -> String {
+    let name = path.file_name().unwrap_or(path.as_os_str());
+    name.to_string_lossy().into_owned()
+}
+
 /// How a document that was asked for comes to the front.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Showing {
@@ -198,7 +205,7 @@ pub(crate) enum ShellRequest {
         kind: DocumentKind,
         resource: String,
         event: Option<ViewEvent>,
-        expected_path: Option<PathBuf>,
+        is_exact: bool,
         showing: Showing,
     },
     HoldDocument {
@@ -518,6 +525,8 @@ pub struct Shell {
     resource_changes: BTreeMap<DocumentId, ResourceChange>,
     edit_files: Vec<(PathBuf, Option<FileIdentity>)>,
     edit_lease: Weak<()>,
+    /// Held while the window has an edit that the disk may still refuse.
+    held_saves: Weak<()>,
     /// Dependency checkouts and the open workspaces that analyze them.
     dependency_workspaces: BTreeMap<PathBuf, Vec<PathBuf>>,
     /// Managed source caches, including checkouts outside open projects.
@@ -525,12 +534,12 @@ pub struct Shell {
     /// When workspaces share a dependency, use the workspace of the last jump.
     dependency_contexts: BTreeMap<PathBuf, PathBuf>,
     named_folders: NamedFolders,
-    pub(crate) unresolved_edits: Vec<crate::workspace_recovery::Journal>,
-    pub(crate) recovered_edits: Vec<crate::workspace_recovery::Pending>,
-    pub(crate) edit_recovery: Option<crate::workspace_recovery::Location>,
+    /// Edits whose journals wait until the recovery file has the unsaved texts.
+    pub(crate) finished_edits: Vec<FinishedEdit>,
+    /// The name of this session's recovery file.
+    pub(crate) edit_recovery: Option<String>,
+    /// Why there is no recovery file.
     pub(crate) edit_recovery_error: Option<String>,
-    pub(crate) edit_write_hook: Option<crate::workspace_edit::WriteHook>,
-    pub(crate) edit_check_hook: Option<crate::workspace_edit::WriteHook>,
     next_document_id: u64,
     resource_sequence: u64,
     documents: Vec<Document>,
@@ -582,16 +591,14 @@ impl Default for Shell {
             resource_changes: BTreeMap::new(),
             edit_files: Vec::new(),
             edit_lease: Weak::new(),
+            held_saves: Weak::new(),
             dependency_workspaces: BTreeMap::new(),
             read_only_source_roots: BTreeSet::new(),
             dependency_contexts: BTreeMap::new(),
             named_folders: NamedFolders::default(),
-            unresolved_edits: Vec::new(),
-            recovered_edits: Vec::new(),
+            finished_edits: Vec::new(),
             edit_recovery: None,
             edit_recovery_error: None,
-            edit_write_hook: None,
-            edit_check_hook: None,
             next_document_id: 0,
             resource_sequence: 0,
             documents: Vec::new(),
@@ -899,6 +906,18 @@ impl Shell {
         Some(lease)
     }
 
+    /// Keeps the state and the unsaved texts from being saved until the result is
+    /// dropped, so that a crash leaves the ones that belong to the files.
+    pub(crate) fn hold_saves(&mut self) -> Arc<()> {
+        let held = Arc::new(());
+        self.held_saves = Arc::downgrade(&held);
+        held
+    }
+
+    pub(crate) fn holds_saves(&self) -> bool {
+        self.held_saves.strong_count() != 0
+    }
+
     /// Reserves a normalized resource key. Opening it activates this document while saving.
     /// For a file-backed document the resource must be the normalized destination path.
     pub fn reserve_resource(
@@ -987,14 +1006,9 @@ impl Shell {
         exists: bool,
         sequence: u64,
     ) {
-        let title = path
-            .file_name()
-            .unwrap_or(path.as_os_str())
-            .to_string_lossy()
-            .into_owned();
         let backing_file = exists.then(|| path.to_owned());
         let resource = Self::workspace_resource_key(id, path, exists);
-        self.set_document_resource(id, resource, title, backing_file, sequence);
+        self.set_document_resource(id, resource, file_title(path), backing_file, sequence);
     }
 
     fn set_document_resource(
@@ -1849,11 +1863,71 @@ impl Shell {
         self.documents[index].opened_paths.insert(path);
     }
 
+    /// Notes which file a document turned out to show: its path without links, and the
+    /// path that led there over a link. A document that is known by the path of its file
+    /// is known by this path from now on.
+    ///
+    /// Returns the document that shows the file already, if there is one. This one has
+    /// been closed then, and the other has taken its place.
+    pub fn file_found(
+        &mut self,
+        id: DocumentId,
+        path: &Path,
+        alias: Option<&Path>,
+    ) -> Option<DocumentId> {
+        let index = self.document_index(id)?;
+        let document = &self.documents[index];
+        let is_key = document.backing_file.as_deref() == Some(Path::new(&document.resource));
+        let Some(key) = path.to_str().filter(|_| is_key) else {
+            self.documents[index].backing_file = Some(path.to_owned());
+            return None;
+        };
+        let alias = alias.map(Path::to_owned);
+        if document.resource != key {
+            if let Some(other) = self.find_document(&document.kind, key) {
+                self.remember_open_path(other, alias, key);
+                let other = self.documents[other].id;
+                self.give_way(id, other);
+                return Some(other);
+            }
+            let sequence = self.next_resource_sequence();
+            let document = &mut self.documents[index];
+            key.clone_into(&mut document.resource);
+            document.resource_sequence = sequence;
+            document.title = file_title(path);
+            document.backing_file = Some(path.to_owned());
+            document.opened_paths.clear();
+            self.trace.record("document.retargeted", key);
+        }
+        self.remember_open_path(index, alias, key);
+        None
+    }
+
+    /// Closes a document, and brings another to the front if this one was there.
+    fn give_way(&mut self, id: DocumentId, other: DocumentId) {
+        let is_in_front = self.groups.focused().active() == Some(id);
+        if let Some(index) = self.document_index(id) {
+            let (kind, resource) = {
+                let document = &self.documents[index];
+                (document.kind.clone(), document.resource.clone())
+            };
+            self.remove_document(index);
+            self.closed.forget(&kind, &resource);
+        }
+        if is_in_front {
+            self.activate_open_document(other);
+        }
+    }
+
+    /// The identity of the next document.
+    pub(crate) fn new_document_id(&mut self) -> DocumentId {
+        self.next_document_id += 1;
+        DocumentId(self.next_document_id)
+    }
+
     /// Adds `document` without showing it anywhere, records `document.opened`,
     /// and returns its index.
     pub(crate) fn push_document(&mut self, mut document: Document) -> usize {
-        self.next_document_id += 1;
-        document.id = DocumentId(self.next_document_id);
         document.resource_sequence = self.next_resource_sequence();
         self.trace.record(
             "document.opened",
@@ -1870,7 +1944,7 @@ impl Shell {
             kind,
             resource: resource.into(),
             event: None,
-            expected_path: None,
+            is_exact: false,
             showing: Showing::Tab,
         });
     }
@@ -1882,7 +1956,7 @@ impl Shell {
             kind,
             resource: resource.into(),
             event: None,
-            expected_path: None,
+            is_exact: false,
             showing: Showing::Preview,
         });
     }
@@ -1898,7 +1972,7 @@ impl Shell {
             kind,
             resource: resource.into(),
             event: Some(event),
-            expected_path: None,
+            is_exact: false,
             showing: Showing::Tab,
         });
     }
@@ -1916,7 +1990,7 @@ impl Shell {
             kind,
             resource: path.into(),
             event: Some(event),
-            expected_path: None,
+            is_exact: false,
             showing: Showing::InPlace,
         });
     }
@@ -1934,20 +2008,20 @@ impl Shell {
             kind,
             resource: path.into(),
             event: Some(event),
-            expected_path: None,
+            is_exact: false,
             showing: Showing::Look,
         });
     }
 
-    /// Opens a file only if the document factory still resolves it to the
-    /// path checked by the caller before queuing the request.
+    /// Opens the file at a path that the caller has checked. The document shows an error
+    /// instead of another file when a link has taken the place of the file since then.
     pub fn open_document_at_checked_path(
         &mut self,
         kind: DocumentKind,
-        expected_path: PathBuf,
+        path: &Path,
         event: ViewEvent,
     ) -> Result<(), CommandError> {
-        let resource = expected_path
+        let resource = path
             .to_str()
             .ok_or_else(|| CommandError::failed("This file path is not UTF-8"))?
             .to_owned();
@@ -1955,7 +2029,7 @@ impl Shell {
             kind,
             resource,
             event: Some(event),
-            expected_path: Some(expected_path),
+            is_exact: true,
             showing: Showing::Tab,
         });
         Ok(())
@@ -2455,8 +2529,9 @@ mod tests {
     fn shell_with(resources: &[&str]) -> Shell {
         let mut shell = Shell::default();
         for resource in resources {
+            let id = shell.new_document_id();
             let index = shell.push_document(Document {
-                id: DocumentId(0),
+                id,
                 resource_sequence: 0,
                 kind: DocumentKind::literal("test.doc"),
                 resource: (*resource).to_owned(),
@@ -2541,11 +2616,13 @@ mod tests {
             }
         }
 
-        let target_identity = FileIdentity::at(&target).unwrap();
+        let place = crate::here();
+        let identity_of = |path: &Path| crate::document_file::file_identity(place.files(), path);
+        let target_identity = identity_of(&target).unwrap();
         shell.documents[1].provider = Rc::new(OpenFile(target_identity));
         let aliases: Vec<_> = [&alias, &alternate_case]
             .into_iter()
-            .filter_map(|path| FileIdentity::at(path).map(|identity| (path, identity)))
+            .filter_map(|path| identity_of(path).map(|identity| (path, identity)))
             .collect();
         assert_eq!(aliases.first(), Some(&(&alias, target_identity)));
         // The paths are unavailable before any shell checks run.

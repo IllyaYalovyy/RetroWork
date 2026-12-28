@@ -50,6 +50,8 @@ struct State {
     /// Told in the identities, so files of two memories never look the same.
     volume: u64,
     nodes: BTreeMap<u64, Node>,
+    /// The nodes as they were synced. Their folders and names are the synced ones.
+    synced: BTreeMap<u64, Node>,
     next_node: u64,
     last_change: Moment,
     watches: BTreeMap<u64, Watches>,
@@ -57,6 +59,7 @@ struct State {
 }
 
 /// A file, folder or link without its names.
+#[derive(Clone)]
 struct Node {
     contents: Contents,
     mode: u32,
@@ -71,8 +74,10 @@ struct Node {
     is_locked: bool,
 }
 
+#[derive(Clone)]
 enum Contents {
-    File(Vec<u8>),
+    /// Shared with the synced file as long as it is the same.
+    File(Arc<Vec<u8>>),
     Folder(BTreeMap<OsString, u64>),
     Link(PathBuf),
 }
@@ -130,6 +135,7 @@ impl Memory {
         let mut state = State {
             volume: u64::MAX - MEMORIES.fetch_add(1, Ordering::Relaxed),
             nodes: BTreeMap::new(),
+            synced: BTreeMap::new(),
             next_node: ROOT,
             last_change: Moment::default(),
             watches: BTreeMap::new(),
@@ -137,8 +143,43 @@ impl Memory {
         };
         let root = state.add(Contents::Folder(BTreeMap::new()), 0o755);
         state.node_mut(root).names = 1;
+        state.synced.insert(root, state.node(root).clone());
         Self {
             state: Arc::new(Mutex::new(state)),
+        }
+    }
+
+    /// The files as they are found after a crash right now. They are the same files,
+    /// but nobody has them open, locked or watched.
+    ///
+    /// `survives` says what is left of the changes that nobody has synced: those of
+    /// [files](Kind::File) are their contents, those of [folders](Kind::Folder) the
+    /// names in them. All of it is when only a program ends.
+    pub fn after_crash(&self, survives: impl Fn(Kind) -> bool) -> Self {
+        let state = self.state();
+        let mut nodes = BTreeMap::<u64, Node>::new();
+        let mut left = vec![ROOT];
+        while let Some(id) = left.pop() {
+            if let Some(node) = nodes.get_mut(&id) {
+                node.names += 1;
+                continue;
+            }
+            let node = state.after_crash(id, &survives);
+            if let Contents::Folder(entries) = &node.contents {
+                left.extend(entries.values());
+            }
+            nodes.insert(id, node);
+        }
+        Self {
+            state: Arc::new(Mutex::new(State {
+                volume: state.volume,
+                synced: nodes.clone(),
+                nodes,
+                next_node: state.next_node,
+                last_change: state.last_change,
+                watches: BTreeMap::new(),
+                next_watcher: 0,
+            })),
         }
     }
 
@@ -297,7 +338,7 @@ impl FileSystem for Memory {
                 }
                 state.check(node, needed)?;
                 let deliveries = if open.truncate && state.describe(node).size > 0 {
-                    state.node_mut(node).contents = Contents::File(Vec::new());
+                    state.node_mut(node).contents = Contents::File(Arc::default());
                     state.touch_contents(node);
                     state.tell_names(EventKind::Modify(ModifyKind::Data(DataChange::Any)), node)
                 } else {
@@ -305,7 +346,9 @@ impl FileSystem for Memory {
                 };
                 (node, deliveries)
             }
-            None if open.create => state.create(&place, Contents::File(Vec::new()), open.mode)?,
+            None if open.create => {
+                state.create(&place, Contents::File(Arc::default()), open.mode)?
+            }
             None => return Err(Errno::NOENT.into()),
         };
         state.node_mut(node).opened += 1;
@@ -365,10 +408,12 @@ impl FileSystem for Memory {
     }
 
     fn sync_dir(&self, path: &Path) -> io::Result<()> {
-        let state = self.state();
+        let mut state = self.state();
         let node = state.find(path, true)?.existing()?;
         state.folder(node)?;
-        state.check(node, READ)
+        state.check(node, READ)?;
+        state.sync(node);
+        Ok(())
     }
 
     fn watcher(&self, changed: ChangeHandler) -> notify::Result<Box<dyn Watcher>> {
@@ -576,6 +621,57 @@ impl State {
     fn drop_unused(&mut self, node: u64) {
         if self.node(node).names == 0 && self.node(node).opened == 0 {
             self.nodes.remove(&node);
+            self.drop_synced(node);
+        }
+    }
+
+    /// Forgets a synced node that no folder has, now or synced.
+    fn drop_synced(&mut self, node: u64) {
+        let is_unused = |synced: &Node| synced.names == 0;
+        if !self.nodes.contains_key(&node) && self.synced.get(&node).is_some_and(is_unused) {
+            self.synced.remove(&node);
+        }
+    }
+
+    /// Has the contents of a file, or the names in a folder, survive a crash.
+    fn sync(&mut self, id: u64) {
+        let node = self.node(id).clone();
+        let mut former = Vec::new();
+        if let Contents::Folder(entries) = &node.contents {
+            for child in entries.values() {
+                let new = self.nodes[child].without_contents();
+                self.synced.entry(*child).or_insert(new).names += 1;
+            }
+            if let Some(synced) = self.synced.get(&id)
+                && let Contents::Folder(entries) = &synced.contents
+            {
+                former.extend(entries.values().copied());
+            }
+        }
+        let names = self.synced.get(&id).map_or(0, |synced| synced.names);
+        self.synced.insert(id, Node { names, ..node });
+        for child in former {
+            let synced = self
+                .synced
+                .get_mut(&child)
+                .expect("a synced name has a node");
+            synced.names -= 1;
+            self.drop_synced(child);
+        }
+    }
+
+    /// What is left of a node that has a name.
+    fn after_crash(&self, id: u64, survives: impl Fn(Kind) -> bool) -> Node {
+        let node = match (self.nodes.get(&id), self.synced.get(&id)) {
+            (Some(now), _) if survives(now.kind()) => now.clone(),
+            (_, Some(synced)) => synced.clone(),
+            (now, None) => now.expect("a name has a node").without_contents(),
+        };
+        Node {
+            names: 1,
+            opened: 0,
+            is_locked: false,
+            ..node
         }
     }
 
@@ -650,6 +746,20 @@ impl State {
 }
 
 impl Node {
+    /// A new entry as it is when only its name was synced.
+    fn without_contents(&self) -> Self {
+        let contents = match &self.contents {
+            Contents::File(_) => Contents::File(Arc::default()),
+            Contents::Folder(_) => Contents::Folder(BTreeMap::new()),
+            Contents::Link(target) => Contents::Link(target.clone()),
+        };
+        Self {
+            contents,
+            names: 0,
+            ..self.clone()
+        }
+    }
+
     fn kind(&self) -> Kind {
         match self.contents {
             Contents::File(_) => Kind::File,
@@ -721,6 +831,7 @@ impl Handle for Opened {
             usize::try_from(offset).map_err(|_| Errno::FBIG)?
         };
         let end = from.checked_add(written.len()).ok_or(Errno::FBIG)?;
+        let bytes = Arc::make_mut(bytes);
         if bytes.len() < end {
             bytes.resize(end, 0);
         }
@@ -734,6 +845,7 @@ impl Handle for Opened {
     }
 
     fn sync(&self) -> io::Result<()> {
+        lock(&self.state).sync(self.node);
         Ok(())
     }
 

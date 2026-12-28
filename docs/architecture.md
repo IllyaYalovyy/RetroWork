@@ -91,10 +91,9 @@ A window works on files that need not lie on its own computer. All code that
 reads files, writes them or starts programs therefore runs beside the files, and
 the window only sees messages.
 
-- A **`Place`** has files and can start programs. Code can only touch a file with
-  the place that it is handed. `Place::this_computer` has the real ones;
-  `Place::without_programs` takes any other `FileSystem`, such as `Memory`, which
-  tests use.
+- A **`Place`** has files and can start programs. Code can only touch a file with the
+  place that it is handed. `Place::this_computer` has the real ones; `Place::with_files`
+  and `Place::without_programs` take any other `FileSystem`.
 - A **`Work`** is a value that a window sends to a place, where `Work::run` gets
   the place, answers once and may tell events and take requests before that. A
   `Question` is a work that only answers. A module names its works in
@@ -118,8 +117,25 @@ reason.
 At most eight messages of a work wait for the window; the work waits with the next
 one. Requests to a work never wait: one that takes none for 4,096 requests is ended.
 
-A place knows its programs and works. `Route::close` asks all to end and waits for
-that; `Route::kill_programs` kills the programs at once.
+A place knows its programs and works. `Route::close` asks all to end and waits for that;
+`Route::kill_programs` kills the programs at once. What has to come before all works,
+such as taking back an edit that a crash has interrupted, is named with
+`Works::before_all`.
+
+`WatchFiles` of the platform tells a window which of the files that it shows have
+changed. It watches their folders, so it sees a file that is removed or replaced, and
+tells a change once nothing has touched the file for 50 ms, because many tools empty a
+file before they write it. One that is written all the time is told once a second. It
+holds a watcher of the system only while it has files to watch, because each user has
+few of them. If there is none left, it asks again a second later.
+
+Before the window opens, the platform reads its settings, packages and state itself.
+
+Tests hand a platform other files with `PlatformBuilder::files`. `Memory` is a file
+system that follows the rules of Linux and can lose its power: `Memory::after_crash`
+gives what the disk would have then, which is all that was synced and any part of the
+rest. `Guarded` lets a test refuse or hold single uses of another file system, such as
+the write to a full disk, or one during which another program changes the file.
 
 ## Terminal
 
@@ -1176,107 +1192,60 @@ runner thread and the results reach the UI through the inbox in batches.
 Availability is a cheap, side-effect-free provider query. Invocation planning
 runs only when executing an action and validates the scope again.
 
-Source loading uses the platform's `DocumentFile` for bounded UTF-8 reads and
-shares immutable `Arc<str>` text with the UI. What this refuses because of its size or
-encoding is read as a `FileView` of up to 64 MiB: a text that is shown without an
-editing session, so nothing can save, analyse or follow it. `DocumentFile` also offers
-conflict-checked atomic replacement through `tempfile`; it does not own editor
-undo or recovery. The Editor plugin submits saves to its file worker, and a
-shared `notify` watcher tells that worker which open files changed outside the
-application. It looks once at each file that was just opened, too. The worker
-reads a file when nothing has touched it for 50 ms, because many tools empty a
-file before they write it; one that is written all the time is read once a
-second. All its filesystem operations must run on a worker. Full-file snapshots
-are a bounded I/O boundary, not the proposed representation for per-keystroke
-edits.
+### Files as documents
 
-Source documents own their buffers. One background worker accepts at most 16
-queued reads/saves, enforces the 4 MiB limit while reading, and publishes through
-weak delivery handles. Closed documents retain no buffer in the workspace.
-Open requests can carry a view event, so diagnostic navigation reaches the
-actual new or existing document even before its read completes. Each open document has a non-reused `DocumentId` for
-its lifetime in the platform. Input and asynchronous destinations use that
-identity, so closing a tab cannot redirect an old callback to another tab.
-Shutdown closes source admission and discards queued reads; a filesystem call
-already in progress may finish afterward.
+A `DocumentFile` is a UTF-8 text of at most 4 MiB with the state of its file: identity,
+size, time, permissions and a digest. All but the text is its `Baseline`, which is what
+a save needs besides the new text. What is too large or has another encoding is read as
+a `FileView` of up to 64 MiB: a text that is shown without an editing session, so
+nothing can save, analyse or follow it. The works in the editor's `works.rs` do all that
+touches files: they read, look, save and move.
 
-Each physical source file is one document. `DocumentFactory::identify` turns a
-resource into its key before the platform looks for an open document, so the
-key is what is opened, compared, reserved and persisted. The editor keys source
-files by `document_file::identity`: symlinks, `.`, `..` and relative spellings
-share one document, text, dirty state and undo history, and a missing file keeps
-its resolved directory so a deleted document still matches its aliases. Hard
-links, bind mounts, case-insensitive spellings and dangling symlinks are not
-recognized; each stays a separate document. A path that later becomes a symlink
-opens as its new target and never merges with the earlier document. A file
-whose resolved path is not valid UTF-8 has no key and is refused. The source
-worker re-checks that the admitted path still resolves to itself and refuses
-the load otherwise, so a tab never edits a different file than its key. Recovery
-drafts record that their resource is a document key. Restoring one whose path
-now opens as a different file, or cannot be opened at all (for example a symlink
-to a file whose resolved path is not valid UTF-8), reports why and keeps the
-draft, so edits to one file are never applied to another. A dialog then offers to save each
-refused draft to a new file. The worker creates the copy exclusively and
-retires the draft after the write succeeds. Cancellation, an existing
-destination or a write error leave the draft available. Drafts without the marker hold the
-spelling that was typed; they are tracked by the document that received them,
-not by that spelling. Identity reads metadata on the UI thread,
-never file contents.
+A tab appears at once under the path that was asked for. One question then finds the
+file and reads it. Its answer has the path without links, by which the document is known
+from then on (`Shell::file_found`). If another tab has this file already, the new one
+gives way to it. So each file is one document: links, `.`, `..` and relative spellings
+share one text, dirty state and undo history. Hard links, bind mounts and names that
+differ only in case are not recognized; each stays a separate document. A path that is
+not valid UTF-8 is refused. The reader fails if a link has come to the path that it
+found, so a tab never edits another file than its own. Callers that have checked a file
+open it with `Shell::open_document_at_checked_path`, which refuses a path that leads
+elsewhere by now.
 
-Save As resolves a new destination on that worker, then reserves its normalized
-resource key on the UI thread before writing. Completion commits the tab identity
-before delivering the saved baseline. Failed writes release the reservation and
-keep the original resource; later edits and editor history remain intact. The
-system picker captures the requesting document ID.
+A tab whose file cannot be read stays, says why and has the button Try Again. Requests
+to open can carry a view event, so navigation from a list of problems reaches its
+document even before that is read. Each open document has a `DocumentId` that is never
+used again. Answers name it, so what was asked for one tab cannot reach another one.
 
-The worker first classifies the destination with `document_file::Destination`.
-A new file is opened with `OpenOptions::create_new`, so a file created
-meanwhile is left intact. The new name is visible before the write finishes.
-A failed write can leave a partial file and does not move the baseline.
-An existing writable regular file yields a `Replacement` holding its metadata,
-the checked descriptor's identity when available and, when readable, a digest
-of its entire contents. On Windows the identity is the volume and file index.
-The worker streams up to
-the size recorded on the open descriptor and checks for a short read, growth
-or a metadata change. If reading is denied, it checks identity and metadata
-through a nontruncating write-only descriptor. An edit that leaves the compared
-metadata unchanged can escape that check. The editor's 4 MiB limit still
-applies to the replacement text. The worker refuses symlinks, directories,
-special files and read-only entries. On Unix it opens with no-follow and
-nonblocking flags and checks that the descriptor is a regular file.
+A document has one thing at a time that must end before the next: a save, a reload, a
+question to the user. It says so when it is asked for more. An answer to a tab that was
+closed goes nowhere.
 
-File-backed document factories supply a normalized backing path alongside the
-resource key. The platform passes the checked path into open and restore.
-Logs retains its stable source ID and uses that same path for loading and
-reloading, even if the original alias is retargeted. The shell compares
-captured filesystem identities and normalized paths in memory before
-confirmation, at reservation and when admitting documents during a write.
-The Save As worker supplies the selected identity, and the open path supplies
-the identity for a new tab. Loads, observations, reloads and save completions
-refresh the identity as they receive new file information. Log reloads take
-the identity from the same descriptor they read. Path matching also protects
-missing entries and files whose filesystem supplies no usable identity.
-When the in-memory check finds no match for an existing destination with an
-identity, the Save As worker checks the open tabs' resolved backing paths.
-It repeats the check after agreement. If a tab opened, closed or changed its
-path during the check, the worker checks the updated paths. Log rotation can
-change the file identity at the resolved path without changing the viewer's
-records.
+Edits of a tab from a former session record that their resource is the key of a
+document. If the path leads to another file by now, or cannot be opened, the text is not
+restored but kept, so edits to one file are never applied to another. A dialog offers to
+save each such text to a new file. Cancelling, a path that is taken or a write that
+fails leave the text stored. Texts without the marker hold the spelling that was typed
+and follow the document that received them.
 
-`DocumentSession::overwrite` stages the replacement in the target directory,
-using the same temporary file and ordinary replacement operation as Save.
-Staging copies metadata from the checked descriptor. On Unix it sets ownership
-before permissions. Linux also copies ACLs and extended attributes. Staging
-skips each update the filesystem explicitly reports as unsupported. Permission,
-invalid-input and I/O errors still abort before publication. After staging, the
-worker immediately rechecks the confirmed version and reports
-a conflict on a mismatch. A concurrent write
-after that check can still race the rename. The baseline moves after publication
-succeeds. For a write-only target the baseline stores the metadata from the
-published descriptor so the watcher can distinguish the saved file from a
-later change without reading it. Ordinary Save and Reload still verify
-contents and require read access. Save As replaces only the chosen directory
-entry of a hard-linked file. Ordinary Save continues to refuse that replacement.
+A save hands a copy of the text to `SaveSource`, which writes a temporary file beside
+the target with the owner, permissions, access lists and extended attributes of the old
+one, syncs it, checks that the target is still what was read, and renames it. Properties
+that a file system does not support are left out; other errors end the save before
+anything is replaced. Saves of one file never run at the same time in this program: they
+are told apart by the identity of the folder and the name. Another program can still
+write between the check and the rename. Ordinary Save refuses files with several hard
+links.
+
+Save As first looks at the path (`document_file::Destination`). A new file is created
+exclusively, with the rights that any new file of the user gets, so one that was created
+meanwhile stays intact; a write that fails can leave a part of it. An existing regular
+file that can be written gives a `Replacement` with its metadata and, if it can be read,
+a digest of its contents. After the user has agreed, the file is replaced only if it is
+still the same. Links, folders, special files and read-only files are refused, and so
+are files of other tabs: the shell knows the paths and identities of all open files, and
+`FindAlias` checks the other paths by which they were opened. The path is reserved while
+it is written, and the tab changes its name once the write has succeeded.
 
 `Shell::confirm_then` asks a `Question` about a document and delivers an event
 only if the user agrees; one question awaits an answer at a time, and the
@@ -1285,57 +1254,99 @@ same mechanism, bound in addition to the document's edit revision, and a newer
 discard question replaces an unanswered one. The workbench draws every question
 with one dialog of the component library, in which Escape and Enter refuse.
 
-Reload uses the same bounded reader. `Shell::discard_then` retains a provider
-event behind a single-use document/revision confirmation when edits are dirty;
-busy documents reject it. Accepted events run with their document owner's service
-access. A reload captures the session revision before reading and installs the
-result on the UI thread, including for inactive tabs. The session rejects changed
-paths, newer edits, concurrent saves and read-only replacements. Failed reads keep
-the current text and undo history; a successful read updates the baseline. The
-editor takes the new text as one edit, from the first line that differs to the
-last one, so that the caret, the scroll position and the undo history stay.
+Reload from Disk reads the file again. `Shell::discard_then` keeps the event behind a
+question if there are unsaved edits, bound to the document and its revision. The answer
+is taken over only if the text is still the one from before. A reload that fails keeps
+the text and its undo history. The editor takes the new text as one edit, from the first
+line that differs to the last one, so that the caret, the scroll position and the undo
+history stay.
+
+`WatchFiles` tells the editor when an open file may have changed. It then asks for a
+look with the digest of the saved text, so an unchanged file sends no text back.
+
+### Edits across files
+
+A `WorkspaceEdit` changes all of its files and open documents or none of them. Renames,
+code actions, replacements in a project and moved modules use it. It belongs to the
+platform and knows no window.
+
+- **The plan.** `CaptureFiles` reads the files as they are. With that and the open
+  documents, `Target` and `Change` say what each file has before and after, and the
+  preview shows it.
+- **The start.** `WorkspaceEdit::carry_out` checks in the window that the documents are
+  still the same and that nobody else saves them. It then reserves the files: until the
+  end nobody can open, edit or save them, and no other edit can start.
+- **The files.** One work, `EditFiles`, does the rest beside them. It checks that they
+  are what the plan has read, by text, identity and folder. `How::leaves_out` goes on
+  without those that are not. It writes the journal, makes missing folders and changes
+  one file after the other. Each change is one rename: a new text is prepared in a
+  folder beside its file, and a removed file first moves there. At last it looks at all
+  files again.
+- **The end.** The window checks the documents once more, asks whoever started the edit
+  whether it is still wanted, and says that it is final. The journal gets its mark, the
+  documents get their texts in one turn, and the state and unsaved texts are saved.
+  Until then the window saves neither, so what it keeps never has half of an edit.
+- **When something fails.** A write that fails, a file that another program has changed,
+  or a window that closes ends the edit, and the same steps go back. What another
+  program has written stays as it is, also when that was a file that the edit was
+  removing. A file that cannot be put back is named, and the next start tries it again.
+  Another program that has written the very same text is no conflict.
+- **The journal** (`EditJournals`) is a folder in the state directory that only the user
+  can read. It has the texts and properties from before, the changes that are about to
+  happen, and the mark. All of it is synced before the change that it is about.
+  `recover` runs before any other work of a place: it takes back an edit without its
+  mark, and cleans up after one that has it. A session without a state directory keeps
+  the journal among the temporary files. It can then take back what fails, but nothing
+  after a crash.
+- **Unsaved texts.** The journal also has the unsaved texts of the open documents as the
+  edit leaves them. After a crash `RecoveredEdits` hands them to the window, which
+  offers them like others and has the journal removed once they are in its own recovery
+  file.
+
+Undo makes the same edit in the other direction, with all checks. An open document keeps
+its live text when its file moves, and its tab gets the new path. Removing a file leaves
+its text in a tab without a file, from which it can be saved again. Undoing a creation
+closes the tab of the new file if it has nothing else.
+
+Empty folders that an edit leaves are removed at the end. An edit has at most 1,024
+files, and at most eight journals wait for the window.
 
 ## Source editing
 
-`plugins/editor` (module `retrowork.editor`) owns source documents and needs no
-other module; an application can bundle it without Projects. Its public
-interface is the `projects.source` document kind, whose resource is a file path,
-the Save, Save As, Save All and Reload from Disk commands, Back and Forward,
-and `open_source`, which opens a file at a line. The kind and command IDs keep their `projects.`
-values from when editing was part of Projects: saved tabs and recovery drafts
-store the kind, and contributed menu items and key bindings name the commands. Other modules depend on the module ID and call
-`open_source`; the document, its worker and the file watches stay private. The
-editing session, file access and recovery records it builds on are the
-platform's `DocumentSession`, `DocumentFile` and recovery store, which the
-workbench editor shares.
+`plugins/editor` (module `retrowork.editor`) owns source documents and needs no other
+module; an application can bundle it without Projects. Its public interface is the
+`projects.source` document kind, whose resource is a file path, the Save, Save As, Save
+All and Reload from Disk commands, Back and Forward, and `open_source`, which opens a
+file at a line. The kind and command IDs keep their `projects.` values from when editing
+was part of Projects: saved tabs and recovery drafts store the kind, and contributed
+menu items and key bindings name the commands. Other modules depend on the module ID and
+call `open_source`; the document and its works stay private. The editing session, file
+access and recovery records it builds on are the platform's `DocumentSession`,
+`DocumentFile` and recovery store, which the workbench editor shares.
 
-The editor registers `editor.font-family`, `editor.font-size`,
-`editor.tab-width`, `editor.insert-spaces`, `editor.soft-wrap`,
-`editor.show-whitespace`, `editor.indent-guides`, `editor.breadcrumbs` and
-`editor.continue-comments`. Each source document reports them in
-`SourceModel::style`, a `SourceStyle` of font family, font size, an
-`Indentation` (width, tabs or spaces, and its `IndentationOrigin`), wrapping,
-marks and the line above the text. Its commands Source Text, Code Folds and
-Add Caret each offer their variants as choices. The first writes the settings;
-the other two ask the front end with a `LineCommand`, because folds and carets
-live in the editor. Reading the settings on each request makes a saved
-settings file reach open documents without a restart. The indentation of a
-file is decided part by part (width, tabs) by the first of: `rustfmt.toml` or
-`.rustfmt.toml` found in the file's folder or above it (Rust files only;
-`tab_spaces`, `hard_tabs`, read with `toml`), the `.editorconfig` files that
-apply (read with `ec4rs`; `indent_style`, `indent_size`, `tab_width`,
-including `indent_size = tab`), the convention of the file's language, such as
-tabs in a makefile, and the settings. Widths outside 1 to 16 are ignored or
-shortened. These files are read on the UI thread. Each is opened without
-blocking and must be a regular file of at most 64 KiB, otherwise it is ignored
-with a warning in the Output and skipped (the lookup goes on to the alternate
-name and the folders above); RetroWork does the bounded lookup and ec4rs
-parses the text. They are read when a document loads or reloads, when its path
-changes, and when any `.editorconfig`, `rustfmt.toml` or `.rustfmt.toml` is
-saved in the editor; the result is cached between. A change made by another
-program to one of those files is not noticed until the document loads again. A
-file that cannot be parsed is reported once in the Output and the next source
-applies.
+The editor registers `editor.font-family`, `editor.font-size`, `editor.tab-width`,
+`editor.insert-spaces`, `editor.soft-wrap`, `editor.show-whitespace`,
+`editor.indent-guides`, `editor.breadcrumbs` and `editor.continue-comments`. Each source
+document reports them in `SourceModel::style`, a `SourceStyle` of font family, font
+size, an `Indentation` (width, tabs or spaces, and its `IndentationOrigin`), wrapping,
+marks and the line above the text. Its commands Source Text, Code Folds and Add Caret
+each offer their variants as choices. The first writes the settings; the other two ask
+the front end with a `LineCommand`, because folds and carets live in the editor. Reading
+the settings on each request makes a saved settings file reach open documents without a
+restart. The indentation of a file is decided part by part (width, tabs) by the first
+of: `rustfmt.toml` or `.rustfmt.toml` found in the file's folder or above it (Rust files
+only; `tab_spaces`, `hard_tabs`, read with `toml`), the `.editorconfig` files that apply
+(read with `ec4rs`; `indent_style`, `indent_size`, `tab_width`, including `indent_size =
+tab`), the convention of the file's language, such as tabs in a makefile, and the
+settings. Widths outside 1 to 16 are ignored or shortened. These files are read together
+with the source. Each is opened without blocking and must be a regular file of at most
+64 KiB, otherwise it is ignored with a warning in the Output and skipped (the lookup
+goes on to the alternate name and the folders above); RetroWork does the bounded lookup
+and ec4rs parses the text. They are read when a document loads or reloads, when its path
+changes, and when any `.editorconfig`, `rustfmt.toml` or `.rustfmt.toml` is saved in the
+editor; the result is cached between. A change made by another program to one of those
+files is not noticed until the document loads again. A file that cannot be parsed is
+reported once in the Output and the next source applies.
 
 The same files decide about the ends of lines (`line_ends.rs`). `SourceDocument`
 cleans them in the snapshot that a save writes, before a formatter gets the text,
@@ -1548,16 +1559,12 @@ identity of the file on the disk. For an open document the provider remembers th
 document, its revision and its saved state. Each part is shown in its line, so the
 list is the preview, and the check boxes belong to the list.
 
-`replace.rs` makes a `WorkspaceEdit` of the checked lines. The UI checks who owns
-each document and its revision, and the disk worker the files, also those of open
-documents. Files that cannot be written or are not what was searched are left out
-before anything is published, and named in Output. Later checks can still end the
-edit: the worker then restores the files that it wrote. The recovery journal covers
-an interruption. Open documents change in one UI turn after the files. One
-successful replacement is kept in memory for Undo, which checks all of its files
-and documents first. The list then turns into the lines as they are now. After a
-failure, or when nothing was left to replace, the provider searches again, so the
-list is about the files as they are.
+`replace.rs` makes a [`WorkspaceEdit`](#edits-across-files) of the checked lines. Files
+that cannot be written or are not what was searched are left out before the first one
+changes, and named in Output. One successful replacement is kept in memory for Undo,
+which checks all of its files and documents first. The list then turns into the lines as
+they are now. After a failure, or when nothing was left to replace, the provider
+searches again, so the list is about the files as they are.
 
 ### Line commands and bracket matching
 
@@ -1874,20 +1881,18 @@ colours. Whoever makes some compares `theme_changes()` with the number of the
 change after which they were made, and makes them again when it is another
 one.
 
-**Themes.** `"light"` and `"dark"` are the two themes of the library, and
-`"system"` is the one of them that the desktop asks for. Named themes use the
-library's file format. They come from `crates/workbench/themes/high-contrast.json`,
+**Themes.** `"light"` and `"dark"` are the two themes of the library, and `"system"` is
+the one of them that the desktop asks for. Named themes use the library's file format.
+They come from `crates/workbench/themes/high-contrast.json`,
 `crates/workbench/themes/desktops.json` and the folder `themes` beside the user's
 settings file. User themes take precedence over the desktop palettes.
-`Settings::watch_user_folder`
-watches that folder, and all of its files are read again after a change, at
-most 64 of up to 256 KiB. A file that cannot be read, a theme without a name
-and a name that is taken are told in Output, and so are those colours of the
-chosen theme that the library would ignore without a word. While no theme has
-the chosen name, the former one stays, so that a file can be replaced. The
-colours for the meaning of names and for the changes in a review are chosen
-for the two themes of the library. With a named theme they are its colours for
-the syntax and its hues.
+`Settings::watch_user_folder` follows that folder like the other [configuration
+files](#settings), at most 64 files of it. A file that cannot be read, a theme without a
+name and a name that is taken are told in Output, and so are those colours of the chosen
+theme that the library would ignore without a word. While no theme has the chosen name,
+the former one stays, so that a file can be replaced. The colours for the meaning of
+names and for the changes in a review are chosen for the two themes of the library. With
+a named theme they are its colours for the syntax and its hues.
 
 **COSMIC Auto.** The window's appearance selects the bundled COSMIC Light or
 Dark palette. On Linux a background task subscribes to the Settings portal's
@@ -2369,52 +2374,20 @@ retry that introduces an unsynchronized existing closed file is refused.
 To retry a code action, the adapter requires a unique title and kind in
 both complete server responses, including actions beyond the display limit.
 
-The toolkit-independent `workspace_edit` module captures the before state
-and builds a reusable preview and transaction. The workbench uses
-`similar` for line changes and GPUI Kit's component diff view to render
-them. Multiple paths or any closed path require confirmation. Apply and
-Undo check session identity, revision and saved baseline, or the disk
-contents, file identity and destination. Closed-file transitions share
-`DocumentFile` with ordinary saves. New paths publish staged files without
-overwriting an entry. Moves preserve supported metadata by recreating
-the file at its destination and deleting the original.
-
-The platform reserves disk targets before dispatching one disk transaction
-at a time. Before modifying a file, its worker stages a rollback copy beside
-it. After the last write the worker checks the published disk state, including
-file identity, parent identity and expected absence. It holds the copies until
-the UI rechecks affected sessions and commits their replacements together.
-A write failure, conflict or inbox shutdown before commit restores completed
-disk writes in reverse order. Rollback preserves a conflicting external write
-and reports when it cannot restore that path. The reservation lasts through
-completion. A failed restoration is reported and stops further retries of
-that transaction. Per-file publication and rollback
-cover ordinary operation failures. External processes can still race an
-individual filesystem operation. After a crash, the recovery journal puts back what
-an unfinished edit had written.
-Resource operations are limited to regular UTF-8 files in the server's root. The
-worker makes missing folders before the first write and takes them away again if
-the edit fails. Folders that an edit has emptied go once its journal is retired,
-since the staging directories are in them until then. Open resource changes track
-the saved file
-separately from the live session. A move updates the tab and watcher to the new
-path after disk publication and keeps the live text. The adapter carries the
-original file through ordered moves. The preview shows the original and final
-paths, or a deletion if the file is removed during the sequence. An intervening
-path reused by Create belongs to the new file. A deletion leaves the buffer in a detached
-tab keyed separately from the former path. The former path stays in the
-session for Save As and Undo. Undo looks up that tab by document ID and
-restores the disk and tab together if both baselines still match. Recovery
-offers detached text as a copy because the draft has no backing file. The workbench shows
-each changed buffer with one edit, which undoes as a whole. If the change leaves
-blanks to fill in (`DocumentSession::replace_with_blanks`), the editor selects the
-first one, and `sources/blanks.rs` in the workbench takes Tab, Shift+Tab and Escape
-until the last one is reached. Undo Language Edit checks the entire transaction again
-before changing any file. A code action whose only new file is a source opens
-it after the write. Undoing a creation closes the file's tab in the UI turn
-that commits the edit, and only if the tab still holds what the edit wrote. An
-undo refused earlier or later leaves every tab open. If the closed tab was
-current, the document where the action was asked for comes to the front.
+The edit that comes out of this is a [`WorkspaceEdit`](#edits-across-files). Files can
+only change in the server's root and must be regular and UTF-8. The adapter carries the
+original file through ordered moves. The preview shows the original and final paths, or
+a deletion if the file is removed during the sequence. A path that Create uses in
+between belongs to the new file. The workbench draws the preview with `similar` and the
+diff view of GPUI Kit. Several paths or any closed one need the user's yes. If the
+change leaves blanks to fill in (`DocumentSession::replace_with_blanks`), the editor
+selects the first one, and `sources/blanks.rs` in the workbench takes Tab, Shift+Tab and
+Escape until the last one is reached. Undo Language Edit checks the entire transaction
+again before changing any file. A code action whose only new file is a source opens it
+after the write. Undoing a creation closes the file's tab in the UI turn that commits
+the edit, and only if the tab still holds what the edit wrote. An undo refused earlier
+or later leaves every tab open. If the closed tab was current, the document where the
+action was asked for comes to the front.
 
 ### Navigation
 
@@ -2561,65 +2534,58 @@ active through its tree; with several open projects only the active one's file
 applies. `Settings::entries` reports every setting's value in effect, source,
 default and documentation.
 
-The files are read once every module is active, so values are defaults during
-activation. Each file is read with a 1 MiB limit, parsed with `toml` and
-checked as a whole: every key must be registered, every value must
-deserialize to the setting's type with `serde` and pass its check, and a
-`user_only` setting may not appear in a project file. A setting that needs a
-restart is always `user_only`, because its value is fixed at start-up, before
-any project opens. The file is opened without blocking and read only if it is
-a regular file, so a FIFO or a folder at that path is a problem, not a hang.
-Any problem rejects the
-file; its values from the last valid read stay in effect and each problem is
-reported with file, key and reason in the Output, once per distinct set of
-problems, and in `Settings::problems`. A missing file is valid and empty.
-Start-up never fails because of a settings file. A project file is read anew
-when the active project changes, so an invalid file of a newly active project
-applies nothing.
+The user file is read once every module is active, so values are defaults during
+activation. The project file is read when its project becomes the active one. Its values
+count as soon as they are there, and those of the former project no more at once. Each
+file has a limit of 1 MiB, is parsed with `toml` and checked as a whole: every key must
+be registered, every value must deserialize to the setting's type with `serde` and pass
+its check, and a `user_only` setting may not appear in a project file. A setting that
+needs a restart is always `user_only`, because its value is fixed at start-up, before
+any project opens. Only a regular file is read, so a FIFO or a folder at that path is a
+problem, not a hang. Any problem rejects the file; its values from the last valid read
+stay in effect and each problem is reported with file, key and reason in the Output,
+once per distinct set of problems, and in `Settings::problems`. A missing file is valid
+and empty. Start-up never fails because of a settings file. An invalid file of a newly
+active project applies nothing. Settings that need a restart keep the value they had at
+the start; a later value is reported as pending.
 
-A `notify` watcher on the folder that holds each file, or on its nearest
-existing ancestor while that folder is missing, reacts to events that can
-change a file or one of its folders: creation, modification, removal, a closed
-write, and lost events. For settings reached through symbolic links, the
-watcher uses the resolved directory paths for both watch registration and
-event matching. It also watches the directory containing each link in the
-path so replacing a link refreshes the target. Opening and reading are
-ignored, so reads do not cause further notifications. Events set a pending
-flag and post one completion; it moves the watches to the folders that exist now, then
-rereads the files on the UI thread, so a burst of events costs one read and a
-folder created, removed or recreated while running is followed. The watches
-are placed before the files are read, at start-up and on a project switch, so
-a change made around a read is not missed. A folder that vanished or refuses a
-watch passes to its parent; after each watch the path is checked again, and a
-folder that appeared meanwhile below the watched one is watched instead, so
-its creation cannot slip between the check and the watch. New watches are
-placed before unneeded ones are removed, so coverage never lapses. The watcher's own thread never waits,
-because changing watches waits for it: when the inbox is full, one helper
-thread waits for room instead of dropping the read; the flag stays set until
-the read runs, and closing the inbox at shutdown ends the wait.
-Settings that need a restart keep the value they had when the files were first
-read; a later value is reported as pending.
+`ConfigFiles` has the texts of configuration files for the window, so a module can read
+them at any time. The work `KeepTexts` runs beside the files: it tells each text that is
+another than before, and writes what the window changes. The settings, the shortcuts and
+the themes of the user are one such set, at the user's computer; the settings of the
+project are another one, at the computer of the project. A module adds files beside the
+user's settings with `Settings::watch_user_file` and `Settings::watch_user_folder` while
+it is activated, and reads them with `Settings::user_files`, whose `revision` is another
+one after each change.
 
-A module can have other files of the user watched in the same way:
-`Settings::watch_user_file` a file beside the user's settings file, and
-`Settings::watch_user_folder` every file in a folder there, which need not
-exist yet. Both return the path and count each change in
-`Settings::file_watch_revision`. The module reads the files itself. The keymap
-and the themes are read like that.
+A change of the window counts at once and is written after that. Several changes of a
+file are written in their order, the later ones together. If another program has changed
+the file meanwhile, the change is made once more in its new text. If the file cannot be
+written, the user is told and the change is taken back. A window that closes waits until
+all is written.
 
-The Settings document (`workbench.settings`, File > Settings…, Ctrl+,) belongs
-to the workbench module. It is a provider like any other: a
-`ViewContent::TreeForm` whose list has the sections of the settings files,
-with a field above it that finds settings. `Settings::entries` tells it the
-type, the options and the state of each setting, and from these it chooses the
-control. The options of a setting that `offers` some, such as the names of the
-themes, are asked for each time. A changed value goes to `Settings::set_user`,
-Reset to `Settings::reset_user`. Both change only the place of that value in
-the user's file, by the spans that `toml_edit` reports, check the new text
-like a file that is read, write it, and apply it as after any other edit.
-Commands such as View > Theme use the same way. The buttons of the page create
-a missing file with every applicable setting described in comments and open it
-as an Editor `projects.source` document.
+The work watches the folder that holds each file, or its nearest existing ancestor while
+that folder is missing. It reacts to what can change a file or one of its folders:
+creation, modification, removal, a closed write and lost events, but not to opening and
+reading. For files that are reached through links it watches the real folders, and also
+those that hold the links, so replacing a link is noticed. Each time it first moves its
+watches to the folders that exist now and then reads. So a change made around a read is
+not missed. A folder that vanished or refuses a watch passes to its parent; after each
+watch the path is checked again, and a folder that appeared meanwhile below the watched
+one is watched instead. New watches are placed before unneeded ones are removed. Any
+number of events between two reads count as one.
+
+The Settings document (`workbench.settings`, File > Settings…, Ctrl+,) belongs to the
+workbench module. It is a provider like any other: a `ViewContent::TreeForm` whose list
+has the sections of the settings files, with a field above it that finds settings.
+`Settings::entries` tells it the type, the options and the state of each setting, and
+from these it chooses the control. The options of a setting that `offers` some, such as
+the names of the themes, are asked for each time. A changed value goes to
+`Settings::set_user`, Reset to `Settings::reset_user`. Both change only the place of
+that value in the user's file, by the spans that `toml_edit` reports, and check the new
+text like a file that is read. Commands such as View > Theme use the same way. The
+buttons of the page have `EnsureFile` make a missing file with every applicable setting
+described in comments, and open it as an Editor `projects.source` document.
 
 ## Command keymap
 
@@ -2632,17 +2598,14 @@ GPUI dispatch, menus, shortcut tracing and the Keyboard Shortcuts document.
 The palette also lists argument sets supplied by effective shortcuts in its
 opening context.
 
-The settings watcher also follows the optional user `keymap.toml` beside
-`settings.toml`. It follows links in the keymap path, including links to
-directories and missing targets. The workbench reads the file on startup and
-after a watcher notification delivered through the platform inbox. Reads are
-limited to 64 KiB, and unchanged contents skip rebuilding. Each non-comment line is parsed
-as a TOML assignment with a context and quoted command ID. A valid assignment
-replaces that command's bindings for the context and the same arguments and
-takes its chord from default bindings of other commands, or removes the
-command's bindings if its value is `false`. Invalid assignments report path and line and leave other
-assignments in effect. A read failure keeps the previous map until another
-notification, and a missing file restores the defaults.
+The optional user file `keymap.toml` lies beside `settings.toml` and is one of the
+[configuration files](#settings) that the window follows. Each non-comment line is
+parsed as a TOML assignment with a context and quoted command ID. A valid assignment
+replaces that command's bindings for the context and the same arguments and takes its
+chord from default bindings of other commands, or removes the command's bindings if its
+value is `false`. Invalid assignments report path and line and leave other assignments
+in effect. A file that cannot be read keeps the previous map, and a missing one restores
+the defaults.
 
 The workbench builds the replacement map before swapping its command bindings
 on the UI thread. GPUI's whole-map reset preserves other actions by carrying
@@ -2714,26 +2677,14 @@ directory; cross-process locking is not implemented.
 
 ### Session restore
 
-The platform reopens the saved documents in their order and activates the
-saved one before the first frame. Each document factory can refuse a saved
-resource through `DocumentFactory::check_restore`; the editor refuses a file
-that is missing, is not a regular file or cannot be opened for reading. It
-looks at metadata and opens the file but reads nothing on the UI thread. A
-refused or failing document is skipped and named in Output, and the status
-counts it. The editor's worker takes first loads from a list in the order the
-documents opened, but only when its bounded queue of saves, new paths and
-reloads is empty, so those wait at most for the read in progress. The platform
-opens restored documents through `DocumentFactory::open_restored`; the editor
-lets those exceed the list's limit, bounded by the saved session, so
-restoring any number of tabs never finds the loader busy. An ordinary open is
-refused as busy while 16 first loads wait, and adding a load first drops those
-of closed documents. The platform follows each reopened document through
-`ViewProvider::loaded` until its first load reports. One that failed, such as
-a file that is gone or has grown past the size limit, is closed at
-the end of that turn, named in Output and taken off the restored count, so it
-is not saved again. A document the user opens keeps its tab and shows the
-reason instead. A source document saves its cursor; until its file has loaded it
-keeps the restored one, and the editor moves there once the text is shown.
+The platform reopens the saved documents in their order and activates the saved one
+before the first frame. Their tabs are there at once, and each asks for its file like
+any other. The platform follows each reopened document through `ViewProvider::loaded`
+until that says how it went. One that failed, such as a file that is gone or has grown
+past the size limit, is closed at the end of that turn, named in Output and taken off
+the restored count, so it is not saved again. A document the user opens keeps its tab
+and shows the reason instead. A source document saves its cursor; until its file has
+loaded it keeps the restored one, and the editor moves there once the text is shown.
 
 Modules keep their own part of the session through `SessionState`, registered
 with `ActivationContext::session_state`. `save` runs after every turn and once
@@ -2800,19 +2751,19 @@ a file past the limit. A stored baseline must have the writer's form of 64
 lowercase hex digits; otherwise the file is set aside like a damaged one. Several instances can therefore share a state directory without
 offering or replacing each other's text.
 
-Each stored document records its kind, resource, text and the SHA-256 of the
-saved text its edits started from. The workbench shows Restore and Discard in
-a modal dialog, and Enter or Escape restores. Restore opens each document with
-a `SourceEvent::Recover`; the source document installs the text as unsaved
-edits once its file has loaded, and the session records that it accepted the
-text. A file that already contains the text needs nothing. A file whose saved
-text no longer matches the digest is restored as a disk conflict, and Save
-refuses until Reload or Save As; later snapshots keep the original digest, so
-the conflict survives another interruption. Stored text stays in the file
-until its document's session accepts it, so a document that rejects it, or
-cannot open or edit, is offered again at the next start. A damaged recovery
-file is moved aside; a newer one, or one that cannot be read, is left
-untouched beside this session's own file.
+Each stored document records its kind, resource, text and the SHA-256 of the saved text
+its edits started from. The workbench shows Restore and Discard in a modal dialog, and
+Enter or Escape restores. Restore opens each document with a `SourceEvent::Recover`; the
+source document installs the text as unsaved edits once its file has loaded, and the
+session records that it accepted the text. A failure is named in Output, and the text is
+kept for the next start; if its file leads elsewhere or is gone, a dialog offers to save
+it to a new one. A file that already contains the text needs nothing. A file whose saved
+text no longer matches the digest is restored as a disk conflict, and Save refuses until
+Reload or Save As; later snapshots keep the original digest, so the conflict survives
+another interruption. Stored text stays in the file until its document's session accepts
+it, so a document that rejects it, or cannot open or edit, is offered again at the next
+start. A damaged recovery file is moved aside; a newer one, or one that cannot be read,
+is left untouched beside this session's own file.
 
 ## Process plugins
 

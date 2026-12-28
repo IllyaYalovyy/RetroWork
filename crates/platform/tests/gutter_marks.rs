@@ -5,7 +5,7 @@ use std::{cell::RefCell, fs, ops::Range, path::Path, rc::Rc};
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, CommandError, CommandId, DocumentFactory,
     DocumentId, DocumentKind, GutterClick, GutterMark, MAX_GUTTER_MARKS, Module, ModuleManifest,
-    OpenedDocument, Platform, Shell, TextModel, ViewContent, ViewProvider,
+    OpenRequest, OpenedDocument, Platform, Shell, TextModel, ViewContent, ViewProvider,
     document_file::DocumentFile,
     document_session::{DocumentSession, SourceEdit},
 };
@@ -28,16 +28,20 @@ impl Module for Source {
 impl DocumentFactory for Source {
     fn open(
         &self,
-        resource: &str,
+        request: &OpenRequest<'_>,
         _: &mut CommandContext<'_>,
     ) -> Result<OpenedDocument, CommandError> {
         Ok(OpenedDocument {
-            title: resource.into(),
-            provider: Rc::new(TestDocument(DocumentSession::new(
-                DocumentFile::open(resource, TEST_SOURCE_LIMIT).unwrap(),
-            ))),
+            title: request.resource.into(),
+            provider: Rc::new(TestDocument(DocumentSession::new(read(
+                request.resource.as_ref(),
+            )))),
         })
     }
+}
+
+fn read(path: &Path) -> DocumentFile {
+    DocumentFile::open(retrowork_platform::here().files(), path, TEST_SOURCE_LIMIT).unwrap()
 }
 
 struct TestDocument(DocumentSession);
@@ -292,7 +296,7 @@ fn exact_edits_recover_deleted_marks_and_reload_retries_keep_the_current_anchors
     assert!(!session.status().dirty);
 
     fs::write(&path, "inserted\nrepeat\nrepeat\nlast changed").unwrap();
-    let replacement = || DocumentFile::open(&path, 4096).unwrap();
+    let replacement = || read(&path);
     let revision = session.revision();
     assert!(session.reload(replacement(), revision - 1).is_err());
     assert_eq!(line(), Some(2));
@@ -478,7 +482,7 @@ fn reload_follows_a_unique_line_moved_between_equal_length_replacements() {
 
     fs::write(&path, "A\nreplacement\nB\nC\nD\nmarked\nE").unwrap();
     let revision = session.revision();
-    let reloaded = DocumentFile::open(&path, 4096).unwrap();
+    let reloaded = read(&path);
     session.reload(reloaded.clone(), revision).unwrap();
     assert_eq!(marked_rows(&session), [("moved".into(), 6)]);
     assert_eq!(session.gutter_marks().len(), 1);
@@ -487,9 +491,7 @@ fn reload_follows_a_unique_line_moved_between_equal_length_replacements() {
     assert_eq!(session.gutter_marks().len(), 1);
 
     fs::write(&path, original).unwrap();
-    session
-        .reload(DocumentFile::open(&path, 4096).unwrap(), session.revision())
-        .unwrap();
+    session.reload(read(&path), session.revision()).unwrap();
     assert_eq!(session.gutter_marks(), original_marks);
 }
 
@@ -683,9 +685,7 @@ fn reloads_restore_a_hidden_mark_after_adjacent_lines_return_separately() {
         ("A\nB\nC\nD", Some(3)),
     ] {
         fs::write(&path, text).unwrap();
-        session
-            .reload(DocumentFile::open(&path, 4096).unwrap(), session.revision())
-            .unwrap();
+        session.reload(read(&path), session.revision()).unwrap();
         assert_eq!(session.text(), text);
         assert_eq!(
             marked_rows(&session),
@@ -705,9 +705,7 @@ fn reload_restores_a_mark_after_a_deleted_block_returns_in_separate_writes() {
 
     for (text, line) in [("A\nD", None), ("A\nB\nD", None), ("A\nB\nC\nD", Some(3))] {
         fs::write(&path, text).unwrap();
-        session
-            .reload(DocumentFile::open(&path, 4096).unwrap(), session.revision())
-            .unwrap();
+        session.reload(read(&path), session.revision()).unwrap();
         assert_eq!(session.text(), text);
         assert_eq!(
             marked_rows(&session),
@@ -830,9 +828,7 @@ fn duplicate_rows_restored_by_separate_reloads_recover_distinct_marks() {
 
     let reload = |text| {
         fs::write(&path, text).unwrap();
-        session
-            .reload(DocumentFile::open(&path, 4096).unwrap(), session.revision())
-            .unwrap();
+        session.reload(read(&path), session.revision()).unwrap();
     };
     reload("A\nD");
     assert!(session.gutter_marks().is_empty());
@@ -887,7 +883,7 @@ fn staged_reloads_respect_an_unmarked_preceding_duplicate() {
     ] {
         fs::write(&path, text).unwrap();
         let revision = session.revision();
-        let file = DocumentFile::open(&path, 4096).unwrap();
+        let file = read(&path);
         session.reload(file.clone(), revision).unwrap();
         assert!(session.reload(file, revision).is_err());
         if text == "A\nrepeat\nrepeat\nD" {
@@ -1127,12 +1123,7 @@ fn a_large_partial_reload_finds_a_unique_row_at_its_new_ordinal() {
 
 fn reload_text(session: &DocumentSession, path: &Path, text: &str) {
     fs::write(path, text).unwrap();
-    session
-        .reload(
-            DocumentFile::open(path, TEST_SOURCE_LIMIT).unwrap(),
-            session.revision(),
-        )
-        .unwrap();
+    session.reload(read(path), session.revision()).unwrap();
 }
 
 #[test]

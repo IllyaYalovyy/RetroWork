@@ -1,11 +1,6 @@
 //! Contribution types: what modules add to the workbench.
 
-use std::{
-    collections::BTreeMap,
-    fmt,
-    path::{Path, PathBuf},
-    rc::Rc,
-};
+use std::{collections::BTreeMap, fmt, path::PathBuf, rc::Rc};
 
 use serde_json::Value;
 
@@ -16,7 +11,7 @@ use crate::{
     model::{Severity, Tone, ViewProvider},
     palette::SEPARATOR,
     profiles::ProfileSpec,
-    shell::Shell,
+    shell::{DocumentId, Shell},
 };
 
 /// Where a menu opens.
@@ -307,8 +302,24 @@ pub struct OpenedDocument {
     pub provider: Rc<dyn ViewProvider>,
 }
 
+/// What a [`DocumentFactory`] is asked to open.
+#[derive(Clone, Copy, Debug)]
+pub struct OpenRequest<'a> {
+    /// The document that it becomes.
+    pub document: DocumentId,
+    /// The key of what it shows. See [`DocumentFactory::identify`].
+    pub resource: &'a str,
+    /// Whether a path has to be that of the file itself. Whoever asks has checked the
+    /// file then, so a path that leads to another one over a link is refused.
+    pub is_exact: bool,
+}
+
 /// Opens documents of one [`DocumentKind`] from a resource string. The same
 /// resource string is what gets persisted, so it must be stable across runs.
+///
+/// All of this runs on the thread of the window, so nothing here may look at files.
+/// A document appears at once and asks its [`Host`](crate::host::Host) for the rest.
+/// [`ViewProvider::loaded`] says when that is there, or why it cannot be.
 pub trait DocumentFactory {
     /// The key that identifies the document `resource` names. Resources with the
     /// same key open one document. The platform applies this before it looks for
@@ -317,71 +328,26 @@ pub trait DocumentFactory {
     /// it unchanged. An error means the resource has no representable key; it
     /// is reported and no document opens. The default makes every resource
     /// string its own identity.
+    ///
+    /// Two paths can lead to one file. That is found once the file is read, and told
+    /// with [`Shell::file_found`](crate::Shell::file_found).
     fn identify(&self, resource: &str) -> Result<String, CommandError> {
         Ok(resource.to_owned())
     }
 
-    /// The file path in the original request, before identity resolution, if any.
-    fn open_path(&self, _resource: &str) -> Option<PathBuf> {
-        None
-    }
-
-    /// The normalized backing file of the identified resource, if any.
-    /// The platform uses it to protect the file during Save As across document kinds.
-    /// This runs before opening the document and may read filesystem metadata.
-    /// The result is also passed to [`Self::open_resolved`].
+    /// The path of the file that the identified resource names, if any. Save As of
+    /// other documents spares this file.
     fn backing_file(&self, _resource: &str) -> Option<PathBuf> {
         None
     }
 
-    /// Opens the document named by `resource`. An error is shown to the
-    /// user, and while restoring a session it skips only this document.
+    /// Opens a document. An error is shown to the user, and while restoring a session
+    /// it skips only this document.
     fn open(
         &self,
-        resource: &str,
+        request: &OpenRequest<'_>,
         cx: &mut CommandContext<'_>,
     ) -> Result<OpenedDocument, CommandError>;
-
-    /// Opens the document `resource` while the last session is restored,
-    /// when every saved document opens at once. A factory that limits how
-    /// much opening work may wait can let these exceed the limit; they are
-    /// bounded by the saved session. The default is [`Self::open`].
-    fn open_restored(
-        &self,
-        resource: &str,
-        cx: &mut CommandContext<'_>,
-    ) -> Result<OpenedDocument, CommandError> {
-        self.open(resource, cx)
-    }
-
-    /// Opens or restores a document with the backing path checked by the shell.
-    /// Factories whose resource is separate from its file should open this path
-    /// directly so a changed alias cannot redirect the read.
-    fn open_resolved(
-        &self,
-        resource: &str,
-        _backing_file: Option<&Path>,
-        _file_identity: Option<crate::document_file::FileIdentity>,
-        restoring: bool,
-        cx: &mut CommandContext<'_>,
-    ) -> Result<OpenedDocument, CommandError> {
-        if restoring {
-            self.open_restored(resource, cx)
-        } else {
-            self.open(resource, cx)
-        }
-    }
-
-    /// Says why the document `resource` names cannot come back when the last
-    /// session is restored, for example because its file no longer exists or
-    /// cannot be read. The platform skips such a document and names it in a
-    /// message. Runs on the UI thread before the first frame, so it may look
-    /// at metadata but must not read contents. The default accepts every
-    /// resource.
-    fn check_restore(&self, resource: &str) -> Result<(), String> {
-        let _ = resource;
-        Ok(())
-    }
 }
 
 /// Keeps a module's part of the session across restarts, such as the

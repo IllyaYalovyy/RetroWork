@@ -49,7 +49,6 @@ impl Module for ShortcutFixture {
 
 #[gpui::test]
 fn shortcut_menu_scope_and_palette_arguments_follow_the_effective_map(cx: &mut TestAppContext) {
-    cx.background_executor.allow_parking();
     let fixture = tempfile::tempdir().unwrap();
     let source = fixture.path().join("source.txt");
     fs::write(&source, "Some text").unwrap();
@@ -117,7 +116,6 @@ workbench."test.shortcut-variant" = "f9"
 
 #[gpui::test]
 fn command_palette_runs_commands_by_keyboard_and_pointer(cx: &mut TestAppContext) {
-    cx.background_executor.allow_parking();
     let directory = tempfile::tempdir().unwrap();
     let mut driver = palette_window(cx, directory.path());
     if let Err(error) = scenarios::run_commands_from_the_palette(&mut Ui::new(&mut driver)) {
@@ -172,7 +170,6 @@ fn listed(snapshot: &UiSnapshot) -> Vec<String> {
 
 #[gpui::test]
 fn pinned_and_recent_commands_come_first_in_the_palette(cx: &mut TestAppContext) {
-    cx.background_executor.allow_parking();
     let folder = tempfile::tempdir().unwrap();
     let mut driver = configurable_window(cx, folder.path());
     let mut ui = Ui::new(&mut driver);
@@ -226,7 +223,6 @@ fn pinned_and_recent_commands_come_first_in_the_palette(cx: &mut TestAppContext)
 
 #[gpui::test]
 fn a_shortcut_is_changed_by_pressing_the_new_keys(cx: &mut TestAppContext) {
-    cx.background_executor.allow_parking();
     let folder = tempfile::tempdir().unwrap();
     let keymap = folder.path().join("keymap.toml");
     let text = || fs::read_to_string(&keymap).unwrap_or_default();
@@ -315,7 +311,6 @@ fn a_shortcut_is_changed_by_pressing_the_new_keys(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn hidden_commands_leave_the_palette_until_they_are_shown_again(cx: &mut TestAppContext) {
-    cx.background_executor.allow_parking();
     let folder = tempfile::tempdir().unwrap();
     let mut driver = configurable_window(cx, folder.path());
     let mut ui = Ui::new(&mut driver);

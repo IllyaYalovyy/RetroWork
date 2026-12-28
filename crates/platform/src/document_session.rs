@@ -3,21 +3,20 @@
 use crate::{
     CommandError, ModuleId, PlacedGutterMark, Severity, TextLine, TextPoint,
     diagnostics::{self, Diagnostics},
-    document_file::{Destination, Disk, DocumentFile, Replacement},
+    document_file::{Baseline, Destination, Digest, Disk, DocumentFile, FileIdentity, Replacement},
     gutter::GutterMarks,
     recovery::RecoveredText,
 };
+use retrowork_host::files::Files;
 use ropey::Rope;
+use serde::{Deserialize, Serialize};
 use std::{
     cell::RefCell,
     collections::BTreeMap,
     ops::Range,
     path::PathBuf,
     rc::Rc,
-    sync::{
-        Arc, Mutex, Weak,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Weak},
 };
 
 /// A source token's meaning, independent of the editor's theme.
@@ -274,15 +273,14 @@ impl PartialEq for DocumentSession {
 }
 impl Eq for DocumentSession {}
 
-/// The file moves into a save task and returns through delivery; edits stay local.
 #[derive(Debug)]
 struct State {
-    path: PathBuf,
     current: Rope,
     saved: Rope,
-    file: Option<DocumentFile>,
-    file_identity: Option<crate::document_file::FileIdentity>,
-    delivery: Arc<Mutex<Option<Saved>>>,
+    /// The file with the saved text.
+    file: Baseline,
+    file_identity: Option<FileIdentity>,
+    is_saving: bool,
     error: Option<SaveError>,
     external: Option<ExternalChange>,
     dirty: bool,
@@ -304,7 +302,7 @@ struct State {
     replacement_cursor: Option<TextPoint>,
     /// What it left for the user to fill in.
     replacement_blanks: Vec<Blank>,
-    baseline: Arc<AtomicU64>,
+    baseline: u64,
     cursor: TextPoint,
     selection: Option<Range<usize>>,
     diagnostics: Diagnostics,
@@ -316,7 +314,7 @@ struct State {
 
 impl State {
     fn is_read_only(&self) -> bool {
-        self.dependency_read_only || self.file.as_ref().is_some_and(DocumentFile::is_read_only)
+        self.dependency_read_only || self.file.is_read_only()
     }
 
     fn install_text(&mut self, text: Rope, edit: Option<(Range<usize>, usize)>) {
@@ -361,18 +359,13 @@ pub enum RecoveryOutcome {
     AlreadySaved,
 }
 
-/// Returns file ownership and the exact snapshot whose save was attempted.
-#[derive(Debug)]
-struct Saved {
-    file: DocumentFile,
-    text: Rope,
-    result: Result<(), SaveError>,
-}
-
-#[derive(Debug)]
-struct SaveError {
-    message: String,
-    changed_alias: Option<PathBuf>,
+/// Why a document could not be saved.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SaveError {
+    /// The reason for display.
+    pub message: String,
+    /// The required path that leads to another file by now, when that is the reason.
+    pub changed_alias: Option<PathBuf>,
 }
 
 impl From<String> for SaveError {
@@ -384,35 +377,95 @@ impl From<String> for SaveError {
     }
 }
 
-/// An owned save request. Run it on a worker, then wake the UI to collect its result.
-/// Dropping an unexecuted request restores the file and reports cancellation.
-pub struct SaveTask {
-    required_aliases: Vec<PathBuf>,
+/// Writes the text of a document. This is the part of a save that runs beside the
+/// files.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SaveFile {
+    file: Baseline,
     destination: Option<Destination>,
-    saved: Option<Saved>,
-    delivery: Weak<Mutex<Option<Saved>>>,
+    aliases: Vec<PathBuf>,
+    text: String,
 }
 
-/// A completed write held until its UI-side identity update is finished.
-/// Dropping it delivers the result; completed writes cannot be executed again.
-pub struct SaveCompletion(SaveTask);
+impl SaveFile {
+    /// Writes the text and describes the file that has it now. The result is for
+    /// [`PendingSave::finish`].
+    pub fn write(self, files: &Files) -> Result<Baseline, SaveError> {
+        let Self {
+            mut file,
+            destination,
+            aliases,
+            text,
+        } = self;
+        let is_elsewhere = |alias: &PathBuf| {
+            !(files.canonicalize(alias)).is_ok_and(|target| target == file.path())
+        };
+        if let Some(alias) = aliases.into_iter().find(is_elsewhere) {
+            return Err(SaveError {
+                message: format!(
+                    "{} no longer points to this file. Reopen the workspace path and retry",
+                    alias.display()
+                ),
+                changed_alias: Some(alias),
+            });
+        }
+        match &destination {
+            Some(Destination::New(path)) => file.save_as(files, path, &text),
+            Some(Destination::Existing(target)) => file.overwrite(files, target, &text),
+            None => file.save(files, &text),
+        }
+        .map_err(|error| SaveError::from(error.to_string()))?;
+        Ok(file)
+    }
+}
 
-impl SaveCompletion {
-    /// The write failure, if any. The session retains it after delivery.
-    pub fn error(&self) -> Option<&str> {
-        self.0
-            .saved
-            .as_ref()
-            .and_then(|saved| saved.result.as_ref().err())
-            .map(|error| error.message.as_str())
+/// A save that has not finished. Meanwhile the document takes edits, but no other
+/// save. Dropping this counts as a save that failed, which can be tried again.
+#[derive(Debug)]
+pub struct PendingSave {
+    session: DocumentSession,
+    text: Rope,
+    destination: Option<Destination>,
+    aliases: Vec<PathBuf>,
+    is_finished: bool,
+}
+
+impl PendingSave {
+    /// Saves another text than the document had, such as a formatted one.
+    pub fn set_text(&mut self, text: Rope) {
+        self.text = text;
     }
 
-    /// Whether publication succeeded, before delivering its baseline to the session.
-    pub fn succeeded(&self) -> bool {
-        self.0
-            .saved
-            .as_ref()
-            .is_some_and(|saved| saved.result.is_ok())
+    /// Lets the save fail unless each of these paths still leads to the file when it
+    /// is written.
+    pub fn require_aliases(&mut self, aliases: Vec<PathBuf>) {
+        self.aliases = aliases;
+    }
+
+    /// What is to be done beside the files.
+    pub fn request(&self) -> SaveFile {
+        SaveFile {
+            file: self.session.0.borrow().file.clone(),
+            destination: self.destination.clone(),
+            aliases: self.aliases.clone(),
+            text: self.text.to_string(),
+        }
+    }
+
+    /// Installs the saved text, or the reason why there is none. Edits made in the
+    /// meantime stay unsaved.
+    pub fn finish(mut self, result: Result<Baseline, SaveError>) {
+        self.is_finished = true;
+        self.session.finish_save(self.text.clone(), result);
+    }
+}
+
+impl Drop for PendingSave {
+    fn drop(&mut self) {
+        if !self.is_finished {
+            let cancelled = "Save cancelled; retry to save your changes".to_owned();
+            (self.session).finish_save(Rope::new(), Err(cancelled.into()));
+        }
     }
 }
 
@@ -421,12 +474,11 @@ impl DocumentSession {
     pub fn new(file: DocumentFile) -> Self {
         let text = Rope::from(file.text().as_ref());
         Self(Rc::new(RefCell::new(State {
-            path: file.path().to_owned(),
             current: text.clone(),
             saved: text,
-            file_identity: file.file_identity(),
-            file: Some(file),
-            delivery: Arc::new(Mutex::new(None)),
+            file_identity: Some(file.file_identity()),
+            file: file.baseline().clone(),
+            is_saving: false,
             error: None,
             external: None,
             dirty: false,
@@ -440,7 +492,7 @@ impl DocumentSession {
             echo: None,
             replacement_cursor: None,
             replacement_blanks: Vec::new(),
-            baseline: Arc::new(AtomicU64::new(0)),
+            baseline: 0,
             cursor: TextPoint::default(),
             selection: None,
             diagnostics: Diagnostics::default(),
@@ -459,7 +511,7 @@ impl DocumentSession {
         let state = self.0.borrow();
         Some(Unsaved {
             revision: state.revision,
-            baseline: state.baseline.load(Ordering::Acquire),
+            baseline: state.baseline,
             text: state.current.clone(),
             saved: state.saved.clone(),
             stale_baseline: state.stale_baseline.clone(),
@@ -471,7 +523,7 @@ impl DocumentSession {
         let state = self.0.borrow();
         Unsaved {
             revision: state.revision + u64::from(text != state.current) + u64::from(retargeted),
-            baseline: state.baseline.load(Ordering::Acquire) + u64::from(retargeted),
+            baseline: state.baseline + u64::from(retargeted),
             stale_baseline: (text != state.saved)
                 .then(|| state.stale_baseline.clone())
                 .flatten(),
@@ -519,10 +571,16 @@ impl DocumentSession {
         Ok(outcome)
     }
 
-    /// Counts replacements of the saved baseline. A worker reads it before looking at
-    /// the disk so [`Self::observe`] can reject a look that a save or reload overtook.
-    pub fn baseline(&self) -> Arc<AtomicU64> {
-        Arc::clone(&self.0.borrow().baseline)
+    /// Counts replacements of the saved text. Someone who looks at the disk notes it
+    /// before, so that [`Self::observe`] can reject a look that a save or reload
+    /// overtook.
+    pub fn baseline(&self) -> u64 {
+        self.0.borrow().baseline
+    }
+
+    /// Tells the saved text from others.
+    pub fn saved_digest(&self) -> Digest {
+        *self.0.borrow().file.digest()
     }
 
     /// The text that was last read from the file or saved to it.
@@ -532,28 +590,26 @@ impl DocumentSession {
 
     /// Whether a workspace edit removed this session's backing file.
     pub fn removed_by_edit(&self) -> bool {
-        self.status();
         self.0.borrow().removed_by_edit
     }
 
     /// The path this session owns, if a workspace edit has left it backed by a file.
     pub fn backing_path(&self) -> Option<PathBuf> {
-        self.status();
         let state = self.0.borrow();
-        (!state.removed_by_edit).then(|| state.path.clone())
+        (!state.removed_by_edit).then(|| state.file.path().to_owned())
     }
 
-    pub(crate) fn matches_saved_file(&self, file: &DocumentFile) -> bool {
+    pub(crate) fn matches_saved_file(&self, file: &Baseline) -> bool {
         let status = self.status();
         let state = self.0.borrow();
         !status.saving
             && !state.removed_by_edit
             && status.external.is_none()
-            && state.saved == *file.text()
+            && state.file.digest() == file.digest()
     }
 
     /// Returns the saved baseline for a filesystem rename, leaving the buffer in place.
-    pub fn rename_baseline(&self) -> Result<DocumentFile, String> {
+    pub fn rename_baseline(&self) -> Result<Baseline, String> {
         let status = self.status();
         let state = self.0.borrow();
         if status.saving || state.removed_by_edit || status.external.is_some() {
@@ -562,27 +618,22 @@ impl DocumentSession {
         if state.stale_baseline.is_some() {
             return Err("Resolve the recovered file conflict before renaming".into());
         }
-        Ok(state
-            .file
-            .as_ref()
-            .expect("idle session owns its file")
-            .clone())
+        Ok(state.file.clone())
     }
 
     /// Rebinds the saved baseline after a filesystem rename. Live edits and
     /// their undo history stay with the session.
-    pub fn renamed(&self, file: DocumentFile) {
+    pub fn renamed(&self, file: Baseline) {
         self.workspace_resource(Some(file));
     }
 
     /// Installs a checked resource publication without replacing the live text.
-    pub(crate) fn workspace_resource(&self, file: Option<DocumentFile>) {
+    pub(crate) fn workspace_resource(&self, file: Option<Baseline>) {
         let mut state = self.0.borrow_mut();
         state.removed_by_edit = file.is_none();
         if let Some(file) = file {
-            state.path = file.path().to_owned();
-            state.file_identity = file.file_identity();
-            state.file = Some(file);
+            state.file_identity = Some(file.file_identity());
+            state.file = file;
             state.external = None;
         } else {
             state.file_identity = None;
@@ -595,20 +646,24 @@ impl DocumentSession {
             .expect("document revision exhausted");
         state.error = None;
         state.diagnostics = Diagnostics::default();
-        state.baseline.fetch_add(1, Ordering::Release);
+        state.baseline += 1;
     }
 
-    /// Applies a worker's look at the file. `baseline` is the counter value read
+    /// Applies a look at the file. `baseline` is the number that [`Self::baseline`] gave
     /// before that look. A clean document adopts changed contents; one with unsaved
     /// edits keeps them and records the disagreement.
     pub fn observe(&self, disk: Disk, baseline: u64) -> Observed {
         let status = self.status();
-        if status.saving || self.0.borrow().baseline.load(Ordering::Acquire) != baseline {
+        if status.saving || self.0.borrow().baseline != baseline {
             return Observed::Stale;
         }
         let change = match disk {
+            Disk::Same(file) => {
+                self.0.borrow_mut().file_identity = Some(file.file_identity());
+                return self.set_external(None);
+            }
             Disk::Present(file) => {
-                self.0.borrow_mut().file_identity = file.file_identity();
+                self.0.borrow_mut().file_identity = Some(file.file_identity());
                 if self.0.borrow().saved == *file.text() {
                     return self.set_external(None);
                 }
@@ -626,19 +681,12 @@ impl DocumentSession {
                 self.0.borrow_mut().file_identity = None;
                 ExternalChange::Removed
             }
-            Disk::ReadDenied {
-                reason,
-                metadata,
-                identity,
-            } => {
-                self.0.borrow_mut().file_identity = identity;
-                if self
-                    .0
-                    .borrow()
-                    .file
-                    .as_ref()
-                    .is_some_and(|file| file.matches_write_only_version(&metadata, identity))
-                {
+            Disk::ReadDenied { reason, metadata } => {
+                let mut state = self.0.borrow_mut();
+                state.file_identity = Some(metadata.identity);
+                let is_known = state.file.matches_write_only_version(&metadata);
+                drop(state);
+                if is_known {
                     return self.set_external(None);
                 }
                 ExternalChange::Unreadable(reason)
@@ -667,8 +715,7 @@ impl DocumentSession {
     }
 
     /// The last observed identity for this document's path, without filesystem I/O.
-    pub fn file_identity(&self) -> Option<crate::document_file::FileIdentity> {
-        self.status();
+    pub fn file_identity(&self) -> Option<FileIdentity> {
         self.0.borrow().file_identity
     }
 
@@ -690,7 +737,7 @@ impl DocumentSession {
         if state.revision != revision {
             return Err("Document changed while reloading; reload again".into());
         }
-        if file.path() != state.path {
+        if file.path() != state.file.path() {
             return Err("File target changed while reloading".into());
         }
         if (state.is_read_only() || file.is_read_only())
@@ -708,20 +755,19 @@ impl DocumentSession {
         state.echo = Some(text.clone());
         state.saved = text;
         state.selection = None;
-        state.file_identity = file.file_identity();
-        state.file = Some(file);
+        state.file_identity = Some(file.file_identity());
+        state.file = file.baseline().clone();
         state.error = None;
         state.external = None;
         state.dirty = false;
         state.stale_baseline = None;
-        state.baseline.fetch_add(1, Ordering::Release);
+        state.baseline += 1;
         Ok(changed)
     }
 
     /// The last successfully saved path, without filesystem I/O.
     pub fn path(&self) -> PathBuf {
-        self.status();
-        self.0.borrow().path.clone()
+        self.0.borrow().file.path().to_owned()
     }
 
     /// Applies the current dependency classification without changing the buffer.
@@ -974,27 +1020,12 @@ impl DocumentSession {
         self.0.borrow().replacements
     }
 
-    /// Collects completed saves without filesystem I/O and reports the current state.
+    /// Reports the current state.
     pub fn status(&self) -> SaveStatus {
-        let mut state = self.0.borrow_mut();
-        let completed = state.delivery.lock().unwrap().take();
-        if let Some(completed) = completed {
-            if completed.result.is_ok() {
-                state.path = completed.file.path().to_owned();
-                state.removed_by_edit = false;
-                state.file_identity = completed.file.file_identity();
-                state.saved = completed.text;
-                state.dirty = state.current != state.saved;
-                state.external = None;
-                state.stale_baseline = None;
-                state.baseline.fetch_add(1, Ordering::Release);
-            }
-            state.error = completed.result.err();
-            state.file = Some(completed.file);
-        }
+        let state = self.0.borrow();
         SaveStatus {
             dirty: state.dirty,
-            saving: state.file.is_none(),
+            saving: state.is_saving,
             error: state.error.as_ref().map(|error| error.message.clone()),
             changed_alias: state
                 .error
@@ -1009,24 +1040,24 @@ impl DocumentSession {
 
     /// Takes a snapshot for saving. Rejects overlapping saves and unchanged documents.
     /// A later edit remains dirty when this request completes.
-    pub fn save(&self) -> Result<SaveTask, String> {
+    pub fn save(&self) -> Result<PendingSave, String> {
         self.prepare_save(None)
     }
 
     /// Saves even unchanged text under a new name. The worker rejects existing files.
-    pub fn save_as(&self, path: PathBuf) -> Result<SaveTask, String> {
+    pub fn save_as(&self, path: PathBuf) -> Result<PendingSave, String> {
         self.prepare_save(Some(Destination::New(path)))
     }
 
     /// Saves even unchanged text over an existing file, which the user agreed to
     /// replace. The worker writes nothing if that file changed since it was
     /// inspected.
-    pub fn overwrite(&self, target: Replacement) -> Result<SaveTask, String> {
+    pub fn overwrite(&self, target: Replacement) -> Result<PendingSave, String> {
         self.prepare_save(Some(Destination::Existing(target)))
     }
 
-    /// Moves file ownership into one pending save while retaining editable snapshots.
-    fn prepare_save(&self, destination: Option<Destination>) -> Result<SaveTask, String> {
+    /// Takes a snapshot, and refuses other saves until the result is finished.
+    fn prepare_save(&self, destination: Option<Destination>) -> Result<PendingSave, String> {
         if self.is_read_only() {
             return Err("Source is read-only".into());
         }
@@ -1048,20 +1079,34 @@ impl DocumentSession {
             );
         }
         let mut state = self.0.borrow_mut();
-        let file = state.file.take().expect("idle sessions own their file");
+        state.is_saving = true;
         state.error = None;
-        Ok(SaveTask {
-            required_aliases: Vec::new(),
+        Ok(PendingSave {
+            session: self.clone(),
+            text: state.current.clone(),
             destination,
-            saved: Some(Saved {
-                file,
-                text: state.current.clone(),
-                result: Err("Save cancelled; retry to save your changes"
-                    .to_owned()
-                    .into()),
-            }),
-            delivery: Arc::downgrade(&state.delivery),
+            aliases: Vec::new(),
+            is_finished: false,
         })
+    }
+
+    /// Installs what came of a save of `text`.
+    fn finish_save(&self, text: Rope, result: Result<Baseline, SaveError>) {
+        let mut state = self.0.borrow_mut();
+        state.is_saving = false;
+        match result {
+            Ok(file) => {
+                state.removed_by_edit = false;
+                state.file_identity = Some(file.file_identity());
+                state.file = file;
+                state.saved = text;
+                state.dirty = state.current != state.saved;
+                state.external = None;
+                state.stale_baseline = None;
+                state.baseline += 1;
+            }
+            Err(error) => state.error = Some(error),
+        }
     }
 
     /// Where the editor's cursor is. Starts at the beginning of the text.
@@ -1170,7 +1215,6 @@ impl DocumentSession {
     /// Replaces what tools found in the saved file. The places are those in the
     /// file, also while the text has unsaved edits.
     pub fn set_saved_diagnostics(&self, diagnostics: Vec<Diagnostic>) {
-        self.status();
         let state = &mut *self.0.borrow_mut();
         (state.diagnostics).set_saved(diagnostics, &state.saved, &state.current);
     }
@@ -1186,59 +1230,6 @@ impl DocumentSession {
             })
         } else {
             Ok(())
-        }
-    }
-}
-
-impl SaveTask {
-    /// Uses a formatted snapshot before the write starts.
-    pub fn set_text(&mut self, text: Rope) {
-        self.saved.as_mut().expect("a save task runs once").text = text;
-    }
-
-    /// Requires the worker to check a workspace alias immediately before writing.
-    pub fn require_aliases(&mut self, aliases: Vec<PathBuf>) {
-        self.required_aliases = aliases;
-    }
-
-    /// Skips requests whose document was dropped before execution. Once started,
-    /// I/O cannot be cancelled. Completion never replaces current text or undo history.
-    /// Hold the returned completion until UI-side identity updates are done; dropping it
-    /// delivers the saved baseline and makes the session available for another save.
-    pub fn run(mut self) -> SaveCompletion {
-        if self.delivery.strong_count() == 0 {
-            return SaveCompletion(self);
-        }
-        let saved = self.saved.as_mut().expect("a save task runs once");
-        let text = Arc::from(saved.text.to_string());
-        if let Some(alias) = self
-            .required_aliases
-            .iter()
-            .find(|alias| alias.canonicalize().as_deref().ok() != Some(saved.file.path()))
-        {
-            saved.result = Err(SaveError {
-                message: format!(
-                    "{} no longer points to this file. Reopen the workspace path and retry",
-                    alias.display()
-                ),
-                changed_alias: Some(alias.clone()),
-            });
-            return SaveCompletion(self);
-        }
-        saved.result = match &self.destination {
-            Some(Destination::New(path)) => saved.file.save_as(path, text),
-            Some(Destination::Existing(target)) => saved.file.overwrite(target, text),
-            None => saved.file.save(text),
-        }
-        .map_err(|error| SaveError::from(error.to_string()));
-        SaveCompletion(self)
-    }
-}
-
-impl Drop for SaveTask {
-    fn drop(&mut self) {
-        if let Some(delivery) = self.delivery.upgrade() {
-            *delivery.lock().unwrap() = self.saved.take();
         }
     }
 }

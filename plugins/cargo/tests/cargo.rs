@@ -21,7 +21,9 @@ use retrowork_host::{
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandId, Dependency, FieldInput, FieldValue, Module,
     ModuleManifest, Platform, RowKind, TextModel, TextPoint, TreeModel, TreeNode, ViewContent,
-    ViewEvent, ViewId, ViewTarget, here, trial::Trial,
+    ViewEvent, ViewId, ViewTarget, here,
+    trial::Trial,
+    workspace_edit::{Captured as CapturedFile, Target},
 };
 use retrowork_projects::{
     ActionId, BuildConfiguration, COMMAND_BUILD, COMMAND_RERUN_FAILED, COMMAND_RERUN_TESTS,
@@ -620,9 +622,7 @@ fn checkout_open_writes_no_metadata_until_a_configuration_is_saved() {
     };
     let start = || {
         cargo_platform()
-            .state_store(retrowork_platform::StateStore::new(
-                temp.path().join("state.json"),
-            ))
+            .state_file(temp.path().join("state.json"))
             .build()
     };
     let mut platform = start();
@@ -1766,12 +1766,11 @@ fn dependency_reload_keeps_workspace_targets_and_recovers_the_offline_graph() {
     analysis.edit("forbidden".into());
     assert_eq!(analysis.text(), before.as_str());
     assert!(analysis.save().is_err());
+    let captured = CapturedFile::read(here().files(), file.clone(), 4096);
+    let refused = Target::new(platform.shell(), captured).err().unwrap();
     assert!(
-        retrowork_platform::workspace_edit::Target::capture(platform.shell(), file.clone(), 4096)
-            .err()
-            .unwrap()
-            .to_string()
-            .contains("dependency source is read-only")
+        (refused.to_string()).contains("dependency source is read-only"),
+        "{refused}"
     );
     assert_eq!(fs::read_to_string(file).unwrap(), before);
     let projects = workspace(&platform);
@@ -2754,8 +2753,9 @@ fn source_session(
 ) -> retrowork_platform::document_session::DocumentSession {
     retrowork_editor::open_source_file(platform.shell_mut(), path);
     platform.flush_requests().unwrap();
-    let id = platform.shell().active_document().unwrap().id;
-    let session = |platform: &Platform| platform.shell().document(id).unwrap().provider.session();
+    // The tab for another spelling of an open file gives way to the one of that file.
+    let session =
+        |platform: &Platform| (platform.shell().active_document().unwrap().provider).session();
     settle(
         platform,
         "the source loads",
@@ -3455,7 +3455,7 @@ fn build_waits_for_save_as_from_outside_to_a_new_glob_member() {
     let draft = source_session(&mut platform, &outside);
     draft.edit(corrected.into());
     let id = platform.shell().active_document().unwrap().id;
-    let inspected = Destination::inspect(&destination).unwrap();
+    let inspected = Destination::inspect(here().files(), &destination).unwrap();
     let reserved = platform
         .shell_mut()
         .reserve_resource(
@@ -3489,18 +3489,11 @@ fn build_waits_for_save_as_from_outside_to_a_new_glob_member() {
     assert!(!task_started_after(&platform, mark));
     assert_eq!(fs::read_to_string(&destination).unwrap(), invalid);
 
-    let completed = std::thread::spawn(|| held_write.run()).join().unwrap();
-    assert!(completed.succeeded());
-    let written = destination.clone();
-    platform
-        .services()
-        .inbox()
-        .try_post(Box::new(move |cx| {
-            cx.shell.finish_resource_change(reserved, true);
-            drop(completed);
-            cx.shell.document_save_finished(written, true);
-        }))
-        .unwrap();
+    let saved = held_write.request().write(here().files()).unwrap();
+    let shell = platform.shell_mut();
+    shell.finish_resource_change(reserved, true);
+    held_write.finish(Ok(saved));
+    shell.document_save_finished(destination.clone(), true);
     settle(
         &mut platform,
         "discovery and Build finish after Save As",
@@ -3851,7 +3844,6 @@ fn symlinked_module(root: &Path) -> (PathBuf, PathBuf) {
 
 #[test]
 fn build_saves_symlinked_modules_from_session_restore_and_crash_recovery() {
-    use retrowork_platform::StateStore;
     use retrowork_platform::document_session::SourceEvent;
 
     for recover_dirty in [false, true] {
@@ -3865,7 +3857,7 @@ fn build_saves_symlinked_modules_from_session_restore_and_crash_recovery() {
             if recover_dirty {
                 builder.recovery_directory(&state).build()
             } else {
-                builder.state_store(StateStore::new(&state_file)).build()
+                builder.state_file(&state_file).build()
             }
         };
         let mut first = build_platform();
@@ -3889,6 +3881,7 @@ fn build_saves_symlinked_modules_from_session_restore_and_crash_recovery() {
 
         let mut restored = build_platform();
         if recover_dirty {
+            restored.settle(Duration::from_secs(10));
             assert_eq!(
                 restored.take_recovery_offer().unwrap().documents,
                 [module.display().to_string()]

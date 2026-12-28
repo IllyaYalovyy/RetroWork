@@ -16,7 +16,10 @@ use std::{
 use lsp_types::request::{Completion, Request as _};
 use retrowork_cargo::{CargoModule, CargoProvider};
 use retrowork_editor::{DOCUMENT_SOURCE, EditorModule};
-use retrowork_host::task::{Captured, OutputLine, ProcessSpec};
+use retrowork_host::{
+    files::{Access, Guarded},
+    task::{Captured, OutputLine, ProcessSpec},
+};
 use retrowork_language_server::{
     COMMAND_CODE_ACTIONS, COMMAND_COMPLETE, COMMAND_DEFINITION, COMMAND_DOCUMENTATION,
     COMMAND_REFERENCES, COMMAND_RENAME, COMMAND_RESTART, COMMAND_SIGNATURE, COMMAND_SYMBOLS,
@@ -28,8 +31,8 @@ use retrowork_platform::{
     ActivationContext, ActivationError, CommandError, CommandId, DocumentId, DocumentKind,
     FieldInput, GutterShape, Module, ModuleManifest, PathRequest, Platform, RowKind, Severity,
     SourceChoiceEvent, TextPoint, Tone, ViewContent, ViewEvent, ViewId, ViewTarget,
-    document_session::{DocumentSession, SourceEvent},
-    nodes_to,
+    document_session::{DocumentSession, PendingSave, SourceEvent},
+    here, nodes_to,
 };
 use retrowork_projects::{
     ActionDefinition, ActionId, COMMAND_CLOSE, COMMAND_OPEN, Interpretation, Project,
@@ -110,6 +113,15 @@ fn platform_builder() -> retrowork_platform::PlatformBuilder {
 
 fn platform() -> Platform {
     platform_builder().build()
+}
+
+/// Writes a save, as its work does, and tells the window.
+fn finish_save(platform: &mut Platform, save: PendingSave, path: PathBuf) {
+    let saved = save.request().write(here().files());
+    let succeeded = saved.is_ok();
+    save.finish(saved);
+    (platform.shell_mut()).document_save_finished(path, succeeded);
+    platform.flush_requests().unwrap();
 }
 
 fn settle(platform: &mut Platform, what: &str, condition: impl Fn(&Platform) -> bool) {
@@ -1493,7 +1505,8 @@ fn rust_analyzer_renames_open_and_closed_sources_with_rollback_and_undo() {
     fs::write(&main_path, &main_source).unwrap();
     fs::write(&usage_path, usage_source).unwrap();
     let lib_source = fs::read_to_string(&lib_path).unwrap();
-    let mut platform = platform();
+    let guard = Guarded::disk();
+    let mut platform = platform_builder().files(Arc::new(guard.clone())).build();
     let main = open(&mut platform, &main_path);
     ready_roots(&mut platform, &[(&root, 1)]);
 
@@ -1503,17 +1516,13 @@ fn rust_analyzer_renames_open_and_closed_sources_with_rollback_and_undo() {
         && file.after.as_deref().unwrap().matches("salutation").count() == 2));
     assert_eq!(text(&platform, main), main_source);
     assert_eq!(fs::read_to_string(&lib_path).unwrap(), lib_source);
-    let fail = std::sync::atomic::AtomicBool::new(true);
     let target = lib_path.clone();
-    let earlier = usage_path.clone();
-    platform.shell_mut().before_workspace_write(move |path| {
-        if path == target && fail.swap(false, std::sync::atomic::Ordering::Relaxed) {
-            assert!(fs::read_to_string(&earlier).unwrap().contains("salutation"));
-            return Err(std::io::Error::other("injected write failure"));
-        }
-        Ok(())
-    });
+    let paused = guard.pause(move |access, path| access == Access::Change && path == target);
     assistance_event(&mut platform, PreviewDecision::Apply.into()).unwrap();
+    paused.wait(Duration::from_secs(20));
+    let written = fs::read_to_string(&usage_path).unwrap();
+    assert!(written.contains("salutation"), "{written}");
+    paused.fail(std::io::Error::other("injected write failure"));
     settle(&mut platform, "the failed rename rolls back", |platform| {
         platform.shell().status().starts_with("Cannot apply")
     });
@@ -2704,7 +2713,9 @@ fn cargo_result(platform: &mut Platform, view: &'static str) -> ViewContent {
 
 #[test]
 fn a_closed_workspace_edit_qualifies_the_last_success_after_commit_and_undo() {
-    use retrowork_platform::workspace_edit::{FileImage, Target, WorkspaceEdit};
+    use retrowork_platform::workspace_edit::{Captured, FileImage, How, Target, WorkspaceEdit};
+
+    const SOON: Duration = Duration::from_secs(20);
 
     let folder = cursor_package("pub fn original() {}\n");
     let root = folder.path().canonicalize().unwrap();
@@ -2716,17 +2727,13 @@ fn a_closed_workspace_edit_qualifies_the_last_success_after_commit_and_undo() {
         cargo_status(p, "Check passed")
     });
     let source = root.join("src/lib.rs");
-    let change = Target::capture(platform.shell(), source.clone(), 1024)
-        .unwrap()
-        .change(
-            Some(FileImage::new("pub fn changed() {}\n".into())),
-            Vec::new(),
-            None,
-        )
-        .unwrap();
-    let mut edit = WorkspaceEdit::new(vec![change]).unwrap();
-    edit.apply(platform.shell_mut()).unwrap();
-    platform.flush_requests().unwrap();
+    let captured = Captured::read(here().files(), source.clone(), 1024);
+    let target = Target::new(platform.shell(), captured).unwrap();
+    let image = FileImage::new("pub fn changed() {}\n".into());
+    let change = target.change(Some(image), Vec::new(), None).unwrap();
+    let edit = WorkspaceEdit::new(vec![change]).unwrap();
+    let changed = platform.carry_out(edit, How::default(), SOON);
+    assert_eq!(changed.result, Ok(1));
     assert!(cargo_status(&platform, "saved sources changed"));
     assert_eq!(
         fs::read_to_string(&source).unwrap(),
@@ -2737,8 +2744,12 @@ fn a_closed_workspace_edit_qualifies_the_last_success_after_commit_and_undo() {
     settle(&mut platform, "the new saved sources pass", |p| {
         cargo_status(p, "Cargo: Check passed") && !cargo_status(p, "saved sources changed")
     });
-    edit.undo(platform.shell_mut()).unwrap();
-    platform.flush_requests().unwrap();
+    let undo = How {
+        undo: true,
+        ..How::default()
+    };
+    let undone = platform.carry_out(changed.edit, undo, SOON);
+    assert_eq!(undone.result, Ok(1));
     assert!(cargo_status(&platform, "saved sources changed"));
 }
 
@@ -3178,11 +3189,7 @@ fn a_cancelled_check_preparation_explains_the_launch_that_never_started() {
     };
     assert!(live.header.unwrap().text.contains("Build"));
 
-    let completed = save.run();
-    assert!(completed.succeeded());
-    drop(completed);
-    platform.shell_mut().document_save_finished(source, true);
-    platform.flush_requests().unwrap();
+    finish_save(&mut platform, save, source);
     assert!(
         !platform
             .shell()
@@ -4056,13 +4063,8 @@ exec "$REAL_CARGO" "$@"
     let started = trace(&platform, "rust.check.started").len();
     // Deliver the save without pumping the inbox that will reap the cancelled check.
     session.edit(original.as_str().into());
-    let completed = session.save().unwrap().run();
-    assert!(completed.succeeded());
-    drop(completed);
-    platform
-        .shell_mut()
-        .document_save_finished(session.path(), true);
-    platform.flush_requests().unwrap();
+    let save = session.save().unwrap();
+    finish_save(&mut platform, save, session.path());
     assert_eq!(trace(&platform, "rust.check.started").len(), started);
     assert!(!cargo_status(&platform, "Check source errors"));
     let _ = cargo_result(&mut platform, retrowork_projects::VIEW_OUTPUT);
@@ -4710,9 +4712,7 @@ fn debug_breakpoint_follows_edits_and_reopens_from_local_state() {
     let file = root.join("src/main.rs");
     let make_platform = || {
         platform_builder()
-            .state_store(retrowork_platform::StateStore::new(
-                state.path().join("state.json"),
-            ))
+            .state_file(state.path().join("state.json"))
             .start_empty()
             .build()
     };

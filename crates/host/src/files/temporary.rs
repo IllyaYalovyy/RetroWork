@@ -35,8 +35,7 @@ fn in_folder<T>(
     ))
 }
 
-/// A new file that only this user may use. Dropping it removes it, unless it got
-/// its final name.
+/// A new file. Dropping it removes it, unless it got its final name.
 pub struct TemporaryFile {
     files: Files,
     /// `None` once the file is no longer temporary.
@@ -45,11 +44,19 @@ pub struct TemporaryFile {
 }
 
 impl TemporaryFile {
-    /// Makes an empty file in `folder` whose name starts with `prefix`.
+    /// Makes an empty file in `folder` whose name starts with `prefix`. Only this
+    /// user may use it.
     pub fn new(files: &Files, folder: &Path, prefix: &str) -> io::Result<Self> {
-        let (path, file) = in_folder(folder, prefix, |path| {
-            files.open_with(path, Open::new_file().with_mode(0o600))
-        })?;
+        Self::opened(files, folder, prefix, Open::new_file().with_mode(0o600))
+    }
+
+    /// The same with the rights that any new file of this user gets.
+    pub fn with_usual_rights(files: &Files, folder: &Path, prefix: &str) -> io::Result<Self> {
+        Self::opened(files, folder, prefix, Open::new_file())
+    }
+
+    fn opened(files: &Files, folder: &Path, prefix: &str, how: Open) -> io::Result<Self> {
+        let (path, file) = in_folder(folder, prefix, |path| files.open_with(path, how))?;
         Ok(Self {
             files: Files::clone(files),
             path: Some(path),
@@ -121,10 +128,15 @@ pub struct TemporaryFolder {
 impl TemporaryFolder {
     /// Makes an empty folder in `parent` whose name starts with `prefix`.
     pub fn new(files: &Files, parent: &Path, prefix: &str) -> io::Result<Self> {
-        let (path, ()) = in_folder(parent, prefix, |path| files.create_dir_with(path, 0o700))?;
+        in_folder(parent, prefix, |path| Self::at(files, path)).map(|(_, folder)| folder)
+    }
+
+    /// Makes an empty folder at `path`, for code that has to find it after a crash.
+    pub fn at(files: &Files, path: &Path) -> io::Result<Self> {
+        files.create_dir_with(path, 0o700)?;
         Ok(Self {
             files: Files::clone(files),
-            path: Some(path),
+            path: Some(path.to_owned()),
         })
     }
 

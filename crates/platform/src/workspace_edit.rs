@@ -1,29 +1,46 @@
-//! Checked text and file changes shared by editor tools.
+//! Checked changes of texts and files, shared by the tools that edit.
+//!
+//! A [`WorkspaceEdit`] changes all of its files and open documents, or none of
+//! them. The window plans it, checks the open documents and replaces their texts.
+//! What happens to files runs beside them.
 
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
-    fs::{self, File},
+    fmt::Write as _,
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    },
-    thread,
+    sync::Arc,
 };
 
 use ropey::Rope;
+use serde::{Deserialize, Serialize};
 
 use crate::{
-    CommandContext, DocumentId, Inbox, NativeValue, Shell, ViewEvent,
-    document_file::{DocumentFile, FileError, FileIdentity, SearchFileVersion, moved_path},
+    DocumentId, NativeValue, Shell, ViewEvent,
+    document_file::{Baseline, FileError, FileIdentity, Properties, SearchFileVersion, moved_path},
     document_session::{Blank, DocumentSession},
-    recovery::{self, Live},
-    workspace_recovery::{Journal, Location, MAX_PATHS, Original, Pending, remove_empty},
+    recovery::Live,
+    shell::ShellRequest,
 };
 
+mod capture;
+mod carry;
+mod disk;
+mod journal;
+mod recover;
+
+pub use capture::{CaptureFiles, Captured, ScannedFile};
+pub use carry::{Check, Finished, How};
+pub use journal::EditJournals;
+
+use capture::Found;
+pub(crate) use disk::EditFiles;
+use disk::{DiskChange, FoundFiles, SearchedFile};
+use journal::EditDrafts;
+pub(crate) use journal::Handoff;
+pub(crate) use recover::{ForgetEdit, RecoveredEdits, recover};
+
 /// The file and reason for a refused edit, including any failed restoration.
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 #[error("{path}: {reason}", path = .path.display())]
 pub struct EditError {
     path: PathBuf,
@@ -38,33 +55,36 @@ impl EditError {
             reason: reason.to_string(),
         }
     }
+
+    /// Adds what else went wrong.
+    fn add(&mut self, more: impl std::fmt::Display) {
+        let _ = write!(self.reason, "\n{more}");
+    }
 }
 
+/// An open document whose text is changed.
 struct Open {
     document: DocumentId,
     session: DocumentSession,
     revision: u64,
     saved: u64,
-    resource: Option<OpenResource>,
-    searched_disk: Option<Arc<OpenDiskCheck>>,
+    /// What was found at its path, for an edit that also changes the file.
+    captured: Option<Result<(Found, Option<FileImage>), EditError>>,
+    /// Its file, if the edit removes or moves that.
+    file: Option<OpenFile>,
+    searched: Option<SearchedFile>,
 }
 
-struct OpenDiskCheck {
-    document: DocumentId,
-    saved: DocumentFile,
-    version: SearchFileVersion,
-}
-
-struct OpenResource {
-    disk: Disk,
+struct OpenFile {
+    found: Found,
     original: FileImage,
 }
 
-/// Immutable text, with metadata for recreating a closed file when available.
-#[derive(Clone, Debug)]
+/// The text of a file, with the properties of one that is replaced or moved.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FileImage {
     text: Arc<str>,
-    source: Option<Arc<File>>,
+    properties: Option<Properties>,
 }
 
 impl FileImage {
@@ -73,151 +93,104 @@ impl FileImage {
         &self.text
     }
 
-    /// Changes the text while retaining the metadata of the original file.
+    /// Changes the text and keeps the properties of the file.
     pub fn with_text(&self, text: Arc<str>) -> Self {
         Self {
             text,
-            source: self.source.clone(),
+            properties: self.properties.clone(),
         }
     }
 
     /// The contents of a new file.
     pub fn new(text: Arc<str>) -> Self {
-        Self { text, source: None }
+        Self {
+            text,
+            properties: None,
+        }
     }
 }
 
-/// What was present when a target was captured.
-enum Baseline {
-    Open(Open),
-    Disk(Disk),
+/// What a change starts from.
+enum Source {
+    /// The text in the window.
+    Open(Box<Open>),
+    /// What was found on the disk.
+    Disk(Box<Found>),
 }
 
-#[derive(Clone)]
-struct Disk {
-    file: Option<(DocumentFile, Arc<File>)>,
-    /// There is none as long as the folder is missing.
-    parent: Option<FileIdentity>,
-}
-
-/// A closed file read during replacement search, with its original metadata.
-#[derive(Clone, Debug)]
-pub struct ScannedFile {
-    file: DocumentFile,
-    source: Arc<File>,
-    parent: Option<FileIdentity>,
-}
-
-impl ScannedFile {
-    /// Reads the UTF-8 text and captures the identities needed for publication.
-    pub fn read(path: &Path, limit: u64) -> Result<Self, FileError> {
-        let parent = DocumentFile::workspace_parent(path)?;
-        let (file, source) = DocumentFile::replacement_snapshot(path, limit)?;
-        Ok(Self {
-            file,
-            source,
-            parent,
-        })
-    }
-
-    /// Returns the text read by the search.
-    pub fn text(&self) -> Arc<str> {
-        self.file.text()
-    }
-}
-
-/// An open session, closed file, or vacant path checked before planning an edit.
+/// An open document, a closed file or a path without one, checked before a change
+/// of it is planned.
 pub struct Target {
     path: PathBuf,
     limit: u64,
-    baseline: Baseline,
+    source: Source,
     image: Option<FileImage>,
 }
 
 impl Target {
-    /// Captures the session or disk state. The caller supplies the absolute
-    /// path with a canonical parent. A closed file must be regular UTF-8. The
-    /// folder of a vacant path can be missing. Creating the file makes it.
-    pub fn capture(shell: &Shell, path: PathBuf, limit: u64) -> Result<Self, EditError> {
-        check_dependency_source(shell, &path)?;
-        let (baseline, image) = if let Some((document, session)) = session_at(shell, &path) {
-            let revision = session.revision();
-            let saved = session.baseline().load(Ordering::Acquire);
-            (
-                Baseline::Open(Open {
-                    document,
-                    session,
-                    revision,
-                    saved,
-                    resource: None,
-                    searched_disk: None,
-                }),
-                None,
-            )
-        } else {
-            let parent = (has_folder(&path))
-                .then(|| DocumentFile::workspace_parent(&path))
-                .transpose()
-                .map_err(|error| EditError::at(&path, error))?
-                .flatten();
-            match DocumentFile::workspace_snapshot(&path, limit) {
-                Ok((file, source)) => {
-                    let image = FileImage {
-                        text: file.text(),
-                        source: Some(source.clone()),
-                    };
-                    (
-                        Baseline::Disk(Disk {
-                            file: Some((file, source)),
-                            parent,
-                        }),
-                        Some(image),
-                    )
-                }
-                Err(FileError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-                    check_missing(&path).map_err(|error| EditError::at(&path, error))?;
-                    (Baseline::Disk(Disk { file: None, parent }), None)
-                }
-                Err(error) => return Err(EditError::at(&path, error)),
+    /// Takes the open document at the captured path, or else what was found there.
+    pub fn new(shell: &Shell, captured: Captured) -> Result<Self, EditError> {
+        let Captured { path, limit, found } = captured;
+        if let Some(mut target) = Self::of_open_document(shell, &path, limit)? {
+            if let Source::Open(open) = &mut target.source {
+                open.captured = Some(found);
             }
-        };
-        if let Baseline::Disk(Disk { file, .. }) = &baseline {
-            check_closed(shell, &path, file.as_ref().map(|(file, _)| file), None)?;
+            return Ok(target);
         }
+        check_dependency_source(shell, &path)?;
+        let (found, image) = found?;
+        check_closed(shell, &path, found.file.as_ref(), None)?;
         Ok(Self {
             path,
             limit,
-            baseline,
+            source: Source::Disk(Box::new(found)),
             image,
         })
     }
 
-    /// Checks ownership of a scanned closed file. The worker checks its disk state.
+    /// Takes the open document at `path`, if there is one. As nobody looks at its file,
+    /// it can only get another text.
+    pub fn of_open_document(
+        shell: &Shell,
+        path: &Path,
+        limit: u64,
+    ) -> Result<Option<Self>, EditError> {
+        check_dependency_source(shell, path)?;
+        Ok(session_at(shell, path).map(|(document, session)| Self {
+            path: path.to_owned(),
+            limit,
+            source: Source::Open(Box::new(Open::new(document, session))),
+            image: None,
+        }))
+    }
+
+    /// Takes a closed file as a search has read it.
     pub fn scanned_file(
         shell: &Shell,
         scanned: &ScannedFile,
         limit: u64,
     ) -> Result<Self, EditError> {
-        let path = scanned.file.path();
+        let file = scanned.file.baseline();
+        let path = file.path();
         check_dependency_source(shell, path)?;
-        check_closed(shell, path, Some(&scanned.file), None)?;
+        check_closed(shell, path, Some(file), None)?;
         Ok(Self {
             path: path.to_owned(),
             limit,
-            baseline: Baseline::Disk(Disk {
-                file: Some((scanned.file.clone(), scanned.source.clone())),
-                parent: scanned.parent,
-            }),
+            source: Source::Disk(Box::new(Found {
+                file: Some(file.clone()),
+                folder: Some(scanned.folder),
+            })),
             image: Some(FileImage {
                 text: scanned.text(),
-                source: Some(scanned.source.clone()),
+                properties: Some(scanned.properties.clone()),
             }),
         })
     }
 
-    /// Captures the session that supplied the search text. Refuses a closed,
-    /// edited, saving or read-only document. The worker checks the saved file.
-    /// The expected values are the document ID, revision and save baseline.
+    /// Takes the open document whose text was searched. Refuses one that was closed or
+    /// edited since, is being saved or is read-only. The expected values are
+    /// its number, its revision and that of its saved text.
     pub fn scanned_session(
         shell: &Shell,
         path: PathBuf,
@@ -228,88 +201,64 @@ impl Target {
         check_dependency_source(shell, &path)?;
         let (document, session) = session_at(shell, &path)
             .ok_or_else(|| EditError::at(&path, "the searched document closed"))?;
-        let (id, revision, saved) = expected;
-        if document != id
-            || session.revision() != revision
-            || session.baseline().load(Ordering::Acquire) != saved
-        {
+        let mut open = Open::new(document, session);
+        if (document, open.revision, open.saved) != expected {
             return Err(EditError::at(
                 &path,
                 "the document changed since the search",
             ));
         }
-        let file = session
-            .rename_baseline()
-            .map_err(|error| EditError::at(&path, error))?;
-        let open = Open {
-            document,
-            session,
-            revision,
-            saved,
-            resource: None,
-            searched_disk: Some(Arc::new(OpenDiskCheck {
-                document,
-                saved: file,
-                version,
-            })),
-        };
+        let saved = open.session.rename_baseline();
+        open.searched = Some(SearchedFile {
+            saved: saved.map_err(|error| EditError::at(&path, error))?,
+            version,
+        });
         open.check_writable(&path)?;
         Ok(Self {
             path,
             limit,
-            baseline: Baseline::Open(open),
+            source: Source::Open(Box::new(open)),
             image: None,
         })
     }
 
     /// The session and revision captured for an open document.
     pub fn open(&self) -> Option<(DocumentId, &DocumentSession, u64)> {
-        match &self.baseline {
-            Baseline::Open(open) => Some((open.document, &open.session, open.revision)),
-            Baseline::Disk(_) => None,
+        match &self.source {
+            Source::Open(open) => Some((open.document, &open.session, open.revision)),
+            Source::Disk(_) => None,
         }
     }
 
-    /// The closed file and the disk identity used for conflict detection.
-    pub fn closed(&self) -> Option<(&DocumentFile, &FileImage)> {
-        match &self.baseline {
-            Baseline::Disk(Disk {
-                file: Some((file, _)),
-                ..
-            }) => Some((file, self.image.as_ref().expect("closed file has an image"))),
-            _ => None,
+    /// The closed file at the path, with its text.
+    pub fn closed(&self) -> Option<(&Baseline, &FileImage)> {
+        match &self.source {
+            Source::Disk(found) => found.file.as_ref().zip(self.image.as_ref()),
+            Source::Open(_) => None,
         }
     }
 
-    /// Plans removing this path on disk. For a move, the destination must be a
-    /// separate creation in the same edit. An open session follows that path,
-    /// keeping its live text separate from its saved contents.
+    /// Plans removing the file at this path. For a move, the destination must be a
+    /// separate creation in the same edit. An open document follows that path, and
+    /// its unsaved text stays apart from the saved one.
     pub fn remove(
         mut self,
         destination: Option<PathBuf>,
         label: String,
     ) -> Result<Change, EditError> {
-        if let Baseline::Open(open) = &mut self.baseline {
-            let parent = DocumentFile::workspace_parent(&self.path)
-                .map_err(|error| EditError::at(&self.path, error))?;
-            let (file, source) = DocumentFile::workspace_snapshot(&self.path, self.limit)
-                .map_err(|error| EditError::at(&self.path, error))?;
-            if !open.session.matches_saved_file(&file) {
-                return Err(EditError::at(&self.path, "the saved file changed"));
+        if let Source::Open(open) = &mut self.source {
+            let at = |reason: &str| EditError::at(&self.path, reason);
+            let captured = open.captured.take();
+            let (found, original) = captured.ok_or_else(|| at("nobody looked at its file"))??;
+            let original = original.ok_or_else(|| at("the file is gone"))?;
+            let is_saved = |file: &Baseline| open.session.matches_saved_file(file);
+            if !found.file.as_ref().is_some_and(is_saved) {
+                return Err(at("the saved file changed"));
             }
-            open.resource = Some(OpenResource {
-                original: FileImage {
-                    text: file.text(),
-                    source: Some(source.clone()),
-                },
-                disk: Disk {
-                    file: Some((file, source)),
-                    parent,
-                },
-            });
+            open.file = Some(OpenFile { found, original });
         }
         let mut change = self.change(None, Vec::new(), Some(label))?;
-        change.0.destination = destination;
+        change.destination = destination;
         Ok(change)
     }
 
@@ -322,15 +271,11 @@ impl Target {
         blanks: Vec<Blank>,
         label: Option<String>,
     ) -> Result<Change, EditError> {
-        if after
-            .as_ref()
-            .is_some_and(|image| image.text.len() as u64 > self.limit)
-        {
+        let length = after.as_ref().map_or(0, |image| image.text.len());
+        if length as u64 > self.limit {
             return Err(EditError::at(&self.path, FileError::TooLarge(self.limit)));
         }
-        if matches!(&self.baseline, Baseline::Open(open) if open.resource.is_none())
-            && after.is_none()
-        {
+        if matches!(&self.source, Source::Open(open) if open.file.is_none()) && after.is_none() {
             return Err(EditError::at(
                 &self.path,
                 "use a resource removal to delete or move an open document",
@@ -340,101 +285,96 @@ impl Target {
             .open()
             .map(|(_, session, _)| FileImage::new(Arc::from(session.text().to_string())))
             .or(self.image);
-        Ok(Change(FileChange {
+        Ok(Change {
             path: self.path,
             limit: self.limit,
-            baseline: self.baseline,
+            source: self.source,
             before,
             after,
             blanks,
             label,
             destination: None,
             disk_after: None,
-        }))
+        })
     }
 }
 
-/// A planned replacement of one path, including its expected baseline.
-pub struct Change(FileChange<Baseline>);
-
-impl Change {
-    /// The saved file of an open resource removal, for callers with an independent baseline.
-    pub fn removed_file(&self) -> Option<&DocumentFile> {
-        let Baseline::Open(open) = &self.0.baseline else {
-            return None;
-        };
-        open.resource
-            .as_ref()?
-            .disk
-            .file
-            .as_ref()
-            .map(|(file, _)| file)
-    }
-}
-
-struct FileChange<B> {
+/// A planned change of one path, with what it expects there.
+pub struct Change {
     path: PathBuf,
     limit: u64,
-    baseline: B,
+    source: Source,
     before: Option<FileImage>,
     after: Option<FileImage>,
     blanks: Vec<Blank>,
     label: Option<String>,
     /// The path that the file has after the edit, if it moves.
     destination: Option<PathBuf>,
+    /// The text of the file after the edit, when an open document that moves here has
+    /// an unsaved one.
     disk_after: Option<FileImage>,
 }
 
-impl FileChange<Baseline> {
+impl Change {
+    /// The saved file of an open document that is removed or moved, for callers that
+    /// know themselves what it should be.
+    pub fn removed_file(&self) -> Option<&Baseline> {
+        self.open()?.file.as_ref()?.found.file.as_ref()
+    }
+
+    fn open(&self) -> Option<&Open> {
+        match &self.source {
+            Source::Open(open) => Some(open),
+            Source::Disk(_) => None,
+        }
+    }
+
     /// Where the file is before the edit, or before its undo.
     fn place(&self, forward: bool) -> &Path {
         let moved = self.destination.as_deref().filter(|_| !forward);
         moved.unwrap_or(&self.path)
     }
 
-    fn changed(&self) -> bool {
+    fn changes_text(&self) -> bool {
         self.before.as_ref().map(FileImage::text) != self.after.as_ref().map(FileImage::text)
     }
 
-    fn check_shell(
+    /// Checks that the window still is as the edit expects it. The document `own`
+    /// belongs to the edit.
+    fn check_window(
         &self,
         shell: &Shell,
         forward: bool,
         own: Option<DocumentId>,
     ) -> Result<(), EditError> {
         check_dependency_source(shell, &self.path)?;
-        match &self.baseline {
-            Baseline::Open(open) => {
-                let path = self.place(forward);
-                open.check_writable(path)?;
-                let detached = !forward && open.resource.is_some() && self.destination.is_none();
-                // A save leaves the text as it is. It only matters to an edit of
-                // the file itself, or one that was planned from the saved text.
-                let reads_file = open.resource.is_some() || open.searched_disk.is_some();
-                let unchanged = shell
-                    .document(open.document)
-                    .and_then(|document| document.provider.session())
-                    .is_some_and(|session| {
-                        !session.status().saving
-                            && session.path() == path
-                            && session.removed_by_edit() == detached
-                            && session == open.session
-                            && session.revision() == open.revision
-                            && (!reads_file
-                                || session.baseline().load(Ordering::Acquire) == open.saved)
-                    });
-                if unchanged {
-                    Ok(())
-                } else {
-                    Err(EditError::at(path, "the document changed"))
-                }
+        let open = match &self.source {
+            Source::Open(open) => open,
+            Source::Disk(found) => {
+                return check_closed(shell, &self.path, found.file.as_ref(), own);
             }
-            Baseline::Disk(disk) => check_closed(
-                shell,
-                &self.path,
-                disk.file.as_ref().map(|(file, _)| file),
-                own,
-            ),
+        };
+        let path = self.place(forward);
+        open.check_writable(path)?;
+        let is_detached = !forward && open.file.is_some() && self.destination.is_none();
+        // A save leaves the text as it is. It only matters to an edit of
+        // the file itself, or one that was planned from the saved text.
+        let reads_file = open.file.is_some() || open.searched.is_some();
+        let is_unchanged = shell
+            .document(open.document)
+            .and_then(|document| document.provider.session())
+            .is_some_and(|session| {
+                !session.status().saving
+                    && session.path() == path
+                    && session.removed_by_edit() == is_detached
+                    && session == open.session
+                    && session.revision() == open.revision
+                    && (!reads_file || session.baseline() == open.saved)
+            });
+        if is_unchanged {
+            Ok(())
+        } else {
+            Err(EditError::at(path, "the document changed"))
         }
     }
 
@@ -458,85 +398,27 @@ impl FileChange<Baseline> {
         Ok(Some(document.id))
     }
 
-    fn disk(&self) -> Option<&Disk> {
-        match &self.baseline {
-            Baseline::Disk(disk) => Some(disk),
-            Baseline::Open(open) => open.resource.as_ref().map(|resource| &resource.disk),
+    /// What the edit expects on the disk, if it changes that.
+    fn found(&self) -> Option<&Found> {
+        match &self.source {
+            Source::Disk(found) => Some(found),
+            Source::Open(open) => open.file.as_ref().map(|file| &file.found),
         }
     }
 
-    fn take_disk(&mut self, disk: Disk) {
-        match &mut self.baseline {
-            Baseline::Disk(current) => *current = disk,
-            Baseline::Open(open) => {
-                open.resource
-                    .as_mut()
-                    .expect("disk change has a resource")
-                    .disk = disk
-            }
+    fn found_mut(&mut self) -> Option<&mut Found> {
+        match &mut self.source {
+            Source::Disk(found) => Some(found),
+            Source::Open(open) => open.file.as_mut().map(|file| &mut file.found),
         }
     }
 
-    fn disk_change(&self) -> Option<FileChange<Disk>> {
-        let disk = self.disk()?;
-        let before = match &self.baseline {
-            Baseline::Open(open) => Some(open.resource.as_ref()?.original.clone()),
-            Baseline::Disk(_) => self.before.clone(),
-        };
-        Some(FileChange {
-            path: self.path.clone(),
-            limit: self.limit,
-            baseline: disk.clone(),
-            before,
-            after: self.disk_after.clone().or_else(|| self.after.clone()),
-            blanks: Vec::new(),
-            label: None,
-            destination: None,
-            disk_after: None,
-        })
-    }
-
-    fn replace_open(
-        &mut self,
-        forward: bool,
-        moved_text: Option<&FileImage>,
-        published: &PublishedFiles,
-        shell: &mut Shell,
-    ) {
-        let path = self.place(!forward).to_owned();
-        if let Baseline::Open(open) = &mut self.baseline {
-            let text = open_text(
-                self.before.as_ref(),
-                self.after.as_ref(),
-                forward,
-                moved_text,
-            );
-            let blanks = if forward {
-                self.blanks.clone()
-            } else {
-                Vec::new()
-            };
-            open.session
-                .replace_with_blanks(open.revision, Rope::from_str(text), blanks)
-                .expect("the checked session cannot change within this turn");
-            if open.resource.is_some() {
-                let file = published
-                    .files
-                    .iter()
-                    .find(|(target, _)| *target == path)
-                    .expect("open resource has a disk change")
-                    .1
-                    .clone();
-                open.session.workspace_resource(file);
-                shell.publish_document_resource(
-                    open.document,
-                    &path,
-                    !(forward && self.destination.is_none()),
-                    published.resource_sequence,
-                );
-                open.saved = open.session.baseline().load(Ordering::Acquire);
-            }
-            open.revision = open.session.revision();
+    /// What the file at the path has after the edit, or after its undo.
+    fn on_disk(&self, forward: bool) -> Option<&FileImage> {
+        match &self.source {
+            _ if forward => self.disk_after.as_ref().or(self.after.as_ref()),
+            Source::Open(open) => open.file.as_ref().map(|file| &file.original),
+            Source::Disk(_) => self.before.as_ref(),
         }
     }
 }
@@ -556,6 +438,18 @@ fn open_text<'a>(
 }
 
 impl Open {
+    fn new(document: DocumentId, session: DocumentSession) -> Self {
+        Self {
+            document,
+            revision: session.revision(),
+            saved: session.baseline(),
+            session,
+            captured: None,
+            file: None,
+            searched: None,
+        }
+    }
+
     fn check_writable(&self, path: &Path) -> Result<(), EditError> {
         if self.session.is_read_only() {
             return Err(EditError::at(path, "the document is read-only"));
@@ -563,191 +457,11 @@ impl Open {
         if self.session.edits_protected() {
             return Err(EditError::at(path, "a file update is in progress"));
         }
-        if self.searched_disk.is_some() {
-            self.session
-                .rename_baseline()
-                .map_err(|error| EditError::at(path, error))?;
+        if self.searched.is_some() {
+            let saved = self.session.rename_baseline();
+            saved.map_err(|error| EditError::at(path, error))?;
         }
         Ok(())
-    }
-}
-
-impl FileChange<Disk> {
-    fn check_disk(&self) -> Result<(), EditError> {
-        if self.baseline.file.is_some() || has_folder(&self.path) {
-            check_parent(&self.path, self.baseline.parent)?;
-        }
-        match &self.baseline.file {
-            Some((file, _)) => file.check_workspace_baseline(),
-            None => check_missing(&self.path),
-        }
-        .map_err(|error| EditError::at(&self.path, error))
-    }
-
-    fn original(&self, remaining: &mut usize) -> Result<Original, EditError> {
-        let text = self.baseline.file.as_ref().map(|(file, _)| file.text());
-        let cost = self.path.as_os_str().len() + text.as_ref().map_or(0, |text| text.len()) + 256;
-        *remaining = remaining.checked_sub(cost).ok_or_else(|| {
-            EditError::at(
-                &self.path,
-                "workspace edit exceeds the crash recovery limit",
-            )
-        })?;
-        #[cfg(unix)]
-        let mode = self
-            .baseline
-            .file
-            .as_ref()
-            .map(|(_, file)| {
-                use std::os::unix::fs::PermissionsExt as _;
-                file.metadata()
-                    .map(|metadata| metadata.permissions().mode())
-            })
-            .transpose()
-            .map_err(|error| EditError::at(&self.path, error))?;
-        #[cfg(not(unix))]
-        let mode = None;
-        Ok(Original {
-            path: self.path.clone(),
-            parent: self.baseline.parent,
-            text: text.map(|text| text.to_string()),
-            mode,
-        })
-    }
-
-    fn write(
-        &mut self,
-        forward: bool,
-        mut journal: Option<&mut Journal>,
-    ) -> Result<Option<tempfile::NamedTempFile>, EditError> {
-        let Disk {
-            file: current,
-            parent,
-        } = &mut self.baseline;
-        check_parent(&self.path, *parent)?;
-        let stage = journal
-            .as_mut()
-            .map(|journal| journal.stage_directory(&self.path, *parent))
-            .transpose()
-            .map_err(|error| EditError::at(&self.path, error))?;
-        let original = current
-            .as_ref()
-            .map(|(file, _)| match &stage {
-                Some(directory) => file.workspace_backup_in(directory),
-                None => file.workspace_backup(),
-            })
-            .transpose()
-            .map_err(|error| EditError::at(&self.path, error))?;
-        let to = if forward { &self.after } else { &self.before };
-        if let Some((journal, stage)) = journal.zip(stage) {
-            let temporary = to
-                .as_ref()
-                .map(|image| {
-                    if image.text.len() > recovery::MAX_RECOVERY_BYTES {
-                        return Err(FileError::TooLarge(recovery::MAX_RECOVERY_BYTES as u64));
-                    }
-                    let source = current
-                        .as_ref()
-                        .map(|(_, file)| file.as_ref())
-                        .or(image.source.as_deref());
-                    DocumentFile::workspace_stage_in(&stage, image.text(), source)
-                })
-                .transpose()
-                .map_err(|error| EditError::at(&self.path, error))?;
-            let slot = if to.is_none() && current.is_some() {
-                Some(
-                    tempfile::NamedTempFile::new_in(&stage)
-                        .map_err(|error| EditError::at(&self.path, error))?,
-                )
-            } else {
-                None
-            };
-            journal
-                .intent(
-                    original.as_ref(),
-                    temporary
-                        .as_ref()
-                        .zip(to.as_ref())
-                        .map(|(file, image)| (file, image.text())),
-                    slot.as_ref()
-                        .zip(current.as_ref())
-                        .map(|(path, (document, file))| (path, file.as_ref(), document.text())),
-                )
-                .map_err(|error| EditError::at(&self.path, error))?;
-            if let Some((temporary, image)) = temporary.zip(to.as_ref()) {
-                let (file, held) = DocumentFile::workspace_publish(
-                    &self.path,
-                    image.text.clone(),
-                    self.limit,
-                    current.as_ref().map(|(file, _)| file),
-                    temporary,
-                )
-                .map_err(|error| EditError::at(&self.path, error))?;
-                *current = Some((file, held));
-            } else if let Some((slot, (file, _))) = slot.zip(current.as_ref()) {
-                let slot = slot
-                    .into_temp_path()
-                    .keep()
-                    .map_err(|error| EditError::at(&self.path, error))?;
-                file.workspace_move_out(&slot)
-                    .map_err(|error| EditError::at(&self.path, error))?;
-                *current = None;
-            }
-            return Ok(original);
-        }
-        match (current.as_mut(), to) {
-            (Some((file, held)), Some(image)) => file
-                .workspace_save(image.text.clone())
-                .map(|published| *held = published),
-            (None, Some(image)) => DocumentFile::workspace_create(
-                &self.path,
-                image.text.clone(),
-                self.limit,
-                image.source.as_deref(),
-            )
-            .map(|created| *current = Some(created)),
-            (Some((file, _)), None) => file.workspace_remove().map(|()| *current = None),
-            (None, None) => Ok(()),
-        }
-        .map_err(|error| EditError::at(&self.path, error))?;
-        Ok(original)
-    }
-
-    fn sync_parent(&self) -> Result<(), EditError> {
-        crate::state::sync_directory(self.path.parent().expect("workspace path has a parent"))
-            .map_err(|error| EditError::at(&self.path, error))
-    }
-
-    fn restore(
-        &mut self,
-        forward: bool,
-        backup: Option<tempfile::NamedTempFile>,
-    ) -> Result<(), EditError> {
-        let Disk {
-            file: current,
-            parent,
-        } = &mut self.baseline;
-        check_parent(&self.path, *parent)?;
-        let result = if let Some(backup) = backup {
-            let image = if forward { &self.before } else { &self.after };
-            let text = image
-                .as_ref()
-                .expect("backed up file has original text")
-                .text
-                .clone();
-            DocumentFile::workspace_publish(
-                &self.path,
-                text,
-                self.limit,
-                current.as_ref().map(|(file, _)| file),
-                backup,
-            )
-            .map(|restored| *current = Some(restored))
-        } else {
-            let (file, _) = current.as_ref().expect("a new file was published");
-            file.workspace_remove().map(|()| *current = None)
-        };
-        result.map_err(|error| EditError::at(&self.path, error))
     }
 }
 
@@ -782,23 +496,26 @@ impl From<PreviewDecision> for ViewEvent {
     }
 }
 
-/// A checked, reversible edit. Disk writes complete before open buffers are
-/// changed. On a write failure, completed writes are restored in reverse order.
+/// A checked, reversible edit of several files and open documents.
+///
+/// Files are written before texts in the window change. When one cannot be written,
+/// those before it get their former contents again. The default changes nothing.
+#[derive(Default)]
 pub struct WorkspaceEdit {
-    changes: Vec<FileChange<Baseline>>,
+    changes: Vec<Change>,
     /// The folders that go away when this edit or its undo empties them.
     folders: BTreeSet<PathBuf>,
     /// The folders that move with everything in them, by their old and new paths.
     moved_folders: Vec<(PathBuf, PathBuf)>,
     preview: bool,
     applied: bool,
-    restoration_failure: Option<(PathBuf, String)>,
+    /// Why nobody can say any more what the files are.
+    broken: Option<EditError>,
 }
 
 impl WorkspaceEdit {
-    /// Builds a transaction with at most one change per path.
-    pub fn new(changes: Vec<Change>) -> Result<Self, EditError> {
-        let mut changes: Vec<_> = changes.into_iter().map(|change| change.0).collect();
+    /// Builds an edit with at most one change per path.
+    pub fn new(mut changes: Vec<Change>) -> Result<Self, EditError> {
         let mut paths = HashSet::new();
         for change in &changes {
             if !paths.insert(&change.path) {
@@ -808,11 +525,8 @@ impl WorkspaceEdit {
         let moves: Vec<_> = changes
             .iter()
             .filter_map(|change| {
-                let Baseline::Open(open) = &change.baseline else {
-                    return None;
-                };
-                let resource = open.resource.as_ref()?;
-                Some((change.destination.clone()?, resource.original.clone()))
+                let file = change.open()?.file.as_ref()?;
+                Some((change.destination.clone()?, file.original.clone()))
             })
             .collect();
         for (destination, saved) in moves {
@@ -831,15 +545,12 @@ impl WorkspaceEdit {
                 ));
             }
         }
-        let preview = changes.len() > 1 || changes.iter().any(|change| change.disk().is_some());
-        changes.retain(FileChange::changed);
+        let preview = changes.len() > 1 || changes.iter().any(|change| change.found().is_some());
+        changes.retain(Change::changes_text);
         Ok(Self {
             changes,
-            folders: BTreeSet::new(),
-            moved_folders: Vec::new(),
             preview,
-            applied: false,
-            restoration_failure: None,
+            ..Self::default()
         })
     }
 
@@ -880,7 +591,7 @@ impl WorkspaceEdit {
     }
 
     /// The files that move to a path where there is none before the edit, by that path.
-    fn moved(&self) -> HashMap<&Path, &FileChange<Baseline>> {
+    fn moved(&self) -> HashMap<&Path, &Change> {
         let vacant: HashSet<_> = (self.changes.iter())
             .filter(|change| change.before.is_none())
             .map(|change| &*change.path)
@@ -901,188 +612,191 @@ impl WorkspaceEdit {
         self.changes.is_empty()
     }
 
-    /// Checks and applies the entire edit. An already applied edit is unchanged.
+    /// Whether this edit writes, creates or removes files on disk.
+    pub fn has_disk_changes(&self) -> bool {
+        self.changes.iter().any(|change| change.found().is_some())
+    }
+
+    /// Whether carrying out the edit reads or changes files.
+    fn needs_files(&self) -> bool {
+        self.has_disk_changes() || self.searched_files().next().is_some()
+    }
+
+    /// Makes an edit that changes nothing but open documents, at once and in all of
+    /// them. Returns how many it changed, which is none when it was made before.
     pub fn apply(&mut self, shell: &mut Shell) -> Result<usize, EditError> {
-        self.transition(shell, true)
+        self.change_documents(shell, true)
     }
 
-    /// Checks and restores the entire edit. An unapplied edit is unchanged.
+    /// Takes back an edit of [`Self::apply`].
     pub fn undo(&mut self, shell: &mut Shell) -> Result<usize, EditError> {
-        self.transition(shell, false)
+        self.change_documents(shell, false)
     }
 
-    fn transition(&mut self, shell: &mut Shell, forward: bool) -> Result<usize, EditError> {
-        self.transition_with(shell, forward, |_| Ok(()))
-    }
-
-    fn transition_with(
-        &mut self,
-        shell: &mut Shell,
-        forward: bool,
-        before_write: impl FnMut(&Path) -> Result<(), EditError>,
-    ) -> Result<usize, EditError> {
-        self.check_execution()?;
+    fn change_documents(&mut self, shell: &mut Shell, forward: bool) -> Result<usize, EditError> {
         if self.applied == forward {
             return Ok(0);
         }
-        self.check_shell(shell, forward)?;
-        self.check_recovery_capacity(shell)?;
-        let resource_sequence = shell.next_resource_sequence();
-        let job = DiskJob {
-            changes: self.disk_changes(),
-            folders: self.folders.clone(),
-            open_checks: self.open_disk_checks(),
-            forward,
-            lease: Arc::new(()),
-            resource_sequence,
-            recovery: self.recovery(shell, forward, resource_sequence),
-            before_write: None,
-            before_check: None,
-        };
-        let completed = job.run(before_write, None, |published| {
-            self.commit_buffers(shell, forward, &published)
-        });
-        self.finish(completed, shell)
-    }
-
-    /// Whether this edit writes, creates or removes files on disk.
-    pub fn has_disk_changes(&self) -> bool {
-        self.changes.iter().any(|change| change.disk().is_some())
-    }
-
-    /// Checks session ownership and reserves disk files for one worker.
-    pub fn prepare(&self, shell: &mut Shell, forward: bool) -> Result<DiskJob, EditError> {
-        self.check_execution()?;
-        self.check_shell(shell, forward)?;
-        self.check_recovery_capacity(shell)?;
-        let changes = self.disk_changes();
-        let path = changes
-            .first()
-            .map_or(Path::new("workspace edit"), |change| change.path.as_path());
-        if self.applied == forward {
-            return Err(EditError::at(
-                path,
-                "the edit is already in the requested state",
-            ));
+        self.check_usable()?;
+        self.check_window(shell, forward)?;
+        if self.needs_files() {
+            return Err(self.refusal("it also changes files"));
         }
-        let targets = changes
-            .iter()
-            .map(|change| {
-                (
-                    change.path.clone(),
-                    change
-                        .baseline
-                        .file
-                        .as_ref()
-                        .and_then(|(file, _)| file.file_identity()),
-                )
-            })
-            .collect();
-        let lease = shell
-            .reserve_edit(targets)
-            .ok_or_else(|| EditError::at(path, "another workspace edit is running"))?;
-        let resource_sequence = shell.next_resource_sequence();
-        Ok(DiskJob {
-            changes,
-            folders: self.folders.clone(),
-            open_checks: self.open_disk_checks(),
-            forward,
-            lease,
-            resource_sequence,
-            recovery: self.recovery(shell, forward, resource_sequence),
-            before_write: shell.edit_write_hook.clone(),
-            before_check: shell.edit_check_hook.clone(),
-        })
+        let sequence = shell.next_resource_sequence();
+        self.replace_texts(shell, forward, sequence);
+        self.applied = forward;
+        Ok(self.len())
     }
 
-    /// Removes targets rejected by replacement preflight and rechecks session
-    /// ownership before the worker can write any remaining file.
-    pub fn accept_replacement_preflight(
-        &mut self,
-        shell: &Shell,
-        forward: bool,
-        mut skipped: Vec<EditError>,
-    ) -> Result<Vec<EditError>, EditError> {
+    /// Refuses all of the edit for a reason that is not about one of its files.
+    fn refusal(&self, reason: impl std::fmt::Display) -> EditError {
+        let first = self.changes.first();
+        EditError::at(
+            first.map_or(Path::new("the edit"), |change| &change.path),
+            reason,
+        )
+    }
+
+    fn check_usable(&self) -> Result<(), EditError> {
+        self.broken.clone().map_or(Ok(()), Err)
+    }
+
+    /// Checks that the edit can be made, or taken back, in the window as it is now.
+    fn check_window(&self, shell: &Shell, forward: bool) -> Result<(), EditError> {
         for change in &self.changes {
-            if skipped.iter().any(|error| error.path == change.path) {
-                continue;
-            }
-            let checked = match change.baseline {
-                Baseline::Open(_) => change.check_shell(shell, forward, None),
-                // Closed targets are already reserved by this worker.
-                Baseline::Disk(_) => check_dependency_source(shell, &change.path),
+            let own = if forward {
+                None
+            } else if let Some(moved) = self.moved_here(change) {
+                Some(moved)
+            } else {
+                change.created_document(shell)?
             };
-            if let Err(error) = checked {
-                if !forward {
-                    return Err(error);
-                }
-                skipped.push(error);
+            if let Some(open) = change.open()
+                && let Some(file) = &open.file
+            {
+                let found = file.found.file.as_ref();
+                check_closed(shell, &change.path, found, Some(open.document))?;
             }
+            change.check_window(shell, forward, own)?;
         }
-        self.changes
-            .retain(|change| !skipped.iter().any(|error| error.path == change.path));
-        Ok(skipped)
+        Ok(())
     }
 
-    /// Rechecks every open session, then commits all buffer and resource changes in one UI turn.
-    /// Undoing the creation of a file closes its tab in that turn too.
-    pub fn commit_buffers(
-        &mut self,
-        shell: &mut Shell,
-        forward: bool,
-        published: &PublishedFiles,
-    ) -> Result<(), EditError> {
-        let mut closing = Vec::new();
+    /// Checks the open documents again, whose files have changed by now.
+    fn check_documents(&self, shell: &Shell, forward: bool) -> Result<(), EditError> {
         for change in &self.changes {
             check_dependency_source(shell, &change.path)?;
-            if matches!(change.baseline, Baseline::Open(_)) {
-                change.check_shell(shell, forward, None)?;
+            if change.open().is_some() {
+                change.check_window(shell, forward, None)?;
             }
             if !forward && self.moved_here(change).is_none() {
-                closing.extend(change.created_document(shell)?);
+                change.created_document(shell)?;
             }
         }
-        let moved_text: Vec<_> = self
-            .changes
-            .iter()
-            .map(|change| self.moved_text(change).cloned())
-            .collect();
-        let commit = published
-            .commit
-            .as_ref()
-            .map_or(Ok(()), |commit| commit.save());
-        if commit.is_ok() || published.commit.as_ref().is_some_and(Commit::published) {
-            for (change, image) in self.changes.iter_mut().zip(moved_text) {
-                change.replace_open(forward, image.as_ref(), published, shell);
-            }
-            for document in closing {
-                let index = shell.document_index(document);
-                shell.remove_document(index.expect("the checked document is open"));
-            }
-            shell.files_replaced(self.replaced(forward));
-            let moves = self.moves(forward);
-            if !moves.is_empty() {
-                shell.files_moved(moves);
-            }
-            if !published.files.is_empty() {
-                shell
-                    .requests
-                    .push_back(crate::shell::ShellRequest::WorkspaceFilesEdited(
-                        published
-                            .files
-                            .iter()
-                            .map(|(path, _)| path.clone())
-                            .collect(),
-                    ));
-            }
-        }
-        commit
+        Ok(())
     }
 
-    fn moved_text(&self, change: &FileChange<Baseline>) -> Option<&FileImage> {
-        if !matches!(change.baseline, Baseline::Open(_)) {
-            return None;
+    /// Why files cannot be changed as far as the window knows, before they are reserved.
+    fn refused(&self, shell: &Shell) -> Vec<EditError> {
+        let checked = (self.changes.iter()).map(|change| change.check_window(shell, true, None));
+        checked.filter_map(Result::err).collect()
+    }
+
+    /// Why the texts of open documents cannot be changed any more. Nobody else can
+    /// open the closed files, which are reserved by now.
+    fn refused_documents(&self, shell: &Shell) -> Vec<EditError> {
+        let checked = self.changes.iter().map(|change| match change.source {
+            Source::Open(_) => change.check_window(shell, true, None),
+            Source::Disk(_) => check_dependency_source(shell, &change.path),
+        });
+        checked.filter_map(Result::err).collect()
+    }
+
+    /// Leaves the files of these errors as they are.
+    fn leave_out(&mut self, refused: &[EditError]) {
+        (self.changes).retain(|change| !refused.iter().any(|error| error.path == change.path));
+    }
+
+    /// Gives the open documents their new or their former texts and files. One that was
+    /// edited since the edit keeps its text.
+    fn replace_texts(&mut self, shell: &mut Shell, forward: bool, sequence: u64) {
+        let files: HashMap<_, _> = (self.changes.iter())
+            .filter_map(|change| Some((change.path.clone(), change.found()?.file.clone())))
+            .collect();
+        let moved_texts: Vec<_> = (self.changes.iter())
+            .map(|change| self.moved_text(change).cloned())
+            .collect();
+        for (change, moved) in self.changes.iter_mut().zip(moved_texts) {
+            let path = change.place(!forward).to_owned();
+            let is_removed = forward && change.destination.is_none();
+            let Source::Open(open) = &mut change.source else {
+                continue;
+            };
+            if open.session.revision() == open.revision {
+                let (before, after) = (change.before.as_ref(), change.after.as_ref());
+                let text = open_text(before, after, forward, moved.as_ref());
+                let blanks = change.blanks.clone();
+                let blanks = if forward { blanks } else { Vec::new() };
+                open.session
+                    .replace_with_blanks(open.revision, Rope::from_str(text), blanks)
+                    .expect("its revision was just compared");
+                open.revision = open.session.revision();
+            }
+            if open.file.is_some()
+                && let Some(file) = files.get(&path)
+                && file.is_none() == is_removed
+            {
+                let is_unchanged = open.session.revision() == open.revision;
+                open.session.workspace_resource(file.clone());
+                shell.publish_document_resource(open.document, &path, !is_removed, sequence);
+                open.saved = open.session.baseline();
+                if is_unchanged {
+                    open.revision = open.session.revision();
+                }
+            }
         }
+    }
+
+    /// Tells everything that is kept by path what the edit, or its undo, did to files.
+    fn tell(&self, shell: &mut Shell, forward: bool) {
+        shell.files_replaced(self.replaced(forward));
+        let moves = self.moves(forward);
+        if !moves.is_empty() {
+            shell.files_moved(moves);
+        }
+        let changed = (self.changes.iter()).filter(|change| change.found().is_some());
+        let changed: Vec<_> = changed.map(|change| change.path.clone()).collect();
+        if !changed.is_empty() {
+            (shell.requests).push_back(ShellRequest::WorkspaceFilesEdited(changed));
+        }
+    }
+
+    /// Closes the documents of files that the edit had created, unless they have
+    /// another text by now.
+    fn close_created(&self, shell: &mut Shell) {
+        for change in &self.changes {
+            if self.moved_here(change).is_none()
+                && let Ok(Some(document)) = change.created_document(shell)
+                && let Some(index) = shell.document_index(document)
+            {
+                shell.remove_document(index);
+            }
+        }
+    }
+
+    /// Takes over what the files are now.
+    fn take_found(&mut self, mut files: FoundFiles) {
+        for change in &mut self.changes {
+            if let Some(now) = files.remove(&change.path)
+                && let Some(found) = change.found_mut()
+            {
+                *found = now;
+            }
+        }
+    }
+
+    fn moved_text(&self, change: &Change) -> Option<&FileImage> {
+        change.open()?;
         let destination = change.destination.as_ref()?;
         self.changes
             .iter()
@@ -1094,24 +808,16 @@ impl WorkspaceEdit {
     /// The closed files whose texts this edit, or its undo, replaces or removes, and
     /// these texts. A text that another file gets, because its file moves, is not lost.
     fn replaced(&self, forward: bool) -> Vec<(PathBuf, Arc<str>)> {
-        let text = |change: &FileChange<Baseline>, is_new: bool| {
-            let image = if is_new == forward {
-                &change.after
-            } else {
-                &change.before
-            };
-            image.as_ref().map(|image| Arc::clone(&image.text))
-        };
-        let new: HashSet<_> = (self.changes.iter())
-            .filter_map(|change| text(change, true))
+        let files = || (self.changes.iter()).filter(|change| change.found().is_some());
+        let new: HashSet<_> = files()
+            .filter_map(|change| Some(change.on_disk(forward)?.text()))
             .collect();
-        let closed =
-            (self.changes.iter()).filter(|change| matches!(change.baseline, Baseline::Disk(_)));
-        let lost = closed.filter_map(|change| {
-            let text = text(change, false).filter(|text| !new.contains(text))?;
-            Some((change.place(forward).to_owned(), text))
-        });
-        lost.collect()
+        let closed = files().filter(|change| change.open().is_none());
+        closed
+            .filter_map(|change| Some((change, change.on_disk(!forward)?)))
+            .filter(|(_, former)| !new.contains(former.text()))
+            .map(|(change, former)| (change.path.clone(), Arc::clone(&former.text)))
+            .collect()
     }
 
     /// What this edit, or its undo, moves from where to where. A folder stands for
@@ -1132,67 +838,15 @@ impl WorkspaceEdit {
         }
     }
 
-    /// Takes back the worker's baselines and releases the reservation.
-    pub fn finish(
-        &mut self,
-        result: DiskCompletion,
-        shell: &mut Shell,
-    ) -> Result<usize, EditError> {
-        if let Some(journal) = result.journal {
-            if result.unresolved {
-                shell.unresolved_edits.push(journal);
-            } else {
-                shell
-                    .recovered_edits
-                    .push(Pending::new(journal, result.drafts));
-            }
-        }
-        let targets = self
-            .changes
-            .iter_mut()
-            .filter(|change| change.disk().is_some());
-        for (target, written) in targets.zip(result.changes) {
-            target.take_disk(written.baseline);
-        }
-        self.folders = result.folders;
-        self.restoration_failure = result.restoration_failure;
-        result.result?;
-        self.applied = result.forward;
-        Ok(self.len())
-    }
-
-    fn check_recovery_capacity(&self, shell: &Shell) -> Result<(), EditError> {
-        if !self.has_disk_changes() {
-            return Ok(());
-        }
-        let label = Path::new("workspace edit");
-        if let Some(error) = &shell.edit_recovery_error {
-            return Err(EditError::at(
-                label,
-                format!("crash recovery is unavailable: {error}"),
-            ));
-        }
-        if shell
-            .recovered_edits
-            .iter()
-            .filter(|edit| !edit.done())
-            .count()
-            + shell.unresolved_edits.len()
-            >= 8
-        {
-            return Err(EditError::at(label, "too many outstanding recovery writes"));
-        }
-        Ok(())
-    }
-
-    fn recovery(&self, shell: &Shell, forward: bool, resource_sequence: u64) -> Option<EditDrafts> {
-        let location = shell.edit_recovery.clone()?;
-        let mut before = Vec::new();
-        let mut after = Vec::new();
+    /// The unsaved texts before and after the edit, or its undo, for a journal.
+    fn drafts(&self, shell: &Shell, forward: bool, resource_sequence: u64) -> EditDrafts {
+        let mut drafts = EditDrafts::default();
+        let Some(session) = &shell.edit_recovery else {
+            return drafts;
+        };
+        drafts.session.clone_from(session);
         for change in &self.changes {
-            let Baseline::Open(open) = &change.baseline else {
-                continue;
-            };
+            let Some(open) = change.open() else { continue };
             let document = shell
                 .document(open.document)
                 .expect("checked document is open");
@@ -1213,547 +867,80 @@ impl WorkspaceEdit {
             };
             let prior = open.session.workspace_draft(open.session.text(), false);
             let clean = !open.session.removed_by_edit() && prior.text == prior.saved;
-            before.push(live(
+            let before = live(
                 document.resource.clone(),
                 paths(),
                 prior,
                 clean,
                 document.resource_sequence,
-            ));
+            );
+            drafts.before.push(before.stored());
             let exists = !forward || change.destination.is_some();
-            let target = open.resource.is_some().then(|| {
+            let is_moved = open.file.is_some();
+            let (resource, aliases) = if is_moved {
                 let path = change.place(!forward);
+                let is_same = exists && Some(path) == document.backing_file();
+                let aliases = if is_same { paths() } else { Vec::new() };
                 (
                     Shell::workspace_resource_key(document.id, path, exists),
-                    exists.then_some(path),
+                    aliases,
                 )
-            });
-            let (resource, aliases) = target.map_or_else(
-                || (document.resource.clone(), paths()),
-                |(key, path)| {
-                    let aliases = if path == document.backing_file() {
-                        paths()
-                    } else {
-                        Vec::new()
-                    };
-                    (key, aliases)
-                },
-            );
+            } else {
+                (document.resource.clone(), paths())
+            };
             let text = open_text(
                 change.before.as_ref(),
                 change.after.as_ref(),
                 forward,
                 self.moved_text(change),
             );
-            let projected = open
-                .session
-                .workspace_draft(Rope::from_str(text), open.resource.is_some());
-            let backed = match &open.resource {
-                Some(_) => exists,
-                None => !open.session.removed_by_edit(),
+            let projected = open.session.workspace_draft(Rope::from_str(text), is_moved);
+            let backed = if is_moved {
+                exists
+            } else {
+                !open.session.removed_by_edit()
             };
             let clean = backed && projected.text == projected.saved;
-            let sequence = if open.resource.is_some() {
+            let sequence = if is_moved {
                 resource_sequence
             } else {
                 document.resource_sequence
             };
-            after.push(live(resource, aliases, projected, clean, sequence));
+            let after = live(resource, aliases, projected, clean, sequence);
+            drafts.after.push(after.stored());
         }
-        Some(EditDrafts {
-            location,
-            before,
-            after,
-        })
+        drafts
     }
 
-    fn disk_changes(&self) -> Vec<FileChange<Disk>> {
-        self.changes
-            .iter()
-            .filter_map(FileChange::disk_change)
-            .collect()
-    }
-
-    fn open_disk_checks(&self) -> Vec<Arc<OpenDiskCheck>> {
-        self.changes
-            .iter()
-            .filter_map(|change| match &change.baseline {
-                Baseline::Open(open) => open.searched_disk.clone(),
-                Baseline::Disk(_) => None,
+    fn disk_changes(&self, forward: bool) -> Vec<DiskChange> {
+        let changes = self.changes.iter();
+        changes
+            .filter_map(|change| {
+                Some(DiskChange {
+                    path: change.path.clone(),
+                    limit: change.limit,
+                    from: change.found()?.clone(),
+                    to: change.on_disk(forward).cloned(),
+                })
             })
             .collect()
     }
 
-    fn check_shell(&self, shell: &Shell, forward: bool) -> Result<(), EditError> {
-        for change in &self.changes {
-            let own = if forward {
-                None
-            } else if let Some(moved) = self.moved_here(change) {
-                Some(moved)
-            } else {
-                change.created_document(shell)?
-            };
-            if let Baseline::Open(open) = &change.baseline
-                && let Some(resource) = &open.resource
-            {
-                check_closed(
-                    shell,
-                    &change.path,
-                    resource.disk.file.as_ref().map(|(file, _)| file),
-                    Some(open.document),
-                )?;
-            }
-            change.check_shell(shell, forward, own)?;
-        }
-        Ok(())
+    fn open_documents(&self) -> impl Iterator<Item = DocumentId> {
+        let documents = self.changes.iter().filter_map(|change| change.open());
+        documents.map(|open| open.document)
+    }
+
+    fn searched_files(&self) -> impl Iterator<Item = &SearchedFile> {
+        (self.changes.iter()).filter_map(|change| change.open()?.searched.as_ref())
     }
 
     /// The open document that this edit moves to the path of `change`.
-    fn moved_here(&self, change: &FileChange<Baseline>) -> Option<DocumentId> {
+    fn moved_here(&self, change: &Change) -> Option<DocumentId> {
         self.changes.iter().find_map(|source| {
-            let Baseline::Open(open) = &source.baseline else {
-                return None;
-            };
+            let open = source.open()?;
             (source.destination.as_ref()? == &change.path).then_some(open.document)
         })
-    }
-
-    fn check_execution(&self) -> Result<(), EditError> {
-        match &self.restoration_failure {
-            Some((path, reason)) => Err(EditError::at(path, reason)),
-            None => Ok(()),
-        }
-    }
-}
-
-pub(crate) type WriteHook = Arc<dyn Fn(&Path) -> std::io::Result<()> + Send + Sync>;
-
-impl Shell {
-    /// Installs a test gate before the worker validates workspace files.
-    pub fn before_workspace_check(
-        &mut self,
-        hook: impl Fn(&Path) -> std::io::Result<()> + Send + Sync + 'static,
-    ) {
-        self.edit_check_hook = Some(Arc::new(hook));
-    }
-
-    /// Installs a deterministic gate before each workspace disk write in tests.
-    pub fn before_workspace_write(
-        &mut self,
-        hook: impl Fn(&Path) -> std::io::Result<()> + Send + Sync + 'static,
-    ) {
-        self.edit_write_hook = Some(Arc::new(hook));
-    }
-}
-
-/// The disk half of a transaction, which owns the reservation until delivery.
-pub struct DiskJob {
-    changes: Vec<FileChange<Disk>>,
-    /// Those to remove once they are empty.
-    folders: BTreeSet<PathBuf>,
-    open_checks: Vec<Arc<OpenDiskCheck>>,
-    forward: bool,
-    lease: Arc<()>,
-    resource_sequence: u64,
-    recovery: Option<EditDrafts>,
-    before_write: Option<WriteHook>,
-    before_check: Option<WriteHook>,
-}
-
-type Preflight = Box<dyn FnOnce(Vec<EditError>) -> Result<Vec<EditError>, EditError>>;
-type PreflightDelivery = Box<
-    dyn FnOnce(Vec<EditError>, &mut CommandContext<'_>) -> Option<Result<Vec<EditError>, EditError>>
-        + Send,
->;
-
-/// The final published files handed to the UI after the worker checks them.
-pub struct PublishedFiles {
-    files: Vec<(PathBuf, Option<DocumentFile>)>,
-    resource_sequence: u64,
-    commit: Option<Commit>,
-}
-
-struct EditDrafts {
-    location: Location,
-    before: Vec<Live>,
-    after: Vec<Live>,
-}
-
-// Only the marker is written in the UI turn. The worker already flushed the
-// projected buffers, and no editor event can run between the check and replace.
-struct Commit {
-    path: PathBuf,
-    published: Arc<AtomicBool>,
-}
-
-impl Commit {
-    fn save(&self) -> Result<(), EditError> {
-        crate::StateStore::new(&self.path)
-            .save_observed(&true, || self.published.store(true, Ordering::Release))
-            .map_err(|error| EditError::at(&self.path, error))?;
-        Ok(())
-    }
-
-    fn published(&self) -> bool {
-        self.published.load(Ordering::Acquire)
-    }
-}
-
-/// Result of a disk job, including the baselines after commit or rollback.
-pub struct DiskCompletion {
-    changes: Vec<FileChange<Disk>>,
-    folders: BTreeSet<PathBuf>,
-    forward: bool,
-    _lease: Arc<()>,
-    result: Result<(), EditError>,
-    restoration_failure: Option<(PathBuf, String)>,
-    drafts: Vec<DocumentId>,
-    unresolved: bool,
-    journal: Option<Journal>,
-}
-
-impl DiskJob {
-    /// Runs disk I/O on a worker. The UI callback commits buffers or returns a
-    /// conflict. If the inbox closes before that decision, the worker rolls back.
-    pub fn spawn(
-        self,
-        inbox: Inbox,
-        ready: impl FnOnce(&mut CommandContext<'_>, &PublishedFiles) -> Option<Result<(), EditError>>
-        + Send
-        + 'static,
-        finished: impl FnOnce(DiskCompletion, &mut CommandContext<'_>) + Send + 'static,
-    ) -> std::io::Result<thread::JoinHandle<()>> {
-        self.spawn_inner(inbox, None, ready, finished)
-    }
-
-    /// Validates all replacement baselines on the worker, reporting refused
-    /// files to the UI before publication. Undo aborts on any refusal.
-    pub fn spawn_replacement(
-        self,
-        inbox: Inbox,
-        preflight: impl FnOnce(
-            Vec<EditError>,
-            &mut CommandContext<'_>,
-        ) -> Option<Result<Vec<EditError>, EditError>>
-        + Send
-        + 'static,
-        ready: impl FnOnce(&mut CommandContext<'_>, &PublishedFiles) -> Option<Result<(), EditError>>
-        + Send
-        + 'static,
-        finished: impl FnOnce(DiskCompletion, &mut CommandContext<'_>) + Send + 'static,
-    ) -> std::io::Result<thread::JoinHandle<()>> {
-        self.spawn_inner(inbox, Some(Box::new(preflight)), ready, finished)
-    }
-
-    fn spawn_inner(
-        self,
-        inbox: Inbox,
-        preflight: Option<PreflightDelivery>,
-        ready: impl FnOnce(&mut CommandContext<'_>, &PublishedFiles) -> Option<Result<(), EditError>>
-        + Send
-        + 'static,
-        finished: impl FnOnce(DiskCompletion, &mut CommandContext<'_>) + Send + 'static,
-    ) -> std::io::Result<thread::JoinHandle<()>> {
-        thread::Builder::new()
-            .name("workspace-edit".into())
-            .spawn(move || {
-                let before_write = self.before_write.clone();
-                let preflight: Option<Preflight> = preflight.map(|preflight| {
-                    let inbox = inbox.clone();
-                    Box::new(move |skipped| ask_workbench(&inbox, move |cx| preflight(skipped, cx)))
-                        as Preflight
-                });
-                let completed = self.run(
-                    |_path| {
-                        if let Some(hook) = &before_write {
-                            hook(_path).map_err(|error| EditError::at(_path, error))?;
-                        }
-                        Ok(())
-                    },
-                    preflight,
-                    |published| ask_workbench(&inbox, move |cx| ready(cx, &published)),
-                );
-                let _ = inbox.post_blocking(Box::new(move |cx| finished(completed, cx)));
-            })
-    }
-
-    fn check_baselines(&mut self, preflight: Option<Preflight>) -> Result<(), EditError> {
-        if let Some(hook) = &self.before_check
-            && let Some(path) = self
-                .changes
-                .first()
-                .map(|change| change.path.as_path())
-                .or_else(|| self.open_checks.first().map(|check| check.saved.path()))
-        {
-            hook(path).map_err(|error| EditError::at(path, error))?;
-        }
-        let mut skipped = Vec::new();
-        let mut check = |result| match result {
-            Err(error) if self.forward && preflight.is_some() => {
-                skipped.push(error);
-                Ok(())
-            }
-            result => result,
-        };
-        for change in &self.changes {
-            check(change.check_disk().and_then(|()| {
-                if preflight.is_some()
-                    && let Some((file, _)) = &change.baseline.file
-                {
-                    file.check_replacement_parent()
-                        .map_err(|error| EditError::at(&change.path, error))?;
-                }
-                Ok(())
-            }))?;
-        }
-        for open in &self.open_checks {
-            let path = open.saved.path();
-            check(
-                open.version
-                    .check(path)
-                    .and_then(|()| open.saved.check_workspace_baseline())
-                    .and_then(|()| open.version.check(path))
-                    .map_err(|error| EditError::at(path, error)),
-            )?;
-        }
-        if let Some(preflight) = preflight {
-            let skipped = preflight(skipped)?;
-            let refused = |path: &Path| skipped.iter().any(|error| error.path == path);
-            let skipped_documents: HashSet<_> = self
-                .open_checks
-                .iter()
-                .filter(|open| refused(open.saved.path()))
-                .map(|open| open.document)
-                .collect();
-            if let Some(drafts) = &mut self.recovery {
-                drafts
-                    .before
-                    .retain(|draft| !skipped_documents.contains(&draft.document));
-                drafts
-                    .after
-                    .retain(|draft| !skipped_documents.contains(&draft.document));
-            }
-            self.open_checks.retain(|open| !refused(open.saved.path()));
-            self.changes.retain(|change| !refused(&change.path));
-        }
-        Ok(())
-    }
-
-    /// Makes the missing folders of the files that are about to be created.
-    fn make_folders(&mut self) -> Result<(), EditError> {
-        let mut made = BTreeSet::new();
-        for change in &mut self.changes {
-            let to = if self.forward {
-                &change.after
-            } else {
-                &change.before
-            };
-            if to.is_none() || change.baseline.file.is_some() {
-                continue;
-            }
-            let folder = change.path.parent().expect("a resolved file has a parent");
-            let missing = folder.ancestors().take_while(|folder| !folder.exists());
-            let missing: Vec<_> = missing.map(Path::to_owned).collect();
-            self.folders.extend(missing.iter().cloned());
-            let failed = |error: std::io::Error| EditError::at(folder, error);
-            fs::create_dir_all(folder).map_err(failed)?;
-            for folder in &missing {
-                let above = folder.parent().expect("a missing folder has a parent");
-                crate::state::sync_directory(above).map_err(failed)?;
-            }
-            made.extend(missing);
-            if made.contains(folder) {
-                change.baseline.parent = DocumentFile::workspace_parent(&change.path)
-                    .map_err(|error| EditError::at(&change.path, error))?;
-            }
-        }
-        Ok(())
-    }
-
-    fn run(
-        mut self,
-        mut before_write: impl FnMut(&Path) -> Result<(), EditError>,
-        preflight: Option<Preflight>,
-        ready: impl FnOnce(PublishedFiles) -> Result<(), EditError>,
-    ) -> DiskCompletion {
-        let mut backups = Vec::with_capacity(self.changes.len());
-        let mut journal = None;
-        let mut draft_ids = Vec::new();
-        let committed = Arc::new(AtomicBool::new(false));
-        let result = (|| {
-            self.check_baselines(preflight)?;
-            self.make_folders()?;
-            if let Some(EditDrafts {
-                location,
-                before,
-                after,
-            }) = self.recovery.take()
-                && let Some(first) = self.changes.first()
-            {
-                let draft_bytes = before
-                    .iter()
-                    .chain(&after)
-                    .map(|draft| {
-                        recovery::live_cost(
-                            &draft.kind,
-                            &draft.resource,
-                            if draft.clean {
-                                0
-                            } else {
-                                draft.unsaved.text.len()
-                            },
-                        ) + recovery::aliases_cost(&draft.opened_paths)
-                    })
-                    .fold(0usize, usize::saturating_add);
-                let mut remaining = recovery::MAX_RECOVERY_BYTES
-                    .checked_sub(draft_bytes)
-                    .filter(|_| self.changes.len() <= MAX_PATHS)
-                    .ok_or_else(|| {
-                        EditError::at(
-                            &first.path,
-                            "workspace edit exceeds the crash recovery limit",
-                        )
-                    })?;
-                let originals = self
-                    .changes
-                    .iter()
-                    .map(|change| change.original(&mut remaining))
-                    .collect::<Result<_, _>>()?;
-                draft_ids.extend(after.iter().map(|draft| draft.document));
-                let created = Journal::create(
-                    &location,
-                    originals,
-                    before.iter().map(Live::stored).collect(),
-                    after.iter().map(Live::stored).collect(),
-                )
-                .map_err(|error| EditError::at(&first.path, error))?;
-                (journal.insert(created))
-                    .empties(&self.folders)
-                    .map_err(|error| EditError::at(&first.path, error))?;
-            }
-            for (index, change) in self.changes.iter_mut().enumerate() {
-                before_write(&change.path)?;
-                backups.push(change.write(self.forward, journal.as_mut())?);
-                if let Some(journal) = &journal {
-                    change.sync_parent()?;
-                    journal
-                        .sync_stage(index)
-                        .map_err(|error| EditError::at(&change.path, error))?;
-                }
-            }
-            for change in &self.changes {
-                change.check_disk()?;
-            }
-            for open in &self.open_checks {
-                let path = open.saved.path();
-                open.version
-                    .check(path)
-                    .map_err(|error| EditError::at(path, error))?;
-            }
-            let published = self
-                .changes
-                .iter()
-                .map(|change| {
-                    (
-                        change.path.clone(),
-                        change.baseline.file.as_ref().map(|(file, _)| file.clone()),
-                    )
-                })
-                .collect();
-            ready(PublishedFiles {
-                files: published,
-                resource_sequence: self.resource_sequence,
-                commit: journal.as_ref().map(|journal| Commit {
-                    path: journal.commit_path(),
-                    published: Arc::clone(&committed),
-                }),
-            })?;
-            if journal.is_some() && !committed.load(Ordering::Acquire) {
-                return Err(EditError::at(
-                    Path::new("workspace edit"),
-                    "the commit was not recorded",
-                ));
-            }
-            Ok(())
-        })();
-        let mut restoration_failure = None;
-        let result = result.map_err(|mut error| {
-            if committed.load(Ordering::Acquire) {
-                restoration_failure = Some((error.path.clone(), error.reason.clone()));
-                return error;
-            }
-            let written = backups.len();
-            for (index, (done, original)) in self.changes[..written]
-                .iter_mut()
-                .zip(backups.drain(..))
-                .enumerate()
-                .rev()
-            {
-                let restored = done.restore(self.forward, original).and_then(|()| {
-                    if let Some(journal) = journal.as_mut() {
-                        done.sync_parent()?;
-                        journal
-                            .sync_stage(index)
-                            .map_err(|error| EditError::at(&done.path, error))?;
-                        journal
-                            .restored(index)
-                            .map_err(|error| EditError::at(&done.path, error))?;
-                    }
-                    Ok(())
-                });
-                if let Err(restore) = restored {
-                    error
-                        .reason
-                        .push_str(&format!("\nCould not restore {restore}"));
-                    restoration_failure = Some((restore.path, restore.reason));
-                }
-            }
-            error
-        });
-        let unresolved = restoration_failure.is_some() && !committed.load(Ordering::Acquire);
-        if journal.is_none() {
-            // The copies of the files before the edit lie beside them.
-            drop(backups);
-            remove_empty(&self.folders);
-        }
-        DiskCompletion {
-            changes: self.changes,
-            folders: self.folders,
-            forward: self.forward,
-            _lease: self.lease,
-            result,
-            restoration_failure,
-            drafts: draft_ids,
-            unresolved,
-            journal,
-        }
-    }
-}
-
-fn ask_workbench<T: Send + 'static>(
-    inbox: &Inbox,
-    decide: impl FnOnce(&mut CommandContext<'_>) -> Option<Result<T, EditError>> + Send + 'static,
-) -> Result<T, EditError> {
-    let (decision, answer) = mpsc::sync_channel(1);
-    let _ = inbox.post_blocking(Box::new(move |cx| {
-        let _ = decision.send(decide(cx));
-    }));
-    answer.recv().ok().flatten().unwrap_or_else(|| {
-        Err(EditError::at(
-            Path::new("workspace edit"),
-            "the workbench closed during the edit",
-        ))
-    })
-}
-
-/// Checks that nothing is at `path`, or that not even its folder exists.
-fn check_missing(path: &Path) -> Result<(), FileError> {
-    let folders = path.ancestors().skip(1);
-    let path = (folders.take_while(|folder| !folder.exists()).last()).unwrap_or(path);
-    if DocumentFile::new_path(path)? == path {
-        Ok(())
-    } else {
-        Err(FileError::Conflict)
     }
 }
 
@@ -1774,10 +961,10 @@ fn check_dependency_source(shell: &Shell, path: &Path) -> Result<(), EditError> 
 fn check_closed(
     shell: &Shell,
     path: &Path,
-    file: Option<&DocumentFile>,
+    file: Option<&Baseline>,
     own: Option<DocumentId>,
 ) -> Result<(), EditError> {
-    let identity = file.and_then(DocumentFile::file_identity);
+    let identity: Option<FileIdentity> = file.map(Baseline::file_identity);
     if shell.file_reserved(path, identity)
         || shell.documents().iter().any(|doc| {
             Some(doc.id) != own
@@ -1795,223 +982,5 @@ fn check_closed(
         ))
     } else {
         Ok(())
-    }
-}
-
-fn has_folder(path: &Path) -> bool {
-    path.parent().is_some_and(Path::exists)
-}
-
-fn check_parent(path: &Path, expected: Option<FileIdentity>) -> Result<(), EditError> {
-    let current =
-        DocumentFile::workspace_parent(path).map_err(|error| EditError::at(path, error))?;
-    if current == expected {
-        Ok(())
-    } else {
-        Err(EditError::at(path, "the parent directory was replaced"))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::fs;
-
-    use super::*;
-
-    fn replace(shell: &Shell, path: &Path, text: &str) -> Change {
-        Target::capture(shell, path.to_owned(), 1024)
-            .unwrap()
-            .change(Some(FileImage::new(Arc::from(text))), Vec::new(), None)
-            .unwrap()
-    }
-
-    #[test]
-    fn a_prepared_language_edit_cannot_write_a_dependency_identified_after_preview() {
-        let directory = tempfile::tempdir().unwrap();
-        let root = directory.path().canonicalize().unwrap();
-        let checkout = root.join("checkout");
-        fs::create_dir(&checkout).unwrap();
-        let file = checkout.join("lib.rs");
-        fs::write(&file, "original").unwrap();
-        let mut shell = Shell::default();
-        let mut edit = WorkspaceEdit::new(vec![replace(&shell, &file, "from the server")]).unwrap();
-        shell.set_dependency_workspaces([(checkout, vec![root])].into());
-        for _ in 0..2 {
-            let error = edit.apply(&mut shell).unwrap_err();
-            assert!(error.to_string().contains("dependency source is read-only"));
-            assert_eq!(fs::read_to_string(&file).unwrap(), "original");
-        }
-    }
-
-    #[test]
-    fn a_reload_from_before_a_deletion_cannot_replace_the_unsaved_buffer() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().canonicalize().unwrap().join("source.rs");
-        fs::write(&path, "saved text").unwrap();
-        let (file, _) = DocumentFile::workspace_snapshot(&path, 1024).unwrap();
-        let session = DocumentSession::new(file.clone());
-        session.edit(Rope::from_str("unsaved text"));
-        let reload_revision = session.revision();
-
-        file.workspace_remove().unwrap();
-        session.workspace_resource(None);
-        assert!(session.reload(file, reload_revision).is_err());
-        assert_eq!(session.text(), "unsaved text");
-        assert!(session.status().dirty);
-        assert!(session.save().is_err());
-    }
-
-    #[test]
-    fn a_failed_write_rolls_back_apply_and_undo_and_both_can_retry() {
-        let directory = tempfile::tempdir().unwrap();
-        let directory = directory.path().canonicalize().unwrap();
-        let first = directory.join("a");
-        let second = directory.join("b");
-        fs::write(&first, "old").unwrap();
-        fs::write(&second, "old").unwrap();
-        let mut shell = Shell::default();
-        let mut edit = WorkspaceEdit::new(vec![
-            replace(&shell, &first, "new"),
-            replace(&shell, &second, "new"),
-        ])
-        .unwrap();
-
-        for (forward, from, to) in [(true, "old", "new"), (false, "new", "old")] {
-            let error = edit
-                .transition_with(&mut shell, forward, |path| {
-                    if path == second {
-                        assert_eq!(fs::read_to_string(&first).unwrap(), to);
-                        return Err(EditError::at(path, "injected write failure"));
-                    }
-                    Ok(())
-                })
-                .unwrap_err();
-            assert_eq!(error.path, second);
-            assert_eq!(fs::read_to_string(&first).unwrap(), from);
-            assert_eq!(fs::read_to_string(&second).unwrap(), from);
-            assert_eq!(edit.transition(&mut shell, forward).unwrap(), 2);
-            assert_eq!(fs::read_to_string(&first).unwrap(), to);
-            assert_eq!(fs::read_to_string(&second).unwrap(), to);
-        }
-    }
-
-    #[test]
-    fn a_folder_is_made_with_its_first_file_and_goes_with_its_last_one() {
-        let directory = tempfile::tempdir().unwrap();
-        let root = directory.path().canonicalize().unwrap();
-        let (old, new) = (root.join("parser"), root.join("syntax/reader"));
-        fs::create_dir_all(old.join("tokens")).unwrap();
-        let names = ["tree.rs", "tokens/word.rs"];
-        for name in names {
-            fs::write(old.join(name), name).unwrap();
-        }
-        let mut shell = Shell::default();
-        let target = |path| Target::capture(&shell, path, 1024).unwrap();
-        let moved = names.iter().flat_map(|name| {
-            let (from, to) = (target(old.join(name)), target(new.join(name)));
-            let text = from.closed().unwrap().1.clone();
-            let created = to.change(Some(text), Vec::new(), None).unwrap();
-            let removed = from.remove(Some(new.join(name)), String::new());
-            [removed.unwrap(), created]
-        });
-        let folders = ["", "tokens"].map(|name| (old.join(name), new.join(name)));
-        let mut edit =
-            (WorkspaceEdit::new(moved.collect()).unwrap()).moving(folders.clone().into());
-
-        let fail = |path: &Path| match path.ends_with("word.rs") {
-            true => Err(EditError::at(path, "injected write failure")),
-            false => Ok(()),
-        };
-        for (forward, from, to) in [(true, &old, &new), (false, &new, &old)] {
-            let is_at = |folder: &Path| names.map(|name| folder.join(name).is_file());
-            edit.transition_with(&mut shell, forward, fail).unwrap_err();
-            assert_eq!((is_at(from), to.exists()), ([true; 2], false));
-            shell.requests.clear();
-            edit.transition(&mut shell, forward).unwrap();
-            assert_eq!((is_at(to), from.exists()), ([true; 2], false));
-            let told = folders
-                .clone()
-                .map(|(old, new)| if forward { (old, new) } else { (new, old) });
-            assert!(matches!(
-                shell.requests.front(),
-                Some(crate::shell::ShellRequest::FilesMoved(moves)) if **moves == told
-            ));
-        }
-        assert!(!root.join("syntax").exists());
-    }
-
-    #[test]
-    fn a_closed_inbox_rolls_back_before_releasing_reserved_files() {
-        let directory = tempfile::tempdir().unwrap();
-        let file = directory.path().canonicalize().unwrap().join("disk.rs");
-        fs::write(&file, "before").unwrap();
-        let mut shell = Shell::default();
-        let edit = WorkspaceEdit::new(vec![replace(&shell, &file, "after")]).unwrap();
-        let job = edit.prepare(&mut shell, true).unwrap();
-        assert!(shell.file_reserved(&file, None));
-        let services = crate::services::Services::default();
-        services.reader().close();
-        job.spawn(
-            services.inbox().clone(),
-            |_, _| panic!("closed inbox cannot commit"),
-            |_, _| panic!("closed inbox cannot deliver"),
-        )
-        .unwrap()
-        .join()
-        .unwrap();
-        assert_eq!(fs::read_to_string(&file).unwrap(), "before");
-        assert!(!shell.file_reserved(&file, None));
-    }
-
-    #[test]
-    fn apply_and_undo_refuse_same_length_changes_and_replaced_files() {
-        let directory = tempfile::tempdir().unwrap();
-        let directory = directory.path().canonicalize().unwrap();
-        let existing = directory.join("a");
-        let created = directory.join("b");
-        fs::write(&existing, "one").unwrap();
-        let mut shell = Shell::default();
-        let mut edit = WorkspaceEdit::new(vec![
-            replace(&shell, &existing, "two"),
-            replace(&shell, &created, "new"),
-        ])
-        .unwrap();
-
-        fs::write(&existing, "old").unwrap();
-        assert_eq!(edit.apply(&mut shell).unwrap_err().path, existing);
-        assert!(!created.exists());
-        assert_eq!(fs::read_to_string(&existing).unwrap(), "old");
-        fs::write(&existing, "one").unwrap();
-        assert_eq!(edit.apply(&mut shell).unwrap(), 2);
-
-        fs::remove_file(&created).unwrap();
-        fs::write(&created, "new").unwrap();
-        assert_eq!(edit.undo(&mut shell).unwrap_err().path, created);
-        assert_eq!(fs::read_to_string(existing).unwrap(), "two");
-        assert_eq!(fs::read_to_string(created).unwrap(), "new");
-    }
-
-    #[test]
-    fn an_existing_destination_or_replaced_parent_cannot_receive_a_creation() {
-        let directory = tempfile::tempdir().unwrap();
-        let directory = directory.path().canonicalize().unwrap();
-        let parent = directory.join("parent");
-        fs::create_dir(&parent).unwrap();
-        let path = parent.join("file");
-        let mut shell = Shell::default();
-        let mut edit = WorkspaceEdit::new(vec![replace(&shell, &path, "planned")]).unwrap();
-        fs::write(&path, "external").unwrap();
-        assert_eq!(edit.apply(&mut shell).unwrap_err().path, path);
-        assert_eq!(fs::read_to_string(&path).unwrap(), "external");
-
-        #[cfg(unix)]
-        {
-            fs::rename(&parent, directory.join("old-parent")).unwrap();
-            fs::create_dir(&parent).unwrap();
-            let failure = edit.apply(&mut shell).unwrap_err();
-            assert_eq!(failure.path, path);
-            assert!(failure.reason.contains("parent directory was replaced"));
-            assert!(!path.exists());
-        }
     }
 }

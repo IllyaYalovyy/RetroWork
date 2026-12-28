@@ -18,13 +18,12 @@
 //! stay in effect, and each problem is reported with the file, the key and the
 //! reason. Start-up never fails because of a settings file.
 //!
-//! Files are read once all modules are active, so a setting has its default
-//! while modules activate. A watch on the folders that hold the files, or on
-//! their nearest existing ancestors while they are missing, reads them again
-//! after every change. A setting registered as needing a restart keeps the
-//! value it had at start-up, and a later value is reported as pending. Such a
-//! setting can be set only in the user file, because start-up comes before any
-//! project opens.
+//! The user file is read once all modules are active, so a setting has its default
+//! while modules activate. The project file is read when its project opens, and its
+//! values count as soon as they are there. Both are read again after every change.
+//! A setting registered as needing a restart keeps the value it had at start-up,
+//! and a later value is reported as pending. Such a setting can be set only in the
+//! user file, because start-up comes before any project opens.
 //!
 //! Settings files are configuration a person writes. Machine-local state, such
 //! as open documents or the configuration a project last used, stays in the
@@ -33,46 +32,32 @@
 //! [`ActivationContext::setting`]: crate::ActivationContext::setting
 
 use std::{
-    cell::{Cell, RefCell},
+    cell::RefCell,
     collections::BTreeMap,
     fmt,
-    fs::{self, OpenOptions},
-    io::{self, Read as _, Write as _},
     ops::Range,
-    os::unix::fs::OpenOptionsExt as _,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     rc::Rc,
-    sync::{
-        Arc, Mutex, PoisonError,
-        atomic::{AtomicBool, Ordering},
-    },
 };
 
-use notify::{
-    EventKind, RecommendedWatcher, RecursiveMode, Watcher as _,
-    event::{AccessKind, AccessMode},
-};
+use retrowork_host::files::Files;
 use serde::{Serialize, de::DeserializeOwned};
 
 use crate::{
-    document_file::DocumentFile,
+    CommandContext,
+    config_files::{ConfigFiles, Text, TextsAt},
+    host::Host,
     id::ModuleId,
     model::Tone,
-    services::{Completion, Inbox, ModuleResource, PostError},
+    services::ModuleResource,
     shell::Shell,
 };
 
 /// Where a project keeps its settings, relative to the project folder.
 pub const PROJECT_SETTINGS_FILE: &str = ".retrowork/settings.toml";
 
-/// The name that stands for every file of a folder among the watched ones.
-const ANY_FILE: &str = "*";
-
 /// The most values that a new file names for a setting that allows others, too.
 const MAX_EXAMPLES: usize = 5;
-
-/// Largest settings file that is read, in bytes. A larger file is rejected.
-pub const MAX_SETTINGS_BYTES: u64 = 1024 * 1024;
 
 /// Where the value in effect came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -392,9 +377,12 @@ impl Inner {
 /// offers it as a core service, so every module can use it.
 pub struct Settings {
     inner: RefCell<Inner>,
-    watch: RefCell<Option<Watch>>,
-    user_files: RefCell<Vec<PathBuf>>,
-    file_watch_revision: Cell<u64>,
+    /// The user's file, and those that modules have beside it.
+    user_files: Rc<ConfigFiles>,
+    /// The file of the project.
+    project_files: RefCell<Rc<ConfigFiles>>,
+    /// Reaches the files of projects, once the settings have started.
+    project_host: RefCell<Option<Host>>,
 }
 
 impl Settings {
@@ -410,9 +398,9 @@ impl Settings {
                 },
                 ..Inner::default()
             }),
-            watch: RefCell::new(None),
-            user_files: RefCell::new(Vec::new()),
-            file_watch_revision: Cell::new(0),
+            user_files: Rc::default(),
+            project_files: RefCell::default(),
+            project_host: RefCell::default(),
         }
     }
 
@@ -505,17 +493,15 @@ impl Settings {
         self.inner.borrow_mut().definitions.remove(key);
     }
 
-    /// Starts watching the files, then reads them once every module is active
-    /// and fixes the values of settings that need a restart from that read.
-    /// Changes are read again on the UI thread through `inbox`.
-    pub(crate) fn start(&self, shell: &mut Shell, inbox: Inbox) {
-        // Watching before reading means a change made around the first read
-        // is either part of it or notified afterwards.
-        *self.watch.borrow_mut() = Some(Watch::new(inbox));
-        self.rewatch(shell);
-        for source in [SettingSource::User, SettingSource::Project] {
-            self.load(source, shell, false);
+    /// Reads the user file from `files` once every module is active, and fixes the
+    /// values of settings that need a restart from that. The files are followed from
+    /// then on, those of the user by `own` and that of a project by `project`.
+    pub(crate) fn start(&self, files: &Files, own: &Host, project: Host, shell: &mut Shell) {
+        if let Some(file) = self.file(SettingSource::User) {
+            self.user_files.want(TextsAt::File(file));
         }
+        self.user_files.read(files);
+        self.load(SettingSource::User, shell, false);
         {
             let mut inner = self.inner.borrow_mut();
             let started = inner
@@ -526,12 +512,15 @@ impl Settings {
                 .collect();
             inner.started = Some(started);
         }
+        (self.user_files).start(own, |cx| reload(SettingSource::User, cx));
+        self.project_host.replace(Some(project));
+        self.follow_project();
     }
 
-    /// Uses the project settings file of `folder`, or none. When the folder
-    /// changed, watches the new file first and then reads it, so a change made
-    /// meanwhile is not missed.
-    pub fn set_project(&self, folder: Option<&Path>, shell: &mut Shell) {
+    /// Uses the project settings file of `folder`, or none. When the folder changed,
+    /// the values of the former one count no more, and those of the new one do once
+    /// they are read.
+    pub fn set_project(&self, folder: Option<&Path>) {
         let file = folder.map(|folder| folder.join(PROJECT_SETTINGS_FILE));
         {
             let mut inner = self.inner.borrow_mut();
@@ -544,42 +533,42 @@ impl Settings {
             };
             inner.revision += 1;
         }
-        self.rewatch(shell);
-        self.load(SettingSource::Project, shell, true);
+        self.follow_project();
     }
 
-    /// Reads both files again, as after a change notification. Watches move
-    /// first to the folders that exist now, so a change made meanwhile is
-    /// either read here or notified again.
-    pub fn reload(&self, shell: &mut Shell) {
-        self.rewatch(shell);
-        for source in [SettingSource::User, SettingSource::Project] {
-            self.load(source, shell, true);
+    fn follow_project(&self) {
+        let files = Rc::<ConfigFiles>::default();
+        let file = self.file(SettingSource::Project);
+        if let (Some(file), Some(host)) = (file, &*self.project_host.borrow()) {
+            files.want(TextsAt::File(file));
+            files.start(host, |cx| reload(SettingSource::Project, cx));
         }
-        self.file_watch_revision
-            .set(self.file_watch_revision.get() + 1);
+        self.project_files.replace(files);
     }
 
-    /// Watches a file beside the user settings file. Register its basename
-    /// during activation, before the settings watcher starts.
+    /// Follows a file beside the user settings file. Its text is among those of
+    /// [`Self::user_files`]. Ask for it during activation, as nothing is read before
+    /// all modules are active.
     pub fn watch_user_file(&self, name: &str) -> Option<PathBuf> {
         let file = self.file(SettingSource::User)?.with_file_name(name);
-        self.user_files.borrow_mut().push(file.clone());
+        self.user_files.want(TextsAt::File(file.clone()));
         Some(file)
     }
 
-    /// Watches the files of a folder beside the user settings file, like
-    /// [`Self::watch_user_file`]. The folder may be missing at first.
-    pub fn watch_user_folder(&self, name: &str) -> Option<PathBuf> {
+    /// Follows the files with this extension in a folder beside the user settings
+    /// file, like [`Self::watch_user_file`]. The folder may be missing.
+    pub fn watch_user_folder(&self, name: &str, extension: &str) -> Option<PathBuf> {
         let folder = self.file(SettingSource::User)?.with_file_name(name);
-        self.user_files.borrow_mut().push(folder.join(ANY_FILE));
+        self.user_files.want(TextsAt::Folder {
+            path: folder.clone(),
+            extension: extension.to_owned(),
+        });
         Some(folder)
     }
 
-    /// Changes after each watched-file notification is delivered. Callers
-    /// should compare the contents of their own file before applying changes.
-    pub fn file_watch_revision(&self) -> u64 {
-        self.file_watch_revision.get()
+    /// The user settings file and the files that modules have beside it.
+    pub fn user_files(&self) -> &ConfigFiles {
+        &self.user_files
     }
 
     /// The file of `source`, if there is one. The default has none.
@@ -631,30 +620,6 @@ impl Settings {
             .collect()
     }
 
-    /// Creates the file of `source` if it does not exist, with every
-    /// registered setting described in comments, and returns its path. An
-    /// existing file is left untouched.
-    pub fn create_file(&self, source: SettingSource, shell: &mut Shell) -> Result<PathBuf, String> {
-        let file = self.file(source).ok_or_else(|| match source {
-            SettingSource::Project => "no project is open".to_owned(),
-            _ => "no user settings file is configured".to_owned(),
-        })?;
-        let describe = |error: io::Error| format!("cannot create {}: {error}", file.display());
-        if let Some(folder) = file.parent() {
-            fs::create_dir_all(folder).map_err(describe)?;
-        }
-        match OpenOptions::new().write(true).create_new(true).open(&file) {
-            Ok(mut created) => created
-                .write_all(self.template(source).as_bytes())
-                .map_err(describe)?,
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(describe(error)),
-        }
-        // Watch the new folder at once rather than after its notification.
-        self.rewatch(shell);
-        Ok(file)
-    }
-
     /// Says why `value` cannot be the value of `key`, if it cannot.
     pub fn check(&self, key: &str, value: &toml::Value) -> Result<(), String> {
         let validate = (self.inner.borrow().definitions.get(key))
@@ -663,11 +628,10 @@ impl Settings {
         validate(value)
     }
 
-    /// Writes `value` for `key` into the user settings file, which then
-    /// applies as after any other edit of the file. The rest of the file,
-    /// comments included, stays as it is. Fails with the reason when the value
-    /// is refused, or when the file has a mistake that has to be corrected
-    /// first.
+    /// Sets `key` to `value` in the user settings file. This applies at once, and the
+    /// file is written after that. The rest of it, comments included, stays as it is.
+    /// Fails with the reason when the value is refused, or when the file has a mistake
+    /// that has to be corrected first.
     pub fn set_user<T: Serialize>(
         &self,
         key: &str,
@@ -676,30 +640,32 @@ impl Settings {
     ) -> Result<(), String> {
         let written = toml::Value::try_from(value).map_err(|error| error.to_string())?;
         self.check(key, &written)?;
-        self.rewrite_user(shell, |text| with_value(text, key, &written))
+        let key = key.to_owned();
+        self.rewrite_user(shell, move |text| with_value(text, &key, &written))
     }
 
     /// Takes the value of `key` out of the user settings file, so that the
     /// setting has its default again. The rest of the file stays as it is.
     pub fn reset_user(&self, key: &str, shell: &mut Shell) -> Result<(), String> {
-        self.rewrite_user(shell, |text| without_value(text, key))
+        let key = key.to_owned();
+        self.rewrite_user(shell, move |text| without_value(text, &key))
     }
 
-    /// Changes the text of the user settings file and applies it. Refuses to
-    /// write a file that could not be applied.
+    /// Changes the text of the user settings file, which a new one starts with, and
+    /// applies it. Refuses a text that could not be applied.
     fn rewrite_user(
         &self,
         shell: &mut Shell,
-        change: impl FnOnce(&str) -> Result<String, String>,
+        change: impl Fn(&str) -> Result<String, String> + 'static,
     ) -> Result<(), String> {
-        let path = self.create_file(SettingSource::User, shell)?;
-        let describe =
-            |reason: &dyn fmt::Display| format!("cannot change {}: {reason}", path.display());
-        let mut file =
-            DocumentFile::open(&path, MAX_SETTINGS_BYTES).map_err(|error| describe(&error))?;
-        let changed = change(&file.text()).map_err(|reason| describe(&reason))?;
+        let path = (self.file(SettingSource::User)).ok_or("no user settings file is configured")?;
+        let describe = |reason: String| format!("cannot change {}: {reason}", path.display());
+        let template = self.template(SettingSource::User);
+        let change = move |text: Option<&str>| change(text.unwrap_or(&template));
+        let text = (self.user_files.text(&path).transpose()).map_err(describe)?;
+        let changed = change(text.as_deref()).map_err(describe)?;
         let table = toml::from_str(&changed)
-            .map_err(|error: toml::de::Error| describe(&error.message()))?;
+            .map_err(|error: toml::de::Error| describe(error.message().to_owned()))?;
         let checked = (self.inner.borrow()).validate(&path, SettingSource::User, table);
         if let Err(problems) = checked {
             let first = problems.first().map(ToString::to_string);
@@ -708,16 +674,15 @@ impl Settings {
                 first.unwrap_or_default()
             ));
         }
-        file.save(changed.into())
-            .map_err(|error| describe(&error))?;
+        self.user_files.change(&path, change).map_err(describe)?;
         // The user knows of this change. Only one of the file itself is reported.
-        self.rewatch(shell);
         self.load(SettingSource::User, shell, false);
         Ok(())
     }
 
-    /// Comment text that starts a new settings file.
-    fn template(&self, source: SettingSource) -> String {
+    /// What a new settings file starts with: comments that describe every setting it
+    /// can have.
+    pub fn template(&self, source: SettingSource) -> String {
         let mut text = String::from(match source {
             SettingSource::Project => {
                 "# RetroWork project settings, shared with everyone who opens this project.\n\
@@ -769,13 +734,17 @@ impl Settings {
         self.inner.borrow().effective(key).map(|(value, _)| value)
     }
 
-    /// Reads the file of `source` and applies it if every value is valid.
+    /// Applies the text of the file of `source` if every value is valid.
     /// Reports problems that are new, and a change when `announce` is set.
     fn load(&self, source: SettingSource, shell: &mut Shell, announce: bool) {
         let Some(file) = self.file(source) else {
             return;
         };
-        let read = read_table(&file);
+        let text = match source {
+            SettingSource::Project => self.project_files.borrow().text(&file),
+            _ => self.user_files.text(&file),
+        };
+        let read = read_table(&file, text);
         let mut inner = self.inner.borrow_mut();
         let outcome = read.and_then(|table| match table {
             Some(table) => inner.validate(&file, source, table),
@@ -825,42 +794,12 @@ impl Settings {
             }
         }
     }
+}
 
-    fn watched_entries(&self) -> Vec<PathBuf> {
-        let mut entries = Vec::new();
-        for file in [SettingSource::User, SettingSource::Project]
-            .into_iter()
-            .filter_map(|source| self.file(source))
-            .chain(self.user_files.borrow().iter().cloned())
-        {
-            watch_entries(file, &mut entries);
-        }
-        entries.sort();
-        entries.dedup();
-        entries
-    }
-
-    /// Watches the folders that hold the files, or their nearest existing
-    /// ancestors.
-    fn rewatch(&self, shell: &mut Shell) {
-        let mut watch = self.watch.borrow_mut();
-        let Some(watch) = watch.as_mut() else {
-            return;
-        };
-        let files = self.watched_entries();
-        let mut errors = watch.follow(files.clone());
-        // A link could have changed before its directory was first watched.
-        // Any later replacement is covered by the watch we just placed.
-        let current = self.watched_entries();
-        if current != files {
-            errors = watch.follow(current);
-        }
-        for error in errors {
-            shell.output().append(
-                format!("Settings files are not watched for changes: {error}"),
-                Tone::Warning,
-            );
-        }
+/// Applies a settings file that has another text now.
+fn reload(source: SettingSource, cx: &mut CommandContext<'_>) {
+    if let Some(settings) = cx.services.get::<Settings>() {
+        settings.load(source, cx.shell, true);
     }
 }
 
@@ -926,7 +865,8 @@ fn without_value(text: &str, key: &str) -> Result<String, String> {
 
 impl ModuleResource for Settings {
     fn shutdown(&self) {
-        self.watch.borrow_mut().take();
+        self.user_files.stop();
+        self.project_files.borrow().stop();
     }
 }
 
@@ -946,8 +886,8 @@ fn check_key(key: &str) -> Result<(), String> {
     }
 }
 
-/// Reads and parses a settings file. A missing file is `None`.
-fn read_table(file: &Path) -> Result<Option<toml::Table>, Vec<SettingProblem>> {
+/// Parses the text of a settings file. A missing file is `None`.
+fn read_table(file: &Path, text: Option<Text>) -> Result<Option<toml::Table>, Vec<SettingProblem>> {
     let problem = |reason: String| {
         vec![SettingProblem {
             file: file.to_owned(),
@@ -955,7 +895,7 @@ fn read_table(file: &Path) -> Result<Option<toml::Table>, Vec<SettingProblem>> {
             reason,
         }]
     };
-    let Some(text) = read_config_text(file, MAX_SETTINGS_BYTES).map_err(problem)? else {
+    let Some(text) = text.transpose().map_err(problem)? else {
         return Ok(None);
     };
     text.parse::<toml::Table>().map(Some).map_err(|error| {
@@ -967,456 +907,4 @@ fn read_table(file: &Path) -> Result<Option<toml::Table>, Vec<SettingProblem>> {
             None => error.message().to_owned(),
         })
     })
-}
-
-/// Reads a UTF-8 configuration file up to `max_bytes`. Missing files return
-/// `None`. Opening a FIFO or other special file does not block the caller.
-pub fn read_config_text(file: &Path, max_bytes: u64) -> Result<Option<String>, String> {
-    // Opening without blocking keeps a FIFO with no writer from stopping
-    // the UI thread; only a regular file is then read.
-    let opened = OpenOptions::new()
-        .read(true)
-        .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
-        .open(file);
-    let opened = match opened {
-        Ok(opened) => opened,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(format!("cannot be read: {error}")),
-    };
-    match opened.metadata() {
-        Ok(metadata) if metadata.is_file() => {}
-        Ok(_) => return Err("cannot be read: it is not a regular file".into()),
-        Err(error) => return Err(format!("cannot be read: {error}")),
-    }
-    let mut text = String::new();
-    opened
-        .take(max_bytes.saturating_add(1))
-        .read_to_string(&mut text)
-        .map_err(|error| format!("cannot be read: {error}"))?;
-    if text.len() as u64 > max_bytes {
-        return Err(format!("is larger than {} KiB", max_bytes / 1024));
-    }
-    Ok(Some(text))
-}
-
-/// Records the link entries and the final file under their physical
-/// parents. If a path is missing, watch for its first missing entry so
-/// creating it can advance the watch. Bound traversal through link cycles.
-fn watch_entries(mut path: PathBuf, entries: &mut Vec<PathBuf>) {
-    'links: for _ in 0..=40 {
-        let mut resolved = PathBuf::new();
-        let mut components = path.components();
-        while let Some(component) = components.next() {
-            match component {
-                Component::ParentDir => {
-                    resolved.pop();
-                    continue;
-                }
-                Component::Normal(_) => resolved.push(component),
-                _ => {
-                    resolved.push(component);
-                    continue;
-                }
-            }
-            let Ok(metadata) = resolved.symlink_metadata() else {
-                break;
-            };
-            if metadata.is_symlink() {
-                entries.push(resolved.clone());
-                let Ok(target) = fs::read_link(&resolved) else {
-                    return;
-                };
-                resolved.pop();
-                path = resolved.join(target).join(components.as_path());
-                continue 'links;
-            }
-            if !metadata.is_dir() {
-                break;
-            }
-        }
-        entries.push(resolved);
-        return;
-    }
-}
-
-/// A watch of the folders holding the settings files, or of their nearest
-/// existing ancestors while they are missing. Only events that can change a
-/// settings file or one of its folders count; one pending read covers any
-/// number of them.
-struct Watch {
-    inbox: Inbox,
-    files: Arc<Mutex<Vec<PathBuf>>>,
-    folders: Vec<PathBuf>,
-    watcher: Option<RecommendedWatcher>,
-}
-
-impl Watch {
-    fn new(inbox: Inbox) -> Self {
-        Self {
-            inbox,
-            files: Arc::default(),
-            folders: Vec::new(),
-            watcher: None,
-        }
-    }
-
-    /// Watches the nearest watchable folder above each of `files`, then stops
-    /// watching folders no longer needed, including farther folders that a
-    /// nearer one replaced while placing, so coverage never lapses and
-    /// `folders` names exactly the watches in place. Every needed folder is
-    /// watched again, because one that was removed and created again lost its
-    /// earlier watch. Returns why files could not be watched.
-    fn follow(&mut self, files: Vec<PathBuf>) -> Vec<notify::Error> {
-        *self.files.lock().unwrap_or_else(PoisonError::into_inner) = files.clone();
-        let watcher = match &mut self.watcher {
-            Some(watcher) => watcher,
-            None => match self.start() {
-                Ok(watcher) => self.watcher.insert(watcher),
-                Err(error) => return vec![error],
-            },
-        };
-        let Placement {
-            folders,
-            superseded,
-            errors,
-        } = place(&files, |folder| {
-            // A folder can become a link after resolving the settings path.
-            // Let placement fall back to its parent until we resolve again.
-            if folder.canonicalize().as_deref().ok() != Some(folder) {
-                return Err(notify::Error::path_not_found().add_path(folder.to_owned()));
-            }
-            watcher.watch(folder, RecursiveMode::NonRecursive)
-        });
-        let mut unneeded: Vec<&PathBuf> = (self.folders.iter().chain(&superseded))
-            .filter(|folder| !folders.contains(folder))
-            .collect();
-        unneeded.sort();
-        unneeded.dedup();
-        for folder in unneeded {
-            let _ = watcher.unwatch(folder);
-        }
-        self.folders = folders;
-        errors
-    }
-
-    fn start(&self) -> notify::Result<RecommendedWatcher> {
-        let files = Arc::clone(&self.files);
-        let inbox = self.inbox.clone();
-        let pending = Arc::new(AtomicBool::new(false));
-        notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-            // An error may mean lost events, so it is treated as a change.
-            let relevant = event.map_or(true, |event| {
-                let files = files.lock().unwrap_or_else(PoisonError::into_inner);
-                event.need_rescan() || (can_change(&event.kind) && touches(&event, &files))
-            });
-            if !relevant || pending.swap(true, Ordering::AcqRel) {
-                return;
-            }
-            let clear = Arc::clone(&pending);
-            let read: Completion = Box::new(move |cx| {
-                // Cleared before reading, so an edit made during the read is
-                // notified again.
-                clear.store(false, Ordering::Release);
-                if let Some(settings) = cx.services.get::<Settings>() {
-                    settings.reload(cx.shell);
-                }
-            });
-            // The watcher's own thread must never wait: changing watches waits
-            // for it. A full inbox hands the read to a thread that waits for
-            // room. `pending` stays set until the read runs, so there is at
-            // most one such thread, and a closed inbox ends its wait.
-            let Err(rejected) = inbox.try_post(read) else {
-                return;
-            };
-            if rejected.reason != PostError::Full {
-                return;
-            }
-            let retry = inbox.clone();
-            let completion = rejected.completion;
-            let spawned = std::thread::Builder::new()
-                .name("settings-retry".into())
-                .spawn(move || {
-                    let _ = retry.post_blocking(completion);
-                });
-            if spawned.is_err() {
-                pending.store(false, Ordering::Release);
-            }
-        })
-    }
-}
-
-/// Where the watches of the settings files ended up.
-#[derive(Debug, Default)]
-struct Placement {
-    /// The folders that stay watched, sorted and without repeats.
-    folders: Vec<PathBuf>,
-    /// Folders watched on the way that a nearer folder replaced.
-    superseded: Vec<PathBuf>,
-    /// One error for each file none of whose folders could be watched.
-    errors: Vec<notify::Error>,
-}
-
-/// Watches, for each of `files`, the nearest folder above it that exists and
-/// that `watch` accepts; a folder that vanished or refuses a watch passes to
-/// its parent.
-fn place(files: &[PathBuf], mut watch: impl FnMut(&Path) -> notify::Result<()>) -> Placement {
-    let mut placement = Placement::default();
-    for file in files {
-        match watch_nearest(file, &mut watch, &mut placement.superseded) {
-            Ok(folder) => placement.folders.push(folder),
-            Err(error) => placement.errors.push(error),
-        }
-    }
-    placement.folders.sort();
-    placement.folders.dedup();
-    placement
-}
-
-/// Watches the nearest existing folder above `file` that `watch` accepts.
-/// A folder created below the watched one before its watch began would bring
-/// no event, and changes inside it none either, so after each watch this
-/// looks again and watches a nearer folder that has appeared, recording the
-/// farther one in `superseded`. Each recheck tries again every existing
-/// folder nearer than the watched one, including any whose watch failed, as
-/// it may have been recreated. A round goes on only when it watched a nearer
-/// folder, so there are at most as many rounds as folders above the file,
-/// and each folder is tried at most once per round.
-fn watch_nearest(
-    file: &Path,
-    watch: &mut impl FnMut(&Path) -> notify::Result<()>,
-    superseded: &mut Vec<PathBuf>,
-) -> notify::Result<PathBuf> {
-    let mut failure = notify::Error::path_not_found().add_path(file.to_owned());
-    let mut watched: Option<&Path> = None;
-    loop {
-        let candidates: Vec<&Path> = file
-            .ancestors()
-            .skip(1)
-            .take_while(|folder| Some(*folder) != watched)
-            .filter(|folder| folder.is_dir())
-            .collect();
-        let mut nearer = None;
-        for folder in candidates {
-            match watch(folder) {
-                Ok(()) => {
-                    nearer = Some(folder);
-                    break;
-                }
-                Err(error) => failure = error,
-            }
-        }
-        let Some(folder) = nearer else { break };
-        superseded.extend(watched.map(Path::to_path_buf));
-        watched = Some(folder);
-    }
-    watched.map(Path::to_path_buf).ok_or(failure)
-}
-
-/// Whether an event of `kind` can change a file's contents or presence.
-/// Opening and reading do not, so the reads that follow a change cause no
-/// further reads.
-fn can_change(kind: &EventKind) -> bool {
-    match kind {
-        EventKind::Access(AccessKind::Close(AccessMode::Write)) => true,
-        EventKind::Access(_) => false,
-        _ => true,
-    }
-}
-
-/// Whether `event` names a settings file or a folder above one.
-fn touches(event: &notify::Event, files: &[PathBuf]) -> bool {
-    let is_meant = |path: &PathBuf, file: &PathBuf| {
-        file.starts_with(path) || (file.ends_with(ANY_FILE) && file.parent() == path.parent())
-    };
-    (event.paths.iter()).any(|path| files.iter().any(|file| is_meant(path, file)))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_refused_or_vanished_folder_passes_to_its_parent() {
-        let root = tempfile::tempdir().unwrap();
-        let root = root.path();
-        fs::create_dir_all(root.join("refused")).unwrap();
-        fs::create_dir_all(root.join("vanished")).unwrap();
-        let files = [
-            root.join("refused/settings.toml"),
-            root.join("vanished/settings.toml"),
-        ];
-        let mut tried = Vec::new();
-        let Placement {
-            folders,
-            superseded,
-            errors,
-        } = place(&files, |folder| {
-            tried.push(folder.to_path_buf());
-            if folder.ends_with("refused") {
-                Err(notify::Error::generic("refused"))
-            } else if folder.ends_with("vanished") {
-                Err(notify::Error::path_not_found())
-            } else {
-                Ok(())
-            }
-        });
-        assert!(errors.is_empty(), "{errors:?}");
-        assert!(superseded.is_empty(), "{superseded:?}");
-        assert_eq!(folders, [root.to_path_buf()]);
-        // Each refusing folder is tried again once after its parent is
-        // watched; refusing again ends the placement of that file.
-        assert_eq!(
-            tried,
-            [
-                root.join("refused"),
-                root.to_path_buf(),
-                root.join("refused"),
-                root.join("vanished"),
-                root.to_path_buf(),
-                root.join("vanished"),
-            ]
-        );
-    }
-
-    #[test]
-    fn a_folder_recreated_after_its_watch_failed_is_watched_again() {
-        let root = tempfile::tempdir().unwrap();
-        let root = root.path();
-        let folder = root.join(".retrowork");
-        fs::create_dir(&folder).unwrap();
-        let files = [folder.join("settings.toml")];
-        let mut tried = Vec::new();
-        let Placement {
-            folders,
-            superseded,
-            errors,
-        } = place(&files, |asked| {
-            tried.push(asked.to_path_buf());
-            if asked == folder && tried.len() == 1 {
-                fs::remove_dir(&folder).unwrap();
-                return Err(notify::Error::path_not_found());
-            }
-            if asked == root {
-                fs::create_dir(&folder).unwrap();
-            }
-            Ok(())
-        });
-        assert!(errors.is_empty(), "{errors:?}");
-        assert_eq!(tried, [folder.clone(), root.to_path_buf(), folder.clone()]);
-        assert_eq!(folders, std::slice::from_ref(&folder));
-        assert_eq!(superseded, [root.to_path_buf()]);
-    }
-
-    #[test]
-    fn a_file_without_a_watchable_folder_does_not_stop_the_others() {
-        let root = tempfile::tempdir().unwrap();
-        let root = root.path();
-        fs::create_dir_all(root.join("one")).unwrap();
-        fs::create_dir_all(root.join("two")).unwrap();
-        let files = [
-            root.join("one/settings.toml"),
-            root.join("two/settings.toml"),
-        ];
-        let accepted = root.join("two");
-        let Placement {
-            folders, errors, ..
-        } = place(&files, |folder| {
-            if folder == accepted {
-                Ok(())
-            } else {
-                Err(notify::Error::generic("refused"))
-            }
-        });
-        assert_eq!(folders, std::slice::from_ref(&accepted));
-        assert_eq!(errors.len(), 1);
-        assert_eq!(errors[0].to_string(), "refused");
-    }
-
-    #[test]
-    fn a_folder_that_appears_while_its_parent_is_watched_is_watched_too() {
-        let root = tempfile::tempdir().unwrap();
-        let root = root.path();
-        let files = [root.join(".retrowork/settings.toml")];
-        let mut tried = Vec::new();
-        let Placement {
-            folders,
-            superseded,
-            errors,
-        } = place(&files, |folder| {
-            tried.push(folder.to_path_buf());
-            if folder == root {
-                fs::create_dir(root.join(".retrowork")).unwrap();
-            }
-            Ok(())
-        });
-        assert!(errors.is_empty(), "{errors:?}");
-        assert_eq!(tried, [root.to_path_buf(), root.join(".retrowork")]);
-        assert_eq!(folders, [root.join(".retrowork")]);
-        assert_eq!(superseded, [root.to_path_buf()]);
-    }
-
-    #[test]
-    fn a_save_in_a_folder_created_during_placement_is_notified() {
-        let root = tempfile::tempdir().unwrap();
-        let root = root.path().canonicalize().unwrap();
-        let file = root.join(".retrowork/settings.toml");
-        let (sender, receiver) = std::sync::mpsc::channel();
-        let mut watcher = notify::recommended_watcher(sender).unwrap();
-        let mut created = false;
-        let placement = place(std::slice::from_ref(&file), |folder| {
-            let watched = watcher.watch(folder, RecursiveMode::NonRecursive);
-            if !created {
-                created = true;
-                fs::create_dir(root.join(".retrowork")).unwrap();
-            }
-            watched
-        });
-        assert_eq!(placement.folders, [root.join(".retrowork")]);
-        expect_event_for(&file, &receiver);
-    }
-
-    #[test]
-    fn a_save_in_a_folder_recreated_during_placement_is_notified() {
-        let root = tempfile::tempdir().unwrap();
-        let root = root.path().canonicalize().unwrap();
-        let folder = root.join(".retrowork");
-        fs::create_dir(&folder).unwrap();
-        let file = folder.join("settings.toml");
-        let (sender, receiver) = std::sync::mpsc::channel();
-        let mut watcher = notify::recommended_watcher(sender).unwrap();
-        let mut failed = false;
-        let placement = place(std::slice::from_ref(&file), |asked| {
-            if asked == folder && !failed {
-                failed = true;
-                fs::remove_dir(&folder).unwrap();
-            } else if asked == root {
-                // Recreated before the parent's watch begins, so the parent
-                // sees no event for it.
-                fs::create_dir(&folder).unwrap();
-            }
-            watcher.watch(asked, RecursiveMode::NonRecursive)
-        });
-        assert!(failed);
-        assert_eq!(placement.folders, std::slice::from_ref(&folder));
-        expect_event_for(&file, &receiver);
-    }
-
-    /// Saves `file` and waits, at most ten seconds, for an event that names it.
-    fn expect_event_for(
-        file: &Path,
-        receiver: &std::sync::mpsc::Receiver<notify::Result<notify::Event>>,
-    ) {
-        fs::write(file, "[sample]\nlimit = 1\n").unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        loop {
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
-            let event = receiver
-                .recv_timeout(left)
-                .expect("an event for the saved file")
-                .unwrap();
-            if event.paths.iter().any(|path| path == file) {
-                break;
-            }
-        }
-    }
 }

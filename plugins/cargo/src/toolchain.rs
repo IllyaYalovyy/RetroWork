@@ -501,7 +501,7 @@ fn inspect_on_path(
 pub(super) fn library_source(command: &ProcessSpec) -> Option<PathBuf> {
     let sysroot = command.path_tools.get("rustc")?.parent()?.parent()?;
     let library = sysroot.join(RUST_SOURCE);
-    (library.is_dir()).then(|| retrowork_platform::document_file::identity(&library))
+    (library.is_dir()).then(|| crate::identity(&library))
 }
 
 /// The command that a person would type for `spec`: without what

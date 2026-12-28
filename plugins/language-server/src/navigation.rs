@@ -1089,7 +1089,7 @@ mod tests {
         assert_eq!(asked.files.looks(), [link]);
         let back = CommandId::literal(COMMAND_BACK);
         asked.platform.execute(&back, None).unwrap();
-        assert_eq!(asked.shown().0, "main.rs");
+        asked.until("the search is shown", |asked| asked.shown().0 == "main.rs");
         assert!(
             asked
                 .platform
@@ -1159,7 +1159,7 @@ mod tests {
         // However many results were looked at, one step leads back.
         let back = CommandId::literal(COMMAND_BACK);
         asked.platform.execute(&back, None).unwrap();
-        assert_eq!(asked.shown().0, "main.rs");
+        asked.until("the search is shown", |asked| asked.shown().0 == "main.rs");
     }
 
     #[test]

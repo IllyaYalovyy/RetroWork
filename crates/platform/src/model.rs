@@ -706,7 +706,7 @@ pub struct SourceModel {
 }
 
 /// Where the indentation of a source document comes from.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum IndentationOrigin {
     /// The editor settings.
     #[default]

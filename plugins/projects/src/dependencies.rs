@@ -3,7 +3,7 @@
 use super::{actions::*, *};
 use retrowork_platform::{
     Question,
-    document_file::{FileIdentity, identity},
+    document_file::{FileIdentity, file_identity, identity},
     document_session::DocumentSession,
 };
 use std::cell::OnceCell;
@@ -138,18 +138,23 @@ impl ProjectWorkspace {
                 "The selected package changed. Request the action again.",
             ));
         };
-        let mut paths = BTreeSet::from([identity(&package.manifest), identity(lockfile)]);
+        let here = retrowork_platform::here();
+        let files = here.files();
+        let mut paths = BTreeSet::from([
+            identity(files, &package.manifest),
+            identity(files, lockfile),
+        ]);
         if let Some(root) = current
             .provider
             .as_ref()
             .and_then(|provider| provider.workspace_manifest(&package.root))
         {
-            paths.insert(identity(&root));
+            paths.insert(identity(files, &root));
         }
         let writes = paths
             .into_iter()
             .map(|path| {
-                let file = FileIdentity::at(&path);
+                let file = file_identity(files, &path);
                 (path, file)
             })
             .collect();
@@ -201,7 +206,9 @@ impl ManifestFiles {
                             .get_or_init(|| {
                                 self.manifests
                                     .iter()
-                                    .filter_map(|path| FileIdentity::at(path))
+                                    .filter_map(|path| {
+                                        file_identity(retrowork_platform::here().files(), path)
+                                    })
                                     .collect::<Vec<_>>()
                             })
                             .contains(&file)

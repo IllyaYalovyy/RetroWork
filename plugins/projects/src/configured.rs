@@ -601,7 +601,7 @@ impl ProjectWorkspace {
     pub(crate) fn follow_project_settings(&self, cx: &mut CommandContext<'_>) {
         if let Some(settings) = cx.services.get::<Settings>() {
             let root = self.project().map(|project| project.root.clone());
-            settings.set_project(root.as_deref(), cx.shell);
+            settings.set_project(root.as_deref());
         }
     }
 }

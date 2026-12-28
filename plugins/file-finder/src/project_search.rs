@@ -6,7 +6,7 @@
 //! undone.
 
 use crate::{
-    replace::{Pending, Plan, SessionVersions},
+    replace::{Pending, SessionVersions, plan},
     scan::{FIELD_BYTES, FileHits, Job, Limit, ProjectScan, Scope, SearchOptions, Skipped, Update},
 };
 use retrowork_editor::found::{FoundFile, FoundList, FoundLists, SeenText};
@@ -17,7 +17,7 @@ use retrowork_platform::{
     ViewLocation, ViewProvider,
     core::MENU_START,
     counted,
-    workspace_edit::{DiskCompletion, EditError, WorkspaceEdit},
+    workspace_edit::{EditError, Finished, How, WorkspaceEdit},
 };
 use retrowork_projects::{OpenProject, ProjectWorkspace};
 use serde_json::Value;
@@ -28,10 +28,7 @@ use std::{
     rc::Rc,
     sync::{
         Arc, Mutex,
-        atomic::{
-            AtomicBool,
-            Ordering::{Acquire, Relaxed},
-        },
+        atomic::{AtomicBool, Ordering::Relaxed},
         mpsc,
     },
     time::Duration,
@@ -319,7 +316,7 @@ impl State {
             format!("{matches} in {}", counted(files, "file"))
         };
         if let Some(pending) = &self.pending {
-            return match pending.plan.forward {
+            return match pending.forward {
                 true => "Replacing…".to_owned(),
                 false => "Taking the replacement back…".to_owned(),
             };
@@ -627,16 +624,16 @@ impl Search {
 
     /// Replaces what was found in the lines that are checked.
     fn replace(&self, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
-        let plan = {
+        let (edit, pending) = {
             let state = self.0.state.borrow();
             if !self.can_replace(&state) {
                 return Ok(());
             }
             let unchecked = self.0.list.unchecked_lines();
-            Plan::new(&state.files, &unchecked, &state.versions, cx.shell)
+            plan(&state.files, &unchecked, &state.versions, cx.shell)
                 .map_err(|error| CommandError::failed(error.to_string()))?
         };
-        self.carry_out(plan, cx);
+        self.carry_out(edit, pending, cx);
         Ok(())
     }
 
@@ -648,99 +645,93 @@ impl Search {
             state.last.take()
         };
         if let Some(last) = last {
-            self.carry_out(Plan::undo(last), cx);
+            self.carry_out(last, Pending::default(), cx);
         }
         Ok(())
     }
 
-    fn carry_out(&self, plan: Plan, cx: &mut CommandContext<'_>) {
-        if plan.edit.is_empty() {
-            return self.completed(plan, Ok(0), cx.shell);
+    /// Makes the edit of a replacement, or takes it back, and tells how that went.
+    fn carry_out(&self, edit: WorkspaceEdit, pending: Pending, cx: &mut CommandContext<'_>) {
+        if edit.is_empty() {
+            return self.completed(edit, pending, Ok(0), cx.shell);
         }
-        let forward = plan.forward;
-        let started = plan.edit.prepare(cx.shell, forward).and_then(|job| {
-            job.spawn_replacement(
-                cx.services.inbox(),
-                move |skipped, cx| {
-                    let search = cx.services.get::<Search>()?;
-                    let mut state = search.0.state.borrow_mut();
-                    let plan = &mut state.pending.as_mut()?.plan;
-                    let result =
-                        (plan.edit).accept_replacement_preflight(cx.shell, forward, skipped);
-                    let skipped = result.iter().flatten().map(EditError::to_string);
-                    plan.skipped.extend(skipped);
-                    Some(result)
-                },
-                move |cx, published| {
-                    let search = cx.services.get::<Search>()?;
-                    let open = search.0.workspace.open_projects();
-                    let is_open = |root: &Path| open.iter().any(|project| project.root == root);
-                    let mut state = search.0.state.borrow_mut();
-                    let plan = &mut state.pending.as_mut()?.plan;
-                    let mut roots = plan.roots.iter().filter(|root| is_in_project(root));
-                    if let Some(closed) = roots.find(|root| !is_open(root)) {
-                        return Some(Err(EditError::at(closed, "the project was closed")));
-                    }
-                    Some(plan.edit.commit_buffers(cx.shell, forward, published))
-                },
-                |result, cx| {
-                    if let Some(search) = cx.services.get::<Search>() {
-                        search.finish(result, cx.shell);
-                    }
-                },
-            )
-            .map_err(|error| EditError::at(Path::new("the replacement"), error))
-        });
-        match started {
-            Ok(worker) => {
-                self.0.state.borrow_mut().pending = Some(Pending {
-                    plan,
-                    _worker: worker,
-                });
+        let how = How {
+            undo: !pending.forward,
+            leaves_out: pending.forward,
+            is_wanted: Some(Box::new(|cx| {
+                let search = cx.services.get::<Self>();
+                search.map_or(Ok(()), |search| search.check_projects())
+            })),
+        };
+        self.0.state.borrow_mut().pending = Some(pending);
+        edit.carry_out(how, cx, |finished, cx| {
+            if let Some(search) = cx.services.get::<Self>() {
+                search.finish(finished, cx.shell);
             }
-            Err(error) => self.completed(plan, Err(error), cx.shell),
-        }
+        });
     }
 
-    fn finish(&self, result: DiskCompletion, shell: &mut Shell) {
+    /// Fails when a project that the replacement is for was closed.
+    fn check_projects(&self) -> Result<(), EditError> {
+        let open = self.0.workspace.open_projects();
+        let is_open = |root: &Path| open.iter().any(|project| project.root == root);
+        let state = self.0.state.borrow();
+        let mut roots = state.pending.iter().flat_map(|pending| &pending.roots);
+        let closed = roots.find(|root| is_in_project(root) && !is_open(root));
+        closed.map_or(Ok(()), |root| {
+            Err(EditError::at(root, "the project was closed"))
+        })
+    }
+
+    fn finish(&self, finished: Finished, shell: &mut Shell) {
         let pending = self.0.state.borrow_mut().pending.take();
-        if let Some(Pending { mut plan, .. }) = pending {
-            let result = plan.edit.finish(result, shell);
-            self.completed(plan, result, shell);
+        if let Some(mut pending) = pending {
+            let skipped = finished.skipped.iter().map(ToString::to_string);
+            pending.skipped.extend(skipped);
+            self.completed(finished.edit, pending, finished.result, shell);
         }
     }
 
     /// Says what became of a replacement, or of the way back. The lines are
     /// searched again when those in the list are not what is in the files.
-    fn completed(&self, plan: Plan, result: Result<usize, EditError>, shell: &mut Shell) {
+    fn completed(
+        &self,
+        edit: WorkspaceEdit,
+        pending: Pending,
+        result: Result<usize, EditError>,
+        shell: &mut Shell,
+    ) {
         let mut state = self.0.state.borrow_mut();
-        for reason in &plan.skipped {
+        for reason in &pending.skipped {
             let message = format!("Not replaced: {reason}");
             shell.output().append(&message, Tone::Warning);
         }
         let message = match result {
-            Ok(count) if plan.forward && count > 0 => {
-                let files = plan.edit.preview().into_iter();
+            Ok(count) if pending.forward && count > 0 => {
+                let files = edit.preview().into_iter();
                 let files: HashSet<_> = files.map(|file| file.path).collect();
-                let matches = files.iter().filter_map(|file| plan.matches.get(file)).sum();
+                let matches = files
+                    .iter()
+                    .filter_map(|file| pending.matches.get(file))
+                    .sum();
                 let mut message = format!(
                     "Replaced {} in {}",
                     counted(matches, "match"),
                     counted(files.len(), "file")
                 );
-                if !plan.skipped.is_empty() {
-                    let left_out = counted(plan.skipped.len(), "file");
+                if !pending.skipped.is_empty() {
+                    let left_out = counted(pending.skipped.len(), "file");
                     message.push_str(&format!(", {left_out} left out"));
                 }
                 self.0.list.replace(|path| files.contains(path), shell);
                 state.files.clear();
                 state.outcome = Outcome::Replaced(message.clone());
-                state.last = Some(plan.edit);
+                state.last = Some(edit);
                 message
             }
-            Ok(_) if plan.forward => {
+            Ok(_) if pending.forward => {
                 state.searched = None;
-                match &plan.skipped[..] {
+                match &pending.skipped[..] {
                     [] => "Nothing was replaced".to_owned(),
                     [reason] => format!("Nothing was replaced: {reason}"),
                     [reason, more @ ..] => {
@@ -755,11 +746,11 @@ impl Search {
                 format!("Took the replacement back in {files}")
             }
             Err(error) => {
-                let what = if plan.forward {
+                let what = if pending.forward {
                     state.searched = None;
                     "Nothing was replaced"
                 } else {
-                    state.last = Some(plan.edit);
+                    state.last = Some(edit);
                     "Cannot take the replacement back"
                 };
                 return shell.report_failure(format!("{what}: {error}"));
@@ -822,8 +813,7 @@ fn versions(shell: &Shell) -> SessionVersions {
     (shell.documents().iter())
         .filter_map(|document| {
             let session = document.provider.session()?;
-            let saved = session.baseline().load(Acquire);
-            let version = (document.id, session.revision(), saved);
+            let version = (document.id, session.revision(), session.baseline());
             Some((session.backing_path()?, version))
         })
         .collect()

@@ -160,8 +160,9 @@ fn work(shared: &Shared) {
 }
 
 fn look_on_disk(path: &Path) -> Looked {
-    let identity = document_file::identity(path);
-    let file = DocumentFile::open(&identity, MAX_SOURCE_BYTES).ok();
+    let here = retrowork_platform::here();
+    let identity = document_file::identity(here.files(), path);
+    let file = DocumentFile::open(here.files(), &identity, MAX_SOURCE_BYTES).ok();
     let text = file.map(|file| file.text());
     Looked { identity, text }
 }

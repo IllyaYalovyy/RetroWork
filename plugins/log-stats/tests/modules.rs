@@ -1,7 +1,7 @@
 //! The Log Explorer and Log Statistics modules through the platform's public
 //! API: what a front end would see and send, without any UI toolkit.
 
-use std::{fs, path::Path};
+use std::{fs, path::Path, time::Duration};
 
 use retrowork_log_stats::{COMMAND_SUMMARIZE, LogStatsModule, VIEW_STATISTICS};
 use retrowork_logs::{
@@ -15,6 +15,9 @@ use retrowork_platform::{
 };
 use semver::Version;
 use serde_json::{Value, json};
+
+/// How long a log may take to be read.
+const LIMIT: Duration = Duration::from_secs(10);
 
 const LOG: &str = "\
 t1 INFO web.http: GET / 200
@@ -95,6 +98,12 @@ fn select_source(platform: &mut Platform, id: &str) {
             ViewEvent::TreeSelect(format!("source:{id}")),
         )
         .unwrap();
+    platform.settle(LIMIT);
+}
+
+fn reload(platform: &mut Platform) {
+    platform.execute(&command(COMMAND_RELOAD), None).unwrap();
+    platform.settle(LIMIT);
 }
 
 fn table(platform: &Platform) -> TableModel {
@@ -166,7 +175,6 @@ fn selecting_a_source_opens_it_once_and_shows_every_line() {
     select_source(&mut platform, "web");
     select_source(&mut platform, "web");
     assert_eq!(platform.shell().documents().len(), 1);
-    assert_eq!(platform.shell().status(), "Opened web.log (5 records)");
     let table = table(&platform);
     assert_eq!(table.summary, "5 records");
     assert_eq!(table.rows.len(), 5);
@@ -207,10 +215,6 @@ fn invalid_source_contributions_reject_the_contributor_and_add_nothing() {
     let directory = tempfile::tempdir().unwrap();
     fs::write(directory.path().join("web.log"), LOG).unwrap();
     let cases: Vec<(Vec<Value>, &str)> = vec![
-        (
-            vec![json!({ "id": "x", "title": "x", "group": "g", "path": "nope.log" })],
-            "does not exist",
-        ),
         (
             vec![json!({ "id": "Bad Id", "title": "x", "group": "g", "path": "web.log" })],
             "may only use",
@@ -414,7 +418,7 @@ fn reload_shows_what_is_on_disk_now_and_a_vanished_file_is_reported() {
     let path = directory.path().join("web.log");
     fs::write(&path, format!("{LOG}t6 ERROR web.db: deadlock\n")).unwrap();
     assert_eq!(messages(&platform).len(), 2, "nothing changes until reload");
-    platform.execute(&command(COMMAND_RELOAD), None).unwrap();
+    reload(&mut platform);
     assert_eq!(
         messages(&platform),
         ["timeout", "GET /report 500", "deadlock"]
@@ -432,23 +436,19 @@ fn reload_shows_what_is_on_disk_now_and_a_vanished_file_is_reported() {
     // Bytes that are not UTF-8 do not make the log unreadable.
     fs::write(&path, b"t1 INFO a.b: caf\xe9\n").unwrap();
     set_filter(&mut platform, "").unwrap();
-    platform.execute(&command(COMMAND_RELOAD), None).unwrap();
+    reload(&mut platform);
     assert_eq!(messages(&platform), ["caf\u{fffd}"]);
 
     fs::remove_file(&path).unwrap();
-    let error = platform
-        .execute(&command(COMMAND_RELOAD), None)
-        .unwrap_err();
-    assert!(
-        error.to_string().starts_with("cannot read web.log ("),
-        "{error}"
-    );
+    reload(&mut platform);
+    let status = platform.shell().status();
+    assert!(status.starts_with("cannot read web.log ("), "{status}");
+    assert_eq!(output(&platform).last().unwrap(), status);
     assert_eq!(
         messages(&platform).len(),
         1,
         "the loaded records stay on screen"
     );
-    assert!(platform.shell().status().contains("cannot read web.log"));
 }
 
 #[test]

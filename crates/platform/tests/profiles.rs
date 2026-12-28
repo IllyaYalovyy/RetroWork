@@ -5,8 +5,8 @@ use std::{cell::Cell, path::Path, rc::Rc, time::Duration};
 
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandDefinition, CommandId, FocusTarget, Module,
-    ModuleManifest, Platform, ProfileSpec, Shell, StateStore, TextModel, ViewContent, ViewId,
-    ViewLocation, ViewProvider,
+    ModuleManifest, Platform, ProfileSpec, Shell, TextModel, ViewContent, ViewId, ViewLocation,
+    ViewProvider,
     buttons::{
         ButtonPlace, COMMAND_ADD_BUTTON, COMMAND_BUTTONS, COMMAND_DELETE_GROUP, COMMAND_NEW_GROUP,
         COMMAND_REMOVE_BUTTON, COMMAND_RENAME_GROUP,
@@ -70,7 +70,7 @@ impl Module for Work {
 fn start(folder: &Path, going_on: &Rc<Cell<bool>>) -> Platform {
     Platform::builder()
         .module(Work(Rc::clone(going_on)))
-        .state_store(StateStore::new(folder.join("state.json")))
+        .state_file(folder.join("state.json"))
         .user_settings(folder.join("settings.toml"))
         .build()
 }
@@ -109,9 +109,10 @@ fn seen(platform: &Platform) -> String {
     )
 }
 
+/// Closes the window, which waits until its state and settings are written.
 fn stop(platform: Platform) {
-    let persistence = platform.persistence().unwrap();
-    persistence.flush(Duration::from_secs(5)).unwrap();
+    let shutdown = platform.begin_shutdown().unwrap();
+    shutdown.shutdown(Duration::from_secs(5)).unwrap();
 }
 
 #[test]

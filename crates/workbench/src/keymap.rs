@@ -3,25 +3,19 @@
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
-    fs, io,
     path::{Path, PathBuf},
     rc::Rc,
 };
 
 use gpui::{App, KeyBinding, KeyBindingContextPredicate, Window};
-use retrowork_platform::{
-    CommandId, Contributions, KeyChord, PaletteCommand, Platform, Tone,
-    document_file::{DocumentFile, FileError},
-    settings::read_config_text,
-};
+use retrowork_platform::{CommandId, Contributions, KeyChord, PaletteCommand, Platform, Tone};
 use serde_json::Value;
 
 use crate::{KEY_CONTEXT, RunCommand};
 
 pub(crate) const FILE_NAME: &str = "keymap.toml";
-const MAX_BYTES: u64 = 64 * 1024;
 /// What a new keymap file starts with.
-const TEMPLATE: &str = "# RetroWork user keymap. Use one assignment per line.\n\
+pub(crate) const TEMPLATE: &str = "# RetroWork user keymap. Use one assignment per line.\n\
     # workbench.\"workbench.show-shortcuts\" = \"ctrl-alt-shift-k\"\n\
     # editor.\"workbench.show-shortcuts\" = false\n";
 
@@ -452,15 +446,14 @@ impl Keymap {
     /// Rebuilds the contributed portion of GPUI's map in one UI-thread turn.
     /// A failed read retains the last resolved map and is retried on notice.
     pub(crate) fn reload(&self, platform: &Platform, cx: &mut App) {
-        let revision = platform.settings().file_watch_revision();
+        let settings = platform.settings();
+        let files = settings.user_files();
+        let revision = files.revision();
         if self.revision.replace(Some(revision)) == Some(revision) {
             return;
         }
-        let read = self
-            .file
-            .as_deref()
-            .map_or(Ok(None), |file| read_config_text(file, MAX_BYTES));
-        let text = match read {
+        let read = self.file.as_deref().and_then(|file| files.text(file));
+        let text = match read.transpose() {
             Ok(text) => text.unwrap_or_default(),
             Err(error) => {
                 let problem = format!(
@@ -514,22 +507,8 @@ impl Keymap {
         self.effective.replace(effective);
     }
 
-    /// The keymap file, which is created with a short explanation if it does
-    /// not exist.
-    pub(crate) fn create_file(&self) -> Result<&Path, String> {
-        let file = (self.file.as_deref()).ok_or("No user keymap file is configured")?;
-        let describe = |error: &dyn std::fmt::Display| format!("{}: {error}", file.display());
-        if let Some(folder) = file.parent() {
-            fs::create_dir_all(folder).map_err(|error| describe(&error))?;
-        }
-        match DocumentFile::create(file, TEMPLATE) {
-            Err(FileError::Io(error)) if error.kind() == io::ErrorKind::AlreadyExists => Ok(file),
-            created => created.map(|()| file).map_err(|error| describe(&error)),
-        }
-    }
-
-    /// Writes to the keymap file that `chord` runs `command` with `args`
-    /// everywhere, or that nothing does, and applies the file. With
+    /// Changes the keymap file so that `chord` runs `command` with `args`
+    /// everywhere, or that nothing does, and applies that. With
     /// `Change::Reset` the defaults count again. Other lines stay as they are.
     pub(crate) fn change(
         &self,
@@ -555,23 +534,23 @@ impl Keymap {
                 .collect::<Result<Vec<_>, _>>()?,
             None => Vec::new(),
         };
-        let path = self.create_file()?;
-        let describe = |error: FileError| format!("{}: {error}", path.display());
-        let mut file = DocumentFile::open(path, MAX_BYTES).map_err(describe)?;
-        let text = file.text();
-        let of_entry = |line: &&str| {
-            let Ok((_, of, entry)) = parse_entry(line.trim()) else {
-                return false;
+        let path = (self.file.as_deref()).ok_or("No user keymap file is configured")?;
+        let (command, spellings) = (command.clone(), [args.cloned(), written.cloned()]);
+        let change = move |text: Option<&str>| {
+            let is_of_entry = |line: &str| {
+                let Ok((_, of, entry)) = parse_entry(line.trim()) else {
+                    return false;
+                };
+                let (Override::Remove(given) | Override::Bind(_, given)) = entry;
+                of == command && spellings.contains(&given)
             };
-            let (Override::Remove(given) | Override::Bind(_, given)) = entry;
-            of == *command && (given.as_ref() == args || given.as_ref() == written)
+            let kept = text.unwrap_or(TEMPLATE).lines();
+            let kept = kept.filter(|line| !is_of_entry(line));
+            let lines = kept.chain(added.iter().map(String::as_str));
+            Ok(lines.flat_map(|line| [line, "\n"]).collect())
         };
-        let mut lines: Vec<_> = text.lines().filter(|line| !of_entry(line)).collect();
-        lines.extend(added.iter().map(String::as_str));
-        let mut text = lines.join("\n");
-        text.push('\n');
-        file.save(text.into()).map_err(describe)?;
-        self.revision.set(None);
+        (platform.settings().user_files().change(path, change))
+            .map_err(|reason| format!("{}: {reason}", path.display()))?;
         self.reload(platform, cx);
         Ok(())
     }

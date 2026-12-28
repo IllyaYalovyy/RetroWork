@@ -5,7 +5,7 @@ use std::{fs, rc::Rc, time::Duration};
 
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandId, DockLayout, Module, ModuleManifest, Platform,
-    Shell, StateStore, TextModel, ViewContent, ViewId, ViewLocation, ViewProvider,
+    Shell, TextModel, ViewContent, ViewId, ViewLocation, ViewProvider,
     core::{
         COMMAND_CLOSE_PANEL, COMMAND_MOVE_PANEL, COMMAND_RESET_LAYOUT, COMMAND_SHOW_ON_RIGHT,
         COMMAND_SHOW_OUTPUT, COMMAND_SHOW_PANEL, COMMAND_TOGGLE_BOTTOM_DOCK,
@@ -69,10 +69,7 @@ impl Module for Views {
 }
 
 fn platform(path: &std::path::Path) -> Platform {
-    Platform::builder()
-        .module(Views)
-        .state_store(StateStore::new(path))
-        .build()
+    Platform::builder().module(Views).state_file(path).build()
 }
 
 fn run(platform: &mut Platform, command: &'static str) {
@@ -517,7 +514,7 @@ fn a_view_on_demand_has_a_tab_from_when_it_is_shown_until_it_is_closed() {
         Platform::builder()
             .module(Views)
             .module(OnDemand)
-            .state_store(StateStore::new(folder.path().join("state.json")))
+            .state_file(folder.path().join("state.json"))
             .build()
     };
     let bottom = |platform: &Platform| tabs(platform, ViewLocation::Bottom);
@@ -615,9 +612,7 @@ fn a_view_on_the_right_survives_a_restart_even_without_its_module() {
     drop(restored);
     {
         // A session without the module that owns the view leaves the right empty.
-        let mut bare = Platform::builder()
-            .state_store(StateStore::new(&path))
-            .build();
+        let mut bare = Platform::builder().state_file(&path).build();
         assert_eq!(tabs(&bare, ViewLocation::Right), "");
         bare.set_dock_size(ViewLocation::Bottom, 200.);
         flush(&bare);

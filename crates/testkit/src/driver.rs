@@ -479,15 +479,28 @@ impl<'a> Ui<'a> {
 
     /// Waits until the file at `path` holds exactly `expected`.
     pub fn expect_file(&mut self, path: &str, expected: &str) -> Outcome {
+        self.expect_file_with(path, &format!("to hold {expected:?}"), |text| {
+            text == expected
+        })
+    }
+
+    /// Waits until there is a file at `path` with the text that `is_it` wants, which
+    /// `what` describes.
+    pub fn expect_file_with(
+        &mut self,
+        path: &str,
+        what: &str,
+        is_it: impl Fn(&str) -> bool,
+    ) -> Outcome {
         let deadline = Instant::now() + self.patience();
         loop {
-            let found = self.driver.read_file(path)?;
-            if found == expected {
+            let found = self.driver.read_file(path);
+            if found.as_deref().is_ok_and(&is_it) {
                 return Ok(());
             }
             if Instant::now() >= deadline {
                 return Err(format!(
-                    "timed out waiting for the file `{path}` to hold {expected:?}; it holds {found:?}"
+                    "timed out waiting for the file `{path}` {what}; found {found:?}"
                 ));
             }
             self.driver.pause();

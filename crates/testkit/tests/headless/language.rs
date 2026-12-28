@@ -111,7 +111,6 @@ fn restart_failed_server(ui: &mut Ui<'_>, folder: &Path) -> Outcome {
 fn a_language_server_that_cannot_start_is_listed_and_restarted_from_the_tools_menu(
     cx: &mut TestAppContext,
 ) {
-    cx.background_executor.allow_parking();
     let folder = tempfile::tempdir().unwrap();
     let folder = fs::canonicalize(folder.path()).unwrap();
     let mut driver = missing_server_window(cx, &folder);
@@ -164,7 +163,6 @@ fn rust_modules() -> PlatformBuilder {
 
 #[gpui::test]
 fn projects_disclosure_and_files_use_the_rows_under_the_pointer(cx: &mut TestAppContext) {
-    cx.background_executor.allow_parking();
     let directory = tempfile::tempdir().unwrap();
     let workspace = directory.path().join("module-tree");
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/projects/module-tree");
@@ -203,7 +201,6 @@ fn projects_disclosure_and_files_use_the_rows_under_the_pointer(cx: &mut TestApp
 
 #[gpui::test]
 fn complete_from_the_editor_context_menu_uses_the_caret_list(cx: &mut TestAppContext) {
-    cx.background_executor.allow_parking();
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path().canonicalize().unwrap();
     let (mut driver, _) = rust_window(cx, &root);
@@ -216,7 +213,6 @@ fn complete_from_the_editor_context_menu_uses_the_caret_list(cx: &mut TestAppCon
 #[gpui::test]
 fn a_breakpoint_is_changed_from_its_mark(cx: &mut TestAppContext) {
     const LIST: &str = "view.rust.debug.breakpoints";
-    cx.background_executor.allow_parking();
     let folder = tempfile::tempdir().unwrap();
     let workspace = copy_rust_workspace(&folder.path().canonicalize().unwrap());
     let (mut platform, _) = open_rust_main(&workspace, rust_modules());
@@ -250,7 +246,6 @@ fn a_breakpoint_is_changed_from_its_mark(cx: &mut TestAppContext) {
 #[gpui::test]
 fn written_tests_have_run_before_they_are_listed(cx: &mut TestAppContext) {
     const LIST: &str = "view.test-writer.tests";
-    cx.background_executor.allow_parking();
     let folder = tempfile::tempdir().unwrap();
     let path = |name: &str| folder.path().join(name);
     let workspace = copy_rust_workspace(&folder.path().canonicalize().unwrap());
@@ -327,7 +322,6 @@ fn written_tests_have_run_before_they_are_listed(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_pane_lists_the_tests_that_run_the_line_at_the_caret(cx: &mut TestAppContext) {
     const LIST: &str = "view.line-tests.tests";
-    cx.background_executor.allow_parking();
     let folder = tempfile::tempdir().unwrap();
     let folder = folder.path().canonicalize().unwrap();
     let package = folder.join("app");
@@ -388,7 +382,6 @@ fn a_pane_lists_the_tests_that_run_the_line_at_the_caret(cx: &mut TestAppContext
 #[gpui::test]
 fn the_missing_fields_of_a_value_are_added_with_a_key(cx: &mut TestAppContext) {
     const FIRST: &str = "view.suggestions.list.row.0";
-    cx.background_executor.allow_parking();
     let folder = tempfile::tempdir().unwrap();
     let workspace = copy_rust_workspace(&folder.path().canonicalize().unwrap());
     let code = "struct Order {\n    /// Who pays.\n    customer: String,\n    count: u32,\n}\n\n\
@@ -447,7 +440,6 @@ fn the_missing_fields_of_a_value_are_added_with_a_key(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_function_like_the_new_one_is_a_click_away(cx: &mut TestAppContext) {
     const TEXT: &str = "view.suggestions.list.text";
-    cx.background_executor.allow_parking();
     let folder = tempfile::tempdir().unwrap();
     let workspace = copy_rust_workspace(&folder.path().canonicalize().unwrap());
     let modules = rust_modules()
@@ -484,7 +476,6 @@ fn a_function_like_the_new_one_is_a_click_away(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_change_made_by_hand_is_repeated_elsewhere(cx: &mut TestAppContext) {
     const FIELD: &str = "view.language-server.assist.input";
-    cx.background_executor.allow_parking();
     let folder = tempfile::tempdir().unwrap();
     let workspace = copy_rust_workspace(&folder.path().canonicalize().unwrap());
     let base = [&["init"][..], &["add", "."], &["commit", "-m", "Base"]];
@@ -528,27 +519,15 @@ fn a_change_made_by_hand_is_repeated_elsewhere(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn a_preview_of_changes_has_the_keyboard(cx: &mut TestAppContext) {
-    cx.background_executor.allow_parking();
     let folder = tempfile::tempdir().unwrap();
     let folder = fs::canonicalize(folder.path()).unwrap();
-    let (mut platform, _) = rust_platform(&folder);
-    let path = folder.join("workspace/greeter/src/lib.rs");
+    let workspace = copy_rust_workspace(&folder);
+    let guard = Guarded::disk();
+    let (platform, _) = open_rust_main(&workspace, rust_modules().files(Arc::new(guard.clone())));
+    let path = workspace.join("greeter/src/lib.rs");
     let original = fs::read_to_string(&path).unwrap();
-    let (entered, pause) = std::sync::mpsc::sync_channel(1);
-    let (resume, released) = std::sync::mpsc::sync_channel(1);
-    let released = std::sync::Mutex::new(released);
     let target = path.clone();
-    platform.shell_mut().before_workspace_write(move |file| {
-        if file == target {
-            entered.send(()).map_err(std::io::Error::other)?;
-            released
-                .lock()
-                .unwrap()
-                .recv_timeout(Duration::from_secs(10))
-                .map_err(std::io::Error::other)?;
-        }
-        Ok(())
-    });
+    let paused = guard.pause(move |access, path| access == Access::Change && path == target);
     let mut driver = Headless::launch(cx, platform);
     let mut ui = Ui::new(&mut driver);
     scenarios::enlarge_edit_preview(&mut ui).unwrap();
@@ -572,14 +551,14 @@ fn a_preview_of_changes_has_the_keyboard(cx: &mut TestAppContext) {
     })
     .unwrap();
     ui.press("enter").unwrap();
-    pause.recv_timeout(Duration::from_secs(10)).unwrap();
+    paused.wait(Duration::from_secs(20));
     ui.expect_text("status.message", "Applying language edit…")
         .unwrap();
     ui.click("menu.window").unwrap();
     ui.expect_present("menu.window.toggle-left-dock").unwrap();
     ui.press("escape").unwrap();
     ui.expect_absent("menu.window.toggle-left-dock").unwrap();
-    resume.send(()).unwrap();
+    drop(paused);
     ui.expect_text("status.message", "Renamed `greeting` in 3 files")
         .unwrap();
     ui.expect_text_contains("doc.source", "greeter::salutation")

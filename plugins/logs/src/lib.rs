@@ -15,21 +15,29 @@ pub mod record;
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeSet,
-    fs::File,
-    io::Read,
+    io::{self, Read as _},
     path::{Path, PathBuf},
     rc::Rc,
 };
 
-use retrowork_platform::document_file::FileIdentity;
+use retrowork_host::{
+    files::{Files, Open},
+    place::Place,
+    work::{Lost, Question, Works},
+};
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, CommandDefinition, CommandError, CommandId,
-    DocumentFactory, DocumentKind, FilterModel, FocusTarget, MenuId, Module, ModuleId,
-    ModuleManifest, OpenedDocument, PropertyModel, ServiceAccess, Shell, TableColumn, TableModel,
-    TableRow, Tone, TreeModel, TreeNode, ViewContent, ViewEvent, ViewId, ViewLocation,
-    ViewProvider, core::MENU_VIEW,
+    DocumentFactory, DocumentId, DocumentKind, FilterModel, FocusTarget, MenuId, Module, ModuleId,
+    ModuleManifest, OpenRequest, OpenedDocument, PropertyModel, ServiceAccess, Shell, TableColumn,
+    TableModel, TableRow, Tone, TreeModel, TreeNode, ViewContent, ViewEvent, ViewId, ViewLocation,
+    ViewProvider,
+    core::MENU_VIEW,
+    counted,
+    document_file::{self, FileIdentity},
+    host::{Host, Running},
 };
 use semver::Version;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
@@ -90,8 +98,13 @@ struct DocumentState {
 
 /// One opened log: its records, filter and selection.
 pub struct LogDocument {
+    id: DocumentId,
     source: LogSource,
-    file_identity: Cell<Option<FileIdentity>>,
+    file: Cell<Option<FileIdentity>>,
+    reading: RefCell<Option<Running>>,
+    /// Whether the records are there, or why the file could not be read. `None` until
+    /// the first read has ended.
+    loaded: RefCell<Option<Result<(), String>>>,
     state: RefCell<DocumentState>,
 }
 
@@ -133,21 +146,77 @@ fn tone(level: Level) -> Tone {
 }
 
 impl LogDocument {
-    fn new(source: LogSource, records: Vec<LogRecord>, identity: Option<FileIdentity>) -> Self {
-        let document = Self {
+    fn new(id: DocumentId, source: LogSource) -> Self {
+        Self {
+            id,
             source,
-            file_identity: Cell::new(identity),
+            file: Cell::new(None),
+            reading: RefCell::new(None),
+            loaded: RefCell::new(None),
             state: RefCell::new(DocumentState {
-                records: Rc::new(records),
+                records: Rc::default(),
                 filter: String::new(),
                 query: Query::default(),
                 visible: Rc::default(),
                 rows: Rc::default(),
                 selected: None,
             }),
-        };
-        document.refilter();
-        document
+        }
+    }
+
+    /// Reads the file. The records that are there stay until it is done, and also when
+    /// it fails.
+    fn read(self: &Rc<Self>, host: &Host) {
+        let document = Rc::downgrade(self);
+        let reading = host.ask(ReadLog(self.source.path.clone()), move |log, cx| {
+            if let Some(document) = document.upgrade() {
+                document.take(log, cx.shell);
+            }
+        });
+        *self.reading.borrow_mut() = Some(reading);
+    }
+
+    /// Takes over what was read, and says how that went.
+    fn take(&self, log: Result<Log, String>, shell: &mut Shell) {
+        let log =
+            log.and_then(
+                |log| match shell.file_reservation_reason(&log.path, Some(log.file)) {
+                    Some(reason) => Err(reason.to_owned()),
+                    None => Ok(log),
+                },
+            );
+        let former = self.loaded.borrow().clone();
+        let LogSource { title, path, .. } = &self.source;
+        match log {
+            Ok(Log {
+                path,
+                file,
+                records,
+            }) => {
+                // The tab is known by the source, so it never gives way to another.
+                shell.file_found(self.id, &path, None);
+                self.file.set(Some(file));
+                let count = counted(records.len(), "record");
+                *self.loaded.borrow_mut() = Some(Ok(()));
+                self.set_records(records);
+                if former.is_none() {
+                    // The new tab says enough in the window.
+                    let message = format!("Opened {title} ({count})");
+                    shell.output().append(message, Tone::Normal);
+                } else {
+                    let message = format!("Reloaded {title} ({count})");
+                    shell.output().append(&message, Tone::Normal);
+                    shell.set_status(message);
+                }
+            }
+            Err(reason) => {
+                let message = format!("cannot read {title} ({}): {reason}", path.display());
+                if former != Some(Ok(())) {
+                    *self.loaded.borrow_mut() = Some(Err(message.clone()));
+                }
+                shell.report_failure(message);
+            }
+        }
     }
 
     /// Where the log came from.
@@ -243,10 +312,15 @@ impl LogDocument {
     }
 
     fn summary(&self) -> String {
+        match &*self.loaded.borrow() {
+            Some(Ok(())) => {}
+            Some(Err(reason)) => return reason.clone(),
+            None => return "Loading…".to_owned(),
+        }
         let state = self.state.borrow();
         match state.query.problem() {
             Some(problem) => format!("Filter problem: {problem}"),
-            None if state.query.is_empty() => format!("{} records", state.records.len()),
+            None if state.query.is_empty() => counted(state.records.len(), "record"),
             None => format!("{} of {} records", state.visible.len(), state.records.len()),
         }
     }
@@ -322,40 +396,54 @@ impl LogWorkspace {
     }
 }
 
-fn read_records(
-    source: &LogSource,
-    shell: &Shell,
-) -> Result<(Vec<LogRecord>, Option<FileIdentity>), CommandError> {
-    let describe = |error: &dyn std::fmt::Display| {
-        CommandError::failed(format!(
-            "cannot read {} ({}): {error}",
-            source.title,
-            source.path.display()
-        ))
-    };
-    let file = File::open(&source.path).map_err(|error| describe(&error))?;
-    let metadata = file.metadata().map_err(|error| describe(&error))?;
-    let identity = FileIdentity::from_file(&file, &metadata);
-    if let Some(reason) = shell.file_reservation_reason(&source.path, identity) {
-        return Err(describe(&reason));
+/// Reads a log and finds its records.
+#[derive(Debug, Serialize, Deserialize)]
+struct ReadLog(PathBuf);
+
+/// What was read of a log.
+#[derive(Debug, Serialize, Deserialize)]
+struct Log {
+    /// The path of the file without links.
+    path: PathBuf,
+    file: FileIdentity,
+    records: Vec<LogRecord>,
+}
+
+impl Question for ReadLog {
+    const NAME: &'static str = "read a log";
+    type Answer = Result<Log, String>;
+
+    fn answer(self, place: &Place) -> Self::Answer {
+        read_log(place.files(), &self.0).map_err(|error| match error.kind() {
+            io::ErrorKind::FileTooLarge => {
+                format!("file is larger than the limit of {MAX_LOG_BYTES} bytes")
+            }
+            _ => error.to_string(),
+        })
     }
-    let too_large = |size| {
-        describe(&format!(
-            "file is {size} bytes, the limit is {MAX_LOG_BYTES}"
-        ))
-    };
-    if metadata.len() > MAX_LOG_BYTES {
-        return Err(too_large(metadata.len()));
+
+    fn lost(lost: Lost) -> Self::Answer {
+        Err(lost.into())
     }
+}
+
+/// Reads the file that `path` leads to now.
+fn read_log(files: &Files, path: &Path) -> io::Result<Log> {
+    let path = document_file::identity(files, path);
+    let file = files.open_with(&path, Open::read().without_following())?;
+    let identity = file.metadata()?.identity;
     let mut bytes = Vec::new();
-    file.take(MAX_LOG_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| describe(&error))?;
+    file.take(MAX_LOG_BYTES + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_LOG_BYTES {
-        return Err(too_large(bytes.len() as u64));
+        return Err(io::ErrorKind::FileTooLarge.into());
     }
     // Logs are not always valid UTF-8; show what can be shown.
-    Ok((parse_log(&String::from_utf8_lossy(&bytes)), identity))
+    let records = parse_log(&String::from_utf8_lossy(&bytes));
+    Ok(Log {
+        path,
+        file: identity,
+        records,
+    })
 }
 
 const GROUP_PREFIX: &str = "group:";
@@ -447,7 +535,11 @@ struct LogDocumentView(Rc<LogDocument>);
 
 impl ViewProvider for LogDocumentView {
     fn file_identity(&self) -> Option<FileIdentity> {
-        self.0.file_identity.get()
+        self.0.file.get()
+    }
+
+    fn loaded(&self) -> Option<Result<(), String>> {
+        self.0.loaded.borrow().clone()
     }
 
     fn content(&self, _shell: &Shell) -> ViewContent {
@@ -565,49 +657,29 @@ impl ViewProvider for RecordView {
     }
 }
 
-struct LogDocumentFactory(Rc<LogWorkspace>);
+struct LogDocumentFactory {
+    workspace: Rc<LogWorkspace>,
+    host: Host,
+}
 
 impl DocumentFactory for LogDocumentFactory {
     fn backing_file(&self, resource: &str) -> Option<PathBuf> {
-        self.0
-            .source(resource)
-            .map(|source| retrowork_platform::document_file::identity(&source.path))
+        self.workspace.source(resource).map(|source| source.path)
     }
 
     fn open(
         &self,
-        resource: &str,
-        cx: &mut CommandContext<'_>,
+        request: &OpenRequest<'_>,
+        _: &mut CommandContext<'_>,
     ) -> Result<OpenedDocument, CommandError> {
-        let path = self.backing_file(resource);
-        self.open_resolved(resource, path.as_deref(), None, false, cx)
-    }
-
-    fn open_resolved(
-        &self,
-        resource: &str,
-        backing_file: Option<&Path>,
-        _identity: Option<FileIdentity>,
-        _restoring: bool,
-        cx: &mut CommandContext<'_>,
-    ) -> Result<OpenedDocument, CommandError> {
-        let mut source = self
-            .0
-            .source(resource)
-            .ok_or_else(|| CommandError::failed(format!("unknown log source `{resource}`")))?;
-        source.path = backing_file
-            .ok_or_else(|| CommandError::failed("log source has no resolved backing file"))?
-            .to_path_buf();
-        let (records, identity) = read_records(&source, cx.shell)?;
-        let message = format!("Opened {} ({} records)", source.title, records.len());
-        cx.shell.output().append(&message, Tone::Normal);
-        cx.shell.set_status(message);
+        let id = request.resource;
+        let source = (self.workspace.source(id))
+            .ok_or_else(|| CommandError::failed(format!("unknown log source `{id}`")))?;
         let title = source.title.clone();
-        let document = Rc::new(LogDocument::new(source, records, identity));
-        let mut state = self.0.state.borrow_mut();
-        state
-            .documents
-            .retain(|existing| existing.source.id != document.source.id);
+        let document = Rc::new(LogDocument::new(request.document, source));
+        document.read(&self.host);
+        let mut state = self.workspace.state.borrow_mut();
+        (state.documents).retain(|existing| existing.source.id != id);
         state.documents.push(Rc::clone(&document));
         Ok(OpenedDocument {
             title,
@@ -659,12 +731,6 @@ fn parse_source(
             )));
         }
     };
-    if !path.is_file() {
-        return Err(ActivationError::new(format!(
-            "log file {} does not exist",
-            path.display()
-        )));
-    }
     Ok(LogSource {
         id: id.to_owned(),
         title: field("title")?.to_owned(),
@@ -682,6 +748,10 @@ pub struct LogsModule;
 impl Module for LogsModule {
     fn manifest(&self) -> ModuleManifest {
         ModuleManifest::bundled(MODULE_ID, "Log Explorer", Version::new(0, 1, 0))
+    }
+
+    fn works(&self, works: &mut Works) {
+        works.add::<ReadLog>();
     }
 
     fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
@@ -727,7 +797,11 @@ impl Module for LogsModule {
         )?;
         cx.document_factory(
             DocumentKind::literal(DOCUMENT_KIND),
-            Rc::new(LogDocumentFactory(Rc::clone(&workspace))),
+            Rc::new(LogDocumentFactory {
+                workspace: Rc::clone(&workspace),
+                // Logs come with the packages, which belong to the user.
+                host: cx.own_host(),
+            }),
         )?;
 
         cx.menu(MenuId::literal(MENU_FILTERS), "Filters", 150)?;
@@ -822,16 +896,7 @@ impl Module for LogsModule {
                 "Reload Log",
                 move |cx| {
                     let document = reloaded.require_active(cx.shell)?;
-                    let (records, identity) = read_records(document.source(), cx.shell)?;
-                    document.file_identity.set(identity);
-                    let message = format!(
-                        "Reloaded {} ({} records)",
-                        document.source().title,
-                        records.len()
-                    );
-                    document.set_records(records);
-                    cx.shell.output().append(&message, Tone::Normal);
-                    cx.shell.set_status(message);
+                    document.read(&cx.services.own_host());
                     Ok(())
                 },
             )
@@ -858,27 +923,59 @@ impl Module for LogsModule {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
+    use std::{fs, os::unix::fs::symlink, time::Duration};
+
+    use retrowork_platform::{Platform, ViewTarget, document_file::file_identity};
+
     use super::*;
-    use std::{fs, os::unix::fs::symlink};
+
+    const LIMIT: Duration = Duration::from_secs(10);
+
+    /// A platform with these logs.
+    fn platform(logs: &[(&str, &Path)]) -> (Platform, Rc<LogWorkspace>) {
+        let platform = Platform::builder().module(LogsModule).build();
+        let workspace = platform.services().get::<LogWorkspace>().unwrap();
+        for (id, path) in logs {
+            workspace.state.borrow_mut().sources.push(LogSource {
+                id: (*id).into(),
+                title: (*id).into(),
+                group: "Test".into(),
+                path: (*path).to_owned(),
+                owner: ModuleId::literal(MODULE_ID),
+            });
+        }
+        (platform, workspace)
+    }
+
+    /// Opens a log, or shows its tab, and waits until it is read.
+    fn open(platform: &mut Platform, id: &str) -> DocumentId {
+        let kind = DocumentKind::literal(DOCUMENT_KIND);
+        platform.shell_mut().open_document(kind, id);
+        platform.flush_requests().unwrap();
+        platform.settle(LIMIT);
+        platform.shell().active_document().unwrap().id
+    }
+
+    fn reload(platform: &mut Platform) {
+        let reload = CommandId::literal(COMMAND_RELOAD);
+        platform.execute(&reload, None).unwrap();
+        platform.settle(LIMIT);
+    }
+
+    fn first_message(document: &LogDocument) -> String {
+        let records = document.filtered();
+        let record = records.iter().next().expect("the log has a record");
+        record.message.clone()
+    }
 
     #[test]
     fn log_commands_follow_the_active_tab_and_filter() {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().canonicalize().unwrap().join("test.log");
+        let path = directory.path().join("test.log");
         fs::write(&path, "first\nsecond\n").unwrap();
-        let mut platform = retrowork_platform::Platform::builder()
-            .module(LogsModule)
-            .build();
-        let workspace = platform.services().get::<LogWorkspace>().unwrap();
-        workspace.state.borrow_mut().sources.push(LogSource {
-            id: "test".into(),
-            title: "Test".into(),
-            group: "Test".into(),
-            path,
-            owner: ModuleId::literal(MODULE_ID),
-        });
+        let (mut platform, workspace) = platform(&[("test", &path)]);
         let clear = CommandId::literal(COMMAND_FILTER_CLEAR);
         let reload = CommandId::literal(COMMAND_RELOAD);
         let no_log = Some("no log is open; select one in Sources first");
@@ -888,22 +985,19 @@ mod tests {
                 no_log
             );
         }
-        platform
-            .shell_mut()
-            .open_document(DocumentKind::literal(DOCUMENT_KIND), "test");
-        let close = CommandId::literal(retrowork_platform::core::COMMAND_CLOSE_DOCUMENT);
-        platform.flush_requests().unwrap();
+        let id = open(&mut platform, "test");
         assert_eq!(platform.command_disabled_reason(&reload, None), None);
         platform.execute(&reload, None).unwrap();
+        platform.settle(LIMIT);
+        assert_eq!(platform.shell().status(), "Reloaded test (2 records)");
         let document = workspace.document("test").unwrap();
         assert_eq!(
             platform.command_disabled_reason(&clear, None).as_deref(),
             Some("The log filter is already clear")
         );
-        let id = platform.shell().active_document().unwrap().id;
         platform
             .view_event(
-                &retrowork_platform::ViewTarget::Document(id),
+                &ViewTarget::Document(id),
                 ViewEvent::FilterChanged("second".into()),
             )
             .unwrap();
@@ -914,6 +1008,7 @@ mod tests {
             platform.command_disabled_reason(&clear, None).as_deref(),
             Some("The log filter is already clear")
         );
+        let close = CommandId::literal(retrowork_platform::core::COMMAND_CLOSE_DOCUMENT);
         platform.execute(&close, None).unwrap();
         assert_eq!(
             platform.command_disabled_reason(&reload, None).as_deref(),
@@ -921,133 +1016,93 @@ mod tests {
         );
     }
 
-    #[derive(Clone)]
-    struct RetargetingFactory {
-        workspace: Rc<LogWorkspace>,
-        alias: PathBuf,
-        second: PathBuf,
-    }
+    #[test]
+    fn a_tab_is_there_before_its_log_is_read_and_says_why_it_cannot_be() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("later.log");
+        let (mut platform, workspace) = platform(&[("later", &path)]);
+        let kind = DocumentKind::literal(DOCUMENT_KIND);
+        platform.shell_mut().open_document(kind, "later");
+        platform.flush_requests().unwrap();
+        let document = workspace.document("later").unwrap();
+        let tab = Rc::clone(&platform.shell().active_document().unwrap().provider);
+        assert_eq!(document.summary(), "Loading…");
+        assert_eq!(tab.loaded(), None);
+        platform.settle(LIMIT);
+        let reason = tab.loaded().unwrap().unwrap_err();
+        assert!(reason.starts_with("cannot read later ("), "{reason}");
+        assert_eq!(document.summary(), reason);
+        assert_eq!(platform.shell().status(), reason);
 
-    impl Module for RetargetingFactory {
-        fn manifest(&self) -> ModuleManifest {
-            ModuleManifest::bundled("test.log", "Test Log", Version::new(1, 0, 0))
-        }
-
-        fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
-            cx.document_factory(DocumentKind::literal(DOCUMENT_KIND), Rc::new(self.clone()))
-        }
-    }
-
-    impl DocumentFactory for RetargetingFactory {
-        fn backing_file(&self, resource: &str) -> Option<PathBuf> {
-            let path = LogDocumentFactory(self.workspace.clone()).backing_file(resource);
-            if resource == "alias" {
-                fs::remove_file(&self.alias).unwrap();
-                symlink(&self.second, &self.alias).unwrap();
-            }
-            path
-        }
-
-        fn open(
-            &self,
-            resource: &str,
-            cx: &mut CommandContext<'_>,
-        ) -> Result<OpenedDocument, CommandError> {
-            LogDocumentFactory(self.workspace.clone()).open(resource, cx)
-        }
-
-        fn open_resolved(
-            &self,
-            resource: &str,
-            path: Option<&Path>,
-            identity: Option<FileIdentity>,
-            restoring: bool,
-            cx: &mut CommandContext<'_>,
-        ) -> Result<OpenedDocument, CommandError> {
-            LogDocumentFactory(self.workspace.clone())
-                .open_resolved(resource, path, identity, restoring, cx)
-        }
+        fs::write(&path, "there now").unwrap();
+        let reload = CommandId::literal(COMMAND_RELOAD);
+        platform.execute(&reload, None).unwrap();
+        platform.settle(LIMIT);
+        assert_eq!(tab.loaded(), Some(Ok(())));
+        assert_eq!(document.summary(), "1 record");
+        assert_eq!(platform.shell().status(), "Reloaded later (1 record)");
     }
 
     #[test]
-    fn retargeted_alias_keeps_the_viewer_and_shell_on_the_resolved_log() {
+    fn a_log_that_is_too_large_is_not_read() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("large.log");
+        fs::File::create(&path)
+            .and_then(|file| file.set_len(MAX_LOG_BYTES + 1))
+            .unwrap();
+        let place = Place::this_computer(Works::default());
+        let refused = ReadLog(path).answer(&place).unwrap_err();
+        assert_eq!(refused, "file is larger than the limit of 67108864 bytes");
+    }
+
+    #[test]
+    fn a_log_behind_a_link_is_known_by_its_file() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().canonicalize().unwrap();
-        let (first, second, alias) = (
-            root.join("a.log"),
-            root.join("b.log"),
-            root.join("alias.log"),
-        );
+        let path = |name: &str| root.join(name);
+        let (first, second) = (path("a.log"), path("b.log"));
         fs::write(&first, "first").unwrap();
         fs::write(&second, "second").unwrap();
-        let first_alias = root.join("first-hard-link.log");
-        fs::hard_link(&first, &first_alias).unwrap();
-        symlink(&first_alias, &alias).unwrap();
-        let workspace = Rc::new(LogWorkspace::default());
-        for (id, path) in [("alias", &alias), ("other", &second)] {
-            workspace.state.borrow_mut().sources.push(LogSource {
-                id: id.into(),
-                title: id.into(),
-                group: "Test".into(),
-                path: path.clone(),
-                owner: ModuleId::literal("test.log"),
-            });
-        }
-        let mut platform = retrowork_platform::Platform::builder()
-            .module(RetargetingFactory {
-                workspace: workspace.clone(),
-                alias: alias.clone(),
-                second: second.clone(),
-            })
-            .build();
-        let open = |platform: &mut retrowork_platform::Platform, resource| {
-            platform
-                .shell_mut()
-                .open_document(DocumentKind::literal(DOCUMENT_KIND), resource);
-            platform.flush_requests()
-        };
-        open(&mut platform, "other").unwrap();
-        let other = platform.shell().active_document().unwrap().id;
+        let (other_name, link) = (path("other-name.log"), path("link.log"));
+        fs::hard_link(&first, &other_name).unwrap();
+        symlink(&other_name, &link).unwrap();
+        let (mut platform, workspace) = platform(&[("link", &link), ("other", &second)]);
+        let files = retrowork_platform::here().files().clone();
+
+        // Another document is about to be saved over the file.
+        let other = open(&mut platform, "other");
         let change = platform
             .shell_mut()
             .reserve_resource(
                 other,
                 first.to_str().unwrap().to_owned(),
                 "First".to_owned(),
-                FileIdentity::at(&first),
+                file_identity(&files, &first),
             )
             .unwrap();
-        assert!(
-            open(&mut platform, "alias")
-                .unwrap_err()
-                .to_string()
-                .contains("Save As is in progress")
-        );
-        assert!(workspace.document("alias").is_none());
+        let id = open(&mut platform, "link");
+        assert!(platform.shell().status().contains("Save As is in progress"));
+        let document = workspace.document("link").unwrap();
+        assert!(document.filtered().is_empty());
         platform.shell_mut().finish_resource_change(change, false);
 
-        fs::remove_file(&alias).unwrap();
-        symlink(&first, &alias).unwrap();
-        open(&mut platform, "alias").unwrap();
-        let document = workspace.document("alias").unwrap();
-        assert_eq!(alias.canonicalize().unwrap(), second);
-        assert_eq!(document.source().path, first);
-        assert_eq!(document.state.borrow().records[0].message, "first");
-        assert!(
-            platform
-                .shell()
-                .file_in_use(other, &first, FileIdentity::at(&first))
-        );
-        assert!(
-            !platform
-                .shell()
-                .file_in_use(other, &second, FileIdentity::at(&second))
-        );
+        reload(&mut platform);
+        assert_eq!(first_message(&document), "first");
+        let shown = platform.shell().document(id).unwrap().backing_file();
+        assert_eq!(shown, Some(other_name.as_path()));
+        let is_in_use = |platform: &Platform, path: &Path| {
+            let file = file_identity(&files, path);
+            platform.shell().file_in_use(other, path, file)
+        };
+        assert!(is_in_use(&platform, &first));
+        assert!(!is_in_use(&platform, &second));
 
-        fs::write(&first, "updated first").unwrap();
-        assert_eq!(
-            read_records(document.source(), platform.shell()).unwrap().0[0].message,
-            "updated first"
-        );
+        // The next read finds where the link leads by then.
+        fs::remove_file(&link).unwrap();
+        symlink(&second, &link).unwrap();
+        reload(&mut platform);
+        assert_eq!(first_message(&document), "second");
+        let shown = platform.shell().document(id).unwrap().backing_file();
+        assert_eq!(shown, Some(second.as_path()));
     }
 }

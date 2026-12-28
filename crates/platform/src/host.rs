@@ -4,7 +4,7 @@
 //! [`Work`], which runs beside the files, and is told later what came of it.
 
 use std::{
-    any::{Any, TypeId},
+    any::Any,
     cell::{Cell, RefCell},
     collections::BTreeMap,
     marker::PhantomData,
@@ -88,10 +88,11 @@ impl Host {
         self.started.works.borrow_mut().insert(
             id,
             StartedWork {
-                name: W::NAME,
                 handle: None,
                 told: Some(Box::new(callback)),
-                is_question: TypeId::of::<W::Event>() == TypeId::of::<Never>(),
+                #[cfg(feature = "test-support")]
+                question: (std::any::TypeId::of::<W::Event>() == std::any::TypeId::of::<Never>())
+                    .then_some(W::NAME),
             },
         );
         match route.start(work, self.sink::<W>(id)) {
@@ -224,12 +225,13 @@ pub(crate) struct Routes {
 }
 
 struct StartedWork {
-    name: &'static str,
     /// Its [`Handle`], which ends the work when it is dropped.
     handle: Option<Box<dyn Any>>,
     /// Its [`Callback`], except while that runs.
     told: Option<Box<dyn Any>>,
-    is_question: bool,
+    /// The name, if it only has an answer to give.
+    #[cfg(feature = "test-support")]
+    question: Option<&'static str>,
 }
 
 impl Started {
@@ -246,11 +248,10 @@ impl Started {
     }
 
     /// The questions without an answer.
+    #[cfg(feature = "test-support")]
     pub(crate) fn questions(&self) -> Vec<&'static str> {
-        (self.works.borrow().values())
-            .filter(|work| work.is_question)
-            .map(|work| work.name)
-            .collect()
+        let works = self.works.borrow();
+        works.values().filter_map(|work| work.question).collect()
     }
 
     /// Asks all works to end and starts no more. The routes tell when they have.

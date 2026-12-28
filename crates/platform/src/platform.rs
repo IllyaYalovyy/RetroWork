@@ -1,24 +1,29 @@
 //! The running platform: resolved modules, their contributions and the shell.
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
     fmt,
     path::{Path, PathBuf},
     rc::Rc,
-    sync::{Arc, Mutex},
+    sync::{Arc, PoisonError},
     time::{Duration, Instant},
 };
 
-use retrowork_host::{Route, place::Place, work::Works};
+use retrowork_host::{
+    Route,
+    files::Files,
+    place::Place,
+    work::{Question, Works},
+};
 use serde_json::Value;
 
 use crate::{
     activation::ActivationContext,
     command::{CommandContext, CommandError, CommandSpec},
-    contribution::{Contributions, ViewLocation},
+    contribution::{Contributions, OpenRequest, ViewLocation},
     core::{CoreModule, VIEW_OUTPUT},
-    document_file::DocumentFile,
+    document_file::{CreateFile, FindNewPath},
     groups::{EditorGroup, GroupId, SplitAxis},
     host::{Routes, Started},
     id::{CommandId, DocumentKind, ViewId},
@@ -30,7 +35,8 @@ use crate::{
     own_log::{Watched, complain},
     persistence::{Writer, wake},
     recovery::{
-        self, MAX_RECOVERY_BYTES, RECOVERY_INTERVAL, RecoveredText, Snapshot, StoredDocument,
+        self, AdoptDrafts, Adopted, Fate, FinishedEdit, MAX_RECOVERY_BYTES, Notice,
+        RECOVERY_INTERVAL, RecoveredText, SessionFiles, SharedFiles, Snapshot, StoredDocument,
     },
     resolve::resolve,
     services::Services,
@@ -40,6 +46,7 @@ use crate::{
         LoadOutcome, PersistedDocument, PersistedSplit, PersistedState, STATE_SCHEMA_VERSION,
         StateStore,
     },
+    workspace_edit::{EditJournals, ForgetEdit, RecoveredEdits},
 };
 
 /// Most commands one user action may chain through `Shell::run_command`.
@@ -70,7 +77,7 @@ impl From<DocumentId> for ViewTarget {
 #[derive(Default)]
 pub struct PlatformBuilder {
     modules: Vec<Box<dyn Module>>,
-    store: Option<StateStore>,
+    state: Option<PathBuf>,
     recovery: Option<PathBuf>,
     user_settings: Option<PathBuf>,
     start_empty: bool,
@@ -79,7 +86,7 @@ pub struct PlatformBuilder {
 }
 
 impl PlatformBuilder {
-    /// A builder with no modules and no state store.
+    /// A builder with no modules and no files.
     pub fn new() -> Self {
         Self::default()
     }
@@ -104,6 +111,11 @@ impl PlatformBuilder {
         self
     }
 
+    /// Uses `files` in place of those of this computer, whose programs still run.
+    pub fn files(self, files: Files) -> Self {
+        self.place(move |works| Place::with_files(files, works))
+    }
+
     /// Finds the files and programs of the project at the end of `route`. Without
     /// one they are where the user's own files are.
     pub fn project(mut self, route: Route) -> Self {
@@ -111,10 +123,10 @@ impl PlatformBuilder {
         self
     }
 
-    /// Restores state from `store` after activation and saves to it after
-    /// every change.
-    pub fn state_store(mut self, store: StateStore) -> Self {
-        self.store = Some(store);
+    /// Restores the state of the last session from `file` after activation and
+    /// saves it there after every change.
+    pub fn state_file(mut self, file: impl Into<PathBuf>) -> Self {
+        self.state = Some(file.into());
         self
     }
 
@@ -128,7 +140,8 @@ impl PlatformBuilder {
 
     /// Keeps the unsaved text of documents in a file of this session in
     /// `directory` while they are edited, and offers what interrupted
-    /// sessions left there. Several live sessions may share the directory.
+    /// sessions left there. Edits across files keep there what it takes to undo
+    /// them after a crash. Several live sessions may share the directory.
     pub fn recovery_directory(mut self, directory: impl Into<PathBuf>) -> Self {
         self.recovery = Some(directory.into());
         self
@@ -156,10 +169,17 @@ impl PlatformBuilder {
         for module in &modules {
             module.works(&mut works);
         }
+        let session_files = SharedFiles::default();
+        if let Some(directory) = &self.recovery {
+            works
+                .share(EditJournals::in_folder(directory))
+                .share(Arc::clone(&session_files));
+        }
         let place = match self.place {
             Some(place) => place(works),
             None => Place::this_computer(works),
         };
+        let files = Files::clone(place.files());
         let own = Route::Here(place);
         let project = self.project.unwrap_or_else(|| own.clone());
 
@@ -270,7 +290,8 @@ impl PlatformBuilder {
             })
             .collect();
         directory.set(reports.clone());
-        settings.start(&mut shell, services.access(Some(&core)).inbox());
+        let access = services.access(Some(&core));
+        settings.start(&files, &access.own_host(), access.host(), &mut shell);
         let restore_documents = restore_documents.take();
 
         let mut platform = Platform {
@@ -278,7 +299,7 @@ impl PlatformBuilder {
             contributions,
             services,
             shell,
-            store: self.store,
+            store: self.state.map(|path| StateStore::new(&files, path)),
             state_writer: None,
             last_save_error: None,
             recovery: Recovery::default(),
@@ -303,16 +324,9 @@ impl PlatformBuilder {
             platform.contributions.profiles.clone(),
             filled.cloned().collect(),
         );
-        let recovered_edit = self
-            .recovery
-            .as_deref()
-            .and_then(|directory| platform.recover_workspace_edits(directory));
         platform.restore_state(!self.start_empty);
-        if let Some(message) = recovered_edit {
-            platform.shell.set_status(message);
-        }
         if let Some(directory) = &self.recovery {
-            platform.start_recovery(directory);
+            platform.start_recovery(&files, directory, session_files);
         }
         if let Some(store) = platform.store.take()
             && !store.is_read_only()
@@ -336,7 +350,9 @@ struct Recovery {
     writer: Option<Writer<Snapshot>>,
     /// The locked files, shared with the writer. Emptied once shutdown has
     /// flushed, so the locks are released before the platform is gone.
-    files: Option<Arc<Mutex<Option<recovery::Files>>>>,
+    files: SharedFiles,
+    /// What ended sessions have left, until the platform takes it over.
+    found: Rc<RefCell<Option<Adopted>>>,
     /// Every document of the adopted files, in file order.
     stored: Vec<Stored>,
     /// How many files were adopted.
@@ -345,8 +361,8 @@ struct Recovery {
     undecided: bool,
     /// The offer was handed to the front end.
     offered: bool,
-    /// Results of draft copies written on worker threads, awaiting the platform.
-    exports: Arc<Mutex<Vec<Export>>>,
+    /// Draft copies that were written, or failed, and that nobody has looked at.
+    exports: Rc<RefCell<Vec<Export>>>,
     /// Documents already reported as too large to protect.
     too_large: BTreeSet<DocumentId>,
     /// A snapshot was submitted, so later ones must be written even if empty.
@@ -367,10 +383,9 @@ enum Progress {
     /// Offered, or the user has not answered yet.
     Offered,
     /// Sent to the open document with this identity, which has not accepted it.
-    /// Nothing is tracked when the text could not be delivered.
-    Sent(RecoveredText, Option<DocumentId>),
-    /// Not delivered because its document cannot be the one it was written for;
-    /// holds why. The text stays stored and can be saved to a new file.
+    Sent(RecoveredText, DocumentId),
+    /// Not restored, as its file cannot be opened or edited; holds why. The text stays
+    /// stored and can be saved to a new file.
     Refused(String),
     /// Being written to a new file; failure returns it to `Refused`.
     Exporting(String),
@@ -380,21 +395,11 @@ enum Progress {
     Resolved,
 }
 
-/// A draft copy written by a worker thread.
+/// What came of writing a draft to a new file.
 struct Export {
     draft: usize,
     path: PathBuf,
     result: Result<(), String>,
-}
-
-/// What reading an interrupted session's recovery file found.
-enum Adoption {
-    /// Text this session now offers; the file keeps it until it is resolved.
-    Text(recovery::RecoveryFile),
-    /// Nothing to keep; the file can go now.
-    Empty,
-    /// A file that cannot be read safely; it stays as it is.
-    Untouched,
 }
 
 /// Documents whose unsaved text survived an interrupted session.
@@ -435,17 +440,6 @@ pub struct Platform {
     retained_sessions: BTreeMap<String, Value>,
     /// The documents reopened from the last session.
     restoring: RestoredDocuments,
-}
-
-/// Why a document opens, which decides where its caret is at first.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Opening {
-    /// With the last session, which restores the state of the document itself.
-    WithSession,
-    /// The user opens it, and finds it as it was when it was closed.
-    AsLeft,
-    /// A jump goes to a place in it, or another document shows it.
-    ForAPlace,
 }
 
 /// The documents reopened from the last session and how many came back.
@@ -820,16 +814,12 @@ impl Platform {
                     kind,
                     resource,
                     event,
-                    expected_path,
+                    is_exact,
                     showing,
                 } => {
-                    let opening = if showing.is_in_place() {
-                        Opening::ForAPlace
-                    } else {
-                        Opening::AsLeft
-                    };
-                    let index =
-                        self.load_document(&kind, &resource, opening, expected_path.as_deref())?;
+                    // A jump goes to a place of its own.
+                    let as_left = !showing.is_in_place();
+                    let index = self.load_document(&kind, &resource, as_left, is_exact)?;
                     let id = self.shell.documents()[index].id;
                     if !showing.is_look() {
                         self.shell.keep_document(id);
@@ -862,8 +852,7 @@ impl Platform {
                         .to_str()
                         .ok_or_else(|| CommandError::failed("This file path is not UTF-8"))?;
                     if self.shell.document(host).is_some() {
-                        let index =
-                            self.load_document(&kind, resource, Opening::ForAPlace, Some(&path))?;
+                        let index = self.load_document(&kind, resource, false, true)?;
                         self.shell.hold(host, self.shell.documents()[index].id);
                     }
                 }
@@ -889,20 +878,23 @@ impl Platform {
         &mut self,
         kind: &DocumentKind,
         resource: &str,
-        opening: Opening,
+        as_left: bool,
+        is_exact: bool,
     ) -> Result<usize, CommandError> {
-        let index = self.load_document(kind, resource, opening, None)?;
+        let index = self.load_document(kind, resource, as_left, is_exact)?;
         self.shell.activate_document(index);
         Ok(index)
     }
 
-    /// Finds the open document for `resource`, or opens it without showing it.
+    /// Finds the open document for `resource`, or opens it without showing it. With
+    /// `as_left` it is as it was when the user closed it. See
+    /// [`OpenRequest::is_exact`] for the last one.
     fn load_document(
         &mut self,
         kind: &DocumentKind,
         resource: &str,
-        opening: Opening,
-        expected_path: Option<&Path>,
+        as_left: bool,
+        is_exact: bool,
     ) -> Result<usize, CommandError> {
         let (owner, factory) = self
             .contributions
@@ -912,69 +904,46 @@ impl Platform {
             .ok_or_else(|| {
                 CommandError::Failed(format!("no module can open documents of kind `{kind}`"))
             })?;
-        let opened_path = factory
-            .open_path(resource)
-            .and_then(|path| std::path::absolute(path).ok());
         let resource = factory.identify(resource)?;
-        if let Some(expected) = expected_path
-            && (Path::new(&resource) != expected
-                || !expected.canonicalize().is_ok_and(|path| path == expected)
-                || !expected
-                    .symlink_metadata()
-                    .is_ok_and(|metadata| metadata.is_file()))
-        {
-            return Err(CommandError::failed(format!(
-                "Cannot open {}: the working path changed before opening",
-                expected.display()
-            )));
-        }
-        let resource = resource.as_str();
-        if let Some(index) = self.shell.find_document(kind, resource) {
-            self.shell.remember_open_path(index, opened_path, resource);
+        if let Some(index) = self.shell.find_document(kind, &resource) {
             return Ok(index);
         }
-        let backing_file = factory.backing_file(resource);
-        let file_identity = backing_file
-            .as_deref()
-            .and_then(crate::document_file::FileIdentity::at);
+        let backing_file = factory.backing_file(&resource);
         if let Some(path) = &backing_file
-            && let Some(reason) = self.shell.file_reservation_reason(path, file_identity)
+            && let Some(reason) = self.shell.file_reservation_reason(path, None)
         {
             return Err(CommandError::failed(format!(
                 "Cannot open {}: {reason}",
                 path.display()
             )));
         }
+        let id = self.shell.new_document_id();
+        let request = OpenRequest {
+            document: id,
+            resource: &resource,
+            is_exact,
+        };
         let mut cx = CommandContext {
             shell: &mut self.shell,
             services: self.services.access(Some(&owner)),
             args: None,
         };
-        let opened = factory.open_resolved(
-            resource,
-            backing_file.as_deref(),
-            file_identity,
-            opening == Opening::WithSession,
-            &mut cx,
-        )?;
-        let index = self.shell.push_document(Document {
-            id: DocumentId(0),
+        let opened = factory.open(&request, &mut cx)?;
+        let state = as_left.then(|| self.shell.closed.state(kind, &resource));
+        if let Some(state) = state.flatten() {
+            opened.provider.restore_state(state);
+        }
+        Ok(self.shell.push_document(Document {
+            id,
             resource_sequence: 0,
             kind: kind.clone(),
-            resource: resource.to_owned(),
+            resource,
             title: opened.title,
             provider: opened.provider,
             owner,
             backing_file,
             opened_paths: Default::default(),
-        });
-        self.shell.remember_open_path(index, opened_path, resource);
-        if opening == Opening::AsLeft
-            && let Some(state) = self.shell.closed.state(kind, resource)
-        {
-            (self.shell.documents()[index].provider).restore_state(state);
-        }
-        Ok(index)
+        }))
     }
 
     /// Forwards a user interaction to the provider of a view or document.
@@ -1458,6 +1427,40 @@ impl Platform {
         }
     }
 
+    /// Carries out an edit across files that a test has made, and gives its end.
+    ///
+    /// # Panics
+    ///
+    /// When it has not ended within `limit`.
+    #[cfg(feature = "test-support")]
+    pub fn carry_out(
+        &mut self,
+        edit: crate::workspace_edit::WorkspaceEdit,
+        how: crate::workspace_edit::How,
+        limit: Duration,
+    ) -> crate::workspace_edit::Finished {
+        let end = Instant::now() + limit;
+        let finished = Rc::new(RefCell::new(None));
+        let set = Rc::clone(&finished);
+        let mut cx = CommandContext {
+            shell: &mut self.shell,
+            services: self.services.access(None),
+            args: None,
+        };
+        edit.carry_out(how, &mut cx, move |end, _| {
+            set.replace(Some(end));
+        });
+        loop {
+            while self.pump() > 0 {}
+            if let Some(finished) = finished.take() {
+                return finished;
+            }
+            let left = end.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "the edit has not ended");
+            self.wait(left);
+        }
+    }
+
     /// A handle for explicit background flushes, including application shutdown.
     pub fn persistence(&self) -> Option<crate::Persistence> {
         (self.state_writer.is_some() || self.recovery.writer.is_some()).then(|| {
@@ -1512,6 +1515,9 @@ impl Platform {
     /// Ends a turn: closes restored documents that failed to load, tells
     /// document observers, then saves state and recovery text that changed.
     fn save_if_changed(&mut self) {
+        if let Some(found) = self.recovery.found.take() {
+            self.offer_recovered(found);
+        }
         self.close_failed_restores();
         self.shell.finish_closing();
         self.shell.keep_edited_preview();
@@ -1534,6 +1540,9 @@ impl Platform {
             }
         }
         self.finish_exports();
+        if self.shell.holds_saves() {
+            return;
+        }
         if let Some(writer) = &self.state_writer
             && !self.shutting_down.get()
         {
@@ -1559,7 +1568,7 @@ impl Platform {
         };
         let mut budget = MAX_RECOVERY_BYTES;
         let mut live = Vec::new();
-        let mut omitted = std::collections::HashSet::new();
+        let mut omitted = BTreeSet::new();
         for document in self.shell.documents() {
             let Some(unsaved) =
                 (document.provider.analysis_session()).and_then(|session| session.unsaved())
@@ -1597,20 +1606,16 @@ impl Platform {
         }
         let mut adopted = vec![Vec::new(); self.recovery.adopted];
         for stored in &mut self.recovery.stored {
-            let fate = advance(stored, &self.shell, &live);
-            adopted[stored.file].push((Arc::clone(&stored.document), fate));
+            adopted[stored.file].push(advance(stored, &self.shell, &live));
         }
-        self.shell.recovered_edits.retain(|edit| !edit.done());
-        let edits: Vec<_> = self
-            .shell
-            .recovered_edits
-            .iter()
-            .filter(|edit| edit.covered(&omitted))
+        self.forget_covered_edits();
+        let edits: Vec<_> = (self.shell.finished_edits.iter())
+            .filter(|edit| edit.can_be_covered(&omitted))
             .cloned()
             .collect();
         let changed = !edits.is_empty()
             || !live.is_empty()
-            || (adopted.iter().flatten()).any(|(_, fate)| *fate != recovery::Fate::Keep);
+            || adopted.iter().flatten().any(|fate| *fate != Fate::Keep);
         if !changed && !self.recovery.written {
             return;
         }
@@ -1629,40 +1634,32 @@ impl Platform {
         );
     }
 
-    /// Rolls back interrupted disk edits before opening documents and reports the outcome.
-    fn recover_workspace_edits(&mut self, directory: &Path) -> Option<String> {
-        let notices = match crate::workspace_recovery::recover(directory) {
-            Ok(notices) => notices,
-            Err(error) => vec![crate::workspace_recovery::Notice {
-                message: format!("Cannot inspect interrupted workspace edits: {error}"),
-                warning: true,
-            }],
-        };
-        let mut status = None;
-        for notice in notices {
-            self.shell
-                .trace_mut()
-                .record("workspace_edit.recovery", &notice.message);
-            self.shell.output().append(
-                &notice.message,
-                if notice.warning {
-                    Tone::Warning
-                } else {
-                    Tone::Info
-                },
-            );
-            if status.is_none() || notice.warning {
-                status = Some(notice.message);
+    /// Deletes the journals whose unsaved texts this session's file has by now.
+    fn forget_covered_edits(&mut self) {
+        let host = self.services.access(None).host();
+        for edit in &mut self.shell.finished_edits {
+            if !edit.is_covered() || std::mem::replace(&mut edit.is_asked, true) {
+                continue;
             }
+            let journal = edit.journal.clone();
+            let question = ForgetEdit(journal.clone());
+            let forgotten = move |result, cx: &mut CommandContext<'_>| match result {
+                Ok(()) => (cx.shell.finished_edits).retain(|edit| edit.journal != journal),
+                // The next start deletes it.
+                Err(error) => cx.shell.output().append(
+                    format!("Cannot delete {journal}, which is needed no more: {error}"),
+                    Tone::Warning,
+                ),
+            };
+            host.ask(question, forgotten).detach();
         }
-        status
     }
 
     /// Takes over the recovery files of interrupted sessions in `directory`
-    /// and starts writing this session's own file. A file that cannot be read
-    /// safely is left untouched; a live session's file is never opened.
-    fn start_recovery(&mut self, directory: &Path) {
-        let sessions = match recovery::open(directory) {
+    /// and starts writing this session's own file. A live session's file is never
+    /// opened. What was left is offered once the interrupted edits are taken back.
+    fn start_recovery(&mut self, files: &Files, directory: &Path, shared: SharedFiles) {
+        let sessions = match recovery::open(files, directory) {
             Ok(sessions) => sessions,
             Err(error) => {
                 self.shell.edit_recovery_error = Some(error.to_string());
@@ -1676,121 +1673,70 @@ impl Platform {
                 return;
             }
         };
-        self.shell.edit_recovery = Some(crate::workspace_recovery::Location {
-            directory: directory.to_owned(),
-            drafts: sessions.own.store.path().to_owned(),
-        });
+        self.shell.edit_recovery =
+            (sessions.own.store.path().file_name()).map(|name| name.to_string_lossy().into_owned());
         for problem in sessions.problems {
             self.shell.output().append(problem, Tone::Warning);
         }
-        let mut loaded = Vec::new();
-        for mut session in sessions.abandoned {
-            match self.adopt(&mut session) {
-                Adoption::Text(file) => loaded.push((session, file)),
-                Adoption::Empty => self.retire_recovery(&session),
-                Adoption::Untouched => {}
-            }
-        }
-        if let Err(error) = recovery::discard_superseded(&mut loaded) {
-            self.shell.output().append(
-                format!("Cannot prepare recovered drafts: {error}. Drafts remain on disk."),
-                Tone::Warning,
-            );
-            loaded.clear();
-        }
-        let mut adopted = Vec::new();
-        for (session, recovered) in loaded {
-            if recovered.documents.is_empty() {
-                self.retire_recovery(&session);
-                continue;
-            }
-            let file = adopted.len();
-            let documents: Vec<_> = recovered.documents.into_iter().map(Arc::new).collect();
-            self.recovery
-                .stored
-                .extend(documents.iter().map(|document| Stored {
-                    file,
-                    document: Arc::clone(document),
-                    progress: Progress::Offered,
-                }));
-            adopted.push((session, documents));
-        }
-        self.recovery.adopted = adopted.len();
-        self.recovery.undecided = !self.recovery.stored.is_empty();
-        if self.recovery.undecided {
-            self.shell.trace_mut().record(
-                "recovery.found",
-                crate::counted(self.recovery.stored.len(), "document"),
-            );
-        }
-        let files = Arc::new(Mutex::new(Some(recovery::Files::new(
-            sessions.own,
-            adopted,
-        ))));
-        self.recovery.files = Some(Arc::clone(&files));
-        let inbox = self.services.inbox().clone();
-        match Writer::start(
+        let of_session = SessionFiles::new(sessions.own, sessions.abandoned);
+        *shared.lock().unwrap_or_else(PoisonError::into_inner) = Some(of_session);
+        self.recovery.files = Arc::clone(&shared);
+        let writer = Writer::start(
             "recovery-writer",
             RECOVERY_INTERVAL,
-            move |snapshot| match files.lock().unwrap().as_mut() {
-                Some(files) => files.save(snapshot),
-                None => Err(std::io::Error::other("recovery files were released")),
+            move |snapshot| {
+                let mut files = shared.lock().unwrap_or_else(PoisonError::into_inner);
+                match files.as_mut() {
+                    Some(files) => files.save(snapshot),
+                    None => Err(std::io::Error::other("recovery files were released")),
+                }
             },
-            wake(inbox),
-        ) {
+            wake(self.services.inbox().clone()),
+        );
+        match writer {
             Ok(writer) => self.recovery.writer = Some(writer),
             Err(error) => self.shell.output().append(
                 format!("Cannot start recovery writer: {error}"),
                 Tone::Error,
             ),
         }
+        let found = Rc::clone(&self.recovery.found);
+        let host = self.services.access(None).host();
+        let adopt = move |edits: <RecoveredEdits as Question>::Answer,
+                          cx: &mut CommandContext<'_>| {
+            show_notices(&edits.notices, cx.shell);
+            let question = AdoptDrafts {
+                handoffs: edits.handoffs,
+            };
+            let keep = move |adopted, _: &mut CommandContext<'_>| {
+                found.replace(Some(adopted));
+            };
+            cx.services.own_host().ask(question, keep).detach();
+        };
+        host.ask(RecoveredEdits, adopt).detach();
     }
 
-    fn retire_recovery(&self, session: &recovery::Owned) {
-        if let Err(error) = session.retire() {
-            self.shell.output().append(
-                format!("Cannot remove {}: {error}", session.store.path().display()),
-                Tone::Warning,
-            );
+    /// Takes over the unsaved texts of earlier sessions, for the user to decide.
+    fn offer_recovered(&mut self, found: Adopted) {
+        show_notices(&found.notices, &mut self.shell);
+        for journal in found.kept {
+            let edit = FinishedEdit::new(journal, Vec::new());
+            self.shell.finished_edits.push(edit);
         }
-    }
-
-    /// Reads one interrupted session's file and takes over its text.
-    fn adopt(&mut self, session: &mut recovery::Owned) -> Adoption {
-        let path = session.store.path().display().to_string();
-        match recovery::load(&mut session.store) {
-            Ok(LoadOutcome::Fresh) => Adoption::Empty,
-            Ok(LoadOutcome::Loaded(file)) if file.documents.is_empty() => Adoption::Empty,
-            Ok(LoadOutcome::Loaded(file)) => Adoption::Text(file),
-            Ok(LoadOutcome::Quarantined { moved_to, reason }) => {
-                self.shell.output().append(
-                    format!(
-                        "Unsaved changes at {path} could not be read ({reason}). They were kept as {} and nothing was restored.",
-                        moved_to.display()
-                    ),
-                    Tone::Warning,
-                );
-                self.shell
-                    .trace_mut()
-                    .record("recovery.quarantined", reason);
-                Adoption::Empty
-            }
-            Ok(LoadOutcome::NewerSchema { found }) => {
-                self.shell.output().append(
-                    format!(
-                        "Unsaved changes at {path} were written by a newer version (schema {found}). They were left untouched."
-                    ),
-                    Tone::Warning,
-                );
-                Adoption::Untouched
-            }
-            Err(error) => {
-                self.shell.output().append(
-                    format!("Could not read unsaved changes at {path}: {error}. They were left untouched."),
-                    Tone::Error,
-                );
-                Adoption::Untouched
-            }
+        self.recovery.adopted = found.files;
+        self.recovery.stored = (found.documents.into_iter())
+            .map(|(file, document)| Stored {
+                file,
+                document,
+                progress: Progress::Offered,
+            })
+            .collect();
+        self.recovery.undecided = !self.recovery.stored.is_empty();
+        if self.recovery.undecided {
+            self.shell.trace_mut().record(
+                "recovery.found",
+                crate::counted(self.recovery.stored.len(), "document"),
+            );
         }
     }
 
@@ -1843,58 +1789,39 @@ impl Platform {
         self.save_if_changed();
     }
 
-    /// Opens one document and hands it `text`, reporting a failure. Acceptance
-    /// is judged on the document that received the text, because a legacy
-    /// draft's resource may be an alias of its key. A keyed draft is refused
-    /// when its resource now opens as a different file, so edits made to one
-    /// file are never handed to another.
+    /// Opens one document and hands it `text`, reporting a failure. The document
+    /// refuses a path that leads to another file by now, so edits made to one file are
+    /// never handed to another.
     fn restore_document(&mut self, stored: &StoredDocument, text: RecoveredText) -> Progress {
-        let event = crate::document_session::SourceEvent::Recover(text.clone()).into();
-        let mut refused = None;
-        let mut target = None;
-        let result = DocumentKind::new(&stored.kind)
+        let opened = DocumentKind::new(&stored.kind)
             .map_err(|error| CommandError::Failed(error.to_string()))
             .and_then(|kind| {
-                let opened = if stored.keyed {
-                    check_saved_resource(&stored.resource)
-                        .and_then(|()| self.open_document(&kind, &stored.resource, Opening::AsLeft))
-                } else {
-                    self.open_document(&kind, &stored.resource, Opening::AsLeft)
-                };
-                opened.inspect_err(|error| {
-                    refused = stored.keyed.then(|| error.to_string());
-                })
-            })
-            .and_then(|index| {
-                let opened = &self.shell.documents()[index];
-                if stored.keyed && opened.resource != stored.resource {
-                    let reason = format!("the file now opens as {}", opened.resource);
-                    refused = Some(reason.clone());
-                    return Err(CommandError::Failed(reason));
-                }
-                let document = opened.id;
-                self.shell
-                    .restore_open_paths(index, &stored.opened_paths, &stored.resource);
-                self.shell
-                    .requests
-                    .push_back(ShellRequest::DocumentEvent { document, event });
-                self.drain_requests()?;
-                target = Some(document);
-                Ok(())
+                check_saved_resource(&stored.resource)?;
+                self.open_document(&kind, &stored.resource, true, true)
             });
-        if let Err(error) = &result {
-            self.shell.requests.clear();
-            self.shell.output().append(
-                format!(
-                    "Could not restore unsaved changes to {}: {error}. They are kept for the next start.",
-                    stored.resource
-                ),
-                Tone::Warning,
-            );
-        }
-        match refused {
-            Some(reason) => Progress::Refused(reason),
-            None => Progress::Sent(text, target),
+        let delivered = opened.and_then(|index| {
+            let document = self.shell.documents()[index].id;
+            self.shell
+                .restore_open_paths(index, &stored.opened_paths, &stored.resource);
+            let event = crate::document_session::SourceEvent::Recover(text.clone()).into();
+            self.shell
+                .requests
+                .push_back(ShellRequest::DocumentEvent { document, event });
+            self.drain_requests().map(|()| document)
+        });
+        match delivered {
+            Ok(document) => Progress::Sent(text, document),
+            Err(error) => {
+                self.shell.requests.clear();
+                self.shell.output().append(
+                    format!(
+                        "Could not restore unsaved changes to {}: {error}. They are kept for the next start.",
+                        stored.resource
+                    ),
+                    Tone::Warning,
+                );
+                Progress::Refused(error.to_string())
+            }
         }
     }
 
@@ -1913,52 +1840,51 @@ impl Platform {
             .collect()
     }
 
-    /// Writes refused draft `id` to a new file at `path` on a worker thread,
-    /// never replacing an existing entry. The draft is retired only once the
-    /// write succeeds; any failure keeps it available for another try.
+    /// Writes refused draft `id` to a new file at `path`, never replacing an
+    /// existing entry. The draft is retired only once the write succeeds; any
+    /// failure keeps it available for another try.
     pub fn save_draft_copy(&mut self, id: usize, path: PathBuf) {
-        if self
-            .shell
-            .is_read_only_source(&crate::document_file::identity(&path))
-        {
-            self.shell.set_status("Dependency source is read-only");
-            return;
-        }
         let Some(stored) = self.recovery.stored.get_mut(id) else {
             return;
         };
         let Progress::Refused(reason) = &stored.progress else {
             return;
         };
-        let reason = reason.clone();
+        stored.progress = Progress::Exporting(reason.clone());
+        let host = self.services.access(None).host();
+        let exports = Rc::clone(&self.recovery.exports);
         let text = stored.document.text.clone();
-        let (results, inbox) = (
-            Arc::clone(&self.recovery.exports),
-            self.services.inbox().clone(),
-        );
-        let spawned = std::thread::Builder::new()
-            .name("draft-copy".into())
-            .spawn(move || {
-                let result = DocumentFile::create(&path, &text).map_err(|error| error.to_string());
-                results.lock().unwrap().push(Export {
-                    draft: id,
-                    path,
-                    result,
-                });
-                wake(inbox)();
+        let asked = path.clone();
+        let finish = move |path, result| {
+            let draft = id;
+            exports.borrow_mut().push(Export {
+                draft,
+                path,
+                result,
             });
-        match spawned {
-            Ok(_) => stored.progress = Progress::Exporting(reason),
-            Err(error) => {
-                let message = format!("Cannot save a copy of the recovered changes: {error}");
-                self.shell.report_failure(message);
-            }
-        }
+        };
+        let create = move |found: Result<PathBuf, String>, cx: &mut CommandContext<'_>| {
+            let found = found.and_then(|found| match cx.shell.is_read_only_source(&found) {
+                true => Err("Dependency source is read-only".into()),
+                false => Ok(found),
+            });
+            let path = match found {
+                Ok(path) => path,
+                Err(reason) => return finish(path, Err(reason)),
+            };
+            let question = CreateFile {
+                path: path.clone(),
+                text,
+            };
+            let created = move |result, _: &mut CommandContext<'_>| finish(path, result);
+            cx.services.host().ask(question, created).detach();
+        };
+        host.ask(FindNewPath(asked), create).detach();
     }
 
     /// Applies the results of draft copies: a written copy retires its draft.
     fn finish_exports(&mut self) {
-        let done = std::mem::take(&mut *self.recovery.exports.lock().unwrap());
+        let done = self.recovery.exports.take();
         for export in done {
             let stored = &mut self.recovery.stored[export.draft];
             let Progress::Exporting(reason) = &stored.progress else {
@@ -2053,8 +1979,8 @@ impl Platform {
             let opened = DocumentKind::new(&document.kind)
                 .map_err(|error| CommandError::Failed(error.to_string()))
                 .and_then(|kind| {
-                    self.check_restore(&kind, &document.resource)?;
-                    self.open_document(&kind, &document.resource, Opening::WithSession)
+                    check_saved_resource(&document.resource)?;
+                    self.open_document(&kind, &document.resource, false, false)
                 });
             match opened {
                 Ok(index) => {
@@ -2212,17 +2138,6 @@ impl Platform {
         self.show_restore_status();
     }
 
-    /// Asks the factory of `kind` whether `resource` can come back.
-    fn check_restore(&self, kind: &DocumentKind, resource: &str) -> Result<(), CommandError> {
-        check_saved_resource(resource)?;
-        match self.contributions.document_factories.get(kind) {
-            Some((_, factory)) => factory
-                .check_restore(resource)
-                .map_err(CommandError::Failed),
-            None => Ok(()),
-        }
-    }
-
     /// Uses the saved dock layout, or keeps the default and says why.
     fn restore_layout(&mut self, saved: &Value) {
         match DockLayout::restore(saved) {
@@ -2265,18 +2180,17 @@ fn check_saved_resource(resource: &str) -> Result<(), CommandError> {
 /// accepted document that is gone, or clean, resolves its copy. A copy whose
 /// edits this snapshot keeps is replaced; the writer drops it only once that
 /// snapshot is written.
-fn advance(stored: &mut Stored, shell: &Shell, live: &[recovery::Live]) -> recovery::Fate {
-    use recovery::Fate;
-    if let Progress::Sent(sent, Some(id)) = &stored.progress {
-        let session = shell
-            .document(*id)
-            .and_then(|doc| doc.provider.analysis_session());
-        if let Some(session) = session {
+fn advance(stored: &mut Stored, shell: &Shell, live: &[recovery::Live]) -> Fate {
+    if let Progress::Sent(sent, id) = &stored.progress {
+        let provider = shell.document(*id).map(|document| &document.provider);
+        if let Some(session) = provider.and_then(|provider| provider.analysis_session()) {
             if session.accepted(sent) {
                 stored.progress = Progress::Accepted(*id);
             } else if session.is_read_only() {
                 stored.progress = Progress::Refused("Dependency source is read-only".into());
             }
+        } else if let Some(Err(reason)) = provider.and_then(|provider| provider.loaded()) {
+            stored.progress = Progress::Refused(reason);
         }
     }
     let Progress::Accepted(id) = stored.progress else {
@@ -2296,6 +2210,23 @@ fn advance(stored: &mut Stored, shell: &Shell, live: &[recovery::Live]) -> recov
         }
         Some(_) if live.iter().any(|live| live.document == id) => Fate::Replaced,
         _ => Fate::Keep,
+    }
+}
+
+/// Tells the user what became of the work of earlier sessions.
+fn show_notices(notices: &[Notice], shell: &mut Shell) {
+    for notice in notices {
+        shell.trace_mut().record("recovery.notice", &notice.message);
+        let tone = if notice.is_warning {
+            Tone::Warning
+        } else {
+            Tone::Info
+        };
+        shell.output().append(&notice.message, tone);
+    }
+    let warning = notices.iter().rfind(|notice| notice.is_warning);
+    if let Some(notice) = warning.or(notices.first()) {
+        shell.set_status(&notice.message);
     }
 }
 
@@ -2326,9 +2257,7 @@ impl Drop for Platform {
             complain(format_args!("the state could not be saved: {error}"));
         }
         // A write that outlived the flush keeps its locks until it returns.
-        if let Some(files) = &self.recovery.files
-            && let Ok(mut files) = files.try_lock()
-        {
+        if let Ok(mut files) = self.recovery.files.try_lock() {
             files.take();
         }
     }

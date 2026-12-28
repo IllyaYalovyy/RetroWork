@@ -10,8 +10,8 @@ use std::{
 use retrowork_language_server::{LanguageServers, MENU_CODE, RequestError, RequestHandle};
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, CommandDefinition, CommandError, CommandId,
-    DocumentFactory, DocumentId, DocumentKind, MenuId, OpenedDocument, Shell, SourceModel,
-    TextPoint, ViewContent, ViewProvider,
+    DocumentFactory, DocumentId, DocumentKind, MenuId, OpenRequest, OpenedDocument, Shell,
+    SourceModel, TextPoint, ViewContent, ViewProvider,
 };
 use retrowork_projects::ProjectWorkspace;
 use serde::Deserialize;
@@ -254,12 +254,12 @@ fn with_policy(reason: String, proc_macros: bool) -> String {
 impl DocumentFactory for Expansions {
     fn open(
         &self,
-        resource: &str,
+        request: &OpenRequest<'_>,
         _: &mut CommandContext<'_>,
     ) -> Result<OpenedDocument, CommandError> {
         self.opening
             .borrow_mut()
-            .take_if(|(key, _)| key == resource)
+            .take_if(|(key, _)| key == request.resource)
             .map(|(_, document)| document)
             .ok_or_else(|| CommandError::failed("Run Expand Macro from the Rust source"))
     }

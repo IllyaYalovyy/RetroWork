@@ -13,7 +13,6 @@ fn expect_prompt(ui: &mut Ui<'_>) {
 
 #[gpui::test]
 fn a_shell_in_the_window_takes_the_keys_and_leads_to_files(cx: &mut TestAppContext) {
-    cx.background_executor.allow_parking();
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path().canonicalize().unwrap().join("project");
     fs::create_dir(&root).unwrap();

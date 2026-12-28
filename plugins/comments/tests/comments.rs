@@ -17,8 +17,8 @@ use retrowork_comments::{
 use retrowork_editor::{COMMAND_SAVE, DOCUMENT_SOURCE, EditorModule};
 use retrowork_platform::{
     ChooserModel, CommandError, CommandId, DesktopRequest, DocumentId, DocumentKind, FileCount,
-    FocusTarget, GutterShape, NativeValue, Platform, StateStore, TextPoint, Tone, ViewContent,
-    ViewEvent, ViewId, ViewLocation, ViewTarget,
+    FocusTarget, GutterShape, NativeValue, Platform, TextPoint, Tone, ViewContent, ViewEvent,
+    ViewId, ViewLocation, ViewTarget,
     document_session::{DocumentSession, LineTint, SourceEvent},
     test_support::write_script,
 };
@@ -104,7 +104,7 @@ impl Fixture {
             .module(CommentsModule::with_folder(Some(
                 self.state.join("comments"),
             )))
-            .state_store(StateStore::new(self.state.join("state.json")))
+            .state_file(self.state.join("state.json"))
             .build();
         assert!(platform.modules().iter().all(|module| module.is_active()));
         platform

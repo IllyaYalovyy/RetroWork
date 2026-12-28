@@ -10,16 +10,15 @@ use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
-    thread::JoinHandle,
 };
 
 /// The document that shows a file, its revision and the state of its file when
 /// the search began.
 pub(crate) type SessionVersions = HashMap<PathBuf, (DocumentId, u64, u64)>;
 
-/// What a replacement changes, or the way back, and what it leaves out.
-pub(super) struct Plan {
-    pub edit: WorkspaceEdit,
+/// What is known of a replacement, or of the way back, besides its edit.
+#[derive(Default)]
+pub(super) struct Pending {
     /// Whether this replaces something. It takes a replacement back otherwise.
     pub forward: bool,
     /// How many matches are replaced in each file.
@@ -30,63 +29,45 @@ pub(super) struct Plan {
     pub skipped: Vec<String>,
 }
 
-/// A plan that a worker carries out.
-pub(super) struct Pending {
-    pub plan: Plan,
-    pub _worker: JoinHandle<()>,
-}
-
-impl Plan {
-    /// The edit of the lines of `files` that are not in `unchecked`, by path and
-    /// number. The files are changed in the order of their paths.
-    pub fn new(
-        files: &[FileHits],
-        unchecked: &HashSet<(PathBuf, usize)>,
-        versions: &SessionVersions,
-        shell: &Shell,
-    ) -> Result<Self, EditError> {
-        let mut changes = Vec::new();
-        let mut plan = Self::undo(WorkspaceEdit::new(Vec::new())?);
-        plan.forward = true;
-        let mut files: Vec<_> = files.iter().collect();
-        files.sort_by(|a, b| a.path.cmp(&b.path));
-        for file in files {
-            let Some(replaced) = &file.replaced else {
+/// The edit of the lines of `files` that are not in `unchecked`, by path and
+/// number. The files are changed in the order of their paths.
+pub(super) fn plan(
+    files: &[FileHits],
+    unchecked: &HashSet<(PathBuf, usize)>,
+    versions: &SessionVersions,
+    shell: &Shell,
+) -> Result<(WorkspaceEdit, Pending), EditError> {
+    let mut changes = Vec::new();
+    let mut pending = Pending {
+        forward: true,
+        ..Pending::default()
+    };
+    let mut files: Vec<_> = files.iter().collect();
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    for file in files {
+        let Some(replaced) = &file.replaced else {
+            continue;
+        };
+        let is_checked = |row| !unchecked.contains(&(file.path.clone(), row));
+        let Some((after, matches)) = after(replaced, is_checked) else {
+            continue;
+        };
+        let target = match target(&file.path, replaced, versions, shell) {
+            Ok(target) => target,
+            Err(error) => {
+                pending.skipped.push(error.to_string());
                 continue;
-            };
-            let is_checked = |row| !unchecked.contains(&(file.path.clone(), row));
-            let Some((after, matches)) = after(replaced, is_checked) else {
-                continue;
-            };
-            let target = match target(&file.path, replaced, versions, shell) {
-                Ok(target) => target,
-                Err(error) => {
-                    plan.skipped.push(error.to_string());
-                    continue;
-                }
-            };
-            let image = match target.closed() {
-                Some((_, before)) => before.with_text(after),
-                None => FileImage::new(after),
-            };
-            changes.push(target.change(Some(image), Vec::new(), None)?);
-            plan.roots.insert(file.root.clone());
-            plan.matches.insert(file.path.clone(), matches);
-        }
-        plan.edit = WorkspaceEdit::new(changes)?;
-        Ok(plan)
+            }
+        };
+        let image = match target.closed() {
+            Some((_, before)) => before.with_text(after),
+            None => FileImage::new(after),
+        };
+        changes.push(target.change(Some(image), Vec::new(), None)?);
+        pending.roots.insert(file.root.clone());
+        pending.matches.insert(file.path.clone(), matches);
     }
-
-    /// The way back after `edit`.
-    pub fn undo(edit: WorkspaceEdit) -> Self {
-        Self {
-            edit,
-            forward: false,
-            matches: HashMap::new(),
-            roots: HashSet::new(),
-            skipped: Vec::new(),
-        }
-    }
+    Ok((WorkspaceEdit::new(changes)?, pending))
 }
 
 /// The text with its parts replaced in the rows that pass the test, and how many
@@ -116,13 +97,7 @@ fn target(
             let version = (versions.get(path).copied())
                 .ok_or_else(|| EditError::at(path, "the document cannot be edited"))?;
             let disk = (disk.as_ref().as_ref()).map_err(|error| EditError::at(path, error))?;
-            Target::scanned_session(
-                shell,
-                path.to_owned(),
-                MAX_SOURCE_BYTES,
-                version,
-                disk.clone(),
-            )
+            Target::scanned_session(shell, path.to_owned(), MAX_SOURCE_BYTES, version, *disk)
         }
     }
 }

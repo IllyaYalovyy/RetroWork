@@ -14,7 +14,6 @@ pub(super) fn row(file: &str) -> String {
 
 /// Commits a few files in `root`, changes some, and opens the folder.
 pub(super) fn project_window(cx: &mut TestAppContext, root: &Path) -> Headless {
-    cx.background_executor.allow_parking();
     fs::create_dir(root.join("sub")).unwrap();
     for name in ["a.txt", "b.txt", "sub/c.txt"] {
         fs::write(root.join(name), format!("text of {name}\n")).unwrap();

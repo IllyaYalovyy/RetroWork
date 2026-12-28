@@ -27,7 +27,7 @@ use retrowork_line_tests::LineTestsModule;
 use retrowork_local_history::LocalHistoryModule;
 use retrowork_log_stats::LogStatsModule;
 use retrowork_logs::LogsModule;
-use retrowork_platform::{Platform, StateStore, Tone, load_packages};
+use retrowork_platform::{Platform, Tone, here, load_packages};
 use retrowork_projects::ProjectsModule;
 use retrowork_rust::RustModule;
 use retrowork_suggestions::SuggestionsModule;
@@ -277,7 +277,7 @@ pub fn build_platform(options: &Options) -> Platform {
     }
     let mut problems = Vec::new();
     if let Some(directory) = &options.packages {
-        let (packages, errors) = load_packages(directory);
+        let (packages, errors) = load_packages(here().files(), directory);
         problems.extend(errors.into_iter().map(|error| error.to_string()));
         for package in packages {
             builder = builder.module(package);
@@ -288,7 +288,7 @@ pub fn build_platform(options: &Options) -> Platform {
     }
     if let Some(directory) = &options.state_dir {
         builder = builder
-            .state_store(StateStore::new(directory.join("state.json")))
+            .state_file(directory.join("state.json"))
             .recovery_directory(directory);
     }
     if !options.restore {

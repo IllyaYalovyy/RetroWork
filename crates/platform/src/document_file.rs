@@ -1,23 +1,29 @@
 //! Bounded UTF-8 file snapshots and conflict-checked replacement.
 //!
-//! These operations perform filesystem I/O and belong on a worker thread.
-//! Snapshots preserve BOMs and line endings without interpreting them.
+//! These functions may wait for a disk or a network, so works call them beside the
+//! files. Snapshots preserve BOMs and line endings without interpreting them.
 
 use std::{
     collections::BTreeMap,
-    fs::{self, File, Metadata},
-    io::{Read, Write},
+    ffi::OsString,
+    io::{ErrorKind, Read as _, Write as _},
+    ops::Deref,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, TryLockError, Weak},
 };
 
+pub use retrowork_host::files::Identity as FileIdentity;
+use retrowork_host::files::{Attributes, File, Files, Metadata, Open, TemporaryFile};
 use ropey::Rope;
-use sha2::{Digest as _, Sha256};
+use serde::{Deserialize, Serialize};
+use sha2::Sha256;
 
 use crate::words::size;
 
+mod new_file;
 mod view;
 
+pub use new_file::{CreateFile, EnsureFile, FindNewPath};
 pub use view::FileView;
 
 /// A file operation that could not complete. Failed saves retain the loaded baseline.
@@ -74,13 +80,13 @@ pub enum FileError {
 /// Hard links, bind mounts, case-insensitive spellings and dangling symlinks are
 /// not recognized: each remains its own document. Only metadata is read, but it
 /// can still block on a slow filesystem.
-pub fn identity(path: &Path) -> PathBuf {
-    if let Ok(resolved) = fs::canonicalize(path) {
+pub fn identity(files: &Files, path: &Path) -> PathBuf {
+    if let Ok(resolved) = files.canonicalize(path) {
         return resolved;
     }
     let resolved = path.file_name().and_then(|name| {
         let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
-        let parent = fs::canonicalize(parent.unwrap_or(Path::new("."))).ok()?;
+        let parent = files.canonicalize(parent.unwrap_or(Path::new("."))).ok()?;
         Some(parent.join(name))
     });
     resolved.unwrap_or_else(|| path.to_path_buf())
@@ -89,13 +95,25 @@ pub fn identity(path: &Path) -> PathBuf {
 /// Runs the final version check and replacement exclusively for this path.
 /// Returns `None` if another workbench writer is publishing it. Stage and
 /// flush the replacement first. Other processes can still change the file.
-pub fn try_file_publication<T>(path: &Path, publish: impl FnOnce() -> T) -> Option<T> {
-    static FILES: Mutex<BTreeMap<PathBuf, Weak<Mutex<()>>>> = Mutex::new(BTreeMap::new());
-    let path = identity(path);
+pub fn try_file_publication<T>(
+    files: &Files,
+    path: &Path,
+    publish: impl FnOnce() -> T,
+) -> Option<T> {
+    /// The writers by the folder of their file and its name there.
+    type Writers = BTreeMap<(FileIdentity, OsString), Weak<Mutex<()>>>;
+    static WRITERS: Mutex<Writers> = Mutex::new(BTreeMap::new());
+    let path = identity(files, path);
+    let folder = path.parent().and_then(|folder| files.metadata(folder).ok());
+    let (Some(folder), Some(name)) = (folder, path.file_name()) else {
+        // Nothing can be published there, and `publish` can say why.
+        return Some(publish());
+    };
+    let key = (folder.identity, name.to_owned());
     let writer = {
-        let mut files = FILES.lock().unwrap();
-        files.retain(|_, writer| writer.strong_count() > 0);
-        let entry = files.entry(path).or_default();
+        let mut writers = WRITERS.lock().unwrap();
+        writers.retain(|_, writer| writer.strong_count() > 0);
+        let entry = writers.entry(key).or_default();
         entry.upgrade().unwrap_or_else(|| {
             let writer = Arc::new(Mutex::new(()));
             *entry = Arc::downgrade(&writer);
@@ -110,82 +128,22 @@ pub fn try_file_publication<T>(path: &Path, publish: impl FnOnce() -> T) -> Opti
     Some(publish())
 }
 
-/// Identifies one existing file independently of how its name is spelled.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
-pub struct FileIdentity {
-    volume: u64,
-    index: u64,
+/// Which regular file is at `path` itself, if there is one.
+pub fn file_identity(files: &Files, path: &Path) -> Option<FileIdentity> {
+    files.symlink_metadata(path).ok().and_then(regular_identity)
 }
 
-impl FileIdentity {
-    /// Captures identity for a normalized path. This may perform filesystem I/O.
-    pub fn at(path: &Path) -> Option<Self> {
-        named_file(path).ok()?.1
-    }
-
-    /// Captures identity from an open descriptor and its metadata.
-    pub fn from_file(file: &File, metadata: &Metadata) -> Option<Self> {
-        if !metadata.is_file() {
-            return None;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let _ = file;
-            Some(Self {
-                volume: metadata.dev(),
-                index: metadata.ino(),
-            })
-        }
-        #[cfg(windows)]
-        {
-            let handle = winapi_util::Handle::from_file(file.try_clone().ok()?);
-            let info = winapi_util::file::information(&handle).ok()?;
-            let index = info.file_index();
-            (index != 0).then_some(Self {
-                volume: info.volume_serial_number(),
-                index,
-            })
-        }
-        #[cfg(not(any(unix, windows)))]
-        {
-            let _ = file;
-            None
-        }
-    }
-}
-
-/// Reads the named entry without following a final symlink.
-fn named_file(path: &Path) -> std::io::Result<(Metadata, Option<FileIdentity>)> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt as _;
-        let file = windows_open_options().access_mode(0).open(path)?;
-        let metadata = file.metadata()?;
-        let identity = FileIdentity::from_file(&file, &metadata);
-        Ok((metadata, identity))
-    }
-    #[cfg(not(windows))]
-    {
-        let metadata = fs::symlink_metadata(path)?;
-        #[cfg(unix)]
-        let identity = {
-            use std::os::unix::fs::MetadataExt;
-            metadata.is_file().then(|| FileIdentity {
-                volume: metadata.dev(),
-                index: metadata.ino(),
-            })
-        };
-        #[cfg(not(unix))]
-        let identity = None;
-        Ok((metadata, identity))
-    }
+/// Which file `metadata` describes, if it is a regular one.
+fn regular_identity(metadata: Metadata) -> Option<FileIdentity> {
+    metadata.is_file().then_some(metadata.identity)
 }
 
 /// What one bounded read found at a document's path.
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 pub enum Disk {
-    /// The file loaded as a new baseline.
+    /// The file still has the text that was known before.
+    Same(Baseline),
+    /// The file with another text.
     Present(DocumentFile),
     /// Nothing exists at the path any more.
     Missing,
@@ -195,33 +153,27 @@ pub enum Disk {
         reason: String,
         /// What could be learned about the file without reading it.
         metadata: Metadata,
-        /// Which file it is, when the system can tell.
-        identity: Option<FileIdentity>,
     },
     /// Something exists that cannot be a document: the reason is for display.
     Unreadable(String, Option<FileIdentity>),
 }
 
+/// The SHA-256 of a text. Equal digests mean equal text.
+pub type Digest = [u8; 32];
+
 /// Exclusively creates the resolved path, writes its contents and flushes them.
 /// Leaves the new entry in place on a write error, since the name may already
 /// identify a different file by the time cleanup runs.
-fn create_new_file(path: &Path, text: &str) -> Result<File, FileError> {
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(path)?;
+fn create_new_file(files: &Files, path: &Path, text: &str) -> Result<File, FileError> {
+    let mut file = files.open_with(path, Open::new_file())?;
     file.write_all(text.as_bytes())
-        .and_then(|()| file.sync_all())
+        .and_then(|()| file.sync())
         .map_err(FileError::WriteNew)?;
     Ok(file)
 }
 
 /// What a Save As destination holds, with its path resolved.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Destination {
     /// Nothing exists at the path.
     New(PathBuf),
@@ -235,26 +187,23 @@ impl Destination {
     /// other special files and files that cannot be written.
     ///
     /// Streams the entire existing file if readable, otherwise checks metadata.
-    /// Call it on a worker thread.
-    pub fn inspect(path: &Path) -> Result<Self, FileError> {
-        let path = resolve(path)?;
-        let (metadata, identity) = match named_file(&path) {
-            Ok(entry) => entry,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Self::New(path));
-            }
+    pub fn inspect(files: &Files, path: &Path) -> Result<Self, FileError> {
+        let path = resolve(files, path)?;
+        let metadata = match files.symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Self::New(path)),
             Err(error) => return Err(error.into()),
         };
         require_regular(&metadata)?;
-        let (_, _, version) = inspect_existing(&path, &metadata, identity, true)?;
+        let (_, version) = inspect_existing(files, &path, metadata, true)?;
         Ok(Self::Existing(Replacement { path, version }))
     }
 
-    /// The inspected identity of an existing file, when available.
+    /// The inspected identity of an existing file.
     pub fn file_identity(&self) -> Option<FileIdentity> {
         match self {
             Self::New(_) => None,
-            Self::Existing(target) => target.version.identity,
+            Self::Existing(target) => Some(target.version.metadata.identity),
         }
     }
 
@@ -268,7 +217,7 @@ impl Destination {
 }
 
 /// An existing file as it was when the user was asked to replace it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Replacement {
     path: PathBuf,
     version: Version,
@@ -281,698 +230,424 @@ impl Replacement {
     }
 
     /// Holds the inspected file open and verifies its current version and writability.
-    fn unchanged(&self) -> Result<(File, Metadata), FileError> {
-        let still_names_version = || {
-            named_file(&self.path)
-                .is_ok_and(|(metadata, identity)| self.version.matches_entry(&metadata, identity))
-        };
-        let (metadata, identity) = match named_file(&self.path) {
-            Ok((metadata, identity)) if self.version.matches_entry(&metadata, identity) => {
-                (metadata, identity)
-            }
+    fn unchanged(&self, files: &Files) -> Result<File, FileError> {
+        let metadata = match files.symlink_metadata(&self.path) {
+            Ok(metadata) if metadata == self.version.metadata => metadata,
             Err(error)
-                if !matches!(
-                    error.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                ) =>
+                if !matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
             {
                 return Err(error.into());
             }
             _ => return Err(FileError::DestinationChanged),
         };
-        let (file, metadata, current) = match inspect_existing(
-            &self.path,
-            &metadata,
-            identity,
-            self.version.digest.is_some(),
-        ) {
-            Err(_) if !still_names_version() => return Err(FileError::DestinationChanged),
+        let hashes = self.version.digest.is_some();
+        let (file, current) = match inspect_existing(files, &self.path, metadata, hashes) {
+            Err(_) if !names(files, &self.path, &self.version.metadata) => {
+                return Err(FileError::DestinationChanged);
+            }
             inspected => inspected?,
         };
         if current != self.version {
             return Err(FileError::DestinationChanged);
         }
-        Ok((file, metadata))
+        Ok(file)
     }
 }
 
-/// Identifies one state of a file: which file it is, its size, the times its
-/// contents and metadata last changed, and a digest when the file can be read.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Identifies one state of a file: what the system knows about it, and a digest
+/// when the file can be read.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Version {
-    stamp: Stamp,
-    identity: Option<FileIdentity>,
-    digest: Option<[u8; 32]>,
+    metadata: Metadata,
+    digest: Option<Digest>,
 }
 
 impl Version {
-    fn matches_entry(&self, metadata: &Metadata, identity: Option<FileIdentity>) -> bool {
-        metadata.is_file() && stamp(metadata) == self.stamp && identity == self.identity
-    }
-
-    /// Hashes a freshly opened descriptor up to its recorded size and checks
-    /// that it still has the same length and metadata after the read.
-    fn read(
-        mut file: &File,
-        initial: Stamp,
-        identity: Option<FileIdentity>,
-    ) -> Result<Self, FileError> {
-        let size = initial.size;
-        let mut digest = Sha256::new();
-        if std::io::copy(&mut file.take(size), &mut digest)? != size
+    /// Hashes a freshly opened file up to its recorded size and checks that
+    /// nothing is known to have changed after the read.
+    fn read(file: &File, metadata: Metadata) -> Result<Self, FileError> {
+        let mut digest: Sha256 = sha2::Digest::new();
+        let mut file = file.clone();
+        if std::io::copy(&mut (&mut file).take(metadata.size), &mut digest)? != metadata.size
             || file.read(&mut [0])? != 0
-            || stamp(&file.metadata()?) != initial
+            || file.metadata()? != metadata
         {
             return Err(FileError::DestinationChanged);
         }
         Ok(Self {
-            stamp: initial,
-            identity,
-            digest: Some(digest.finalize().into()),
+            metadata,
+            digest: Some(sha2::Digest::finalize(digest).into()),
         })
     }
 }
 
-/// Opens a writable target without truncating it. A write-only descriptor
-/// still provides checked metadata and lets staging preserve its attributes.
+/// Whether `path` itself still is the file that `metadata` describes, unchanged.
+fn names(files: &Files, path: &Path, metadata: &Metadata) -> bool {
+    (files.symlink_metadata(path)).is_ok_and(|found| found == *metadata)
+}
+
+/// Opens a writable target without truncating it. A file that can only be
+/// written still gives checked metadata and lets staging preserve its attributes.
 fn inspect_existing(
+    files: &Files,
     path: &Path,
-    named: &Metadata,
-    named_identity: Option<FileIdentity>,
+    named: Metadata,
     hash_contents: bool,
-) -> Result<(File, Metadata, Version), FileError> {
-    check_writable(path, named)?;
-    let (file, metadata, readable) = match open_checked(path, false) {
+) -> Result<(File, Version), FileError> {
+    check_writable(files, path, &named)?;
+    let (file, metadata, readable) = match open_checked(files, path, Open::read()) {
         Ok((file, metadata)) => (file, metadata, true),
-        Err(FileError::Io(error)) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-            let (file, metadata) = open_checked(path, true)?;
+        Err(FileError::Io(error)) if error.kind() == ErrorKind::PermissionDenied => {
+            let (file, metadata) = open_checked(files, path, Open::change().without_reading())?;
             (file, metadata, false)
         }
         Err(error) => return Err(error),
     };
-    let initial = stamp(named);
-    let identity = FileIdentity::from_file(&file, &metadata);
-    if stamp(&metadata) != initial || identity != named_identity {
+    if metadata != named {
         return Err(FileError::DestinationChanged);
     }
     let version = if readable && hash_contents {
-        Version::read(&file, initial, identity)?
+        Version::read(&file, metadata)?
     } else {
         Version {
-            stamp: initial,
-            identity,
+            metadata,
             digest: None,
         }
     };
-    let (current, identity) = named_file(path)?;
-    if !version.matches_entry(&current, identity) {
-        return Err(FileError::DestinationChanged);
-    }
-    Ok((file, metadata, version))
-}
-
-/// Unix metadata used to detect changes before replacement.
-#[cfg(unix)]
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Stamp {
-    size: u64,
-    modified: [i64; 2],
-    mode: u32,
-    owner: u32,
-    group: u32,
-    links: u64,
-    changed: [i64; 2],
-}
-
-/// File length, timestamps and permissions available through portable metadata.
-#[cfg(not(unix))]
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Stamp {
-    size: u64,
-    modified: Option<std::time::SystemTime>,
-    created: Option<std::time::SystemTime>,
-    read_only: bool,
-}
-
-/// Captures size, modification time, permissions, ownership, link count and ctime.
-#[cfg(unix)]
-fn stamp(metadata: &Metadata) -> Stamp {
-    use std::os::unix::fs::MetadataExt;
-    Stamp {
-        size: metadata.size(),
-        modified: [metadata.mtime(), metadata.mtime_nsec()],
-        mode: metadata.mode(),
-        owner: metadata.uid(),
-        group: metadata.gid(),
-        links: metadata.nlink(),
-        changed: [metadata.ctime(), metadata.ctime_nsec()],
+    if names(files, path, &metadata) {
+        Ok((file, version))
+    } else {
+        Err(FileError::DestinationChanged)
     }
 }
 
-/// Captures the portable metadata used to detect replacement conflicts.
-#[cfg(not(unix))]
-fn stamp(metadata: &Metadata) -> Stamp {
-    Stamp {
-        size: metadata.len(),
-        modified: metadata.modified().ok(),
-        created: metadata.created().ok(),
-        read_only: metadata.permissions().readonly(),
-    }
-}
-
-/// Rejects files with no write permission or that this process cannot write.
-fn check_writable(path: &Path, metadata: &Metadata) -> Result<(), FileError> {
-    if metadata.permissions().readonly() {
+/// Rejects files with no write permission or that this user cannot write.
+fn check_writable(files: &Files, path: &Path, metadata: &Metadata) -> Result<(), FileError> {
+    if is_read_only(metadata) {
         return Err(FileError::ReadOnly);
     }
-    #[cfg(unix)]
-    {
-        match rustix::fs::access(path, rustix::fs::Access::WRITE_OK) {
-            Ok(()) => {}
-            Err(rustix::io::Errno::ACCESS | rustix::io::Errno::ROFS) => {
-                return Err(FileError::ReadOnly);
-            }
-            Err(error) => return Err(std::io::Error::from(error).into()),
-        }
-    }
-    #[cfg(windows)]
-    match open_checked(path, true) {
-        Ok(_) => {}
-        Err(FileError::Io(error)) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-            return Err(FileError::ReadOnly);
-        }
-        Err(error) => return Err(error),
-    }
-    #[cfg(not(any(unix, windows)))]
-    let _ = path;
-    Ok(())
+    files
+        .check_writable(path)
+        .map_err(|error| match error.kind() {
+            ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem => FileError::ReadOnly,
+            _ => error.into(),
+        })
+}
+
+/// Whether nobody may write the file.
+fn is_read_only(metadata: &Metadata) -> bool {
+    metadata.mode & 0o222 == 0
 }
 
 /// The canonical parent of `path` joined with its name. The name itself is not
 /// followed.
-fn resolve(path: &Path) -> Result<PathBuf, FileError> {
+fn resolve(files: &Files, path: &Path) -> Result<PathBuf, FileError> {
     let name = path.file_name().ok_or(FileError::NotRegular)?;
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    Ok(fs::canonicalize(parent)?.join(name))
+    Ok(files.canonicalize(parent)?.join(name))
 }
 
-/// Flushes a temporary file with the source descriptor's replacement metadata.
-fn stage(
+/// Flushes a temporary file that has the text and the properties. Without any it has
+/// those of a new file.
+pub(crate) fn stage(
+    files: &Files,
     directory: &Path,
     text: &str,
-    source: &File,
-    metadata: &Metadata,
-) -> Result<tempfile::NamedTempFile, FileError> {
-    let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
-    temporary.write_all(text.as_bytes())?;
-    preserve_metadata(source, temporary.as_file(), metadata).map_err(FileError::Metadata)?;
-    temporary.as_file().sync_all()?;
+    properties: Option<&Properties>,
+) -> Result<TemporaryFile, FileError> {
+    let make = match properties {
+        Some(_) => TemporaryFile::new,
+        None => TemporaryFile::with_usual_rights,
+    };
+    let mut temporary = make(files, directory, ".tmp")?;
+    let file = temporary.file_mut();
+    file.write_all(text.as_bytes())?;
+    if let Some(properties) = properties {
+        properties.give(file).map_err(FileError::Metadata)?;
+    }
+    file.sync()?;
     Ok(temporary)
 }
 
-impl Disk {
-    /// Reads `path` as [`DocumentFile::open`] does and classifies the result.
-    /// Performs filesystem I/O; call it on a worker thread.
-    pub fn read(path: &Path, limit: u64) -> Self {
-        match DocumentFile::open(path, limit) {
-            Ok(file) => Self::Present(file),
-            Err(FileError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-                Self::Missing
+/// What a file has besides its contents, to give to the one that replaces it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Properties {
+    /// The permission bits.
+    pub mode: u32,
+    owner: u32,
+    group: u32,
+    #[serde(with = "pairs")]
+    attributes: Attributes,
+}
+
+/// Writes attributes one after the other, as JSON takes no names that are bytes.
+mod pairs {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    use super::Attributes;
+
+    pub fn serialize<S: Serializer>(attributes: &Attributes, to: S) -> Result<S::Ok, S::Error> {
+        to.collect_seq(attributes)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<Attributes, D::Error> {
+        let pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::deserialize(from)?;
+        Ok(pairs.into_iter().collect())
+    }
+}
+
+impl Properties {
+    /// Reads the properties of an open file.
+    pub fn of(file: &File) -> std::io::Result<Self> {
+        let metadata = file.metadata()?;
+        Ok(Self {
+            mode: metadata.mode,
+            owner: metadata.owner,
+            group: metadata.group,
+            attributes: file.attributes()?,
+        })
+    }
+
+    /// Gives them to another file, except for those that its file system does
+    /// not support.
+    fn give(&self, file: &File) -> std::io::Result<()> {
+        let current = Self::of(file)?;
+        let owner = (self.owner != current.owner).then_some(self.owner);
+        let group = (self.group != current.group).then_some(self.group);
+        // First, as changing the owner can clear permission bits.
+        if owner.is_some() || group.is_some() {
+            if_supported(file.set_owner(owner, group))?;
+        }
+        if file.metadata()?.mode != self.mode {
+            if_supported(file.set_mode(self.mode))?;
+        }
+        let present = file.attributes()?;
+        for name in (present.keys()).filter(|name| !self.attributes.contains_key(*name)) {
+            if_supported(file.set_attribute(name, None))?;
+        }
+        for (name, value) in &self.attributes {
+            if present.get(name) != Some(value) {
+                if_supported(file.set_attribute(name, Some(value)))?;
             }
-            Err(FileError::Io(error)) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+        }
+        Ok(())
+    }
+}
+
+/// Passes over an update that the file system does not support.
+fn if_supported(updated: std::io::Result<()>) -> std::io::Result<()> {
+    match updated {
+        Err(error) if error.kind() == ErrorKind::Unsupported => Ok(()),
+        updated => updated,
+    }
+}
+
+impl Disk {
+    /// Reads `path` as [`DocumentFile::open`] does and classifies the result. The
+    /// text comes along unless it has the digest `known`.
+    pub fn read(files: &Files, path: &Path, limit: u64, known: Option<&Digest>) -> Self {
+        match DocumentFile::open(files, path, limit) {
+            Ok(file) if known == Some(&file.digest) => Self::Same(file.baseline),
+            Ok(file) => Self::Present(file),
+            Err(FileError::Io(error)) if error.kind() == ErrorKind::NotFound => Self::Missing,
+            Err(FileError::Io(error)) if error.kind() == ErrorKind::PermissionDenied => {
                 let reason = error.to_string();
-                match named_file(path) {
-                    Ok((metadata, identity)) if metadata.is_file() => Self::ReadDenied {
-                        reason,
-                        metadata,
-                        identity,
-                    },
+                match files.symlink_metadata(path) {
+                    Ok(metadata) if metadata.is_file() => Self::ReadDenied { reason, metadata },
                     _ => Self::Unreadable(reason, None),
                 }
             }
-            Err(error) => Self::Unreadable(error.to_string(), FileIdentity::at(path)),
+            Err(error) => Self::Unreadable(error.to_string(), file_identity(files, path)),
         }
     }
 }
 
-/// The last loaded or successfully saved contents of an existing file.
+/// What is known about a file since it was last read or saved.
 ///
-/// Share its immutable text with background tasks; keep edits and undo in the
-/// editor buffer. A save advances this baseline only after replacement succeeds.
-#[derive(Clone, Debug)]
-pub struct DocumentFile {
+/// It tells whether the file still has the same text, but does not hold that. A save
+/// advances it only after the replacement succeeded.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Baseline {
     path: PathBuf,
-    text: Arc<str>,
+    digest: Digest,
+    /// The bytes of the text.
+    length: u64,
+    /// The bytes that a text may have.
     limit: u64,
     read_only: bool,
-    write_only_version: Option<Stamp>,
-    search_version: Option<Stamp>,
-    identity: Option<FileIdentity>,
+    write_only_version: Option<Metadata>,
+    search_version: Option<Metadata>,
+    identity: FileIdentity,
 }
 
-/// The identity and metadata of a backing file at the time it was searched.
-#[derive(Clone, Debug)]
-pub struct SearchFileVersion {
-    identity: Option<FileIdentity>,
-    stamp: Stamp,
+/// A text file as it was last read or saved.
+///
+/// Keep edits and undo in the editor's buffer.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DocumentFile {
+    baseline: Baseline,
+    text: Arc<str>,
 }
+
+impl Deref for DocumentFile {
+    type Target = Baseline;
+
+    fn deref(&self) -> &Baseline {
+        &self.baseline
+    }
+}
+
+/// What the system knew about a file when it was searched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchFileVersion(Metadata);
 
 impl SearchFileVersion {
     /// Records a regular file's version without loading its contents.
-    pub fn capture(path: &Path) -> Result<Self, FileError> {
-        DocumentFile::workspace_parent(path)?;
-        let (file, metadata) = open_regular(path)?;
-        Ok(Self {
-            identity: FileIdentity::from_file(&file, &metadata),
-            stamp: stamp(&metadata),
-        })
+    pub fn capture(files: &Files, path: &Path) -> Result<Self, FileError> {
+        checked_parent(files, path)?;
+        Ok(Self(open_regular(files, path)?.1))
     }
 
-    pub(crate) fn check(&self, path: &Path) -> Result<(), FileError> {
-        DocumentFile::workspace_parent(path)?;
-        let (file, metadata) = open_regular(path)?;
-        check_writable(path, &metadata)?;
-        if FileIdentity::from_file(&file, &metadata) != self.identity
-            || stamp(&metadata) != self.stamp
-        {
+    pub(crate) fn check(self, files: &Files, path: &Path) -> Result<(), FileError> {
+        checked_parent(files, path)?;
+        let (_, metadata) = open_regular(files, path)?;
+        check_writable(files, path, &metadata)?;
+        if metadata != self.0 {
             return Err(FileError::Conflict);
         }
         Ok(())
     }
 }
 
-impl DocumentFile {
-    /// Checks that the parent still resolves to the path given by the caller.
-    /// Returns its directory identity on Unix to detect a replaced directory.
-    pub(crate) fn workspace_parent(path: &Path) -> Result<Option<FileIdentity>, FileError> {
-        if resolve(path)? != path {
+/// Checks that the parent still resolves to the path given by the caller. Returns
+/// which folder it is, to detect one that was replaced.
+pub(crate) fn checked_parent(files: &Files, path: &Path) -> Result<FileIdentity, FileError> {
+    if resolve(files, path)? != path {
+        return Err(FileError::Conflict);
+    }
+    let parent = path.parent().ok_or(FileError::NotRegular)?;
+    Ok(files.metadata(parent)?.identity)
+}
+
+/// Resolves a new file's parent and rejects every existing destination, including
+/// symlinks. Publication must still use no-clobber semantics because another process
+/// may create it.
+pub fn new_path(files: &Files, path: &Path) -> Result<PathBuf, FileError> {
+    let path = resolve(files, path)?;
+    match files.symlink_metadata(&path) {
+        Ok(_) => {
+            Err(std::io::Error::new(ErrorKind::AlreadyExists, "destination already exists").into())
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(path),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Writes `text` to a file that must not exist yet, as [`Baseline::save_as`] does,
+/// without any baseline. Resolves the parent directory first. A failed write can
+/// leave a partial file.
+pub(crate) fn create(files: &Files, path: &Path, text: &str) -> Result<(), FileError> {
+    create_new_file(files, &resolve(files, path)?, text).map(drop)
+}
+
+/// Lets a staged file take a path where nothing is yet.
+pub(crate) fn publish_new(
+    files: &Files,
+    path: &Path,
+    staged: TemporaryFile,
+) -> Result<(), FileError> {
+    try_file_publication(files, path, || {
+        if new_path(files, path)? != path {
             return Err(FileError::Conflict);
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt as _;
-            let metadata = fs::metadata(path.parent().ok_or(FileError::NotRegular)?)?;
-            Ok(Some(FileIdentity {
-                volume: metadata.dev(),
-                index: metadata.ino(),
-            }))
-        }
-        #[cfg(not(unix))]
-        Ok(None)
-    }
-
-    /// Captures the contents and metadata needed to restore a regular file
-    /// during a workspace edit. The path must already be resolved.
-    pub(crate) fn workspace_snapshot(
-        path: &Path,
-        limit: u64,
-    ) -> Result<(Self, Arc<File>), FileError> {
-        Self::snapshot(path, limit, false)
-    }
-
-    fn snapshot(path: &Path, limit: u64, for_search: bool) -> Result<(Self, Arc<File>), FileError> {
-        if resolve(path)? != path {
-            return Err(FileError::Conflict);
-        }
-        let (text, file, metadata) = read(path, limit)?;
-        let identity = FileIdentity::from_file(&file, &metadata);
-        let search_version = if for_search {
-            let version = stamp(&metadata);
-            if version != stamp(&file.metadata()?) {
-                return Err(FileError::Conflict);
-            }
-            Some(version)
-        } else {
-            None
-        };
-        Ok((
-            Self {
-                path: path.to_owned(),
-                text,
-                limit,
-                read_only: metadata.permissions().readonly(),
-                write_only_version: None,
-                search_version,
-                identity,
-            },
-            Arc::new(file),
-        ))
-    }
-
-    /// Checks both bytes and file identity, including for equal-length edits
-    /// and replacement files with identical contents.
-    pub(crate) fn check_workspace_baseline(&self) -> Result<(), FileError> {
-        self.workspace_current().map(drop)
-    }
-
-    fn workspace_current(&self) -> Result<(File, Metadata), FileError> {
-        if resolve(&self.path)? != self.path {
-            return Err(FileError::Conflict);
-        }
-        let (file, metadata) = self.check_current()?;
-        if FileIdentity::from_file(&file, &metadata) != self.identity
-            || self
-                .search_version
-                .as_ref()
-                .is_some_and(|version| *version != stamp(&metadata))
-        {
-            return Err(FileError::Conflict);
-        }
-        Ok((file, metadata))
-    }
-
-    /// Loads a replacement search baseline with its metadata and descriptor.
-    pub(crate) fn replacement_snapshot(
-        path: &Path,
-        limit: u64,
-    ) -> Result<(Self, Arc<File>), FileError> {
-        Self::snapshot(path, limit, true)
-    }
-
-    /// Checks whether a replacement can be staged beside the file.
-    pub(crate) fn check_replacement_parent(&self) -> Result<(), FileError> {
-        let parent = self.path.parent().expect("a resolved file has a parent");
-        check_writable(parent, &fs::metadata(parent)?)
-    }
-
-    /// Publishes a complete new document without clobbering any existing entry.
-    /// When restoring or moving a file, copies metadata from its retained descriptor.
-    pub(crate) fn workspace_create(
-        path: &Path,
-        text: Arc<str>,
-        limit: u64,
-        source: Option<&File>,
-    ) -> Result<(Self, Arc<File>), FileError> {
-        if text.len() as u64 > limit {
-            return Err(FileError::TooLarge(limit));
-        }
-        if Self::new_path(path)? != path {
-            return Err(FileError::Conflict);
-        }
-        let temporary = Self::workspace_stage(path, &text, source)?;
-        Self::workspace_publish(path, text, limit, None, temporary)
-    }
-
-    /// Prepares a flushed file in the destination directory before publication.
-    pub(crate) fn workspace_stage(
-        path: &Path,
-        text: &str,
-        source: Option<&File>,
-    ) -> Result<tempfile::NamedTempFile, FileError> {
-        let directory = path.parent().expect("a resolved file has a parent");
-        Self::workspace_stage_in(directory, text, source)
-    }
-
-    /// Flushes a staged workspace file in a transaction-owned directory.
-    pub(crate) fn workspace_stage_in(
-        directory: &Path,
-        text: &str,
-        source: Option<&File>,
-    ) -> Result<tempfile::NamedTempFile, FileError> {
-        if let Some(source) = source {
-            Ok(stage(directory, text, source, &source.metadata()?)?)
-        } else {
-            let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
-            temporary.write_all(text.as_bytes())?;
-            temporary.as_file().sync_all()?;
-            Ok(temporary)
-        }
-    }
-
-    /// Holds a flushed copy ready for rollback before replacing or deleting this file.
-    pub(crate) fn workspace_backup(&self) -> Result<tempfile::NamedTempFile, FileError> {
-        let directory = self.path.parent().expect("a resolved file has a parent");
-        self.workspace_backup_in(directory)
-    }
-
-    /// Holds a checked backup inside the transaction's staging directory.
-    pub(crate) fn workspace_backup_in(
-        &self,
-        directory: &Path,
-    ) -> Result<tempfile::NamedTempFile, FileError> {
-        let (source, metadata) = self.workspace_current()?;
-        stage(directory, &self.text, &source, &metadata)
-    }
-
-    /// Publishes a staged workspace file, rechecking an occupied destination
-    /// or using exclusive publication for a vacant one.
-    pub(crate) fn workspace_publish(
-        path: &Path,
-        text: Arc<str>,
-        limit: u64,
-        current: Option<&Self>,
-        temporary: tempfile::NamedTempFile,
-    ) -> Result<(Self, Arc<File>), FileError> {
-        let published = try_file_publication(path, || {
-            let result = if let Some(current) = current {
-                let _checked = current.workspace_current()?;
-                temporary.persist(path)
-            } else {
-                if Self::new_path(path)? != path {
-                    return Err(FileError::Conflict);
-                }
-                temporary.persist_noclobber(path)
-            };
-            result.map_err(|error| FileError::Io(error.error))
-        })
-        .ok_or(FileError::Conflict)??;
-        let file = Self {
-            path: path.to_owned(),
-            text,
-            limit,
-            read_only: false,
-            write_only_version: None,
-            search_version: None,
-            identity: descriptor_identity(&published),
-        };
-        Ok((file, Arc::new(published)))
-    }
-
-    /// Moves the checked file into the edit's private staging slot.
-    pub(crate) fn workspace_move_out(&self, slot: &Path) -> Result<(), FileError> {
-        let _current = self.workspace_current()?;
-        fs::rename(&self.path, slot)?;
+        staged.publish(path)?;
         Ok(())
-    }
+    })
+    .ok_or(FileError::Conflict)?
+}
 
-    /// Restores a checked deletion from its staging directory without replacing a newer entry.
-    pub(crate) fn workspace_restore_removed(&self, path: &Path) -> Result<(), FileError> {
-        let _current = self.workspace_current()?;
-        if Self::new_path(path)? != path {
+/// Moves a regular writable file, or a folder, to a path where nothing is yet.
+/// `open` are the saved baselines of the open documents among what moves. One
+/// that was replaced or modified on disk refuses the move. They come back with
+/// their new paths, in the same order.
+pub fn rename(
+    files: &Files,
+    source: &Path,
+    destination: &Path,
+    mut open: Vec<Baseline>,
+) -> Result<Vec<Baseline>, FileError> {
+    if resolve(files, source)? != source || resolve(files, destination)? != destination {
+        return Err(FileError::Conflict);
+    }
+    if open.is_empty() && !files.symlink_metadata(source)?.is_dir() {
+        let (_, metadata) = open_regular(files, source)?;
+        check_writable(files, source, &metadata)?;
+        if !names(files, source, &metadata) {
             return Err(FileError::Conflict);
         }
-        rename_without_replacing(&self.path, path)?;
-        Ok(())
     }
-
-    /// Removes the named file after checking the workspace baseline again.
-    pub(crate) fn workspace_remove(&self) -> Result<(), FileError> {
-        let _current = self.workspace_current()?;
-        fs::remove_file(&self.path)?;
-        Ok(())
-    }
-
-    /// Resolves a new file's parent and rejects every existing destination, including symlinks.
-    /// Publication must still use no-clobber semantics because another process may create it.
-    pub fn new_path(path: &Path) -> Result<PathBuf, FileError> {
-        let path = resolve(path)?;
-        match fs::symlink_metadata(&path) {
-            Ok(_) => Err(std::io::Error::new(
-                std::io::ErrorKind::AlreadyExists,
-                "destination already exists",
-            )
-            .into()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(path),
-            Err(error) => Err(error.into()),
-        }
-    }
-
-    /// Creates an empty file at an already resolved path without replacing an entry.
-    /// Rejects a changed parent resolution. Performs filesystem I/O.
-    pub fn create_empty(path: &Path) -> Result<(), FileError> {
-        if resolve(path)? != path {
+    let mut paths = Vec::new();
+    for file in &open {
+        paths.push(moved_path(&file.path, source, destination).ok_or(FileError::Conflict)?);
+        let (_, _, metadata) = file.check_writable_version(files)?;
+        if metadata.identity != file.identity || !names(files, &file.path, &metadata) {
             return Err(FileError::Conflict);
         }
-        create_new_file(path, "").map(drop)
     }
-
-    /// Moves a regular writable file, or a folder, to a path where nothing is yet.
-    /// `open` are the saved baselines of the open documents among what moves. One
-    /// that was replaced or modified on disk refuses the move. They come back with
-    /// their new paths, in the same order.
-    /// Performs filesystem I/O; call it on a worker thread.
-    pub fn rename(
-        source: &Path,
-        destination: &Path,
-        mut open: Vec<Self>,
-    ) -> Result<Vec<Self>, FileError> {
-        if resolve(source)? != source || resolve(destination)? != destination {
-            return Err(FileError::Conflict);
-        }
-        let check = |path: &Path, (file, metadata): (File, Metadata)| {
-            let (named, identity) = named_file(path)?;
-            let same = stamp(&metadata) == stamp(&named) && descriptor_identity(&file) == identity;
-            if same {
-                Ok(identity)
-            } else {
-                Err(FileError::Conflict)
-            }
-        };
-        if open.is_empty() && !fs::symlink_metadata(source)?.is_dir() {
-            let (file, metadata) = open_regular(source)?;
-            check_writable(source, &metadata)?;
-            check(source, (file, metadata))?;
-        }
-        let mut paths = Vec::new();
-        for file in &open {
-            paths.push(moved_path(&file.path, source, destination).ok_or(FileError::Conflict)?);
-            if check(&file.path, file.check_writable_version()?)? != file.identity {
-                return Err(FileError::Conflict);
-            }
-        }
-        rename_without_replacing(source, destination)?;
-        for (file, path) in open.iter_mut().zip(paths) {
-            file.path = path;
-        }
-        Ok(open)
+    files.rename_new(source, destination)?;
+    for (file, path) in open.iter_mut().zip(paths) {
+        file.path = path;
     }
+    Ok(open)
+}
 
-    /// Creates a new file without replacing any existing entry, then moves this baseline.
-    /// Accepts a resolved path and rejects parent resolution changes.
-    /// The original stays untouched. A failed write can leave a partial file.
-    pub fn save_as(&mut self, path: &Path, text: Arc<str>) -> Result<(), FileError> {
-        if text.len() as u64 > self.limit {
-            return Err(FileError::TooLarge(self.limit));
-        }
-        let resolved = resolve(path)?;
-        if resolved != path {
-            return Err(FileError::Conflict);
-        }
-        self.identity = descriptor_identity(&create_new_file(&resolved, &text)?);
-        self.path = resolved;
-        self.text = text;
-        self.read_only = false;
-        self.write_only_version = None;
-        Ok(())
-    }
+/// Flushes a text into a file beside `path`, before it is published there.
+fn stage_beside(
+    files: &Files,
+    path: &Path,
+    text: &str,
+    properties: Option<&Properties>,
+) -> Result<TemporaryFile, FileError> {
+    let directory = path.parent().expect("a resolved file has a parent");
+    stage(files, directory, text, properties)
+}
 
-    /// Atomically replaces the file that `target` describes, then moves this
-    /// baseline to it. Preserves the replaced file's supported metadata as [`Self::save`]
-    /// does. The previous file of this baseline stays untouched unless it is
-    /// the target.
-    ///
-    /// Rechecks the confirmed version immediately before replacing it. Writes
-    /// from other processes can still race the final check, as with Save.
-    pub fn overwrite(&mut self, target: &Replacement, text: Arc<str>) -> Result<(), FileError> {
-        self.overwrite_before_recheck(target, text, || {})
-    }
-
-    /// Stages the write, then verifies the destination again before replacing it.
-    fn overwrite_before_recheck(
-        &mut self,
-        target: &Replacement,
-        text: Arc<str>,
-        before_recheck: impl FnOnce(),
-    ) -> Result<(), FileError> {
-        if text.len() as u64 > self.limit {
-            return Err(FileError::TooLarge(self.limit));
-        }
-        match resolve(&target.path) {
-            Ok(path) if path == target.path => {}
-            Ok(_) => return Err(FileError::DestinationChanged),
-            Err(FileError::Io(error))
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                ) =>
-            {
-                return Err(FileError::DestinationChanged);
-            }
-            Err(error) => return Err(error),
-        }
-        let (source, metadata) = target.unchanged()?;
-        let directory = target.path.parent().expect("a resolved file has a parent");
-        let temporary = stage(directory, &text, &source, &metadata)?;
-        before_recheck();
-        let published = try_file_publication(&target.path, || {
-            target.unchanged()?;
-            temporary
-                .persist(&target.path)
-                .map_err(|error| FileError::Io(error.error))
-        })
-        .ok_or(FileError::DestinationChanged)??;
-        self.path = target.path.clone();
-        self.text = text;
-        self.read_only = false;
-        let metadata = published.metadata().ok();
-        self.identity = metadata
-            .as_ref()
-            .and_then(|metadata| FileIdentity::from_file(&published, metadata));
-        self.write_only_version = metadata
-            .filter(|_| target.version.digest.is_none())
-            .as_ref()
-            .map(stamp);
-        Ok(())
-    }
-
-    /// Whether metadata still matches the file published by a write-only Save As.
-    pub(crate) fn matches_write_only_version(
-        &self,
-        metadata: &Metadata,
-        identity: Option<FileIdentity>,
-    ) -> bool {
-        identity == self.identity
-            && self
-                .write_only_version
-                .as_ref()
-                .is_some_and(|saved| *saved == stamp(metadata))
-    }
-
-    /// Writes `text` to a file that must not exist yet, as [`Self::save_as`] does,
-    /// without any baseline. Resolves the parent directory first.
-    /// A failed write can leave a partial file.
-    /// Performs filesystem I/O; call it on a worker thread.
-    pub fn create(path: &Path, text: &str) -> Result<(), FileError> {
-        create_new_file(&resolve(path)?, text).map(drop)
-    }
-
-    /// Loads a regular UTF-8 file, resolving symlinks to a stable absolute path.
-    /// Reads at most one byte beyond `limit`, including if the file grows.
-    pub fn open(path: impl AsRef<Path>, limit: u64) -> Result<Self, FileError> {
-        Self::open_with(path.as_ref(), limit, None)
-    }
-
-    /// Loads a workspace file against a shared read budget. Every byte read,
-    /// including rejected input and the growth probe, consumes the budget.
-    pub fn open_budgeted(path: &Path, limit: u64, remaining: &mut u64) -> Result<Self, FileError> {
-        Self::open_with(path, limit, Some(remaining))
-    }
-
-    fn open_with(path: &Path, limit: u64, budget: Option<&mut u64>) -> Result<Self, FileError> {
-        let path = fs::canonicalize(path)?;
-        let (text, file, metadata) = read_with(&path, limit, budget)?;
-        Ok(Self {
+impl Baseline {
+    /// What is known of a text that was just read or written.
+    fn of(path: PathBuf, text: &str, limit: u64, metadata: &Metadata) -> Self {
+        Self {
             path,
-            text,
+            digest: digest_of(text),
+            length: text.len() as u64,
             limit,
-            read_only: metadata.permissions().readonly(),
+            read_only: is_read_only(metadata),
             write_only_version: None,
             search_version: None,
-            identity: FileIdentity::from_file(&file, &metadata),
-        })
-    }
-
-    /// The identity captured from the file read or published on the worker.
-    pub fn file_identity(&self) -> Option<FileIdentity> {
-        self.identity
+            identity: metadata.identity,
+        }
     }
 
     /// The resolved file path. Saving through an alias updates this target.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Which file was read or published.
+    pub fn file_identity(&self) -> FileIdentity {
+        self.identity
+    }
+
+    /// Tells the text from others.
+    pub fn digest(&self) -> &Digest {
+        &self.digest
+    }
+
+    /// The bytes that a text may have here.
+    pub fn limit(&self) -> u64 {
+        self.limit
     }
 
     /// Whether the file's permission bits forbade writing when it was loaded.
@@ -981,12 +656,12 @@ impl DocumentFile {
         self.read_only
     }
 
-    /// Shares the exact loaded or saved UTF-8 contents without copying them.
-    pub fn text(&self) -> Arc<str> {
-        Arc::clone(&self.text)
+    /// Whether metadata still matches the file published by a write-only Save As.
+    pub(crate) fn matches_write_only_version(&self, metadata: &Metadata) -> bool {
+        (self.write_only_version).is_some_and(|saved| saved == *metadata)
     }
 
-    /// Replaces the file if its contents still match this snapshot.
+    /// Replaces the file if its contents still match this baseline.
     ///
     /// Uses a temporary file in the same directory, flushes its contents, and
     /// copies supported permissions and Unix ownership. On Linux it also
@@ -997,97 +672,300 @@ impl DocumentFile {
     /// Checks disk contents again immediately before atomic replacement. An
     /// uncooperative writer can still race that check; this is not a filesystem
     /// compare-and-swap. Callers must serialize saves for the same document.
-    pub fn save(&mut self, text: Arc<str>) -> Result<(), FileError> {
-        self.save_inner(text, false).map(drop)
+    pub fn save(&mut self, files: &Files, text: &str) -> Result<(), FileError> {
+        self.check_length(text)?;
+        let (_, source, metadata) = self.check_current(files)?;
+        let digest = digest_of(text);
+        if digest == self.digest {
+            self.identity = metadata.identity;
+            return Ok(());
+        }
+        let properties = Properties::of(&source).map_err(FileError::Metadata)?;
+        let temporary = stage_beside(files, &self.path, text, Some(&properties))?;
+        let published = try_file_publication(files, &self.path, || {
+            let (_, _, current) = self.check_current(files)?;
+            if (current.identity, current.changed) != (metadata.identity, metadata.changed) {
+                return Err(FileError::Conflict);
+            }
+            Ok(temporary.replace(&self.path)?)
+        })
+        .ok_or(FileError::Conflict)??;
+        self.identity = published.metadata()?.identity;
+        self.digest = digest;
+        self.length = text.len() as u64;
+        self.write_only_version = None;
+        self.search_version = None;
+        Ok(())
     }
 
-    /// Replaces a workspace document only if the checked same file is present.
-    /// Returns the published descriptor so the transaction can retain its identity.
-    pub(crate) fn workspace_save(&mut self, text: Arc<str>) -> Result<Arc<File>, FileError> {
-        self.save_inner(text, true).map(Arc::new)
+    /// Creates a new file without replacing any existing entry, then moves this baseline.
+    /// Accepts a resolved path and rejects parent resolution changes.
+    /// The original stays untouched. A failed write can leave a partial file.
+    pub fn save_as(&mut self, files: &Files, path: &Path, text: &str) -> Result<(), FileError> {
+        self.check_length(text)?;
+        if resolve(files, path)? != path {
+            return Err(FileError::Conflict);
+        }
+        let metadata = create_new_file(files, path, text)?.metadata()?;
+        *self = Self {
+            read_only: false,
+            ..Self::of(path.to_owned(), text, self.limit, &metadata)
+        };
+        Ok(())
     }
 
-    fn save_inner(&mut self, text: Arc<str>, check_identity: bool) -> Result<File, FileError> {
+    /// Atomically replaces the file that `target` describes, then moves this
+    /// baseline to it. Preserves the replaced file's supported metadata as [`Self::save`]
+    /// does. The previous file of this baseline stays untouched unless it is
+    /// the target.
+    ///
+    /// Rechecks the confirmed version immediately before replacing it. Writes
+    /// from other processes can still race the final check, as with Save.
+    pub fn overwrite(
+        &mut self,
+        files: &Files,
+        target: &Replacement,
+        text: &str,
+    ) -> Result<(), FileError> {
+        self.check_length(text)?;
+        match resolve(files, &target.path) {
+            Ok(path) if path == target.path => {}
+            Ok(_) => return Err(FileError::DestinationChanged),
+            Err(FileError::Io(error))
+                if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
+            {
+                return Err(FileError::DestinationChanged);
+            }
+            Err(error) => return Err(error),
+        }
+        let source = target.unchanged(files)?;
+        let properties = Properties::of(&source).map_err(FileError::Metadata)?;
+        let temporary = stage_beside(files, &target.path, text, Some(&properties))?;
+        let published = try_file_publication(files, &target.path, || {
+            target.unchanged(files)?;
+            Ok::<_, FileError>(temporary.replace(&target.path)?)
+        })
+        .ok_or(FileError::DestinationChanged)??;
+        let metadata = published.metadata()?;
+        *self = Self {
+            read_only: false,
+            write_only_version: target.version.digest.is_none().then_some(metadata),
+            search_version: self.search_version,
+            ..Self::of(target.path.clone(), text, self.limit, &metadata)
+        };
+        Ok(())
+    }
+
+    fn check_length(&self, text: &str) -> Result<(), FileError> {
         if text.len() as u64 > self.limit {
             return Err(FileError::TooLarge(self.limit));
         }
-        let check = |file: &Self| {
-            if check_identity {
-                file.workspace_current()
-            } else {
-                file.check_current()
-            }
-        };
-        let (source, metadata) = check(self)?;
-        if text == self.text {
-            self.identity = FileIdentity::from_file(&source, &metadata);
-            return Ok(source);
-        }
-        let directory = self.path.parent().expect("a resolved file has a parent");
-        let temporary = stage(directory, &text, &source, &metadata)?;
-        let published = try_file_publication(&self.path, || {
-            let (_, current) = check(self)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                if (
-                    metadata.dev(),
-                    metadata.ino(),
-                    metadata.ctime(),
-                    metadata.ctime_nsec(),
-                ) != (
-                    current.dev(),
-                    current.ino(),
-                    current.ctime(),
-                    current.ctime_nsec(),
-                ) {
-                    return Err(FileError::Conflict);
-                }
-            }
-            #[cfg(not(unix))]
-            let _ = current;
-            temporary
-                .persist(&self.path)
-                .map_err(|error| FileError::Io(error.error))
-        })
-        .ok_or(FileError::Conflict)??;
-        self.identity = descriptor_identity(&published);
-        self.text = text;
-        self.write_only_version = None;
-        self.search_version = None;
-        Ok(published)
+        Ok(())
     }
 
     /// Verifies the saved text and checks that the source can be written.
-    fn check_writable_version(&self) -> Result<(File, Metadata), FileError> {
+    fn check_writable_version(
+        &self,
+        files: &Files,
+    ) -> Result<(Arc<str>, File, Metadata), FileError> {
         let checking_search = self.search_version.is_some();
         let limit = if checking_search {
-            self.text.len() as u64
+            self.length
         } else {
             self.limit
         };
-        let (text, file, metadata) = match read(&self.path, limit) {
+        let (text, file, metadata) = match read(files, &self.path, limit) {
             Err(FileError::TooLarge(_)) if checking_search => return Err(FileError::Conflict),
             result => result?,
         };
-        if text != self.text {
+        if text.len() as u64 != self.length || digest_of(&text) != self.digest {
             return Err(FileError::Conflict);
         }
-        check_writable(&self.path, &metadata)?;
-        Ok((file, metadata))
+        check_writable(files, &self.path, &metadata)?;
+        Ok((text, file, metadata))
     }
 
     /// Verifies the saved baseline and rejects unsupported replacement targets.
-    fn check_current(&self) -> Result<(File, Metadata), FileError> {
-        let (file, metadata) = self.check_writable_version()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if metadata.nlink() > 1 {
-                return Err(FileError::HardLinks);
-            }
+    fn check_current(&self, files: &Files) -> Result<(Arc<str>, File, Metadata), FileError> {
+        let (text, file, metadata) = self.check_writable_version(files)?;
+        if metadata.links > 1 {
+            return Err(FileError::HardLinks);
         }
-        Ok((file, metadata))
+        Ok((text, file, metadata))
+    }
+
+    /// Checks both contents and file identity, including for equal-length edits
+    /// and replacement files with identical contents.
+    pub(crate) fn check_workspace_baseline(&self, files: &Files) -> Result<(), FileError> {
+        self.workspace_current(files).map(drop)
+    }
+
+    fn workspace_current(&self, files: &Files) -> Result<(Arc<str>, File, Metadata), FileError> {
+        if resolve(files, &self.path)? != self.path {
+            return Err(FileError::Conflict);
+        }
+        let (text, file, metadata) = self.check_current(files)?;
+        if metadata.identity != self.identity
+            || (self.search_version).is_some_and(|version| version != metadata)
+        {
+            return Err(FileError::Conflict);
+        }
+        Ok((text, file, metadata))
+    }
+
+    /// Reads the checked file, with what it takes to put it back.
+    pub(crate) fn workspace_reopen(
+        &self,
+        files: &Files,
+    ) -> Result<(DocumentFile, Properties), FileError> {
+        let (text, file, _) = self.workspace_current(files)?;
+        let properties = Properties::of(&file).map_err(FileError::Metadata)?;
+        Ok((DocumentFile::with_text(self.clone(), text), properties))
+    }
+
+    /// Lets a staged file take the path of the checked one.
+    pub(crate) fn workspace_replace(
+        &self,
+        files: &Files,
+        staged: TemporaryFile,
+    ) -> Result<(), FileError> {
+        try_file_publication(files, &self.path, || {
+            let _current = self.workspace_current(files)?;
+            staged.replace(&self.path)?;
+            Ok(())
+        })
+        .ok_or(FileError::Conflict)?
+    }
+
+    /// Checks whether a replacement can be staged beside the file.
+    pub(crate) fn check_replacement_parent(&self, files: &Files) -> Result<(), FileError> {
+        let parent = self.path.parent().expect("a resolved file has a parent");
+        check_writable(files, parent, &files.metadata(parent)?)
+    }
+
+    /// Moves the checked file into the edit's private staging slot.
+    pub(crate) fn workspace_move_out(&self, files: &Files, slot: &Path) -> Result<(), FileError> {
+        let _current = self.workspace_current(files)?;
+        files.rename(&self.path, slot)?;
+        Ok(())
+    }
+
+    /// Restores a checked deletion from its staging directory without replacing a newer entry.
+    pub(crate) fn workspace_restore_removed(
+        &self,
+        files: &Files,
+        path: &Path,
+    ) -> Result<(), FileError> {
+        let _current = self.workspace_current(files)?;
+        if new_path(files, path)? != path {
+            return Err(FileError::Conflict);
+        }
+        files.rename_new(&self.path, path)?;
+        Ok(())
+    }
+
+    /// Removes the named file after checking the workspace baseline again.
+    pub(crate) fn workspace_remove(&self, files: &Files) -> Result<(), FileError> {
+        let _current = self.workspace_current(files)?;
+        files.remove_file(&self.path)?;
+        Ok(())
+    }
+}
+
+impl DocumentFile {
+    /// Loads a regular UTF-8 file, resolving symlinks to a stable absolute path.
+    /// Reads at most one byte beyond `limit`, including if the file grows.
+    pub fn open(files: &Files, path: impl AsRef<Path>, limit: u64) -> Result<Self, FileError> {
+        Self::open_with(files, path.as_ref(), limit, None)
+    }
+
+    /// Loads a workspace file against a shared read budget. Every byte read,
+    /// including rejected input and the growth probe, consumes the budget.
+    pub fn open_budgeted(
+        files: &Files,
+        path: &Path,
+        limit: u64,
+        remaining: &mut u64,
+    ) -> Result<Self, FileError> {
+        Self::open_with(files, path, limit, Some(remaining))
+    }
+
+    fn open_with(
+        files: &Files,
+        path: &Path,
+        limit: u64,
+        budget: Option<&mut u64>,
+    ) -> Result<Self, FileError> {
+        let path = files.canonicalize(path)?;
+        let (text, _, metadata) = read_with(files, &path, limit, budget)?;
+        Ok(Self::loaded(path, text, limit, &metadata))
+    }
+
+    /// A file that was just read or written.
+    fn loaded(path: PathBuf, text: Arc<str>, limit: u64, metadata: &Metadata) -> Self {
+        Self {
+            baseline: Baseline::of(path, &text, limit, metadata),
+            text,
+        }
+    }
+
+    /// Puts a baseline together with its text again.
+    pub(crate) fn with_text(baseline: Baseline, text: Arc<str>) -> Self {
+        debug_assert_eq!(baseline.digest, digest_of(&text));
+        Self { baseline, text }
+    }
+
+    /// Shares the exact loaded or saved UTF-8 contents without copying them.
+    pub fn text(&self) -> Arc<str> {
+        Arc::clone(&self.text)
+    }
+
+    /// What is known about the file besides its text.
+    pub fn baseline(&self) -> &Baseline {
+        &self.baseline
+    }
+
+    /// Lets go of the text.
+    pub fn into_baseline(self) -> Baseline {
+        self.baseline
+    }
+
+    /// Captures the contents and metadata needed to restore a regular file
+    /// during a workspace edit. The path must already be resolved.
+    pub(crate) fn workspace_snapshot(
+        files: &Files,
+        path: &Path,
+        limit: u64,
+    ) -> Result<(Self, Properties), FileError> {
+        Self::snapshot(files, path, limit, false)
+    }
+
+    /// Loads a file for replacing what was found in it, with its version.
+    pub(crate) fn replacement_snapshot(
+        files: &Files,
+        path: &Path,
+        limit: u64,
+    ) -> Result<(Self, Properties), FileError> {
+        Self::snapshot(files, path, limit, true)
+    }
+
+    fn snapshot(
+        files: &Files,
+        path: &Path,
+        limit: u64,
+        for_search: bool,
+    ) -> Result<(Self, Properties), FileError> {
+        if resolve(files, path)? != path {
+            return Err(FileError::Conflict);
+        }
+        let (text, file, metadata) = read(files, path, limit)?;
+        if for_search && file.metadata()? != metadata {
+            return Err(FileError::Conflict);
+        }
+        let mut snapshot = Self::loaded(path.to_owned(), text, limit, &metadata);
+        snapshot.baseline.search_version = for_search.then_some(metadata);
+        let properties = Properties::of(&file).map_err(FileError::Metadata)?;
+        Ok((snapshot, properties))
     }
 }
 
@@ -1103,118 +981,6 @@ pub fn moved_path(path: &Path, source: &Path, destination: &Path) -> Option<Path
     })
 }
 
-/// Uses the filesystem's exclusive rename so a concurrent creator cannot be overwritten.
-fn rename_without_replacing(source: &Path, destination: &Path) -> std::io::Result<()> {
-    use rustix::fs::{CWD, RenameFlags, renameat_with};
-    renameat_with(CWD, source, CWD, destination, RenameFlags::NOREPLACE).map_err(Into::into)
-}
-
-#[cfg(target_os = "linux")]
-type Attributes = std::collections::BTreeMap<Vec<u8>, Vec<u8>>;
-
-/// Reads Linux extended attributes, bounding both individual and total values.
-#[cfg(target_os = "linux")]
-fn attributes(file: &File) -> std::io::Result<Attributes> {
-    use rustix::fs::{fgetxattr, flistxattr};
-    let mut names = vec![0; 65536];
-    let count = match flistxattr(file, names.as_mut_slice()) {
-        Ok(count) => count,
-        Err(rustix::io::Errno::NOTSUP) => return Ok(Default::default()),
-        Err(error) => return Err(error.into()),
-    };
-    let mut attributes = Attributes::new();
-    let mut total = 0;
-    let mut value = vec![0; 65536];
-    for name in names[..count]
-        .split(|byte| *byte == 0)
-        .filter(|name| !name.is_empty())
-    {
-        let count = fgetxattr(file, name, value.as_mut_slice())?;
-        total += count;
-        if total > 1024 * 1024 {
-            return Err(std::io::Error::other(
-                "file attributes exceed the 1 MiB limit",
-            ));
-        }
-        attributes.insert(name.to_vec(), value[..count].to_vec());
-    }
-    Ok(attributes)
-}
-
-/// Copies metadata before publication; failure leaves the original file untouched.
-#[cfg(target_os = "linux")]
-fn preserve_metadata(source: &File, target: &File, metadata: &Metadata) -> std::io::Result<()> {
-    use rustix::fs::{XattrFlags, fremovexattr, fsetxattr};
-    let source_attributes = attributes(source)?;
-    preserve_owner_and_permissions(target, metadata)?;
-    let target_attributes = attributes(target)?;
-    for name in target_attributes.keys() {
-        if !source_attributes.contains_key(name) {
-            update_metadata(|| fremovexattr(target, name.as_slice()).map_err(Into::into))?;
-        }
-    }
-    for (name, value) in source_attributes {
-        if target_attributes.get(&name) != Some(&value) {
-            update_metadata(|| {
-                fsetxattr(target, name.as_slice(), &value, XattrFlags::empty()).map_err(Into::into)
-            })?;
-        }
-    }
-    Ok(())
-}
-
-#[cfg(not(target_os = "linux"))]
-fn preserve_metadata(_: &File, target: &File, metadata: &Metadata) -> std::io::Result<()> {
-    preserve_owner_and_permissions(target, metadata)
-}
-
-/// Sets Unix ownership first because changing it can clear permission bits.
-fn preserve_owner_and_permissions(target: &File, metadata: &Metadata) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use rustix::fs::{Gid, Uid, fchown};
-        use std::os::unix::fs::MetadataExt;
-        let current = target.metadata()?;
-        let uid = (metadata.uid() != current.uid()).then(|| Uid::from_raw(metadata.uid()));
-        let gid = (metadata.gid() != current.gid()).then(|| Gid::from_raw(metadata.gid()));
-        if uid.is_some() || gid.is_some() {
-            update_metadata(|| fchown(target, uid, gid).map_err(Into::into))?;
-        }
-    }
-    if target.metadata()?.permissions() != metadata.permissions() {
-        update_metadata(|| target.set_permissions(metadata.permissions()))?;
-    }
-    Ok(())
-}
-
-#[cfg(all(test, target_os = "linux"))]
-thread_local! {
-    // Inject a single syscall result without affecting other tests or updates.
-    static NEXT_METADATA_ERROR: std::cell::Cell<Option<std::io::Error>> = const { std::cell::Cell::new(None) };
-}
-
-/// Skips a single metadata update when the filesystem explicitly lacks support.
-fn update_metadata(update: impl FnOnce() -> std::io::Result<()>) -> std::io::Result<()> {
-    #[cfg(all(test, target_os = "linux"))]
-    let update = || NEXT_METADATA_ERROR.take().map_or_else(update, Err);
-
-    let Err(error) = update() else {
-        return Ok(());
-    };
-    let unsupported = error.kind() == std::io::ErrorKind::Unsupported;
-    #[cfg(windows)]
-    let unsupported = {
-        const ERROR_NOT_SUPPORTED: i32 = 50;
-        const ERROR_CALL_NOT_IMPLEMENTED: i32 = 120;
-        unsupported
-            || matches!(
-                error.raw_os_error(),
-                Some(ERROR_NOT_SUPPORTED | ERROR_CALL_NOT_IMPLEMENTED)
-            )
-    };
-    if unsupported { Ok(()) } else { Err(error) }
-}
-
 /// Classifies an entry without reading it.
 fn require_regular(metadata: &Metadata) -> Result<(), FileError> {
     if metadata.is_symlink() {
@@ -1228,74 +994,32 @@ fn require_regular(metadata: &Metadata) -> Result<(), FileError> {
     }
 }
 
-/// Refuses special entries before opening, then checks the opened descriptor
-/// because the name may have changed in the meantime.
-fn open_regular(path: &Path) -> Result<(File, Metadata), FileError> {
-    require_regular(&fs::symlink_metadata(path)?)?;
-    open_checked(path, false)
+/// Refuses special entries before opening, then checks the opened file because
+/// the name may have changed in the meantime.
+fn open_regular(files: &Files, path: &Path) -> Result<(File, Metadata), FileError> {
+    require_regular(&files.symlink_metadata(path)?)?;
+    open_checked(files, path, Open::read())
 }
 
-fn descriptor_identity(file: &File) -> Option<FileIdentity> {
-    FileIdentity::from_file(file, &file.metadata().ok()?)
-}
-
-#[cfg(windows)]
-fn windows_open_options() -> fs::OpenOptions {
-    use std::os::windows::fs::OpenOptionsExt as _;
-    let mut options = fs::OpenOptions::new();
-    const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-    const BACKUP_SEMANTICS: u32 = 0x0200_0000;
-    options.custom_flags(OPEN_REPARSE_POINT | BACKUP_SEMANTICS);
-    options
-}
-
-/// Opens and checks the descriptor. On Unix the open cannot follow a final
-/// symlink or wait for a FIFO writer.
-fn open_checked(path: &Path, write_only: bool) -> Result<(File, Metadata), FileError> {
-    #[cfg(unix)]
-    let file = {
-        use rustix::fs::{Mode, OFlags, open};
-        let access = if write_only {
-            OFlags::WRONLY
-        } else {
-            OFlags::RDONLY
-        };
-        match open(
-            path,
-            access | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::empty(),
-        ) {
-            Ok(descriptor) => File::from(descriptor),
-            Err(rustix::io::Errno::LOOP) => return Err(FileError::SymbolicLink),
-            Err(error) => return Err(std::io::Error::from(error).into()),
-        }
-    };
-    #[cfg(windows)]
-    let file = windows_open_options()
-        .read(!write_only)
-        .write(write_only)
-        .open(path)?;
-    #[cfg(not(any(unix, windows)))]
-    let file = fs::OpenOptions::new()
-        .read(!write_only)
-        .write(write_only)
-        .open(path)?;
+/// Opens and describes a regular file, but follows no link at its name.
+fn open_checked(files: &Files, path: &Path, open: Open) -> Result<(File, Metadata), FileError> {
+    let file = files.open_with(path, open.without_following())?;
     let metadata = file.metadata()?;
-    require_regular(&metadata)?;
     Ok((file, metadata))
 }
 
-/// Reads bounded UTF-8 and keeps the descriptor for a subsequent metadata copy.
-fn read(path: &Path, limit: u64) -> Result<(Arc<str>, File, Metadata), FileError> {
-    read_with(path, limit, None)
+/// Reads bounded UTF-8 and keeps the file open for a subsequent metadata copy.
+fn read(files: &Files, path: &Path, limit: u64) -> Result<(Arc<str>, File, Metadata), FileError> {
+    read_with(files, path, limit, None)
 }
 
 fn read_with(
+    files: &Files,
     path: &Path,
     limit: u64,
     budget: Option<&mut u64>,
 ) -> Result<(Arc<str>, File, Metadata), FileError> {
-    let (bytes, file, metadata) = read_bytes(path, limit, budget)?;
+    let (bytes, file, metadata) = read_bytes(files, path, limit, budget)?;
     let text = String::from_utf8(bytes).map_err(|_| FileError::InvalidUtf8)?;
     Ok((Arc::from(text), file, metadata))
 }
@@ -1303,11 +1027,12 @@ fn read_with(
 /// Reads at most `limit` bytes and what is left of the `budget`, from which it takes
 /// what was read.
 fn read_bytes(
+    files: &Files,
     path: &Path,
     limit: u64,
     budget: Option<&mut u64>,
 ) -> Result<(Vec<u8>, File, Metadata), FileError> {
-    let (file, metadata) = open_regular(path).map_err(|error| match error {
+    let (file, metadata) = open_regular(files, path).map_err(|error| match error {
         FileError::Directory | FileError::SymbolicLink => FileError::NotRegular,
         other => other,
     })?;
@@ -1320,11 +1045,11 @@ fn read_bytes(
     } else {
         limit
     };
-    if metadata.len() > limit {
+    if metadata.size > limit {
         return Err(FileError::TooLarge(limit));
     }
     let mut bytes = Vec::new();
-    let result = (&file)
+    let result = (file.clone())
         .take(limit.saturating_add(1))
         .read_to_end(&mut bytes);
     if let Some(remaining) = budget {
@@ -1337,379 +1062,17 @@ fn read_bytes(
     Ok((bytes, file, metadata))
 }
 
-/// The SHA-256 of `text`, in lowercase hex. Equal digests mean equal text.
+/// The digest of a text in one piece.
+pub(crate) fn digest_of(text: &str) -> Digest {
+    <Sha256 as sha2::Digest>::digest(text.as_bytes()).into()
+}
+
+/// The digest of a text in many pieces, in lowercase hex.
 pub fn digest(text: &Rope) -> String {
+    use sha2::Digest as _;
     let mut hasher = Sha256::new();
     for chunk in text.chunks() {
         hasher.update(chunk.as_bytes());
     }
     format!("{:x}", hasher.finalize())
-}
-
-#[cfg(all(test, any(unix, windows)))]
-#[test]
-fn metadata_only_confirmation_rejects_a_distinct_file_with_matching_times() {
-    let directory = tempfile::tempdir().unwrap();
-    let original = directory.path().join("original.rs");
-    let target = directory.path().join("target.rs");
-    let incoming = directory.path().join("incoming.rs");
-    let sibling = directory.path().join("confirmed.rs");
-    fs::write(&original, "original").unwrap();
-    fs::write(&target, "confirmed").unwrap();
-    fs::write(&incoming, "different").unwrap();
-    fs::hard_link(&target, &sibling).unwrap();
-
-    let mut document = DocumentFile::open(&original, 64).unwrap();
-    let Replacement { path, mut version } = match Destination::inspect(&target).unwrap() {
-        Destination::Existing(target) => target,
-        Destination::New(_) => panic!("expected an existing file"),
-    };
-    let before = fs::metadata(&path).unwrap();
-    let replacement = fs::OpenOptions::new().write(true).open(&incoming).unwrap();
-    replacement.set_permissions(before.permissions()).unwrap();
-    let times = fs::FileTimes::new().set_modified(before.modified().unwrap());
-    #[cfg(windows)]
-    let times = {
-        use std::os::windows::fs::FileTimesExt as _;
-        times.set_created(before.created().unwrap())
-    };
-    replacement.set_times(times).unwrap();
-    let replacement_metadata = replacement.metadata().unwrap();
-    let identity = FileIdentity::from_file(&replacement, &replacement_metadata);
-    drop(replacement);
-    assert_eq!(replacement_metadata.len(), before.len());
-    assert_eq!(
-        replacement_metadata.modified().unwrap(),
-        before.modified().unwrap()
-    );
-    assert_eq!(
-        replacement_metadata.permissions().readonly(),
-        before.permissions().readonly()
-    );
-    #[cfg(windows)]
-    assert_eq!(stamp(&replacement_metadata), version.stamp);
-    assert!(identity.is_some());
-    assert_ne!(identity, version.identity);
-    version.digest = None;
-    // Equal metadata alone is insufficient, even when no contents were hashed.
-    assert!(!version.matches_entry(&before, identity));
-    assert!(version.matches_entry(&before, version.identity));
-
-    let confirmed = Replacement { path, version };
-    let renamed = || {
-        tempfile::TempPath::try_from_path(&incoming)
-            .unwrap()
-            .persist(&target)
-            .unwrap()
-    };
-    assert!(matches!(
-        document.overwrite_before_recheck(&confirmed, "edited".into(), renamed),
-        Err(FileError::DestinationChanged)
-    ));
-    assert_eq!(fs::read_to_string(target).unwrap(), "different");
-    assert_eq!(fs::read_to_string(sibling).unwrap(), "confirmed");
-    assert_eq!(fs::read_to_string(&original).unwrap(), "original");
-    assert_eq!(document.path(), original.canonicalize().unwrap());
-    assert_eq!(&*document.text(), "original");
-}
-
-#[cfg(all(test, target_os = "linux"))]
-mod tests {
-    use super::*;
-
-    fn overwrite_fixture() -> (tempfile::TempDir, DocumentFile, Replacement) {
-        use rustix::fs::{XattrFlags, fsetxattr};
-        use std::os::unix::fs::PermissionsExt;
-
-        let directory = tempfile::tempdir().unwrap();
-        let original = directory.path().join("original.rs");
-        let target = directory.path().join("target.rs");
-        fs::write(&original, "original").unwrap();
-        fs::write(&target, "confirmed").unwrap();
-        fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
-        let file = File::open(&target).unwrap();
-        fsetxattr(&file, "user.retrowork", b"retained", XattrFlags::empty()).unwrap();
-        let document = DocumentFile::open(&original, 64).unwrap();
-        let Destination::Existing(replacement) = Destination::inspect(&target).unwrap() else {
-            panic!("expected a replacement");
-        };
-        (directory, document, replacement)
-    }
-
-    #[test]
-    fn overwrite_skips_unsupported_permissions_and_copies_supported_attributes() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let (directory, mut document, target) = overwrite_fixture();
-        let original = document.path().to_owned();
-        NEXT_METADATA_ERROR.set(Some(rustix::io::Errno::NOTSUP.into()));
-        document.overwrite(&target, "edited".into()).unwrap();
-        assert!(NEXT_METADATA_ERROR.take().is_none());
-
-        assert_eq!(fs::read_to_string(&original).unwrap(), "original");
-        assert_eq!(fs::read_to_string(target.path()).unwrap(), "edited");
-        let published = File::open(target.path()).unwrap();
-        assert_ne!(
-            published.metadata().unwrap().permissions().mode() & 0o777,
-            0o640
-        );
-        assert_eq!(
-            attributes(&published).unwrap()[b"user.retrowork".as_slice()],
-            b"retained"
-        );
-        assert_eq!(document.path(), target.path());
-        assert_eq!(&*document.text(), "edited");
-        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
-    }
-
-    #[test]
-    fn overwrite_aborts_and_cleans_up_on_other_metadata_errors() {
-        use rustix::io::Errno;
-
-        let (directory, mut document, target) = overwrite_fixture();
-        let original = document.path().to_owned();
-        for errno in [Errno::ACCESS, Errno::INVAL, Errno::IO] {
-            NEXT_METADATA_ERROR.set(Some(errno.into()));
-            let result = document.overwrite(&target, "edited".into());
-            assert!(matches!(result, Err(FileError::Metadata(error))
-                if error.raw_os_error() == Some(errno.raw_os_error())));
-            assert!(NEXT_METADATA_ERROR.take().is_none());
-            assert_eq!(fs::read_to_string(&original).unwrap(), "original");
-            assert_eq!(fs::read_to_string(target.path()).unwrap(), "confirmed");
-            assert_eq!(document.path(), original);
-            assert_eq!(&*document.text(), "original");
-            assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
-        }
-    }
-
-    #[test]
-    fn an_unreadable_target_is_replaced_only_if_its_metadata_still_matches() {
-        use std::os::unix::fs::PermissionsExt;
-
-        if rustix::process::geteuid().is_root() {
-            return;
-        }
-        let directory = tempfile::tempdir().unwrap();
-        let original = directory.path().join("original.rs");
-        let target = directory.path().join("target.rs");
-        fs::write(&original, "original").unwrap();
-        fs::write(&target, "confirmed").unwrap();
-        fs::set_permissions(&target, fs::Permissions::from_mode(0o200)).unwrap();
-        assert_eq!(
-            File::open(&target).unwrap_err().kind(),
-            std::io::ErrorKind::PermissionDenied
-        );
-        let mut document = DocumentFile::open(&original, 64).unwrap();
-        let Destination::Existing(replacement) = Destination::inspect(&target).unwrap() else {
-            panic!("expected a replacement");
-        };
-        assert_eq!(replacement.version.digest, None);
-
-        let result = document.overwrite_before_recheck(&replacement, "edited".into(), || {
-            fs::write(&target, "external edit").unwrap();
-        });
-        assert!(matches!(result, Err(FileError::DestinationChanged)));
-        assert_eq!(document.path(), original);
-        assert_eq!(fs::metadata(&target).unwrap().len(), 13);
-
-        let Destination::Existing(replacement) = Destination::inspect(&target).unwrap() else {
-            panic!("expected a replacement");
-        };
-        document.overwrite(&replacement, "edited".into()).unwrap();
-        assert_eq!(
-            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
-            0o200
-        );
-        let Disk::ReadDenied {
-            metadata, identity, ..
-        } = Disk::read(&target, 64)
-        else {
-            panic!("expected a write-only file");
-        };
-        assert!(document.matches_write_only_version(&metadata, identity));
-        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
-        assert_eq!(fs::read_to_string(&target).unwrap(), "edited");
-        assert_eq!(fs::read_to_string(&original).unwrap(), "original");
-    }
-
-    #[test]
-    fn staging_preserves_group_and_mode() {
-        use rustix::{
-            fs::fchown,
-            process::{getegid, getgroups},
-        };
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-
-        let directory = tempfile::tempdir().unwrap();
-        let source = tempfile::tempfile_in(directory.path()).unwrap();
-        for group in getgroups()
-            .unwrap()
-            .into_iter()
-            .filter(|group| *group != getegid())
-        {
-            match fchown(&source, None, Some(group)) {
-                Ok(()) => break,
-                // An unmapped supplementary group cannot be assigned in a user namespace.
-                Err(rustix::io::Errno::INVAL) => {}
-                Err(error) => panic!("cannot set the test file's group: {error}"),
-            }
-        }
-        source
-            .set_permissions(fs::Permissions::from_mode(0o2750))
-            .unwrap();
-        let metadata = source.metadata().unwrap();
-        let staged = stage(directory.path(), "edited", &source, &metadata).unwrap();
-        let actual = staged.as_file().metadata().unwrap();
-        assert_eq!(
-            (actual.uid(), actual.gid(), actual.mode()),
-            (metadata.uid(), metadata.gid(), metadata.mode())
-        );
-    }
-
-    #[test]
-    fn staging_cleans_up_if_ownership_cannot_be_preserved() {
-        use std::os::unix::fs::MetadataExt;
-
-        let source = File::open("/etc/passwd").unwrap();
-        let metadata = source.metadata().unwrap();
-        let user = rustix::process::geteuid();
-        if user.is_root() || user.as_raw() == metadata.uid() {
-            return;
-        }
-        let directory = tempfile::tempdir().unwrap();
-        let result = stage(directory.path(), "edited", &source, &metadata);
-        assert!(
-            matches!(result, Err(FileError::Metadata(error)) if matches!(
-                error.kind(),
-                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::InvalidInput
-            ))
-        );
-        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
-    }
-
-    #[test]
-    fn a_file_substituted_after_staging_is_not_replaced() {
-        let directory = tempfile::tempdir().unwrap();
-        let original = directory.path().join("original.rs");
-        let target = directory.path().join("target.rs");
-        let incoming = directory.path().join("incoming.rs");
-        fs::write(&original, "original").unwrap();
-        fs::write(&target, "confirmed").unwrap();
-        fs::write(&incoming, "external").unwrap();
-        let mut document = DocumentFile::open(&original, 64).unwrap();
-        let Destination::Existing(replacement) = Destination::inspect(&target).unwrap() else {
-            panic!("expected a replacement");
-        };
-
-        let result = document.overwrite_before_recheck(&replacement, "edited".into(), || {
-            fs::rename(&incoming, &target).unwrap();
-        });
-
-        assert!(matches!(result, Err(FileError::DestinationChanged)));
-        assert_eq!(fs::read_to_string(&target).unwrap(), "external");
-        assert_eq!(fs::read_to_string(&original).unwrap(), "original");
-        assert_eq!(document.path(), original);
-        assert_eq!(&*document.text(), "original");
-        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
-    }
-
-    #[test]
-    fn an_edit_beyond_four_mib_is_detected_even_if_mtime_matches() {
-        use std::os::unix::fs::FileExt;
-
-        let directory = tempfile::tempdir().unwrap();
-        let original = directory.path().join("original.rs");
-        let target = directory.path().join("target");
-        fs::write(&original, "original").unwrap();
-        let external = File::create(&target).unwrap();
-        let offset = 4 * 1024 * 1024 + 1;
-        external.set_len(offset + 1).unwrap();
-        let before = external.metadata().unwrap();
-        let mut document = DocumentFile::open(&original, 64).unwrap();
-        let Destination::Existing(replacement) = Destination::inspect(&target).unwrap() else {
-            panic!("expected a replacement");
-        };
-
-        let result = document.overwrite_before_recheck(&replacement, "edited".into(), || {
-            external.write_all_at(b"X", offset).unwrap();
-            external
-                .set_times(fs::FileTimes::new().set_modified(before.modified().unwrap()))
-                .unwrap();
-            let (file, metadata) = open_regular(&target).unwrap();
-            assert_eq!(metadata.modified().unwrap(), before.modified().unwrap());
-            let modified = Version::read(
-                &file,
-                stamp(&metadata),
-                FileIdentity::from_file(&file, &metadata),
-            )
-            .unwrap();
-            assert_ne!(modified.digest, replacement.version.digest);
-        });
-
-        assert!(matches!(result, Err(FileError::DestinationChanged)));
-        let restored = File::open(&target).unwrap();
-        let mut byte = [0];
-        restored.read_exact_at(&mut byte, offset).unwrap();
-        assert_eq!(&byte, b"X");
-        assert_eq!(restored.metadata().unwrap().len(), offset + 1);
-        assert_eq!(fs::read_to_string(&original).unwrap(), "original");
-        assert_eq!(document.path(), original);
-        assert_eq!(&*document.text(), "original");
-        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
-    }
-
-    #[test]
-    fn small_attributes_retain_only_their_value_bytes() {
-        use rustix::fs::{XattrFlags, fsetxattr};
-
-        let file = tempfile::tempfile().unwrap();
-        for (name, value) in [("user.empty", &b""[..]), ("user.small", &b"small"[..])] {
-            fsetxattr(&file, name, value, XattrFlags::empty()).unwrap();
-        }
-
-        let stored = attributes(&file).unwrap();
-        for (name, value) in [
-            (b"user.empty".as_slice(), &b""[..]),
-            (b"user.small", &b"small"[..]),
-        ] {
-            assert_eq!(stored[name], value);
-            assert_eq!(stored[name].capacity(), value.len());
-        }
-    }
-
-    #[test]
-    fn the_descriptor_check_rejects_a_substituted_fifo_without_waiting() {
-        use rustix::fs::{CWD, Mode, mkfifoat};
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("target");
-        fs::write(&path, "regular").unwrap();
-        require_regular(&fs::symlink_metadata(&path).unwrap()).unwrap();
-        fs::remove_file(&path).unwrap();
-        mkfifoat(CWD, &path, Mode::RUSR | Mode::WUSR).unwrap();
-
-        let (send, receive) = std::sync::mpsc::channel();
-        let worker = std::thread::spawn(move || send.send(open_checked(&path, false)).unwrap());
-        let result = receive
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .expect("opening a FIFO must not wait for a writer");
-        worker.join().unwrap();
-        assert!(matches!(result, Err(FileError::NotRegular)));
-    }
-
-    #[test]
-    fn the_descriptor_check_rejects_a_substituted_symlink() {
-        let directory = tempfile::tempdir().unwrap();
-        let original = directory.path().join("original");
-        let path = directory.path().join("target");
-        fs::write(&original, "original").unwrap();
-        fs::write(&path, "regular").unwrap();
-        require_regular(&fs::symlink_metadata(&path).unwrap()).unwrap();
-        fs::remove_file(&path).unwrap();
-        std::os::unix::fs::symlink(&original, &path).unwrap();
-
-        assert!(matches!(
-            open_checked(&path, false),
-            Err(FileError::SymbolicLink)
-        ));
-    }
 }

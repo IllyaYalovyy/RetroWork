@@ -48,6 +48,7 @@ pub mod brackets;
 pub mod buttons;
 pub mod changes;
 pub mod command;
+pub mod config_files;
 pub mod contribution;
 pub mod core;
 pub mod dap;
@@ -96,10 +97,10 @@ pub mod test_support;
 mod text_log;
 pub mod text_search;
 pub mod trial;
+pub mod watch;
 mod words;
 pub use words::{ago, counted, size};
 pub mod workspace_edit;
-mod workspace_recovery;
 
 pub use activation::{ActivationContext, ContributedExtension, ExtensionCommit};
 pub use command::{
@@ -107,9 +108,9 @@ pub use command::{
 };
 pub use contribution::{
     ContextMenuItem, Contributions, DocumentFactory, DocumentObserver, KeyBinding, KeyChord,
-    MenuContext, MenuItem, MenuPlace, MenuSpec, OpenedDocument, SessionState, StatusAction,
-    StatusLabel, StatusPart, StatusProgress, ToolbarGroup, ToolbarItem, ViewAction, ViewLocation,
-    ViewSpec,
+    MenuContext, MenuItem, MenuPlace, MenuSpec, OpenRequest, OpenedDocument, SessionState,
+    StatusAction, StatusLabel, StatusPart, StatusProgress, ToolbarGroup, ToolbarItem, ViewAction,
+    ViewLocation, ViewSpec,
 };
 pub use form::{BarModel, FieldInput, FieldValue, FormField, FormModel, FormSection};
 pub use groups::{EditorGroup, EditorGroups, GroupId, SplitAxis};
@@ -162,7 +163,19 @@ use retrowork_host::{place::Place, work::Works};
 
 /// Adds the works of the platform itself.
 pub fn works(works: &mut Works) {
-    works.add::<external::PluginProcess>();
+    works
+        .add::<external::PluginProcess>()
+        .add::<watch::WatchFiles>()
+        .add::<document_file::FindNewPath>()
+        .add::<document_file::CreateFile>()
+        .add::<document_file::EnsureFile>()
+        .add::<config_files::KeepTexts>()
+        .add::<workspace_edit::CaptureFiles>()
+        .add::<workspace_edit::EditFiles>()
+        .add::<workspace_edit::RecoveredEdits>()
+        .add::<workspace_edit::ForgetEdit>()
+        .add::<recovery::AdoptDrafts>()
+        .before_all(workspace_edit::recover);
 }
 
 /// The files and programs of this computer, for code that is not handed a place.
