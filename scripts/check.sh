@@ -174,13 +174,13 @@ changed_since_main() {
     git diff --name-only "$base" -- "$@" && new_files "$@"
 }
 
-# Succeeds when the install script, the application crate or a Cargo manifest
+# Succeeds when the scripts for that, an application crate or a Cargo manifest
 # changed since main. Lines that only set a version do not count, so raising
 # the version does not package; a changed dependency still shows in other
 # lines. Fixture projects are not packaged. When the base is unknown, it
 # succeeds.
 packaging_changed() {
-    local -a paths=(scripts/install.sh apps/demo ':(glob)**/Cargo.toml'
+    local -a paths=(scripts/install.sh scripts/build-helpers.sh apps ':(glob)**/Cargo.toml'
         ':(glob)**/Cargo.lock' ':(exclude)fixtures')
     local base diff
     base=$(main_base) || return 0
@@ -205,6 +205,9 @@ cargo fmt --all -- --check
 
 step "Lints (Clippy, warnings are errors)"
 cargo clippy --workspace --all-targets --locked -- -D warnings
+
+step "The helper for 64-bit ARM (types only; nothing here can run it)"
+cargo check --locked -p retrowork-helper --target aarch64-unknown-linux-musl
 
 step "API documentation (rustdoc, warnings are errors)"
 RUSTDOC="$PWD/scripts/rustdoc-check.sh" RUSTDOCFLAGS="-D warnings" \
@@ -236,12 +239,12 @@ fi
 step "License policy for private path dependencies"
 bash scripts/test-install-licenses.sh
 
-step "Line coverage (at least 90% across host, platform, editor, projects, assistant, suggestions, test-writer, line-tests, comments, local-history, file-finder, cargo, ninja, language-server, rust, terminal, logs and log-stats, and at least 90% across host, platform, projects, cargo, logs and log-stats)"
+step "Line coverage (at least 90% across host, helper, platform, editor, projects, assistant, suggestions, test-writer, line-tests, comments, local-history, file-finder, cargo, ninja, language-server, rust, terminal, logs and log-stats, and at least 90% across host, platform, projects, cargo, logs and log-stats)"
 bash scripts/test-coverage.sh
 bash scripts/coverage.sh
 
-step "Headless GPUI UI tests"
-cargo test --locked -p retrowork-testkit --test headless
+step "Headless GPUI UI tests (the window reaches its projects as if they were on another computer)"
+RETROWORK_TEST_HELPER=0 cargo test --locked -p retrowork-testkit --test headless
 
 step "Headless X servers for UI tests"
 if ! command -v Xvfb >/dev/null; then

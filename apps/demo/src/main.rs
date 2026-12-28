@@ -8,10 +8,14 @@ use gpui::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
 use retrowork_demo::{
     BUILD_INFO, Environment, Options, Start, USAGE, build_platform, own_log, start,
 };
+use retrowork_host::errands;
 use retrowork_platform::{Tone, WindowSize, own_log::complain};
 use retrowork_workbench::{automation, open_workbench};
 
 fn main() -> ExitCode {
+    if let Some(done) = errands::main() {
+        return done;
+    }
     if let Some(served) = retrowork_assistant::serve_files(std::env::args().skip(1)) {
         return served;
     }

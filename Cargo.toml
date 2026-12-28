@@ -3,6 +3,7 @@ resolver = "3"
 default-members = ["apps/demo"]
 members = [
     "apps/demo",
+    "apps/helper",
     "crates/host",
     "crates/platform",
     "crates/testkit",
@@ -109,7 +110,9 @@ nucleo = "0.5"
 ignore = "0.4.34"
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 # Safe process-group signalling for the task runner.
-rustix = { version = "1.1.6", default-features = false, features = ["std", "process", "fs"] }
+rustix = { version = "1.1.6", default-features = false, features = ["std", "process", "fs", "stdio"] }
+# Tells the process that ends a debugger to do so.
+signal-hook = "0.4.6"
 # Filesystem change notifications.
 notify = "8.2"
 # Finds places in the output of programs, and quotes texts for expressions.
@@ -148,6 +151,33 @@ debug = "line-tables-only"
 
 [profile.release.package."*"]
 debug = false
+
+# A helper has many megabytes, whose checksum takes seconds without this.
+[profile.dev.package.sha2]
+opt-level = 3
+
+# The helper is copied to other computers. Our own code there mostly asks others, so it is
+# small, which also takes less time to build. What goes through many files is fast.
+[profile.helper]
+inherits = "release"
+debug = false
+strip = true
+
+[profile.helper.package]
+retrowork-assistant = { opt-level = "s" }
+retrowork-cargo = { opt-level = "s" }
+retrowork-comments = { opt-level = "s" }
+retrowork-editor = { opt-level = "s" }
+retrowork-language-server = { opt-level = "s" }
+retrowork-local-history = { opt-level = "s" }
+retrowork-logs = { opt-level = "s" }
+retrowork-ninja = { opt-level = "s" }
+retrowork-platform = { opt-level = "s" }
+retrowork-projects = { opt-level = "s" }
+retrowork-rust = { opt-level = "s" }
+retrowork-suggestions = { opt-level = "s" }
+retrowork-terminal = { opt-level = "s" }
+retrowork-test-writer = { opt-level = "s" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

@@ -20,6 +20,7 @@ use lsp_types::request::{Completion, Request as _};
 use retrowork_cargo::{CargoModule, CargoProvider};
 use retrowork_editor::{DOCUMENT_SOURCE, EditorModule};
 use retrowork_host::{
+    errands::Errands,
     files::{Access, Files, Guarded, Memory},
     task::{Captured, OutputLine, ProcessSpec},
     work::Works,
@@ -102,8 +103,27 @@ fn rust_analyzer_never_runs_project_code() {
     );
 }
 
+/// Shares the program that ends all that a debugger has started, as the application does.
+struct ErrandsModule;
+
+impl Module for ErrandsModule {
+    fn manifest(&self) -> ModuleManifest {
+        ModuleManifest::bundled("test.errands", "Errands", semver::Version::new(1, 0, 0))
+    }
+
+    fn works(&self, works: &mut Works) {
+        let program = env!("CARGO_BIN_EXE_retrowork-rust-errands");
+        works.share(Errands(program.into()));
+    }
+
+    fn activate(&self, _: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+        Ok(())
+    }
+}
+
 fn platform_builder() -> retrowork_platform::PlatformBuilder {
     Platform::builder()
+        .module(ErrandsModule)
         .module(EditorModule)
         .module(retrowork_projects::ProjectsModule::default())
         .module(retrowork_cargo::CargoModule)

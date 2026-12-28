@@ -13,6 +13,7 @@ use std::{
     thread,
 };
 
+use retrowork_host::streams::pass_on;
 use serde_json::{Value, json};
 
 use crate::files::TOOLS;
@@ -174,7 +175,7 @@ pub fn serve_files(mut arguments: impl Iterator<Item = String>) -> Option<ExitCo
         return None;
     }
     let socket = arguments.next().unwrap_or_default();
-    let passed = pass_on(Path::new(&socket), io::stdin(), io::stdout());
+    let passed = connect(Path::new(&socket), io::stdin(), io::stdout());
     Some(match passed {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -185,7 +186,7 @@ pub fn serve_files(mut arguments: impl Iterator<Item = String>) -> Option<ExitCo
 }
 
 /// Sends `input` to the socket, and what comes from there to `output`.
-fn pass_on(
+fn connect(
     socket: &Path,
     mut input: impl Read + Send + 'static,
     mut output: impl Write,
@@ -193,11 +194,10 @@ fn pass_on(
     let mut answers = UnixStream::connect(socket)?;
     let mut messages = answers.try_clone()?;
     thread::Builder::new().spawn(move || {
-        let _ = io::copy(&mut input, &mut messages);
+        let _ = pass_on(&mut input, &mut messages);
         let _ = messages.shutdown(Shutdown::Write);
     })?;
-    io::copy(&mut answers, &mut output)?;
-    output.flush()
+    pass_on(&mut answers, &mut output)
 }
 
 #[cfg(test)]
@@ -221,7 +221,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let service = Service::new(folder.path()).unwrap();
         let mut output = Vec::new();
-        let program = || pass_on(&service.socket, io::Cursor::new(input), &mut output);
+        let program = || connect(&service.socket, io::Cursor::new(input), &mut output);
         service.serve_during(&tell, program).unwrap().unwrap();
         (output.split(|byte| *byte == b'\n'))
             .filter(|line| !line.is_empty())

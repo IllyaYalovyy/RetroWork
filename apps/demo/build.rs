@@ -2,7 +2,10 @@
 
 use std::{env, process::Command};
 
+include!("../helper/sources.rs");
+
 fn main() {
+    record_sources();
     println!("cargo::rerun-if-changed=build.rs");
     let compiler = Command::new(env::var_os("RUSTC").expect("Cargo supplies RUSTC"))
         .arg("--version")

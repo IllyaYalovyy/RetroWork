@@ -4,6 +4,7 @@
 use std::{cell::RefCell, path::PathBuf, rc::Rc};
 
 use retrowork_host::{
+    errands::Errands,
     place::Place,
     work::{Lost, Question, Works},
 };
@@ -44,7 +45,7 @@ impl Module for AboutModule {
     }
 
     fn works(&self, works: &mut Works) {
-        works.add::<ReadOwnLog>();
+        (works.add::<ReadOwnLog>()).share(Errands::of_this_program());
     }
 
     fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {

@@ -38,7 +38,7 @@ pub(crate) fn new_file(cx: &mut CommandContext<'_>) -> Result<(), CommandError> 
                 .file(SettingSource::Project)?;
             file.parent()?.parent().map(Path::to_owned)
         })
-        .or_else(|| std::env::current_dir().ok())
+        .or_else(|| Some(cx.shell.computer().folder.as_ref()?.to_path_buf()))
         .unwrap_or_else(|| PathBuf::from("."));
     cx.shell.choose_new_path(NewPathRequest {
         directory,

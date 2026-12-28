@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    CommandContext, CommandError, NamedFolders, NativeValue, ViewTarget,
+    CommandContext, CommandError, Computer, NamedFolders, NativeValue, ViewTarget,
     contribution::{ViewLocation, ViewSpec},
     core::VIEW_OUTPUT,
     document_file::FileIdentity,
@@ -534,6 +534,7 @@ pub struct Shell {
     /// When workspaces share a dependency, use the workspace of the last jump.
     dependency_contexts: BTreeMap<PathBuf, PathBuf>,
     named_folders: NamedFolders,
+    computer: Computer,
     /// Edits whose journals wait until the recovery file has the unsaved texts.
     pub(crate) finished_edits: Vec<FinishedEdit>,
     /// The name of this session's recovery file.
@@ -596,6 +597,7 @@ impl Default for Shell {
             read_only_source_roots: BTreeSet::new(),
             dependency_contexts: BTreeMap::new(),
             named_folders: NamedFolders::default(),
+            computer: Computer::default(),
             finished_edits: Vec::new(),
             edit_recovery: None,
             edit_recovery_error: None,
@@ -838,6 +840,15 @@ impl Shell {
                 .first()
                 .map(PathBuf::as_path)
         })
+    }
+
+    /// What is known of the computer that has the projects.
+    pub fn computer(&self) -> &Computer {
+        &self.computer
+    }
+
+    pub(crate) fn set_computer(&mut self, computer: Computer) {
+        self.computer = computer;
     }
 
     /// The open projects and their libraries, as the module with the projects last said.

@@ -393,14 +393,16 @@ input as CLI commands, so the console
 requests expression evaluation in the selected frame using DAP's
 `variables` context.
 
-Use Python 3 for scripted fake adapters and for a small Linux supervisor
-packaged with the platform runner. Python's standard library starts the
-adapter in a private session and exposes Linux child adoption through
-`ctypes`. The supervisor adopts only its own descendants and can wait for
-them after the adapter exits, including when an inferior starts another
-session. The previous util-linux `setsid` launcher isolated the session
-without providing scoped adoption. Reusing Python avoids shipping another
-binary or enabling child adoption for the whole IDE.
+Use Python 3 for scripted fake adapters.
+
+RetroWork starts itself once more as the supervisor of a debug adapter
+(`crates/host/src/supervisor.rs`). It starts the adapter in a session of its own, asks
+Linux to give it all orphans among its descendants, and ends them when the adapter has
+ended, also when a debugged program has started another session. This was a script in
+Python before; then a remote computer or a container would have needed Python too. The
+crates `rustix` and `signal-hook`, which the workspace had already, offer the calls. Child
+adoption for the whole of RetroWork is no option: programs may leave a daemon behind on
+purpose, and what is adopted has to be reaped.
 
 ## Process package cleanup
 
@@ -2082,6 +2084,33 @@ hundred thousand lines or a checkout of a branch costs the connection a few mess
 temporary files that they came from. A new source file that a colleague, a web server or
 a container cannot read is no safer, only broken.
 
+**Why a helper that is copied, and not a server that is installed.** Nobody has to install
+it there or keep it at the version of the window, and the other computer needs no way to
+the Internet. The helper is one file that RetroWork has with it and sends over the
+connection that it needs anyway. It is linked statically with musl, so it runs on every
+Linux of the processor, also in a container that has nothing but a shell.
+
+**Why the helper keeps the memory allocator of musl.** It is slow when several threads ask
+for memory at once. A search through 84,000 files first took four times as long as now,
+because every file got memory of its own. Each thread keeps one buffer now, which also
+helped the search on the user's computer. Walking through those files takes 0.33 instead
+of 0.24 seconds. The usual replacements are written in C and need a compiler for each type
+of processor, and those in Rust are young.
+
+**Why an installation builds one helper.** It is the one for the type of processor of its
+own computer. All containers of that computer have the same type, and so have most
+computers that a user reaches from there. Another one takes as long to build as the
+first, so it only comes with `--all-helpers`.
+
+**Why the user's own `ssh`.** It knows the user's keys, agent, jump hosts and settings. A
+library would know a part of them and would have to be kept safe by us.
+
+**Why the stream outlives its connection.** A laptop that sleeps or changes its network
+loses the connection many times a day. If works ended with it, a build would be killed, a
+terminal lost and a half-sent save would leave the user in doubt. `mosh` and
+`EternalTerminal` solve this for terminals, also with a process that stays there. Both
+have to be installed there and need a port of their own.
+
 **Libraries.** `yamux` carries many streams over one connection, each with its own
 limit on what is under way, and needs no runtime. `rmp-serde` writes the messages: it
 keeps the names of fields, as JSON does, and stores bytes as bytes. `postcard` and
@@ -2090,4 +2119,6 @@ values and options with defaults. `remoc`, `tarpc` and `irpc` bring calls and st
 of their own, but need Tokio, which nothing else in the application uses.
 `async-channel`, `async-executor`, `async-io` and `futures-lite` serve the connection;
 GPUI brings them along. `proptest` compares the two file systems with random
-sequences of operations in the tests.
+sequences of operations in the tests. `sha2` names a helper after its content, so that a
+copy that was interrupted or changed is never run. `signal-hook` lets the supervisor of a
+debugger hear that it is to end; nothing safe in the standard library does that.

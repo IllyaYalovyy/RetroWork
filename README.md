@@ -77,13 +77,13 @@ Checked on Fedora 45, x86_64, in a COSMIC Wayland session (see
 
 - Rust 1.100.0 to build RetroWork. With [rustup](https://rustup.rs), the first
   `cargo` command in the checkout installs it beside your other toolchains, with
-  the components that `rust-toolchain.toml` names. Without rustup, provide Rust
-  1.100 or newer with `rustfmt`, `clippy` and `rust-analyzer`.
+  the components and targets that `rust-toolchain.toml` names. Without rustup, provide
+  Rust 1.100 or newer with `rustfmt`, `clippy` and `rust-analyzer`.
 - `rust-analyzer` in the toolchain of every Rust project that you open
   (`rustup component add rust-analyzer`). The tested version is 1.100.0.
 - GDB 18.1, including its Debug Adapter Protocol (DAP) interpreter, is the
   tested debug adapter. Use the toolchain's `rust-gdb` wrapper for Rust debugging.
-  Python 3 runs the Linux debugger supervisor and the scripted adapter tests.
+  Python 3 runs the scripted adapter tests.
 - ACL tools (`setfacl`) for metadata-preservation tests, Ninja (used by the second provider and its tests), a C toolchain, `pkg-config`, and development files for libxcb, libxkbcommon,
   libxkbcommon-x11, wayland, freetype and fontconfig.
 - Git (tested with 2.56.1) for repository actions and tests.
@@ -686,6 +686,15 @@ discover the launcher when `PREFIX/share` is on the XDG data search path.
 RetroWork uses the system graphics stack and external development tools.
 The script provides a source-based local installation without an updater
 or distribution package.
+
+It also builds the helper that RetroWork copies to other computers and into
+containers, and installs it in `PREFIX/share/retrowork/helpers`, with the license of the
+C library musl that it contains. That helper runs where the processor is of the same type
+as here. Add `--all-helpers` to have one for x86-64 and one for 64-bit ARM. They need the
+Rust targets `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl`, which rustup
+installs together with the toolchain. Rust from Fedora's packages has neither. When a
+target is missing, the script says so and leaves that helper out. For a program that you
+start from the checkout, `bash scripts/build-helpers.sh target/debug/helpers` builds it.
 
 **Help > About RetroWork** shows the same version, build profile, target and
 compiler as `--version`. Run `retrowork --samples` to load the bundled samples

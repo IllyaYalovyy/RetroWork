@@ -11,6 +11,8 @@ const UNINSTALLER: &str = "bin/retrowork-uninstall";
 const WRAPPER: &str = "#!/bin/sh\nprintf 'user wrapper\\n'\n";
 const INVENTORY: &str = "share/retrowork/third-party-licenses.html";
 const SAMPLE_INVENTORY: &str = "share/retrowork/sample-plugin-licenses.html";
+/// The folder of the programs that work on other computers and in containers.
+const HELPERS: &str = "share/retrowork/helpers";
 /// The worker that earlier releases installed beside the application.
 const RETIRED_WORKER: &str = "share/retrowork/retrowork-module-analysis";
 
@@ -219,6 +221,20 @@ fn installed_version(outside: &Path, path: &OsStr) -> Outcome<String> {
     Ok(version_text.into_owned())
 }
 
+/// Starts the helper for this kind of computer, which says who has to start it.
+fn start_helper(setup: &Setup) -> Outcome {
+    let name = format!("retrowork-helper-{}", std::env::consts::ARCH);
+    let mut helper = Command::new(prefix(setup).join(HELPERS).join(name));
+    let ended = io(helper.env_clear().output(), "start the installed helper")?;
+    let said = String::from_utf8_lossy(&ended.stderr);
+    if ended.status.success() || !said.contains("this program is started by RetroWork") {
+        return Err(format!(
+            "unexpected answer of the installed helper: {ended:?}"
+        ));
+    }
+    Ok(())
+}
+
 /// Installs into a fresh home whose PATH reaches the default bin through a symlink.
 fn install_through_bin_alias(setup: &Setup, outside: &Path, tools: &OsStr) -> Outcome<String> {
     let home = setup.sockets.join("alias home");
@@ -324,6 +340,7 @@ fn prepare(setup: &Setup, evidence: &Path) -> Outcome {
             return Err(format!("installed file {file} lacks {expected:?}"));
         }
     }
+    start_helper(setup)?;
     let hard_link_refusal = preserve_hard_link(setup, &outside, &path)?;
     let version_text = installed_version(&outside, &path)?;
     io(

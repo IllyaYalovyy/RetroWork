@@ -162,13 +162,14 @@ impl Workbench {
     /// The names of the folders down to `file` and of itself with their paths, from
     /// the project on, and the command that shows them.
     fn folders_of(&self, file: &Path) -> (Vec<(String, PathBuf)>, Option<CommandId>) {
-        let named = self.platform.shell().named_folders().around(file);
-        let home = std::env::home_dir().filter(|home| file.starts_with(home));
+        let shell = self.platform.shell();
+        let named = shell.named_folders().around(file);
+        let home = (shell.computer().home.as_deref()).filter(|home| file.starts_with(home));
         let (root, name, show) = match (named, home) {
             (Some((root, folder)), _) => {
                 (root.to_owned(), folder.name.clone(), folder.show.clone())
             }
-            (None, Some(home)) => (home, "~".to_owned(), None),
+            (None, Some(home)) => (home.to_owned(), "~".to_owned(), None),
             (None, None) => (PathBuf::from("/"), "/".to_owned(), None),
         };
         let mut path = root.clone();

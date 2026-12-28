@@ -9,11 +9,12 @@ its step with an installation hint.
 | Step | Command | Fails when |
 |---|---|---|
 | Disk space | `scripts/prune-target.sh` | fewer than 100 GiB are free after stale build output is removed |
-| Build prerequisites | `scripts/prereqs.sh build` | a compiler, Ninja, `pkg-config` module, rustfmt or Clippy is missing |
+| Build prerequisites | `scripts/prereqs.sh build` | a compiler, a Rust target for the helpers, OpenSSH, Ninja, `pkg-config` module, rustfmt or Clippy is missing |
 | Formatting | `cargo fmt --all -- --check` | any file is not formatted |
 | Lints | `cargo clippy --workspace --all-targets -- -D warnings` | any warning |
+| Helper for 64-bit ARM | `cargo check -p retrowork-helper --target aarch64-unknown-linux-musl` | it does not compile |
 | API documentation | `cargo doc --workspace --no-deps` with `scripts/rustdoc-check.sh` as rustdoc, which writes no pages | broken intra-doc links or other rustdoc warnings |
-| Tests | `cargo test --workspace` | any unit, contract, process-plugin, headless GPUI or source-rule test fails |
+| Tests | `cargo test --workspace` | any unit, contract, process-plugin, headless GPUI or source-rule test fails. The headless GPUI tests reach the files and programs of their projects through a connection |
 | UI prerequisites | `scripts/check.sh`, `scripts/prereqs.sh ui` | Xvfb is missing or does not start, or no Vulkan driver |
 | Native E2E | Four parallel `retrowork-e2e --shard INDEX/4` workers on separate Xvfb displays, then `retrowork-e2e --only installed-application` when the install script, application crate or Cargo manifests changed | a worker or scenario fails |
 | Line coverage | `scripts/test-coverage.sh` and `scripts/coverage.sh` | A gate control fails, cargo-llvm-cov is missing, or aggregate line coverage is below 90% in either measured scope |
@@ -78,21 +79,21 @@ reviewed by hand.
 
 The local check requires at least 90% aggregate line coverage in each scope.
 
-- All eighteen measured packages are `retrowork-host`, `retrowork-platform`,
+- All nineteen measured packages are `retrowork-host`, `retrowork-helper`, `retrowork-platform`,
   `retrowork-editor`, `retrowork-logs`, `retrowork-log-stats`,
   `retrowork-projects`, `retrowork-assistant`, `retrowork-suggestions`,
   `retrowork-test-writer`, `retrowork-line-tests`, `retrowork-comments`,
   `retrowork-local-history`, `retrowork-file-finder`, `retrowork-cargo`,
   `retrowork-ninja`, `retrowork-language-server`, `retrowork-rust` and
   `retrowork-terminal`.
-- The required five packages are `retrowork-platform`, `retrowork-projects`,
-  `retrowork-cargo`, `retrowork-logs` and `retrowork-log-stats`.
+- The required six packages are `retrowork-host`, `retrowork-platform`,
+  `retrowork-projects`, `retrowork-cargo`, `retrowork-logs` and `retrowork-log-stats`.
 
 Each percentage is the sum of covered lines divided by the sum of measured
 lines in that scope. A scope at exactly 90% meets its floor. The gate tests
 both independent failures and the exact boundary with controlled inputs.
 
-Cargo-llvm-cov runs the seventeen packages' unit and integration tests once. The
+Cargo-llvm-cov runs the nineteen packages' unit and integration tests once. The
 Cargo tests run real `cargo` on fixture copies with coverage instrumentation
 disabled for fixture builds. The workbench, demo and test kit are outside both
 line-coverage scopes and have separate UI and control checks.

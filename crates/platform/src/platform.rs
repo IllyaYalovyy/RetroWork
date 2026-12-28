@@ -21,6 +21,7 @@ use serde_json::Value;
 use crate::{
     activation::ActivationContext,
     command::{CommandContext, CommandError, CommandSpec},
+    computer::DescribeComputer,
     contribution::{Contributions, OpenRequest, ViewLocation},
     core::{CoreModule, VIEW_OUTPUT},
     document_file::{CreateFile, FindNewPath},
@@ -83,6 +84,19 @@ pub struct PlatformBuilder {
     start_empty: bool,
     place: Option<Box<dyn FnOnce(Works) -> Place>>,
     project: Option<Route>,
+}
+
+/// The way to a project whose files are at the place of the user's own ones. Tests go
+/// through a helper instead if `RETROWORK_TEST_HELPER` has the time that each way takes, in
+/// milliseconds.
+fn beside(place: &Place) -> Route {
+    #[cfg(feature = "test-support")]
+    if let Ok(delay) = std::env::var("RETROWORK_TEST_HELPER") {
+        let delay = Duration::from_millis(delay.parse().expect("a number of milliseconds"));
+        let helper = retrowork_host::Connection::loopback(place.clone(), delay);
+        return Route::Helper(helper.expect("a helper starts"));
+    }
+    Route::Here(place.clone())
 }
 
 impl PlatformBuilder {
@@ -184,8 +198,8 @@ impl PlatformBuilder {
             None => Place::this_computer(works),
         };
         let files = Files::clone(place.files());
+        let project = (self.project).unwrap_or_else(|| beside(&place));
         let own = Route::Here(place);
-        let project = self.project.unwrap_or_else(|| own.clone());
 
         let manifests: Vec<_> = modules.iter().map(|module| module.manifest()).collect();
         let resolution = resolve(&manifests, &PLATFORM_API_VERSION);
@@ -347,6 +361,11 @@ impl PlatformBuilder {
                     .append(format!("Cannot start state writer: {error}"), Tone::Error),
             }
         }
+        (platform.host())
+            .ask(DescribeComputer, |computer, cx| {
+                cx.shell.set_computer(computer)
+            })
+            .detach();
         platform
     }
 }
@@ -1328,6 +1347,12 @@ impl Platform {
             self.report_failure("Document action failed", &error);
         }
         self.save_if_changed();
+    }
+
+    /// The names of all works that a window can ask for.
+    #[cfg(feature = "test-support")]
+    pub fn names_of_works(&self) -> impl Iterator<Item = &'static str> {
+        self.services.started().names_of_works().into_iter()
     }
 
     /// The computer that has the project, for questions of a front end.

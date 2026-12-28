@@ -52,6 +52,8 @@ pub mod brackets;
 pub mod buttons;
 pub mod changes;
 pub mod command;
+mod computer;
+pub use computer::Computer;
 pub mod config_files;
 pub mod contribution;
 pub mod core;
@@ -179,6 +181,7 @@ pub fn works(works: &mut Works) {
         .add::<document_file::FindNewPath>()
         .add::<document_file::CreateFile>()
         .add::<document_file::EnsureFile>()
+        .add::<computer::DescribeComputer>()
         .add::<config_files::KeepTexts>()
         .add::<workspace_edit::CaptureFiles>()
         .add::<workspace_edit::EditFiles>()

@@ -25,13 +25,18 @@ build)
     need "rustfmt" "rustup component add rustfmt" cargo fmt --version
     need "clippy" "rustup component add clippy" cargo clippy --version
     need "rust-analyzer for the Rust language server tests" "rustup component add rust-analyzer" rust-analyzer --version
+    need "Rust targets for the helpers on other computers" \
+        "rustup target add aarch64-unknown-linux-musl x86_64-unknown-linux-musl" \
+        sh -c 'cd "$(rustc --print sysroot)/lib/rustlib" && [ -d aarch64-unknown-linux-musl/lib ] && [ -d x86_64-unknown-linux-musl/lib ]'
     need "pkg-config" "Fedora: dnf install pkgconf-pkg-config | Debian: apt install pkg-config" command -v pkg-config
     need "GDB for Rust debugger integration tests" "Provide GDB with its DAP interpreter" gdb -nx -q -i dap </dev/null
     need "rust-gdb for Rust debugger integration tests" "Provide the Rust toolchain's rust-gdb wrapper" rust-gdb --version
     need "setsid for process runner tests" "Provide util-linux" /usr/bin/setsid --version
-    need "Python for the Linux debugger supervisor and scripted adapter" "Provide Python 3 with ctypes" python3 -I -c 'import ctypes'
+    need "Python for the scripted debug adapters" "Provide Python 3" python3 -I -c 'import json'
     need "Ninja for project integration tests" "Fedora: dnf install ninja-build | Debian: apt install ninja-build" command -v ninja
     need "Git for worktree operations, remotes and fixtures" "Provide the git executable" git --version
+    need "OpenSSH for tests with another computer" "Fedora: dnf install openssh-clients openssh-server | Debian: apt install openssh-client openssh-server" \
+        sh -c 'command -v ssh ssh-keygen && { [ -x /usr/sbin/sshd ] || [ -x /usr/bin/sshd ]; }'
     need "C compiler and linker (cc)" "Fedora: dnf install gcc | Debian: apt install build-essential" command -v cc
     # Libraries GPUI links against on Linux (X11 and Wayland back ends, text).
     for entry in \

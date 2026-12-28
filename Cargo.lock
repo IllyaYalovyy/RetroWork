@@ -7672,6 +7672,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "retrowork-helper"
+version = "0.8.9"
+dependencies = [
+ "retrowork-assistant",
+ "retrowork-cargo",
+ "retrowork-comments",
+ "retrowork-demo",
+ "retrowork-editor",
+ "retrowork-file-finder",
+ "retrowork-host",
+ "retrowork-language-server",
+ "retrowork-local-history",
+ "retrowork-logs",
+ "retrowork-ninja",
+ "retrowork-platform",
+ "retrowork-projects",
+ "retrowork-rust",
+ "retrowork-suggestions",
+ "retrowork-terminal",
+ "retrowork-test-writer",
+ "tempfile",
+]
+
+[[package]]
 name = "retrowork-host"
 version = "0.8.9"
 dependencies = [
@@ -7690,7 +7714,9 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "shlex",
+ "signal-hook",
  "tempfile",
  "thiserror 2.0.21",
  "yamux",

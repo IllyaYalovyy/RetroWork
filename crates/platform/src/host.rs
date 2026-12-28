@@ -423,6 +423,14 @@ impl Started {
         self.routes.clone().filter(|_| is_first)
     }
 
+    #[cfg(feature = "test-support")]
+    pub(crate) fn names_of_works(&self) -> Vec<&'static str> {
+        match self.route(true) {
+            Some(Route::Here(place)) => place.works().names().collect(),
+            _ => Vec::new(),
+        }
+    }
+
     /// Kills all programs on this computer. See [`Route::kill_programs`].
     pub(crate) fn kill_programs(&self) -> bool {
         let Some(routes) = &self.routes else {
@@ -436,7 +444,11 @@ impl Started {
 impl Routes {
     /// Waits for the end of all works. Returns what the user has to know of them.
     pub(crate) fn wait(&self) -> Vec<String> {
+        // One of the own works can be there to carry the connection. It hears of the end
+        // first, as it is of no use to wait for a connection that is gone.
+        self.own.close(Duration::ZERO);
         self.project.close(Duration::MAX);
+        self.project.end();
         self.own.close(Duration::MAX);
         self.unheard.take()
     }

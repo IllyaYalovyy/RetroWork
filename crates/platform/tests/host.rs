@@ -139,6 +139,7 @@ impl Fixture {
         files.write(Path::new("/a"), b"/b").unwrap();
         files.write(Path::new("/b"), b"the end").unwrap();
         let mut works = Works::default();
+        retrowork_platform::works(&mut works);
         works.add::<Read>().add::<Count>().add::<Lose>();
         let project = Route::Here(Place::without_programs(Arc::clone(&files), works));
         let hosts = Rc::default();

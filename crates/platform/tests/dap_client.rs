@@ -11,6 +11,7 @@ use std::{
 };
 
 use retrowork_host::{
+    errands::Errands,
     place::Place,
     task::ProcessSpec,
     work::{Handle, Told, Works},
@@ -46,6 +47,9 @@ impl Adapter {
     fn start(spec: ProcessSpec) -> Result<Self, String> {
         let mut works = Works::default();
         retrowork_platform::works(&mut works);
+        works.share(Errands(
+            env!("CARGO_BIN_EXE_retrowork-platform-errands").into(),
+        ));
         let place = Place::this_computer(works);
         let (tell, said) = mpsc::channel();
         let handle = place

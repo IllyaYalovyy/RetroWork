@@ -38,6 +38,13 @@ impl Route {
         }
     }
 
+    /// Ends the connection with a helper, once all works have ended.
+    pub fn end(&self) {
+        if let Self::Helper(connection) = self {
+            connection.end();
+        }
+    }
+
     /// Kills all programs of a place in this program, before it ends. Returns false
     /// while one is just being started, as it can only be killed after that. A
     /// helper does the same by itself when it loses its connection.

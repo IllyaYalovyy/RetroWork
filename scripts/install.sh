@@ -3,11 +3,14 @@ set -euo pipefail
 
 usage() {
     cat <<'EOF'
-Usage: bash scripts/install.sh install|uninstall [--prefix /absolute/path] [--purge]
+Usage: bash scripts/install.sh install [--prefix /absolute/path] [--all-helpers]
+       bash scripts/install.sh uninstall [--prefix /absolute/path] [--purge]
        PREFIX/bin/retrowork-uninstall [--purge]
 
 The default prefix is $HOME/.local. A default install uses a user-owned PATH
 directory for a launcher when the prefix's bin directory is absent from PATH.
+Use install --all-helpers to work on computers with x86-64 and with 64-bit ARM
+processors, and not only with the type that this one has.
 Uninstall removes only installed files.
 Use uninstall --purge to also delete this user's default settings and state.
 EOF
@@ -33,6 +36,7 @@ else
     prefix=${HOME:+$HOME/.local}
 fi
 purge=false
+machines=()
 while (( $# )); do
     case "$1" in
         -h|--help) usage; exit 0 ;;
@@ -43,6 +47,7 @@ while (( $# )); do
             shift
             ;;
         --purge) purge=true ;;
+        --all-helpers) machines=(x86_64 aarch64) ;;
         *) fail "unknown argument: $1" ;;
     esac
     shift
@@ -58,9 +63,12 @@ if "$purge"; then
     [[ $config == /* && $state == /* ]] || fail "--purge requires absolute XDG config and state paths"
 fi
 
+[[ $action == install || ${#machines[@]} == 0 ]] || fail "--all-helpers requires install"
+
 root=$(cd -- "$(dirname -- "$script")/.." && pwd -P)
 share=share/retrowork
 packages=$share/packages
+helpers=$share/helpers
 app_id=io.github.yalovyy.RetroWork
 icon=share/icons/hicolor/scalable/apps/$app_id.svg
 desktop=share/applications/$app_id.desktop
@@ -178,6 +186,10 @@ for name in sample-workspace sample-top-components; do
     add_file 644 "$root/packages/$path" "$packages/$path"
 done
 add_file 755 "$build/retrowork-plugin-sample" "$packages/sample-top-components/retrowork-plugin-sample"
+add_file 644 "$root/apps/helper/LICENSE-musl" "$helpers/LICENSE-musl"
+for machine in x86_64 aarch64; do
+    add_file 755 "$stage/helpers/retrowork-helper-$machine" "$helpers/retrowork-helper-$machine"
+done
 add_file 755 "$build/retrowork" bin/retrowork
 add_file 644 "$stage/retrowork.desktop" "$desktop"
 
@@ -270,6 +282,7 @@ if [[ $action == install ]]; then
         done
         cargo build --locked --release --target "$host" --target-dir "$root/target" \
             -p retrowork-demo -p retrowork-plugin-sample
+        bash scripts/build-helpers.sh "$stage/helpers" "${machines[@]}"
     )
     version=$("$build/retrowork" --version)
     [[ $version == *$'\nBuild profile: release\n'"Target: $host"$'\n'* ]] ||
@@ -293,7 +306,12 @@ EOF
         mkdir -m 700 -- "$records"
     fi
     for index in "${!paths[@]}"; do
-        install_file "$index"
+        # Not every installation has all helpers.
+        if [[ ${paths[index]} == "$helpers"/retrowork-* && ! -e ${sources[index]} ]]; then
+            remove_file "${paths[index]}"
+        else
+            install_file "$index"
+        fi
     done
     remove_file "$retired"
     if [[ -n $launcher ]]; then
@@ -321,7 +339,8 @@ else
         done
         remove_file "$retired"
         rmdir -- "$prefix/$packages/sample-workspace/data" "$prefix/$packages/sample-workspace" \
-            "$prefix/$packages/sample-top-components" "$prefix/$packages" "$prefix/$share" 2>/dev/null || :
+            "$prefix/$packages/sample-top-components" "$prefix/$packages" "$prefix/$helpers" \
+            "$prefix/$share" 2>/dev/null || :
     fi
     if "$purge"; then
         rm -rf -- "${config%/}/retrowork-demo" "${state%/}/retrowork-demo"

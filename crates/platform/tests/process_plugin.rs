@@ -619,9 +619,7 @@ touch flooded"#,
     fn platform_shutdown_stops_a_package_even_while_its_commands_are_registered() {
         let directory = tempfile::tempdir().unwrap();
         let unrelated = unrelated(directory.path());
-        let mut platform = Platform::builder()
-            .module(package(directory.path(), &fixture(""), 30_000))
-            .build();
+        let mut platform = platform(package(directory.path(), &fixture(""), 30_000));
         let command = CommandId::literal("test.run");
         platform.execute(&command, None).unwrap();
         let helper = Helper::observe(directory.path());
@@ -644,9 +642,8 @@ touch flooded"#,
         assert_eq!(pids(&directory.path().join("launches")).len(), 1);
         assert_eq!(unrelated.wait(Duration::ZERO), None);
 
-        let mut restarted = Platform::builder()
-            .module(Package::load(here().files(), directory.path()).unwrap())
-            .build();
+        let mut restarted =
+            super::platform(Package::load(here().files(), directory.path()).unwrap());
         restarted.execute(&command, None).unwrap();
         assert!(restarted.wait(LIMIT));
         assert_eq!(restarted.pump(), 1);
@@ -705,6 +702,13 @@ fn package(directory: &Path, plugin_body: &str, timeout_ms: u64) -> Package {
     Package::load(here().files(), directory).unwrap()
 }
 
+/// A platform with `package`, which has nothing left to do from its start.
+fn platform(package: Package) -> Platform {
+    let mut platform = Platform::builder().module(package).build();
+    platform.settle(Duration::from_secs(10));
+    platform
+}
+
 /// Describes a package whose program is `plugin.sh`.
 fn manifest(directory: &Path, timeout_ms: u64) {
     fs::write(
@@ -749,9 +753,7 @@ fn output(platform: &Platform) -> Vec<String> {
 #[test]
 fn package_command_runs_off_the_ui_thread_and_its_effects_arrive_through_the_inbox() {
     let directory = tempfile::tempdir().unwrap();
-    let mut platform = Platform::builder()
-        .module(package(directory.path(), &answering("", ""), 400))
-        .build();
+    let mut platform = platform(package(directory.path(), &answering("", ""), 400));
     assert_eq!(platform.modules()[1].state, ModuleState::Active);
 
     let command = CommandId::literal("test.run");
@@ -775,13 +777,11 @@ fn package_command_runs_off_the_ui_thread_and_its_effects_arrive_through_the_inb
 #[test]
 fn package_command_failure_is_shown_to_the_user() {
     let directory = tempfile::tempdir().unwrap();
-    let mut platform = Platform::builder()
-        .module(package(
-            directory.path(),
-            &format!("read hello\n{READY}\nexec sleep 60\n"),
-            400,
-        ))
-        .build();
+    let mut platform = platform(package(
+        directory.path(),
+        &format!("read hello\n{READY}\nexec sleep 60\n"),
+        400,
+    ));
     platform
         .execute(&CommandId::literal("test.run"), None)
         .unwrap();

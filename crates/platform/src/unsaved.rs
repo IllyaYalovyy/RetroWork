@@ -2,7 +2,6 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
-    mem,
     path::{Path, PathBuf},
 };
 
@@ -10,7 +9,7 @@ use retrowork_host::RawPath;
 use ropey::Rope;
 use serde::{Deserialize, Serialize};
 
-use crate::{DocumentId, EditorText, Shell};
+use crate::{DocumentId, Shell, changes::TextChange};
 
 /// Tells whether a text in an editor is still the same.
 pub type Revision = (DocumentId, u64);
@@ -34,15 +33,21 @@ pub fn unsaved_texts(shell: &Shell, is_wanted: impl Fn(&Path) -> bool) -> Unsave
 /// Changes the texts that a long-lived work keeps to those that are not saved now. Only
 /// what is new travels with it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UnsavedNews(BTreeMap<RawPath, (Revision, Option<EditorText>)>);
+pub struct UnsavedNews(BTreeMap<RawPath, (Revision, Option<TextChange>)>);
 
 impl UnsavedNews {
     /// Changes `texts`, which are those of the news before.
+    ///
+    /// # Panics
+    ///
+    /// Panics when they are not.
     pub fn apply(self, texts: &mut UnsavedTexts) {
         texts.retain(|file, _| self.0.contains_key(file.as_path()));
-        for (file, (revision, text)) in self.0 {
-            if let Some(EditorText(text)) = text {
-                texts.insert(file.into(), (revision, text));
+        for (file, (revision, change)) in self.0 {
+            if let Some(change) = change {
+                let known = (texts.entry(file.into())).or_insert_with(|| (revision, Rope::new()));
+                known.0 = revision;
+                assert!(change.apply(&mut known.1), "news for another text");
             }
         }
     }
@@ -50,19 +55,23 @@ impl UnsavedNews {
 
 /// Remembers which texts one work was told.
 #[derive(Debug, Default)]
-pub struct ToldTexts(HashMap<PathBuf, Revision>);
+pub struct ToldTexts(UnsavedTexts);
 
 impl ToldTexts {
     /// What the work has to hear, so that it knows all of `texts` and no others.
     pub fn news(&mut self, texts: UnsavedTexts) -> UnsavedNews {
-        let told = mem::take(&mut self.0);
-        let news = texts.into_iter().map(|(file, (revision, text))| {
-            let is_told = told.get(&file) == Some(&revision);
-            self.0.insert(file.clone(), revision);
-            let text = (!is_told).then_some(EditorText(text));
-            (file.into(), (revision, text))
+        let nothing = Rope::new();
+        let news = texts.iter().map(|(file, (revision, text))| {
+            let change = match self.0.get(file) {
+                Some((told, _)) if told == revision => None,
+                Some((_, told)) => Some(TextChange::between(told, text)),
+                None => Some(TextChange::between(&nothing, text)),
+            };
+            (file.as_path().into(), (*revision, change))
         });
-        UnsavedNews(news.collect())
+        let news = UnsavedNews(news.collect());
+        self.0 = texts;
+        news
     }
 }
 
@@ -82,9 +91,14 @@ mod tests {
         assert_eq!(known, texts);
 
         // One goes on, and the other one stays as it is.
-        let texts: UnsavedTexts = [(one.clone(), text(2, "c")), (two.clone(), text(1, "b"))].into();
+        let texts: UnsavedTexts =
+            [(one.clone(), text(2, "a, c")), (two.clone(), text(1, "b"))].into();
         let news = told.news(texts.clone());
-        assert_eq!(news.0[one.as_path()].1, Some(Rope::from_str("c").into()));
+        let change = TextChange {
+            replaced: 1..1,
+            text: Rope::from_str(", c").into(),
+        };
+        assert_eq!(news.0[one.as_path()].1, Some(change));
         assert_eq!(news.0[two.as_path()].1, None);
         news.apply(&mut known);
         assert_eq!(known, texts);

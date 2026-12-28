@@ -18,18 +18,17 @@ use lsp_types::{
     ClientCapabilities, ClientInfo, CodeActionClientCapabilities, CodeActionKind,
     CodeActionKindLiteralSupport, CodeActionLiteralSupport, CompletionClientCapabilities,
     CompletionItemCapability, CompletionItemCapabilityResolveSupport, CompletionItemTag,
-    DiagnosticSeverity, DidCloseTextDocumentParams, DocumentDiagnosticParams,
-    DocumentDiagnosticReport, DocumentHighlightClientCapabilities,
-    DocumentSymbolClientCapabilities, GeneralClientCapabilities, GotoCapability,
-    HoverClientCapabilities, InitializeParams, InitializeResult, InitializedParams,
-    InlayHintClientCapabilities, InsertTextMode, InsertTextModeSupport, MarkupKind, NumberOrString,
-    ParameterInformationSettings, PublishDiagnosticsClientCapabilities, PublishDiagnosticsParams,
-    ReferenceClientCapabilities, RenameClientCapabilities, SignatureHelpClientCapabilities,
-    SignatureInformationSettings, TagSupport, TextDocumentClientCapabilities,
-    TextDocumentIdentifier, TextDocumentSyncCapability, TextDocumentSyncClientCapabilities,
-    TextDocumentSyncKind, Uri, WorkspaceClientCapabilities, WorkspaceEditClientCapabilities,
-    WorkspaceFolder,
-    notification::{Cancel, DidCloseTextDocument, Initialized, Notification as _},
+    DiagnosticSeverity, DocumentDiagnosticParams, DocumentDiagnosticReport,
+    DocumentHighlightClientCapabilities, DocumentSymbolClientCapabilities,
+    GeneralClientCapabilities, GotoCapability, HoverClientCapabilities, InitializeParams,
+    InitializeResult, InitializedParams, InlayHintClientCapabilities, InsertTextMode,
+    InsertTextModeSupport, MarkupKind, NumberOrString, ParameterInformationSettings,
+    PublishDiagnosticsClientCapabilities, PublishDiagnosticsParams, ReferenceClientCapabilities,
+    RenameClientCapabilities, SignatureHelpClientCapabilities, SignatureInformationSettings,
+    TagSupport, TextDocumentClientCapabilities, TextDocumentIdentifier, TextDocumentSyncCapability,
+    TextDocumentSyncClientCapabilities, TextDocumentSyncKind, Uri, WorkspaceClientCapabilities,
+    WorkspaceEditClientCapabilities, WorkspaceFolder,
+    notification::{Cancel, Initialized, Notification as _},
     request::{
         CallHierarchyIncomingCalls, DocumentDiagnosticRequest, GotoImplementation, Initialize,
         References, Rename, Request as _, WillRenameFiles, WorkspaceSymbolRequest,
@@ -44,9 +43,11 @@ use retrowork_platform::{
     ActivationContext, ActivationError, Alarm, CommandContext, Document, DocumentId,
     DocumentObserver, EditorText, Inbox, ModuleResource, OutputLog, Registry, Severity, Shell,
     StatusLabel, StatusPart, StatusProgress, TextLine, TextModel, Tone,
+    changes::TextChange,
     document_session::{Diagnostic, DiagnosticDetails, DocumentSession, RelatedInformation},
     host::{Host, Running},
 };
+use ropey::Rope;
 use serde_json::Value;
 
 use crate::{
@@ -720,19 +721,8 @@ impl Server {
         if self.pending.contains_key(request) {
             return;
         }
-        let closes = uris
-            .iter()
-            .map(|uri| {
-                Outgoing::Message(
-                    Notification::new(
-                        DidCloseTextDocument::METHOD.into(),
-                        DidCloseTextDocumentParams {
-                            text_document: TextDocumentIdentifier { uri: uri.clone() },
-                        },
-                    )
-                    .into(),
-                )
-            })
+        let closes = (uris.iter().cloned())
+            .map(|uri| Outgoing::Close { uri })
             .collect();
         if self
             .connection()
@@ -824,6 +814,8 @@ struct Tracked {
     version: i32,
     /// The session revision of the text that was sent.
     revision: u64,
+    /// The text that was sent last.
+    text: Rope,
     /// Whether the synchronized text differs from the file on disk.
     dirty: bool,
 }
@@ -2618,6 +2610,7 @@ impl LanguageServers {
                 generation: 0,
                 version,
                 revision: 0,
+                text: Rope::new(),
                 dirty: false,
             },
         );
@@ -2711,18 +2704,19 @@ impl LanguageServers {
         let version = tracked.version + i32::from(!same);
         let opened = tracked.generation != server.generation;
         let dirty = session.status().dirty;
+        let text = session.text();
         let message = if opened {
             Outgoing::Open {
                 uri,
                 language: server.spec.language_id.clone(),
                 version,
-                text: EditorText(session.text()),
+                text: EditorText(text.clone()),
             }
         } else if tracked.revision != revision && server.accepts.changes {
             Outgoing::Change {
                 uri,
                 version,
-                text: EditorText(session.text()),
+                change: TextChange::between(&tracked.text, &text),
             }
         } else {
             if tracked.revision == revision && tracked.dirty != dirty {
@@ -2735,6 +2729,7 @@ impl LanguageServers {
             tracked.version = version;
             tracked.generation = server.generation;
             tracked.revision = revision;
+            tracked.text = text;
             tracked.dirty = dirty;
             if !opened || dirty {
                 server.source_changes += 1;
@@ -2947,11 +2942,7 @@ fn close(state: &mut State, document: DocumentId, output: &OutputLog) -> bool {
     {
         return true;
     }
-    let params = DidCloseTextDocumentParams {
-        text_document: TextDocumentIdentifier { uri },
-    };
-    let message = Notification::new(DidCloseTextDocument::METHOD.into(), params);
-    if !server.send(Outgoing::Message(message.into()), output) {
+    if !server.send(Outgoing::Close { uri }, output) {
         return false;
     }
     if tracked.dirty {

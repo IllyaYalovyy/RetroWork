@@ -10,7 +10,8 @@
 //! which changes the user has seen, although the texts went on changing, and
 //! [`without_older`] tells what is left of a change that was made long ago.
 //! [`moves`] finds the code that changes only took to another place, and
-//! [`MovedRows`] tells where the rows of a text are after it changed.
+//! [`MovedRows`] tells where the rows of a text are after it changed. [`TextChange`]
+//! makes one version of a text the next one, for a program that has the first one.
 //! [`conflicts()`] finds what a merge could not decide, [`settle`] decides it, and
 //! [`compare_merged`] tells what changed in a text that has such places.
 //!
@@ -24,6 +25,7 @@ mod older;
 mod repeated;
 mod reviewed;
 mod rows;
+mod text_change;
 
 use std::{
     hash::{Hash, Hasher},
@@ -41,6 +43,7 @@ pub use older::without_older;
 pub use repeated::{Edit, edits};
 pub use reviewed::Reviewed;
 pub use rows::{MovedRows, rows_text};
+pub use text_change::TextChange;
 
 /// Unchanged lines that stay visible on each side of a change.
 pub const CONTEXT_LINES: usize = 3;

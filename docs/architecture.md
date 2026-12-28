@@ -167,6 +167,41 @@ gives what the disk would have then, which is all that was synced and any part o
 rest. `Guarded` lets a test refuse or hold single uses of another file system, such as
 the write to a full disk, or one during which another program changes the file.
 
+### The helper
+
+`retrowork-helper` (`apps/helper`) is the program that does the works where the projects
+are, when that is not the computer of the window. It has the works of all modules that a
+window can ask for beside its projects, and no user interface. Both programs are made of
+the same sources, and tell each other of which ones (`RETROWORK_SOURCES`); a helper of
+other sources is refused, because the messages could differ.
+
+`retrowork_host::reach` brings it there. All that it needs is a way to run a shell there,
+such as `ssh` or `podman exec`. The shell looks for the helper of this version in the cache
+folder of the user, takes it from its input if it is missing, and becomes it. Nothing has
+to be installed, and nothing listens on the network.
+
+The process that the shell becomes only passes bytes on, to a second one that serves the
+window and goes on when the connection is gone. A `Line` is the stream between that one
+and the window. It outlives its connections: each end keeps what the other one has not
+confirmed, up to 8 MiB, and sends it again over the next connection. So no work notices
+that the network was away. A helper that nobody comes back to ends after three days, and
+a new window of the same place ends those that a killed window has left.
+
+Some things need a process of their own. The program that is there already does them when
+it is started with the right words, so nothing else has to be installed: `errands::main`
+comes first in RetroWork and in the helper. It asks the question of an `ssh` or a Git that
+has no terminal (`retrowork_host::ask`), and supervises a debug adapter.
+
+A window asks for the home folder of the user there, and what else it has to know of the
+computer, when it starts: `Shell::computer`.
+
+When a text changes, only the change travels, to a language server and to the works that
+read unsaved sources: `TextChange` finds it by comparing two versions.
+
+Tests of the window can send the works of the project through such a connection in the
+same process: `RETROWORK_TEST_HELPER=MILLISECONDS` says how long every byte needs each way.
+The full check runs them so without a delay.
+
 ## Terminal
 
 `plugins/terminal` runs shells, and `plugins/terminal-view` draws them. The program and
@@ -2981,8 +3016,9 @@ supervisor owns the adapter and its descendants, so the external target
 remains outside its cleanup scope.
 A failed protocol write closes the session with the write error. Stop has a
 deadline, after which the adapter is killed. On Linux a per-launch
-supervisor runs the adapter in a private session and adopts orphaned
-descendants of that launch. It reaps those that exit during the session and
+supervisor, which is RetroWork started once more, runs the adapter in a
+private session and adopts orphaned descendants of that launch. It reaps those
+that exit during the session and
 kills and reaps survivors after disconnect, adapter exit or forced teardown,
 including descendants that started their own process groups or sessions. A
 worker waits for cleanup to finish. The supervisor reports the adapter's exit

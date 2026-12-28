@@ -10,6 +10,13 @@ publish.workspace = true
 [features]
 test-support = ["retrowork-host/test-support"]
 
+# Does the errands of the works that tests start.
+[[bin]]
+name = "retrowork-platform-errands"
+path = "../../crates/host/test-programs/helper.rs"
+test = false
+doc = false
+
 [dependencies]
 retrowork-host = { workspace = true }
 anstream = { workspace = true }

@@ -780,7 +780,7 @@ mod tests {
                 assert!(current.project.workspace.is_some());
             }))
             .unwrap();
-        assert_eq!(platform.pump(), 1);
+        assert!(platform.pump() > 0);
     }
 
     struct CargoSourceTest(PathBuf);

@@ -5,16 +5,26 @@
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+pub mod ask;
 pub mod codes;
 mod connection;
+pub mod errands;
 pub mod files;
+pub mod line;
+#[cfg(feature = "test-support")]
+mod loopback;
 pub mod once;
 pub mod place;
 pub mod programs;
 pub mod raw_path;
+pub mod reach;
 mod route;
 mod run;
 mod running;
+pub mod session;
+pub mod streams;
+#[cfg(target_os = "linux")]
+mod supervisor;
 pub mod task;
 mod wire;
 pub mod work;

@@ -7,6 +7,13 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+# Does the errands of the works that tests start.
+[[bin]]
+name = "retrowork-rust-errands"
+path = "../../crates/host/test-programs/helper.rs"
+test = false
+doc = false
+
 [dependencies]
 retrowork-host = { workspace = true }
 cargo-platform = { workspace = true }

@@ -118,6 +118,12 @@ impl Connection {
         self.running.close(limit)
     }
 
+    /// Ends the connection, also while there are clones of it. All works have to have
+    /// ended. Later ones find no helper.
+    pub fn end(&self) {
+        self.streams.close();
+    }
+
     /// Starts a work at the helper, and carries requests to it and events from it
     /// until it answers. The sink may hold up this future, but no other.
     async fn follow<W: Work>(

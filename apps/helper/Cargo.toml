@@ -1,0 +1,33 @@
+[package]
+name = "retrowork-helper"
+description = "Does the works of a RetroWork window beside the files of a project, on another computer or in a container."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+retrowork-assistant = { workspace = true }
+retrowork-cargo = { workspace = true }
+retrowork-comments = { workspace = true }
+retrowork-editor = { workspace = true }
+retrowork-file-finder = { workspace = true }
+retrowork-host = { workspace = true }
+retrowork-language-server = { workspace = true }
+retrowork-local-history = { workspace = true }
+retrowork-logs = { workspace = true }
+retrowork-ninja = { workspace = true }
+retrowork-platform = { workspace = true }
+retrowork-projects = { workspace = true }
+retrowork-rust = { workspace = true }
+retrowork-suggestions = { workspace = true }
+retrowork-terminal = { workspace = true }
+retrowork-test-writer = { workspace = true }
+
+[dev-dependencies]
+retrowork-demo = { workspace = true }
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

@@ -447,6 +447,18 @@ fn names_that_are_no_text_travel_as_they_are() {
 }
 
 #[test]
+fn a_connection_can_end_while_somebody_holds_it() {
+    let (connection, serving) = helper(place());
+    let route = Route::Helper(connection);
+    assert!(ask(&route, FirstLine("/note".into())).is_ok());
+    assert!(route.close(LIMIT));
+    route.end();
+    serving.join().unwrap();
+    let late = ask(&route, FirstLine("/note".into()));
+    assert!(late.unwrap_err().contains("the helper ended"));
+}
+
+#[test]
 fn a_lost_helper_ends_its_works() {
     let (window, helper) = UnixStream::pair().unwrap();
     let input = Async::new(window.try_clone().unwrap()).unwrap();

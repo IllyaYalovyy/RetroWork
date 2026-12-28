@@ -5,6 +5,7 @@
 
 use std::{
     cell::Cell,
+    collections::HashMap,
     io::{self, BufRead, BufReader, BufWriter},
     iter,
     sync::{Mutex, MutexGuard, PoisonError},
@@ -15,12 +16,13 @@ use std::{
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded, never, select, unbounded};
 use lsp_server::{ErrorCode, Message, Notification, RequestId, Response};
 use lsp_types::{
-    DidChangeTextDocumentParams, DidOpenTextDocumentParams, MessageType, ProgressParams,
-    PublishDiagnosticsParams, ShowMessageParams, TextDocumentContentChangeEvent, TextDocumentItem,
-    Uri, VersionedTextDocumentIdentifier,
+    DidChangeTextDocumentParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
+    MessageType, ProgressParams, PublishDiagnosticsParams, ShowMessageParams,
+    TextDocumentContentChangeEvent, TextDocumentIdentifier, TextDocumentItem, Uri,
+    VersionedTextDocumentIdentifier,
     notification::{
-        DidChangeTextDocument, DidOpenTextDocument, Exit, LogMessage, LogTrace, Notification as _,
-        Progress, PublishDiagnostics, ShowMessage,
+        DidChangeTextDocument, DidCloseTextDocument, DidOpenTextDocument, Exit, LogMessage,
+        LogTrace, Notification as _, Progress, PublishDiagnostics, ShowMessage,
     },
     request::{Request as _, Shutdown, WorkDoneProgressCreate},
 };
@@ -31,8 +33,10 @@ use retrowork_host::{
 };
 use retrowork_platform::{
     CommandContext, EditorText,
+    changes::TextChange,
     host::{Host, Running},
 };
+use ropey::Rope;
 use serde::{Deserialize, Serialize};
 
 /// Messages that a server has not read yet. A full queue refuses more, so a
@@ -59,19 +63,27 @@ pub(crate) enum Outgoing {
         version: i32,
         text: EditorText,
     },
+    /// What is different from the text that was sent before.
     Change {
         uri: Uri,
         version: i32,
-        text: EditorText,
+        change: TextChange,
+    },
+    Close {
+        uri: Uri,
     },
 }
 
+/// The texts that a server has open. The server gets a changed text as a whole, which not
+/// every server could do without.
+type OpenTexts = HashMap<String, Rope>;
+
 impl Outgoing {
-    fn write(self, stdin: &mut impl std::io::Write) -> std::io::Result<()> {
+    fn write(self, stdin: &mut impl io::Write, texts: &mut OpenTexts) -> io::Result<()> {
         let message = match self {
             Self::Batch(messages) => {
                 for message in messages {
-                    message.write(stdin)?;
+                    message.write(stdin, texts)?;
                 }
                 return Ok(());
             }
@@ -80,31 +92,46 @@ impl Outgoing {
                 uri,
                 language,
                 version,
-                text,
-            } => Notification::new(
-                DidOpenTextDocument::METHOD.into(),
-                DidOpenTextDocumentParams {
+                text: EditorText(text),
+            } => {
+                let params = DidOpenTextDocumentParams {
                     text_document: TextDocumentItem {
-                        uri,
+                        uri: uri.clone(),
                         language_id: language,
                         version,
                         text: text.to_string(),
                     },
-                },
-            )
-            .into(),
-            Self::Change { uri, version, text } => Notification::new(
-                DidChangeTextDocument::METHOD.into(),
-                DidChangeTextDocumentParams {
+                };
+                texts.insert(uri.to_string(), text);
+                Notification::new(DidOpenTextDocument::METHOD.into(), params).into()
+            }
+            Self::Change {
+                uri,
+                version,
+                change,
+            } => {
+                let misfit = || io::Error::other("a change does not fit the text");
+                let text = texts.get_mut(uri.as_str()).ok_or_else(misfit)?;
+                if !change.apply(text) {
+                    return Err(misfit());
+                }
+                let params = DidChangeTextDocumentParams {
                     text_document: VersionedTextDocumentIdentifier { uri, version },
                     content_changes: vec![TextDocumentContentChangeEvent {
                         range: None,
                         range_length: None,
                         text: text.to_string(),
                     }],
-                },
-            )
-            .into(),
+                };
+                Notification::new(DidChangeTextDocument::METHOD.into(), params).into()
+            }
+            Self::Close { uri } => {
+                texts.remove(uri.as_str());
+                let params = DidCloseTextDocumentParams {
+                    text_document: TextDocumentIdentifier { uri },
+                };
+                Notification::new(DidCloseTextDocument::METHOD.into(), params).into()
+            }
         };
         #[derive(serde::Serialize)]
         struct JsonRpcMessage {
@@ -367,7 +394,8 @@ fn write_messages(
     link: &Link<Order, Event>,
 ) -> io::Result<()> {
     let mut input = BufWriter::new(input);
-    Outgoing::Message(initialize.into()).write(&mut input)?;
+    let mut texts = OpenTexts::new();
+    Outgoing::Message(initialize.into()).write(&mut input, &mut texts)?;
     let mut answers = answers.clone();
     let mut written = 0;
     loop {
@@ -376,7 +404,7 @@ fn write_messages(
                 let Ok(message) = message else {
                     return Ok(());
                 };
-                message.write(&mut input)?;
+                message.write(&mut input, &mut texts)?;
                 written += 1;
                 if written == WRITTEN {
                     written = 0;
@@ -384,7 +412,7 @@ fn write_messages(
                 }
             }
             recv(answers) -> answer => match answer {
-                Ok(answer) => Outgoing::Message(answer).write(&mut input)?,
+                Ok(answer) => Outgoing::Message(answer).write(&mut input, &mut texts)?,
                 Err(_) => answers = never(),
             },
         }
@@ -655,7 +683,7 @@ mod tests {
             Outgoing::Message(reply.into()),
             Outgoing::Message(notification.into()),
         ])
-        .write(&mut bytes)
+        .write(&mut bytes, &mut OpenTexts::new())
         .unwrap();
         let mut input = io::Cursor::new(bytes);
         for expected in [
@@ -673,6 +701,47 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn a_server_gets_the_whole_text_of_a_small_change() {
+        let uri: Uri = "file:///one.rs".parse().unwrap();
+        let [first, second] = ["fn one() {}", "fn first() {}"].map(Rope::from_str);
+        let change = |version| Outgoing::Change {
+            uri: uri.clone(),
+            version,
+            change: TextChange::between(&first, &second),
+        };
+        let mut texts = OpenTexts::new();
+        let mut bytes = Vec::new();
+        Outgoing::Batch(vec![
+            Outgoing::Open {
+                uri: uri.clone(),
+                language: "rust".into(),
+                version: 1,
+                text: first.clone().into(),
+            },
+            change(2),
+            Outgoing::Close { uri: uri.clone() },
+        ])
+        .write(&mut bytes, &mut texts)
+        .unwrap();
+        let mut input = io::Cursor::new(bytes);
+        let mut next = || -> serde_json::Value {
+            let read = retrowork_platform::framing::read(&mut input);
+            read.unwrap().expect("a message")
+        };
+        let opened = next();
+        assert_eq!(opened["params"]["textDocument"]["text"], "fn one() {}");
+        let changed = &next()["params"];
+        assert_eq!(changed["textDocument"]["version"], 2);
+        assert_eq!(changed["contentChanges"][0]["text"], "fn first() {}");
+        let closed = next();
+        assert_eq!(closed["method"], "textDocument/didClose");
+        assert_eq!(closed["params"]["textDocument"]["uri"], "file:///one.rs");
+
+        let refused = change(3).write(&mut Vec::new(), &mut texts);
+        assert!(refused.is_err(), "the text is not open any more");
     }
 
     fn read(bytes: &[u8]) -> io::Result<Option<Message>> {

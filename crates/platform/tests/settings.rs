@@ -136,6 +136,15 @@ impl Fixture {
         }
     }
 
+    /// Fills the inbox, once the start has left nothing in it.
+    fn fill_inbox(&mut self) {
+        self.platform.settle(Duration::from_secs(10));
+        let inbox = self.platform.services().inbox();
+        for _ in 0..INBOX_CAPACITY {
+            assert!(inbox.try_post(Box::new(|_| {})).is_ok());
+        }
+    }
+
     fn user_file(&self) -> PathBuf {
         self.folder.path().join("config/settings.toml")
     }
@@ -788,10 +797,7 @@ fn folders_created_or_recreated_while_running_are_followed() {
 #[test]
 fn a_save_while_the_inbox_is_full_is_applied_once_it_drains() {
     let mut fixture = Fixture::start(None);
-    let inbox = fixture.platform.services().inbox().clone();
-    for _ in 0..INBOX_CAPACITY {
-        assert!(inbox.try_post(Box::new(|_| {})).is_ok());
-    }
+    fixture.fill_inbox();
     fs::write(fixture.user_file(), "[sample]\nlimit = 41\n").unwrap();
     // Let the watcher see the save while there is no room.
     std::thread::sleep(Duration::from_millis(500));
@@ -1058,10 +1064,7 @@ fn changing_watches_while_the_inbox_is_full_does_not_wait_for_it() {
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
         let mut fixture = Fixture::start(None);
-        let inbox = fixture.platform.services().inbox().clone();
-        for _ in 0..INBOX_CAPACITY {
-            assert!(inbox.try_post(Box::new(|_| {})).is_ok());
-        }
+        fixture.fill_inbox();
         fs::write(fixture.user_file(), "[sample]\nlimit = 61\n").unwrap();
         // Let the watcher see the save and leave its read waiting for room.
         std::thread::sleep(Duration::from_millis(500));

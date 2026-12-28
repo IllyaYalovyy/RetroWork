@@ -46,6 +46,7 @@
 
 use std::{
     collections::{BTreeMap, VecDeque},
+    ffi::OsString,
     io::PipeWriter,
     io::{BufRead, BufReader, Read, Write},
     ops::Range,
@@ -156,21 +157,15 @@ impl ProcessSpec {
             .join(" ")
     }
 
-    fn command(
-        &self,
-        tools: Option<&Path>,
-        adapter_status: Option<&Path>,
-    ) -> Result<Command, String> {
-        let mut command = if let Some(status) = adapter_status {
-            let mut command = Command::new("python3");
-            command
-                .args(["-I", "-c", include_str!("task/debug_supervisor.py")])
-                .arg(std::process::id().to_string())
-                .arg(status)
-                .arg(&self.program);
-            command
-        } else {
-            Command::new(&self.program)
+    /// `before` are the words of a program that starts this one.
+    fn command(&self, tools: Option<&Path>, before: &[OsString]) -> Result<Command, String> {
+        let mut command = match before {
+            [starter, words @ ..] => {
+                let mut command = Command::new(starter);
+                command.args(words).arg(&self.program);
+                command
+            }
+            [] => Command::new(&self.program),
         };
         command.current_dir(&self.cwd);
         for name in &self.env_remove {
@@ -404,6 +399,9 @@ type Launched = (
     Option<ChildStderr>,
 );
 
+/// What a debug adapter is started with, and the file that tells how it ended.
+type Supervisor = (Vec<OsString>, tempfile::NamedTempFile);
+
 impl Program for Group {
     fn kill(&self) {
         if self.adapter_status.is_some() {
@@ -423,13 +421,13 @@ impl Group {
         spec: &ProcessSpec,
     ) -> Result<(Arc<Self>, Output, Option<ChildStderr>), String> {
         if !spec.merge_output {
-            let (group, _, stdout, stderr) = Self::launch(place, spec, false, None, false)?;
+            let (group, _, stdout, stderr) = Self::launch(place, spec, false, None, None)?;
             let stdout = stdout.expect("stdout was piped");
             return Ok((group, Box::new(stdout), stderr));
         }
         let (output, writer) =
             std::io::pipe().map_err(|error| format!("cannot create an output pipe: {error}"))?;
-        let (group, ..) = Self::launch(place, spec, false, Some(writer), false)?;
+        let (group, ..) = Self::launch(place, spec, false, Some(writer), None)?;
         Ok((group, Box::new(output), None))
     }
 
@@ -441,20 +439,15 @@ impl Group {
         spec: &ProcessSpec,
         input: bool,
         output: Option<PipeWriter>,
-        supervised: bool,
+        supervisor: Option<Supervisor>,
     ) -> Result<Launched, String> {
         let starting = place
             .start_program()
             .map_err(|error| format!("cannot start `{}`: {error}", spec.program))?;
         let tool_path = spec.tool_path()?;
-        let adapter_status = supervised
-            .then(tempfile::NamedTempFile::new)
-            .transpose()
-            .map_err(|error| format!("cannot create debugger status file: {error}"))?;
-        let mut command = spec.command(
-            tool_path.as_ref().map(tempfile::TempDir::path),
-            adapter_status.as_ref().map(tempfile::NamedTempFile::path),
-        )?;
+        let (words, adapter_status) = supervisor.unzip();
+        let tools = tool_path.as_ref().map(tempfile::TempDir::path);
+        let mut command = spec.command(tools, &words.unwrap_or_default())?;
         command.stdin(if input { Stdio::piped() } else { Stdio::null() });
         match output {
             Some(writer) => {
@@ -467,16 +460,8 @@ impl Group {
                 command.stdout(Stdio::piped()).stderr(Stdio::piped());
             }
         }
-        let launched = Self::spawn(command, tool_path, adapter_status).map_err(|error| {
-            if supervised {
-                format!(
-                    "cannot start the Python debugger supervisor for `{}`: {error}",
-                    spec.program
-                )
-            } else {
-                format!("cannot start `{}`: {error}", spec.program)
-            }
-        })?;
+        let launched = Self::spawn(command, tool_path, adapter_status)
+            .map_err(|error| format!("cannot start `{}`: {error}", spec.program))?;
         let group: Arc<dyn Program> = Arc::clone(&launched.0) as _;
         starting.has_started(&group);
         Ok(launched)
@@ -770,10 +755,11 @@ impl Process {
         spec: &ProcessSpec,
         heard: impl FnMut(&str) + Send + 'static,
     ) -> Result<(Self, ChildStdin, ChildStdout), String> {
-        Self::start_with_pipes(place, spec, false, heard)
+        Self::start_with_pipes(place, spec, None, heard)
     }
 
     /// Starts an adapter with a Linux supervisor that adopts only this launch's descendants.
+    /// The place has to share [`Errands`](crate::errands::Errands) for that.
     #[cfg(target_os = "linux")]
     pub fn start_debug_adapter(
         place: &Place,
@@ -786,16 +772,21 @@ impl Process {
             accessat(CWD, &path, Access::EXEC_OK, AtFlags::EACCESS)
                 .map_err(|error| format!("cannot start `{}`: {error}", spec.program))?;
         }
-        Self::start_with_pipes(place, spec, true, |_| {})
+        let errands = (place.shared::<crate::errands::Errands>().next())
+            .ok_or_else(|| format!("cannot start `{}`: nobody would end it", spec.program))?;
+        let status = tempfile::NamedTempFile::new()
+            .map_err(|error| format!("cannot create debugger status file: {error}"))?;
+        let words = crate::supervisor::words(errands, status.path());
+        Self::start_with_pipes(place, spec, Some((words, status)), |_| {})
     }
 
     fn start_with_pipes(
         place: &Place,
         spec: &ProcessSpec,
-        supervised: bool,
+        supervisor: Option<Supervisor>,
         heard: impl FnMut(&str) + Send + 'static,
     ) -> Result<(Self, ChildStdin, ChildStdout), String> {
-        let (group, stdin, stdout, stderr) = Group::launch(place, spec, true, None, supervised)?;
+        let (group, stdin, stdout, stderr) = Group::launch(place, spec, true, None, supervisor)?;
         let (stdout, stderr) = (
             stdout.expect("stdout was piped"),
             stderr.expect("stderr was piped"),
@@ -1525,7 +1516,7 @@ mod tests {
         assert_eq!(refused, "cannot start `true`: RetroWork is closing");
         // The one that was starting is not left behind either.
         let late = ProcessSpec::new("sleep", directory.path()).args(["60"]);
-        let (late, ..) = Group::launch(&here(), &late, false, None, false).unwrap();
+        let (late, ..) = Group::launch(&here(), &late, false, None, None).unwrap();
         starting.has_started(&(Arc::clone(&late) as Arc<dyn Program>));
         assert!(late.exit(true).is_some_and(|exit| exit.signal.is_some()));
         assert!(place.kill_programs());

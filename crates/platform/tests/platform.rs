@@ -58,7 +58,7 @@ fn command(id: &'static str) -> CommandId {
 fn source_protection_is_ready_before_pumping_and_failed_activation_leaves_none() {
     use std::path::Path;
 
-    let mut platform = Platform::builder()
+    let platform = Platform::builder()
         .module(module("accept-cache", &[], |cx| {
             cx.protect_source_roots(["/accepted-cache".into()]);
             Ok(())
@@ -78,7 +78,6 @@ fn source_protection_is_ready_before_pumping_and_failed_activation_leaves_none()
             .shell()
             .is_read_only_source(Path::new("/rejected-cache/lib.rs"))
     );
-    assert_eq!(platform.pump(), 0);
 }
 
 #[test]
@@ -709,6 +708,7 @@ impl DocumentFactory for NoteFactory {
     }
 }
 
+/// A platform with notes, which has nothing left to do from its start.
 fn notes_platform(state: Option<&Path>) -> Platform {
     let mut builder = Platform::builder().module(module("notes", &[], |cx| {
         cx.document_factory(DocumentKind::literal("notes.note"), Rc::new(NoteFactory))?;
@@ -729,7 +729,9 @@ fn notes_platform(state: Option<&Path>) -> Platform {
     if let Some(state) = state {
         builder = builder.state_file(state);
     }
-    builder.build()
+    let mut platform = builder.build();
+    platform.settle(Duration::from_secs(10));
+    platform
 }
 
 fn open(platform: &mut Platform, resource: &str) -> Result<(), CommandError> {

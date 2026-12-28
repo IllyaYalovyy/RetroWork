@@ -4,7 +4,7 @@ use std::{cell::OnceCell, ops::Range};
 
 use ropey::{LineType, Rope};
 
-use super::{LineChange, line_changes};
+use super::{LineChange, line_changes, text_change::difference};
 
 /// How the rows of a text moved when it became another one. It does not matter
 /// how the text changed: by typing, undo, a refactoring or a reload from disk.
@@ -23,21 +23,16 @@ pub struct MovedRows<'a> {
 impl<'a> MovedRows<'a> {
     /// Compares two versions of a text. Returns `None` if they are the same.
     pub fn between(old: &'a Rope, new: &'a Rope) -> Option<Self> {
-        let start = equal_bytes(old.chunks(), new.chunks(), Side::Start);
-        if start == old.len() && start == new.len() {
+        let (old_bytes, new_bytes) = difference(old, new);
+        if old_bytes.is_empty() && new_bytes.is_empty() {
             return None;
         }
-        let backwards = |text: &'a Rope| text.chunks_at(text.len()).0.reversed();
-        let end = equal_bytes(backwards(old), backwards(new), Side::End)
-            .min(old.len().min(new.len()) - start);
-        let first = row_at(old, old.floor_char_boundary(start));
-        let rows = |text: &Rope| {
-            let last = text.ceil_char_boundary(text.len() - end);
-            first..row_at(text, last) + 1
+        let rows = |text: &Rope, bytes: Range<usize>| {
+            row_at(text, bytes.start)..row_at(text, bytes.end) + 1
         };
         Some(Self {
-            old_rows: rows(old),
-            new_rows: rows(new),
+            old_rows: rows(old, old_bytes),
+            new_rows: rows(new, new_bytes),
             old,
             new,
             changes: OnceCell::new(),
@@ -135,57 +130,4 @@ pub fn rows_text(text: &Rope, rows: &Range<usize>) -> String {
 
 fn row_at(text: &Rope, byte: usize) -> usize {
     text.byte_to_line_idx(byte, LineType::LF)
-}
-
-/// Which end of two texts is compared.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Side {
-    Start,
-    End,
-}
-
-/// How many bytes two texts have in common at one side. Their chunks come in
-/// order from that side.
-fn equal_bytes<'a>(
-    mut a: impl Iterator<Item = &'a str>,
-    mut b: impl Iterator<Item = &'a str>,
-    side: Side,
-) -> usize {
-    let (mut left, mut right): (&[u8], &[u8]) = (&[], &[]);
-    let mut equal = 0;
-    loop {
-        for (rest, chunks) in [
-            (&mut left, &mut a as &mut dyn Iterator<Item = &'a str>),
-            (&mut right, &mut b),
-        ] {
-            if rest.is_empty() {
-                let Some(chunk) = chunks.next() else {
-                    return equal;
-                };
-                *rest = chunk.as_bytes();
-            }
-        }
-        let length = left.len().min(right.len());
-        let take = |bytes: &mut &'a [u8]| {
-            let (head, tail) = match side {
-                Side::Start => bytes.split_at(length),
-                Side::End => {
-                    let (tail, head) = bytes.split_at(bytes.len() - length);
-                    (head, tail)
-                }
-            };
-            *bytes = tail;
-            head
-        };
-        let (head, other) = (take(&mut left), take(&mut right));
-        if head != other {
-            let pairs = head.iter().zip(other);
-            return equal
-                + match side {
-                    Side::Start => pairs.take_while(|(a, b)| a == b).count(),
-                    Side::End => pairs.rev().take_while(|(a, b)| a == b).count(),
-                };
-        }
-        equal += length;
-    }
 }

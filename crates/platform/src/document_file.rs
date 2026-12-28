@@ -1049,7 +1049,7 @@ fn read_bytes(
     if metadata.size > limit {
         return Err(FileError::TooLarge(limit));
     }
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(usize::try_from(metadata.size).unwrap_or_default());
     let result = (file.clone())
         .take(limit.saturating_add(1))
         .read_to_end(&mut bytes);
