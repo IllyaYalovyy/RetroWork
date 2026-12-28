@@ -300,7 +300,8 @@ Git > Review has these commands too while a review is in front. With lines
 selected, Ctrl+Alt+A and Ctrl+Alt+R act on those lines only.
 An undone change is an edit, so Ctrl+Z brings it back. Staging saves the file
 first, exactly as it is. Discarding a new file deletes it and asks before.
-The arrow at the end of a row in Changes discards the file as a whole.
+The arrow at the end of a row in Changes discards the file as a whole, with what
+is staged of it, and asks before. A file that you deleted comes back as you staged it.
 
 A row stands for unchanged lines that are out of view, and names the function and
 the type that the next change is in. A click shows the lines.
@@ -609,7 +610,8 @@ tab, too. A file that one side deleted shows what the other one changed in it, w
 **Keep the File** and **Delete the File**. One that is no text offers either side.
 
 Check a file once no conflict is left in it. That marks it as resolved, and
-unchecking takes it back. When all files are, **Continue** commits the merge with
+unchecking takes it back. If you delete a resolved file by mistake, **Discard
+Changes** brings it back as you staged it. When all files are, **Continue** commits the merge with
 the message of Git, or with yours from the field in Changes, or goes on with the
 rebase, whose commits keep their messages. **Abort** brings back what was there
 before the merge, and Git > **Skip This Commit** leaves a commit out of a rebase.

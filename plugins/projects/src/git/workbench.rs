@@ -865,6 +865,20 @@ mod tests {
         }
     }
 
+    /// Waits until a question is open.
+    pub(super) fn question(platform: &mut Platform) -> retrowork_platform::Confirmation {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            platform.pump();
+            if let Some(question) = platform.shell_mut().take_confirmation() {
+                return question;
+            }
+            let status = platform.shell().status();
+            assert!(Instant::now() < deadline, "no question: {status}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     pub(super) fn open_session(
         platform: &mut Platform,
         path: &Path,
@@ -889,7 +903,7 @@ mod tests {
         platform.view_event(&ViewTarget::View(ViewId::literal(VIEW)), event)
     }
 
-    fn select_file(platform: &mut Platform, root: &Path, path: &Path) {
+    pub(super) fn select_file(platform: &mut Platform, root: &Path, path: &Path) {
         let service = platform.services().get::<Git>().unwrap();
         *service.repositories.borrow_mut() = Arc::new(Repositories::read(&[root.to_owned()]));
         let row = changes::change_row_id(root, path);

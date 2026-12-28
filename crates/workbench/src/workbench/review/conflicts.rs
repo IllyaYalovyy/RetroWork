@@ -170,6 +170,9 @@ impl Workbench {
         let is_whole = ours != theirs || !ours || file.problem.is_some() || is_as_ours();
         let (left, color) = match state.undecided.len() {
             _ if state.state == Staged::Yes => ("Resolved".to_owned(), Tone::Success),
+            _ if is_whole && state.state == Staged::Partly => {
+                ("Changed after it was resolved".to_owned(), Tone::Warning)
+            }
             _ if is_whole => {
                 let [ours_name, theirs_name] = &merge.sides;
                 let what = match (ours, theirs) {
@@ -183,7 +186,8 @@ impl Workbench {
             0 => ("No conflicts left".to_owned(), Tone::Success),
             count => (counted(count, "conflict"), Tone::Error),
         };
-        let controls = if state.state == Staged::Yes {
+        // Git has no sides any more of a file that is resolved as a whole.
+        let controls = if state.state == Staged::Yes || is_whole && state.state != Staged::No {
             Vec::new()
         } else if is_whole {
             self.whole_choices(drawn, (&file.id, &id), merged.has_file, merge, cx)

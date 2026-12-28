@@ -399,21 +399,34 @@ handled by whole-file actions.
 
 Undoing a change in the review is an edit of the open document. Discarding a
 changed file there replaces its text with the base as one edit, saves it and
-unstages it, so the editor can undo it. A deleted file is written again from
-the index or the last commit, and a new file is deleted after a question.
+unstages it, so the editor can undo it. If the staged version differs from the
+file, the editor could not bring that one back. Then it is discarded as in the
+Changes view.
 
 Discard Changes in the Changes view works on saved files and brings them back
-to the last commit, in the index as well. It snapshots the patch before
-offering consent and compares it again before reversing it on disk. The dialog
-names the file. A deleted file is written again without a question. A new file
-is deleted after one, unless Git tracks it by then. Patches are limited to
-4 MiB and need UTF-8 paths.
+to the last commit, in the index as well. The dialog names the file, and says
+so when something that is staged is lost, too. A new file is deleted. A file that is
+gone from disk comes back without a question as it is staged, and stays staged.
+Only one that is not in the index either comes from the last commit.
+
+`Found` is what a question is about: the entry of the last commit, all entries
+of the index, also those of a conflict, and the time stamps, size and inode of the
+file on disk. It is read again before anything is written, and the answer
+is refused if it differs. This holds for files of any content and for taking one
+side of a conflict. The new index entry is made in the private copy of the index and
+the file is written from there, so the index is published only when the file is in
+place. Git writes the file into a temporary folder beside the old one, which a
+rename then replaces. If Git fails, for example in a filter, both stay as they
+were. Paths have to be UTF-8.
+Taking one side needs an open conflict. Once a file is resolved the index has the
+decision in place of the sides, so a side is refused, and the review has no buttons
+for it. Discard Changes then only brings back a file that is gone from disk.
 A whole-file discard can restore a regular file that was replaced by a
 symlink. Conflicted paths and directory or submodule discards are outside
 this flow.
 The platform checks open editing sessions and pending saves before discarding
 and keeps matching editor buffers read-only until the action finishes.
-A file reservation also blocks IDE saves while Git checks the patch preimage. External processes can still write working files.
+A file reservation also blocks IDE saves while Git replaces the file. External processes can still write working files.
 An editor draft remains in its session and never participates in a Git write.
 The Changes field and action result flag unsaved text in the target worktree,
 including open hard links to tracked files elsewhere on disk, even when

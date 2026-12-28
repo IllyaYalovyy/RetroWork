@@ -21,7 +21,7 @@ use super::{
 };
 use crate::git::{
     merge::Merge,
-    mutation::{self, STALE, WriteTask},
+    mutation::{self, Found, STALE, WriteTask},
     review::working_text,
 };
 
@@ -524,8 +524,12 @@ impl Git {
             (Action::Stage, Staged::Yes) => Some("The file is staged already".into()),
             (Action::Stage, _) => self.undecided(&change, true),
             (Action::Unstage, Staged::No) => Some("The file is not staged".into()),
-            (Action::Discard, _) if change.merged.is_some() => {
-                Some("Take one side of the file instead".into())
+            // One that was resolved and is gone from disk comes back as it is staged.
+            (Action::Discard, _) if change.status.unstaged != Some(Kind::Deleted) => {
+                (change.merged.as_ref()).map(|merged| match merged.resolved {
+                    Staged::No => "Take one side of the file instead".into(),
+                    _ => mutation::RESOLVED.into(),
+                })
             }
             _ => None,
         };
@@ -563,43 +567,10 @@ impl Git {
     }
 
     /// Undoes every change of `target` on disk: back to what is in the index,
-    /// or with `staged` back to the last commit in the index as well.
-    /// Anything that loses work for good asks first.
+    /// or with `staged` back to the last commit in the index as well. A file that is
+    /// gone from disk comes back as it is staged. Anything that loses work for good
+    /// asks first.
     pub(super) fn discard(
-        &self,
-        mut target: Target,
-        staged: bool,
-        cx: &mut CommandContext<'_>,
-    ) -> Result<(), CommandError> {
-        match target.kind {
-            Kind::Added => target.kind = Kind::Untracked,
-            Kind::Deleted => return self.bring_back(target, staged),
-            _ => {}
-        }
-        self.prepare_discard(target, staged, cx)
-    }
-
-    /// Writes a deleted file as it was.
-    fn bring_back(&self, target: Target, staged: bool) -> Result<(), CommandError> {
-        let task = self.actions.write_task.clone();
-        let root = target.root.clone();
-        let identities = self.repositories.borrow().linked_files(&root);
-        self.work(
-            move || {
-                if staged {
-                    mutation::files(&task, &target.root, &target.paths(), false)?;
-                }
-                mutation::restore(&target)?;
-                Ok("Restored the file")
-            },
-            move |git, result, cx| git.finish(&root, identities.as_deref(), result, cx),
-        )
-    }
-
-    /// Asks whether to lose the change of `target`, and undoes it on disk when
-    /// the user agrees and the file is still the same. `staged` tells that a
-    /// new file is in the index too, which it then leaves first.
-    pub(super) fn prepare_discard(
         &self,
         target: Target,
         staged: bool,
@@ -613,49 +584,65 @@ impl Git {
         if let Some(reason) = refused {
             return Err(CommandError::failed(reason));
         }
-        write_guard(cx.shell, &target)?;
+        if target.kind != Kind::Deleted {
+            write_guard(cx.shell, &target)?;
+        }
+        let task = self.actions.write_task.clone();
         let request = target.clone();
         self.work(
             move || {
-                let patch = mutation::diff(&request, staged)?;
-                if patch.is_empty() {
+                let found = Found::read(&request)?;
+                if found.is_unmerged() {
                     return Err(STALE.into());
                 }
-                Ok(patch)
+                if found.is_on_disk() {
+                    return Ok(Some(found));
+                }
+                mutation::bring_back(&task, &request, staged, &found).map(|()| None)
             },
             move |git, result, cx| {
-                git.actions.busy.set(false);
-                let result = result
-                    .map_err(CommandError::failed)
-                    .and_then(|patch| git.confirm_discard(target, staged, patch, cx));
-                if let Err(error) = result {
-                    cx.shell.report_failure(error.to_string());
-                    git.refresh_after_write(cx);
-                }
+                let result = match result {
+                    Ok(Some(found)) => {
+                        git.actions.busy.set(false);
+                        match git.confirm_discard(target.clone(), staged, found, cx) {
+                            Ok(()) => return,
+                            Err(error) => Err(error.to_string()),
+                        }
+                    }
+                    Ok(None) => Ok("Restored the file"),
+                    Err(error) => Err(error),
+                };
+                let identities = git.repositories.borrow().linked_files(&target.root);
+                git.finish(&target.root, identities.as_deref(), result, cx);
             },
         )
     }
 
+    /// Asks whether to lose the changes of `target`, and undoes them when the user
+    /// agrees and the file is still as it was `found`.
     fn confirm_discard(
         &self,
         target: Target,
         staged: bool,
-        patch: Vec<u8>,
+        found: Found,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
         write_guard(cx.shell, &target)?;
         let path = target.root.join(&target.path);
-        let detail = if target.kind == Kind::Untracked {
-            format!(
-                "Delete the new file {}? Its entire contents will be lost.",
-                path.display()
-            )
-        } else {
+        let mut detail = if found.has_older(staged) {
             format!(
                 "Discard the changes in {}? Undo does not bring them back.",
                 path.display()
             )
+        } else {
+            format!(
+                "Delete the new file {}? Its entire contents will be lost.",
+                path.display()
+            )
         };
+        if staged && found.has_staged_work() {
+            detail.push_str(" What is staged of it will be lost, too.");
+        }
         cx.confirm_action(
             Question {
                 kind: "git-discard",
@@ -670,13 +657,7 @@ impl Git {
                 let write = {
                     let target = target.clone();
                     move || {
-                        if mutation::diff(&target, staged)? != patch {
-                            return Err(STALE.into());
-                        }
-                        if staged {
-                            mutation::files(&task, &target.root, &target.paths(), false)?;
-                        }
-                        mutation::undo(&target, &patch)?;
+                        mutation::discard(&task, &target, staged, &found)?;
                         Ok("Discarded file changes")
                     }
                 };

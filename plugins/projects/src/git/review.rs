@@ -477,7 +477,8 @@ fn merged_file(
         },
         whitespace: Whitespace::Compared,
         state: unmerged.resolved,
-        discards: false,
+        // One that was resolved and is gone from disk comes back as it is staged.
+        discards: source.working.is_none() && unmerged.resolved == Staged::Partly,
         problem,
         uses: None,
         measured: None,

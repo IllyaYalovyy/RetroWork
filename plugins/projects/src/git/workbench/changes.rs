@@ -848,7 +848,7 @@ mod tests {
     use retrowork_platform::Platform;
 
     use super::{
-        super::tests::{await_git, changes_rows, platform, send},
+        super::tests::{await_git, changes_rows, platform, question, send},
         *,
     };
     use crate::git::repository::tests::{git, init, stopped_git};
@@ -1169,6 +1169,39 @@ mod tests {
         assert_eq!(changes.git(&["log", "-1", "--format=%s"]).trim(), "Base");
     }
 
+    impl Fixture {
+        fn discard(&mut self, path: &str) {
+            let select = ViewEvent::TreeSelect(self.id(path));
+            send(&mut self.platform, select).unwrap();
+            let discard = CommandId::literal("git.discard-file");
+            self.platform.execute(&discard, None).unwrap();
+        }
+
+        /// The question that Discard Changes asks about the file at `path`.
+        fn asked(&mut self, path: &str) -> retrowork_platform::Confirmation {
+            self.discard(path);
+            question(&mut self.platform)
+        }
+
+        /// The entries of the index, with their modes, ids and stages.
+        fn index(&self) -> String {
+            self.git(&["ls-files", "--stage"])
+        }
+
+        fn bytes(&self, path: &str) -> Option<Vec<u8>> {
+            fs::read(self.root.join(path)).ok()
+        }
+
+        /// Makes Git fail when it writes a file, or lets it succeed again.
+        fn break_checkout(&self, broken: bool) {
+            let smudge = if broken { "false" } else { "cat" };
+            fs::write(self.root.join(".git/info/attributes"), "* filter=test\n").unwrap();
+            self.git(&["config", "filter.test.smudge", smudge]);
+            self.git(&["config", "filter.test.clean", "cat"]);
+            self.git(&["config", "filter.test.required", "true"]);
+        }
+    }
+
     #[test]
     fn a_discarded_change_is_gone_from_disk_and_index() {
         let mut changes = Fixture::new(|root| {
@@ -1177,33 +1210,133 @@ mod tests {
             fs::remove_file(root.join("gone.txt")).unwrap();
             git(root, &["add", "."]);
             fs::write(root.join("b.txt"), "working\n").unwrap();
+            // Out of the next commit, but still on disk.
+            git(root, &["rm", "--cached", "from.txt"]);
         });
-        let discard = CommandId::literal("git.discard-file");
         for (path, question) in [
-            ("b.txt", Some("Undo does not bring them back.")),
-            ("fresh.txt", Some("Delete the new file")),
-            ("gone.txt", None),
+            ("b.txt", "What is staged of it will be lost, too."),
+            ("fresh.txt", "Delete the new file"),
+            ("from.txt", "Undo does not bring them back."),
         ] {
-            let event = ViewEvent::TreeSelect(changes.id(path));
-            send(&mut changes.platform, event).unwrap();
-            changes.platform.execute(&discard, None).unwrap();
-            if let Some(question) = question {
-                let mut asked = None;
-                let deadline = Instant::now() + Duration::from_secs(5);
-                while asked.is_none() && Instant::now() < deadline {
-                    changes.platform.pump();
-                    asked = changes.platform.shell_mut().take_confirmation();
-                    thread::sleep(Duration::from_millis(5));
-                }
-                let asked = asked.expect("a question");
-                let detail = &asked.question().detail;
-                assert!(detail.contains(question), "{detail}");
-                changes.platform.answer_confirmation(&asked, true);
-            }
+            let asked = changes.asked(path);
+            let detail = &asked.question().detail;
+            assert!(detail.contains(question), "{detail}");
+            changes.platform.answer_confirmation(&asked, true);
             changes.settle();
         }
+        changes.discard("gone.txt");
+        changes.settle();
         assert_eq!(changes.git(&["status", "--porcelain"]), "");
         assert_eq!(changes.row("").check, None);
         assert_eq!(changes.row("").detail.as_deref(), Some("main · no changes"));
+    }
+
+    #[test]
+    fn a_deleted_file_comes_back_as_it_was_staged() {
+        let mut changes = Fixture::new(|root| {
+            fs::write(root.join("b.txt"), "staged\n").unwrap();
+            fs::write(root.join("fresh.bin"), b"new\0\xff").unwrap();
+            git(root, &["mv", "from.txt", "to.txt"]);
+            git(root, &["rm", "gone.txt"]);
+            git(root, &["add", "."]);
+            for name in ["b.txt", "fresh.bin", "to.txt"] {
+                fs::remove_file(root.join(name)).unwrap();
+            }
+        });
+        assert_eq!(
+            changes.git(&["status", "--porcelain"]),
+            "MD b.txt\nAD fresh.bin\nD  gone.txt\nRD from.txt -> to.txt\n"
+        );
+        let index = changes.index();
+        for (path, bytes) in [
+            ("b.txt", b"staged\n".as_slice()),
+            ("fresh.bin", b"new\0\xff"),
+            ("to.txt", b"from.txt\none\ntwo\n"),
+        ] {
+            changes.discard(path);
+            changes.settle();
+            assert_eq!(changes.bytes(path).as_deref(), Some(bytes), "{path}");
+            assert_eq!(changes.index(), index, "{path}");
+        }
+
+        // Its deletion stays staged until the file is back.
+        changes.break_checkout(true);
+        changes.discard("gone.txt");
+        await_git(&mut changes.platform, |platform| {
+            platform.shell().status().contains("smudge filter")
+        });
+        assert_eq!(changes.bytes("gone.txt"), None);
+        assert_eq!(changes.index(), index);
+        changes.break_checkout(false);
+        changes.settle();
+        changes.discard("gone.txt");
+        changes.settle();
+        assert_eq!(changes.bytes("gone.txt").unwrap(), b"gone.txt\none\ntwo\n");
+        assert!(!changes.git(&["status", "--porcelain"]).contains("gone"));
+    }
+
+    #[test]
+    fn an_answer_does_not_hold_for_what_was_staged_after_the_question() {
+        let mut changes = Fixture::new(|root| {
+            fs::write(root.join("b.txt"), "staged\n").unwrap();
+            git(root, &["add", "."]);
+            fs::write(root.join("b.txt"), "working\n").unwrap();
+        });
+        let asked = changes.asked("b.txt");
+        fs::write(changes.root.join("b.txt"), "staged again\n").unwrap();
+        changes.git(&["add", "b.txt"]);
+        fs::write(changes.root.join("b.txt"), "working\n").unwrap();
+        let index = changes.index();
+        changes.platform.answer_confirmation(&asked, true);
+        changes.await_status(mutation::STALE);
+        assert_eq!(changes.bytes("b.txt").unwrap(), b"working\n");
+        assert_eq!(changes.index(), index);
+
+        // The same when only the index is another one.
+        changes.settle();
+        let asked = changes.asked("b.txt");
+        let blob = changes.git(&["rev-parse", "HEAD:src/a.txt"]);
+        let entry = format!("100644,{},b.txt", blob.trim());
+        changes.git(&["update-index", "--cacheinfo", &entry]);
+        let index = changes.index();
+        changes.platform.shell_mut().set_status("");
+        changes.platform.answer_confirmation(&asked, true);
+        changes.await_status(mutation::STALE);
+        assert_eq!(changes.bytes("b.txt").unwrap(), b"working\n");
+        assert_eq!(changes.index(), index);
+
+        // When Git cannot write the file, both versions stay.
+        changes.settle();
+        changes.break_checkout(true);
+        let asked = changes.asked("b.txt");
+        changes.platform.answer_confirmation(&asked, true);
+        await_git(&mut changes.platform, |platform| {
+            platform.shell().status().contains("smudge filter")
+        });
+        assert_eq!(changes.bytes("b.txt").unwrap(), b"working\n");
+        assert_eq!(changes.index(), index);
+        changes.break_checkout(false);
+        changes.settle();
+        let asked = changes.asked("b.txt");
+        changes.platform.answer_confirmation(&asked, true);
+        changes.settle();
+        assert_eq!(changes.git(&["status", "--porcelain"]), "");
+    }
+
+    #[test]
+    fn an_edited_rename_is_not_discarded_as_a_new_file() {
+        let mut changes = Fixture::new(|root| {
+            git(root, &["mv", "from.txt", "to.txt"]);
+            fs::write(root.join("to.txt"), "from.txt\none\ntwo\nthree\n").unwrap();
+        });
+        assert_eq!(
+            changes.row("to.txt").display_label(),
+            "from.txt → to.txt [Renamed]"
+        );
+        let select = ViewEvent::TreeSelect(changes.id("to.txt"));
+        send(&mut changes.platform, select).unwrap();
+        let discard = CommandId::literal("git.discard-file");
+        let refusal = changes.platform.execute(&discard, None).unwrap_err();
+        assert!(refusal.to_string().contains("Discard this rename"));
     }
 }

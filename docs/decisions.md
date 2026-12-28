@@ -216,8 +216,9 @@ Use the native Git executable (2.56 on the development host) through the
 platform task runner. Git owns repository writes, index locking, attributes,
 identity, hooks and signing. Gix remains the read-side library. Reusing the
 CLI keeps the user's command-line configuration and avoids maintaining a
-second Git implementation or invoking write-side hooks ourselves. Use Git's
-reverse patch application for confirmed working-tree discards. To keep validation
+second Git implementation or invoking write-side hooks ourselves. Use
+`git checkout-index` for confirmed working-tree discards, because a reverse patch
+tells nothing about the staged version. To keep validation
 and single-path changes atomic, hold Git's real index lock and let native
 Git write a bounded private copy before publishing it. Use the platform's
 shutdown cleanup to wait for the worker. Use Git 2.56's configured hooks to
@@ -227,9 +228,8 @@ suppress the user's hooks for that event. After publication, Git runs the
 original hook set with the recorded arguments. Filter execution and hook
 notifications stream diagnostics through the task runner and run without
 the deadline used for bounded read queries.
-Reuse the workspace's existing tempfile library for private patches,
-path lists, indexes and commit messages. The runner's byte
-capture preserves binary patches and exact line endings.
+Reuse the workspace's existing tempfile library for path lists, indexes,
+commit messages and files that replace others.
 
 ## Branches and remotes
 

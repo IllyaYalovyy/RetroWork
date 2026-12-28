@@ -1489,6 +1489,8 @@ impl Git {
         target.kind = kind_of(file.change);
         let document = open_document(cx.shell, &file.file);
         let session = document.and_then(|document| document.provider.session());
+        // The editor cannot bring back a staged version that differs from its text.
+        let session = session.filter(|_| !staged || file.state != Staged::Partly);
         let (Kind::Modified, Some(session), Some(text)) = (target.kind, session, &file.base) else {
             return match base {
                 Base::Commit | Base::Index => self.discard(target, staged, cx),
@@ -1629,7 +1631,7 @@ mod tests {
     };
 
     use super::{
-        super::tests::{await_git, changes_rows, platform, send},
+        super::tests::{await_git, changes_rows, platform, question, select_file, send},
         *,
     };
     use crate::git::repository::tests::{git, init, stopped_git};
@@ -1969,19 +1971,197 @@ mod tests {
 
         let fresh = id(&review, "fresh.txt");
         review.send(ReviewEvent::Discard(fresh));
-        let mut question = None;
-        await_git(&mut review.platform, |_| true);
-        while question.is_none() {
-            review.platform.pump();
-            question = review.platform.shell_mut().take_confirmation();
-        }
-        (review.platform).answer_confirmation(&question.unwrap(), true);
+        let asked = question(&mut review.platform);
+        review.platform.answer_confirmation(&asked, true);
         review.wait(|model| model.files.len() == 1);
         assert!(!review.root.join("fresh.txt").exists());
 
         let renamed = id(&review, "to.txt");
         let refusal = review.try_send(ReviewEvent::Discard(renamed));
         assert!(refusal.unwrap_err().to_string().contains("rename"));
+    }
+
+    #[test]
+    fn a_staged_version_that_the_editor_does_not_have_is_lost_only_after_a_question() {
+        let mut review = Fixture::new(&[("note.txt", "old\n")], |root| {
+            fs::write(root.join("note.txt"), "staged\n").unwrap();
+            git(root, &["add", "note.txt"]);
+            fs::write(root.join("note.txt"), "new\n").unwrap();
+        });
+        review.enter("note.txt");
+        let file = review.file("note.txt").id.clone();
+        review.send(ReviewEvent::Discard(file));
+        let asked = question(&mut review.platform);
+        let detail = &asked.question().detail;
+        assert!(detail.contains("What is staged of it"), "{detail}");
+        assert_eq!(review.staged("note.txt"), "staged\n");
+        assert_eq!(review.saved("note.txt"), "new\n");
+        review.platform.answer_confirmation(&asked, true);
+        review.wait_until_saved("note.txt", "old\n");
+        await_git(&mut review.platform, |platform| {
+            platform.shell().status() == "Discarded file changes"
+        });
+        assert_eq!(review.staged("note.txt"), "old\n");
+    }
+
+    #[test]
+    fn an_edit_during_the_question_about_a_conflict_is_kept() {
+        let mut review = Fixture::new(&[("image.bin", "\0base")], |root| {
+            git(root, &["switch", "-c", "topic"]);
+            git(root, &["rm", "image.bin"]);
+            git(root, &["commit", "-m", "Theirs"]);
+            git(root, &["switch", "main"]);
+            fs::write(root.join("image.bin"), "\0ours").unwrap();
+            git(root, &["commit", "-a", "-m", "Ours"]);
+            stopped_git(root, &["merge", "topic"]);
+            fs::write(root.join("image.bin"), b"\0edited\xff").unwrap();
+        });
+        let path = review.root.join("image.bin");
+        let index = |review: &Fixture| {
+            let args = ["ls-files", "--stage", "image.bin"];
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&review.root)
+                .output();
+            String::from_utf8(output.unwrap().stdout).unwrap()
+        };
+        let take_theirs = |review: &mut Fixture| {
+            let file = review.file("image.bin").id.clone();
+            review.send(ReviewEvent::Settle { file, theirs: true });
+            question(&mut review.platform)
+        };
+        let status = |review: &mut Fixture, text: &str| {
+            await_git(&mut review.platform, |platform| {
+                platform.shell().status().contains(text)
+            });
+        };
+        let both = index(&review);
+        assert_eq!(both.lines().count(), 2, "{both}");
+
+        let asked = take_theirs(&mut review);
+        assert!(asked.question().detail.starts_with("Delete image.bin?"));
+        fs::write(&path, b"\0edited\xfe").unwrap();
+        review.platform.answer_confirmation(&asked, true);
+        status(&mut review, mutation::STALE);
+        assert_eq!(fs::read(&path).unwrap(), b"\0edited\xfe");
+        assert_eq!(index(&review), both);
+
+        // A side that is another one now.
+        let asked = take_theirs(&mut review);
+        let base = both.lines().next().unwrap();
+        let id = base.split(' ').nth(1).unwrap();
+        let entry = format!("100644 {id} 3\timage.bin\n");
+        let list = review.root.join(".git/entry");
+        fs::write(&list, entry).unwrap();
+        let added = std::process::Command::new("git")
+            .args(["update-index", "--index-info"])
+            .current_dir(&review.root)
+            .stdin(fs::File::open(&list).unwrap())
+            .status();
+        assert!(added.unwrap().success());
+        let sides = index(&review);
+        assert_ne!(sides, both);
+        review.platform.shell_mut().set_status("");
+        review.platform.answer_confirmation(&asked, true);
+        status(&mut review, mutation::STALE);
+        assert_eq!(fs::read(&path).unwrap(), b"\0edited\xfe");
+        assert_eq!(index(&review), sides);
+
+        // Nothing is lost while Git cannot write its index either.
+        let lock = review.root.join(".git/index.lock");
+        fs::write(&lock, "").unwrap();
+        review.wait(|model| {
+            let merged = model.files.first().and_then(|file| file.merged.as_ref());
+            merged.is_some_and(|merged| merged.has_file == [true; 2])
+        });
+        let asked = take_theirs(&mut review);
+        assert!(asked.question().detail.starts_with("Replace image.bin?"));
+        review.platform.answer_confirmation(&asked, true);
+        status(&mut review, "index.lock");
+        assert_eq!(fs::read(&path).unwrap(), b"\0edited\xfe");
+        assert_eq!(index(&review), sides);
+        fs::remove_file(&lock).unwrap();
+        let asked = take_theirs(&mut review);
+        review.platform.answer_confirmation(&asked, true);
+        status(&mut review, "Resolved the file");
+        assert_eq!(fs::read(&path).unwrap(), b"\0base");
+        assert_eq!(index(&review).lines().count(), 1);
+    }
+
+    #[test]
+    fn a_staged_resolution_stays_when_the_file_is_deleted_or_edited() {
+        let files = [("image.png", "\0base"), ("gone.txt", "old\n")];
+        let mut review = Fixture::new(&files, |root| {
+            let write = |name: &str, text: &str| fs::write(root.join(name), text).unwrap();
+            git(root, &["switch", "-c", "topic"]);
+            write("image.png", "\0theirs");
+            fs::remove_file(root.join("gone.txt")).unwrap();
+            git(root, &["commit", "-a", "-m", "Theirs"]);
+            git(root, &["switch", "main"]);
+            write("image.png", "\0ours");
+            write("gone.txt", "new\n");
+            git(root, &["commit", "-a", "-m", "Ours"]);
+            stopped_git(root, &["merge", "topic"]);
+            write("image.png", "\0resolved");
+            write("gone.txt", "resolved\n");
+            git(root, &["add", "."]);
+            fs::remove_file(root.join("image.png")).unwrap();
+            fs::remove_file(root.join("gone.txt")).unwrap();
+        });
+        let state = |review: &Fixture| {
+            let output = std::process::Command::new("git")
+                .args(["ls-files", "--stage"])
+                .current_dir(&review.root)
+                .output();
+            let index = String::from_utf8(output.unwrap().stdout).unwrap();
+            let disk = ["image.png", "gone.txt"].map(|name| fs::read(review.root.join(name)).ok());
+            (index, disk)
+        };
+        let refuse = |review: &mut Fixture, path: &str, theirs| {
+            let file = review.file(path).id.clone();
+            review.platform.shell_mut().set_status("");
+            review.send(ReviewEvent::Settle { file, theirs });
+            await_git(&mut review.platform, |platform| {
+                platform.shell().status() == mutation::RESOLVED
+            });
+        };
+        let (index, gone) = state(&review);
+        assert_eq!((index.lines().count(), &gone), (2, &[None, None]));
+        for path in ["image.png", "gone.txt"] {
+            for theirs in [false, true] {
+                refuse(&mut review, path, theirs);
+                assert_eq!(state(&review), (index.clone(), gone.clone()), "{path}");
+            }
+        }
+
+        // Discard Changes brings them back, from the review and from the list.
+        let image = review.file("image.png");
+        assert!(image.discards);
+        review.send(ReviewEvent::Discard(image.id.clone()));
+        review.wait(|model| {
+            (model.files.iter()).any(|file| file.path == "image.png" && file.state == Staged::Yes)
+        });
+        let root = review.root.clone();
+        select_file(&mut review.platform, &root, "gone.txt".as_ref());
+        review.platform.shell_mut().set_status("");
+        let discard = CommandId::literal("git.discard-file");
+        review.platform.execute(&discard, None).unwrap();
+        await_git(&mut review.platform, |platform| {
+            platform.shell().status() == "Restored the file"
+        });
+        let resolved = [Some(b"\0resolved".to_vec()), Some(b"resolved\n".to_vec())];
+        assert_eq!(state(&review), (index.clone(), resolved));
+
+        // Nor does a later edit take the place of what is staged.
+        fs::write(review.root.join("gone.txt"), "edited\n").unwrap();
+        review.wait(|model| {
+            let mut files = model.files.iter();
+            files.any(|file| file.working.as_deref() == Some("edited\n"))
+        });
+        assert!(!review.file("gone.txt").discards);
+        refuse(&mut review, "gone.txt", false);
+        assert_eq!(state(&review).0, index);
+        assert_eq!(review.saved("gone.txt"), "edited\n");
     }
 
     #[test]

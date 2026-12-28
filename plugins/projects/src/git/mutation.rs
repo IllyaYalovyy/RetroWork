@@ -1,4 +1,4 @@
-//! Native Git writes, and the patches that guard those that lose work.
+//! Native Git writes, and the snapshots that guard those that lose work.
 
 mod index_edit;
 
@@ -17,11 +17,13 @@ use retrowork_platform::{
     task::{self, Cancellation, CapturedBytes, ProcessSpec, TaskEvent, TaskOutcome},
 };
 
-use super::{merge::Versions, repository::Kind};
+use super::{merge::Versions, repository::Kind, review::Stamp};
 
 /// Shown when a file is no longer as the user saw it.
 pub(super) const STALE: &str = "The file changed in the meantime. Look at it again and retry.";
-const MAX_PATCH: usize = 4 * 1024 * 1024;
+/// Shown when a side is to be taken of a file that has no conflict any more.
+pub(super) const RESOLVED: &str = "The file is resolved already. Unstage it to decide it again.";
+const MAX_ANSWER: usize = 4 * 1024 * 1024;
 
 /// A changed file and the side of the index that a write acts on.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -85,7 +87,7 @@ pub(super) fn git(root: &Path) -> ProcessSpec {
 
 /// Runs a bounded query on a worker. Git diagnostics are returned verbatim.
 fn query(spec: ProcessSpec) -> Result<CapturedBytes, String> {
-    capture(&spec, MAX_PATCH)
+    capture(&spec, MAX_ANSWER)
 }
 
 fn query_index(spec: ProcessSpec) -> Result<CapturedBytes, String> {
@@ -194,10 +196,23 @@ pub(super) fn file(task: &WriteTask, target: &Target) -> Result<(), String> {
 }
 
 /// Makes the index entries of `paths`, which are relative to `root`, as the
-/// files on disk if `stage` says so, and else as in the last commit. Git gets
-/// an exact, NUL-delimited path list, including paths that are not UTF-8.
+/// files on disk if `stage` says so, and else as in the last commit.
 pub(super) fn files(
     task: &WriteTask,
+    root: &Path,
+    paths: &[PathBuf],
+    stage: bool,
+) -> Result<(), String> {
+    index_edit::edit(task, root, paths, |base| {
+        set_entries(task, base, root, paths, stage)
+    })
+}
+
+/// Does the same in the index of `base`. Git gets an exact, NUL-delimited path
+/// list, including paths that are not UTF-8.
+fn set_entries(
+    task: &WriteTask,
+    base: &ProcessSpec,
     root: &Path,
     paths: &[PathBuf],
     stage: bool,
@@ -211,37 +226,122 @@ pub(super) fn files(
         list.push(0);
     }
     let input = input_file(&list)?;
-    index_edit::edit(task, root, paths, |base| {
-        let args = if stage {
-            ["add", "--all"]
-        } else {
-            ["reset", "--quiet"]
-        };
-        task.write(base.clone().args(args).args([
-            "--pathspec-file-nul",
-            &format!("--pathspec-from-file={}", input.path().display()),
-        ]))
-    })
+    let args = if stage {
+        ["add", "--all"]
+    } else {
+        ["reset", "--quiet"]
+    };
+    task.write(base.clone().args(args).args([
+        "--pathspec-file-nul",
+        &format!("--pathspec-from-file={}", input.path().display()),
+    ]))
 }
 
-/// The mode and the id of the file's index entry, unless it has none or is in
-/// conflict.
-fn entry(base: &ProcessSpec, target: &Target) -> Result<Option<(String, String)>, String> {
+/// The mode and the id of what Git has of a file.
+type Entry = (String, String);
+
+/// A file at one moment: what Git has of it, and which state of it is on disk.
+/// A write that loses work goes ahead only while this is as the user saw it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Found {
+    committed: Option<Entry>,
+    /// The staged version, and then those of a conflict: what both sides started
+    /// from, ours and theirs.
+    index: [Option<Entry>; 4],
+    disk: Option<Stamp>,
+}
+
+impl Found {
+    /// Performs repository I/O.
+    pub(super) fn read(target: &Target) -> Result<Self, String> {
+        let committed = || -> gix::Result<Option<Entry>> {
+            let repo = gix::open(&target.root)?;
+            let tree = repo.find_tree(repo.head_tree_id_or_empty()?.detach())?;
+            let entry = tree.lookup_entry_by_path(&target.path)?;
+            Ok(entry.map(|entry| {
+                let mode = entry.mode().kind().as_octal_str().to_string();
+                (mode, entry.object_id().to_string())
+            }))
+        };
+        Ok(Self {
+            committed: committed().map_err(|error| error.to_string())?,
+            index: entries(&git(&target.root), target)?,
+            disk: Stamp::of(&target.file()),
+        })
+    }
+
+    /// Whether there is a file on disk.
+    pub(super) fn is_on_disk(&self) -> bool {
+        self.disk.is_some()
+    }
+
+    /// Whether the file has a conflict that is not decided.
+    pub(super) fn is_unmerged(&self) -> bool {
+        self.index[1..].iter().any(Option::is_some)
+    }
+
+    /// What one side of a conflict has: `theirs` or the one that is checked out. That
+    /// may be no file. Fails when the conflict is decided, because the index then has
+    /// the decision and no sides.
+    fn side(&self, theirs: bool) -> Result<Option<&Entry>, String> {
+        if !self.is_unmerged() {
+            return Err(RESOLVED.into());
+        }
+        Ok(self.index[2 + usize::from(theirs)].as_ref())
+    }
+
+    /// Whether that side has the file.
+    pub(super) fn side_has_file(&self, theirs: bool) -> Result<bool, String> {
+        self.side(theirs).map(|side| side.is_some())
+    }
+
+    /// Whether something is staged that the last commit does not have.
+    pub(super) fn has_staged_work(&self) -> bool {
+        self.index[0].is_some() && self.index[0] != self.committed
+    }
+
+    /// Whether the file goes back to a version that Git has when its changes are
+    /// discarded: to the last commit if `staged` says so, or else to the index.
+    pub(super) fn has_older(&self, staged: bool) -> bool {
+        let older = if staged {
+            &self.committed
+        } else {
+            &self.index[0]
+        };
+        older.is_some()
+    }
+
+    fn check(&self, target: &Target) -> Result<(), String> {
+        if Self::read(target)? == *self {
+            Ok(())
+        } else {
+            Err(STALE.into())
+        }
+    }
+}
+
+/// The index entries of the file, by their stage.
+fn entries(base: &ProcessSpec, target: &Target) -> Result<[Option<Entry>; 4], String> {
     let list = base.clone().args(["ls-files", "--stage", "-z", "--"]);
     let output = checked(query(list.args([target.utf8_path()?]))?)?;
-    let entry = index_edit::records(&output)
-        .find(|(_, path)| *path == target.path)
-        .and_then(|(record, _)| {
-            let mut fields = std::str::from_utf8(record).ok()?.split(['\t', ' ']);
-            let (mode, id, stage) = (fields.next()?, fields.next()?, fields.next()?);
-            (stage == "0").then(|| (mode.to_owned(), id.to_owned()))
-        });
-    Ok(entry)
+    let mut entries = <[Option<Entry>; 4]>::default();
+    for (record, _) in index_edit::records(&output).filter(|(_, path)| *path == target.path) {
+        let mut fields = record.split(|byte| matches!(byte, b' ' | b'\t'));
+        let (Some(mode), Some(id), Some([stage @ b'0'..=b'3'])) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            return Err("Git listed an index entry that cannot be read".into());
+        };
+        let text = |field| String::from_utf8_lossy(field).into_owned();
+        entries[usize::from(stage - b'0')] = Some((text(mode), text(id)));
+    }
+    Ok(entries)
 }
 
 /// The id of the file's index entry, if it has one.
 pub(super) fn entry_id(target: &Target) -> Result<Option<String>, String> {
-    Ok(entry(&git(&target.root), target)?.map(|(_, id)| id))
+    let [staged, ..] = entries(&git(&target.root), target)?;
+    Ok(staged.map(|(_, id)| id))
 }
 
 /// Makes `text` the content of the file in the index and returns the id of
@@ -259,7 +359,7 @@ pub(super) fn stage_text(
     let input = input_file(text.as_bytes())?;
     let mut id = String::new();
     index_edit::edit(task, &target.root, &target.paths(), |base| {
-        let current = entry(base, target)?;
+        let [current, ..] = entries(base, target)?;
         if current.as_ref().map(|(_, id)| id.as_str()) != expected {
             return Err(STALE.into());
         }
@@ -286,10 +386,87 @@ fn new_mode(target: &Target) -> &'static str {
     if executable { "100755" } else { "100644" }
 }
 
-/// Writes the staged version of a file that is gone from disk.
-pub(super) fn restore(target: &Target) -> Result<(), String> {
-    let spec = git(&target.root).args(["checkout-index", "--", target.utf8_path()?]);
+/// Writes the version of a file that is gone from disk which the index of `base` has.
+fn restore(base: &ProcessSpec, target: &Target) -> Result<(), String> {
+    let spec = (base.clone()).args(["checkout-index", "--", target.utf8_path()?]);
     checked(query(spec)?).map(drop)
+}
+
+/// Brings a file that is gone from disk back as it is staged. One that is not in the
+/// index comes back from the last commit if `staged` says that its deletion is to be
+/// undone there, too.
+pub(super) fn bring_back(
+    task: &WriteTask,
+    target: &Target,
+    staged: bool,
+    found: &Found,
+) -> Result<(), String> {
+    if found.index[0].is_some() {
+        return restore(&git(&target.root), target);
+    }
+    if !staged || found.committed.is_none() {
+        return Err(STALE.into());
+    }
+    index_edit::edit(task, &target.root, &target.paths(), |base| {
+        set_entries(task, base, &target.root, &target.paths(), false)?;
+        restore(base, target)
+    })
+}
+
+/// Makes a file on disk what the index has, or with `staged` what the last commit has,
+/// in the index as well. A file that is not there is deleted. Fails without a change
+/// when the file is no longer as it was `found`.
+pub(super) fn discard(
+    task: &WriteTask,
+    target: &Target,
+    staged: bool,
+    found: &Found,
+) -> Result<(), String> {
+    let has_file = found.has_older(staged);
+    if staged && found.index[0] != found.committed {
+        return index_edit::edit(task, &target.root, &target.paths(), |base| {
+            found.check(target)?;
+            set_entries(task, base, &target.root, &target.paths(), false)?;
+            write_out(base, target, has_file)
+        });
+    }
+    found.check(target)?;
+    write_out(&git(&target.root), target, has_file)
+}
+
+/// Makes the file on disk what the index of `base` has, or deletes it if that has no
+/// such file. The file stays as it is if Git cannot write the other one.
+fn write_out(base: &ProcessSpec, target: &Target, has_file: bool) -> Result<(), String> {
+    let file = target.file();
+    reject_directory(&file)?;
+    let is_on_disk = file.symlink_metadata().is_ok();
+    if !has_file {
+        if is_on_disk {
+            fs::remove_file(&file).map_err(|error| format!("Cannot delete the file: {error}"))?;
+        }
+        // Git has no empty folders.
+        let folders = target.path.ancestors().skip(1);
+        for folder in folders.take_while(|folder| !folder.as_os_str().is_empty()) {
+            if fs::remove_dir(target.root.join(folder)).is_err() {
+                break;
+            }
+        }
+        return Ok(());
+    }
+    if !is_on_disk {
+        return restore(base, target);
+    }
+    let failed = |error: std::io::Error| format!("Cannot replace the file: {error}");
+    // Beside the file, because a rename cannot reach another file system.
+    let written = tempfile::Builder::new()
+        .prefix(".retrowork-")
+        .tempdir_in(file.parent().expect("a file is in a folder"))
+        .map_err(failed)?;
+    let folder = (written.path().to_str()).ok_or("The path of this file is not UTF-8")?;
+    let prefix = format!("--prefix={folder}/");
+    let write = (base.clone()).args(["checkout-index", &prefix, "--", target.utf8_path()?]);
+    checked(query(write)?)?;
+    fs::rename(written.path().join(&target.path), &file).map_err(failed)
 }
 
 /// The versions that the index has of the files that Git could not merge, and those
@@ -341,21 +518,25 @@ pub(super) fn is_as_merged(target: &Target) -> Result<bool, String> {
 }
 
 /// Makes a file that Git could not merge what one side has, also in the index:
-/// `theirs` or the one that is checked out. That may be no file at all.
-pub(super) fn settle(task: &WriteTask, target: &Target, theirs: bool) -> Result<(), String> {
-    let side = 1 + usize::from(theirs);
-    if unmerged(target)?[side].is_some() {
-        write_version(target, side)?;
-    } else {
-        reject_directory(&target.file())?;
-        match fs::remove_file(target.file()) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                return Err(format!("Cannot delete the file: {error}"));
-            }
-            _ => {}
-        }
-    }
-    files(task, &target.root, &target.paths(), true)
+/// `theirs` or the one that is checked out. That may be no file at all. Fails without
+/// a change when the file or a side of it is no longer as it was `found`.
+pub(super) fn settle(
+    task: &WriteTask,
+    target: &Target,
+    theirs: bool,
+    found: &Found,
+) -> Result<(), String> {
+    index_edit::edit(task, &target.root, &target.paths(), |base| {
+        found.check(target)?;
+        let side = found.side(theirs)?;
+        let update = base.clone().args(["update-index"]);
+        let path = target.utf8_path()?;
+        task.write(match side {
+            Some((mode, id)) => update.args(["--cacheinfo", &format!("{mode},{id},{path}")]),
+            None => update.args(["--force-remove", "--", path]),
+        })?;
+        write_out(base, target, side.is_some())
+    })
 }
 
 /// Writes a version that the index has of a file that Git could not merge: the one
@@ -417,115 +598,6 @@ pub(super) fn input_file(bytes: &[u8]) -> Result<tempfile::NamedTempFile, String
     let mut input = tempfile::NamedTempFile::new().map_err(|err| err.to_string())?;
     input.write_all(bytes).map_err(|err| err.to_string())?;
     Ok(input)
-}
-
-/// Reads the patch of one file. It carries Git's own blob IDs and file header.
-/// With `staged` it holds what is in the index already as well. A file of the
-/// kind `Untracked` must be new still: not in the index, or with `staged` not
-/// in the last commit.
-pub(super) fn diff(target: &Target, staged: bool) -> Result<Vec<u8>, String> {
-    let mut base = git(&target.root);
-    let path = target.utf8_path()?;
-    // Literal pathspecs still match descendants. A second pathspec excludes
-    // the directory so this patch can only describe the selected file.
-    base.args.retain(|arg| arg != "--literal-pathspecs");
-    let mut known = base.clone();
-    if staged {
-        known = known.args(["diff", "--cached", "--name-only"]);
-        known = known.args(["--no-renames", "--diff-filter=A"]);
-    } else {
-        known = known.args(["ls-files"]);
-    }
-    let known = known.args(["--", &format!(":(top,literal){path}")]);
-    let mut spec = base.args([
-        "diff",
-        "--no-color",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--no-renames",
-        "--no-relative",
-        "--submodule=short",
-        "--src-prefix=a/",
-        "--dst-prefix=b/",
-        "--binary",
-        "--full-index",
-        "--diff-algorithm=histogram",
-        "--no-indent-heuristic",
-        "--output-indicator-new=+",
-        "--output-indicator-old=-",
-        "--output-indicator-context= ",
-    ]);
-    let untracked = !target.staged && target.kind == Kind::Untracked;
-    if untracked {
-        reject_directory(&target.file())?;
-        if checked(query(known)?)?.is_empty() == staged {
-            return Err(STALE.into());
-        }
-        // --no-index accepts filesystem paths rather than Git pathspecs.
-        spec.args.extend([
-            "--no-index".into(),
-            "--".into(),
-            "/dev/null".into(),
-            path.into(),
-        ]);
-    } else {
-        if target.staged {
-            spec.args.push("--cached".into());
-        } else if staged {
-            spec.args.push("HEAD".into());
-        }
-        spec.args.extend([
-            "--".into(),
-            format!(":(top,literal){path}"),
-            format!(":(top,exclude,literal){path}/"),
-        ]);
-    }
-    let output = query(spec)?;
-    let patch = if untracked
-        && output.outcome == task::TaskOutcome::Exited(1)
-        && output.stderr.is_empty()
-    {
-        output.stdout
-    } else {
-        checked(output)?
-    };
-    let lines = patch.split(|byte| *byte == b'\n');
-    let mut headers = lines
-        .clone()
-        .filter(|line| line.starts_with(b"diff --git "));
-    let first = headers.next();
-    if let Some(second) = headers.next()
-        && (Some(second) != first
-            || headers.next().is_some()
-            || !lines
-                .clone()
-                .any(|line| line.starts_with(b"deleted file mode "))
-            || !lines
-                .clone()
-                .any(|line| line.starts_with(b"new file mode ")))
-    {
-        return Err(STALE.into());
-    }
-    Ok(patch)
-}
-
-/// Undoes `patch` on disk. Git first checks that the file is as the patch left
-/// it, and changes nothing otherwise.
-pub(super) fn undo(target: &Target, patch: &[u8]) -> Result<(), String> {
-    if !patch.starts_with(b"diff --git ") {
-        return Err(STALE.into());
-    }
-    let input = input_file(patch)?;
-    let spec = git(&target.root).args([
-        "-c",
-        "apply.ignoreWhitespace=no",
-        "apply",
-        "--whitespace=nowarn",
-        "--reverse",
-        "--",
-        &input.path().to_string_lossy(),
-    ]);
-    checked(query(spec)?).map(drop)
 }
 
 #[cfg(test)]
@@ -594,10 +666,13 @@ mod tests {
         assert!(!lock.exists());
 
         fs::remove_file(&path).unwrap();
-        restore(&change).unwrap();
+        restore(&git(root), &change).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"second\r\n");
         fs::write(&path, "typed\r\n").unwrap();
-        assert!(restore(&change).is_err(), "a file is never overwritten");
+        assert!(
+            restore(&git(root), &change).is_err(),
+            "a file is never overwritten"
+        );
         assert_eq!(fs::read(&path).unwrap(), b"typed\r\n");
     }
 
@@ -630,6 +705,8 @@ mod tests {
             path: "gone.txt".into(),
             ..text.clone()
         };
+        let settle =
+            |target: &Target, theirs| settle(&task, target, theirs, &Found::read(target).unwrap());
         let count = || versions(root).unwrap().map(|files| files.len());
         let shown = |target: &Target| fs::read_to_string(target.file()).ok();
         assert_eq!(count(), [2, 0]);
@@ -637,20 +714,20 @@ mod tests {
         fs::write(gone.file(), "edited\n").unwrap();
         assert!(!is_as_merged(&gone).unwrap(), "the edit would be lost");
 
-        settle(&task, &text, true).unwrap();
-        settle(&task, &gone, true).unwrap();
+        settle(&text, true).unwrap();
+        settle(&gone, true).unwrap();
+        assert_eq!(settle(&text, true).unwrap_err(), RESOLVED);
         assert_eq!(count(), [0, 2]);
         assert_eq!(shown(&text).as_deref(), Some("theirs\n"));
         assert_eq!(shown(&gone), None);
-        assert!(settle(&task, &text, true).is_err(), "it is decided");
 
         let paths = [text.path.clone(), gone.path.clone()];
         unresolve(&task, root, &paths).unwrap();
         assert_eq!(count(), [2, 0]);
         assert_eq!(shown(&text).as_deref(), Some("theirs\n"), "it stays");
         assert_eq!(shown(&gone).as_deref(), Some("ours\n"), "it returns");
-        settle(&task, &text, false).unwrap();
-        settle(&task, &gone, false).unwrap();
+        settle(&text, false).unwrap();
+        settle(&gone, false).unwrap();
         assert_eq!(shown(&text).as_deref(), Some("ours\n"));
         assert_eq!(run(root, &["status", "--porcelain"]), b"");
 
@@ -686,8 +763,6 @@ mod tests {
         row.kind = Kind::Deleted;
         row.path = "p".into();
         assert!(file(&row).is_err());
-        let patch = diff(&row, false).unwrap();
-        assert!(!patch.windows(3).any(|part| matches!(part, b"p/a" | b"p/b")));
         assert!(stage_text(&WriteTask::default(), &row, None, "text\n").is_err());
         assert_eq!(run(root, &["ls-files", "--stage", "-z"]), children);
 
@@ -832,7 +907,7 @@ mod tests {
     }
 
     #[test]
-    fn whole_file_discard_restores_a_regular_file_replaced_by_a_symlink() {
+    fn a_link_in_place_of_a_file_is_discarded() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         init(root);
@@ -842,35 +917,34 @@ mod tests {
         fs::remove_file(&path).unwrap();
         std::os::unix::fs::symlink("does-not-exist", &path).unwrap();
         let change = target(root, false, Kind::Modified);
-        let patch = diff(&change, false).unwrap();
-        undo(&change, &patch).unwrap();
+        let found = Found::read(&change).unwrap();
+        discard(&WriteTask::default(), &change, false, &found).unwrap();
         assert!(path.symlink_metadata().unwrap().is_file());
         assert_eq!(fs::read(path).unwrap(), b"base\n");
         assert_eq!(run(root, &["show", ":source.txt"]), b"base\n");
     }
 
     #[test]
-    fn reverses_binary_and_new_files_unless_git_has_them_by_now() {
+    fn a_new_file_is_deleted_with_its_folder_unless_git_has_it_by_now() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let path = root.join("source.txt");
         init(root);
-        fs::write(&path, b"base\0\xff").unwrap();
-        let new = target(root, false, Kind::Untracked);
-        let creation = diff(&new, false).unwrap();
-        undo(&new, &creation).unwrap();
-        assert!(!path.exists());
-
-        fs::write(&path, b"base\0\xff").unwrap();
+        let new = Target {
+            path: "a/b/new.bin".into(),
+            ..target(root, false, Kind::Untracked)
+        };
+        let path = new.file();
+        let task = WriteTask::default();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"new\0\xff").unwrap();
+        let untracked = Found::read(&new).unwrap();
         file(&new).unwrap();
-        assert_eq!(diff(&new, false).unwrap_err(), STALE);
-        assert_eq!(diff(&new, true).unwrap(), creation);
-        fixture_git(root, &["commit", "-m", "Base"]);
-        assert_eq!(diff(&new, true).unwrap_err(), STALE);
-        fs::write(&path, b"changed\0\x80").unwrap();
-        let change = target(root, false, Kind::Modified);
-        let patch = diff(&change, false).unwrap();
-        undo(&change, &patch).unwrap();
-        assert_eq!(fs::read(&path).unwrap(), b"base\0\xff");
+        let stale = discard(&task, &new, true, &untracked);
+        assert_eq!(stale.unwrap_err(), STALE);
+        assert_eq!(fs::read(&path).unwrap(), b"new\0\xff");
+        let staged = Found::read(&new).unwrap();
+        discard(&task, &new, true, &staged).unwrap();
+        assert!(!root.join("a").exists());
+        assert_eq!(run(root, &["ls-files"]), b"");
     }
 }

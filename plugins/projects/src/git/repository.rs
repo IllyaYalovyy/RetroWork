@@ -102,7 +102,7 @@ impl FileStatus {
     pub(super) fn kind(&self) -> Option<Kind> {
         match (self.staged, self.unstaged) {
             (_, Some(Kind::Conflicted)) => Some(Kind::Conflicted),
-            (Some(Kind::Added), Some(Kind::Modified)) => Some(Kind::Added),
+            (Some(kind @ (Kind::Added | Kind::Renamed)), Some(Kind::Modified)) => Some(kind),
             // The index gave the file up, but it is still on disk.
             (Some(Kind::Deleted), Some(Kind::Untracked)) => Some(Kind::Modified),
             (staged, unstaged) => unstaged.or(staged),

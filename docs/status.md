@@ -225,7 +225,8 @@ to closed files, but the marks of such a file are right when it is opened.
 
 - The check boxes, buttons and context menu of Changes stage, unstage and
   discard whole files. Checking a file saves it first. Discard refuses files
-  with unsaved edits. The check boxes answer at once and Git follows.
+  with unsaved edits, says when staged work is lost, too, and brings a deleted
+  file back as it was staged. The check boxes answer at once and Git follows.
 - The message field above the list takes several lines and creates or amends a
   commit from the checked files with native Git identity, hooks and signing.
   A commit asked for while Git still stages files waits for them, and is not

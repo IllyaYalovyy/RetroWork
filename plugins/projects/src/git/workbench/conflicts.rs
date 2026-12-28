@@ -21,7 +21,7 @@ use crate::{
     coverage::neighbor,
     git::{
         merge::{InProgress, Merge, Unmerged},
-        mutation::{self, Target},
+        mutation::{self, Found, Target},
     },
 };
 
@@ -379,7 +379,8 @@ impl Git {
 
     /// Makes a file that Git could not merge what one side has, which may be no file.
     /// A file that only one side has stays as it is now, with what the user changed.
-    /// Work that is lost otherwise is asked about first.
+    /// Work that is lost otherwise is asked about first. A file that is decided already
+    /// is refused.
     pub(super) fn settle(
         &self,
         review: &review::Review,
@@ -391,19 +392,26 @@ impl Git {
             .ok_or_else(|| CommandError::failed("The file has no conflicts"))?;
         let [ours_has, theirs_has] = merged.has_file;
         let has_file = if theirs { theirs_has } else { ours_has };
-        if has_file && ours_has != theirs_has && file.file.symlink_metadata().is_ok() {
+        let is_open = file.state == Staged::No;
+        if is_open && has_file && ours_has != theirs_has && file.file.symlink_metadata().is_ok() {
             return self.resolve(review, file, cx);
         }
         let mut target = target(review, file, false)?;
         target.kind = Kind::Conflicted;
         let request = target.clone();
         self.work(
-            move || mutation::is_as_merged(&request),
+            move || {
+                let found = Found::read(&request)?;
+                let has_file = found.side_has_file(theirs)?;
+                Ok((mutation::is_as_merged(&request)?, has_file, found))
+            },
             move |git, result, cx| {
                 git.actions.busy.set(false);
                 let done = match result {
-                    Ok(true) => git.write_side(target, theirs, cx),
-                    Ok(false) => ask_to_replace(target, theirs, has_file, cx),
+                    Ok((true, _, found)) => git.write_side(target, theirs, found, cx),
+                    Ok((false, has_file, found)) => {
+                        ask_to_replace(target, theirs, has_file, found, cx)
+                    }
                     Err(error) => Err(CommandError::failed(error)),
                 };
                 if let Err(error) = done {
@@ -418,12 +426,13 @@ impl Git {
         &self,
         target: Target,
         theirs: bool,
+        found: Found,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
         let task = self.actions.write_task.clone();
         let write = {
             let target = target.clone();
-            move || mutation::settle(&task, &target, theirs).map(|()| "Resolved the file")
+            move || mutation::settle(&task, &target, theirs, &found).map(|()| "Resolved the file")
         };
         self.write_file(&target, write, cx)
     }
@@ -434,6 +443,7 @@ fn ask_to_replace(
     target: Target,
     theirs: bool,
     has_file: bool,
+    found: Found,
     cx: &mut CommandContext<'_>,
 ) -> Result<(), CommandError> {
     let path = target.path.display();
@@ -452,7 +462,7 @@ fn ask_to_replace(
             agree,
             enter: retrowork_platform::Answer::Cancel,
         },
-        move |cx| Git::service(cx)?.write_side(target, theirs, cx),
+        move |cx| Git::service(cx)?.write_side(target, theirs, found, cx),
     )
     .map_err(CommandError::failed)
 }

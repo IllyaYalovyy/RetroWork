@@ -472,6 +472,26 @@ fn a_merge_with_conflicts_is_finished_in_the_review(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_resolved_file_that_was_deleted_comes_back_as_it_was_staged(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().canonicalize().unwrap();
+    let mut driver = merge_window(cx, &root);
+    let mut ui = Ui::new(&mut driver);
+    let gone = "doc.review.gone.txt";
+    ui.visible(&format!("{gone}.merged.keep")).unwrap();
+    fs::write(root.join("gone.txt"), "resolved\n").unwrap();
+    git_fixture(&root, &["add", "gone.txt"]).unwrap();
+    fs::remove_file(root.join("gone.txt")).unwrap();
+    ui.expect_text(&format!("{gone}.merged"), "Changed after it was resolved")
+        .unwrap();
+    ui.expect_absent(&format!("{gone}.merged.keep")).unwrap();
+    ui.click(&format!("{gone}.discard")).unwrap();
+    ui.expect_text(&format!("{gone}.merged"), "Resolved")
+        .unwrap();
+    ui.expect_file("gone.txt", "resolved\n").unwrap();
+}
+
+#[gpui::test]
 fn code_that_moved_leads_to_its_other_place(cx: &mut TestAppContext) {
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path().canonicalize().unwrap();
