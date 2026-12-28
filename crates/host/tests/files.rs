@@ -132,10 +132,20 @@ fn a_pipe_without_a_writer_does_not_hold_up_anybody() {
     assert_eq!(Disk::kind(&path), Kind::Other);
 }
 
+#[test]
+fn a_socket_is_told_apart() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("socket");
+    let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    assert_eq!(Disk::kind(&path), Kind::Socket);
+    assert_eq!(Disk::first_kind(folder.path()), Kind::Socket);
+}
+
 /// Shortens the calls of a file system that is not behind [`Files`].
 trait OnDisk {
     fn open_pipe(path: &Path) -> std::io::Result<()>;
     fn kind(path: &Path) -> Kind;
+    fn first_kind(folder: &Path) -> Kind;
 }
 
 impl OnDisk for Disk {
@@ -147,6 +157,11 @@ impl OnDisk for Disk {
         retrowork_host::files::FileSystem::metadata(&Self, path)
             .unwrap()
             .kind
+    }
+
+    fn first_kind(folder: &Path) -> Kind {
+        let mut entries = retrowork_host::files::FileSystem::read_dir(&Self, folder).unwrap();
+        entries.next().unwrap().unwrap().kind
     }
 }
 
@@ -528,7 +543,7 @@ fn a_guard_can_stop_the_writing_of_an_open_file() {
         file.set_mode(0o600).unwrap();
         guard.set_guard(|access, _| match access {
             Access::Change => Err(ErrorKind::StorageFull.into()),
-            Access::Read | Access::Properties => Ok(()),
+            _ => Ok(()),
         });
         fails(file.write_all(b"two"), ErrorKind::StorageFull);
         fails(file.sync(), ErrorKind::StorageFull);
@@ -653,14 +668,12 @@ fn a_watcher_sees_what_happens_where_it_looks() {
     everywhere(|files, home| {
         files.create_dir_all(&home.join("near/deep")).unwrap();
         files.create_dir(&home.join("other")).unwrap();
+        files.write(&home.join("near/read"), b"").unwrap();
         let (send, events) = mpsc::channel();
         let mut watcher = files
             .watcher(Box::new(move |event| {
-                let event = event.unwrap();
-                if !event.kind.is_access() {
-                    for path in event.paths {
-                        let _ = send.send(path);
-                    }
+                for path in event.unwrap().paths {
+                    let _ = send.send(path);
                 }
             }))
             .unwrap();
@@ -684,15 +697,15 @@ fn a_watcher_sees_what_happens_where_it_looks() {
                 .is_err()
         );
         watcher.watch(&near, RecursiveMode::NonRecursive).unwrap();
+        // Neither what is only read, nor what is elsewhere.
+        files.read(&near.join("read")).unwrap();
+        files.read_dir(&near).unwrap().for_each(drop);
+        files.read_dir(&near.join("deep")).unwrap().for_each(drop);
         files.write(&near.join("deep/far"), b"").unwrap();
         files.write(&home.join("other/file"), b"").unwrap();
         files.write(&near.join("file"), b"").unwrap();
         let others = wait(&near.join("file"));
-        assert!(
-            others.iter().all(|path| path.starts_with(&near)),
-            "{others:?}"
-        );
-        assert!(!others.contains(&near.join("deep/far")), "{others:?}");
+        assert!(others.is_empty(), "{others:?}");
         files
             .rename(&near.join("file"), &near.join("renamed"))
             .unwrap();

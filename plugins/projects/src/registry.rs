@@ -22,10 +22,11 @@ impl ProjectRegistry {
         cx: &mut ActivationContext<'_>,
         provider: Arc<dyn ProjectProvider>,
     ) -> Result<(), ActivationError> {
-        if provider.id() == "projects.files" {
-            return Err(ActivationError::new(
-                "projects.files is reserved for projects without a build tool",
-            ));
+        if provider.id() == works::FILES_ONLY {
+            return Err(ActivationError::new(format!(
+                "{} is reserved for projects without a build tool",
+                works::FILES_ONLY
+            )));
         }
         CommandId::new(provider.id()).map_err(|error| ActivationError::new(error.to_string()))?;
         let mut ids = BTreeSet::new();

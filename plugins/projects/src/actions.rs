@@ -1,9 +1,14 @@
 //! Project action planning, task ownership and output.
 
+mod run;
+
 use std::time::Instant;
 
+use retrowork_host::{Stop, work::Told};
 use retrowork_platform::counted;
 
+use self::run::{Found, ToolEnd, ToolEvent, Wanted};
+pub(super) use self::run::{RunTool, ShowDocumentation};
 use super::*;
 use crate::covering::Covering;
 
@@ -275,14 +280,13 @@ impl ProjectWorkspace {
             .source_session(root, &action, &scope)
             .map_err(CommandError::failed)?;
         self.state.borrow_mut().activate(id)?;
-        self.reload(cx);
         let launch = self
             .source_test_request(id, scope, arguments, Some(features))
             .map_err(CommandError::failed)?;
         if let Some(ready) = debugger {
             self.build_debug(action, launch, cx, ready)
         } else {
-            self.launch_current(&action, launch, cx)
+            self.launch(&action, launch, cx)
         }
     }
 
@@ -357,7 +361,6 @@ impl ProjectWorkspace {
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
         self.state.borrow_mut().activate(last.session)?;
-        self.reload(cx);
         let mut requested = last.requested.clone();
         requested.frozen = true;
         requested.debug = debug;
@@ -568,7 +571,6 @@ impl ProjectWorkspace {
     /// Runs what Run would start, but in a terminal, where the program can read
     /// what the user types.
     pub fn run_in_terminal(&self, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
-        self.reload(cx);
         let launch = self.terminal_request().map_err(CommandError::Failed)?;
         self.available_on(&ActionId::RUN, &launch.scope)
             .map_err(CommandError::Failed)?;
@@ -591,9 +593,8 @@ impl ProjectWorkspace {
         selected: bool,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
-        self.reload(cx);
         let (action, launch) = self.run_request(selected).map_err(CommandError::Failed)?;
-        self.launch_current(&action, launch, cx)
+        self.launch(&action, launch, cx)
     }
 
     pub(super) fn coverage_available(&self) -> Result<(), String> {
@@ -605,14 +606,13 @@ impl ProjectWorkspace {
         &self,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
-        self.reload(cx);
         let (action, mut launch) = self.run_request(false).map_err(CommandError::Failed)?;
         // A binary or example configuration's arguments belong to its program.
         if action != ActionId::TEST {
             launch.arguments.clear();
             launch.base.clear();
         }
-        self.launch_current(&ActionId::COVERAGE, launch, cx)
+        self.launch(&ActionId::COVERAGE, launch, cx)
     }
 
     fn debug_request(&self, selected: bool) -> Result<Launch, String> {
@@ -659,7 +659,6 @@ impl ProjectWorkspace {
         cx: &mut CommandContext<'_>,
         ready: impl Fn(DebugProgram, &mut CommandContext<'_>) + 'static,
     ) -> Result<(), CommandError> {
-        self.reload(cx);
         let launch = self.debug_request(selected).map_err(CommandError::failed)?;
         self.build_debug(ActionId::DEBUG, launch, cx, ready)
     }
@@ -689,7 +688,6 @@ impl ProjectWorkspace {
         cx: &mut CommandContext<'_>,
         ready: impl Fn(DebugProgram, &mut CommandContext<'_>) + 'static,
     ) -> Result<(), CommandError> {
-        self.reload(cx);
         let launch = self.debug_test_request().map_err(CommandError::failed)?;
         self.build_debug(ActionId::DEBUG_TEST, launch, cx, ready)
     }
@@ -708,7 +706,6 @@ impl ProjectWorkspace {
             .map_err(CommandError::failed)?;
         let launch = exact_debug_test(scope, name).map_err(CommandError::failed)?;
         self.state.borrow_mut().activate(id)?;
-        self.reload(cx);
         self.build_debug(ActionId::DEBUG_TEST, launch, cx, ready)
     }
 
@@ -759,7 +756,6 @@ impl ProjectWorkspace {
         let action = ActionId::COVERAGE;
         let id = (self.source_session(root, &action, &scope)).map_err(CommandError::Failed)?;
         self.state.borrow_mut().activate(id)?;
-        self.reload(cx);
         (self.available_on(&action, &scope)).map_err(CommandError::Failed)?;
         let launch = Launch::of(scope);
         let mut requested = self.requested_action(&action, &launch)?;
@@ -856,16 +852,6 @@ impl ProjectWorkspace {
     /// and starts it. Every action starts here, so all of them use the
     /// active build configuration the same way.
     fn launch(
-        &self,
-        action: &ActionId,
-        launch: Launch,
-        cx: &mut CommandContext<'_>,
-    ) -> Result<(), CommandError> {
-        self.reload(cx);
-        self.launch_current(action, launch, cx)
-    }
-
-    fn launch_current(
         &self,
         action: &ActionId,
         launch: Launch,
@@ -988,7 +974,8 @@ impl ProjectWorkspace {
             .find(|definition| definition.id == ActionId::BUILD.as_str())
             .ok_or_else(|| CommandError::failed("this project has no Build action"))?;
         let mut planned = self.plan_or_record(&ActionId::BUILD, &build, &building)?;
-        let place = (self.state.borrow().active).shell_place(run.spec.cwd.clone());
+        let folder = run.spec.cwd.clone();
+        let place = (self.state.borrow().active).shell_place(Some(folder));
         let name = launch.run.as_ref().map(|run| run.name.clone());
         planned.program = Some(TerminalProgram {
             title: name.unwrap_or_else(|| launch.describe(&requested.project)),
@@ -998,15 +985,13 @@ impl ProjectWorkspace {
             place,
             spec: run.spec,
         });
-        self.spawn_action(&ActionId::BUILD, &build, building, planned, cx)?;
-        let mut state = self.state.borrow_mut();
-        state.last_launch = Some(Rc::new(LastLaunch {
-            session: state.active.id,
+        planned.repeats = Some(LastLaunch {
+            session: self.state.borrow().active.id,
             action: ActionId::RUN,
             launch: launch.clone(),
             requested,
-        }));
-        Ok(())
+        });
+        self.spawn_action(&ActionId::BUILD, &build, building, planned, cx)
     }
 
     fn plan_action(
@@ -1024,8 +1009,7 @@ impl ProjectWorkspace {
             directory,
             ..
         } = requested;
-        let run = launch.run.as_ref();
-        if let Some(run) = run
+        if let Some(run) = &launch.run
             && !requested.frozen
         {
             configured
@@ -1038,15 +1022,6 @@ impl ProjectWorkspace {
                 .set
                 .check_build(build, project, Some(provider.as_ref()), &configured.facts)
                 .map_err(CommandError::failed)?;
-        }
-        if let Some(directory) = directory
-            && !directory.is_dir()
-        {
-            return Err(CommandError::Failed(format!(
-                "run configuration `{}`: working directory {} does not exist",
-                run.map_or("", |run| run.name.as_str()),
-                directory.display()
-            )));
         }
         let request = Request {
             action,
@@ -1082,26 +1057,19 @@ impl ProjectWorkspace {
         }
         spec.env.extend(requested.environment.clone());
         spec.env.extend(provider_environment);
-        let coverage = if *action == ActionId::COVERAGE {
-            Some(
-                provider
-                    .prepare_coverage(project, &request, &mut spec)
-                    .map_err(CommandError::failed)?,
-            )
-        } else {
-            None
-        };
         Ok(PreparedAction {
             spec,
             warning: (configured.error.as_ref()).map(|error| error.message.clone()),
             debug_environment,
             program: None,
             manifest_edit: None,
-            coverage,
+            repeats: None,
         })
     }
 
-    /// Starts an admitted action after its editor revisions are on disk.
+    /// Starts an admitted action after its editor revisions are on disk. The session
+    /// shows it once its tool runs, so one that cannot start leaves the last results in
+    /// place.
     pub(super) fn spawn_action(
         &self,
         action: &ActionId,
@@ -1110,14 +1078,8 @@ impl ProjectWorkspace {
         prepared: PreparedAction,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
-        let PreparedAction {
-            spec,
-            warning,
-            debug_environment,
-            program,
-            manifest_edit,
-            coverage,
-        } = prepared;
+        let (tool, batches) = tools(action, launch, &requested, prepared.spec)?;
+        let is_listing = tool.wanted.tests_in.is_some();
         let RequestedAction {
             project,
             definition,
@@ -1126,463 +1088,299 @@ impl ProjectWorkspace {
             ..
         } = &requested;
         let target = launch.describe(project);
+        let title = definition.title;
         let testing = *action == ActionId::TEST;
-        let build_launch = (*action == ActionId::BUILD).then(|| launch.clone());
+        let command = shown_command(&requested.provider.typed(&tool.spec), &project.root, local);
+        let warning = prepared.warning.map(|warning| (warning, Tone::Warning));
+        let configuration = configuration_label(build.as_ref(), launch.run.as_ref());
+        let lines = (warning.into_iter())
+            .chain(configuration.map(|configuration| (configuration, Tone::Muted)))
+            .chain([(format!("> {command}"), Tone::Muted)]);
+        let (event, phase) = match is_listing {
+            true => ("task.listing-tests", "listing tests"),
+            false => ("task.started", "running"),
+        };
 
-        let generation = {
-            let mut state = self.state.borrow_mut();
-            state.next_generation += 1;
-            state.next_generation
-        };
-        let runner = module_tests::Runner {
-            generation,
-            testing,
-            verifying: verification::cargo_action(&project.provider, action.as_str()).is_some(),
-            inbox: cx.services.inbox(),
-            project: project.clone(),
-            provider: requested.provider.clone(),
-        };
-        let batched_selection = launch
-            .selected_tests
-            .as_ref()
-            .filter(|selection| selection.batched);
-        let (process, listing, batches) = match (&launch.source, batched_selection) {
-            (Some(SourceRunnable::TestModule(path)), _) => {
-                let plan = requested
-                    .provider
-                    .plan_test_module(&spec)
-                    .map_err(CommandError::failed)?;
-                let listing = module_tests::Listing::new(path, plan.test_name);
-                let batches = module_tests::BatchRun::new(runner.clone(), spec);
-                (plan.listing, Some(listing), Some(batches))
-            }
-            (_, Some(selection)) => {
-                let mut batches = module_tests::BatchRun::new(runner.clone(), spec);
-                batches
-                    .queue(&selection.names)
-                    .map_err(CommandError::failed)?;
-                let process = batches.next().ok_or_else(|| {
-                    CommandError::failed("the selection lists no exact test batches")
-                })?;
-                (process, None, Some(batches))
-            }
-            _ => (spec, None, None),
-        };
-        let is_listing = listing.is_some();
-        let command_line = process.command_line();
-        let typed = requested.provider.typed(&process);
-        let shown = shown_command(&typed, &project.root, local);
         let verification = self.begin_action_verification(&requested, &launch.scope);
-        let handle = runner
-            .spawn_with_artifact(
-                &process,
-                listing,
-                debug_environment
-                    .as_ref()
-                    .map(|_| (action.clone(), launch.scope.clone())),
-                requested
-                    .provider
-                    .produces_documentation(action)
-                    .then(|| launch.scope.clone()),
-                coverage,
-            )
-            .map_err(|reason| {
-                self.record_build_failure(action, launch, reason.clone());
-                if let Some(token) = verification {
-                    self.discard_verification(token);
-                }
-                CommandError::Failed(reason)
-            })?;
-
-        // The session changes only once the process runs, so a tool that
-        // cannot start leaves the last results in place. Its events arrive
-        // through the inbox after this returns.
-        {
-            let mut state = self.state.borrow_mut();
-            let session = &mut state.active;
-            session.generation = generation;
-            if *action == ActionId::COVERAGE {
-                let scope = match &launch.scope {
-                    Scope::Project => format!("Workspace {}", project.name),
-                    Scope::Unit(_) => format!("Package {target}"),
-                    Scope::Units(_) => target.clone(),
-                    Scope::Target { unit, .. } => format!("{unit} · {target}"),
-                };
-                let scope = match &launch.run {
-                    Some(run) => format!("Run configuration {} · {scope}", run.name),
-                    None => scope,
-                };
-                session.measuring = Some(coverage::Measuring::new(scope));
-            }
-            session.output.clear();
-            session.documentation_index = None;
-            if let Some(warning) = warning {
-                session.output.push(TextLine::new(warning, Tone::Warning));
-            }
-            if let Some(configuration) = configuration_label(build.as_ref(), launch.run.as_ref()) {
-                session
-                    .output
-                    .push(TextLine::new(configuration, Tone::Muted));
-            }
-            let command = TextLine::new(format!("> {shown}"), Tone::Muted);
-            session.output.push(command);
-            session.problems.clear();
-            session.chosen_problem.start_again();
-            if testing {
-                let title = format!("{} {target}", definition.title);
-                let mut run = testing::TestRun::new(generation, title, launch.clone());
-                run.follow(session.tests.take());
-                session.tests = Some(run);
-            }
-        }
-        let phase = if is_listing {
-            "listing tests"
-        } else {
-            "running"
-        };
-        let message = format!("{} {target}: {phase}…", definition.title);
-        cx.shell.trace_mut().record(
-            if is_listing {
-                "task.listing-tests"
-            } else {
-                "task.started"
-            },
-            format!("{} {command_line}", definition.title),
-        );
-        cx.shell.set_status(message);
-        cx.shell.show_view(ViewId::literal(if testing {
-            VIEW_TESTS
-        } else {
-            VIEW_OUTPUT
-        }));
         let mut state = self.state.borrow_mut();
-        state.active.task = Some(RunningTask {
-            handle,
-            action: definition,
-            target,
-            build: build_launch,
-            verification: verification.map(|token| (token, CargoOutput::default())),
-            batches,
-            debug: debug_environment
-                .zip(requested.debug.clone())
-                .map(|(environment, ready)| {
-                    (
-                        DebugProgram {
-                            root: project.root.clone(),
-                            executable: PathBuf::new(),
-                            arguments: launch.arguments.clone(),
-                            directory: requested.directory.clone().unwrap_or_else(|| match &launch
-                                .scope
-                            {
-                                Scope::Target { unit, .. } if *action == ActionId::DEBUG_TEST => {
-                                    project
-                                        .unit(unit)
-                                        .and_then(|unit| unit.manifest.parent())
-                                        .unwrap_or(&project.root)
-                                        .to_owned()
-                                }
-                                _ => project.root.clone(),
-                            }),
-                            environment,
-                        },
-                        ready,
-                    )
-                }),
-            program,
-            manifest_edit,
-            stopped: false,
-        });
-        let last = Rc::new(LastLaunch {
-            session: state.active.id,
+        state.next_generation += 1;
+        let generation = state.next_generation;
+        let session = &mut state.active;
+        session.generation = generation;
+        session.measuring = (*action == ActionId::COVERAGE)
+            .then(|| coverage::Measuring::new(measured_scope(launch, project, &target)));
+        let debug = (prepared.debug_environment)
+            .zip(requested.debug.clone())
+            .map(|(environment, ready)| {
+                let program = debug_program(action, launch, &requested, environment);
+                (program, ready)
+            });
+        let can_repeat = *action == ActionId::RUN || testing || action.is_debug();
+        let itself = can_repeat.then(|| LastLaunch {
+            session: session.id,
             action: action.clone(),
             launch: launch.clone(),
-            requested,
+            requested: requested.clone(),
         });
-        if *action == ActionId::RUN || testing {
-            state.last_launch = Some(last);
-        } else if action.is_debug() {
-            state.last_debug = Some(last);
-        }
+        let beginning = Beginning {
+            lines: lines
+                .map(|(text, tone)| TextLine::new(text, tone))
+                .collect(),
+            tests: testing.then(|| {
+                testing::TestRun::new(generation, format!("{title} {target}"), launch.clone())
+            }),
+            event: (event, format!("{title} {}", tool.spec.command_line())),
+            status: format!("{title} {target}: {phase}…"),
+            repeats: prepared.repeats.or(itself),
+        };
+        session.task = Some(RunningTask {
+            tool: start_tool(generation, tool, cx),
+            beginning: Some(beginning),
+            since: Instant::now(),
+            action: definition,
+            build: (*action == ActionId::BUILD).then(|| launch.clone()),
+            verification,
+            batches,
+            debug,
+            program: prepared.program,
+            manifest_edit: prepared.manifest_edit,
+            stopped: false,
+            target,
+        });
         Ok(())
     }
 
-    pub(super) fn apply(&self, generation: u64, update: Update, cx: &mut CommandContext<'_>) {
+    /// Takes in what the tool of a task tells.
+    fn apply(
+        &self,
+        generation: u64,
+        told: Told<ToolEvent, Result<ToolEnd, String>>,
+        cx: &mut CommandContext<'_>,
+    ) {
         let mut state = self.state.borrow_mut();
-        let is_active = state.active.generation == generation;
-        let session = if is_active {
-            &mut state.active
-        } else {
-            let Some(session) = state
-                .others
-                .values_mut()
-                .find(|session| session.generation == generation)
-            else {
-                return;
-            };
-            session
+        let Some((session, is_active)) = state.session_of_task(generation) else {
+            return;
         };
-        // Test events and captured lines belong only to the test run this task started.
-        let mut tests = (session.tests.as_mut()).filter(|run| run.generation == generation);
-        match update {
-            Update::Output { lines, batch } => {
-                if let Some((token, output)) = session
-                    .task
-                    .as_mut()
-                    .and_then(|task| task.verification.as_mut())
-                {
-                    for line in &batch.lines {
-                        if let Some(progress) = output.observe(line) {
-                            session.verification.progress(*token, progress);
-                        }
-                    }
+        match told {
+            Told::Event(ToolEvent::Started) => {
+                if let Some(last) = session.show_task(is_active, cx.shell) {
+                    let is_debug = last.action.is_debug();
+                    let kept = match is_debug {
+                        true => &mut state.last_debug,
+                        false => &mut state.last_launch,
+                    };
+                    *kept = Some(Rc::new(last));
                 }
-                for line in lines {
-                    if let Some(run) = &mut tests {
-                        run.read(&line);
-                    }
-                    for item in line {
-                        match item {
-                            Interpretation::Line(line) => session.output.push(line),
-                            Interpretation::Diagnostic(diagnostic) => {
-                                if let Some((token, _)) = session
-                                    .task
-                                    .as_ref()
-                                    .and_then(|task| task.verification.as_ref())
-                                {
-                                    session.verification.source_error(*token, &diagnostic);
-                                }
-                                session.problems.push(diagnostic);
-                            }
-                            Interpretation::Test(_) => {}
-                        }
-                    }
-                }
-                // Releases the runner to deliver the next batch.
-                drop(batch);
             }
-            Update::Finished {
-                mut outcome,
-                mut duration,
-                listed,
-                artifact,
-                index,
-                coverage,
-                inputs,
-            } => {
-                let Some(mut running) = session.task.take() else {
-                    return;
-                };
-                if let Some(mut batches) = running.batches.take() {
-                    let first_batch = listed.is_some();
-                    match batches.advance(outcome, duration, listed) {
-                        Ok(Some((handle, command, typed))) => {
-                            let line = TextLine::new(format!("> {typed}"), Tone::Muted);
-                            session.output.push(line);
-                            cx.shell.trace_mut().record(
-                                if first_batch {
-                                    "task.started"
-                                } else {
-                                    "task.test-batch"
-                                },
-                                format!("{} {command}", running.action.title),
-                            );
-                            if is_active {
-                                cx.shell.set_status(format!(
-                                    "{} {}: running…",
-                                    running.action.title, running.target
-                                ));
-                            }
-                            running.handle = handle;
-                            running.batches = Some(batches);
-                            session.task = Some(running);
-                            return;
-                        }
-                        Ok(None) => (outcome, duration) = batches.result(),
-                        Err(reason) => {
-                            let line = TextLine::new(reason.as_str(), Tone::Error);
-                            session.output.push(line);
-                            if let Some(run) = tests.as_mut() {
-                                run.set_error(reason);
-                            }
-                            (_, duration) = batches.result();
-                            outcome = TaskOutcome::Exited(1);
-                        }
-                    }
-                }
-                let mut incomplete_test = false;
-                if let Some(run) = tests {
-                    run.finish(outcome.clone(), duration);
-                    incomplete_test = outcome.succeeded() && run.missing_source_result();
-                    if incomplete_test {
-                        session.output.push(TextLine::new(
-                            "Cargo exited successfully without reporting a result for the selected test.",
-                            Tone::Warning,
-                        ));
-                    }
-                }
-                if running.stopped && running.action.id == ActionId::COVERAGE.as_str() {
-                    outcome = TaskOutcome::Cancelled;
-                }
-                if let Some(measuring) = session.measuring.take()
-                    && outcome.succeeded()
-                {
-                    match coverage
-                        .unwrap_or_else(|| Err("Coverage report was not delivered".into()))
-                    {
-                        Ok(measured) => {
-                            let root = &session
-                                .current
-                                .as_ref()
-                                .expect("coverage has a project")
-                                .project
-                                .root;
-                            session.coverage = Some(measuring.complete(generation, measured, root));
-                            cx.shell
-                                .trace_mut()
-                                .record("coverage.published", &running.target);
-                            if is_active {
-                                cx.shell.show_view(ViewId::literal(coverage::VIEW));
-                            }
-                        }
-                        Err(reason) => {
-                            session.output.push(TextLine::new(reason, Tone::Error));
-                            outcome = TaskOutcome::Exited(1);
-                        }
-                    }
-                }
-                let verification = running.verification.map(|(token, output)| {
-                    let source_errors = session.problems.iter().any(|problem| {
-                        problem.severity == Severity::Error && problem.location.is_some()
-                    });
-                    let verdict = if running.stopped {
-                        VerificationOutcome::Cancelled
-                    } else {
-                        output.verdict(&outcome, source_errors)
-                    };
-                    (token, verdict)
-                });
-                let result = TaskResult {
-                    action: running.action,
-                    target: running.target,
-                    outcome,
-                    verification: verification
-                        .as_ref()
-                        .map(|(_, verdict)| verdict.clone())
-                        .or(incomplete_test.then_some(VerificationOutcome::Incomplete)),
-                    duration,
-                };
-                let header = result.header(&session.problems);
-                let summary = header.text.clone();
-                if let Some((token, verdict)) = verification {
-                    if verdict == VerificationOutcome::Incomplete {
-                        session.output.push(TextLine::new(
-                            "Cargo did not report a complete result for this invocation.",
-                            Tone::Warning,
-                        ));
-                    }
-                    let explanation = match verdict {
-                        VerificationOutcome::SourceErrors => Some(
-                            verification::Explanation::problems("Cargo", &session.problems),
-                        ),
-                        VerificationOutcome::Passed
-                        | VerificationOutcome::Incomplete
-                        | VerificationOutcome::Cancelled => {
-                            Some(verification::Explanation::Output(session.output.clone()))
-                        }
-                        _ => None,
-                    };
-                    session
-                        .verification
-                        .finish(token, verdict, explanation, inputs);
-                }
-                if result.outcome.succeeded()
-                    && !running.stopped
-                    && let Some(index) = index
-                {
-                    session.output.push(TextLine::new(
-                        "Open the index from Run > Open Generated Documentation.",
-                        Tone::Info,
-                    ));
-                    session.documentation_index = Some(index);
-                }
-                if let Some(launch) = running.build
-                    && result.outcome != TaskOutcome::Cancelled
-                    && result.verification != Some(VerificationOutcome::Cancelled)
-                {
-                    let succeeded = result.outcome.succeeded()
-                        && result
-                            .verification
-                            .as_ref()
-                            .is_none_or(|verdict| matches!(verdict, VerificationOutcome::Passed));
-                    session.build_failure = (!succeeded).then(|| {
-                        let mut reason = summary.clone();
-                        if let Some(error) = session
-                            .problems
-                            .iter()
-                            .find(|p| p.severity == Severity::Error)
-                        {
-                            reason.push_str(" · ");
-                            reason.extend(error.message.chars().take(512));
-                        }
-                        (launch, reason)
-                    });
-                }
-                cx.shell.trace_mut().record("task.finished", &summary);
-                match header.tone {
-                    _ if !is_active => {}
-                    Tone::Error => (cx.shell).set_failure(summary, ViewId::literal(VIEW_OUTPUT)),
-                    _ => cx.shell.set_status(summary),
-                }
-                let has_errors = !result.outcome.succeeded()
-                    && !running.stopped
-                    && (session.problems.iter()).any(|problem| problem.severity == Severity::Error);
-                let debug = running
-                    .debug
-                    .take()
-                    .filter(|_| result.outcome.succeeded() && !running.stopped);
-                let program = running
-                    .program
-                    .take()
-                    .filter(|_| result.outcome.succeeded() && !running.stopped);
-                let reload = running.manifest_edit.take().map(|lease| {
-                    drop(lease);
-                    session.manifest_revision += 1;
-                    session.id
-                });
-                session.last = Some(header);
+            Told::Event(ToolEvent::Printed { lines, progress }) => {
+                session.take_output(lines, progress);
+            }
+            Told::Ended(end) => {
                 drop(state);
-                // Problems shows each error in full. It replaces the view that
-                // the task brought up, not one the user turned to since.
-                let shows_task = [VIEW_OUTPUT, VIEW_TESTS]
+                self.end_task(generation, end, cx);
+            }
+        }
+    }
+
+    /// Ends a task with its tool, unless that was one of several batches of tests.
+    fn end_task(&self, generation: u64, end: Result<ToolEnd, String>, cx: &mut CommandContext<'_>) {
+        let mut state = self.state.borrow_mut();
+        let Some((session, is_active)) = state.session_of_task(generation) else {
+            return;
+        };
+        let Some(mut running) = session.task.take() else {
+            return;
+        };
+        let has_started = running.beginning.is_none();
+        let (mut outcome, mut duration, mut found, mut problem) = match end {
+            Ok(end) => (end.outcome, end.duration, end.found, None),
+            Err(reason) if !has_started => {
+                session.forget_task(running, &reason);
+                drop(state);
+                return launch_save::report_blocked(CommandError::Failed(reason), cx);
+            }
+            Err(reason) => (
+                TaskOutcome::Exited(1),
+                running.since.elapsed(),
+                Found::default(),
+                Some(reason),
+            ),
+        };
+        if let Some(mut batches) = running.batches.take() {
+            let is_first = found.tests.is_some();
+            let next = match problem.take() {
+                None => batches.advance(outcome, duration, found.tests.take()),
+                Some(reason) => Err(reason),
+            };
+            match next {
+                Ok(Some(tool)) => {
+                    session.show_batch(
+                        &running,
+                        &tool.spec,
+                        batches.provider(),
+                        is_first,
+                        cx.shell,
+                    );
+                    if is_active {
+                        let title = running.action.title;
+                        (cx.shell).set_status(format!("{title} {}: running…", running.target));
+                    }
+                    running.tool = start_tool(generation, tool, cx);
+                    running.batches = Some(batches);
+                    session.task = Some(running);
+                    return;
+                }
+                Ok(None) => (outcome, duration) = batches.result(),
+                Err(reason) => {
+                    (_, duration) = batches.result();
+                    outcome = TaskOutcome::Exited(1);
+                    problem = Some(reason);
+                }
+            }
+        }
+        if running.stopped && running.action.id == ActionId::COVERAGE.as_str() {
+            outcome = TaskOutcome::Cancelled;
+        }
+        if let Some(measuring) = session.measuring.take()
+            && outcome.succeeded()
+        {
+            let measured = (found.coverage.take())
+                .unwrap_or_else(|| Err("Coverage report was not delivered".into()));
+            match measured {
+                Ok(measured) => {
+                    let root = &session
+                        .current
+                        .as_ref()
+                        .expect("coverage has a project")
+                        .project
+                        .root;
+                    session.coverage = Some(measuring.complete(generation, measured, root));
+                    cx.shell
+                        .trace_mut()
+                        .record("coverage.published", &running.target);
+                    if is_active {
+                        cx.shell.show_view(ViewId::literal(coverage::VIEW));
+                    }
+                }
+                Err(reason) => {
+                    outcome = TaskOutcome::Exited(1);
+                    problem = Some(reason);
+                }
+            }
+        }
+        if let Some(reason) = &problem {
+            session.output.push(TextLine::new(reason, Tone::Error));
+        }
+        let mut incomplete_test = false;
+        if let Some(run) = session.tests_of_task() {
+            if let Some(reason) = &problem {
+                run.set_error(reason.clone());
+            }
+            run.finish(outcome.clone(), duration);
+            incomplete_test = outcome.succeeded() && run.missing_source_result();
+        }
+        if incomplete_test {
+            session.output.push(TextLine::new(
+                "Cargo exited successfully without reporting a result for the selected test.",
+                Tone::Warning,
+            ));
+        }
+        let verdict = running.verification.map(|token| {
+            let verdict = match running.stopped {
+                true => VerificationOutcome::Cancelled,
+                false => found.output.verdict(&outcome, session.has_source_errors()),
+            };
+            session.end_verification(token, &verdict, found.inputs);
+            verdict
+        });
+        let result = TaskResult {
+            action: running.action,
+            target: running.target,
+            outcome,
+            problem,
+            verification: verdict.or(incomplete_test.then_some(VerificationOutcome::Incomplete)),
+            duration,
+        };
+        let has_succeeded = result.outcome.succeeded() && !running.stopped;
+        let header = result.header(&session.problems);
+        let summary = header.text.clone();
+        if has_succeeded && let Some(index) = found.documentation {
+            session.output.push(TextLine::new(
+                "Open the index from Run > Open Generated Documentation.",
+                Tone::Info,
+            ));
+            session.documentation_index = Some(index);
+        }
+        if let Some(launch) = running.build
+            && result.outcome != TaskOutcome::Cancelled
+            && result.verification != Some(VerificationOutcome::Cancelled)
+        {
+            let succeeded = result.outcome.succeeded()
+                && result
+                    .verification
+                    .as_ref()
+                    .is_none_or(|verdict| matches!(verdict, VerificationOutcome::Passed));
+            session.build_failure = (!succeeded).then(|| {
+                let mut reason = summary.clone();
+                if let Some(error) = session
+                    .problems
                     .iter()
-                    .any(|view| cx.shell.is_view_shown(view));
-                if is_active && has_errors && shows_task {
-                    cx.shell.show_view(ViewId::literal(VIEW_PROBLEMS));
+                    .find(|p| p.severity == Severity::Error)
+                {
+                    reason.push_str(" · ");
+                    reason.extend(error.message.chars().take(512));
                 }
-                if let Some(id) = reload {
-                    self.reload_project(Some(id), cx).ok();
+                (launch, reason)
+            });
+        }
+        cx.shell.trace_mut().record("task.finished", &summary);
+        match header.tone {
+            _ if !is_active => {}
+            Tone::Error => (cx.shell).set_failure(summary, ViewId::literal(VIEW_OUTPUT)),
+            _ => cx.shell.set_status(summary),
+        }
+        let has_errors = !result.outcome.succeeded()
+            && !running.stopped
+            && (session.problems.iter()).any(|problem| problem.severity == Severity::Error);
+        let debug = running.debug.filter(|_| has_succeeded);
+        let program = running.program.filter(|_| has_succeeded);
+        let reload = running.manifest_edit.map(|lease| {
+            drop(lease);
+            session.manifest_revision += 1;
+            session.id
+        });
+        session.last = Some(header);
+        drop(state);
+        // Problems shows each error in full. It replaces the view that
+        // the task brought up, not one the user turned to since.
+        let shows_task = [VIEW_OUTPUT, VIEW_TESTS]
+            .iter()
+            .any(|view| cx.shell.is_view_shown(view));
+        if is_active && has_errors && shows_task {
+            cx.shell.show_view(ViewId::literal(VIEW_PROBLEMS));
+        }
+        if let Some(id) = reload {
+            self.reload_project(Some(id)).ok();
+        }
+        if let Some(mut program) = program {
+            program.takes_keyboard = program.caret == terminal::caret(cx.shell);
+            let start = self.terminal.borrow().clone();
+            if let Some(start) = start {
+                start(program, cx.shell);
+            }
+        }
+        if let Some((mut program, ready)) = debug {
+            let mut built = found.programs.into_iter();
+            match (built.next(), built.next()) {
+                (Some(executable), None) => {
+                    program.executable = executable;
+                    ready(program, cx);
                 }
-                if let Some(mut program) = program {
-                    program.takes_keyboard = program.caret == terminal::caret(cx.shell);
-                    let start = self.terminal.borrow().clone();
-                    if let Some(start) = start {
-                        start(program, cx.shell);
-                    }
-                }
-                if let Some((mut program, ready)) = debug {
-                    match artifact {
-                        Ok(Some(executable)) => {
-                            program.executable = executable;
-                            ready(program, cx);
-                        }
-                        other => {
-                            let reason = other.err().unwrap_or_else(|| {
-                                "Cargo reported no executable for the selected target".into()
-                            });
-                            cx.shell.trace_mut().record("debug.failed", &reason);
-                            cx.shell.report_failure(reason);
-                        }
-                    }
+                (first, _) => {
+                    let count = first.map_or("no executable", |_| "multiple executables");
+                    let reason = format!("Cargo reported {count} for the selected target");
+                    cx.shell.trace_mut().record("debug.failed", &reason);
+                    cx.shell.report_failure(reason);
                 }
             }
         }
@@ -1600,15 +1398,10 @@ impl ProjectWorkspace {
                 .set_status("Launch cancelled. Writes already requested will finish.");
             return Ok(());
         }
-        let mut state = self.state.borrow_mut();
-        if let Some(discovery) = &state.pending {
-            if !discovery.cancel() {
-                cx.shell.set_status("Finishing opening the folder");
-                return Ok(());
-            }
-            cx.shell.set_status("Stopping project discovery…");
+        if self.stop_discovery(cx) {
             return Ok(());
         }
+        let mut state = self.state.borrow_mut();
         let State { active, others, .. } = &mut *state;
         let running = active
             .task
@@ -1623,7 +1416,7 @@ impl ProjectWorkspace {
             batches.stopped = true;
         }
         running.stopped = true;
-        running.handle.cancel();
+        running.tool.send(Stop);
         cx.shell
             .trace_mut()
             .record("task.cancel", running.action.title);
@@ -1649,14 +1442,271 @@ impl ProjectWorkspace {
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
         let index = self.documentation_index().map_err(CommandError::failed)?;
-        if !index.is_file() {
-            return Err(CommandError::failed(
-                "the generated index is missing; build documentation again",
+        let show = ShowDocumentation(index.clone());
+        let shown = cx.services.host().ask(show, |found, cx| match found {
+            Ok(()) => (cx.shell).ask_desktop(retrowork_platform::DesktopRequest::Open(index)),
+            Err(reason) => cx.shell.report_failure(reason),
+        });
+        shown.detach();
+        Ok(())
+    }
+}
+
+/// Starts the tool of the task with this generation.
+fn start_tool(generation: u64, tool: RunTool, cx: &CommandContext<'_>) -> Running<Stop> {
+    cx.services.host().start(tool, move |told, cx| {
+        if let Some(workspace) = cx.services.get::<ProjectWorkspace>() {
+            workspace.apply(generation, told, cx);
+        }
+    })
+}
+
+/// The first tool that `launch` starts, which `spec` describes, and the batches of tests
+/// that follow it.
+fn tools(
+    action: &ActionId,
+    launch: &Launch,
+    requested: &RequestedAction,
+    spec: task::ProcessSpec,
+) -> Result<(RunTool, Option<BatchRun>), CommandError> {
+    let RequestedAction {
+        project,
+        provider,
+        build,
+        directory,
+        ..
+    } = requested;
+    let wanted = Wanted {
+        tests_in: None,
+        program: (action.is_debug()).then(|| (action.clone(), launch.scope.clone())),
+        documentation: (provider.produces_documentation(action)).then(|| launch.scope.clone()),
+        coverage: *action == ActionId::COVERAGE,
+        build: build.clone(),
+        verdict: verification::cargo_action(&project.provider, action.as_str()).is_some(),
+    };
+    let has_records = wanted.verdict
+        || wanted.program.is_some()
+        || wanted.documentation.is_some()
+        || *action == ActionId::TEST && provider.reports_test_executables();
+    let tool = RunTool {
+        spec,
+        stdout_limit: match has_records {
+            true => task::MAX_STDOUT_RECORD_BYTES,
+            false => task::MAX_LINE_BYTES,
+        },
+        project: Arc::clone(project),
+        needs: directory.as_ref().map(|directory| {
+            let reason = format!(
+                "run configuration `{}`: working directory {} does not exist",
+                launch.run.as_ref().map_or("", |run| run.name.as_str()),
+                directory.display()
+            );
+            (directory.clone(), reason)
+        }),
+        wanted,
+    };
+    if let Some(SourceRunnable::TestModule(path)) = &launch.source {
+        let spec = provider.plan_test_module(&tool.spec);
+        let mut listing = tool.clone();
+        listing.spec = spec.map_err(CommandError::failed)?;
+        listing.stdout_limit = task::MAX_LINE_BYTES;
+        listing.wanted.tests_in = Some(path.clone());
+        return Ok((listing, Some(BatchRun::new(Arc::clone(provider), tool))));
+    }
+    match &launch.selected_tests {
+        Some(selection) if selection.batched => {
+            let mut batches = BatchRun::new(Arc::clone(provider), tool);
+            (batches.queue(&selection.names)).map_err(CommandError::failed)?;
+            let first = batches
+                .next()
+                .ok_or_else(|| CommandError::failed("the selection lists no exact test batches"))?;
+            Ok((first, Some(batches)))
+        }
+        _ => Ok((tool, None)),
+    }
+}
+
+/// What a coverage run measures, for the summary of its report.
+fn measured_scope(launch: &Launch, project: &Project, target: &str) -> String {
+    let scope = match &launch.scope {
+        Scope::Project => format!("Workspace {}", project.name),
+        Scope::Unit(_) => format!("Package {target}"),
+        Scope::Units(_) => target.to_owned(),
+        Scope::Target { unit, .. } => format!("{unit} · {target}"),
+    };
+    match &launch.run {
+        Some(run) => format!("Run configuration {} · {scope}", run.name),
+        None => scope,
+    }
+}
+
+/// How a debugger runs the program of a launch, whose file the tool has yet to build.
+fn debug_program(
+    action: &ActionId,
+    launch: &Launch,
+    requested: &RequestedAction,
+    environment: BTreeMap<String, String>,
+) -> DebugProgram {
+    let project = &requested.project;
+    let directory = requested.directory.as_deref().unwrap_or_else(|| {
+        let unit = match &launch.scope {
+            Scope::Target { unit, .. } if *action == ActionId::DEBUG_TEST => project.unit(unit),
+            _ => None,
+        };
+        unit.and_then(|unit| unit.manifest.parent())
+            .unwrap_or(&project.root)
+    });
+    DebugProgram {
+        root: project.root.clone(),
+        executable: PathBuf::new(),
+        arguments: launch.arguments.clone(),
+        directory: directory.to_owned(),
+        environment,
+    }
+}
+
+/// What a session shows of a task from when its tool runs.
+pub(super) struct Beginning {
+    /// The first lines of the output.
+    lines: Vec<TextLine>,
+    /// The results of a test run, which has none yet.
+    tests: Option<testing::TestRun>,
+    /// What the trace gets: a kind and its detail.
+    event: (&'static str, String),
+    status: String,
+    repeats: Option<LastLaunch>,
+}
+
+impl State {
+    /// The session whose task has this generation, and whether it is the active one.
+    fn session_of_task(&mut self, generation: u64) -> Option<(&mut Session, bool)> {
+        let is_active = self.active.generation == generation;
+        let mut sessions = std::iter::once(&mut self.active).chain(self.others.values_mut());
+        let session = sessions.find(|session| session.generation == generation)?;
+        Some((session, is_active))
+    }
+}
+
+impl Session {
+    /// Shows a task whose tool runs now in the place of the one before. Returns what
+    /// can be started again from now on.
+    fn show_task(&mut self, is_active: bool, shell: &mut Shell) -> Option<LastLaunch> {
+        let beginning = self.task.as_mut()?.beginning.take()?;
+        let (event, detail) = beginning.event;
+        shell.trace_mut().record(event, detail);
+        if is_active {
+            shell.set_status(beginning.status);
+            shell.show_view(ViewId::literal(match &beginning.tests {
+                Some(_) => VIEW_TESTS,
+                None => VIEW_OUTPUT,
+            }));
+        }
+        self.output.clear();
+        self.output.extend(beginning.lines);
+        self.documentation_index = None;
+        self.problems.clear();
+        self.chosen_problem.start_again();
+        if let Some(mut run) = beginning.tests {
+            run.follow(self.tests.take());
+            self.tests = Some(run);
+        }
+        beginning.repeats
+    }
+
+    /// Shows the command of the next batch of tests.
+    fn show_batch(
+        &mut self,
+        running: &RunningTask,
+        spec: &task::ProcessSpec,
+        provider: &dyn ProjectProvider,
+        is_first: bool,
+        shell: &mut Shell,
+    ) {
+        let command = format!("> {}", provider.typed(spec).command_line());
+        self.output.push(TextLine::new(command, Tone::Muted));
+        let event = match is_first {
+            true => "task.started",
+            false => "task.test-batch",
+        };
+        let command = format!("{} {}", running.action.title, spec.command_line());
+        shell.trace_mut().record(event, command);
+    }
+
+    /// The results that belong to the current task, which are not those of a run
+    /// before it.
+    fn tests_of_task(&mut self) -> Option<&mut testing::TestRun> {
+        let generation = self.generation;
+        (self.tests.as_mut()).filter(|run| run.generation == generation)
+    }
+
+    /// Takes in what the tool of the task printed.
+    fn take_output(&mut self, lines: Vec<Vec<Interpretation>>, progress: Option<String>) {
+        let verification = self.task.as_ref().and_then(|task| task.verification);
+        if let Some((token, progress)) = verification.zip(progress) {
+            self.verification.progress(token, progress);
+        }
+        for line in lines {
+            if let Some(run) = self.tests_of_task() {
+                run.read(&line);
+            }
+            for item in line {
+                match item {
+                    Interpretation::Line(line) => self.output.push(line),
+                    Interpretation::Diagnostic(diagnostic) => {
+                        if let Some(token) = verification {
+                            self.verification.source_error(token, &diagnostic);
+                        }
+                        self.problems.push(diagnostic);
+                    }
+                    Interpretation::Test(_) => {}
+                }
+            }
+        }
+    }
+
+    /// Whether the tool found something wrong in a file.
+    fn has_source_errors(&self) -> bool {
+        (self.problems.iter())
+            .any(|problem| problem.severity == Severity::Error && problem.location.is_some())
+    }
+
+    /// Publishes what the task tells about the sources.
+    fn end_verification(
+        &mut self,
+        token: VerificationRun,
+        verdict: &VerificationOutcome,
+        inputs: CompilerInputs,
+    ) {
+        if *verdict == VerificationOutcome::Incomplete {
+            self.output.push(TextLine::new(
+                "Cargo did not report a complete result for this invocation.",
+                Tone::Warning,
             ));
         }
-        cx.shell
-            .ask_desktop(retrowork_platform::DesktopRequest::Open(index));
-        Ok(())
+        let explanation = match verdict {
+            VerificationOutcome::SourceErrors => {
+                Some(verification::Explanation::problems("Cargo", &self.problems))
+            }
+            VerificationOutcome::Passed
+            | VerificationOutcome::Incomplete
+            | VerificationOutcome::Cancelled => {
+                Some(verification::Explanation::Output(self.output.clone()))
+            }
+            _ => None,
+        };
+        (self.verification).finish(token, verdict.clone(), explanation, inputs);
+    }
+
+    /// Lets go of a task whose tool did not start.
+    fn forget_task(&mut self, running: RunningTask, reason: &str) {
+        self.measuring = None;
+        if let Some(launch) = running.build {
+            self.build_failure = Some((launch, reason.to_owned()));
+        }
+        if let Some(token) = running.verification {
+            let verdict = VerificationOutcome::LaunchFailed(reason.to_owned());
+            (self.verification).finish(token, verdict, None, CompilerInputs::default());
+        }
     }
 }
 
@@ -1736,7 +1786,8 @@ pub(super) struct PreparedAction {
     /// What runs in a terminal when the process of `spec` has succeeded.
     program: Option<TerminalProgram>,
     manifest_edit: Option<Arc<()>>,
-    coverage: Option<CoverageRead>,
+    /// What can be started again, if that is not the action itself.
+    repeats: Option<LastLaunch>,
 }
 
 impl PreparedAction {
@@ -1748,7 +1799,7 @@ impl PreparedAction {
             debug_environment: None,
             program: None,
             manifest_edit: Some(lease),
-            coverage: None,
+            repeats: None,
         }
     }
 }
@@ -1890,6 +1941,9 @@ pub(super) fn summary(result: &TaskResult, problems: &[Diagnostic]) -> String {
             "failed (source errors)".to_owned()
         }
         (_, TaskOutcome::Exited(0)) => "succeeded".to_owned(),
+        _ if result.problem.is_some() => {
+            format!("failed ({})", result.problem.as_deref().unwrap_or_default())
+        }
         (_, TaskOutcome::Exited(code)) => format!("failed (exit code {code})"),
         (_, TaskOutcome::Signalled(signal)) => format!("failed (signal {signal})"),
     };

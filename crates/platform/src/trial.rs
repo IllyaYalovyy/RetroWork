@@ -17,17 +17,19 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    env,
     ffi::{OsStr, OsString},
-    fs, io,
-    os::unix::{
-        ffi::OsStrExt as _,
-        fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _},
-    },
+    io,
+    os::unix::ffi::OsStrExt as _,
     path::{Component, Path, PathBuf},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
-use retrowork_host::task::ProcessSpec;
+use retrowork_host::{
+    files::{Files, Kind, TemporaryFolder},
+    place::Place,
+    task::ProcessSpec,
+};
 
 /// Covers `$1` with `$2`, for which the overlay needs `$3`, puts the folder `$4`
 /// for temporary files at `$5`, and covers the sockets in the table `$9`. One of
@@ -93,26 +95,38 @@ const PREFIX: &str = "retrowork-trial-";
 const LONGEST: Duration = Duration::from_secs(24 * 60 * 60);
 /// The largest file that [`Trial::keep`] copies, in bytes.
 const MAX_KEPT: u64 = 4 << 20;
+/// What the owner of a file needs to change it.
+const OWN: u32 = 0o600;
+
+/// The folder in which what the tools of trials write takes up space. It is
+/// created if it is missing, and its file system has to be one that can carry an
+/// overlay.
+///
+/// A module [shares](retrowork_host::work::Works::share) it with the works of a
+/// place. Without one it is the usual folder for temporary files.
+pub struct TrialSpace(pub PathBuf);
 
 /// A folder in which some files have other contents for the tools of a trial.
 /// What they wrote is deleted with it.
 pub struct Trial {
+    place: Place,
     root: PathBuf,
     /// Has `changed`, which covers the root, `work` for the overlay,
     /// `temporary` for the tools, and the table `sockets`.
-    folder: tempfile::TempDir,
+    folder: TemporaryFolder,
 }
 
 impl Trial {
-    /// Prepares trials in the folder `root`. What the tools write there takes
-    /// up space in the folder `space`, which is created if it is missing. Its
-    /// file system has to be one that can carry an overlay.
-    pub fn new(root: &Path, space: &Path) -> io::Result<Self> {
-        let root = root.canonicalize()?;
-        fs::create_dir_all(space)?;
-        let space = &space.canonicalize()?;
-        sweep(space);
-        let folder = tempfile::Builder::new().prefix(PREFIX).tempdir_in(space)?;
+    /// Prepares trials in the folder `root` of `place`.
+    pub fn new(place: &Place, root: &Path) -> io::Result<Self> {
+        let files = place.files();
+        let root = files.canonicalize(root)?;
+        let space = place.shared::<TrialSpace>().next();
+        let space = space.map_or_else(env::temp_dir, |space| space.0.clone());
+        files.create_dir_all(&space)?;
+        let space = files.canonicalize(&space)?;
+        sweep(files, &space);
+        let folder = TemporaryFolder::new(files, &space, PREFIX)?;
         // The options of a mount give these characters a meaning.
         let is_plain =
             |path: &Path| (path.to_str()).is_some_and(|path| !path.contains([',', ':', '\\', '"']));
@@ -123,9 +137,18 @@ impl Trial {
             )));
         }
         for part in ["changed", "work", "temporary"] {
-            fs::create_dir(folder.path().join(part))?;
+            files.create_dir(&folder.path().join(part))?;
         }
-        Ok(Self { root, folder })
+        Ok(Self {
+            place: place.clone(),
+            root,
+            folder,
+        })
+    }
+
+    /// Where the tools run.
+    pub fn place(&self) -> &Place {
+        &self.place
     }
 
     /// Gives the file at `path`, which begins at the root if it is not absolute,
@@ -138,34 +161,37 @@ impl Trial {
             let path = path.display();
             return Err(io::Error::other(format!("{path} was replaced meanwhile")));
         }
+        let files = self.place.files();
         let changed = self.changed().join(&path);
         let file = self.root.join(&path);
-        let now = fs::read(&changed).or_else(|_| fs::read(&file));
+        let now = files.read(&changed).or_else(|_| files.read(&file));
         if now.is_ok_and(|now| now == text.as_bytes()) {
             return Ok(());
         }
-        if let Some(folder) = changed.parent() {
-            fs::create_dir_all(folder)?;
+        // It can be a program.
+        let mode = files.metadata(&changed).or_else(|_| files.metadata(&file));
+        self.write(&changed, text.as_bytes(), mode.ok().map(|found| found.mode))
+    }
+
+    /// Writes a file of the trial with the permission bits `mode` of the one that
+    /// it covers.
+    fn write(&self, path: &Path, bytes: &[u8], mode: Option<u32>) -> io::Result<()> {
+        let files = self.place.files();
+        if let Some(folder) = path.parent() {
+            files.create_dir_all(folder)?;
         }
-        if file.exists() && !changed.exists() {
-            // It can be a program.
-            fs::copy(file, &changed)?;
-        }
-        fs::write(changed, text)
+        files.write(path, bytes)?;
+        mode.map_or(Ok(()), |mode| files.set_mode(path, mode | OWN))
     }
 
     /// Whether the tools put something else in the place of the file at `path`,
     /// or of a folder around it. A link would lead out of the trial.
     fn is_replaced(&self, path: &Path) -> bool {
         path.ancestors().enumerate().any(|(above, part)| {
-            let part = self.changed().join(part).symlink_metadata();
-            part.is_ok_and(|part| {
-                if above == 0 {
-                    !part.is_file()
-                } else {
-                    !part.is_dir()
-                }
-            })
+            let part = self.changed().join(part);
+            let part = self.place.files().symlink_metadata(&part);
+            let expected = if above == 0 { Kind::File } else { Kind::Folder };
+            part.is_ok_and(|part| part.kind != expected)
         })
     }
 
@@ -175,7 +201,7 @@ impl Trial {
         let file = self.root.join(path);
         let real = file.ancestors().find_map(|there| {
             let rest = file.strip_prefix(there).ok()?;
-            Some(there.canonicalize().ok()?.join(rest))
+            Some(self.place.files().canonicalize(there).ok()?.join(rest))
         });
         let below = real
             .as_deref()
@@ -197,17 +223,16 @@ impl Trial {
     /// user has built meanwhile. Links, and files that are too large for a
     /// source, are left out.
     pub fn keep(&self, paths: impl IntoIterator<Item = PathBuf>) -> io::Result<()> {
+        let files = self.place.files();
         for path in paths {
             let file = self.root.join(&path);
-            let is_kept = |data: fs::Metadata| data.is_file() && data.len() <= MAX_KEPT;
-            if !file.symlink_metadata().is_ok_and(is_kept) {
-                continue;
+            if let Ok(found) = files.symlink_metadata(&file)
+                && found.kind == Kind::File
+                && found.size <= MAX_KEPT
+            {
+                let kept = self.changed().join(path);
+                self.write(&kept, &files.read(&file)?, Some(found.mode))?;
             }
-            let kept = self.changed().join(path);
-            if let Some(folder) = kept.parent() {
-                fs::create_dir_all(folder)?;
-            }
-            fs::copy(file, kept)?;
         }
         Ok(())
     }
@@ -219,14 +244,16 @@ impl Trial {
 
     /// The same tool, run in this trial. It must not outlive it.
     pub fn run(&self, spec: ProcessSpec) -> io::Result<ProcessSpec> {
+        let files = self.place.files();
         let own = self.folder.path();
-        let owner = fs::metadata(own)?;
+        let owner = files.metadata(own)?;
         let sockets = own.join("sockets");
-        fs::write(&sockets, self.table(&fs::read("/proc/net/unix")?))?;
+        let known = files.read(Path::new("/proc/net/unix"))?;
+        files.write(&sockets, &self.table(&known))?;
         // Some programs know no other place, and the name of a socket has to be
         // short. The place has to stay as it is if the project is there.
         let hides = |place: &PathBuf| self.root.starts_with(place) || own.starts_with(place);
-        let usual = Path::new(TEMPORARY).canonicalize().ok();
+        let usual = files.canonicalize(Path::new(TEMPORARY)).ok();
         let place = (usual.filter(|place| !hides(place))).unwrap_or_else(|| own.join("temporary"));
         let mut args = NAMESPACES.map(String::from).to_vec();
         args.extend(["--", "sh", "-c", START, "trial"].map(String::from));
@@ -236,8 +263,8 @@ impl Trial {
             own.join("work").display().to_string(),
             own.join("temporary").display().to_string(),
             place.display().to_string(),
-            owner.uid().to_string(),
-            owner.gid().to_string(),
+            owner.owner.to_string(),
+            owner.group.to_string(),
             spec.cwd.display().to_string(),
             sockets.display().to_string(),
             spec.program,
@@ -256,6 +283,7 @@ impl Trial {
     /// lists them, with something that nobody listens to. Each of them has a
     /// comment with its path as it is. The overlay covers those in the root.
     fn table(&self, known: &[u8]) -> Vec<u8> {
+        let files = self.place.files();
         let mut folders: BTreeMap<PathBuf, BTreeSet<OsString>> = BTreeMap::new();
         for line in known.split(|byte| *byte == b'\n') {
             // Names of sockets that are no files begin with `@`.
@@ -263,7 +291,7 @@ impl Trial {
             let path = start.map(|start| Path::new(OsStr::from_bytes(&line[start..])));
             if let Some(path) = path.filter(|path| path.is_absolute())
                 && let (Some(folder), Some(name)) = (path.parent(), path.file_name())
-                && let Ok(folder) = folder.canonicalize()
+                && let Ok(folder) = files.canonicalize(folder)
                 && !folder.starts_with(&self.root)
                 && !folder.starts_with(self.folder.path())
             {
@@ -273,10 +301,10 @@ impl Trial {
         let mut table = Vec::new();
         for (folder, mut names) in folders {
             // A program can give a socket another name once it is ready.
-            let others = fs::read_dir(&folder).into_iter().flatten().flatten();
-            names.extend(others.map(|entry| entry.file_name()));
+            let others = files.read_dir(&folder).into_iter().flatten().flatten();
+            names.extend(others.map(|entry| entry.name));
             let sockets = names.iter().map(|name| folder.join(name)).filter(|path| {
-                (path.symlink_metadata()).is_ok_and(|data| data.file_type().is_socket())
+                (files.symlink_metadata(path)).is_ok_and(|found| found.kind == Kind::Socket)
             });
             for socket in sockets {
                 let socket = socket.as_os_str().as_bytes();
@@ -297,38 +325,53 @@ impl Trial {
 
 impl Drop for Trial {
     fn drop(&mut self) {
-        unlock(self.folder.path());
+        unlock(self.place.files(), self.folder.path());
     }
 }
 
 /// Lets the folder of a trial be deleted. The overlay leaves one in it that its
 /// owner may not open.
-fn unlock(trial: &Path) {
-    let _ = fs::set_permissions(trial.join("work/work"), fs::Permissions::from_mode(0o700));
+fn unlock(files: &Files, trial: &Path) {
+    let _ = files.set_mode(&trial.join("work/work"), 0o700);
 }
 
 /// Deletes from `space` what is left of trials whose program was killed.
-fn sweep(space: &Path) {
-    let is_left = |entry: &fs::DirEntry| {
-        let changed = entry.metadata().and_then(|data| data.modified()).ok();
-        let age = changed.and_then(|changed| changed.elapsed().ok());
-        (entry.file_name().to_string_lossy()).starts_with(PREFIX)
-            && age.is_some_and(|age| age > LONGEST)
-    };
-    let entries = fs::read_dir(space).into_iter().flatten().flatten();
-    for trial in entries.filter(is_left).map(|entry| entry.path()) {
-        unlock(&trial);
-        let _ = fs::remove_dir_all(trial);
+fn sweep(files: &Files, space: &Path) {
+    let entries = files.read_dir(space).into_iter().flatten().flatten();
+    for entry in entries.filter(|entry| entry.name.as_bytes().starts_with(PREFIX.as_bytes())) {
+        let trial = space.join(entry.name);
+        let found = files.symlink_metadata(&trial).ok();
+        let age = found.and_then(|found| SystemTime::from(found.modified).elapsed().ok());
+        if age.is_some_and(|age| age > LONGEST) {
+            unlock(files, &trial);
+            let _ = files.remove_dir_all(&trial);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::here;
-    use std::{os::unix::net::UnixListener, time::SystemTime};
+    use std::{
+        fs,
+        os::unix::{
+            fs::{MetadataExt as _, PermissionsExt as _},
+            net::UnixListener,
+        },
+    };
+
+    use retrowork_host::{
+        task::{Captured, capture},
+        work::Works,
+    };
 
     use super::*;
-    use retrowork_host::task::{Captured, capture};
+
+    /// Prepares trials in the folder `root` that take up space in `space`.
+    fn trial_in(root: &Path, space: &Path) -> Trial {
+        let mut works = Works::default();
+        works.share(TrialSpace(space.to_owned()));
+        Trial::new(&Place::this_computer(works), root).unwrap()
+    }
 
     #[test]
     fn only_the_tools_of_a_trial_see_its_changes() {
@@ -345,19 +388,19 @@ mod tests {
             let changed = SystemTime::now() - days * LONGEST;
             fs::File::open(left).unwrap().set_modified(changed).unwrap();
         }
-        let trial = Trial::new(&root, folder.path()).unwrap();
+        let trial = trial_in(&root, folder.path());
         assert_eq!(
             left.map(|name| folder.path().join(name).exists()),
             [false, true, true]
         );
         for name in &left[1..] {
-            unlock(&folder.path().join(name));
+            unlock(trial.place.files(), &folder.path().join(name));
         }
         let output = |script: &str| {
             let spec = ProcessSpec::new("sh", root.join("src")).args(["-c", script, "sh", "$x"]);
             let spec = trial.run(spec).unwrap();
             let Captured { stdout, stderr, .. } =
-                capture(&here(), &spec, 4096, Duration::from_secs(20)).unwrap();
+                capture(trial.place(), &spec, 4096, Duration::from_secs(20)).unwrap();
             assert_eq!(stderr, "", "{script}");
             stdout.trim_end().to_owned()
         };
@@ -389,7 +432,7 @@ mod tests {
     fn output(trial: &Trial, root: &Path, script: &str) -> String {
         let spec = ProcessSpec::new("sh", root).args(["-c", script]);
         let spec = trial.run(spec).unwrap();
-        let captured = capture(&here(), &spec, 4096, Duration::from_secs(20)).unwrap();
+        let captured = capture(trial.place(), &spec, 4096, Duration::from_secs(20)).unwrap();
         assert_eq!(captured.stderr, "", "{script}");
         captured.stdout.trim_end().to_owned()
     }
@@ -405,7 +448,7 @@ mod tests {
         let built = fs::File::create(root.join("built")).unwrap();
         let earlier = SystemTime::now() - Duration::from_secs(1);
         built.set_modified(earlier).unwrap();
-        let trial = Trial::new(&root, &folder.path().join("new/space")).unwrap();
+        let trial = trial_in(&root, &folder.path().join("new/space"));
         let paths = ["src/a", "src/link", "gone"].map(PathBuf::from);
         trial.keep(paths).unwrap();
         let time = "[ src/a -nt built ] && stat -c %y src/a";
@@ -427,7 +470,7 @@ mod tests {
         let (first, socket) = (folder.path().join("first"), folder.path().join("a socket"));
         let _listener = UnixListener::bind(&first).unwrap();
         fs::rename(first, &socket).unwrap();
-        let trial = Trial::new(&root, folder.path()).unwrap();
+        let trial = trial_in(&root, folder.path());
         let own = std::process::id();
         let left = format!("left-by-{own}");
         let script = format!(
@@ -449,7 +492,7 @@ mod tests {
         let folder = tempfile::tempdir_in(program.parent().unwrap()).unwrap();
         let root = folder.path().join("project");
         fs::create_dir(&root).unwrap();
-        let trial = Trial::new(&root, folder.path()).unwrap();
+        let trial = trial_in(&root, folder.path());
         let name = format!("retrowork-{}", std::process::id());
         let script = format!("echo text > {TEMPORARY}/{name}; cat $TMPDIR/{name}");
         assert_eq!(output(&trial, &root, &script), "text");
@@ -464,14 +507,16 @@ mod tests {
         let other = root.with_file_name("other");
         fs::write(&other, "own\n").unwrap();
         fs::write(root.join("src/a"), "as it is\n").unwrap();
-        fs::set_permissions(root.join("src/a"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(root.join("src/a"), fs::Permissions::from_mode(0o555)).unwrap();
         std::os::unix::fs::symlink("src", root.join("link")).unwrap();
-        let trial = Trial::new(&root, folder.path()).unwrap();
+        let trial = trial_in(&root, folder.path());
         for outside in [&other, Path::new("../other"), Path::new("new/../../other")] {
             let problem = trial.set(outside, "changed\n").unwrap_err().to_string();
             assert!(problem.contains("is outside of"), "{problem}");
         }
-        trial.set(&root.join("link/a"), "echo changed\n").unwrap();
+        for text in ["echo first\n", "echo changed\n"] {
+            trial.set(&root.join("link/a"), text).unwrap();
+        }
         assert_eq!(output(&trial, &root, "src/a; ls link"), "changed\na");
         // Tests can leave a link that leads elsewhere.
         output(

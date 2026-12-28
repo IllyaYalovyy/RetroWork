@@ -1,12 +1,16 @@
 //! Ninja project support through the shared project and task contracts.
 
-use retrowork_host::task::{Captured, OutputLine, ProcessSpec, TaskOutcome};
+use retrowork_host::{
+    files::Files,
+    task::{Captured, OutputLine, ProcessSpec, TaskOutcome},
+    work::Works,
+};
 use retrowork_platform::{
     ActivationContext, ActivationError, Dependency, Module, ModuleManifest, TextLine, Tone,
 };
 use retrowork_projects::{
     ActionDefinition, ActionId, Interpretation, Project, ProjectProvider, ProjectRegistry, Request,
-    Scope, Target, TargetKind, Unit,
+    Scope, Target, TargetKind, Unit, share_provider,
 };
 use std::{path::Path, sync::Arc};
 
@@ -39,13 +43,18 @@ impl ProjectProvider for NinjaProvider {
             },
         ]
     }
-    fn detect(&self, directory: &Path) -> bool {
-        directory.join("build.ninja").is_file()
+    fn detect(&self, files: &Files, directory: &Path) -> bool {
+        files.is_file(&directory.join("build.ninja"))
     }
     fn discovery(&self, directory: &Path) -> ProcessSpec {
         ProcessSpec::new("ninja", directory).args(["-t", "targets", "all"])
     }
-    fn parse_discovery(&self, directory: &Path, output: &Captured) -> Result<Project, String> {
+    fn parse_discovery(
+        &self,
+        _: &Files,
+        directory: &Path,
+        output: &Captured,
+    ) -> Result<Project, String> {
         if output.outcome != TaskOutcome::Exited(0) {
             return Err(format!("Ninja discovery failed: {}", output.stderr.trim()));
         }
@@ -143,7 +152,7 @@ impl ProjectProvider for NinjaProvider {
         }
         Ok(ProcessSpec::new("ninja", &project.root).args(args))
     }
-    fn interpret(&self, _: &Project, line: &OutputLine) -> Vec<Interpretation> {
+    fn interpret(&self, _: &Files, _: &Project, line: &OutputLine) -> Vec<Interpretation> {
         vec![Interpretation::Line(TextLine::output(line, Tone::Normal))]
     }
 }
@@ -154,6 +163,9 @@ impl Module for NinjaModule {
     fn manifest(&self) -> ModuleManifest {
         ModuleManifest::bundled("retrowork.ninja", "Ninja", semver::Version::new(0, 1, 0))
             .depends_on(Dependency::literal(retrowork_projects::MODULE_ID, "^0.1"))
+    }
+    fn works(&self, works: &mut Works) {
+        share_provider(works, Arc::new(NinjaProvider));
     }
     fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
         cx.require_service::<ProjectRegistry>()?

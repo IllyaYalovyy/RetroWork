@@ -201,10 +201,12 @@ that it ends in `.json`. RetroWork shows the change at once.
 
 Support for a build tool is a bundled module that depends on
 `retrowork.projects` and registers a `ProjectProvider` with the
-`ProjectRegistry` service during activation. Cargo and Ninja are working
-examples. Providers describe discovery invocations, parse captured output,
+`ProjectRegistry` service during activation. In `Module::works` it shares the same
+provider with `share_provider`, for what runs beside the files. Cargo and Ninja are
+working examples. Providers describe discovery invocations, parse captured output,
 declare actions, check availability, plan invocations and interpret output.
-They must not start processes, retain session state or touch the UI; Projects
+They must not retain session state or touch the UI, and read files and run queries only
+with the `Files` or `Tools` that a function gets; Projects
 owns execution, cancellation and presentation. Providers are not yet
 installable packages.
 
@@ -230,8 +232,8 @@ to the provider. A provider that has build settings returns its defaults from
 `default_build_configurations`, describes its settings for the dialog with
 `build_settings` (text, words, flag, one of, any of), checks them with
 `check_build_configuration`, and may read facts to check against with
-`configuration_facts`, which runs on the discovery worker and may run short
-tool queries. Cargo reads its settings into `CargoSettings`. Providers
+`configuration_facts`, which gets `Tools` for the files and for short
+queries of a tool. Cargo reads its settings into `CargoSettings`. Providers
 without build settings, such as Ninja, keep the defaults: no
 configurations. Other modules read the build configuration in effect with
 `ProjectWorkspace::build_configuration_at` and are told about changes through
@@ -262,9 +264,13 @@ before the name is asked for whether this is possible, or why the code stays as 
 is. A row of a source tree can be renamed if `TargetSourceTree::names` has its file
 or folder.
 
-A language module registers a `Language` for its file extension. Its `test_place`
-finds the declaration of a test by its full name, from the main file of a target,
-so that Test Results can open a test whose place the harness does not name.
+A language module adds a `Language` for its file extension with `share_language` in
+`Module::works`. Its `test_place` finds the declaration of a test by its full name, from
+the main file of a target, so that Test Results can open a test whose place the harness
+does not name.
+
+A provider whose harness can list its tests gives the command for that from
+`plan_test_module`, and `listed_test` reads the names from its output.
 
 For Rerun Tests and Rerun Failed Tests, Projects picks the scope: the suite's
 own scope when every chosen test belongs to one suite that has one, else the
@@ -421,7 +427,19 @@ let counting = cx.services.host().ask(CountLines(path), |count, cx| {
 Keep the returned `Running` as long as the answer is wanted; dropping it ends the work.
 `detach` lets it run to its end. Ask one question for all that an answer needs: each one
 can take a trip over a network. The names of works are plain words and unique in the
-application. `WatchFiles` tells which files change. To change several files at once,
+application.
+
+A `Work` can tell something before it ends, and take requests. `Host::start` returns at
+once, too, and calls back for each event and for the answer. `retrowork_host::run` runs
+a tool in a work and tells its lines. A work that can take long looks at `link.is_over()`
+or hands `link.over()` on, because nobody waits for its answer after that. A callback
+runs with the services of the module that asked, so a module whose functions other
+modules call keeps its own host from `ActivationContext::host`.
+
+What the works of other modules need, such as a function for the files of a language, is
+shared with `Works::share` and found with `Place::shared`.
+
+`WatchFiles` tells which files change. To change several files at once,
 make a `WorkspaceEdit`. Tests give a platform files in memory with
 `PlatformBuilder::files` and wait for all answers with `Platform::settle`.
 

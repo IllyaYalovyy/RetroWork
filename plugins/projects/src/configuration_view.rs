@@ -145,9 +145,6 @@ pub(crate) struct ConfigurationsView {
     selected: RefCell<Option<String>>,
     /// The groups that the user closed.
     closed: RefCell<BTreeSet<String>>,
-    /// Why the last change was refused, if the file lost what it was for. The
-    /// field or button that the user used is gone then and cannot show it.
-    lost: RefCell<Option<String>>,
 }
 
 impl ConfigurationsView {
@@ -156,7 +153,6 @@ impl ConfigurationsView {
             workspace,
             selected: RefCell::default(),
             closed: RefCell::default(),
-            lost: RefCell::default(),
         }
     }
 
@@ -177,10 +173,10 @@ impl ConfigurationsView {
         })
     }
 
-    /// Selects what Run starts now.
-    pub(crate) fn select_active(&self) {
+    /// Selects what Run starts now, for a user who opens the dialog.
+    pub(crate) fn open(&self) {
         *self.selected.borrow_mut() = None;
-        *self.lost.borrow_mut() = None;
+        self.workspace.shared.look();
     }
 
     /// The row that the form is about: the one the user selected, or else what
@@ -256,9 +252,7 @@ impl ConfigurationsView {
             None => group_form(snapshot, &selected),
         };
         FormModel {
-            problem: (snapshot.problem.clone())
-                .or_else(|| self.lost.borrow().clone())
-                .or(form.problem),
+            problem: snapshot.problem.clone().or(form.problem),
             ..form
         }
     }
@@ -523,28 +517,6 @@ impl ConfigurationsView {
             }
             _ => Err(CommandError::failed("this value cannot be changed so")),
         }
-    }
-
-    /// Runs `change`, which the user made in the form. If it is refused and the
-    /// configuration of the form is gone since, the reason is kept.
-    fn attempt(
-        &self,
-        cx: &mut CommandContext<'_>,
-        change: impl FnOnce(&mut CommandContext<'_>) -> Result<(), CommandError>,
-    ) -> Result<(), CommandError> {
-        let edited = self.edited().ok();
-        let result = change(cx);
-        if result.is_ok() {
-            *self.lost.borrow_mut() = None;
-        } else if let Some((_, kind, name)) = edited
-            && self.snapshot().is_some_and(|now| !now.has(kind, &name))
-        {
-            *self.lost.borrow_mut() = Some(format!(
-                "{} changed on disk and no longer has {name}. Nothing was saved.",
-                config::CONFIG_PATH
-            ));
-        }
-        result
     }
 
     /// The configuration that the form shows.
@@ -972,12 +944,8 @@ impl ViewProvider for ConfigurationsView {
                 }
                 *self.selected.borrow_mut() = Some(row);
             }
-            ViewEvent::FieldChanged(field, input) => {
-                self.attempt(cx, |cx| self.change(&field, input, cx))?;
-            }
-            ViewEvent::InputAction { action, .. } => {
-                self.attempt(cx, |cx| self.act(&action, cx))?;
-            }
+            ViewEvent::FieldChanged(field, input) => self.change(&field, input, cx)?,
+            ViewEvent::InputAction { action, .. } => self.act(&action, cx)?,
             _ => {}
         }
         Ok(())

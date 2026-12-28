@@ -188,7 +188,7 @@ pub struct Diagnostic {
 
 /// What a tool reported about a problem besides its message. Shared, so
 /// that copying a list of problems does not copy their reports.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct DiagnosticDetails {
     /// The tool's name for this kind of problem, such as `E0308`.
     pub code: Option<String>,
@@ -206,7 +206,7 @@ pub struct DiagnosticDetails {
 }
 
 /// A change of a file that a tool suggests for a problem in it.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Fix {
     /// What it does, in the words of the tool.
     pub title: String,
@@ -215,7 +215,7 @@ pub struct Fix {
 }
 
 /// Text that a [`Fix`] replaces.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct FixPart {
     /// Where the old text starts.
     pub start: TextPoint,
@@ -228,7 +228,7 @@ pub struct FixPart {
 }
 
 /// One remark of a [`DiagnosticDetails`], possibly about another place.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RelatedInformation {
     /// The kind of remark, such as `note` or `help`; empty for a label of a place.
     pub kind: String,

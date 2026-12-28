@@ -171,11 +171,11 @@ can be mapped explicitly. It has no build actions.
 Providers can override `ProjectProvider::logical_roots`. Cargo uses these roots
 for path classification and presents metadata in Projects. Ninja uses its
 conventional roots in Projects. Open Cargo members through their workspace
-root. Edit the TOML and reopen the project to apply changes to logical roots.
+root. An edit of the TOML counts as soon as it is saved, also for the logical roots.
 
 Build and run configurations are `[[build]]` and `[[run]]` tables of the same
 file. Run > Edit Configurations… edits them and keeps comments; hand edits
-take effect before the next action, and a file with errors leaves the last
+take effect at once, and a file with errors leaves the last
 valid configurations in effect. A run configuration whose target is missing is
 no error; it is kept and cannot run until the target is back:
 

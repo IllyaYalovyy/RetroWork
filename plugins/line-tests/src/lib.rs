@@ -47,7 +47,7 @@ impl Module for LineTestsModule {
 
     fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
         let workspace = cx.require_service::<ProjectWorkspace>()?;
-        let finder = Rc::new(Finder::new(workspace, cx.inbox()));
+        let finder = Rc::new(Finder::new(workspace, cx.host()));
         cx.provide(Rc::clone(&finder))?;
         cx.manage(finder.clone());
         let view = ViewId::literal(VIEW_TESTS);

@@ -10,11 +10,15 @@
 
 use std::{
     collections::BTreeMap,
-    fs,
-    io::{Read, Write},
+    io::{ErrorKind, Write},
     path::{Component, Path, PathBuf},
 };
 
+use retrowork_host::{
+    files::{Files, TemporaryFile},
+    place::Place,
+    work::{Link, Lost, Question, Work},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::Digest as _;
@@ -33,7 +37,7 @@ const MAX_ARGUMENTS: usize = 128;
 const MAX_LOCAL_BYTES: u64 = 256 * 1024;
 
 /// A named way to build a project, such as Debug or Release.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BuildConfiguration {
     /// Name that identifies the configuration, unique among the project's build configurations.
     pub name: String,
@@ -440,69 +444,52 @@ impl Kind {
     }
 }
 
-/// Writes `set` into the shared file of `project` and returns its new text.
-/// `text` is the file that `before` was read from, or `None` for a project
-/// without one, which then gets one. Only the tables of configurations that
-/// differ from `before` change, and in them only the values that differ, so
-/// that comments and layout survive. A configuration renamed from `renamed.1`
-/// keeps the table it had. The file is replaced atomically; a file that cannot
-/// be parsed, or that no longer holds `text`, is not written.
-pub(crate) fn write_shared(
-    project: &Project,
-    text: Option<&str>,
-    before: &Set,
-    set: &Set,
-    renamed: Option<(Kind, &str, &str)>,
-) -> Result<String, String> {
-    let directory = &project.root;
-    let path = directory.join(CONFIG_PATH);
-    let Some(text) = text else {
-        let new = ProjectConfig::new(project.name.clone(), project.provider.clone(), Vec::new());
-        let text = update_shared(&path, &new.to_text()?, before, set, renamed)?;
-        ProjectConfig::publish(directory, &text)?;
-        return Ok(text);
-    };
-    let updated = update_shared(&path, text, before, set, renamed)?;
-    replace_file(&path, updated.as_bytes(), || {
-        if ProjectConfig::read_text(directory)? == text {
-            Ok(())
-        } else {
-            Err(format!("{} changed during the save", path.display()))
+/// A change of the configurations in a shared file. It can be made again when another
+/// program has changed the file meanwhile.
+///
+/// Only the tables of configurations that differ from `before` change, and in them only
+/// the values that differ, so that comments and layout survive.
+pub(crate) struct SharedChange {
+    /// The text that a project without a file starts with.
+    pub(crate) empty: String,
+    /// What the user has seen.
+    pub(crate) before: Set,
+    pub(crate) after: Set,
+    /// A configuration that keeps its table under a new name: the old and the new one.
+    pub(crate) renamed: Option<(Kind, String, String)>,
+}
+
+impl SharedChange {
+    /// Makes the change in the text of a file, if there is one. A text that cannot be
+    /// parsed is not changed.
+    pub(crate) fn apply(&self, text: Option<&str>) -> Result<String, String> {
+        let mut document: toml_edit::DocumentMut = text
+            .unwrap_or(&self.empty)
+            .parse()
+            .map_err(|error| format!("cannot update {CONFIG_PATH}: {error}"))?;
+        for kind in [Kind::Build, Kind::Run] {
+            let renamed = (self.renamed.as_ref())
+                .filter(|(of, ..)| *of == kind)
+                .map(|(_, old, new)| (old.as_str(), new.as_str()));
+            let (before, after) = (self.before.tables(kind)?, self.after.tables(kind)?);
+            update_tables(&mut document, kind.key(), &before, &after, renamed)?;
         }
-    })?;
-    Ok(updated)
-}
-
-fn update_shared(
-    path: &Path,
-    text: &str,
-    before: &Set,
-    set: &Set,
-    renamed: Option<(Kind, &str, &str)>,
-) -> Result<String, String> {
-    let mut document: toml_edit::DocumentMut = text
-        .parse()
-        .map_err(|error| format!("cannot update {}: {error}", path.display()))?;
-    for kind in [Kind::Build, Kind::Run] {
-        let renamed = renamed.filter(|(of, ..)| *of == kind);
-        let (before, tables) = (before.tables(kind)?, set.tables(kind)?);
-        update_tables(&mut document, kind.key(), &before, &tables, renamed)?;
+        let updated = document.to_string();
+        // Checks the result reads back before it replaces the file.
+        ProjectConfig::parse(&updated)?;
+        Ok(updated)
     }
-    let updated = document.to_string();
-    // Checks the result reads back before it replaces the file.
-    ProjectConfig::parse(&updated)?;
-    Ok(updated)
 }
 
-/// Makes the array of tables `key`, which holds the configurations `before`,
-/// hold `tables`. The existing table of each configuration, found by name, is
-/// reused.
+/// Changes the array of tables `key` from the configurations `before` to those in
+/// `after`. The table of each configuration, found by its name, is reused. What another
+/// program has added or removed meanwhile stays so.
 fn update_tables(
     document: &mut toml_edit::DocumentMut,
     key: &str,
     before: &[toml::Table],
-    tables: &[toml::Table],
-    renamed: Option<(Kind, &str, &str)>,
+    after: &[toml::Table],
+    renamed: Option<(&str, &str)>,
 ) -> Result<(), String> {
     let mut existing: Vec<toml_edit::Table> = match document.remove(key) {
         Some(toml_edit::Item::ArrayOfTables(array)) => array.into_iter().collect(),
@@ -513,24 +500,36 @@ fn update_tables(
             ));
         }
     };
+    let written_name = |table: &toml_edit::Table| {
+        let name = table.get("name").and_then(toml_edit::Item::as_str);
+        name.map(str::to_owned)
+    };
+    // Without any table the usual configurations count, which are written with the first.
+    let has_tables = !existing.is_empty();
     let mut array = toml_edit::ArrayOfTables::new();
-    for desired in tables {
+    for desired in after {
         let name = table_name(desired);
         let previous = match renamed {
-            Some((_, old, new)) if Some(new) == name => Some(old),
+            Some((old, new)) if Some(new) == name => Some(old),
             _ => name,
         };
-        let found = existing
-            .iter()
-            .position(|table| table.get("name").and_then(toml_edit::Item::as_str) == previous);
+        let old = before.iter().find(|table| table_name(table) == previous);
+        let found = (existing.iter()).position(|table| written_name(table).as_deref() == previous);
         let (mut table, old) = match found {
-            Some(index) => (
-                existing.remove(index),
-                before.iter().find(|table| table_name(table) == previous),
-            ),
+            Some(index) => (existing.remove(index), old),
+            None if has_tables && old == Some(desired) => continue,
             None => (toml_edit::Table::new(), None),
         };
         update_table(&mut table, old, desired)?;
+        array.push(table);
+    }
+    let is_new = |table: &toml_edit::Table| {
+        let name = written_name(table);
+        before
+            .iter()
+            .all(|known| table_name(known) != name.as_deref())
+    };
+    for table in existing.into_iter().filter(is_new) {
         array.push(table);
     }
     if !array.is_empty() {
@@ -577,28 +576,6 @@ fn update_table(
     Ok(())
 }
 
-/// Replaces `path` with `bytes` through a synced temporary file in the same
-/// directory, so readers never see a partial file.
-fn replace_file(
-    path: &Path,
-    bytes: &[u8],
-    before_replace: impl FnOnce() -> Result<(), String>,
-) -> Result<(), String> {
-    let parent = path.parent().ok_or("the file has no folder")?;
-    let fail = |error: std::io::Error| format!("cannot write {}: {error}", path.display());
-    fs::create_dir_all(parent).map_err(fail)?;
-    let mut file = tempfile::NamedTempFile::new_in(parent).map_err(fail)?;
-    file.write_all(bytes).map_err(fail)?;
-    file.as_file().sync_all().map_err(fail)?;
-    let here = retrowork_platform::here();
-    retrowork_platform::document_file::try_file_publication(here.files(), path, || {
-        before_replace()?;
-        file.persist(path).map_err(|error| fail(error.error))?;
-        Ok(())
-    })
-    .ok_or_else(|| format!("{} is being saved by another writer", path.display()))?
-}
-
 /// Stands for `path` in the name of a file or a folder of local state.
 pub(crate) fn digest(path: &Path) -> String {
     let digest = sha2::Sha256::digest(path.as_os_str().as_encoded_bytes());
@@ -633,52 +610,70 @@ impl Local {
         folder.join(format!("{}.toml", digest(root)))
     }
 
-    /// Reads the local state of `root` from `path`. A missing file is empty
-    /// state; an unreadable one, or one of another project, is an error
-    /// and empty state.
-    pub(crate) fn load(path: &Path, root: &Path) -> (Self, Option<String>) {
-        let empty = Self {
-            root: root.to_owned(),
-            ..Self::default()
-        };
-        let text = match fs::File::open(path) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return (empty, None),
-            Err(error) => {
-                return (
-                    empty,
-                    Some(format!("cannot read {}: {error}", path.display())),
-                );
+    /// Reads the local state of the project at `root`. Without a file it is empty.
+    fn load(files: &Files, path: &Path, root: &Path) -> Result<Self, String> {
+        let text = match files.read_to_string_up_to(path, MAX_LOCAL_BYTES) {
+            Ok(text) => text,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return Ok(Self {
+                    root: root.to_owned(),
+                    ..Self::default()
+                });
             }
-            Ok(file) => {
-                let mut text = String::new();
-                match file.take(MAX_LOCAL_BYTES).read_to_string(&mut text) {
-                    Ok(_) => text,
-                    Err(error) => {
-                        return (
-                            empty,
-                            Some(format!("cannot read {}: {error}", path.display())),
-                        );
-                    }
-                }
-            }
+            Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
         };
-        match toml::from_str::<Self>(&text) {
-            Ok(local) if local.root == root => (local, None),
-            Ok(_) => (
-                empty,
-                Some(format!("{} belongs to another project", path.display())),
-            ),
-            Err(error) => (
-                empty,
-                Some(format!("{} is invalid: {error}", path.display())),
-            ),
+        let local: Self = toml::from_str(&text)
+            .map_err(|error| format!("{} is invalid: {error}", path.display()))?;
+        if local.root != root {
+            return Err(format!("{} belongs to another project", path.display()));
         }
+        Ok(local)
     }
 
-    /// Writes the state to `path`, replacing the file atomically.
-    pub(crate) fn save(&self, path: &Path) -> Result<(), String> {
+    /// Writes the state in one step. Only this user can read the file.
+    fn save(&self, files: &Files, path: &Path) -> Result<(), String> {
         let text = toml::to_string_pretty(self).map_err(|error| error.to_string())?;
-        replace_file(path, text.as_bytes(), || Ok(()))
+        let write = || {
+            let folder = path.parent().ok_or(ErrorKind::InvalidInput)?;
+            files.create_dir_all(folder)?;
+            let mut file = TemporaryFile::new(files, folder, ".local-")?;
+            file.file_mut().write_all(text.as_bytes())?;
+            file.file().sync()?;
+            file.replace(path).map(drop)
+        };
+        write().map_err(|error: std::io::Error| format!("cannot write {}: {error}", path.display()))
+    }
+
+    /// Takes back a change that has made `changed` of `former`. A value that is not as
+    /// the change has left it stays.
+    pub(crate) fn take_back(&mut self, former: Self, changed: &Self) {
+        fn back<T: PartialEq>(now: &mut T, former: T, changed: &T) {
+            if now == changed {
+                *now = former;
+            }
+        }
+        back(
+            &mut self.active_build,
+            former.active_build,
+            &changed.active_build,
+        );
+        back(&mut self.active_run, former.active_run, &changed.active_run);
+        back(
+            &mut self.build_environment,
+            former.build_environment,
+            &changed.build_environment,
+        );
+        back(
+            &mut self.run_environment,
+            former.run_environment,
+            &changed.run_environment,
+        );
+        back(
+            &mut self.run_directory,
+            former.run_directory,
+            &changed.run_directory,
+        );
+        back(&mut self.extensions, former.extensions, &changed.extensions);
     }
 
     /// Moves the values of a renamed configuration to its new name.
@@ -727,8 +722,67 @@ impl Local {
     }
 }
 
+/// Reads what this computer keeps for the project at `root`.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct ReadLocal {
+    /// The file that [`Local::path`] names.
+    pub(crate) path: PathBuf,
+    pub(crate) root: PathBuf,
+}
+
+impl Question for ReadLocal {
+    const NAME: &'static str = "read the local state of a project";
+    type Answer = Result<Local, String>;
+
+    fn answer(self, place: &Place) -> Self::Answer {
+        Local::load(place.files(), &self.path, &self.root)
+    }
+
+    fn lost(lost: Lost) -> Self::Answer {
+        Err(lost.into())
+    }
+}
+
+/// Saves what this computer keeps for projects, in the order in which it changes. Goes
+/// on until the window ends it, and saves first what it was given until then.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct KeepLocal;
+
+/// Asks [`KeepLocal`] to save a state in the file that [`Local::path`] names.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct SaveLocal {
+    pub(crate) path: PathBuf,
+    pub(crate) local: Local,
+}
+
+impl Work for KeepLocal {
+    const NAME: &'static str = "keep the local state of projects";
+    type Request = SaveLocal;
+    /// Why a state was not saved.
+    type Event = String;
+    /// Why nothing is saved any more.
+    type Answer = Result<(), String>;
+
+    fn run(self, place: &Place, link: &Link<SaveLocal, String>) -> Self::Answer {
+        for SaveLocal { path, local } in link.requests() {
+            if let Err(reason) = local.save(place.files(), &path) {
+                link.tell(reason);
+            }
+        }
+        Ok(())
+    }
+
+    fn lost(lost: Lost) -> Self::Answer {
+        Err(lost.into())
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::{fs, os::unix::fs::PermissionsExt as _};
+
+    use retrowork_platform::here;
+
     use super::*;
 
     fn build(name: &str, profile: &str) -> BuildConfiguration {
@@ -742,36 +796,45 @@ mod tests {
         }
     }
 
+    /// A change from the builds `before` to those in `after`.
+    fn change(before: &[BuildConfiguration], after: &[BuildConfiguration]) -> SharedChange {
+        let set = |builds: &[BuildConfiguration]| Set {
+            builds: builds.to_vec(),
+            runs: Vec::new(),
+        };
+        let empty = ProjectConfig::new("demo".into(), "cargo".into(), Vec::new());
+        SharedChange {
+            empty: empty.to_text().unwrap(),
+            before: set(before),
+            after: set(after),
+            renamed: None,
+        }
+    }
+
+    fn names(text: &str) -> Vec<String> {
+        let builds = ProjectConfig::parse(text).unwrap().build;
+        let name = |table: &toml::Table| table_name(table).unwrap().to_owned();
+        builds.iter().map(name).collect()
+    }
+
     #[test]
-    fn writes_keep_comments_layout_and_the_table_of_a_renamed_configuration() {
-        let directory = tempfile::tempdir().unwrap();
+    fn a_change_keeps_comments_layout_and_the_table_of_a_renamed_configuration() {
         let text = "# Shared with the team.\nversion = 1\nname = \"demo\"\nprovider = \"cargo\"\n\n\
                     # The build we ship.\n[[build]]\nname = \"Release\"\nprofile = \"release\" # keep optimised\n\
                     environment = { A = \"1\" }\n\n[[build]]\nname = \"Debug\"\nprofile = \"dev\"\n";
-        fs::create_dir(directory.path().join(".retrowork")).unwrap();
-        fs::write(directory.path().join(CONFIG_PATH), text).unwrap();
-        let mut shipped = build("Shipped", "release");
-        shipped.environment.insert("A".into(), "1".into());
-        let set = Set {
-            builds: vec![shipped, build("Debug", "test")],
-            runs: Vec::new(),
+        let with_variable = |name: &str| {
+            let mut build = build(name, "release");
+            build.environment.insert("A".into(), "1".into());
+            build
         };
-        let project = Project {
-            name: "demo".into(),
-            root: directory.path().into(),
-            provider: "cargo".into(),
-            units: Vec::new(),
-            workspace: None,
+        let renaming = SharedChange {
+            renamed: Some((Kind::Build, "Release".into(), "Shipped".into())),
+            ..change(
+                &[with_variable("Release"), build("Debug", "dev")],
+                &[with_variable("Shipped"), build("Debug", "test")],
+            )
         };
-        let mut release = build("Release", "release");
-        release.environment.insert("A".into(), "1".into());
-        let before = Set {
-            builds: vec![release, build("Debug", "dev")],
-            runs: Vec::new(),
-        };
-        let renamed = Some((Kind::Build, "Release", "Shipped"));
-        write_shared(&project, Some(text), &before, &set, renamed).unwrap();
-        let written = fs::read_to_string(directory.path().join(CONFIG_PATH)).unwrap();
+        let written = renaming.apply(Some(text)).unwrap();
         for part in [
             "# Shared with the team.\nversion = 1\n",
             "# The build we ship.\n[[build]]\nname = \"Shipped\"\n",
@@ -781,91 +844,78 @@ mod tests {
         ] {
             assert!(written.contains(part), "{part:?} in:\n{written}");
         }
-        let config = ProjectConfig::parse(&written).unwrap();
-        assert_eq!(config.build.len(), 2);
-        assert!(config.run.is_empty());
+        assert_eq!(names(&written), ["Shipped", "Debug"]);
+        assert!(renaming.apply(Some("version = ")).is_err());
+    }
 
-        // A file that does not parse is never written.
-        fs::write(directory.path().join(CONFIG_PATH), "version = ").unwrap();
-        assert!(write_shared(&project, Some("version = "), &before, &set, None).is_err());
+    #[test]
+    fn a_change_leaves_what_another_program_did_meanwhile() {
+        let (debug, release) = (build("Debug", "dev"), build("Release", "release"));
+        let text = |builds: &[BuildConfiguration]| change(&[], builds).apply(None).unwrap();
+        let faster = build("Release", "bench");
+        let edit = change(
+            &[debug.clone(), release.clone()],
+            &[debug.clone(), faster.clone(), build("Own", "dev")],
+        );
+        // The other program has added one and removed one that the user did not touch.
+        let now = text(&[release.clone(), build("Theirs", "test")]);
+        let written = edit.apply(Some(&now)).unwrap();
+        assert_eq!(names(&written), ["Release", "Own", "Theirs"]);
+        assert!(written.contains("profile = \"bench\""), "{written}");
+        // One that the user has changed comes back, and one that they removed is gone.
+        let written = edit
+            .apply(Some(&text(std::slice::from_ref(&debug))))
+            .unwrap();
+        assert_eq!(names(&written), ["Debug", "Release", "Own"]);
+        let removal = change(&[debug.clone(), release], std::slice::from_ref(&debug));
+        let now = text(&[debug, build("Release", "test"), build("Theirs", "test")]);
         assert_eq!(
-            fs::read_to_string(directory.path().join(CONFIG_PATH)).unwrap(),
-            "version = "
+            names(&removal.apply(Some(&now)).unwrap()),
+            ["Debug", "Theirs"]
         );
     }
 
     #[test]
-    fn a_first_save_publishes_the_whole_file_or_nothing() {
-        let directory = tempfile::tempdir().unwrap();
-        let project = Project {
-            name: "demo".into(),
-            root: directory.path().into(),
-            provider: "cargo".into(),
-            units: Vec::new(),
-            workspace: None,
-        };
-        let mut set = Set {
-            builds: vec![build("Huge", "dev")],
-            runs: Vec::new(),
-        };
-        set.builds[0]
-            .environment
-            .insert("A".into(), "x".repeat(64 * 1024));
-        let before = Set::default();
-        let reason = write_shared(&project, None, &before, &set, None).unwrap_err();
+    fn the_first_change_makes_the_whole_file_or_nothing() {
+        let mut huge = build("Huge", "dev");
+        huge.environment.insert("A".into(), "x".repeat(64 * 1024));
+        let reason = change(&[], &[huge]).apply(None).unwrap_err();
         assert!(reason.contains("too large"), "{reason}");
-        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
-
-        set.builds = vec![build("Release", "release")];
-        write_shared(&project, None, &before, &set, None).unwrap();
-        let config = ProjectConfig::load(directory.path()).unwrap();
-        assert_eq!((config.name.as_str(), config.build.len()), ("demo", 1));
+        // The usual configurations count no more once there is one in the file.
+        let usual = build("Debug", "dev");
+        let written = change(
+            std::slice::from_ref(&usual),
+            &[usual.clone(), build("Release", "release")],
+        );
+        let written = written.apply(None).unwrap();
+        assert_eq!(names(&written), ["Debug", "Release"]);
+        assert_eq!(ProjectConfig::parse(&written).unwrap().name, "demo");
     }
 
     #[test]
-    fn an_editor_save_conflicts_with_a_configuration_published_meanwhile() {
-        use retrowork_platform::document_file::{DocumentFile, FileError};
-        use std::{sync::mpsc, thread, time::Duration};
-
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join(CONFIG_PATH);
-        fs::create_dir(path.parent().unwrap()).unwrap();
-        let text = "version = 1\nname = \"demo\"\nprovider = \"cargo\"\n";
-        let arguments = format!(
-            "{text}[[run]]\nname = \"test\"\nunit = \"app\"\ntarget = \"bin:app\"\narguments = [\"new\"]\n"
-        );
-        let editor_text = format!("# Editor save\n{text}");
-        fs::write(&path, text).unwrap();
-        let here = retrowork_platform::here();
-        let editor = DocumentFile::open(here.files(), &path, 64 * 1024).unwrap();
-        let timeout = Duration::from_secs(5);
-        let (checked, wait_for_check) = mpsc::channel();
-        let (release, wait_for_release) = mpsc::channel();
-        thread::scope(|scope| {
-            let destination = &path;
-            let updated = &arguments;
-            let writer = scope.spawn(move || {
-                replace_file(destination, updated.as_bytes(), || {
-                    assert_eq!(fs::read_to_string(destination).unwrap(), text);
-                    checked.send(()).unwrap();
-                    wait_for_release.recv_timeout(timeout).unwrap();
-                    Ok(())
-                })
-            });
-            wait_for_check.recv_timeout(timeout).unwrap();
-            let competing = editor.into_baseline().save(here.files(), &editor_text);
-            release.send(()).unwrap();
-            writer.join().unwrap().unwrap();
-            assert!(
-                matches!(competing, Err(FileError::Conflict)),
-                "{competing:?}"
-            );
-        });
-        assert_eq!(fs::read_to_string(&path).unwrap(), arguments);
-        let editor = DocumentFile::open(here.files(), &path, 64 * 1024).unwrap();
-        let merged = format!("# Editor save\n{arguments}");
-        (editor.into_baseline().save(here.files(), &merged)).unwrap();
-        assert_eq!(fs::read_to_string(&path).unwrap(), merged);
+    fn local_state_is_private_and_belongs_to_one_project() {
+        let here = here();
+        let files = here.files();
+        let folder = tempfile::tempdir().unwrap();
+        let root = Path::new("/projects/demo");
+        let path = Local::path(&folder.path().join("made/later"), root);
+        let mut local = Local::load(files, &path, root).unwrap();
+        assert_eq!(local.root, root);
+        local.active_build = Some("Release".into());
+        (local.build_environment)
+            .insert("Release".into(), [("KEY".into(), "s3cret".into())].into());
+        local.save(files, &path).unwrap();
+        assert_eq!(Local::load(files, &path, root).unwrap(), local);
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+        let other = Local::load(files, &path, Path::new("/projects/other")).unwrap_err();
+        assert!(other.contains("belongs to another project"), "{other}");
+        fs::write(&path, "root = ").unwrap();
+        let invalid = Local::load(files, &path, root).unwrap_err();
+        assert!(invalid.contains("is invalid"), "{invalid}");
+        let reason = local.save(files, &path.join("below a file")).unwrap_err();
+        assert!(reason.starts_with("cannot write"), "{reason}");
     }
 
     #[test]

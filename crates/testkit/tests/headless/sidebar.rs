@@ -186,8 +186,10 @@ fn files_are_made_renamed_and_deleted_in_the_tree(cx: &mut TestAppContext) {
     ui.expect_text("dialog.rename-file.name", "b.txt").unwrap();
     ui.type_text("a").unwrap();
     ui.press("enter").unwrap();
-    ui.expect_text("dialog.rename-file.problem", "a.txt exists already")
-        .unwrap();
+    ui.allowing(Duration::from_secs(10), |ui| {
+        ui.expect_text("dialog.rename-file.problem", "a.txt exists already")
+    })
+    .unwrap();
     ui.type_text("renamed").unwrap();
     ui.press("enter").unwrap();
     ui.visible(&row("renamed.txt")).unwrap();

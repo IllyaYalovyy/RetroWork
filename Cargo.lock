@@ -7758,13 +7758,13 @@ name = "retrowork-projects"
 version = "0.8.9"
 dependencies = [
  "chrono",
+ "crossbeam-channel",
  "gix",
  "notify 8.2.2",
  "retrowork-editor",
  "retrowork-host",
  "retrowork-platform",
  "ropey",
- "rustix",
  "semver",
  "serde",
  "serde_json",
@@ -7773,6 +7773,7 @@ dependencies = [
  "tempfile",
  "toml 0.8.23",
  "toml_edit 0.25.19+spec-1.1.0",
+ "url",
 ]
 
 [[package]]

@@ -612,15 +612,18 @@ impl Review {
         self.update(|state| state.trying = trying);
     }
 
-    /// Takes what the runs with this number tell, unless they were stopped.
-    pub(super) fn hear_of_trials(&self, number: u64, news: News) {
+    /// Takes what the runs of the tests tell.
+    pub(super) fn hear_of_trials(&self, news: News) {
         self.update(|state| {
-            let Some(trying) = (state.trying.as_mut()).filter(|trying| trying.number == number)
-            else {
+            let Some(trying) = state.trying.as_mut() else {
                 return;
             };
             match news {
-                News::Begins(tried, count) => (state.tried, trying.progress.1) = (tried, count),
+                News::Begins(files, count) => {
+                    trying.progress.1 = count;
+                    state.tried = std::mem::take(&mut trying.texts);
+                    state.tried.retain(|file, _| files.contains(file));
+                }
                 News::Tried(file, change) => {
                     trying.progress.0 += 1;
                     if let Some(tried) = state.tried.get_mut(&file) {
@@ -631,18 +634,17 @@ impl Review {
         });
     }
 
-    /// Ends the runs with this number. Returns how many changes no test
-    /// notices, and how many were tried.
-    pub(super) fn tried_all(&self, number: u64) -> Option<(usize, usize)> {
+    /// Ends the runs of the tests. Returns how many changes no test notices, and
+    /// how many were tried.
+    pub(super) fn tried_all(&self) -> (usize, usize) {
         let counts = {
             let state = self.state.borrow();
-            (state.trying.as_ref()).filter(|trying| trying.number == number)?;
             let tried = state.tried.values().flat_map(|tried| &tried.changes);
             let unnoticed = tried.clone().filter(|tried| tried.is_unnoticed());
             (unnoticed.count(), tried.count())
         };
         self.show_trying(None);
-        Some(counts)
+        counts
     }
 
     /// Goes to the next gap of this kind, or of any, or to the one before.
@@ -2392,10 +2394,11 @@ mod tests {
         assert_eq!(paths(&review.model()), ["list.txt", "note.txt"]);
         review.send(check(None));
         review.wait_until_saved("list.txt", &more);
-        review.wait(|model| paths(model) == ["note.txt"]);
-        let reviewed = review.model().reviewed.clone();
-        assert_eq!(reviewed.len(), 1, "known although it is not shown");
-        assert_eq!(reviewed[0].checked.as_deref(), Some(more.as_str()));
+        // The file is known although it is not shown.
+        review.wait(|model| {
+            let reviewed = model.reviewed.iter().map(|file| file.checked.as_deref());
+            paths(model) == ["note.txt"] && reviewed.eq([Some(more.as_str())])
+        });
 
         // What another program changes is all that shows of a reviewed file.
         fs::write(review.root.join("list.txt"), format!("0\n{more}")).unwrap();

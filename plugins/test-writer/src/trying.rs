@@ -5,14 +5,21 @@ use std::{
     time::Duration,
 };
 
-use retrowork_host::work::Cancellation;
+use retrowork_host::{
+    place::Place,
+    work::{Link, Lost, Never, Work},
+};
 use retrowork_platform::trial::Trial;
 use retrowork_projects::{
     TestOutcome,
     trial::{Limits, RanTest, TestPlan, TrialRun},
 };
+use serde::{Deserialize, Serialize};
 
-use crate::test_code::{self, Added, Place};
+use crate::{
+    home,
+    test_code::{self, Added, Section},
+};
 
 /// How long the tests may take.
 const LIMITS: Limits = Limits {
@@ -21,7 +28,7 @@ const LIMITS: Limits = Limits {
 };
 
 /// What running a test showed.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Found {
     Passed,
     /// It fails with this output.
@@ -30,25 +37,26 @@ pub(crate) enum Found {
     Unusable(String),
 }
 
-/// Tests that go into one file, with all that is needed to try them.
-pub(crate) struct Job {
+/// Tries tests that go into one file.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct TryTests {
     /// Runs the tests, by the names that they have in a trial.
     pub(crate) plan: TestPlan,
-    /// Where the tools of the trial write.
-    pub(crate) space: PathBuf,
     /// The project folder.
     pub(crate) root: PathBuf,
-    /// The path of the file from there, its text, and the place for tests in it.
+    /// The path of the file from there, its text if it is open, and the place for
+    /// tests in it.
     pub(crate) path: PathBuf,
-    pub(crate) text: String,
-    pub(crate) place: Place,
+    pub(crate) text: Option<String>,
+    pub(crate) section: Section,
     /// Other files whose text is not on disk.
     pub(crate) unsaved: Vec<(PathBuf, String)>,
     pub(crate) imports: Vec<String>,
     pub(crate) tests: Vec<String>,
 }
 
-/// What trying the tests of a job showed.
+/// What trying the tests showed.
+#[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct Tried {
     /// For each test.
     pub(crate) found: Vec<Found>,
@@ -56,24 +64,32 @@ pub(crate) struct Tried {
     pub(crate) imports: Vec<String>,
 }
 
-impl Job {
-    /// The file with `tests`.
-    fn with(&self, tests: &[&str]) -> Result<Added, String> {
-        test_code::add(&self.text, self.place, &self.imports, tests)
-    }
+impl Work for TryTests {
+    const NAME: &'static str = "try new tests";
+    type Request = Never;
+    type Event = Never;
+    /// The error says why none could run.
+    type Answer = Result<Tried, String>;
 
-    /// Tries the tests. The error says why none could run.
-    pub(crate) fn run(mut self, stop: &Cancellation) -> Result<Tried, String> {
+    fn run(mut self, place: &Place, link: &Link<Never, Never>) -> Self::Answer {
+        let text = match self.text.take() {
+            Some(text) => text,
+            None => home::read(place.files(), &self.root.join(&self.path))?,
+        };
+        let section = self.section;
+        let with = |imports: &[String], tests: &[&str]| -> Result<Added, String> {
+            test_code::add(&text, section, imports, tests)
+        };
         let mut found: Vec<Option<Found>> = vec![None; self.tests.len()];
         let mut fitting = Vec::new();
         for (test, found) in self.tests.iter().zip(&mut found) {
             fitting.push(test.as_str());
-            if let Err(problem) = self.with(&fitting) {
+            if let Err(problem) = with(&self.imports, &fitting) {
                 fitting.pop();
                 *found = Some(Found::Unusable(problem));
             }
         }
-        let trial = Trial::new(&self.root, &self.space).map_err(|error| error.to_string())?;
+        let trial = Trial::new(place, &self.root).map_err(|error| error.to_string())?;
         let set =
             |path: &Path, text: &str| (trial.set(path, text)).map_err(|error| error.to_string());
         for (path, text) in &self.unsaved {
@@ -86,9 +102,10 @@ impl Job {
             }
             let codes = left.iter().map(|at| test_code::for_trial(&self.tests[*at]));
             let codes: Vec<_> = codes.collect();
-            let added = self.with(&codes.iter().map(String::as_str).collect::<Vec<_>>())?;
+            let tests: Vec<_> = codes.iter().map(String::as_str).collect();
+            let added = with(&self.imports, &tests)?;
             set(&self.path, &added.text)?;
-            let run = self.plan.run(&trial, LIMITS, stop)?;
+            let run = self.plan.run(&trial, LIMITS, link.over())?;
             if run.errors.is_empty() {
                 if run.tests.is_empty() && !run.succeeded && !run.hangs {
                     return Err(run.last_words);
@@ -123,6 +140,10 @@ impl Job {
             found: found.into_iter().flatten().collect(),
             imports: self.imports,
         })
+    }
+
+    fn lost(lost: Lost) -> Self::Answer {
+        Err(lost.into())
     }
 }
 

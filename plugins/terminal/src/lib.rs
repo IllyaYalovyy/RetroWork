@@ -111,7 +111,8 @@ impl Module for TerminalModule {
             )
             .user_only(),
         )?;
-        let terminals = Rc::new(Terminals::new(Rc::clone(&workspace), shell, cx.inbox()));
+        let terminals = Terminals::new(Rc::clone(&workspace), shell, cx.inbox(), cx.host());
+        let terminals = Rc::new(terminals);
         let programs = Rc::downgrade(&terminals);
         workspace.show_programs(move |program, shell| {
             if let Some(terminals) = programs.upgrade() {

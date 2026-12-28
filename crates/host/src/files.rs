@@ -35,7 +35,8 @@ pub type Files = Arc<dyn FileSystem>;
 /// The entries of a folder, in no particular order.
 pub type Entries = Box<dyn Iterator<Item = io::Result<Entry>> + Send>;
 
-/// Called for each change that a [`Watcher`] sees.
+/// Called for each change that a [`Watcher`] sees. It does not hear that something was
+/// only read, which whoever follows a folder does all the time.
 pub type ChangeHandler = Box<dyn FnMut(notify::Result<Event>) + Send>;
 
 /// Reports what changes at the paths it follows, until it is dropped.
@@ -234,7 +235,9 @@ pub enum Kind {
     Folder,
     /// A link to another path.
     Link,
-    /// A pipe, a socket or a device.
+    /// The place where a program listens for others.
+    Socket,
+    /// A pipe or a device.
     Other,
 }
 

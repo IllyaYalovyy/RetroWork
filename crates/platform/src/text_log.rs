@@ -11,11 +11,12 @@ use retrowork_host::{
     codes::{EscapeCodes, Printed, Styles, crop},
     task::OutputLine,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::model::Tone;
 
 /// A line of text that a view shows.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct TextLine {
     /// The line's text without a line break.
     pub text: String,
@@ -23,6 +24,7 @@ pub struct TextLine {
     pub tone: Tone,
     /// The bytes of the text that the program which printed them gave a look
     /// of their own, in order and without overlap.
+    #[serde(with = "retrowork_host::codes::styles")]
     pub styles: Styles,
 }
 

@@ -40,8 +40,8 @@ pub const QUIET: Duration = Duration::from_millis(50);
 /// A change of a file that something writes all the time is told this long after
 /// its first one at the latest.
 pub(crate) const PATIENCE: Duration = Duration::from_secs(1);
-/// How long to wait before trying again to watch a missing folder.
-const RECOVERY_PAUSE: Duration = Duration::from_secs(1);
+/// How long to wait before trying again to watch a folder.
+pub(crate) const RECOVERY_PAUSE: Duration = Duration::from_secs(1);
 /// Events that may wait. When there are more, all files count as changed.
 const MAX_EVENTS: usize = 1024;
 

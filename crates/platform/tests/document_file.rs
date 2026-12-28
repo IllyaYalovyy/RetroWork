@@ -328,6 +328,30 @@ fn save_as_publishes_a_new_file_without_changing_the_original() {
 }
 
 #[test]
+fn a_new_file_has_all_of_its_text_or_is_not_there() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("new.toml");
+    let disk = Guarded::disk();
+    let files: Files = Arc::new(disk.clone());
+    let create = || document_file::create(&files, &path, "all of it\n");
+    let full = std::sync::Mutex::new(true);
+    disk.set_guard(move |access, path| {
+        // The first write into an open file finds the disk full.
+        let is_write = access == Access::Change && path.is_file();
+        if is_write && std::mem::take(&mut *full.lock().unwrap()) {
+            return Err(std::io::ErrorKind::StorageFull.into());
+        }
+        Ok(())
+    });
+    assert!(create().is_err());
+    assert_eq!(names(folder.path()), [""; 0]);
+    create().unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "all of it\n");
+    assert!(create().is_err(), "it is there already");
+    assert_eq!(names(folder.path()), ["new.toml"]);
+}
+
+#[test]
 fn save_as_refuses_existing_entries_and_failed_creation_preserves_the_baseline() {
     let directory = tempfile::tempdir().unwrap();
     let original = directory.path().join("original.rs");

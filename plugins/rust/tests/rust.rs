@@ -17,8 +17,10 @@ use lsp_types::request::{Completion, Request as _};
 use retrowork_cargo::{CargoModule, CargoProvider};
 use retrowork_editor::{DOCUMENT_SOURCE, EditorModule};
 use retrowork_host::{
+    files::Files,
     files::{Access, Guarded},
     task::{Captured, OutputLine, ProcessSpec},
+    work::Works,
 };
 use retrowork_language_server::{
     COMMAND_CODE_ACTIONS, COMMAND_COMPLETE, COMMAND_DEFINITION, COMMAND_DOCUMENTATION,
@@ -36,7 +38,7 @@ use retrowork_platform::{
 };
 use retrowork_projects::{
     ActionDefinition, ActionId, COMMAND_CLOSE, COMMAND_OPEN, Interpretation, Project,
-    ProjectProvider, ProjectRegistry, ProjectWorkspace, Request, Scope,
+    ProjectProvider, ProjectRegistry, ProjectWorkspace, Request, Scope, Tools, share_provider,
 };
 use retrowork_rust::{RustModule, cargo_root, rust_analyzer};
 use serde_json::{Value, json};
@@ -261,7 +263,7 @@ fn discovery_reports_missing_tools_and_restart_rechecks_standalone_analyzer() {
     .unwrap();
 
     retrowork_projects::config::ProjectConfig::new("Missing tools".into(), "cargo".into(), vec![])
-        .create(&root)
+        .create(here().files(), &root)
         .unwrap();
     let mut platform = platform();
     let health = ViewId::literal(retrowork_projects::VIEW_HEALTH);
@@ -936,7 +938,7 @@ fn open_project_with_running_analysis(edit_config: bool) {
     )
     .unwrap();
     retrowork_projects::config::ProjectConfig::new("sample".into(), "cargo".into(), vec![])
-        .create(&root)
+        .create(here().files(), &root)
         .unwrap();
 
     let initial = Arc::new(OnceLock::new());
@@ -1000,6 +1002,10 @@ impl Module for DiscoveryCargo {
         CargoModule.manifest()
     }
 
+    fn works(&self, works: &mut Works) {
+        share_provider(works, Arc::new(self.clone()));
+    }
+
     fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
         cx.require_service::<ProjectRegistry>()?
             .register(cx, Arc::new(self.clone()))
@@ -1019,8 +1025,8 @@ impl ProjectProvider for DiscoveryCargo {
         CargoProvider.actions()
     }
 
-    fn detect(&self, directory: &Path) -> bool {
-        CargoProvider.detect(directory)
+    fn detect(&self, files: &Files, directory: &Path) -> bool {
+        CargoProvider.detect(files, directory)
     }
 
     fn discovery_inputs(&self, project: &Project) -> Vec<PathBuf> {
@@ -1030,10 +1036,10 @@ impl ProjectProvider for DiscoveryCargo {
     fn configuration_facts(
         &self,
         project: &Project,
-        query: &mut dyn FnMut(&ProcessSpec) -> Result<Captured, String>,
+        tools: &mut Tools<'_>,
     ) -> Result<Value, String> {
         (self.0)(project);
-        CargoProvider.configuration_facts(project, query)
+        CargoProvider.configuration_facts(project, tools)
     }
 
     fn workspace_manifest(&self, root: &Path) -> Option<PathBuf> {
@@ -1048,8 +1054,13 @@ impl ProjectProvider for DiscoveryCargo {
         CargoProvider.discovery(directory)
     }
 
-    fn parse_discovery(&self, directory: &Path, output: &Captured) -> Result<Project, String> {
-        CargoProvider.parse_discovery(directory, output)
+    fn parse_discovery(
+        &self,
+        files: &Files,
+        directory: &Path,
+        output: &Captured,
+    ) -> Result<Project, String> {
+        CargoProvider.parse_discovery(files, directory, output)
     }
 
     fn availability(
@@ -1065,8 +1076,13 @@ impl ProjectProvider for DiscoveryCargo {
         CargoProvider.plan(project, request)
     }
 
-    fn interpret(&self, project: &Project, line: &OutputLine) -> Vec<Interpretation> {
-        CargoProvider.interpret(project, line)
+    fn interpret(
+        &self,
+        files: &Files,
+        project: &Project,
+        line: &OutputLine,
+    ) -> Vec<Interpretation> {
+        CargoProvider.interpret(files, project, line)
     }
 }
 
@@ -1644,7 +1660,7 @@ fn rename_module(
         fs::write(root.join(path), text).unwrap();
     }
     retrowork_projects::config::ProjectConfig::new("Sample".into(), "cargo".into(), vec![])
-        .create(root)
+        .create(here().files(), root)
         .unwrap();
     open_project(platform, root);
     let main = open(platform, &root.join("src/lib.rs"));
@@ -2086,7 +2102,7 @@ fn project_health_retries_workspace_lookup_after_a_manifest_repair() {
     let fixture = package();
     let root = fixture.path().canonicalize().unwrap();
     ProjectConfig::new("Workspace retry".into(), "cargo".into(), vec![])
-        .create(&root)
+        .create(here().files(), &root)
         .unwrap();
     let mut platform = platform();
     open_project(&mut platform, &root);
@@ -2567,18 +2583,15 @@ fn policy_consent_is_local_and_generated_rust_resolves_after_restart() {
     let original = session.text().to_string();
     let edited = format!("{original}\npub fn unsaved_only() {{}}\n");
     edit_policy_source(&mut platform, document, &edited);
+    // The consent counts for now when it cannot be kept, and a later change keeps it.
     fs::write(&local_state, "blocks creating the settings directory").unwrap();
-    activate_policy(&mut platform, "proc-macros");
-    let failed = platform.view_event(
-        &ViewTarget::View(ViewId::literal(POLICY_VIEW)),
-        ViewEvent::TreeActivate("enable".into()),
-    );
-    assert!(failed.unwrap_err().to_string().contains("cannot write"));
-    assert!(policy_row(&platform, "generated").is_some());
-    fs::remove_file(&local_state).unwrap();
     activate_policy(&mut platform, "proc-macros");
     activate_policy(&mut platform, "enable");
     assert!(policy_row(&platform, "generated").is_none());
+    settle(&mut platform, "the consent cannot be kept", |platform| {
+        (platform.shell().status()).starts_with("The choices for this computer count only until")
+    });
+    fs::remove_file(&local_state).unwrap();
     ready(&mut platform);
     let deadline = Instant::now() + Duration::from_secs(45);
     for (character, name) in [(8, "from_script"), (23, "from_macro")] {
@@ -2613,7 +2626,8 @@ fn policy_consent_is_local_and_generated_rust_resolves_after_restart() {
         fs::read_to_string(root.join("src/lib.rs")).unwrap(),
         original
     );
-    platform.begin_shutdown();
+    let ending = platform.begin_shutdown().unwrap();
+    ending.shutdown(Duration::from_secs(20)).unwrap();
     drop(platform);
 
     let mut reopened = launch();
@@ -4370,12 +4384,15 @@ fn cursor_modules_use_the_resolved_package_and_run_all_exact_batches() {
             platform
                 .view_event(&results, ViewEvent::TreeActivate("test:0:0".into()))
                 .unwrap();
-            let Some(ViewContent::Source(source)) = platform.document_content(active(&platform).0)
-            else {
-                panic!("no source");
-            };
-            let place = source.reveal.map(|reveal| reveal.point);
-            assert_eq!(place, Some(TextPoint::new(2, 12)));
+            settle(
+                &mut platform,
+                "the test is shown in its source",
+                |platform| {
+                    let content = platform.document_content(active(platform).0);
+                    matches!(content, Some(ViewContent::Source(source))
+                    if source.reveal.as_ref().map(|it| it.point) == Some(TextPoint::new(2, 12)))
+                },
+            );
         } else {
             assert_eq!(
                 results[2..5],

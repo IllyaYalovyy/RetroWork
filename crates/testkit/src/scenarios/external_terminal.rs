@@ -1,5 +1,6 @@
 //! Exercises terminal controls and reads the receipts written by the shell.
 
+use retrowork_platform::here;
 use std::{fs, os::unix::fs::PermissionsExt, path::Path};
 
 use super::*;
@@ -77,7 +78,9 @@ pub fn seed_terminal(directory: &Path, native: bool) -> Outcome {
             "name = 'Terminal test'\nunit = 'terminal-fixture'\ntarget = 'bin:terminal-fixture'\n[environment]\nACTIVE_RUN_SECRET = 'secret-from-run-config'",
         ).map_err(|error| format!("write run configuration fixture: {error}"))?);
     }
-    config.create(&directory.join(PROJECT))
+    config
+        .create(here().files(), &directory.join(PROJECT))
+        .map(drop)
 }
 
 const LAUNCHER: &str = r#"#!/usr/bin/env python3

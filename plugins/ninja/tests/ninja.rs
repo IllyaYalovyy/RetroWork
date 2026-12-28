@@ -25,7 +25,7 @@ fn fixture() -> (tempfile::TempDir, PathBuf) {
         .unwrap();
     }
     retrowork_projects::config::ProjectConfig::new("ninja".into(), "ninja".into(), vec![])
-        .create(&root)
+        .create(here().files(), &root)
         .unwrap();
     (directory, root)
 }
@@ -95,7 +95,10 @@ fn native_build_run_test_and_custom_clean_share_the_project_lifecycle() {
         platform
             .execute(&CommandId::new(command).unwrap(), None)
             .unwrap();
-        settle(&mut platform, |platform| !workspace(platform).is_running());
+        settle(&mut platform, |platform| {
+            let workspace = workspace(platform);
+            !workspace.is_preparing() && !workspace.is_running()
+        });
         let Some(ViewContent::Text(output)) =
             platform.view_content(&ViewId::literal(retrowork_projects::VIEW_OUTPUT))
         else {
@@ -114,16 +117,18 @@ fn native_build_run_test_and_custom_clean_share_the_project_lifecycle() {
 #[test]
 fn target_policy_and_invalid_discovery_remain_provider_owned() {
     let (_directory, root) = fixture();
-    assert!(NinjaProvider.detect(&root));
-    assert!(!NinjaProvider.detect(&root.join("missing")));
+    let here = here();
+    let files = here.files();
+    assert!(NinjaProvider.detect(files, &root));
+    assert!(!NinjaProvider.detect(files, &root.join("missing")));
     let captured = task::capture(
-        &here(),
+        &here,
         &NinjaProvider.discovery(&root),
         16384,
         Duration::from_secs(10),
     )
     .unwrap();
-    let project = NinjaProvider.parse_discovery(&root, &captured).unwrap();
+    let project = (NinjaProvider.parse_discovery(files, &root, &captured)).unwrap();
     let target = Scope::Target {
         unit: "build".into(),
         target: "hello".into(),
@@ -197,6 +202,7 @@ fn target_policy_and_invalid_discovery_remain_provider_owned() {
         assert!(
             NinjaProvider
                 .parse_discovery(
+                    files,
                     &root,
                     &Captured {
                         stdout: stdout.into(),
@@ -210,6 +216,7 @@ fn target_policy_and_invalid_discovery_remain_provider_owned() {
     assert!(
         NinjaProvider
             .parse_discovery(
+                files,
                 &root,
                 &Captured {
                     stdout: String::new(),

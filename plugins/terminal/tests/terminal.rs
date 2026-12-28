@@ -1,5 +1,6 @@
 //! The Terminal module through the platform's public API, with a real shell.
 
+use retrowork_host::{files::Files, work::Works};
 use std::{
     collections::BTreeMap,
     fs,
@@ -18,7 +19,7 @@ use retrowork_projects::{
     ActionDefinition, ActionId, BuildConfiguration, COMMAND_OPEN, COMMAND_RERUN_LAST, COMMAND_RUN,
     COMMAND_SELECT_RUN, Interpretation, Project, ProjectProvider, ProjectRegistry,
     ProjectWorkspace, ProjectsModule, Request, STANDARD_ACTIONS, Scope, Target as ProjectTarget,
-    TargetKind, Unit,
+    TargetKind, Unit, share_provider,
 };
 use retrowork_terminal::{
     COMMAND_CLEAR, COMMAND_CLOSE, COMMAND_COPY, COMMAND_NEW, COMMAND_OPEN as COMMAND_OPEN_HERE,
@@ -44,6 +45,10 @@ impl Module for Greeter {
             .depends_on(Dependency::literal(retrowork_projects::MODULE_ID, "^0.1"))
     }
 
+    fn works(&self, works: &mut Works) {
+        share_provider(works, Arc::new(Greeter));
+    }
+
     fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
         cx.require_service::<ProjectRegistry>()?
             .register(cx, Arc::new(Greeter))
@@ -63,7 +68,7 @@ impl ProjectProvider for Greeter {
         STANDARD_ACTIONS
     }
 
-    fn detect(&self, folder: &Path) -> bool {
+    fn detect(&self, _: &Files, folder: &Path) -> bool {
         folder.join("greet").is_file()
     }
 
@@ -75,7 +80,7 @@ impl ProjectProvider for Greeter {
         ProcessSpec::new("true", folder)
     }
 
-    fn parse_discovery(&self, folder: &Path, _: &Captured) -> Result<Project, String> {
+    fn parse_discovery(&self, _: &Files, folder: &Path, _: &Captured) -> Result<Project, String> {
         let target = ProjectTarget {
             id: "greet".into(),
             name: "greet".into(),
@@ -119,7 +124,7 @@ impl ProjectProvider for Greeter {
         Ok(ProcessSpec::new("/bin/sh", &project.root).args(["-c", script]))
     }
 
-    fn interpret(&self, _: &Project, _: &OutputLine) -> Vec<Interpretation> {
+    fn interpret(&self, _: &Files, _: &Project, _: &OutputLine) -> Vec<Interpretation> {
         Vec::new()
     }
 }

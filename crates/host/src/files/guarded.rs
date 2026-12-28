@@ -12,6 +12,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use notify::RecursiveMode;
+
 use super::{
     Attributes, ChangeHandler, Disk, Entries, File, FileSystem, Files, Handle, Metadata, Open,
     Watcher,
@@ -26,6 +28,8 @@ pub enum Access {
     Change,
     /// It gets other permission bits, another owner or other attributes.
     Properties,
+    /// Somebody begins to follow its changes.
+    Watch,
 }
 
 type Guard = Arc<dyn Fn(Access, &Path) -> io::Result<()> + Send + Sync>;
@@ -214,7 +218,27 @@ impl FileSystem for Guarded {
     }
 
     fn watcher(&self, changed: ChangeHandler) -> notify::Result<Box<dyn Watcher>> {
-        self.files.watcher(changed)
+        Ok(Box::new(GuardedWatcher {
+            watcher: self.files.watcher(changed)?,
+            guard: self.clone(),
+        }))
+    }
+}
+
+/// A watcher of a [`Guarded`].
+struct GuardedWatcher {
+    watcher: Box<dyn Watcher>,
+    guard: Guarded,
+}
+
+impl Watcher for GuardedWatcher {
+    fn watch(&mut self, path: &Path, depth: RecursiveMode) -> notify::Result<()> {
+        self.guard.ask(Access::Watch, path)?;
+        self.watcher.watch(path, depth)
+    }
+
+    fn unwatch(&mut self, path: &Path) -> notify::Result<()> {
+        self.watcher.unwatch(path)
     }
 }
 

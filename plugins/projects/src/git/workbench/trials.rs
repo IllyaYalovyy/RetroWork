@@ -1,16 +1,17 @@
 //! Finds the changes in a review that no test notices: each one is taken back
 //! by itself, and the tests run without it.
 
-use std::thread::{self, JoinHandle};
-
-use retrowork_host::work::Cancellation;
-use retrowork_platform::review::ReviewFile;
+use retrowork_host::work::Told;
+use retrowork_platform::{
+    host::Running,
+    review::{ReviewFile, TriedChanges},
+};
 
 use super::{
     review::{Review, shown_text},
     *,
 };
-use crate::git::without::{Changed, Job};
+use crate::git::without::{Changed, TryChanges};
 
 /// Runs the tests without each change, one after the other.
 pub(super) const TRY: &str = "git.try-changes";
@@ -20,29 +21,14 @@ pub(super) const STOP: &str = "git.stop-trying-changes";
 const TITLE: &str = "Find Changes That No Test Notices";
 const NO_REVIEW: &str = "Open the review of your changes first";
 
-/// What a thread does with the review that its tests are for.
-type News = Box<dyn FnOnce(&Review, &mut Shell) + Send>;
-
-/// The runs of the tests that were started.
-#[derive(Default)]
-pub(super) struct Trials {
-    count: Cell<u64>,
-    threads: RefCell<Vec<JoinHandle<()>>>,
-}
-
 /// The runs of the tests for one review. Dropping this ends them.
 pub(super) struct Trying {
-    pub(super) number: u64,
     /// How many changes were tried, and how many will be, which is zero until
     /// that is known.
     pub(super) progress: (usize, usize),
-    stop: Cancellation,
-}
-
-impl Drop for Trying {
-    fn drop(&mut self) {
-        self.stop.cancel();
-    }
+    /// The texts of the changed files.
+    pub(super) texts: BTreeMap<PathBuf, Arc<TriedChanges>>,
+    _running: Running,
 }
 
 impl Git {
@@ -53,7 +39,7 @@ impl Git {
         let id = CommandId::literal(TRY);
         let (git, available) = (self.clone(), self.clone());
         let command = CommandDefinition::new(id.clone(), TITLE, move |cx| {
-            git.try_changes(cx.shell).map_err(CommandError::failed)
+            git.try_changes(cx).map_err(CommandError::failed)
         });
         cx.register_command(command.available_when(move |shell, _, _| {
             let review = available.front_review(shell).ok_or(NO_REVIEW)?;
@@ -93,20 +79,21 @@ impl Git {
 
     /// Has the tests run without each change of the review in front, with the
     /// texts that the editors have.
-    fn try_changes(&self, shell: &mut Shell) -> Result<(), String> {
+    fn try_changes(&self, cx: &mut CommandContext<'_>) -> Result<(), String> {
+        let shell = &mut *cx.shell;
         let review = self.front_review(shell).ok_or(NO_REVIEW)?;
         let setup = self.workspace.test_setup(&review.root)?;
         let changed = |file: &Arc<ReviewFile>| {
             let (base, saved) = (file.base.as_ref()?, file.working.as_ref()?);
+            self.workspace.language(&file.file)?;
             Some(Changed {
                 file: file.file.clone(),
                 base: Arc::clone(base),
                 text: shown_text(shell, &file.file).unwrap_or_else(|| Arc::clone(saved)),
                 whitespace: file.whitespace,
-                language: self.workspace.language(&file.file)?,
             })
         };
-        let files = review.model().files.iter().filter_map(changed).collect();
+        let files: Vec<_> = (review.model().files.iter()).filter_map(changed).collect();
         // What was built before has to be in the folder, too.
         let project = &setup.project.root;
         let is_below = review.root.starts_with(project);
@@ -116,70 +103,48 @@ impl Git {
             .filter(|session| session.status().dirty && session.path().starts_with(&root))
             .map(|session| (session.path(), session.text().to_string()))
             .collect();
-        let job = Job {
+        let texts = files.iter().map(|file| {
+            let tried = TriedChanges {
+                base: Arc::clone(&file.base),
+                text: Arc::clone(&file.text),
+                changes: Vec::new(),
+            };
+            (file.file.clone(), Arc::new(tried))
+        });
+        let texts = texts.collect();
+        let work = TryChanges {
             root,
-            space: self.workspace.trial_space(),
             setup,
             files,
             unsaved,
         };
-        let trying = Trying {
-            number: self.trials.count.get() + 1,
-            progress: (0, 0),
-            stop: Cancellation::default(),
-        };
-        self.trials.count.set(trying.number);
-        self.start_trials(job, &trying, review.root.clone())?;
-        review.show_trying(Some(trying));
-        shell.set_status("The tests run without each change. The files stay as they are.");
-        Ok(())
-    }
-
-    /// Runs the tests on a thread. What they tell goes to the review of the
-    /// worktree at `root`.
-    fn start_trials(&self, job: Job, trying: &Trying, root: PathBuf) -> Result<(), String> {
-        let (inbox, number, stop) = (self.inbox.clone(), trying.number, trying.stop.clone());
-        let work = move || {
-            let tell = |news: News| {
-                let root = root.clone();
-                // Without a window there is nobody to tell.
-                let _ = inbox.post_blocking(Box::new(move |cx| {
-                    let git = cx.services.get::<Git>();
-                    if let Some(review) = git.and_then(|git| git.review_of(&root)) {
-                        news(&review, cx.shell);
-                    }
-                }));
+        let shown = Rc::downgrade(&review);
+        let running = cx.services.host().start(work, move |told, cx| {
+            let Some(review) = shown.upgrade() else {
+                return;
             };
-            let result = job.run(&stop, |news| {
-                tell(Box::new(move |review, _| {
-                    review.hear_of_trials(number, news)
-                }));
-            });
-            tell(Box::new(move |review, shell| {
-                match (review.tried_all(number), result) {
-                    (Some(counts), Ok(left_out)) => shell.set_status(summary(counts, left_out)),
-                    // It stays in view for a user who did something else.
-                    (Some(_), Err(problem)) => shell.report_failure(problem),
-                    (None, _) => {}
-                }
-            }));
-        };
-        let thread = thread::Builder::new()
-            .name("try-changes".into())
-            .spawn(work);
-        let thread = thread.map_err(|error| format!("Cannot start a thread: {error}"))?;
-        let mut threads = self.trials.threads.borrow_mut();
-        threads.retain(|thread| !thread.is_finished());
-        threads.push(thread);
+            match told {
+                Told::Event(news) => review.hear_of_trials(news),
+                Told::Ended(result) => end_trials(&review, result, cx.shell),
+            }
+        });
+        review.show_trying(Some(Trying {
+            progress: (0, 0),
+            texts,
+            _running: running,
+        }));
+        (cx.shell).set_status("The tests run without each change. The files stay as they are.");
         Ok(())
     }
+}
 
-    /// Stops all runs. The threads end once their folders are deleted.
-    pub(super) fn end_trials(&self) -> Vec<JoinHandle<()>> {
-        for review in self.reviews.list() {
-            review.show_trying(None);
-        }
-        self.trials.threads.take()
+/// Says what the runs for `review` showed.
+fn end_trials(review: &Review, result: Result<usize, String>, shell: &mut Shell) {
+    let counts = review.tried_all();
+    match result {
+        Ok(left_out) => shell.set_status(summary(counts, left_out)),
+        // It stays in view for a user who did something else.
+        Err(problem) => shell.report_failure(problem),
     }
 }
 

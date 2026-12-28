@@ -8,6 +8,7 @@
 //! discovery worker, so the first frame never waits for them.
 
 use super::*;
+use discovery::OpenMode;
 use retrowork_platform::counted;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -205,7 +206,7 @@ impl ProjectWorkspace {
             let Some(next) = next else {
                 return self.finish_restoring(cx);
             };
-            match self.open_directory(next.root.clone(), discovery::OpenMode::Reopen, None, cx) {
+            match self.open_directory(next.root.clone(), OpenMode::Reopen, None, cx) {
                 Ok(()) => return,
                 Err(error) => self.skip_restored(&next.root, &error.to_string(), cx),
             }
@@ -243,44 +244,26 @@ impl ProjectWorkspace {
         self.configurations_changed(cx);
     }
 
-    /// Opens the recent project `directory`. A folder that is gone or needs
-    /// shared metadata is removed from the list and named in a message.
+    /// Opens the recent project `directory`. A folder that is gone or needs shared
+    /// metadata leaves the list, and the user is told.
     pub(super) fn open_recent(
         &self,
         directory: &str,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
-        let root = PathBuf::from(directory);
-        let problem =
-            if !root.is_dir() {
-                Some("no longer exists")
-            } else if !root.join(config::CONFIG_PATH).is_file()
-                && !self.registry.providers().iter().any(|provider| {
-                    provider.opens_without_configuration() && provider.detect(&root)
-                })
-            {
-                Some("is no longer a configured project")
-            } else {
-                None
-            };
-        if let Some(problem) = problem {
-            self.state
-                .borrow_mut()
-                .recent
-                .retain(|known| known != &root);
-            let message = format!(
-                "{} {problem}; it was removed from Recent Projects",
-                root.display()
-            );
-            cx.shell
-                .trace_mut()
-                .record("project.recent_removed", root.display().to_string());
-            cx.shell.output().append(&message, Tone::Warning);
-            cx.shell.set_status(message);
-            return Ok(());
-        }
         files::show_tree(cx.shell);
-        self.open_directory(root, discovery::OpenMode::Reopen, None, cx)
+        self.open_directory(directory.into(), OpenMode::Recent, None, cx)
+    }
+
+    /// Takes a folder off the recent projects and tells the user why.
+    pub(super) fn forget_recent(&self, root: &Path, problem: &str, cx: &mut CommandContext<'_>) {
+        let recent = &mut self.state.borrow_mut().recent;
+        recent.retain(|known| known != root);
+        let root = root.display().to_string();
+        let message = format!("{root} {problem}; it was removed from Recent Projects");
+        cx.shell.trace_mut().record("project.recent_removed", root);
+        cx.shell.output().append(&message, Tone::Warning);
+        cx.shell.set_status(message);
     }
 
     /// File > Recent Projects: one entry for each recent project.

@@ -9,6 +9,8 @@ pub mod codes;
 mod connection;
 pub mod files;
 pub mod place;
+pub mod programs;
+mod raw_path;
 mod route;
 mod run;
 mod running;
@@ -17,8 +19,9 @@ mod wire;
 pub mod work;
 
 pub use connection::{Connection, serve};
+pub use raw_path::RawPath;
 pub use route::Route;
-pub use run::{Run, RunEnd, RunEvent, Stop};
+pub use run::{Run, RunEnd, RunEvent, Stop, run};
 
 /// Locks a value. What another thread did to it before it broke off is kept, as
 /// each change of a locked value here is complete in itself.

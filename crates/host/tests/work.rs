@@ -1,7 +1,9 @@
 //! Works run the same in this program and in a helper.
 
 use std::{
-    os::unix::net::UnixStream,
+    collections::BTreeMap,
+    ffi::OsStr,
+    os::unix::{ffi::OsStrExt as _, net::UnixStream},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -14,8 +16,8 @@ use std::{
 
 use async_io::Async;
 use retrowork_host::{
-    Connection, Route,
-    files::{Files, Memory},
+    Connection, RawPath, Route,
+    files::{Files, Kind, Memory},
     place::Place,
     serve,
     work::{Link, Lost, Never, Question, Sink, Told, Work, Works},
@@ -40,6 +42,33 @@ impl Question for FirstLine {
             "{} {words:?}",
             text.lines().next().unwrap_or_default()
         ))
+    }
+
+    fn lost(lost: Lost) -> Self::Answer {
+        Err(lost.into())
+    }
+}
+
+/// What a folder has, and whether that is a folder. Goes on with `below`.
+#[derive(Serialize, Deserialize)]
+struct Names {
+    folder: PathBuf,
+    below: Option<RawPath>,
+}
+
+impl Question for Names {
+    const NAME: &'static str = "names";
+    type Answer = Result<BTreeMap<RawPath, bool>, String>;
+
+    fn answer(self, place: &Place) -> Self::Answer {
+        let below = self.below.as_deref().unwrap_or(Path::new(""));
+        let entries = place.files().read_dir(&self.folder.join(below));
+        let entries = entries.map_err(|error| error.to_string())?;
+        let entries =
+            entries.map(|entry| entry.map(|it| (it.name.into(), it.kind == Kind::Folder)));
+        entries
+            .collect::<Result<_, _>>()
+            .map_err(|error| error.to_string())
     }
 
     fn lost(lost: Lost) -> Self::Answer {
@@ -120,8 +149,12 @@ struct Name(PathBuf);
 
 /// A name that cannot be sent.
 fn unreadable() -> Name {
-    use std::os::unix::ffi::OsStrExt as _;
-    Name(std::ffi::OsStr::from_bytes(b"\xff").into())
+    Name(OsStr::from_bytes(b"\xff").into())
+}
+
+/// A folder with a name that is no text.
+fn cafe() -> &'static Path {
+    Path::new(OsStr::from_bytes(b"caf\xe9"))
 }
 
 impl Work for Broken {
@@ -154,9 +187,14 @@ impl Work for Broken {
 fn place() -> Place {
     let files: Files = Arc::new(Memory::new());
     files.write(Path::new("/note"), b"one\ntwo").unwrap();
+    let below = Path::new("/found").join(cafe());
+    files.create_dir_all(&below).unwrap();
+    files.write(Path::new("/found/plain"), b"").unwrap();
+    files.write(&below.join("menu"), b"").unwrap();
     let mut works = Works::default();
     works
         .add::<FirstLine>()
+        .add::<Names>()
         .add::<Sums>()
         .add::<Flood>()
         .add::<Broken>();
@@ -342,6 +380,30 @@ fn a_work_that_breaks_says_why() {
             };
             assert!(told.starts_with(reason), "{told}");
         }
+    });
+}
+
+#[test]
+fn names_that_are_no_text_travel_as_they_are() {
+    both_ways(|route| {
+        let names = |below: Option<RawPath>| {
+            let folder = "/found".into();
+            ask(route, Names { folder, below }).unwrap()
+        };
+        let found = names(None);
+        let expected = [(cafe(), true), (Path::new("plain"), false)];
+        assert!(
+            found
+                .iter()
+                .map(|(name, is_folder)| (&**name, *is_folder))
+                .eq(expected)
+        );
+        // A name that was told can be asked for.
+        let (first, _) = found.into_iter().next().unwrap();
+        assert_eq!(
+            names(Some(first)),
+            BTreeMap::from([(Path::new("menu").into(), false)])
+        );
     });
 }
 

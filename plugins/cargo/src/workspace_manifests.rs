@@ -6,13 +6,11 @@ use std::{
 };
 
 use glob::{MatchOptions, Pattern};
-use retrowork_host::work::Cancellation;
-use retrowork_platform::document_file::DocumentFile;
+use retrowork_host::{files::Files, work::Cancellation};
+use retrowork_platform::document_file::{DocumentFile, FileError, identity};
 use retrowork_projects::MAX_DISCOVERY_BYTES;
 use serde::Deserialize;
 use toml::Table;
-
-use crate::identity;
 
 /// Bounds the paths retained by the preflight walk independently of manifest sizes.
 const MAX_MANIFESTS: usize = 16_384;
@@ -84,6 +82,7 @@ impl Manifest {
 /// Walks saved workspace members and reachable local dependencies. Keeps invalid
 /// members eligible so their editor corrections can be saved before discovery.
 pub(super) fn candidates(
+    files: &Files,
     root: &Path,
     open_paths: &[PathBuf],
     unsaved_paths: &BTreeSet<PathBuf>,
@@ -92,7 +91,7 @@ pub(super) fn candidates(
     check_cancelled(cancellation)?;
     let mut remaining = MAX_DISCOVERY_BYTES as u64;
     let root_manifest = root.join("Cargo.toml");
-    let Some(manifest) = read_manifest(&root_manifest, &mut remaining)? else {
+    let Some(manifest) = read_manifest(files, &root_manifest, &mut remaining)? else {
         return Ok(None);
     };
     let empty_workspace = Workspace::default();
@@ -135,11 +134,12 @@ pub(super) fn candidates(
     while let Some((directory, explicit)) = queue.pop_front() {
         check_cancelled(cancellation)?;
         let path = directory.join("Cargo.toml");
-        let unsaved = unsaved_paths.contains(&path) || unsaved_paths.contains(&identity(&path));
+        let unsaved =
+            unsaved_paths.contains(&path) || unsaved_paths.contains(&identity(files, &path));
         let member = if explicit && unsaved {
             None
         } else {
-            read_manifest(&path, &mut remaining)?
+            read_manifest(files, &path, &mut remaining)?
         };
         if !explicit
             && member.as_ref().is_some_and(|member| {
@@ -169,10 +169,12 @@ pub(super) fn candidates(
     Ok(Some(eligible))
 }
 
-fn read_manifest(path: &Path, remaining: &mut u64) -> Result<Option<Manifest>, String> {
-    use retrowork_platform::document_file::FileError;
-    let here = retrowork_platform::here();
-    match DocumentFile::open_budgeted(here.files(), path, MAX_DISCOVERY_BYTES as u64, remaining) {
+fn read_manifest(
+    files: &Files,
+    path: &Path,
+    remaining: &mut u64,
+) -> Result<Option<Manifest>, String> {
+    match DocumentFile::open_budgeted(files, path, MAX_DISCOVERY_BYTES as u64, remaining) {
         Ok(file) => Ok(toml::from_str(&file.text()).ok()),
         Err(FileError::TooLarge(_)) => {
             Err("Cargo workspace manifests exceed the preflight read limit".into())

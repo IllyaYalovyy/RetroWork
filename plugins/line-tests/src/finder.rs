@@ -2,21 +2,18 @@
 
 use std::{
     cell::RefCell,
-    iter,
     ops::Range,
     path::{Path, PathBuf},
     rc::Rc,
-    sync::mpsc,
-    thread::{self, JoinHandle},
-    time::Duration,
 };
 
-use retrowork_host::work::Cancellation;
+use retrowork_host::work::Told;
 use retrowork_platform::{
-    CommandContext, CommandError, DocumentId, Inbox, ModuleResource, Shell, ShutdownWorker,
-    TableRow, Tone, ViewId, document_session::DocumentSession,
+    CommandContext, CommandError, DocumentId, ModuleResource, Shell, TableRow, Tone, ViewId,
+    document_session::DocumentSession,
+    host::{Host, Running},
 };
-use retrowork_projects::{CoveringJob, CoveringNews, ProjectWorkspace, Scope, TestsOf};
+use retrowork_projects::{CoveringNews, FindCoveringTests, ProjectWorkspace, Scope, TestsOf};
 use ropey::Rope;
 
 use crate::{
@@ -24,14 +21,13 @@ use crate::{
     lines::{Found, Test},
 };
 
-/// How long news are collected until the window takes them in.
-const PAUSE: Duration = Duration::from_millis(100);
 /// The most searches whose results are kept.
 const MAX_SEARCHES: usize = 8;
 /// The most tests that are started at once, because their names go into a command.
 pub(crate) const MAX_RUN: usize = 100;
 
 const NOT_IN_PACKAGE: &str = "Open a source file of a project first";
+const STOPPED: &str = "This was stopped";
 
 /// The package whose lines are looked at.
 #[derive(Clone, PartialEq, Eq)]
@@ -52,15 +48,6 @@ pub(crate) enum Step {
     Done,
 }
 
-/// Stops a search when it is dropped.
-struct Stop(Cancellation);
-
-impl Drop for Stop {
-    fn drop(&mut self) {
-        self.0.cancel();
-    }
-}
-
 /// Looks at which lines of a package some tests run.
 pub(crate) struct Search {
     number: u64,
@@ -69,7 +56,8 @@ pub(crate) struct Search {
     pub(crate) step: Step,
     /// What is known. It is from the search before this one until the tests are built.
     pub(crate) found: Option<Found>,
-    stop: Stop,
+    /// Finds more. Dropping it ends that.
+    running: Option<Running>,
 }
 
 /// Identifies what an answer is about: a text, lines of it, and what was known.
@@ -122,10 +110,8 @@ pub(crate) struct State {
 /// Knows which tests run which lines, once the user asked for that.
 pub(crate) struct Finder {
     pub(crate) workspace: Rc<ProjectWorkspace>,
-    inbox: Inbox,
+    host: Host,
     pub(crate) state: RefCell<State>,
-    /// Runs the last search.
-    thread: RefCell<Option<JoinHandle<()>>>,
 }
 
 /// The lines with the selected text or with the caret, counted from zero.
@@ -134,54 +120,31 @@ fn lines_of(session: &DocumentSession) -> Range<usize> {
     session.selected_rows().unwrap_or(caret..caret + 1)
 }
 
-/// Runs `job`, and hands on what it tells. What it tells within a short time goes
-/// together.
-fn work(job: CoveringJob, stop: &Cancellation, number: u64, inbox: &Inbox) {
-    // Without a window there is nobody to tell.
-    let update = |change: Box<dyn FnOnce(&mut Search) + Send>| {
-        let _ = inbox.post_blocking(Box::new(move |cx| {
-            if let Some(finder) = cx.services.get::<Finder>() {
-                finder.update(number, change);
-            }
-        }));
-    };
-    let (sender, news) = mpsc::channel();
-    let ended = thread::scope(|scope| {
-        let job = scope.spawn(move || {
-            job(stop, &|news| {
-                let _ = sender.send(news);
-            })
-        });
-        while let Ok(first) = news.recv() {
-            thread::sleep(PAUSE);
-            let news: Vec<_> = iter::once(first).chain(news.try_iter()).collect();
-            update(Box::new(|search| {
-                news.into_iter().for_each(|news| search.hear(news));
-            }));
-        }
-        let panicked = |_| Err("This ended unexpectedly".into());
-        job.join().unwrap_or_else(panicked)
-    });
-    update(Box::new(|search| {
-        search.step = ended.map_or_else(Step::Failed, |()| Step::Done);
-    }));
-}
-
 impl Search {
     pub(crate) fn is_running(&self) -> bool {
         matches!(self.step, Step::Building(_) | Step::Running)
     }
 
-    fn hear(&mut self, news: CoveringNews) {
-        match news {
-            CoveringNews::Building(doing) => self.step = Step::Building(Some(doing)),
-            CoveringNews::Built { tests, sources } => {
-                self.step = Step::Running;
-                self.found = Some(Found::new(tests, sources));
+    fn hear(&mut self, told: Told<Vec<CoveringNews>, Result<(), String>>) {
+        let news = match told {
+            Told::Event(news) => news,
+            Told::Ended(ended) => {
+                self.running = None;
+                self.step = ended.map_or_else(Step::Failed, |()| Step::Done);
+                return;
             }
-            CoveringNews::Ran(test) => {
-                if let Some(found) = &mut self.found {
-                    found.add(test);
+        };
+        for news in news {
+            match news {
+                CoveringNews::Building(doing) => self.step = Step::Building(Some(doing)),
+                CoveringNews::Built { tests, sources } => {
+                    self.step = Step::Running;
+                    self.found = Some(Found::new(tests, sources));
+                }
+                CoveringNews::Ran(test) => {
+                    if let Some(found) = &mut self.found {
+                        found.add(test);
+                    }
                 }
             }
         }
@@ -205,12 +168,11 @@ impl State {
 }
 
 impl Finder {
-    pub(crate) fn new(workspace: Rc<ProjectWorkspace>, inbox: Inbox) -> Self {
+    pub(crate) fn new(workspace: Rc<ProjectWorkspace>, host: Host) -> Self {
         Self {
             workspace,
-            inbox,
+            host,
             state: RefCell::default(),
-            thread: RefCell::default(),
         }
     }
 
@@ -258,32 +220,29 @@ impl Finder {
     ) -> Result<(), CommandError> {
         let (file, package) = self.looked_at(cx.shell).map_err(CommandError::Failed)?;
         let finder = Rc::clone(self);
-        (self.workspace).find_covering_tests(&file, of, cx, move |job, cx| {
-            if let Err(problem) = finder.start(package.clone(), of, job) {
-                cx.shell.report_failure(problem);
-            }
+        (self.workspace).find_covering_tests(&file, of, cx, move |asked, _| {
+            finder.start(package.clone(), of, asked);
         })
     }
 
-    /// Runs `job` on a thread, once the search before this one has ended.
-    fn start(&self, package: Package, of: TestsOf, job: CoveringJob) -> Result<(), String> {
+    /// Starts to find what is `asked`. This ends the search before.
+    fn start(&self, package: Package, of: TestsOf, asked: FindCoveringTests) {
         self.stop();
         let state = &mut *self.state.borrow_mut();
         state.count += 1;
         state.version += 1;
-        let (number, stop) = (state.count, Cancellation::default());
-        let (stopped, inbox) = (stop.clone(), self.inbox.clone());
-        let former = self.thread.take();
-        let thread = thread::Builder::new()
-            .name("line-tests".into())
-            .spawn(move || {
-                if let Some(former) = former {
-                    let _ = former.join();
-                }
-                work(job, &stopped, number, &inbox);
-            })
-            .map_err(|error| format!("Cannot start a thread: {error}"))?;
-        self.thread.replace(Some(thread));
+        let number = state.count;
+        let running = self.host.start(asked, move |told, cx| {
+            let Some(finder) = cx.services.get::<Finder>() else {
+                return;
+            };
+            let state = &mut *finder.state.borrow_mut();
+            let mut searches = state.searches.iter_mut();
+            if let Some(search) = searches.find(|search| search.number == number) {
+                search.hear(told);
+                state.version += 1;
+            }
+        });
         let known = (state.searches.iter())
             .position(|search| search.of == of && search.package == package)
             .map(|former| state.searches.remove(former));
@@ -296,24 +255,17 @@ impl Finder {
             of,
             step: Step::Building(None),
             found: known.and_then(|former| former.found),
-            stop: Stop(stop),
+            running: Some(running),
         });
-        Ok(())
-    }
-
-    /// Changes the search with this number, unless another one took its place.
-    fn update(&self, number: u64, change: impl FnOnce(&mut Search)) {
-        let state = &mut *self.state.borrow_mut();
-        if let Some(search) = (state.searches.iter_mut()).find(|search| search.number == number) {
-            change(search);
-            state.version += 1;
-        }
     }
 
     /// Ends the search that runs. What it found stays.
     pub(crate) fn stop(&self) {
-        for search in &self.state.borrow().searches {
-            search.stop.0.cancel();
+        let state = &mut *self.state.borrow_mut();
+        for search in (state.searches.iter_mut()).filter(|search| search.is_running()) {
+            search.running = None;
+            search.step = Step::Failed(STOPPED.into());
+            state.version += 1;
         }
     }
 
@@ -344,27 +296,30 @@ impl Finder {
         {
             return Some(Rc::clone(answer));
         }
-        let answer = Rc::new(self.look_up(&state.searches, &file, &session.text(), lines)?);
+        // The tools tell a source by its path without links.
+        let source = document.backing_file().unwrap_or(&file);
+        let answer = self.look_up(&state.searches, &file, source, &session.text(), lines)?;
+        let answer = Rc::new(answer);
         state.answer = Some((question, Rc::clone(&answer)));
         Some(answer)
     }
 
     /// Looks up what the `searches` found about `lines` of `text`, which `file` has
-    /// now.
+    /// now. The searches know it as `source`.
     fn look_up(
         &self,
         searches: &[Search],
         file: &Path,
+        source: &Path,
         text: &Rope,
         lines: Range<usize>,
     ) -> Option<Answer> {
         let package = self.package_of(file)?;
-        let path = file.canonicalize().unwrap_or_else(|_| file.to_owned());
         let found = (searches.iter())
             .filter(|search| search.package == package)
             .filter_map(|search| search.found.as_ref());
         let about: Vec<_> = found
-            .map(|found| found.about(&path, text, &lines))
+            .map(|found| found.about(source, text, &lines))
             .collect();
         let mut tests: Vec<_> = (about.iter())
             .flat_map(|about| about.tests.clone())
@@ -406,22 +361,30 @@ impl Finder {
     }
 
     /// Opens the test in `row` of the list.
-    pub(crate) fn open(&self, row: usize, shell: &mut Shell) -> Result<(), String> {
-        self.select(row, shell);
-        let answer = self.answer(shell).ok_or(NOT_IN_PACKAGE)?;
+    pub(crate) fn open(
+        self: &Rc<Self>,
+        row: usize,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<(), String> {
+        self.select(row, cx.shell);
+        let answer = self.answer(cx.shell).ok_or(NOT_IN_PACKAGE)?;
         let test = answer
             .tests
             .get(row)
             .ok_or("The test is not listed any more")?;
-        let root = &answer.package.root;
-        let place = (self.workspace).open_target_test(root, &test.scope, &test.name, shell)?;
-        self.state.borrow_mut().opened = Some(Opened {
-            file: place.file,
-            lines: place.line - 1..place.line,
-            answer,
-            is_reached: false,
-        });
-        Ok(())
+        let (root, scope) = (&answer.package.root, &test.scope);
+        let (finder, kept) = (Rc::downgrade(self), Rc::clone(&answer));
+        self.workspace
+            .open_target_test(root, scope, &test.name, cx, move |place| {
+                if let Some(finder) = finder.upgrade() {
+                    finder.state.borrow_mut().opened = Some(Opened {
+                        file: place.file,
+                        lines: place.line - 1..place.line,
+                        answer: kept,
+                        is_reached: false,
+                    });
+                }
+            })
     }
 
     pub(crate) fn can_run(&self, shell: &Shell) -> Result<(), String> {
@@ -450,11 +413,5 @@ impl Finder {
 impl ModuleResource for Finder {
     fn shutdown(&self) {
         self.stop();
-    }
-
-    /// The program ends once nothing runs any more and its files are deleted.
-    fn begin_shutdown(&self) -> Option<ShutdownWorker> {
-        self.shutdown();
-        self.thread.take().map(ShutdownWorker::from)
     }
 }

@@ -120,7 +120,16 @@ one. Requests to a work never wait: one that takes none for 4,096 requests is en
 A place knows its programs and works. `Route::close` asks all to end and waits for that;
 `Route::kill_programs` kills the programs at once. What has to come before all works,
 such as taking back an edit that a crash has interrupted, is named with
-`Works::before_all`.
+`Works::before_all`. `programs::launch` starts what goes on without RetroWork, such as
+the terminal of the desktop.
+
+A module can share something with the works of all modules: `Works::share` takes any
+value, and `Place::shared` finds all of a type beside the files. This is how the works of
+Projects find the providers of the build tools and what is known of a language.
+`Host::shared` finds the same in the window.
+
+Paths travel as text. `RawPath` is for names that were found on a disk, which need not be
+UTF-8.
 
 `WatchFiles` of the platform tells a window which of the files that it shows have
 changed. It watches their folders, so it sees a file that is removed or replaced, and
@@ -147,8 +156,9 @@ the next picture, so a program that writes a lot causes one redraw at a time.
 It never waits for the window, which may wait for the grid, except to report
 the end of the program.
 
-Projects says where a shell starts and with which variables (`ShellPlace`), for
-the terminals in the window and those of the desktop. The view gives every key
+Projects finds beside the files where a shell starts, what it is and which variables it
+gets (`FindTerminalCommand`), for the terminals in the window and those of the
+desktop. The view gives every key
 to the terminal that has the keyboard before the shortcuts are looked up;
 `KeyPress::meaning` decides which ones the application keeps. Names of files are
 looked up from the folder of the shell and the eight above it, because Cargo
@@ -168,10 +178,11 @@ program wrote after its end.
 
 Projects resolves the active root and tree selection when the command
 runs. Cargo supplies shell variables from the same project facts used
-to pin its tools. A background worker starts the launcher with literal
-arguments and reaps it after exit. The shell command sets its directory
-and toolchain after delegation to a terminal server. Projects reports
-worker and launcher failures in the status bar and Output. An independent
+to pin its tools. The command of the shell comes from the computer of the project, and
+the terminal starts on the one of the user (`OpenTerminal`), with literal
+arguments. That work reaps the launcher after its exit. The shell command sets its
+directory and toolchain after delegation to a terminal server. Projects reports
+failures of the launcher in the status bar and Output. An independent
 process group keeps the launch out of project task cancellation and
 workbench shutdown. The lifetime of the shell and window belongs to the
 terminal. Neither active configuration contributes environment variables.
@@ -984,21 +995,21 @@ with the `ProjectRegistry` service:
 | Provider method | Cargo |
 |---|---|
 | `actions()` | shared Build/Run/Test plus Cargo Check, Clippy, Clean, Build Documentation and Test with Coverage |
-| `detect(directory)` | `Cargo.toml` exists |
+| `detect(files, directory)` | `Cargo.toml` exists |
 | `discovery(directory)` → tool invocation | `cargo metadata --format-version 1 --no-deps` |
-| `parse_discovery(output)` → `Project` | typed workspace packages, default members, targets and declared dependencies |
-| `enrich_discovery(project, invocation, query)` | optional locked, offline resolve graph on the same bounded discovery worker |
+| `parse_discovery(files, directory, output)` → `Project` | typed workspace packages, default members, targets and declared dependencies |
+| `enrich_discovery(project, invocation, tools)` | optional locked, offline resolve graph, with the same bounds as the discovery |
 | `logical_roots(project)` → categorized paths | conventional roots plus workspace manifest and lockfile |
 | `availability(project, action, scope)` → enabled or reason | validates the selection without constructing a process |
 | `plan(project, request)` → tool invocation | Cargo subcommand, supported scope selectors, build settings and output flags |
 | `default_build_configurations(project)` | Debug (dev) and Release (release) |
-| `configuration_facts(project, query)` → facts, on the discovery worker | custom profiles of the workspace manifest, `rustc --print target-list` |
+| `configuration_facts(project, tools)` → facts | custom profiles of the workspace manifest, `rustc --print target-list` |
 | `build_settings(project, facts)` → dialog fields | profile, features, all features, no default features, target triple, Cargo arguments |
 | `check_build_configuration(project, facts, configuration)` | names checked against metadata and facts |
-| `interpret(project, line)` → output lines and diagnostics | `compiler-message` JSON to located diagnostics, including Clippy lint names |
+| `interpret(files, project, line)` → output lines and diagnostics | `compiler-message` JSON to located diagnostics, including Clippy lint names |
 | `produces_documentation(action)` and `documentation_index(project, scope, line)` | Doc opts into the runner's larger limit for stdout records and reads the local HTML index from a matching Cargo `compiler-artifact` record |
-| `prepare_coverage(project, request, spec)` | Gives the Cargo process a private JSON output path and supplies a worker-side reader for successful exits |
-| `covering_tests(project, request, spec, file)` → job | Builds the tests with coverage and runs each of them by itself, to tell which lines it runs in the package of `file` |
+| `prepare_coverage(files, project, build, spec)` | Gives the Cargo process a private JSON output path and supplies the reader of that for successful exits |
+| `covering_tests(place, asked, stop, tell)` | Builds the tests with coverage and runs each of them by itself, to tell which lines it runs in the package of the file |
 
 #### Test coverage
 
@@ -1048,7 +1059,7 @@ so the workbench knows nothing of Cargo.
 
 **Find Changes That No Test Notices** (`git/workbench/trials.rs`,
 `git/without.rs`) takes back each change by itself and runs the same tests in a
-`Trial`, on a thread. The trial keeps all files that Git knows as they are at the
+`Trial` (`TryChanges`). The trial keeps all files that Git knows as they are at the
 start, so the user can go on and save. The tests run once with all changes first,
 because tests that fail anyway tell nothing. Twice the time that they took, and
 one minute more, is the limit for the tests of each later run. When the compiler
@@ -1059,7 +1070,7 @@ tests, and the status bar counts them. `TriedChanges`
 holds the results with the two texts that they are for, and
 `ReviewFile::tried_changes` finds the same changes in the present text. An edited
 change has no result. A module tells with
-`ProjectWorkspace::register_language` which part of a source its tests can
+`share_language` which part of a source its tests can
 check, and which files only the tests need. The Rust module leaves out comments,
 imports, visibility and tests. Files of other languages are not tried.
 
@@ -1067,10 +1078,9 @@ The Cargo module also contributes **File > New Project** and
 **Project > New Package**. Both share the workbench's submitted-name field
 and binary and library actions. New Project hands the selected kind and name
 through GPUI's system folder picker. New Package uses the active Cargo
-workspace root. The worker checks for an existing direct child and runs
+workspace root. The work beside the files checks for an existing direct child and runs
 `cargo new` once in the parent. Cargo owns generation and membership updates.
-The worker returns the outcome through the platform inbox. Projects then uses
-its existing open or reload path, and an opened project always gets a configuration. A fresh workspace model determines whether
+Projects then uses its existing open or reload path, and an opened project always gets a configuration. A fresh workspace model determines whether
 the new manifest became a member. Failures report the destination and retain
 any output Cargo wrote. Discovery failures after creation identify the
 existing workflows for opening or reloading the result.
@@ -1087,15 +1097,18 @@ configuration for source selection and authentication. Path, Git, rename
 and target-specific declarations use the manifest editor.
 
 Projects displays the planned command and working directory before starting
-the usual Build Output task. At approval it checks the originating package,
-the planned invocation and the editor state again. Unsaved or saving
+the usual Build Output task. It looks for the manifests beside the files before it asks,
+and at approval it checks these, the originating package, the planned invocation and
+the editor state again. Unsaved or saving
 workspace manifests and lockfiles block the command. An edit reservation
 keeps the selected manifest, workspace manifest and lockfile available
 to Cargo until the task settles. Cargo owns all writes and error reporting.
 Projects uses its existing reload path after success, failure or Stop.
 
-Providers are pure: they describe invocations and read output, and never
-start processes or touch the UI. A Maven, Go or Gradle provider implements
+Providers describe invocations and read output. They never touch the UI, and what
+reads files or runs a tool gets the files or `Tools` to do it with. The window asks its
+`ProjectRegistry` for a provider to name and plan actions, and the works find the same
+one by its ID, because the module shares it (`share_provider`). A Maven, Go or Gradle provider implements
 the same methods; the scope (project, unit, target) and actions are
 not Cargo-specific. Ninja proves this with real `ninja -t targets all`
 discovery, Build/Run/Test and its custom `ninja.clean` action. Shared actions
@@ -1111,7 +1124,7 @@ missing component. Clean uses the configured artifact location and
 environment across profiles and honors Cargo's dry-run flag. Its narrowest
 selector is a package, so a target selection cleans the owning package. Doc restricts generation to
 selected crates and supports Cargo's library, binary and example selectors.
-The task worker keeps the first matching generated index. Projects publishes
+The work that runs the tool keeps the first matching generated index. Projects publishes
 it for that session only if the current task succeeds without Stop, and
 clears it when the next task starts. The Open Generated Documentation
 command hands the local index to the GPUI workbench to open through the
@@ -1121,15 +1134,18 @@ Build and run configurations are part of the Projects contract. A
 `BuildConfiguration` has a name, environment variables and provider-owned
 settings; a `RunConfiguration` names a launchable target, its arguments,
 working directory and environment, and may pin a build configuration. Build,
-Run and Test use the Projects save and admission pipeline. It rereads the shared
-file, checks the configurations, gives the build configuration and working
+Run and Test use the Projects save and admission pipeline. It has the shared file looked
+at once more while the links of the sources are checked, and starts nothing if the
+configuration in use has changed. It checks the configurations, gives the build configuration and working
 directory to `plan` in a `Request`, adds the environment and writes the
 configuration name and the command line to Build Output. Shared
 configurations are `[[build]]` and `[[run]]` tables of `.retrowork/project.toml`,
 written with `toml_edit` so hand edits and comments stay; a file with errors
-leaves the last valid set in effect. Active choices and values of this machine
-are a TOML file per project in the folder given to
-`ProjectsModule::with_local_state`. The dialog is a Projects view at
+leaves the last valid set in effect. The window follows the files of all open projects
+with the `ConfigFiles` of the platform: a change counts at once, is written after that,
+and is made again in the new text if another program was faster. Active choices and
+values of this machine are a TOML file per project in the folder given to
+`ProjectsModule::with_local_state`, on the user's own computer. The dialog is a Projects view at
 `ViewLocation::Dialog`; the toolbar selectors and Run menu items are commands
 with choices. Other modules read the configuration in effect with
 `build_configuration_at` and observe changes with `observe_configurations`;
@@ -1153,14 +1169,14 @@ The same target and configuration apply throughout. A rerun of failed
 tests can select exact names across batches in that target and uses the
 same invocation bounds.
 
-Projects retains the last successfully started Run or Test in memory,
+Projects retains the last Run or Test that got as far as its tool in memory,
 including its project session ID, target scope, executable arguments,
 effective configuration, working directory and environment. The confirmation
 shows the project and configuration labels, the original scope, and any test
 names explicitly selected in Test Results. It reopens that project's results
 on approval, keeping the editor tab and configuration selections. Replay uses
-the captured settings and current project metadata. Cancelling or failing
-before spawn leaves the previous launch available. A closed project, removed
+the captured settings and current project metadata. A launch that is cancelled or
+refused leaves the previous one available. A closed project, removed
 scope or invalid tool setting prevents replay. A program run at the cursor
 shows its output in Build Output, and the project keeps the previous test run
 for the two test-specific rerun commands.
@@ -1172,13 +1188,14 @@ run, its suites and the tests of the open suites, and beside them the lines of
 the selected test, or the whole Build Output when these are empty for a
 failure or no test is selected. Suites sort their tests once for each change
 of a result. To open a test without a known place, Projects asks the
-`Language` of the suite's main file for its declaration. Rust answers by
-reading the modules that the test's name leads through.
+`Language` of the suite's main file for its declaration (`FindTest`). Rust answers by
+reading the modules that the test's name leads through, beside the files and with the
+texts that are not saved yet.
 
 The current session is separate from pending discovery. Its tree stays visible
 while another directory is discovered; actions wait for discovery to finish.
-Each discovery has a generation and cancellation token. Only its matching,
-uncancelled result can add or select a project session. Each project retains its
+Only one folder is opened at a time, and only what is found in it can add or select a
+project session. Each project retains its
 selection, output, diagnostics and task ownership. Stop cancels discovery or
 the running action. Tree selection is validated into a typed scope; stale
 IDs are rejected without falling back to a project-wide action. Units and
@@ -1186,9 +1203,12 @@ targets have provider-owned identities; target source paths are optional.
 Discovery rejects duplicate or empty IDs. These identities do not yet define
 refresh reconciliation or session restoration across restarts.
 
-Discovery runs on a worker thread with `task::capture_with_cancel` (bounded
-size and time, with process-group cleanup on cancellation). Actions run with `task::spawn`; the provider interprets output on the
-runner thread and the results reach the UI through the inbox in batches.
+All of this runs beside the files. `OpenFolder` looks at a folder and runs the tool that
+describes it, with bounds for size and time. `WatchProject` tells which kind of input has
+changed, and `ReadProject` reads the project again after that. `RunTool` runs the tool of
+an action; the provider interprets the output there, and the results reach the window in
+batches. The window keeps the results of the last task until the next tool runs, and a
+tool that cannot start leaves them.
 Availability is a cheap, side-effect-free provider query. Invocation planning
 runs only when executing an action and validates the scope again.
 
@@ -1793,7 +1813,7 @@ is Rust with nothing but functions, one of them a test. `test_code.rs` puts test
 into the text of the file: into its last test module or a new one, with those of
 the imports that they need.
 
-`trying.rs` runs them on a thread before the user sees any. This happens in a
+`trying.rs` runs them beside the files before the user sees any. This happens in a
 trial, with the text that the editors have. A test or an import with a compiler's
 error in its lines is left out, and the others run again.
 
@@ -1812,8 +1832,8 @@ work:
   of the project, the lines of that are among them. The tests are built again if a
   source changed during the build, so that the lines belong to a text that is known.
 - **Projects** (`covering.rs`) saves the files as before every launch, chooses the
-  packages, and hands the job to the module that asked. The job is no task: it runs
-  beside builds and other tests, and Build Output does not show it.
+  packages, and gives the work (`FindCoveringTests`) to the module that asked. It is no
+  task: it runs beside builds and other tests, and Build Output does not show it.
 - **The module** keeps for each test the lines that it ran, and the text that was
   built. `line_changes` leads from the text in the editor to that one. A line that was
   edited stands for the code that it replaced, and a new line for the lines around
@@ -1851,7 +1871,8 @@ which replaces the text of the session as one step for Undo.
 Tools can run as if some files had other contents. A `Trial` of the platform gives
 a tool namespaces of its own. An overlay covers the folder of the project, so the
 tool finds what was built there before, and what it writes goes to a folder that
-is deleted afterwards. All else that is mounted becomes read-only except for a
+is deleted afterwards. That lies in the `TrialSpace` that Projects shares, on a disk,
+because the folder for temporary files is often in memory. All else that is mounted becomes read-only except for a
 folder for temporary files, which also stands in for `/tmp`. The trial counts what
 is still writable before the tool starts, because an older `mount` can ignore the
 option without a word, and runs nothing if that is too much.
@@ -2455,7 +2476,8 @@ called. A single definition, declaration, type or implementation opens at once.
 ## Running tools
 
 `retrowork_host::task` runs a tool of a place in its own process group and streams
-its stdout and stderr as lines. The escape codes of a terminal are taken out
+its stdout and stderr as lines. `retrowork_host::run` does that for a work, which tells
+the lines on as it likes and stops the tool when it is asked to. The escape codes of a terminal are taken out
 of the text, and a line keeps which of its parts got a colour or another look.
 Lines are cut at 8 KiB; at most four batches
 of up to 512 lines wait to be consumed, and a batch is held until the UI has
@@ -2573,7 +2595,8 @@ watches to the folders that exist now and then reads. So a change made around a 
 not missed. A folder that vanished or refuses a watch passes to its parent; after each
 watch the path is checked again, and a folder that appeared meanwhile below the watched
 one is watched instead. New watches are placed before unneeded ones are removed. Any
-number of events between two reads count as one.
+number of events between two reads count as one. While the system has no watch for one of
+the files, all of them are read again each second.
 
 The Settings document (`workbench.settings`, File > Settings…, Ctrl+,) belongs to the
 workbench module. It is a provider like any other: a `ViewContent::TreeForm` whose list

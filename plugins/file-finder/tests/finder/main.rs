@@ -14,7 +14,7 @@ use retrowork_file_finder::{COMMAND_FIND, FileFinderModule, VIEW_FILES};
 use retrowork_host::files::{Access, Guarded};
 use retrowork_platform::{
     ChooserModel, ChooserRow, CommandId, Platform, PlatformBuilder, TextPoint, ViewContent,
-    ViewEvent, ViewId, ViewLocation, ViewTarget,
+    ViewEvent, ViewId, ViewLocation, ViewTarget, here,
 };
 use retrowork_projects::{
     ProjectWorkspace, ProjectsModule, VIEW_TREE,
@@ -49,7 +49,7 @@ fn project(name: &str) -> tempfile::TempDir {
         path: "generated".into(),
     }];
     ProjectConfig::new(name.into(), "projects.files".into(), roots)
-        .create(directory.path())
+        .create(here().files(), directory.path())
         .unwrap();
     directory
 }
@@ -454,7 +454,7 @@ fn nested_projects_both_follow_changes_and_survive_the_other_closing() {
     write(outer.path(), "inner/base.rs");
     let inner = outer.path().join("inner");
     ProjectConfig::new("inner".into(), "projects.files".into(), vec![])
-        .create(&inner)
+        .create(here().files(), &inner)
         .unwrap();
     let mut platform = platform();
     open_project(&mut platform, outer.path());

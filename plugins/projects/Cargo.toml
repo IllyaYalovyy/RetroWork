@@ -10,12 +10,12 @@ publish.workspace = true
 [dependencies]
 retrowork-host = { workspace = true }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
+crossbeam-channel = { workspace = true }
 gix = { version = "0.90", default-features = false, features = ["blame", "mailmap", "sha1", "sha256", "status"] }
 notify = { workspace = true }
 ropey = { workspace = true }
 retrowork-editor = { workspace = true }
 retrowork-platform = { workspace = true }
-rustix = { workspace = true }
 semver = { workspace = true }
 serde_json = { workspace = true }
 
@@ -25,9 +25,11 @@ shlex = { workspace = true }
 toml = { workspace = true }
 toml_edit = { workspace = true }
 tempfile = { workspace = true }
+url = { workspace = true }
 
 [dev-dependencies]
 retrowork-host = { workspace = true, features = ["test-support"] }
+retrowork-platform = { workspace = true, features = ["test-support"] }
 
 [lints]
 workspace = true

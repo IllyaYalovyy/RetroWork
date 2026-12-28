@@ -908,7 +908,7 @@ mod tests {
                 path: "src".into(),
             };
             ProjectConfig::new("app".into(), "projects.files".into(), vec![sources])
-                .create(&root)
+                .create(retrowork_platform::here().files(), &root)
                 .unwrap();
             fs::create_dir(root.join("src")).unwrap();
             let mut fixture = Self {

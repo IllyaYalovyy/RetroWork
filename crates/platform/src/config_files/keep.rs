@@ -8,11 +8,8 @@ use std::{
     time::Instant,
 };
 
-use crossbeam_channel::{Receiver, Sender, bounded, select};
-use notify::{
-    EventKind, RecursiveMode,
-    event::{AccessKind, AccessMode},
-};
+use crossbeam_channel::{Receiver, Sender, after, bounded, never, select};
+use notify::RecursiveMode;
 use retrowork_host::{
     files::{Files, Watcher},
     place::Place,
@@ -23,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use super::Text;
 use crate::{
     document_file::{self, DocumentFile, FileError},
-    watch::{PATIENCE, QUIET},
+    watch::{PATIENCE, QUIET, RECOVERY_PAUSE},
 };
 
 /// The bytes that a configuration file may have. A larger one is not read.
@@ -47,6 +44,22 @@ pub enum TextsAt {
     },
 }
 
+impl TextsAt {
+    /// Whether the text of the file at `path` is wanted.
+    pub(super) fn has(&self, path: &Path) -> bool {
+        match self {
+            Self::File(file) => file == path,
+            Self::Folder {
+                path: folder,
+                extension,
+            } => {
+                path.parent() == Some(folder)
+                    && path.extension().is_some_and(|it| it == extension.as_str())
+            }
+        }
+    }
+}
+
 /// Tells the texts of files as soon as they are others than before, and writes them.
 /// Goes on until the window ends it, and writes first what it was given until then.
 #[derive(Debug, Serialize, Deserialize)]
@@ -54,6 +67,18 @@ pub(crate) struct KeepTexts {
     pub wanted: Vec<TextsAt>,
     /// What the window has read already.
     pub known: BTreeMap<PathBuf, Text>,
+}
+
+/// What [`KeepTexts`] is asked for.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) enum Keep {
+    Rewrite(Rewrite),
+    /// Follows one more file. The window has read this text, or found no file.
+    Follow(PathBuf, Option<String>),
+    /// Follows this file no more.
+    Forget(PathBuf),
+    /// Reads all files again and answers with [`Kept::Looked`].
+    Look,
 }
 
 /// Replaces the text of a file, unless it is another than `from` by now. Without
@@ -70,10 +95,10 @@ pub(crate) struct Rewrite {
 pub(crate) enum Kept {
     /// New texts, and `None` for files that are gone.
     Texts(BTreeMap<PathBuf, Option<Text>>),
+    /// All texts were told that the files had after a [`Keep::Look`].
+    Looked,
     /// What became of a [`Rewrite`]. Its text is not told once more.
     Rewritten(PathBuf, Result<(), NotWritten>),
-    /// Changes are not noticed for now, for this reason.
-    Unwatched(String),
 }
 
 /// Why a text was not written.
@@ -86,48 +111,65 @@ pub(crate) enum NotWritten {
 
 impl Work for KeepTexts {
     const NAME: &'static str = "keep texts";
-    type Request = Rewrite;
+    type Request = Keep;
     type Event = Kept;
     /// Why the texts are not kept any more.
     type Answer = Result<(), String>;
 
-    fn run(self, place: &Place, link: &Link<Rewrite, Kept>) -> Self::Answer {
+    fn run(self, place: &Place, link: &Link<Keep, Kept>) -> Self::Answer {
         let files = place.files();
-        let Self { wanted, mut known } = self;
+        let Self {
+            mut wanted,
+            mut known,
+        } = self;
         let (send, changes) = bounded(1);
         let mut watch = Watch::new(files, send);
-        let mut told = Vec::new();
         loop {
             // Watching before reading means that a change made meanwhile is either
             // read here or noticed afterwards.
-            let errors = watch.follow(&wanted);
-            for error in errors.iter().filter(|error| !told.contains(*error)) {
-                link.tell(Kept::Unwatched(error.clone()));
-            }
-            told = errors;
+            let is_watched = watch.follow(&wanted);
             tell_new(files, &wanted, &mut known, link);
+            // The system can have no watch left, or refuse one. Then the files are read
+            // again from time to time.
+            let pause = match is_watched {
+                true => never(),
+                false => after(RECOVERY_PAUSE),
+            };
             select! {
-                recv(link.requests()) -> rewrite => {
-                    let Ok(rewrite) = rewrite else {
-                        return Ok(());
-                    };
-                    let written = rewrite.write(files);
-                    let Rewrite { path, from, text } = rewrite;
-                    let result = written.map_err(|error| {
-                        tell_new(files, &wanted, &mut known, link);
-                        let now = known.get(&path).and_then(|text| text.as_ref().ok());
-                        if now == from.as_ref() {
-                            NotWritten::Failed(error.to_string())
-                        } else {
-                            NotWritten::Changed
+                recv(link.requests()) -> request => match request {
+                    Ok(Keep::Rewrite(rewrite)) => {
+                        let written = rewrite.write(files);
+                        let Rewrite { path, from, text } = rewrite;
+                        let result = written.map_err(|error| {
+                            tell_new(files, &wanted, &mut known, link);
+                            let now = known.get(&path).and_then(|text| text.as_ref().ok());
+                            if now == from.as_ref() {
+                                NotWritten::Failed(error.to_string())
+                            } else {
+                                NotWritten::Changed
+                            }
+                        });
+                        if result.is_ok() {
+                            known.insert(path.clone(), Ok(text));
                         }
-                    });
-                    if result.is_ok() {
-                        known.insert(path.clone(), Ok(text));
+                        link.tell(Kept::Rewritten(path, result));
                     }
-                    link.tell(Kept::Rewritten(path, result));
-                }
+                    Ok(Keep::Follow(path, text)) => {
+                        known.extend(text.map(|text| (path.clone(), Ok(text))));
+                        wanted.push(TextsAt::File(path));
+                    }
+                    Ok(Keep::Forget(path)) => {
+                        known.remove(&path);
+                        wanted.retain(|it| *it != TextsAt::File(path.clone()));
+                    }
+                    Ok(Keep::Look) => {
+                        tell_new(files, &wanted, &mut known, link);
+                        link.tell(Kept::Looked);
+                    }
+                    Err(_) => return Ok(()),
+                },
                 recv(changes) -> _ => wait_until_quiet(&changes),
+                recv(pause) -> _ => {}
             }
         }
     }
@@ -148,7 +190,7 @@ fn tell_new(
     files: &Files,
     wanted: &[TextsAt],
     known: &mut BTreeMap<PathBuf, Text>,
-    link: &Link<Rewrite, Kept>,
+    link: &Link<Keep, Kept>,
 ) {
     let now = read_all(files, wanted);
     let gone = known.keys().filter(|path| !now.contains_key(*path));
@@ -239,30 +281,37 @@ impl<'a> Watch<'a> {
         }
     }
 
-    /// Watches the files where they are now. Returns why some cannot be watched.
-    fn follow(&mut self, wanted: &[TextsAt]) -> Vec<String> {
+    /// Watches the files where they are now. Returns whether that is possible for all.
+    fn follow(&mut self, wanted: &[TextsAt]) -> bool {
         let entries = watched_entries(self.files, wanted);
-        let mut errors = self.place(entries.clone());
+        let is_watched = self.place(entries.clone());
         // A link could have changed before its folder was first watched. The watch that
         // was just placed notices any later replacement.
         let current = watched_entries(self.files, wanted);
-        if current != entries {
-            errors = self.place(current);
+        if current == entries {
+            is_watched
+        } else {
+            self.place(current)
         }
-        errors.iter().map(ToString::to_string).collect()
     }
 
     /// Watches the nearest folder above each entry, then stops watching those that are
     /// needed no more, also farther ones that a nearer one has replaced. So no change
     /// is missed in between. Every needed folder is watched again, because one that was
     /// removed and made again has lost its earlier watch.
-    fn place(&mut self, entries: Vec<PathBuf>) -> Vec<notify::Error> {
+    fn place(&mut self, entries: Vec<PathBuf>) -> bool {
         (self.entries.lock().unwrap_or_else(PoisonError::into_inner)).clone_from(&entries);
+        if entries.is_empty() {
+            // Each user can only have few watchers.
+            self.watcher = None;
+            self.folders.clear();
+            return true;
+        }
         let watcher = match &mut self.watcher {
             Some(watcher) => watcher,
             None => match start(self.files, &self.entries, &self.changed) {
                 Ok(watcher) => self.watcher.insert(watcher),
-                Err(error) => return vec![error],
+                Err(_) => return false,
             },
         };
         let files = self.files;
@@ -287,7 +336,7 @@ impl<'a> Watch<'a> {
             let _ = watcher.unwatch(folder);
         }
         self.folders = folders;
-        errors
+        errors.is_empty()
     }
 }
 
@@ -302,23 +351,13 @@ fn start(
         // An error may mean lost events, so it is treated as a change.
         let is_meant = event.map_or(true, |event| {
             let entries = entries.lock().unwrap_or_else(PoisonError::into_inner);
-            event.need_rescan() || (can_change(&event.kind) && touches(&event, &entries))
+            event.need_rescan() || touches(&event, &entries)
         });
         if is_meant {
             // One that waits already stands for this one as well.
             let _ = changed.try_send(());
         }
     }))
-}
-
-/// Whether an event of `kind` can change a file's contents or presence. Opening and
-/// reading do not, so the reads that follow a change cause no further ones.
-fn can_change(kind: &EventKind) -> bool {
-    match kind {
-        EventKind::Access(AccessKind::Close(AccessMode::Write)) => true,
-        EventKind::Access(_) => false,
-        _ => true,
-    }
 }
 
 /// Whether `event` names one of the entries or a folder above one.

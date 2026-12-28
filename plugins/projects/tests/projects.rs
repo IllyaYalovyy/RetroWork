@@ -2,8 +2,14 @@
 //! that runs shell scripts, so every path is exercised with real processes
 //! but without a build tool.
 
+use retrowork_host::{
+    files::{Access, Files, Guarded},
+    work::Works,
+};
 use std::{
+    ffi::OsStr,
     fs,
+    os::unix::ffi::OsStrExt as _,
     path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
@@ -13,21 +19,23 @@ use std::{
 use retrowork_host::task::{Captured, OutputLine, ProcessSpec};
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandError, CommandId, Dependency, DesktopRequest,
-    DocumentKind, FieldInput, FieldValue, FormModel, MenuContext, Module, ModuleManifest, Platform,
-    RowKind, SourceModel, TableModel, TextLine, TextLog, TextModel, TextPoint, Tone, TreeModel,
-    ViewContent, ViewEvent, ViewId, ViewLocation, ViewTarget,
+    DocumentKind, FieldInput, FieldValue, FormModel, MenuContext, Module, ModuleManifest,
+    NameRequest, PathRequest, Platform, RowKind, SourceModel, TableModel, TextLine, TextLog,
+    TextModel, TextPoint, Tone, TreeModel, ViewContent, ViewEvent, ViewId, ViewLocation,
+    ViewTarget,
     document_session::{self, PendingSave},
     here, nodes_to,
     review::{ReviewFile, Without},
 };
 use retrowork_projects::{
     ActionId, BuildConfiguration, COMMAND_BUILD, COMMAND_CLOSE, COMMAND_EDIT_CONFIGURATIONS,
-    COMMAND_OPEN, COMMAND_OPEN_ITEM, COMMAND_RERUN_FAILED, COMMAND_RERUN_TESTS, COMMAND_RUN,
-    COMMAND_SELECT_BUILD, COMMAND_SELECT_RUN, COMMAND_STOP, COMMAND_TEST, CompilerInputs,
-    Diagnostic, DiagnosticDetails, Fix, FixPart, Interpretation, Language, Location, Project,
-    ProjectProvider, ProjectRegistry, ProjectWorkspace, ProjectsModule, Request, Scope,
-    SettingField, SettingKind, Severity, Target, TargetKind, TestEvent, TestOutcome, Unit,
-    VIEW_CONFIGURATIONS, VIEW_OUTPUT, VIEW_PROBLEMS, VIEW_TESTS, VIEW_TREE, VerificationOutcome,
+    COMMAND_OPEN, COMMAND_OPEN_ITEM, COMMAND_RERUN_FAILED, COMMAND_RERUN_LAST, COMMAND_RERUN_TESTS,
+    COMMAND_RUN, COMMAND_SELECT_BUILD, COMMAND_SELECT_RUN, COMMAND_STOP, COMMAND_TEST,
+    CompilerInputs, Diagnostic, DiagnosticDetails, Fix, FixPart, Interpretation, Language,
+    Location, Project, ProjectProvider, ProjectRegistry, ProjectWorkspace, ProjectsModule, Request,
+    Scope, SettingField, SettingKind, Severity, Target, TargetKind, TestEvent, TestOutcome, Tools,
+    Unit, VIEW_CONFIGURATIONS, VIEW_OUTPUT, VIEW_PROBLEMS, VIEW_TESTS, VIEW_TREE,
+    VerificationOutcome, share_language, share_provider,
 };
 use semver::Version;
 
@@ -51,7 +59,7 @@ impl ProjectProvider for FakeProvider {
     fn name(&self) -> &'static str {
         "Fake"
     }
-    fn detect(&self, directory: &Path) -> bool {
+    fn detect(&self, _: &Files, directory: &Path) -> bool {
         directory.join("fake.project").is_file()
     }
     fn discovery(&self, directory: &Path) -> ProcessSpec {
@@ -60,7 +68,12 @@ impl ProjectProvider for FakeProvider {
             "if [ -f discovery.sh ]; then sh discovery.sh; else cat fake.project; fi",
         ])
     }
-    fn parse_discovery(&self, directory: &Path, output: &Captured) -> Result<Project, String> {
+    fn parse_discovery(
+        &self,
+        _: &Files,
+        directory: &Path,
+        output: &Captured,
+    ) -> Result<Project, String> {
         let targets = output
             .stdout
             .lines()
@@ -148,12 +161,13 @@ impl ProjectProvider for FakeProvider {
     fn configuration_facts(
         &self,
         project: &Project,
-        query: &mut dyn FnMut(&ProcessSpec) -> Result<Captured, String>,
+        tools: &mut Tools<'_>,
     ) -> Result<serde_json::Value, String> {
         if project.root.join("fail-configuration-facts").exists() {
             return Err("could not read configuration facts".into());
         }
-        let speeds = query(&ProcessSpec::new("/bin/echo", &project.root).args(["fast slow"]))?;
+        let echo = ProcessSpec::new("/bin/echo", &project.root).args(["fast slow"]);
+        let speeds = tools.query(&echo)?;
         let speeds: Vec<&str> = speeds.stdout.split_whitespace().collect();
         Ok(serde_json::json!({ "speeds": speeds }))
     }
@@ -222,7 +236,8 @@ impl ProjectProvider for FakeProvider {
                     .filter(|argument| !argument.starts_with("program=")),
             ))
     }
-    fn interpret(&self, project: &Project, line: &OutputLine) -> Vec<Interpretation> {
+    fn interpret(&self, _: &Files, project: &Project, line: &OutputLine) -> Vec<Interpretation> {
+        assert_ne!(line.text, "NONSENSE", "nobody can read this");
         let mut items = vec![Interpretation::Line(TextLine::output(line, Tone::Normal))];
         let test = match line.text.split_once(' ') {
             Some(("PASS", name)) => Some(TestEvent::Finished {
@@ -296,25 +311,28 @@ impl Module for FakeModule {
         ModuleManifest::bundled("test.fake", "Fake", Version::new(1, 0, 0))
             .depends_on(Dependency::literal(retrowork_projects::MODULE_ID, "^0.1"))
     }
-    fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
-        cx.require_service::<ProjectRegistry>()?
-            .register(cx, Arc::new(FakeProvider))?;
-        let workspace: Rc<ProjectWorkspace> = cx.require_service()?;
+    fn works(&self, works: &mut Works) {
+        share_provider(works, Arc::new(FakeProvider));
         // Comments begin with `#`.
         let language = Language {
             tested_code: |text| {
                 let code = text.lines().filter(|line| !line.starts_with('#'));
                 code.collect::<Vec<_>>().join("\n")
             },
-            test_files: |main| [main.with_file_name("checks.src")].into(),
+            test_files: |_, main| [main.with_file_name("checks.src")].into(),
             rule: |old, new| {
                 let mut lines = old.lines().zip(new.lines()).filter(|(old, new)| old != new);
                 let (old, new) = lines.next()?;
                 lines.next().is_none().then(|| format!("{old} -> {new}"))
             },
-            test_place: |_, _, _| None,
+            test_place: |_, _, _, _| None,
         };
-        workspace.register_language(cx, "src", language)?;
+        share_language(works, "src", language);
+    }
+    fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+        cx.require_service::<ProjectRegistry>()?
+            .register(cx, Arc::new(FakeProvider))?;
+        let workspace: Rc<ProjectWorkspace> = cx.require_service()?;
         cx.command(command("language-server.replace"), "Replace", |cx| {
             let rule = cx.string_arg("rule")?;
             cx.shell.set_status(format!("asked for {rule}"));
@@ -368,7 +386,7 @@ fn project(build_script: &str) -> tempfile::TempDir {
     let directory = tempfile::tempdir().unwrap();
     let write = |name: &str, text: &str| fs::write(directory.path().join(name), text).unwrap();
     retrowork_projects::config::ProjectConfig::new("demo".into(), "fake".into(), vec![])
-        .create(directory.path())
+        .create(here().files(), directory.path())
         .unwrap();
     write("fake.project", "bin tool\nlib core\n");
     write("build.sh", build_script);
@@ -466,14 +484,54 @@ fn loaded_source(platform: &mut Platform) -> document_session::DocumentSession {
     session(platform).unwrap()
 }
 
+/// Lets a script go on when there is a file `release`.
+const UNTIL_RELEASED: &str = "until [ -e release ]; do sleep 0.01; done";
+
+/// Waits until the task that was asked for has started and ended.
 fn finish(platform: &mut Platform) {
     settle(platform, "the task finishes", |platform| {
-        !workspace(platform).is_running()
+        let workspace = workspace(platform);
+        !workspace.is_preparing() && !workspace.is_running()
+    });
+}
+
+/// Waits until the tool that was asked for runs. It must not end soon.
+fn started(platform: &mut Platform) {
+    settle(platform, "the tool runs", |platform| {
+        let mut events = platform.shell().trace().since(0).into_iter();
+        let last = events.rfind(|event| event.kind.starts_with("task."));
+        last.is_some_and(|event| event.kind == "task.started")
     });
 }
 
 fn execute(platform: &mut Platform, id: &str) -> Result<(), CommandError> {
     platform.execute(&command(id), None)
+}
+
+fn refusal(platform: &mut Platform, id: &str) -> String {
+    refusal_of(platform, id, None)
+}
+
+/// Why a launch is refused, at once or after it was prepared.
+fn refusal_of(platform: &mut Platform, id: &str, args: Option<&serde_json::Value>) -> String {
+    let mark = platform.shell().trace().last_seq();
+    if let Err(error) = platform.execute(&command(id), args) {
+        return error.to_string();
+    }
+    let blocked = |platform: &Platform| {
+        let mut events = platform.shell().trace().since(mark).into_iter();
+        events.find(|event| event.kind == "launch.blocked")
+    };
+    settle(platform, "the launch is refused", |platform| {
+        blocked(platform).is_some()
+    });
+    blocked(platform).unwrap().detail
+}
+
+/// Closes the window, which finishes first what it has to write.
+fn close(platform: Platform) {
+    let shutdown = platform.begin_shutdown().unwrap();
+    shutdown.shutdown(Duration::from_secs(20)).unwrap();
 }
 
 #[test]
@@ -553,7 +611,7 @@ fn directories_that_cannot_be_opened_say_why() {
 
     let broken = tempfile::tempdir().unwrap();
     retrowork_projects::config::ProjectConfig::new("broken".into(), "fake".into(), vec![])
-        .create(broken.path())
+        .create(here().files(), broken.path())
         .unwrap();
     fs::write(broken.path().join("fake.project"), "jar thing\n").unwrap();
     submit(&mut platform, &broken.path().display().to_string()).unwrap();
@@ -712,11 +770,13 @@ fn open_folder_command_brings_files_forward_and_asks_for_a_folder() {
 
 #[test]
 fn a_successful_build_streams_output_and_reports_success() {
-    let directory = project("echo \"building $1\"; echo progress >&2\n");
+    let directory = project(&format!(
+        "echo \"building $1\"; echo progress >&2; {UNTIL_RELEASED}"
+    ));
     let mut platform = platform();
     open(&mut platform, directory.path());
     execute(&mut platform, COMMAND_BUILD).unwrap();
-    assert!(workspace(&platform).is_running());
+    started(&mut platform);
     assert_eq!(header(&platform), "Build demo: running");
     assert_eq!(
         platform
@@ -725,6 +785,7 @@ fn a_successful_build_streams_output_and_reports_success() {
             .map(|view| view.as_str()),
         Some(VIEW_OUTPUT)
     );
+    fs::write(directory.path().join("release"), "").unwrap();
     finish(&mut platform);
     // Lines of the two streams come through separate pipes, so only the
     // order within each stream is defined.
@@ -1609,14 +1670,16 @@ fn open_folder_configures_a_fresh_folder_once_and_focuses_it_when_repeated() {
     let mut platform = platform();
     open(&mut platform, directory.path());
     assert_eq!(
-        ProjectConfig::load(directory.path()).unwrap().provider,
+        ProjectConfig::load(here().files(), directory.path())
+            .unwrap()
+            .provider,
         "fake"
     );
     let shared = "# Kept by the team.\nversion = 1\nname = \"Team\"\nprovider = \"fake\"\n";
-    fs::write(&config, shared).unwrap();
-
     let other = project("echo other");
     open(&mut platform, other.path());
+    // The files of all open projects are followed.
+    edit_shared(&mut platform, directory.path(), shared);
     let trace = platform.shell().trace().since(0).len();
     open(&mut platform, directory.path());
     assert_eq!(platform.shell().status(), "Project is already open");
@@ -1685,17 +1748,17 @@ fn open_folder_explains_unusable_metadata_and_leaves_it_alone() {
     assert!(config.is_symlink() && !config.exists());
 }
 
-/// An open project stays usable while its shared file is not, and every
-/// Open Folder says so until the file is repaired.
+/// An open project stays usable while its shared file is not. The user hears of that
+/// when it happens and whenever the folder is opened again, and when the file is right.
 #[test]
-fn opening_an_open_project_explains_unusable_metadata_until_it_is_repaired() {
+fn an_open_project_explains_unusable_metadata_until_it_is_repaired() {
     use retrowork_projects::config::{CONFIG_PATH, ProjectConfig};
     use std::os::unix::fs::PermissionsExt;
 
     let plain = tempfile::tempdir().unwrap();
     fs::create_dir(plain.path().join("docs")).unwrap();
     ProjectConfig::new("plain".into(), "projects.files".into(), vec![])
-        .create(plain.path())
+        .create(here().files(), plain.path())
         .unwrap();
     for (fixture, item) in [
         (plain, "p1/group:Documentation"),
@@ -1710,33 +1773,19 @@ fn opening_an_open_project_explains_unusable_metadata_until_it_is_repaired() {
         platform
             .view_event(&view(VIEW_TREE), ViewEvent::TreeSelect(item.into()))
             .unwrap();
-        let reopen = |platform: &mut Platform| {
-            open(platform, other.path());
-            let mark = platform.shell().trace().last_seq();
-            open(platform, &root);
-            assert_eq!(workspace(platform).project().unwrap().root, root);
-            let tree = tree(platform);
-            assert_eq!(tree.selected.as_deref(), Some(item));
-            assert_eq!(tree.roots.len(), 2, "no failed discovery is offered");
-            (platform.shell().trace().since(mark).into_iter())
-                .filter(|event| event.kind == "configuration.invalid")
-                .count()
-        };
+        open(&mut platform, other.path());
         let unusable: [(Option<&[u8]>, &str); 5] = [
             (Some(b"version = "), "invalid project configuration"),
             (
                 Some(b"version = 1\nname = \"a\"\nprovider = \"gone\""),
                 "names the provider `gone`",
             ),
-            (Some(b"\xff"), "cannot read"),
+            (Some(b"\xff"), "cannot be read"),
             (None, "configuration is gone"),
-            (Some(&valid), "cannot read"),
+            (Some(&valid), "cannot be read"),
         ];
         for (content, reason) in unusable {
-            match content {
-                Some(content) => fs::write(&config, content).unwrap(),
-                None => fs::remove_file(&config).unwrap(),
-            }
+            let mark = platform.shell().trace().last_seq();
             let unreadable = content == Some(&valid[..]);
             if unreadable {
                 fs::set_permissions(&config, fs::Permissions::from_mode(0o000)).unwrap();
@@ -1744,40 +1793,61 @@ fn opening_an_open_project_explains_unusable_metadata_until_it_is_repaired() {
                     // Permissions do not stop this user.
                     continue;
                 }
+            } else if let Some(content) = content {
+                replace_shared(&root, content);
+            } else {
+                fs::remove_file(&config).unwrap();
             }
-            // An unchanged file is reported again.
-            for _ in 0..2 {
-                assert_eq!(reopen(&mut platform), 1, "{reason}");
+            let parts = [
+                &format!("Cannot use the configuration of {}:", root.display()),
+                reason,
+                "Fix or restore the file.",
+            ];
+            let is_told = |platform: &Platform| {
                 let status = platform.shell().status();
-                for part in [
-                    &format!("Cannot use the configuration of {}:", root.display()),
-                    reason,
-                    "use File > Open Folder again",
-                ] {
-                    assert!(status.contains(part), "{part:?} in {status}");
-                    let output = platform.shell().output().lines();
-                    assert!(output.iter().any(|line| line.text.contains(part)), "{part}");
-                }
+                parts.iter().all(|part| status.contains(part))
+            };
+            settle(&mut platform, reason, is_told);
+            let output = platform.shell().output().lines();
+            for part in parts {
+                assert!(output.iter().any(|line| line.text.contains(part)), "{part}");
             }
+            for _ in 0..2 {
+                open(&mut platform, other.path());
+                assert_eq!(platform.shell().status(), "Project is already open");
+                open(&mut platform, &root);
+                settle(&mut platform, reason, is_told);
+                assert_eq!(workspace(&platform).project().unwrap().root, root);
+                let tree = tree(&platform);
+                assert_eq!(tree.selected.as_deref(), Some(item));
+                assert_eq!(tree.roots.len(), 2, "no failed discovery is offered");
+            }
+            // The output has it only once.
+            assert_eq!(told(&platform, mark, "configuration.invalid"), 1);
             if unreadable {
                 fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+            } else {
+                assert_eq!(fs::read(&config).ok().as_deref(), content);
+                replace_shared(&root, &valid);
             }
-            assert_eq!(fs::read(&config).ok().as_deref(), content);
-            fs::write(&config, &valid).unwrap();
-            assert_eq!(reopen(&mut platform), 0);
+            let right_again = format!("The configuration of {} is used again", root.display());
+            settle(&mut platform, &right_again, |platform| {
+                platform.shell().status() == right_again
+            });
+            open(&mut platform, &root);
             assert_eq!(platform.shell().status(), "Project is already open");
         }
 
         let text = String::from_utf8(valid.clone()).unwrap();
-        fs::write(&config, text.replacen("name = \"", "name = \"Team ", 1)).unwrap();
-        assert_eq!(reopen(&mut platform), 0);
+        let renamed = text.replacen("name = \"", "name = \"Team ", 1);
+        edit_shared(&mut platform, &root, renamed);
         assert!(tree(&platform).roots[0].label.starts_with("Team "));
     }
 }
 
 #[test]
 fn two_projects_keep_task_output_and_selection_with_their_owner() {
-    let first = project("sleep 0.2; echo first-project");
+    let first = project(&format!("{UNTIL_RELEASED}; echo first-project"));
     let second = project("echo second-project");
     let mut platform = platform();
     let close = command(COMMAND_CLOSE);
@@ -1787,6 +1857,7 @@ fn two_projects_keep_task_output_and_selection_with_their_owner() {
     );
     open(&mut platform, first.path());
     execute(&mut platform, COMMAND_BUILD).unwrap();
+    started(&mut platform);
     assert_eq!(
         platform.command_disabled_reason(&close, None).as_deref(),
         Some("stop this project's task before closing it")
@@ -1796,6 +1867,7 @@ fn two_projects_keep_task_output_and_selection_with_their_owner() {
     assert_eq!(tree(&platform).roots.len(), 2);
     assert!(lines(&platform).is_empty());
     assert!(execute(&mut platform, COMMAND_BUILD).is_err());
+    fs::write(first.path().join("release"), "").unwrap();
     finish(&mut platform);
     assert!(lines(&platform).is_empty());
     platform
@@ -1923,14 +1995,10 @@ fn expanded_custom_source_root_refreshes_with_invalid_project_settings() {
         visible(p, "new.rs")
     });
     assert!(!visible(&platform, "old.rs"));
-    assert!(
-        platform
-            .shell()
-            .output()
-            .lines()
-            .iter()
-            .any(|line| line.text.contains("invalid project configuration"))
-    );
+    settle(&mut platform, "the settings are refused", |p| {
+        let output = p.shell().output().lines();
+        (output.iter()).any(|line| line.text.contains("invalid project configuration"))
+    });
 }
 
 #[test]
@@ -2120,8 +2188,18 @@ fn renaming_a_dirty_file_in_files_preserves_the_session_after_a_collision() {
         )
     };
     assert!(rename(&mut platform, "../escaped.rs").is_err());
-    let error = rename(&mut platform, "occupied.rs").unwrap_err();
-    assert_eq!(error.to_string(), "src/occupied.rs exists already");
+    // A name that is taken is asked for again.
+    rename(&mut platform, "occupied.rs").unwrap();
+    let again = asked_name(&mut platform);
+    assert_eq!(
+        again.problem.as_deref(),
+        Some("src/occupied.rs exists already")
+    );
+    assert_eq!(again.name, "occupied.rs");
+    assert_eq!(
+        (again.kind, &again.args, &again.detail),
+        (request.kind, &request.args, &request.detail)
+    );
     assert_eq!(
         files(&platform).selected.as_deref(),
         Some("p1/files/file:src/lib.rs")
@@ -2250,12 +2328,26 @@ fn a_moved_folder_takes_its_open_documents_and_rows_along() {
     });
     assert_eq!(file(&platform), Some(root.join("src/far/a.rs")));
 
+    // A folder that is typed with a slash gets it under its name, which is taken there.
+    fs::create_dir(root.join("lib/far")).unwrap();
+    let select = ViewEvent::TreeSelect(id("src/far"));
+    platform.view_event(&view(VIEW_FILES), select).unwrap();
+    let args = serde_json::json!({ "source": root.join("src/far"), "name": "lib/" });
+    platform
+        .execute(&CommandId::literal("projects.move-file"), Some(&args))
+        .unwrap();
+    let again = asked_name(&mut platform);
+    assert_eq!(again.problem.as_deref(), Some("lib/far exists already"));
+    assert!(root.join("src/far/a.rs").exists());
+    fs::remove_dir(root.join("lib/far")).unwrap();
+
     // The pointer lets go of it on another folder.
     let dropped = ViewEvent::TreeMove {
         node: id("src/far"),
         into: id("lib"),
     };
     platform.view_event(&view(VIEW_FILES), dropped).unwrap();
+    platform.settle(Duration::from_secs(20));
     let question = platform.shell_mut().take_confirmation().unwrap();
     assert_eq!(question.question().title, "Move far into lib?");
     platform.answer_confirmation(&question, true);
@@ -2309,10 +2401,19 @@ fn rename_refuses_a_file_mapped_directly_in_the_project_tree() {
     }
 }
 
+/// The next question of the window for a name.
+fn asked_name(platform: &mut Platform) -> NameRequest {
+    platform.settle(Duration::from_secs(20));
+    match platform.shell_mut().take_path_request() {
+        Some(PathRequest::Name(request)) => request,
+        other => panic!("nobody asks for a name: {other:?}"),
+    }
+}
+
 fn map_sources(root: &Path, paths: &[&str]) {
     use retrowork_projects::config::{Group, LogicalRoot, ProjectConfig};
 
-    let mut config = ProjectConfig::load(root).unwrap();
+    let mut config = ProjectConfig::load(here().files(), root).unwrap();
     config.roots = paths
         .iter()
         .map(|path| LogicalRoot {
@@ -2396,7 +2497,6 @@ fn restart_restores_the_renamed_selection_under_a_directory_alias() {
 #[test]
 fn rename_refuses_raw_filename_with_a_matching_utf8_display_name() {
     use retrowork_projects::COMMAND_RENAME_FILE;
-    use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
 
     for raw_first in [true, false] {
         let directory = project("echo ok");
@@ -2441,7 +2541,6 @@ fn rename_refuses_raw_filename_with_a_matching_utf8_display_name() {
 #[test]
 fn rename_protects_a_mapped_symlink_target_after_a_raw_sibling_is_indexed() {
     use retrowork_projects::COMMAND_RENAME_FILE;
-    use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
 
     let directory = project("echo ok");
     let root = directory.path();
@@ -2474,7 +2573,6 @@ fn rename_protects_a_mapped_symlink_target_after_a_raw_sibling_is_indexed() {
 #[test]
 fn rename_to_a_matching_display_name_selects_only_the_destination_after_restart() {
     use retrowork_projects::COMMAND_RENAME_FILE;
-    use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
 
     let directory = project("echo ok");
     let root = directory.path();
@@ -2747,7 +2845,9 @@ fn a_plain_folder_opens_without_a_tool_and_reopens_with_its_configuration() {
         !workspace(p).is_discovering()
     });
     assert_eq!(
-        ProjectConfig::load(directory.path()).unwrap().provider,
+        ProjectConfig::load(here().files(), directory.path())
+            .unwrap()
+            .provider,
         "projects.files"
     );
     assert_eq!(tree(&platform).roots[0].children[0].label, "Documentation");
@@ -2817,7 +2917,7 @@ fn explicit_logical_roots_override_conventions_and_cannot_escape_the_project() {
             },
         ],
     )
-    .create(directory.path())
+    .create(here().files(), directory.path())
     .unwrap();
     let mut platform = platform();
     open(&mut platform, directory.path());
@@ -2871,7 +2971,7 @@ fn open_projects_lists_every_session_with_its_declared_generated_paths() {
             },
         ],
     )
-    .create(second.path())
+    .create(here().files(), second.path())
     .unwrap();
     fs::create_dir_all(second.path().join("gen/api")).unwrap();
     fs::write(second.path().join("gen/api/model.rs"), "").unwrap();
@@ -3026,6 +3126,7 @@ fn test_results_list_each_test_and_reruns_keep_the_run_scope() {
         )
         .unwrap();
     execute(&mut platform, COMMAND_TEST).unwrap();
+    started(&mut platform);
     assert_eq!(
         platform
             .shell()
@@ -3150,15 +3251,43 @@ fn a_tool_that_cannot_start_keeps_the_last_test_results() {
     assert_eq!(rows[0], "Test demo: 1 failed, 1 passed [failed]");
 
     let missing = serde_json::json!({"arguments": ["program=/nonexistent/retrowork-tool"]});
-    let error = platform
-        .execute(&command(COMMAND_TEST), Some(&missing))
-        .unwrap_err();
-    assert!(error.to_string().contains("retrowork-tool"), "{error}");
+    let error = refusal_of(&mut platform, COMMAND_TEST, Some(&missing));
+    assert!(error.contains("retrowork-tool"), "{error}");
     assert!(!workspace(&platform).is_running());
     assert_eq!(results(&platform), rows);
     assert_eq!(lines(&platform), output);
     let error = execute(&mut platform, COMMAND_STOP).unwrap_err();
     assert!(error.to_string().contains("nothing is running"), "{error}");
+
+    // Rerun Last repeats the tests that ran.
+    let mark = platform.shell().trace().last_seq();
+    execute(&mut platform, COMMAND_RERUN_LAST).unwrap();
+    let rerun = platform.shell_mut().take_confirmation().unwrap();
+    platform.answer_confirmation(&rerun, true);
+    finish(&mut platform);
+    assert!(task_started_since(&platform, mark));
+    assert_eq!(results(&platform), rows);
+}
+
+#[test]
+fn a_mistake_in_reading_the_output_ends_the_task_with_its_reason() {
+    let directory = project("echo first; echo NONSENSE; echo last\n");
+    let mut platform = platform();
+    open(&mut platform, directory.path());
+    execute(&mut platform, COMMAND_BUILD).unwrap();
+    finish(&mut platform);
+    let failed = header(&platform);
+    assert!(
+        failed.starts_with("Build demo: failed (RetroWork made a mistake: ")
+            && failed.contains("nobody can read this"),
+        "{failed}"
+    );
+
+    fs::write(directory.path().join("build.sh"), "echo fine\n").unwrap();
+    execute(&mut platform, COMMAND_BUILD).unwrap();
+    finish(&mut platform);
+    let header = header(&platform);
+    assert!(header.starts_with("Build demo: succeeded"), "{header}");
 }
 
 /// A platform that keeps the local state of projects under `local`, with a
@@ -3281,6 +3410,47 @@ fn shared_file(directory: &Path) -> String {
     fs::read_to_string(directory.join(".retrowork/project.toml")).unwrap()
 }
 
+/// The shared file as soon as the window has written it so that `is_written` is true.
+fn written(platform: &mut Platform, directory: &Path, is_written: impl Fn(&str) -> bool) -> String {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let text = shared_file(directory);
+        if is_written(&text) {
+            return text;
+        }
+        let status = platform.shell().status();
+        assert!(Instant::now() < deadline, "{status}\n{text}");
+        platform.wait(Duration::from_millis(20));
+        platform.pump();
+    }
+}
+
+/// Gives the shared file another text in one step, as Git does.
+fn replace_shared(directory: &Path, text: impl AsRef<[u8]>) {
+    let folder = directory.join(".retrowork");
+    let new = tempfile::NamedTempFile::new_in(&folder).unwrap();
+    fs::write(new.path(), text).unwrap();
+    new.persist(folder.join("project.toml")).unwrap();
+}
+
+/// How often the window told since `mark` that a shared file was read again or cannot
+/// be used.
+fn told(platform: &Platform, mark: u64, kind: &str) -> usize {
+    let events = platform.shell().trace().since(mark);
+    events.iter().filter(|event| event.kind == kind).count()
+}
+
+/// Gives the shared file another text and waits until the window knows it.
+fn edit_shared(platform: &mut Platform, directory: &Path, text: impl AsRef<[u8]>) {
+    let mark = platform.shell().trace().last_seq();
+    replace_shared(directory, text);
+    settle(platform, "the window knows the new file", |platform| {
+        ["configuration.reloaded", "configuration.invalid"]
+            .iter()
+            .any(|kind| told(platform, mark, kind) > 0)
+    });
+}
+
 #[test]
 fn the_active_build_configuration_decides_every_action_and_is_kept_locally() {
     let directory = project("echo \"building $1 $2\"\n");
@@ -3352,6 +3522,7 @@ fn the_active_build_configuration_decides_every_action_and_is_kept_locally() {
     }
 
     // The choice is local state and survives a restart.
+    close(platform);
     let state = fs::read_to_string(
         fs::read_dir(local.path())
             .unwrap()
@@ -3362,7 +3533,6 @@ fn the_active_build_configuration_decides_every_action_and_is_kept_locally() {
     )
     .unwrap();
     assert!(state.contains("active-build = \"SLOW\""), "{state}");
-    drop(platform);
     let (mut platform, _) = platform_with_local_state(local.path());
     open(&mut platform, directory.path());
     assert_eq!(
@@ -3435,11 +3605,8 @@ fn the_dialog_creates_duplicates_renames_edits_and_deletes_configurations() {
     );
     // A comment in the shared file survives every write.
     let config = shared_file(directory.path());
-    fs::write(
-        directory.path().join(".retrowork/project.toml"),
-        format!("# Shared with the team.\n{config}"),
-    )
-    .unwrap();
+    let commented = format!("# Shared with the team.\n{config}");
+    replace_shared(directory.path(), commented);
     execute(&mut platform, COMMAND_EDIT_CONFIGURATIONS).unwrap();
 
     press(&mut platform, "builds", "new-build").unwrap();
@@ -3464,9 +3631,7 @@ fn the_dialog_creates_duplicates_renames_edits_and_deletes_configurations() {
     type_into(&mut platform, "b/Quick/set/flags", "--a 'b c'").unwrap();
     type_into(&mut platform, "b/Quick/environment", "A=1 B='two words'").unwrap();
     type_into(&mut platform, "b/Quick/local-environment", "SECRET=hidden").unwrap();
-    let config = shared_file(directory.path());
-    assert!(config.starts_with("# Shared with the team.\n"), "{config}");
-    for part in [
+    let parts = [
         "name = \"Quick\"",
         "speed = \"slow\"",
         "tags = [\"b\"]",
@@ -3475,10 +3640,11 @@ fn the_dialog_creates_duplicates_renames_edits_and_deletes_configurations() {
         "flags = [\"--a\", \"b c\"]",
         "A = \"1\"",
         "B = \"two words\"",
-    ] {
-        assert!(config.contains(part), "{part}: {config}");
-    }
-    assert!(!config.contains("hidden"), "{config}");
+    ];
+    let config = written(&mut platform, directory.path(), |text| {
+        parts.iter().all(|part| text.contains(part))
+    });
+    assert!(config.starts_with("# Shared with the team.\n"), "{config}");
     // The values of this computer are covered.
     assert!(matches!(
         value(&mut platform, "b/Quick/local-environment"),
@@ -3495,10 +3661,12 @@ fn the_dialog_creates_duplicates_renames_edits_and_deletes_configurations() {
     type_into(&mut platform, "b/Quick/set/label", "").unwrap();
     type_into(&mut platform, "b/Quick/set/flags", "").unwrap();
     type_into(&mut platform, "b/Quick/local-environment", "").unwrap();
-    let config = shared_file(directory.path());
-    for part in ["verbose", "tags", "label", "flags"] {
-        assert!(!config.contains(part), "{part}: {config}");
-    }
+    let config = written(&mut platform, directory.path(), |text| {
+        ["verbose", "tags", "label", "flags"]
+            .iter()
+            .all(|part| !text.contains(part))
+    });
+    assert!(!config.contains("SECRET"), "{config}");
 
     // The active configuration is chosen, duplicated and protected.
     press(&mut platform, "b/Quick", "use").unwrap();
@@ -3557,15 +3725,15 @@ fn the_dialog_creates_duplicates_renames_edits_and_deletes_configurations() {
             "{item}"
         );
     }
-    // Provider checks refuse invalid settings with the configuration's name.
-    let config = shared_file(directory.path());
     press(&mut platform, "b/SLOW", "delete").unwrap();
     press(&mut platform, "b/Fast lane", "delete").unwrap();
     assert_eq!(
         press(&mut platform, "b/FAST", "delete").unwrap_err(),
         "the last build configuration cannot be deleted"
     );
-    assert_ne!(shared_file(directory.path()), config);
+    written(&mut platform, directory.path(), |text| {
+        !text.contains("SLOW") && !text.contains("Fast lane")
+    });
     // Folders fold; other events change nothing.
     dialog(&mut platform, ViewEvent::TreeToggle("builds".into())).unwrap();
     let (rows, form) = configurations(&platform);
@@ -3665,14 +3833,17 @@ fn run_configurations_launch_their_target_with_arguments_directory_and_environme
         descriptions(&platform)[1],
         "Run tool: bin tool (demo) with SLOW in the terminal"
     );
-    assert!(shared_file(directory.path()).contains("terminal = true"));
+    written(&mut platform, directory.path(), |text| {
+        text.contains("terminal = true")
+    });
     assert_eq!(
-        execute(&mut platform, COMMAND_RUN).unwrap_err().to_string(),
+        refusal(&mut platform, COMMAND_RUN),
         "this window has no terminal"
     );
     switch(&mut platform, "r/tool/terminal", false);
-    let config = shared_file(directory.path());
-    assert!(!config.contains("terminal"), "{config}");
+    let config = written(&mut platform, directory.path(), |text| {
+        !text.contains("terminal")
+    });
     for part in [
         "unit = \"core\"",
         "target = \"bin:tool\"",
@@ -3711,7 +3882,7 @@ fn run_configurations_launch_their_target_with_arguments_directory_and_environme
     type_into(&mut platform, "r/tool/local-directory", "").unwrap();
     fs::remove_dir(directory.path().join("work")).unwrap();
     let mark = platform.shell().trace().last_seq();
-    let error = execute(&mut platform, COMMAND_RUN).unwrap_err().to_string();
+    let error = refusal(&mut platform, COMMAND_RUN);
     assert!(
         (platform.shell().trace().since(mark).iter()).all(|event| event.kind != "task.started"),
         "nothing runs with an invalid run configuration"
@@ -3771,7 +3942,9 @@ fn run_configurations_launch_their_target_with_arguments_directory_and_environme
         "run configuration checks uses SLOW"
     );
     type_into(&mut platform, "b/SLOW/name", "Slowest").unwrap();
-    assert!(shared_file(directory.path()).contains("build = \"Slowest\""));
+    written(&mut platform, directory.path(), |text| {
+        text.contains("build = \"Slowest\"")
+    });
     create(&mut platform, "new-run", "second");
     assert_eq!(
         type_into(&mut platform, "r/second/name", "checks").unwrap_err(),
@@ -3793,10 +3966,13 @@ fn configurations_are_not_written_while_git_or_a_rename_has_their_file() {
     let root = directory.path().canonicalize().unwrap();
     let path = root.join(CONFIG_PATH);
     map_sources(&root, &[".retrowork"]);
-    let mut platform = platform();
+    let files = Guarded::disk();
+    let mut platform = built(Platform::builder().files(Arc::new(files.clone())));
     open(&mut platform, &root);
     create(&mut platform, "new-run", "Named");
-    let indexed = shared_file(&root);
+    let indexed = written(&mut platform, &root, |text| {
+        text.contains("name = \"Named\"")
+    });
     for args in [
         "init -q",
         &format!("add -- {CONFIG_PATH}"),
@@ -3889,9 +4065,15 @@ fn configurations_are_not_written_while_git_or_a_rename_has_their_file() {
     });
     assert_eq!(shared_file(&root), indexed);
 
+    let from = path.clone();
+    let moving = files.pause(move |access, path| access == Access::Change && path == from);
     rename(&mut platform).unwrap();
+    settle(&mut platform, "the file is about to move", |_| {
+        moving.has_come()
+    });
     let error = type_into(&mut platform, "r/Named/arguments", "later").unwrap_err();
     assert!(error.contains("A workspace edit is in progress"), "{error}");
+    drop(moving);
     settle(&mut platform, "the rename completes", |p| {
         tree(p).selected.as_deref() == Some("p1/file:.retrowork/renamed.toml")
     });
@@ -4001,8 +4183,11 @@ fn run_refuses_a_missing_named_selection_until_the_user_chooses() {
         .unwrap();
     create(&mut platform, "new-run", "Named");
     press(&mut platform, "r/Named", "use").unwrap();
-    let renamed = shared_file(directory.path()).replace("name = \"Named\"", "name = \"Renamed\"");
-    fs::write(directory.path().join(".retrowork/project.toml"), renamed).unwrap();
+    let named = written(&mut platform, directory.path(), |text| {
+        text.contains("name = \"Named\"")
+    });
+    let renamed = named.replace("name = \"Named\"", "name = \"Renamed\"");
+    edit_shared(&mut platform, directory.path(), renamed);
 
     let mark = platform.shell().trace().last_seq();
     let error = execute(&mut platform, COMMAND_RUN).unwrap_err().to_string();
@@ -4029,9 +4214,11 @@ fn hand_edited_files_with_errors_keep_the_last_valid_configurations() {
     open(&mut platform, directory.path());
     let path = directory.path().join(".retrowork/project.toml");
     let valid = fs::read_to_string(&path).unwrap();
-    let edit = |text: &str| fs::write(&path, format!("{valid}{text}")).unwrap();
+    let edited = |text: &str| format!("{valid}{text}");
 
-    edit("\n[[build]]\nname = \"WARP\"\nspeed = \"warp\"\n");
+    // Nobody has told the window yet when the build is asked for.
+    let warp = edited("\n[[build]]\nname = \"WARP\"\nspeed = \"warp\"\n");
+    replace_shared(directory.path(), &warp);
     let mark = platform.shell().trace().last_seq();
     execute(&mut platform, COMMAND_BUILD).unwrap();
     finish(&mut platform);
@@ -4090,23 +4277,23 @@ fn hand_edited_files_with_errors_keep_the_last_valid_configurations() {
         ),
         ("\nbroken =", "invalid project configuration"),
     ] {
-        edit(text);
-        execute(&mut platform, COMMAND_EDIT_CONFIGURATIONS).unwrap();
+        edit_shared(&mut platform, directory.path(), edited(text));
         let status = platform.shell().status().to_owned();
         assert!(status.contains(reason), "{reason}: {status}");
     }
 
     // A fixed file is in effect at once.
     let before = changes.get();
-    edit("\n[[build]]\nname = \"TURBO\"\nspeed = \"fast\"\n");
+    let turbo = edited("\n[[build]]\nname = \"TURBO\"\nspeed = \"fast\"\n");
+    edit_shared(&mut platform, directory.path(), turbo);
     execute(&mut platform, COMMAND_BUILD).unwrap();
     finish(&mut platform);
     assert_eq!(lines(&platform)[0], "Configuration: TURBO");
     assert_eq!(changes.get(), before + 1);
 
     // A project whose file has errors opens with the defaults and says why.
-    drop(platform);
-    edit("\n[[build]]\nname = \"WARP\"\nspeed = \"warp\"\n");
+    close(platform);
+    fs::write(&path, warp).unwrap();
     let (mut platform, _) = platform_with_local_state(tempfile::tempdir().unwrap().path());
     open(&mut platform, directory.path());
     assert_eq!(
@@ -4162,12 +4349,12 @@ fn changes_keep_a_run_configuration_whose_target_is_missing() {
     type_into(&mut platform, "r/Stable/name", "Steady").unwrap();
     create(&mut platform, "new-run", "Extra");
     press(&mut platform, "r/Steady", "delete").unwrap();
-    let written = shared_file(directory.path());
-    assert!(written.contains(FEATURE_RUN), "{written}");
-    for part in ["A = \"1\"", "name = \"Extra\""] {
-        assert!(written.contains(part), "{part}: {written}");
-    }
-    assert!(!written.contains("Steady"), "{written}");
+    let text = written(&mut platform, directory.path(), |text| {
+        text.contains("name = \"Extra\"") && !text.contains("Steady")
+    });
+    assert!(text.contains(FEATURE_RUN), "{text}");
+    assert!(text.contains("A = \"1\""), "{text}");
+    assert!(!text.contains("Stable"), "{text}");
 
     // The toolbar does not offer it, and the dialog says why.
     let offered = |platform: &Platform| {
@@ -4203,7 +4390,7 @@ fn changes_keep_a_run_configuration_whose_target_is_missing() {
     );
 
     // After a restart the target comes back, and it runs as before.
-    drop(platform);
+    close(platform);
     let (mut platform, _) = platform_with_local_state(local.path());
     open(&mut platform, directory.path());
     assert!(shared_file(directory.path()).contains(FEATURE_RUN));
@@ -4236,43 +4423,98 @@ fn changes_keep_a_run_configuration_whose_target_is_missing() {
         rows.contains(&"Feature [active, target missing]".to_owned()),
         "{rows:?}"
     );
-    let error = execute(&mut platform, COMMAND_RUN).unwrap_err().to_string();
+    let error = refusal(&mut platform, COMMAND_RUN);
     assert!(error.contains("no target `bin:feature`"), "{error}");
 
     // It can be changed, given another target and deleted meanwhile.
     type_into(&mut platform, "b/SLOW/name", "Slowest").unwrap();
-    let written = shared_file(directory.path());
     let renamed = FEATURE_RUN.replace("\"SLOW\"", "\"Slowest\"");
-    assert!(written.contains(&renamed), "{written}");
+    written(&mut platform, directory.path(), |text| {
+        text.contains(&renamed)
+    });
     type_into(&mut platform, "r/Feature/arguments", "--depth 4").unwrap();
     press(&mut platform, "r/Feature", "duplicate").unwrap();
     choose(&mut platform, "r/Feature copy/target", 0).unwrap();
     assert_eq!(offered(&platform), ["Extra", "Feature copy"]);
     press(&mut platform, "r/Feature", "delete").unwrap();
-    assert!(!shared_file(directory.path()).contains("bin:feature"));
+    written(&mut platform, directory.path(), |text| {
+        !text.contains("bin:feature")
+    });
 }
 
+/// What another program did to the shared file just before stays, and so does the
+/// change that the user made without having seen it.
 #[test]
-fn a_change_made_from_an_older_file_is_refused() {
+fn a_change_goes_into_the_file_as_another_program_has_left_it() {
     let directory = project("echo ok\n");
     let (mut platform, _) = platform_with_local_state(tempfile::tempdir().unwrap().path());
     open(&mut platform, directory.path());
     create(&mut platform, "new-run", "Named");
     type_into(&mut platform, "r/Named/arguments", "--old").unwrap();
-    let path = directory.path().join(".retrowork/project.toml");
-    let theirs = shared_file(directory.path()).replace("--old", "--theirs");
-    fs::write(&path, &theirs).unwrap();
+    type_into(&mut platform, "r/Named/environment", "A=1").unwrap();
+    let ours = written(&mut platform, directory.path(), |text| {
+        text.contains("A = \"1\"")
+    });
+    let theirs = ours.replace("{ A = \"1\" }", "{ A = \"2\" } # for the demo");
+    replace_shared(directory.path(), theirs);
 
-    let error = type_into(&mut platform, "r/Named/arguments", "--mine").unwrap_err();
-    assert!(
-        error.contains("changed on disk, so nothing was saved"),
-        "{error}"
-    );
-    assert_eq!(shared_file(directory.path()), theirs);
-    // The user sees what the file holds now and can change that.
-    assert_eq!(text(&mut platform, "r/Named/arguments"), "--theirs");
     type_into(&mut platform, "r/Named/arguments", "--mine").unwrap();
-    assert!(shared_file(directory.path()).contains("--mine"));
+    assert_eq!(text(&mut platform, "r/Named/arguments"), "--mine");
+    let both = written(&mut platform, directory.path(), |text| {
+        text.contains("--mine")
+    });
+    assert!(both.contains("{ A = \"2\" } # for the demo"), "{both}");
+    settle(&mut platform, "the dialog shows both", |platform| {
+        let form = configurations(platform).1;
+        let fields = form.sections.iter().flat_map(|section| &section.fields);
+        let texts: Vec<_> = fields
+            .filter_map(|field| match &field.value {
+                FieldValue::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        texts.contains(&"A=2") && texts.contains(&"--mine")
+    });
+}
+
+/// The window can know an older file than the disk has when the user asks for a launch.
+#[test]
+fn a_launch_does_not_start_with_an_outdated_configuration() {
+    let directory = project("echo \"building $*\"\n");
+    fs::write(directory.path().join("run.sh"), "echo \"running $*\"\n").unwrap();
+    let mut platform = platform();
+    open(&mut platform, directory.path());
+    let shared = shared_file(directory.path());
+    let run = |arguments: &str| {
+        format!(
+            "{shared}\n[[run]]\nname = \"Tool\"\nunit = \"core\"\ntarget = \"bin:tool\"\narguments = [\"{arguments}\"]\n"
+        )
+    };
+    edit_shared(&mut platform, directory.path(), run("--old"));
+    select_configuration(&mut platform, COMMAND_SELECT_RUN, "Tool".into()).unwrap();
+
+    let mark = platform.shell().trace().last_seq();
+    replace_shared(directory.path(), run("--new"));
+    assert_eq!(
+        refusal(&mut platform, COMMAND_RUN),
+        "The launch configuration changed; request the action again"
+    );
+    assert!(!task_started_since(&platform, mark));
+    execute(&mut platform, COMMAND_RUN).unwrap();
+    finish(&mut platform);
+    assert_eq!(
+        lines(&platform).last().unwrap(),
+        "running target-tool --new"
+    );
+
+    // Another text with the same configuration holds nothing up.
+    replace_shared(directory.path(), run("--new") + "# The end\n");
+    execute(&mut platform, COMMAND_RUN).unwrap();
+    finish(&mut platform);
+    assert_eq!(
+        lines(&platform).last().unwrap(),
+        "running target-tool --new"
+    );
 }
 
 #[test]
@@ -4282,13 +4524,13 @@ fn local_state_of_another_project_or_in_another_format_is_not_used() {
     let (mut platform, _) = platform_with_local_state(local.path());
     open(&mut platform, directory.path());
     select_configuration(&mut platform, COMMAND_SELECT_BUILD, "SLOW".into()).unwrap();
+    close(platform);
     let file = fs::read_dir(local.path())
         .unwrap()
         .next()
         .unwrap()
         .unwrap()
         .path();
-    drop(platform);
     for (text, problem) in [
         (
             "root = \"/another\"\nactive-build = \"SLOW\"\n",
@@ -4358,60 +4600,72 @@ fn set_writable(folder: &Path, writable: bool) {
 }
 
 #[test]
-fn a_change_that_cannot_be_stored_leaves_both_files_and_what_is_in_effect() {
+fn a_change_that_cannot_be_stored_is_told_and_taken_back() {
     let directory = project("echo ok\n");
     let local = tempfile::tempdir().unwrap();
-    let (mut platform, _) = platform_with_local_state(local.path());
+    let (mut platform, told) = platform_with_local_state(local.path());
     open(&mut platform, directory.path());
-    select_configuration(&mut platform, COMMAND_SELECT_BUILD, "SLOW".into()).unwrap();
-    let shared = directory.path().join(".retrowork/project.toml");
-    let state = fs::read_dir(local.path())
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
-    let (shared_before, state_before) = (fs::read(&shared).unwrap(), fs::read(&state).unwrap());
+    let state = || -> Option<String> {
+        let entry = fs::read_dir(local.path()).unwrap().next()?;
+        Some(fs::read_to_string(entry.unwrap().path()).unwrap())
+    };
+    let has_state = |text: &str| state().is_some_and(|state| state.contains(text));
     let active = |platform: &Platform| workspace(platform).build_configuration().unwrap().name;
+    let failed = |platform: &mut Platform, reason: &str| {
+        settle(platform, reason, |platform| {
+            platform.shell().status().contains(reason)
+        });
+    };
 
-    // Renaming the active configuration changes both files. When this
-    // machine's state cannot be written, the shared file stays as it was.
+    // What this computer keeps counts for the session at least.
     set_writable(local.path(), false);
-    let error = type_into(&mut platform, "b/SLOW/name", "Slowest").unwrap_err();
-    set_writable(local.path(), true);
-    assert!(error.contains("cannot write"), "{error}");
-    assert_eq!(fs::read(&shared).unwrap(), shared_before);
-    assert_eq!(fs::read(&state).unwrap(), state_before);
-    assert_eq!(active(&platform), "SLOW");
-    assert!(
-        configurations(&platform)
-            .0
-            .contains(&"SLOW [active]".to_owned())
+    select_configuration(&mut platform, COMMAND_SELECT_BUILD, "SLOW".into()).unwrap();
+    failed(
+        &mut platform,
+        "The choices for this computer count only until RetroWork closes",
     );
+    set_writable(local.path(), true);
+    assert_eq!((active(&platform).as_str(), state()), ("SLOW", None));
+    execute(&mut platform, COMMAND_CLOSE).unwrap();
+    assert!(workspace(&platform).project().is_none());
+    open(&mut platform, directory.path());
+    assert_eq!((active(&platform).as_str(), state()), ("SLOW", None));
+    select_configuration(&mut platform, COMMAND_SELECT_BUILD, "SLOW".into()).unwrap();
+    settle(&mut platform, "the choice is kept", |_| {
+        has_state("active-build = \"SLOW\"")
+    });
 
-    // When the shared file cannot be written, this machine's state is put back.
+    // Another name for the active configuration changes both files. When the shared
+    // one cannot be written, both are as before.
+    let before = shared_file(directory.path());
     let folder = directory.path().join(".retrowork");
     set_writable(&folder, false);
-    let error = type_into(&mut platform, "b/SLOW/name", "Slowest").unwrap_err();
-    set_writable(&folder, true);
-    assert!(error.contains("cannot write"), "{error}");
-    assert_eq!(fs::read(&shared).unwrap(), shared_before);
-    assert_eq!(fs::read(&state).unwrap(), state_before);
+    type_into(&mut platform, "b/SLOW/name", "Slowest").unwrap();
+    assert_eq!(active(&platform), "Slowest");
+    let told_before = told.get();
+    failed(&mut platform, "Cannot change");
+    assert!(told.get() > told_before, "the others hear that it is back");
+    assert_eq!(shared_file(directory.path()), before);
     assert_eq!(active(&platform), "SLOW");
+    let (rows, _) = configurations(&platform);
+    assert!(rows.contains(&"SLOW [active]".to_owned()), "{rows:?}");
+    settle(&mut platform, "the choice is as before", |_| {
+        has_state("active-build = \"SLOW\"")
+    });
+    // What the user has chosen since then stays.
+    type_into(&mut platform, "b/SLOW/name", "Slowest").unwrap();
+    select_configuration(&mut platform, COMMAND_SELECT_BUILD, "FAST".into()).unwrap();
+    failed(&mut platform, "Cannot change");
+    assert_eq!(active(&platform), "FAST");
+    select_configuration(&mut platform, COMMAND_SELECT_BUILD, "SLOW".into()).unwrap();
+    set_writable(&folder, true);
 
     // With both writable again the same change works and lasts.
     type_into(&mut platform, "b/SLOW/name", "Slowest").unwrap();
     assert_eq!(active(&platform), "Slowest");
-    assert!(
-        fs::read_to_string(&shared)
-            .unwrap()
-            .contains("name = \"Slowest\"")
-    );
-    assert!(
-        fs::read_to_string(&state)
-            .unwrap()
-            .contains("active-build = \"Slowest\"")
-    );
+    close(platform);
+    assert!(shared_file(directory.path()).contains("name = \"Slowest\""));
+    assert!(has_state("active-build = \"Slowest\""), "{:?}", state());
 }
 
 #[test]
@@ -4622,8 +4876,17 @@ fn projects_that_are_gone_or_unconfigured_are_skipped_and_named_without_importin
     // Choosing a recent project that is gone removes it and says so.
     let recent = workspace(&platform).recent_projects();
     assert_eq!(recent.len(), 3);
+    let has_failure = |platform: &Platform, root: &Path| {
+        let health = platform.view_content(&ViewId::literal(retrowork_projects::VIEW_HEALTH));
+        format!("{health:?}").contains(root.file_name().unwrap().to_str().unwrap())
+    };
     for root in [&removed_root, &unconfigured_root] {
+        assert!(has_failure(&platform, root));
         open_recent(&mut platform, root);
+        assert!(
+            !has_failure(&platform, root),
+            "nothing is left to try again"
+        );
         assert!(
             platform
                 .shell()
@@ -4857,17 +5120,16 @@ fn project_nodes_and_test_results_offer_their_actions_in_context_menus() {
 }
 
 #[test]
-#[ignore = "Flaky: terminal retry intermittently fails to report terminal.started; see #79"]
 fn terminal_reports_missing_context_and_failed_launchers_then_retries() {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let folder = tempfile::tempdir().unwrap();
     let project = project("echo built");
     let settings = folder.path().join("settings.toml");
     let launcher = folder.path().join("launcher");
+    let arguments = serde_json::json!([launcher, "{directory}"]);
+    fs::write(&launcher, "exit 23\n").unwrap();
     fs::write(
         &settings,
-        format!("[terminal]\nexecutable = {}\n", serde_json::json!(launcher)),
+        format!("[terminal]\nexecutable = \"/bin/sh\"\narguments = {arguments}\n"),
     )
     .unwrap();
     let mut platform = Platform::builder()
@@ -4886,32 +5148,89 @@ fn terminal_reports_missing_context_and_failed_launchers_then_retries() {
     open(&mut platform, project.path());
     let before = platform.shell().trace().last_seq();
     execute(&mut platform, id).unwrap();
-    settle(&mut platform, "terminal executable missing", |p| {
-        p.shell()
-            .trace()
-            .since(before)
-            .iter()
-            .any(|event| event.kind == "terminal.failed" && event.detail.contains("Cannot start"))
-    });
-    fs::write(&launcher, "#!/bin/sh\nexit 23\n").unwrap();
-    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
-    let before = platform.shell().trace().last_seq();
-    execute(&mut platform, id).unwrap();
-    settle(&mut platform, "terminal executable failed", |p| {
+    settle(&mut platform, "the program for a terminal fails", |p| {
         p.shell().trace().since(before).iter().any(|event| {
             event.kind == "terminal.failed" && event.detail.contains("exit status: 23")
         })
     });
-    fs::write(&launcher, "#!/bin/sh\nexit 0\n").unwrap();
+    let output = folder.path().join("command");
+    let script = format!("printf '%s\\n' \"$@\" > '{}'\n", output.display());
+    fs::write(&launcher, script).unwrap();
     let before = platform.shell().trace().last_seq();
     execute(&mut platform, id).unwrap();
-    settle(&mut platform, "terminal retry starts", |p| {
-        p.shell()
-            .trace()
-            .since(before)
-            .iter()
-            .any(|event| event.kind == "terminal.started")
+    // What runs in the terminal is a shell of the user in the folder of the project.
+    let folder = project.path().canonicalize().unwrap();
+    let start = format!("{0}\n/usr/bin/env\n-C\n{0}\n", folder.display());
+    settle(&mut platform, "a terminal gets its command", |_| {
+        let text = fs::read_to_string(&output).unwrap_or_default();
+        text.starts_with(&start) && text.ends_with("\n-i\n")
     });
+    assert_eq!(told(&platform, before, "terminal.started"), 1);
+    assert_eq!(told(&platform, before, "terminal.failed"), 0);
+
+    // It can also be a folder whose name is no text.
+    let raw = folder.join(OsStr::from_bytes(b"\xff"));
+    fs::create_dir(&raw).unwrap();
+    let files = ViewId::literal(retrowork_projects::VIEW_FILES);
+    let row = |platform: &Platform| {
+        let Some(ViewContent::Tree(tree)) = platform.view_content(&files) else {
+            panic!("the files are shown");
+        };
+        let rows = tree.visible().into_iter();
+        rows.map(|(_, row)| (row.label.clone(), row.id.clone()))
+            .find(|(label, _)| label.contains('\u{fffd}'))
+    };
+    settle(&mut platform, "the folder is listed", |p| row(p).is_some());
+    let select = ViewEvent::TreeSelect(row(&platform).unwrap().1);
+    platform
+        .view_event(&ViewTarget::View(files.clone()), select)
+        .unwrap();
+    let args = serde_json::json!({ "tree": true });
+    platform.execute(&command(id), Some(&args)).unwrap();
+    settle(&mut platform, "a terminal opens there", |_| {
+        fs::read(&output)
+            .unwrap_or_default()
+            .starts_with(raw.as_os_str().as_bytes())
+    });
+}
+
+#[test]
+fn a_project_with_many_folders_is_read_again_only_after_changes() {
+    let directory = project("echo ok\n");
+    let root = directory.path().canonicalize().unwrap();
+    // To watch a folder means to read it, which must not count as a change.
+    for index in 0..700 {
+        fs::create_dir_all(root.join(format!("many/{index}"))).unwrap();
+    }
+    let state = tempfile::tempdir().unwrap();
+    let asked = state.path().join("asked");
+    let discovery = format!("echo asked >> '{}'; cat fake.project", asked.display());
+    fs::write(root.join("discovery.sh"), discovery).unwrap();
+    let times_asked = || fs::read_to_string(&asked).unwrap().lines().count();
+    let mut platform = platform();
+    open(&mut platform, &root);
+    settle(&mut platform, "the project is watched", |platform| {
+        told(platform, 0, "project.refreshed") > 0
+    });
+    let before = times_asked();
+    let changes = ["one.txt", "two.txt", "three.txt"];
+    for name in changes {
+        fs::write(root.join(name), "").unwrap();
+        settle(&mut platform, name, |platform| {
+            let files = platform.view_content(&ViewId::literal(retrowork_projects::VIEW_FILES));
+            let Some(ViewContent::Tree(tree)) = files else {
+                panic!("the files are shown");
+            };
+            (tree.visible().iter()).any(|(_, row)| row.label == name)
+        });
+    }
+    // Reading that has no end would go on now.
+    let end = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < end {
+        platform.wait(Duration::from_millis(20));
+        platform.pump();
+    }
+    assert_eq!(times_asked() - before, changes.len());
 }
 
 /// Recovers after opening published a configuration but discovery later failed.
@@ -5165,7 +5484,7 @@ fn launch_saves_its_manifest_and_source_but_leaves_other_project_edits_alone() {
     let nested_path = directory.path().join("nested");
     fs::create_dir(&nested_path).unwrap();
     retrowork_projects::config::ProjectConfig::new("nested".into(), "fake".into(), vec![])
-        .create(&nested_path)
+        .create(here().files(), &nested_path)
         .unwrap();
     for name in ["fake.project", "tool.src"] {
         fs::copy(directory.path().join(name), nested_path.join(name)).unwrap();
@@ -5335,12 +5654,10 @@ fn unrelated_save_completion_does_not_advance_a_batch_and_late_edit_blocks_launc
     finish_save(&mut platform, first_save, first_path);
     first.edit("late edit\n".into());
     finish_save(&mut platform, last_save, last_path);
-    assert!(
-        platform
-            .shell()
-            .status()
-            .contains("changed after launch was requested")
-    );
+    settle(&mut platform, "the launch is refused", |platform| {
+        let status = platform.shell().status();
+        status.contains("changed after launch was requested")
+    });
     assert!(!task_started_since(&platform, mark));
     let marker = directory.path().join("launched");
     assert!(!marker.exists());

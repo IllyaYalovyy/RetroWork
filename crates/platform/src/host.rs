@@ -49,6 +49,15 @@ impl Host {
         }
     }
 
+    /// What the modules [share](retrowork_host::work::Works::share) with all works.
+    pub fn shared<T: Any + Clone>(&self) -> Vec<T> {
+        match self.started.route(true) {
+            // The window has the works of all modules, wherever the project is.
+            Some(Route::Here(place)) => place.shared().cloned().collect(),
+            _ => Vec::new(),
+        }
+    }
+
     /// Asks something that has one answer. Unless the result is dropped before,
     /// `then` is called once.
     pub fn ask<W: Work<Event = Never>>(

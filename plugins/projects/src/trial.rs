@@ -8,36 +8,39 @@ use std::{
 };
 
 use retrowork_host::{
+    place::Place,
     task::{self, OutputLine, ProcessSpec, Stream},
     work::Cancellation,
 };
-use retrowork_platform::{Severity, here, trial::Trial};
+use retrowork_platform::{Severity, trial::Trial};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    ActionId, BuildConfiguration, CoveringJob, Diagnostic, Interpretation, Project,
+    ActionId, BuildConfiguration, Diagnostic, FindCoveringTests, Interpretation, Project,
     ProjectProvider, ProjectWorkspace, Request, Scope, Session, TestEvent, TestOutcome, actions,
+    works,
 };
 
 /// The most that is kept of what one test wrote, in bytes.
 const MAX_OUTPUT: usize = 1 << 20;
 
-/// What it takes to run tests of a project on any thread: its build tool and
-/// the build configuration that is chosen.
-pub struct TestSetup {
-    /// The project of the tests.
-    pub project: Arc<Project>,
-    provider: Arc<dyn ProjectProvider>,
+const NO_TOOL: &str = "The project has no build tool";
+
+/// What it takes to run tests of a project: its build tool and the build
+/// configuration that is chosen.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct TestSetup {
+    pub(crate) project: Arc<Project>,
     build: Option<BuildConfiguration>,
     facts: Value,
 }
 
 /// How certain tests of a project are run.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TestPlan {
     /// Starts the tool.
     pub spec: ProcessSpec,
-    /// Understands its output.
-    pub provider: Arc<dyn ProjectProvider>,
     /// The project of the tests.
     pub project: Arc<Project>,
 }
@@ -47,63 +50,75 @@ impl ProjectWorkspace {
     pub fn test_plan(&self, file: &Path, names: &[String]) -> Result<TestPlan, String> {
         let state = self.state.borrow();
         let session = state.session_with(file);
-        let setup = TestSetup::of(session.ok_or("The file is in no open project")?)?;
+        let (setup, provider) = TestSetup::of(session.ok_or("The file is in no open project")?)?;
         let unit = setup.project.unit_of(file);
         let scope = unit.ok_or("The file is in no package")?.scope_of(file);
-        setup.plan(&scope, names)
+        setup.plan(&*provider, &scope, names)
     }
 
     /// Runs tests of the project that the user works on in the folder `root`.
     pub(crate) fn test_setup(&self, root: &Path) -> Result<TestSetup, String> {
         let state = self.state.borrow();
-        TestSetup::of(state.session_near(root).ok_or(actions::NOT_OPEN)?)
-    }
-
-    /// Where the tools of a trial write.
-    pub fn trial_space(&self) -> PathBuf {
-        let folder = self.local_state.as_ref();
-        folder.map_or_else(std::env::temp_dir, |folder| folder.join("trials"))
+        TestSetup::of(state.session_near(root).ok_or(actions::NOT_OPEN)?).map(|(setup, _)| setup)
     }
 }
 
 impl TestSetup {
-    pub(crate) fn of(session: &Session) -> Result<Self, String> {
+    /// Runs tests of the project in `session` with its build tool.
+    pub(crate) fn of(session: &Session) -> Result<(Self, Arc<dyn ProjectProvider>), String> {
         let open = session.current.as_ref().ok_or("No project is open")?;
         let configured = &session.configured;
         let build = configured.active_build();
-        Ok(Self {
+        let setup = Self {
             project: Arc::clone(&open.project),
-            provider: (open.provider.clone()).ok_or("The project has no build tool")?,
             build: build.map(|build| configured.effective_build(build)),
             facts: configured.facts.clone(),
-        })
+        };
+        Ok((setup, open.provider.clone().ok_or(NO_TOOL)?))
     }
 
     /// Runs all tests that can run the code in `files`.
-    pub(crate) fn plan_for_changes(self, files: &[PathBuf]) -> Result<TestPlan, String> {
-        let scope = actions::scope_for_changes(&self.project, Some(&*self.provider), files)?;
-        self.plan(&scope, &[])
+    pub(crate) fn plan_for_changes(
+        self,
+        place: &Place,
+        files: &[PathBuf],
+    ) -> Result<TestPlan, String> {
+        let provider = works::provider_of(place, &self.project)?.ok_or(NO_TOOL)?;
+        let scope = actions::scope_for_changes(&self.project, Some(&**provider), files)?;
+        self.plan(&**provider, &scope, &[])
     }
 
     /// Runs the tests in `scope` with a name that contains one of `names`, or
     /// all of them.
-    fn plan(self, scope: &Scope, names: &[String]) -> Result<TestPlan, String> {
-        let mut spec = self.spec(&self.request(&ActionId::TEST, scope, names))?;
+    fn plan(
+        self,
+        provider: &dyn ProjectProvider,
+        scope: &Scope,
+        names: &[String],
+    ) -> Result<TestPlan, String> {
+        let mut spec = self.spec(provider, &self.request(&ActionId::TEST, scope, names))?;
         // What the tool says itself is not what a test wrote.
         spec.merge_output = false;
         Ok(TestPlan {
             spec,
-            provider: self.provider,
             project: self.project,
         })
     }
 
     /// Finds out which tests in `scope` run which lines of the unit of `file`.
-    pub(crate) fn covering_tests(&self, scope: &Scope, file: &Path) -> Result<CoveringJob, String> {
-        let action = ActionId::COVERAGE;
-        let request = self.request(&action, scope, &[]);
-        let spec = self.spec(&request)?;
-        (self.provider).covering_tests(&self.project, &request, spec, file)
+    pub(crate) fn covering_tests(
+        self,
+        provider: &dyn ProjectProvider,
+        scope: &Scope,
+        file: &Path,
+    ) -> Result<FindCoveringTests, String> {
+        Ok(FindCoveringTests {
+            spec: self.spec(provider, &self.request(&ActionId::COVERAGE, scope, &[]))?,
+            project: self.project,
+            build: self.build,
+            facts: self.facts,
+            file: file.into(),
+        })
     }
 
     fn request<'a>(
@@ -125,8 +140,12 @@ impl TestSetup {
 
     /// Starts the tool for `request` with the variables of the build
     /// configuration.
-    fn spec(&self, request: &Request<'_>) -> Result<ProcessSpec, String> {
-        let mut spec = self.provider.plan(&self.project, request)?;
+    fn spec(
+        &self,
+        provider: &dyn ProjectProvider,
+        request: &Request<'_>,
+    ) -> Result<ProcessSpec, String> {
+        let mut spec = provider.plan(&self.project, request)?;
         if let Some(build) = &self.build {
             // What the tool itself needs comes first.
             let needed = mem::replace(&mut spec.env, build.environment.clone());
@@ -181,16 +200,18 @@ impl TestPlan {
         limits: Limits,
         stop: &Cancellation,
     ) -> Result<TrialRun, String> {
+        let place = trial.place();
+        let provider = works::provider_of(place, &self.project)?.ok_or(NO_TOOL)?;
         let spec = trial.run(self.spec.clone());
         let spec = spec.map_err(|error| error.to_string())?;
         let started = Instant::now();
         let mut reader = Reader {
-            plan: self,
+            meaning: |line: &OutputLine| provider.interpret(place.files(), &self.project, line),
             run: TrialRun::default(),
             writer: None,
             begun: None,
         };
-        let outcome = task::follow(&here(), &spec, task::MAX_STDOUT_RECORD_BYTES, |line| {
+        let outcome = task::follow(place, &spec, task::MAX_STDOUT_RECORD_BYTES, |line| {
             line.into_iter().for_each(|line| reader.read(line));
             reader.run.hangs = match reader.begun {
                 Some(begun) => begun.elapsed() > limits.tests,
@@ -216,8 +237,9 @@ impl TestPlan {
 }
 
 /// Takes in the output of a run.
-struct Reader<'a> {
-    plan: &'a TestPlan,
+struct Reader<M> {
+    /// What the tool says with a line.
+    meaning: M,
     run: TrialRun,
     /// The position of the test that wrote the lines that mean nothing else.
     writer: Option<usize>,
@@ -225,13 +247,13 @@ struct Reader<'a> {
     begun: Option<Instant>,
 }
 
-impl Reader<'_> {
+impl<M: Fn(&OutputLine) -> Vec<Interpretation>> Reader<M> {
     fn read(&mut self, line: &OutputLine) {
         // The tool speaks on one stream and the tests on the other. Their lines
         // can get here in another order than they were written.
         let is_from_tool = line.stream == Stream::Stderr;
         let mut is_event = false;
-        for meaning in self.plan.provider.interpret(&self.plan.project, line) {
+        for meaning in (self.meaning)(line) {
             match meaning {
                 Interpretation::Test(TestEvent::Executable { .. }) => is_event = true,
                 Interpretation::Test(event) => {

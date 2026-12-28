@@ -1,6 +1,7 @@
 //! Find File, the navigation history and replacing in projects.
 
 use super::*;
+use retrowork_platform::here;
 
 #[gpui::test]
 fn matches_are_replaced_in_the_checked_lines_and_taken_back(cx: &mut TestAppContext) {
@@ -11,7 +12,7 @@ fn matches_are_replaced_in_the_checked_lines_and_taken_back(cx: &mut TestAppCont
         "projects.files".into(),
         Vec::new(),
     )
-    .create(&root)
+    .create(here().files(), &root)
     .unwrap();
     let path = root.join("first.txt");
     fs::write(&path, "a needle, a needle\n").unwrap();

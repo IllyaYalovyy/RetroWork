@@ -1,236 +1,64 @@
-//! Project detection, initialization and opening independent sessions.
+//! Opens folders as projects, each with a session of its own.
+
+mod find;
+
+use retrowork_host::work::Told;
+
+use find::{Creates, Found, GoOn, Looked, NewProject, Refused};
+pub(crate) use find::{
+    OpenFolder, OpenMode, PathBindings, ProjectPaths, discover, roots_of, with_tools,
+};
 
 use super::*;
-use retrowork_host::work::Cancellation;
-use retrowork_platform::here;
-
-/// Logical workspace paths grouped by canonical backing file.
-pub(super) type PathBindings = BTreeMap<PathBuf, BTreeSet<PathBuf>>;
-
-/// Logical paths grouped by the backing files used during discovery.
-#[derive(Clone, Default)]
-pub(super) struct ProjectPaths {
-    pub manifests: PathBindings,
-    pub targets: PathBindings,
-    /// Package boundaries discovered on the worker, including nested projects outside membership.
-    pub cargo_boundaries: refresh::CargoBoundaries,
-}
+use configurations::{Local, ReadLocal};
+use configured::Configured;
 
 /// How many packages a project may have for all of them to be open in the tree
 /// from the start. The names of more than these would not fit on the screen with
 /// all their targets between them.
 const OPEN_UNITS: usize = 5;
 
-/// Validated project data ready to become a workspace session.
-struct Discovered {
-    project: Project,
-    paths: ProjectPaths,
-    provider: Option<Arc<dyn ProjectProvider>>,
-    watch: refresh::InitialWatch,
-    navigation: navigation::Navigation,
-    configured: configured::Configured,
-    /// Problems with stored configurations, to report once opened.
-    problems: Vec<String>,
-}
-
-/// What the worker found at the chosen folder.
-enum Found {
-    /// A project that was open when the search began, and its shared file now.
-    Open {
-        root: PathBuf,
-        shared: configured::SharedRead,
-    },
-    New(Box<Discovered>),
-}
-
-/// What opening may do with a folder that has no project metadata. Existing
-/// metadata is always used as it is.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum OpenMode {
-    /// Returns to a known project: never writes metadata, and refuses a
-    /// folder whose provider needs it.
-    Reopen,
-    /// Opens a folder the user chose: creates metadata only if its provider
-    /// needs it.
-    Folder,
-    /// Opens a project that was just generated and always creates metadata.
-    Created,
-}
-
 /// What the user can do after a folder did not open.
 const RECOVERY: &str =
     "Fix this and choose Retry Discovery in Project Health, or use File > Open Folder again.";
 
-/// The one provider that opens the folder, or what stands in the way.
-fn only_provider(
-    mut matches: Vec<Arc<dyn ProjectProvider>>,
-    configured: Option<&config::ProjectConfig>,
-) -> Result<Arc<dyn ProjectProvider>, String> {
-    if matches.len() == 1 {
-        return Ok(matches.remove(0));
-    }
-    let path = config::CONFIG_PATH;
-    Err(match configured {
-        Some(config) => format!(
-            "{path} names the project provider `{}`, which is not installed",
-            config.provider
-        ),
-        None => format!(
-            "more than one project provider matches this folder ({}); name one of them in {path}",
-            matches
-                .iter()
-                .map(|provider| provider.id())
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-    })
+/// The folder that is being opened. There is only one at a time.
+pub(super) struct Discovery {
+    /// Names the failure in Project Health, should this fail.
+    generation: u64,
+    pub(super) directory: PathBuf,
+    mode: OpenMode,
+    /// The failure that this replaces when it ends.
+    retry: Option<u64>,
+    step: Step,
 }
 
-/// Resolves what the user typed: `~` is the home directory and relative paths
-/// start at the application's working directory.
-fn absolute_directory(text: &str) -> Result<PathBuf, String> {
-    let text = text.trim();
-    if text.is_empty() {
-        return Err("type the directory of a project".to_owned());
-    }
-    let expanded = match text.strip_prefix('~') {
-        Some(rest) if rest.is_empty() || rest.starts_with('/') => {
-            let home = std::env::var_os("HOME").ok_or("HOME is not set, so `~` is unknown")?;
-            PathBuf::from(home).join(rest.trim_start_matches('/'))
-        }
-        _ => PathBuf::from(text),
-    };
-    std::path::absolute(expanded).map_err(|error| format!("cannot resolve {text}: {error}"))
+/// What opening a folder waits for. Dropping it ends that.
+enum Step {
+    /// Looks at the folder.
+    Looking(Running<GoOn>),
+    /// Makes the configuration of the project, which cannot be stopped any more.
+    Creating(#[expect(dead_code, reason = "ends the work when the window closes")] Running<GoOn>),
+    /// Reads what this computer keeps for the project.
+    Reading(#[expect(dead_code, reason = "ends the work when the window closes")] Running),
 }
 
-fn existing_directory(directory: &Path) -> Result<PathBuf, String> {
-    if !directory.is_dir() {
-        return Err(format!("{} is not a directory", directory.display()));
-    }
-    directory
-        .canonicalize()
-        .map_err(|error| format!("cannot open {}: {error}", directory.display()))
-}
-
-/// Canonicalizes the existing ancestor of a missing folder for later retry.
-fn retry_directory(directory: &Path) -> PathBuf {
-    for ancestor in directory.ancestors().skip(1) {
-        if let Ok(root) = ancestor.canonicalize() {
-            let remainder = directory
-                .strip_prefix(ancestor)
-                .expect("ancestor is a prefix");
-            return root.join(remainder);
-        }
-    }
-    directory.to_path_buf()
-}
-
-#[cfg(test)]
-pub(super) fn resolve_directory(text: &str) -> Result<PathBuf, String> {
-    existing_directory(&absolute_directory(text)?)
-}
-
-/// Queries and validates a provider model with the same limits for open and refresh.
-pub(super) fn discover_project(
-    provider: &dyn ProjectProvider,
-    root: &Path,
-    cancellation: &Cancellation,
-) -> Result<(Project, ProjectPaths), String> {
-    let mut query = |spec: &task::ProcessSpec| {
-        task::capture_with_cancel(
-            &here(),
-            spec,
-            MAX_DISCOVERY_BYTES,
-            DISCOVERY_TIMEOUT,
-            cancellation,
-        )
-    };
-    let spec = provider.prepare_discovery(root, &mut query)?;
-    let captured = query(&spec)?;
-    let mut project = provider.parse_discovery(root, &captured)?;
-    project.validate(provider.id())?;
-    if project.root != root {
-        return Err(format!(
-            "select the build workspace root: {}",
-            project.root.display()
-        ));
-    }
-    provider.enrich_discovery(&mut project, spec, &mut query);
-    let mut paths = ProjectPaths::default();
-    let here = retrowork_platform::here();
-    let workspace_manifest = provider.workspace_manifest(root);
-    for target in project.units.iter_mut().flat_map(|unit| &mut unit.targets) {
-        if let Some(source) = &mut target.source {
-            let backing = retrowork_platform::document_file::identity(here.files(), source);
-            if workspace_manifest.is_some() || backing != *source {
-                paths
-                    .targets
-                    .entry(backing.clone())
-                    .or_default()
-                    .insert(source.clone());
-            }
-            *source = backing;
-        }
-    }
-    for path in workspace_manifest
-        .into_iter()
-        .chain(project.units.iter().map(|unit| unit.manifest.clone()))
-        .filter(|path| provider.affects_discovery(path))
-    {
-        let backing = retrowork_platform::document_file::identity(here.files(), &path);
-        paths.manifests.entry(backing).or_default().insert(path);
-    }
-    if project.provider == "cargo" {
-        paths.cargo_boundaries = refresh::cargo_package_boundaries(&project, &paths, cancellation);
-    }
-    Ok((project, paths))
-}
-
-/// Collects provider configuration choices with the discovery limits.
-pub(super) fn configuration_facts(
-    provider: &dyn ProjectProvider,
-    project: &Project,
-    cancellation: &Cancellation,
-) -> Result<serde_json::Value, String> {
-    provider.configuration_facts(project, &mut |spec| {
-        task::capture_with_cancel(
-            &here(),
-            spec,
-            MAX_DISCOVERY_BYTES,
-            DISCOVERY_TIMEOUT,
-            cancellation,
-        )
-    })
-}
-
-/// Refreshes provider facts with the same bounds when the project model cannot be read.
-pub(super) fn refresh_configuration_facts(
-    provider: &dyn ProjectProvider,
-    project: &Project,
-    previous: &serde_json::Value,
-    cancellation: &Cancellation,
-) -> Result<serde_json::Value, String> {
-    provider.refresh_configuration_facts(project, previous, &mut |spec| {
-        task::capture_with_cancel(
-            &here(),
-            spec,
-            MAX_DISCOVERY_BYTES,
-            DISCOVERY_TIMEOUT,
-            cancellation,
-        )
-    })
-}
+/// What this computer keeps for a project, or why it cannot be read.
+type LocalRead = Result<Local, String>;
 
 impl ProjectWorkspace {
-    /// Starts opening the directory the user typed. Discovery runs on a
-    /// worker thread; its result arrives through the inbox.
+    /// Starts to open the folder that the user typed.
     pub(super) fn open(&self, text: &str, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
-        let directory = absolute_directory(text).map_err(CommandError::failed)?;
-        self.open_folder(directory, cx)
+        let text = text.trim();
+        if text.is_empty() {
+            return Err(CommandError::failed("type the directory of a project"));
+        }
+        self.open_folder(text.into(), cx)
     }
 
-    /// Opens the folder at an absolute path as a project. This fails while another
-    /// one is being opened.
+    /// Opens a folder as a project. `~` is the home folder of the user, and a path that
+    /// is not absolute starts at the working folder. This fails while another one is
+    /// being opened.
     pub fn open_folder(
         &self,
         folder: PathBuf,
@@ -240,8 +68,8 @@ impl ProjectWorkspace {
         self.open_directory(folder, OpenMode::Folder, None, cx)
     }
 
-    /// Creates metadata for a newly generated project and opens it through
-    /// regular discovery. Its files remain available to Open Folder on failure.
+    /// Makes a configuration for a project that was just generated, and opens it. Its
+    /// files stay if that fails.
     pub fn import_created(&self, directory: PathBuf, cx: &mut CommandContext<'_>) {
         files::show_tree(cx.shell);
         if let Err(error) = self.open_directory(directory.clone(), OpenMode::Created, None, cx) {
@@ -249,10 +77,11 @@ impl ProjectWorkspace {
         }
     }
 
-    /// Starts discovery for an absolute path, optionally retrying a health entry.
+    /// Starts to open a folder. `retry` is the failure in Project Health that is tried
+    /// again.
     pub(super) fn open_directory(
         &self,
-        mut directory: PathBuf,
+        directory: PathBuf,
         mode: OpenMode,
         retry: Option<u64>,
         cx: &mut CommandContext<'_>,
@@ -260,272 +89,212 @@ impl ProjectWorkspace {
         if self.is_discovering() {
             return Err(CommandError::failed("project discovery is already running"));
         }
-        let saved_selection = self.restoring_selection().flatten();
+        let shown = directory.display().to_string();
+        cx.shell.set_status(format!("Opening project {shown}…"));
+        cx.shell.trace_mut().record("project.discovering", shown);
         let providers = self.registry.providers();
-        let local_state = self.local_state.clone();
-        let cancellation = Cancellation::default();
-        let publication = Arc::new(AtomicU8::new(0));
-        let (generation, open_roots) = {
-            let mut state = self.state.borrow_mut();
-            state.next_discovery += 1;
-            let generation = state.next_discovery;
-            state.open_error = None;
-            state.pending = Some(Discovery {
-                generation,
-                directory: directory.clone(),
-                retry,
-                cancellation: cancellation.clone(),
-                publication: publication.clone(),
-            });
-            let open_roots: BTreeSet<_> = std::iter::once(&state.active)
-                .chain(state.others.values())
-                .filter_map(|session| Some(session.current.as_ref()?.project.root.clone()))
-                .collect();
-            (generation, open_roots)
+        let look = OpenFolder {
+            folder: directory.as_path().into(),
+            mode,
+            open: self.open_roots(),
+            providers: providers.iter().map(|it| it.id().to_owned()).collect(),
+            selected: self.restoring_selection().flatten(),
         };
-        cx.shell
-            .set_status(format!("Opening project {}…", directory.display()));
+        let looking = cx.services.host().start(look, |told, cx| {
+            let Some(workspace) = cx.services.get::<ProjectWorkspace>() else {
+                return;
+            };
+            match told {
+                Told::Event(Creates) => workspace.let_create(),
+                Told::Ended(looked) => workspace.looked(looked, cx),
+            }
+        });
+        let mut state = self.state.borrow_mut();
+        state.next_discovery += 1;
+        state.open_error = None;
+        state.pending = Some(Discovery {
+            generation: state.next_discovery,
+            directory,
+            mode,
+            retry,
+            step: Step::Looking(looking),
+        });
+        Ok(())
+    }
+
+    /// The folders of all open projects.
+    fn open_roots(&self) -> BTreeSet<PathBuf> {
+        let state = self.state.borrow();
+        (std::iter::once(&state.active).chain(state.others.values()))
+            .filter_map(|session| Some(session.project()?.root.clone()))
+            .collect()
+    }
+
+    /// Lets the folder get its configuration. From here on this comes to its end.
+    fn let_create(&self) {
+        let mut state = self.state.borrow_mut();
+        if let Some(mut pending) = state.pending.take() {
+            if let Step::Looking(looking) = pending.step {
+                looking.send(GoOn);
+                pending.step = Step::Creating(looking);
+            }
+            state.pending = Some(pending);
+        }
+    }
+
+    /// Stops opening a folder, if one is being opened and this is still possible.
+    /// Returns whether one is.
+    pub(super) fn stop_discovery(&self, cx: &mut CommandContext<'_>) -> bool {
+        let mut state = self.state.borrow_mut();
+        let Some(pending) = &state.pending else {
+            return false;
+        };
+        if !matches!(pending.step, Step::Looking(_)) {
+            cx.shell.set_status("Finishing opening the folder");
+            return true;
+        }
+        let stopped = state.pending.take().expect("checked above");
+        drop(state);
+        let directory = &stopped.directory;
+        if stopped.mode == OpenMode::Created {
+            self.report_creation_open_failure(directory, "opening was cancelled", cx);
+        } else {
+            cx.shell.set_status("Project discovery cancelled");
+        }
         cx.shell
             .trace_mut()
-            .record("project.discovering", directory.display().to_string());
+            .record("project.cancelled", directory.display().to_string());
+        self.stop_restoring(cx);
+        true
+    }
 
-        let inbox = cx.services.inbox();
-        let attempted = directory.clone();
-        let spawned = std::thread::Builder::new()
-            .name("project-discovery".into())
-            .spawn(move || {
-                let result = (|| {
-                    directory = match existing_directory(&directory) {
-                        Ok(root) => root,
-                        Err(reason) => {
-                            directory = retry_directory(&directory);
-                            return Err(reason);
-                        }
-                    };
-                    let directory = directory.clone();
-                    // Focusing an open project must not depend on its build tool.
-                    if open_roots.contains(&directory) {
-                        return Ok(Found::Open {
-                            shared: config::ProjectConfig::read_optional_text(&directory),
-                            root: directory,
-                        });
-                    }
-                    let mut text = config::ProjectConfig::read_optional_text(&directory)?;
-                    let configured = text
-                        .as_deref()
-                        .map(config::ProjectConfig::parse)
-                        .transpose()
-                        .map_err(|reason| format!("{}: {reason}", config::CONFIG_PATH))?;
-                    let mut matches: Vec<_> = providers
-                        .into_iter()
-                        .filter(|provider| match &configured {
-                            Some(config) => config.provider == provider.id(),
-                            None => provider.detect(&directory),
-                        })
-                        .collect();
-                    let mut create = configured.is_none();
-                    if create && mode != OpenMode::Created {
-                        if matches.iter().any(|p| p.opens_without_configuration()) {
-                            matches.retain(|p| p.opens_without_configuration());
-                            create = false;
-                        } else if mode == OpenMode::Reopen {
-                            return Err(config::MISSING_CONFIGURATION.into());
-                        }
-                    }
-                    let plain = configured.as_ref().map_or(matches.is_empty(), |config| {
-                        config.provider == "projects.files"
-                    });
-                    let (mut project, paths, provider) = if plain {
-                        (
-                            Project {
-                                workspace: None,
-                                provider: "projects.files".into(),
-                                name: directory
-                                    .file_name()
-                                    .unwrap_or_default()
-                                    .to_string_lossy()
-                                    .into(),
-                                root: directory.clone(),
-                                units: Vec::new(),
-                            },
-                            ProjectPaths::default(),
-                            None,
-                        )
-                    } else {
-                        let provider = only_provider(matches, configured.as_ref())?;
-                        let (project, paths) =
-                            discover_project(provider.as_ref(), &directory, &cancellation)
-                                .map_err(|reason| {
-                                    if cancellation.is_cancelled() {
-                                        return reason;
-                                    }
-                                    provider.describe_discovery_failure(
-                                        &directory,
-                                        reason,
-                                        &mut |spec| {
-                                            task::capture_with_cancel(
-                                                &here(),
-                                                spec,
-                                                MAX_DISCOVERY_BYTES,
-                                                DISCOVERY_TIMEOUT,
-                                                &cancellation,
-                                            )
-                                        },
-                                    )
-                                })?;
-                        (project, paths, Some(provider))
-                    };
-                    let config = configured.unwrap_or_else(|| {
-                        config::ProjectConfig::new(
-                            project.name.clone(),
-                            project.provider.clone(),
-                            Vec::new(),
-                        )
-                    });
-                    if cancellation.is_cancelled() {
-                        return Err("project discovery cancelled".into());
-                    }
-                    if create {
-                        publication
-                            .compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire)
-                            .map_err(|_| "project discovery cancelled".to_owned())?;
-                        config.create(&directory)?;
-                        text = Some(config::ProjectConfig::read_text(&directory)?);
-                    }
-                    project.name = config.name.clone();
-                    let mut watch =
-                        refresh::InitialWatch::capture(&project, &paths, provider.as_deref());
-                    let suggested = provider.as_ref().map_or_else(
-                        || config::conventional_roots(&project),
-                        |provider| provider.logical_roots(&project),
-                    );
-                    let mut navigation = navigation::Navigation::new(&project, &config, suggested);
-                    if let Some(selected) = &saved_selection {
-                        navigation.read_selection(
-                            &project.root,
-                            &navigation::restored_id(&project, selected),
-                        );
-                    }
-                    let facts = match &provider {
-                        Some(provider) => {
-                            configuration_facts(provider.as_ref(), &project, &cancellation)?
-                        }
-                        None => serde_json::Value::Null,
-                    };
-                    if let Some(provider) = &provider {
-                        watch.include_configuration(provider.as_ref(), &facts);
-                    }
-                    let (configured, problems) = configured::Configured::open(
-                        &config,
-                        text,
-                        &project,
-                        provider.as_deref(),
-                        facts,
-                        local_state.as_deref(),
-                    );
-                    Ok(Found::New(Box::new(Discovered {
-                        project,
-                        paths,
-                        provider,
-                        watch,
-                        navigation,
-                        configured,
-                        problems,
-                    })))
-                })();
-                let _ = inbox.post_blocking(Box::new(move |cx| {
-                    if let Some(workspace) = cx.services.get::<ProjectWorkspace>() {
-                        workspace.discovered(generation, directory, mode, result, cx);
-                    }
-                }));
-            });
-        match spawned {
-            Ok(worker) => {
-                drop(worker);
-                Ok(())
+    /// Goes on with what the folder has.
+    fn looked(&self, looked: Looked, cx: &mut CommandContext<'_>) {
+        let Some(mut pending) = self.state.borrow_mut().pending.take() else {
+            return;
+        };
+        // Recent Projects knows a missing folder by its former path.
+        if let Some(folder) = looked.folder
+            && (looked.found.is_ok() || pending.mode != OpenMode::Recent)
+        {
+            pending.directory = folder.into();
+        }
+        match looked.found {
+            Ok(Found::Open) => {
+                self.has_opened(&pending);
+                self.focus(&pending.directory, cx);
+                self.restore_next(cx);
             }
-            Err(error) => {
-                let reason = format!("cannot start discovery: {error}");
-                self.state.borrow_mut().pending = None;
-                let directory =
-                    existing_directory(&attempted).unwrap_or_else(|_| retry_directory(&attempted));
-                self.record_discovery_failure(generation, retry, directory, mode, &reason);
-                Err(CommandError::Failed(reason))
+            Ok(Found::New(new)) => self.read_local(pending, *new, cx),
+            Err(refused) => {
+                self.refused(&pending, &refused, cx);
+                self.restore_next(cx);
             }
         }
     }
 
-    /// Installs a finished discovery as a new session, or reports why it
-    /// failed. A discovery that reopens a project of the last session
-    /// restores its selection, is reported as skipped when it fails, and
-    /// starts the next one.
-    fn discovered(
+    /// Reads what this computer keeps for a new project, and then shows it.
+    fn read_local(&self, mut pending: Discovery, new: NewProject, cx: &mut CommandContext<'_>) {
+        let root = new.project.root.clone();
+        let path = (self.local_state.as_deref()).map(|folder| Local::path(folder, &root));
+        let Some(path) = path else {
+            let local = Local {
+                root,
+                ..Local::default()
+            };
+            return self.opened(&pending, new, None, Ok(local), cx);
+        };
+        let kept = self.kept_local.borrow().get(&path).cloned();
+        if let Some(local) = kept {
+            return self.opened(&pending, new, Some(path), Ok(local), cx);
+        }
+        let read = ReadLocal {
+            path: path.clone(),
+            root,
+        };
+        let reading = cx.services.own_host().ask(read, move |local, cx| {
+            let Some(workspace) = cx.services.get::<ProjectWorkspace>() else {
+                return;
+            };
+            let pending = workspace.state.borrow_mut().pending.take();
+            if let Some(pending) = pending {
+                workspace.opened(&pending, new, Some(path), local, cx);
+            }
+        });
+        pending.step = Step::Reading(reading);
+        self.state.borrow_mut().pending = Some(pending);
+    }
+
+    /// Shows a project that was found.
+    fn opened(
         &self,
-        generation: u64,
-        directory: PathBuf,
-        mode: OpenMode,
-        result: Result<Found, String>,
+        pending: &Discovery,
+        new: NewProject,
+        local_path: Option<PathBuf>,
+        local: LocalRead,
         cx: &mut CommandContext<'_>,
     ) {
-        let mut state = self.state.borrow_mut();
-        let Some(pending) = state
-            .pending
-            .as_ref()
-            .filter(|pending| pending.generation == generation)
-        else {
-            return;
-        };
-        let retry = pending.retry;
-        let cancelled = pending.cancellation.is_cancelled();
-        state.pending = None;
-        drop(state);
-        let restoring = self.restoring_selection();
-        if cancelled {
-            if mode == OpenMode::Created {
-                self.report_creation_open_failure(&directory, "opening was cancelled", cx);
-            } else {
-                cx.shell.set_status("Project discovery cancelled");
-            }
-            cx.shell
-                .trace_mut()
-                .record("project.cancelled", directory.display().to_string());
-            self.stop_restoring(cx);
-            return;
-        }
-        if let Err(reason) = &result {
-            self.record_discovery_failure(generation, retry, directory.clone(), mode, reason);
-        }
-        match (result, restoring) {
-            (Ok(found), restoring) => {
-                let root = match &found {
-                    Found::Open { root, .. } => root,
-                    Found::New(discovered) => &discovered.project.root,
-                };
-                if restoring.is_none() {
-                    self.remember(root);
-                }
-                self.state
-                    .borrow_mut()
-                    .discovery_failures
-                    .retain(|failed| Some(failed.generation) != retry && failed.directory != *root);
-                match found {
-                    Found::Open { root, shared } => self.focus(&root, shared, cx),
-                    Found::New(discovered) => self.install(*discovered, restoring, cx),
-                }
-            }
-            (Err(reason), Some(_)) => self.skip_restored(&directory, &reason, cx),
-            (Err(reason), None) => {
-                if mode == OpenMode::Created {
-                    self.report_creation_open_failure(&directory, &reason, cx);
-                } else {
-                    self.report_open_error(
-                        format!("Cannot open {}:\n{reason}\n{RECOVERY}", directory.display()),
-                        cx,
-                    );
-                }
-            }
+        let id = &new.project.provider;
+        let provider = (self.registry.providers().into_iter()).find(|it| it.id() == id);
+        if provider.is_none() && id != works::FILES_ONLY {
+            let reason = format!("the project provider `{id}` is not installed any more");
+            self.refused(pending, &reason.into(), cx);
+        } else {
+            let restoring = self.restoring_selection();
+            self.has_opened(pending);
+            self.install(new, provider, local_path, local, restoring, cx);
         }
         self.restore_next(cx);
+    }
+
+    /// Remembers a project that is open now, and forgets its earlier failures.
+    fn has_opened(&self, pending: &Discovery) {
+        if self.restoring_selection().is_none() {
+            self.remember(&pending.directory);
+        }
+        self.forget_failures(pending);
+    }
+
+    /// Takes the earlier failures to open the same folder out of Project Health.
+    fn forget_failures(&self, pending: &Discovery) {
+        (self.state.borrow_mut().discovery_failures).retain(|failed| {
+            Some(failed.generation) != pending.retry && failed.directory != pending.directory
+        });
+    }
+
+    /// Tells why a folder was not opened.
+    fn refused(&self, pending: &Discovery, refused: &Refused, cx: &mut CommandContext<'_>) {
+        let directory = &pending.directory;
+        if pending.mode == OpenMode::Recent {
+            let problem = match refused {
+                Refused::Missing(_) => Some("no longer exists"),
+                Refused::NoProject => Some("is no longer a configured project"),
+                Refused::Failed(_) => None,
+            };
+            if let Some(problem) = problem {
+                self.forget_failures(pending);
+                return self.forget_recent(directory, problem, cx);
+            }
+        }
+        let reason = refused.to_string();
+        self.record_discovery_failure(
+            pending.generation,
+            pending.retry,
+            directory.clone(),
+            pending.mode,
+            &reason,
+        );
+        if self.restoring_selection().is_some() {
+            self.skip_restored(directory, &reason, cx);
+        } else if pending.mode == OpenMode::Created {
+            self.report_creation_open_failure(directory, &reason, cx);
+        } else {
+            let directory = directory.display();
+            self.report_open_error(
+                format!("Cannot open {directory}:\n{reason}\n{RECOVERY}"),
+                cx,
+            );
+        }
     }
 
     fn report_creation_open_failure(
@@ -549,10 +318,8 @@ impl ProjectWorkspace {
         self.state.borrow_mut().open_error = Some(message);
     }
 
-    /// Activates the open project at `root` without discovering it again, and
-    /// applies or reports its `shared` file. Does nothing if the project was
-    /// closed in the meantime.
-    fn focus(&self, root: &Path, shared: configured::SharedRead, cx: &mut CommandContext<'_>) {
+    /// Goes to the project at `root`, which is open, unless it was closed meanwhile.
+    fn focus(&self, root: &Path, cx: &mut CommandContext<'_>) {
         {
             let mut state = self.state.borrow_mut();
             let Some(id) = state.session_for_root(root).map(|session| session.id) else {
@@ -561,28 +328,53 @@ impl ProjectWorkspace {
             state.activate(id).expect("the existing session was found");
         }
         cx.shell.set_status("Project is already open");
-        self.apply_shared(shared, cx);
         self.follow_project_settings(cx);
+        let root = root.to_owned();
+        self.shared.look();
+        self.shared.when_looked(cx, move |cx| {
+            let Some(workspace) = cx.services.get::<Self>() else {
+                return;
+            };
+            let state = workspace.state.borrow();
+            let session = state.session_for_root(&root);
+            if let Some(unusable) = session.and_then(|it| it.configured.error.as_ref()) {
+                cx.shell
+                    .set_status(config::unusable(&root, &unusable.message));
+            }
+        });
     }
 
-    /// Makes a discovered project the active session. `restoring` holds the
-    /// saved selection when the project comes from the last session.
+    /// Makes a new project the active one. `restoring` holds the saved selection when
+    /// the project comes from the last session.
     fn install(
         &self,
-        discovered: Discovered,
+        new: NewProject,
+        provider: Option<Arc<dyn ProjectProvider>>,
+        local_path: Option<PathBuf>,
+        local: LocalRead,
         restoring: Option<Option<String>>,
         cx: &mut CommandContext<'_>,
     ) {
-        let Discovered {
+        let NewProject {
             project,
             paths,
-            provider,
+            facts,
+            configuration,
             watch,
-            navigation,
-            configured,
-            problems,
-        } = discovered;
-        let mut state = self.state.borrow_mut();
+            tree,
+        } = new;
+        let shared = project.root.join(config::CONFIG_PATH);
+        self.shared.follow(&shared, configuration.clone());
+        let (mut configured, mut problems) =
+            Configured::open(configuration, &project, provider.as_deref(), facts);
+        configured.local = local.unwrap_or_else(|problem| {
+            problems.push(problem);
+            Local {
+                root: project.root.clone(),
+                ..Local::default()
+            }
+        });
+        configured.local_path = local_path;
         let message = format!(
             "Opened {} ({} {}, {})",
             project.name,
@@ -601,17 +393,20 @@ impl ProjectWorkspace {
         for problem in problems {
             cx.shell.output().append(problem, Tone::Warning);
         }
-        state.next_id += 1;
-        let id = state.next_id;
+        let navigation = navigation::Navigation::of(&project.root, tree);
         let mut collapsed = navigation.open_directories();
         if project.units.len() > OPEN_UNITS {
             collapsed.extend(project.units.iter().map(|unit| unit_node(&unit.id)));
         }
+        let mut state = self.state.borrow_mut();
+        state.next_id += 1;
+        let id = state.next_id;
         let next = Session {
             collapsed,
             navigation,
             id,
             paths,
+            refresh: refresh::Refresh::watching(id, watch, cx),
             current: Some(ProjectSession {
                 project: Arc::new(project),
                 provider,
@@ -628,7 +423,6 @@ impl ProjectWorkspace {
         if let Some(selected) = restoring {
             self.restored(id, selected, cx);
         }
-        self.watch_project(id, watch, cx);
         self.configurations_changed(cx);
     }
 }

@@ -1,6 +1,7 @@
 //! The Write Tests module through the platform's public API, with scripts in
 //! the places of the program that asks a model and of the build tool.
 
+use retrowork_host::{files::Files, work::Works};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -20,7 +21,7 @@ use retrowork_platform::{
 use retrowork_projects::{
     ActionDefinition, ActionId, COMMAND_OPEN, Diagnostic, Interpretation, Location, Project,
     ProjectProvider, ProjectRegistry, ProjectsModule, Request, STANDARD_ACTIONS, Scope, Severity,
-    TestEvent, TestOutcome, Unit,
+    TestEvent, TestOutcome, Unit, share_provider,
 };
 use retrowork_test_writer::{COMMAND_WRITE, TestWriterModule, VIEW_TESTS};
 use semver::Version;
@@ -65,7 +66,7 @@ impl ProjectProvider for Script {
     fn actions(&self) -> &'static [ActionDefinition] {
         STANDARD_ACTIONS
     }
-    fn detect(&self, directory: &Path) -> bool {
+    fn detect(&self, _: &Files, directory: &Path) -> bool {
         directory.join("run.sh").is_file()
     }
     fn opens_without_configuration(&self) -> bool {
@@ -74,7 +75,12 @@ impl ProjectProvider for Script {
     fn discovery(&self, directory: &Path) -> ProcessSpec {
         ProcessSpec::new("true", directory)
     }
-    fn parse_discovery(&self, directory: &Path, _: &Captured) -> Result<Project, String> {
+    fn parse_discovery(
+        &self,
+        _: &Files,
+        directory: &Path,
+        _: &Captured,
+    ) -> Result<Project, String> {
         Ok(Project {
             provider: "script".into(),
             name: "parts".into(),
@@ -99,7 +105,7 @@ impl ProjectProvider for Script {
             .args(["run.sh"])
             .args(names))
     }
-    fn interpret(&self, project: &Project, line: &OutputLine) -> Vec<Interpretation> {
+    fn interpret(&self, _: &Files, project: &Project, line: &OutputLine) -> Vec<Interpretation> {
         let finished = |name: &str, outcome| TestEvent::Finished {
             name: format!("tests::{name}"),
             outcome,
@@ -135,6 +141,9 @@ impl Module for ScriptModule {
     fn manifest(&self) -> ModuleManifest {
         ModuleManifest::bundled("test.script", "Script", Version::new(0, 1, 0))
             .depends_on(Dependency::literal(retrowork_projects::MODULE_ID, "^0.1"))
+    }
+    fn works(&self, works: &mut Works) {
+        share_provider(works, Arc::new(Script));
     }
     fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
         (cx.require_service::<ProjectRegistry>()?).register(cx, Arc::new(Script))
@@ -426,8 +435,11 @@ fn tests_go_into_the_file_that_the_others_are_in() {
     // What is outside of the project stays as it is.
     fs::write(fixture.path("outside.rs"), tests).unwrap();
     declare(&mut fixture, "#[path = \"../outside.rs\"]\nmod tests;");
-    let refused = fixture.write().unwrap_err().to_string();
-    assert!(refused.contains("outside of the project"), "{refused}");
+    fixture.write().unwrap();
+    fixture.settle("the tests are outside", |fixture| {
+        let status = fixture.platform.shell().status();
+        status.contains("outside of the project")
+    });
     declare(&mut fixture, "mod tests;");
     let new = "#[test]\nfn new() {\n    cut(\"\");\n}";
     fixture.answer(

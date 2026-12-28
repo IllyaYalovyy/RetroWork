@@ -23,6 +23,7 @@ mod metadata;
 mod settings;
 mod test_output;
 mod toolchain;
+mod works;
 mod workspace_manifests;
 pub use settings::CargoSettings;
 pub use toolchain::{Toolchain, without_install};
@@ -36,19 +37,21 @@ use std::{
 };
 
 use retrowork_host::{
+    files::Files,
+    place::Place,
     task::{
         Captured, MAX_LINE_BYTES, OutputLine, ProcessSpec, Stream, TaskOutcome, capture_with_cancel,
     },
-    work::Cancellation,
+    work::{Cancellation, Works},
 };
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandId, Dependency, MenuId, Module, ModuleManifest,
-    TextLine, TextPoint, Tone, here,
+    TextLine, TextPoint, Tone, document_file::identity,
 };
 use retrowork_projects::{
     ActionId, BuildConfiguration, DependencyFiles, Diagnostic, DiagnosticDetails, Fix, FixPart,
     Interpretation, Location, MENU_CARGO, Project, ProjectProvider, ProjectRegistry,
-    RelatedInformation, Request, Scope, SettingField, Severity, Target, TargetKind,
+    RelatedInformation, Request, Scope, SettingField, Severity, Target, TargetKind, Tools,
 };
 use semver::Version;
 use serde_json::Value;
@@ -71,23 +74,39 @@ const KEEP_TESTING: &str = "--no-fail-fast";
 pub const LOCKED_METADATA_ARGS: [&str; 2] = ["--offline", "--locked"];
 
 /// Asks Cargo for the canonical workspace folder of the manifest in
-/// `package`. Runs on a worker. Does not resolve dependencies or build code.
-pub fn workspace_root(package: &Path, cancellation: &Cancellation) -> Result<PathBuf, String> {
-    let capture = |spec: &ProcessSpec| {
-        capture_with_cancel(
-            &here(),
-            spec,
-            64 * 1024,
-            Duration::from_secs(10),
-            cancellation,
-        )
-    };
-    let spec = toolchain::check_cargo(package, &mut { capture }, ProcessSpec::new(CARGO, package))?;
-    locate_workspace(spec, cancellation)
+/// `package`. Does not resolve dependencies or build code.
+pub fn workspace_root(
+    place: &Place,
+    package: &Path,
+    cancellation: &Cancellation,
+) -> Result<PathBuf, String> {
+    let mut query = |spec: &ProcessSpec| ask_shortly(place, spec, cancellation);
+    let mut tools = Tools::new(place.files(), &mut query);
+    let spec = toolchain::check_cargo(package, &mut tools, ProcessSpec::new(CARGO, package))?;
+    locate_workspace(place, spec, cancellation)
+}
+
+/// Runs a tool that has a short answer.
+fn ask_shortly(
+    place: &Place,
+    spec: &ProcessSpec,
+    cancellation: &Cancellation,
+) -> Result<Captured, String> {
+    capture_with_cancel(
+        place,
+        spec,
+        64 * 1024,
+        Duration::from_secs(10),
+        cancellation,
+    )
 }
 
 /// Locates a workspace using an already selected Cargo invocation.
-pub fn locate_workspace(spec: ProcessSpec, cancellation: &Cancellation) -> Result<PathBuf, String> {
+pub fn locate_workspace(
+    place: &Place,
+    spec: ProcessSpec,
+    cancellation: &Cancellation,
+) -> Result<PathBuf, String> {
     let spec = spec.args([
         "locate-project",
         "--workspace",
@@ -95,13 +114,7 @@ pub fn locate_workspace(spec: ProcessSpec, cancellation: &Cancellation) -> Resul
         "--color",
         "never",
     ]);
-    let output = capture_with_cancel(
-        &here(),
-        &spec,
-        64 * 1024,
-        Duration::from_secs(10),
-        cancellation,
-    )?;
+    let output = ask_shortly(place, &spec, cancellation)?;
     if !output.outcome.succeeded() {
         return Err(tool_failure("locate-project", &output));
     }
@@ -109,11 +122,10 @@ pub fn locate_workspace(spec: ProcessSpec, cancellation: &Cancellation) -> Resul
     let manifest = result["root"]
         .as_str()
         .ok_or("Cargo did not report a root")?;
-    Path::new(manifest)
+    let folder = Path::new(manifest)
         .parent()
-        .ok_or("Cargo reported a manifest without a folder")?
-        .canonicalize()
-        .map_err(|error| error.to_string())
+        .ok_or("Cargo reported a manifest without a folder")?;
+    (place.files().canonicalize(folder)).map_err(|error| error.to_string())
 }
 
 /// Reads and drives Cargo projects.
@@ -178,10 +190,35 @@ fn severity(level: &str) -> Option<Severity> {
     }
 }
 
+/// Finds the sources that compiler messages name.
+#[derive(Clone, Copy)]
+struct Sources<'a> {
+    files: &'a Files,
+    /// The folder of the workspace, where the relative paths start.
+    root: &'a Path,
+}
+
+impl<'a> Sources<'a> {
+    fn of(files: &'a Files, project: &'a Project) -> Self {
+        let root = &project.root;
+        Self { files, root }
+    }
+
+    /// The file and the start of a span of a compiler message.
+    fn place(self, span: &Value) -> Option<(PathBuf, TextPoint)> {
+        let file = span.get("file_name")?.as_str()?;
+        Some((
+            // Open documents are known by their paths without links.
+            identity(self.files, &self.root.join(file)),
+            TextPoint::new(number(span, "line_start"), number(span, "column_start")),
+        ))
+    }
+}
+
 /// Reads one `compiler-message` from Cargo's JSON output.
-fn compiler_message(project: &Project, message: &Value) -> Vec<Interpretation> {
+fn compiler_message(sources: Sources<'_>, message: &Value) -> Vec<Interpretation> {
     let mut items: Vec<_> = rendered(message).map(Interpretation::Line).collect();
-    items.extend(compiler_diagnostic(project, message).map(Interpretation::Diagnostic));
+    items.extend(compiler_diagnostic(sources, message).map(Interpretation::Diagnostic));
     items
 }
 
@@ -192,7 +229,7 @@ fn rendered(message: &Value) -> impl Iterator<Item = TextLine> {
     (TextLine::styled(text).into_iter()).map(|line| displayed_line(line, false))
 }
 
-fn compiler_diagnostic(project: &Project, message: &Value) -> Option<Diagnostic> {
+fn compiler_diagnostic(sources: Sources<'_>, message: &Value) -> Option<Diagnostic> {
     let severity = severity(message.get("level")?.as_str()?)?;
     // Summaries such as "aborting due to 2 previous errors" have no span and
     // are not problems of their own.
@@ -200,7 +237,7 @@ fn compiler_diagnostic(project: &Project, message: &Value) -> Option<Diagnostic>
         .get("spans")
         .and_then(Value::as_array)
         .and_then(|spans| spans.iter().find(|span| is_primary(span)))?;
-    let location = span_place(project, primary).map(|(file, start)| Location {
+    let location = sources.place(primary).map(|(file, start)| Location {
         file,
         line: start.line,
         column: start.column,
@@ -217,7 +254,7 @@ fn compiler_diagnostic(project: &Project, message: &Value) -> Option<Diagnostic>
         severity,
         message: text,
         end: location.is_some().then_some(end),
-        details: Arc::new(compiler_details(project, message, location.as_ref())),
+        details: Arc::new(compiler_details(sources, message, location.as_ref())),
         location,
     })
 }
@@ -235,7 +272,7 @@ fn spans(value: &Value) -> impl Iterator<Item = &Value> {
 /// and rustc's explanation of it, the labels of its spans, its notes, help and
 /// suggestions, and the whole message as rustc printed it.
 fn compiler_details(
-    project: &Project,
+    sources: Sources<'_>,
     message: &Value,
     location: Option<&Location>,
 ) -> DiagnosticDetails {
@@ -248,7 +285,7 @@ fn compiler_details(
             Some(RelatedInformation {
                 kind: String::new(),
                 message: label.to_owned(),
-                place: span_place(project, span),
+                place: sources.place(span),
             })
         })
         .collect();
@@ -260,7 +297,7 @@ fn compiler_details(
             link = Some(address.to_owned());
         }
         if let Some(location) = location {
-            fixes.extend(suggested_fixes(project, child, text, &location.file));
+            fixes.extend(suggested_fixes(sources, child, text, &location.file));
         }
         let new = spans(child).filter_map(|span| span["suggested_replacement"].as_str());
         related.push(RelatedInformation {
@@ -268,7 +305,7 @@ fn compiler_details(
             message: with_new_text(text, new),
             place: (spans(child).find(|span| is_primary(span)))
                 .or_else(|| spans(child).next())
-                .and_then(|span| span_place(project, span)),
+                .and_then(|span| sources.place(span)),
         });
     }
     let mut report: Vec<_> = rendered(message).collect();
@@ -304,11 +341,11 @@ fn with_new_text<'a>(message: &str, new: impl Iterator<Item = &'a str>) -> Strin
 /// The changes of `file` that the remark `child` of a compiler message
 /// suggests. Changes of other files and those with a blank for the user to
 /// fill in are left out.
-fn suggested_fixes(project: &Project, child: &Value, message: &str, file: &Path) -> Vec<Fix> {
+fn suggested_fixes(sources: Sources<'_>, child: &Value, message: &str, file: &Path) -> Vec<Fix> {
     let part = |span: &Value| {
         let text = span["suggested_replacement"].as_str()?;
         let certainty = span["suggestion_applicability"].as_str()?;
-        let (place, start) = span_place(project, span)?;
+        let (place, start) = sources.place(span)?;
         let lines = entries(span, "text").filter_map(|line| line["text"].as_str());
         let is_whole = ["MachineApplicable", "MaybeIncorrect"].contains(&certainty);
         (is_whole && place == file).then(|| FixPart {
@@ -360,20 +397,6 @@ fn is_primary(span: &Value) -> bool {
     span.get("is_primary").and_then(Value::as_bool) == Some(true)
 }
 
-/// The path without links, by which open documents are known.
-fn identity(path: &Path) -> PathBuf {
-    retrowork_platform::document_file::identity(retrowork_platform::here().files(), path)
-}
-
-/// The file and the start of a span of a compiler message.
-fn span_place(project: &Project, span: &Value) -> Option<(PathBuf, TextPoint)> {
-    let file = span.get("file_name")?.as_str()?;
-    Some((
-        identity(&project.root.join(file)),
-        TextPoint::new(number(span, "line_start"), number(span, "column_start")),
-    ))
-}
-
 /// A one-based line or column of a span; 1 when it is missing.
 fn number(span: &Value, key: &str) -> usize {
     span.get(key)
@@ -383,7 +406,7 @@ fn number(span: &Value, key: &str) -> usize {
 }
 
 /// Reads a compiler or Clippy diagnostic from Cargo's JSON.
-pub fn check_diagnostic(project: &Project, line: &OutputLine) -> Option<Diagnostic> {
+pub fn check_diagnostic(files: &Files, project: &Project, line: &OutputLine) -> Option<Diagnostic> {
     if line.stream != Stream::Stdout || line.truncated {
         return None;
     }
@@ -391,7 +414,7 @@ pub fn check_diagnostic(project: &Project, line: &OutputLine) -> Option<Diagnost
     if event.get("reason")?.as_str()? != "compiler-message" {
         return None;
     }
-    compiler_diagnostic(project, event.get("message")?)
+    compiler_diagnostic(Sources::of(files, project), event.get("message")?)
 }
 
 /// Collects the dep-info paths for Cargo artifacts belonging to discovered packages.
@@ -667,8 +690,8 @@ impl ProjectProvider for CargoProvider {
         "Cargo"
     }
 
-    fn detect(&self, directory: &Path) -> bool {
-        directory.join("Cargo.toml").is_file()
+    fn detect(&self, files: &Files, directory: &Path) -> bool {
+        files.is_file(&directory.join("Cargo.toml"))
     }
 
     fn opens_without_configuration(&self) -> bool {
@@ -695,12 +718,13 @@ impl ProjectProvider for CargoProvider {
 
     fn manifest_candidates(
         &self,
+        files: &Files,
         root: &Path,
         open_paths: &[PathBuf],
         unsaved_paths: &BTreeSet<PathBuf>,
         cancellation: &Cancellation,
     ) -> Result<Option<BTreeSet<PathBuf>>, String> {
-        workspace_manifests::candidates(root, open_paths, unsaved_paths, cancellation)
+        workspace_manifests::candidates(files, root, open_paths, unsaved_paths, cancellation)
     }
 
     fn discovery(&self, directory: &Path) -> ProcessSpec {
@@ -714,21 +738,17 @@ impl ProjectProvider for CargoProvider {
         ])
     }
 
-    fn prepare_discovery(
-        &self,
-        root: &Path,
-        query: &mut dyn FnMut(&ProcessSpec) -> Result<Captured, String>,
-    ) -> Result<ProcessSpec, String> {
-        toolchain::check_cargo(root, query, self.discovery(root))
+    fn prepare_discovery(&self, root: &Path, tools: &mut Tools<'_>) -> Result<ProcessSpec, String> {
+        toolchain::check_cargo(root, tools, self.discovery(root))
     }
 
     fn describe_discovery_failure(
         &self,
         root: &Path,
         reason: String,
-        query: &mut dyn FnMut(&ProcessSpec) -> Result<Captured, String>,
+        tools: &mut Tools<'_>,
     ) -> String {
-        let (toolchain, _) = toolchain::inspect(root, query);
+        let (toolchain, _) = toolchain::inspect(root, tools);
         let reason = reason.lines().map(str::trim).collect::<Vec<_>>().join(" ");
         let mut lines = vec![
             reason.clone(),
@@ -744,17 +764,23 @@ impl ProjectProvider for CargoProvider {
         lines.join("\n")
     }
 
-    fn parse_discovery(&self, directory: &Path, output: &Captured) -> Result<Project, String> {
-        metadata::workspace(directory, metadata::read(output)?)
+    fn parse_discovery(
+        &self,
+        files: &Files,
+        directory: &Path,
+        output: &Captured,
+    ) -> Result<Project, String> {
+        metadata::workspace(files, directory, metadata::read(output)?)
     }
 
     fn enrich_discovery(
         &self,
         project: &mut Project,
         mut invocation: ProcessSpec,
-        query: &mut dyn FnMut(&ProcessSpec) -> Result<Captured, String>,
+        tools: &mut Tools<'_>,
     ) {
-        let library = toolchain::library_source(&invocation);
+        let files = tools.files();
+        let library = toolchain::library_source(files, &invocation);
         let caches = cargo_home(|name| {
             invocation
                 .env
@@ -768,18 +794,18 @@ impl ProjectProvider for CargoProvider {
                     }
                 })
         })
-        .map(|home| cache_roots(&invocation.cwd.join(home)));
+        .map(|home| cache_roots(files, &invocation.cwd.join(home)));
         if let Some(roots) = &caches
             && let Some(workspace) = &mut project.workspace
         {
             workspace.cache_roots.extend(roots.iter().cloned());
         }
-        let result = if project.root.join("Cargo.lock").is_file() {
+        let result = if files.is_file(&project.root.join("Cargo.lock")) {
             let checkouts = caches.as_ref().map(|[_, checkouts]| checkouts.as_path());
             invocation.args.retain(|arg| arg != "--no-deps");
-            query(&invocation.args(LOCKED_METADATA_ARGS))
+            (tools.query(&invocation.args(LOCKED_METADATA_ARGS)))
                 .and_then(|output| metadata::read(&output))
-                .and_then(|metadata| metadata::resolve(project, metadata, checkouts))
+                .and_then(|metadata| metadata::resolve(files, project, metadata, checkouts))
         } else {
             Err("Cargo.lock is missing. Create it with Cargo, then reload to see resolved dependencies.".into())
         };
@@ -1141,25 +1167,30 @@ impl ProjectProvider for CargoProvider {
 
     fn prepare_coverage(
         &self,
+        files: &Files,
         project: &Project,
-        request: &Request<'_>,
+        build: Option<&BuildConfiguration>,
         spec: &mut ProcessSpec,
     ) -> Result<retrowork_projects::CoverageRead, String> {
-        coverage::prepare(project, request, spec)
+        coverage::prepare(files, project, build, spec)
     }
 
     fn covering_tests(
         &self,
-        project: &Arc<Project>,
-        request: &Request<'_>,
-        spec: ProcessSpec,
-        file: &Path,
-    ) -> Result<retrowork_projects::CoveringJob, String> {
-        let covering = covering::Covering::new(project, request, spec, file)?;
-        Ok(Box::new(move |stop, tell| covering.run(stop, tell)))
+        place: &Place,
+        asked: &retrowork_projects::FindCoveringTests,
+        stop: &Cancellation,
+        tell: &(dyn Fn(retrowork_projects::CoveringNews) + Sync),
+    ) -> Result<(), String> {
+        covering::Covering::new(place, asked)?.run(stop, tell)
     }
 
-    fn interpret(&self, project: &Project, line: &OutputLine) -> Vec<Interpretation> {
+    fn interpret(
+        &self,
+        files: &Files,
+        project: &Project,
+        line: &OutputLine,
+    ) -> Vec<Interpretation> {
         if let Some(message) = coverage::install_hint(&line.text) {
             return vec![Interpretation::Line(TextLine::new(message, Tone::Error))];
         }
@@ -1170,7 +1201,7 @@ impl ProjectProvider for CargoProvider {
             return match message.get("reason").and_then(Value::as_str) {
                 Some("compiler-message") => message
                     .get("message")
-                    .map(|inner| compiler_message(project, inner))
+                    .map(|inner| compiler_message(Sources::of(files, project), inner))
                     .unwrap_or_default(),
                 Some("compiler-artifact") if !line.truncated => test_executable(project, &message)
                     .map(Interpretation::Test)
@@ -1273,23 +1304,17 @@ impl ProjectProvider for CargoProvider {
         })
     }
 
-    fn plan_test_module(
-        &self,
-        spec: &ProcessSpec,
-    ) -> Result<retrowork_projects::TestModulePlan, String> {
+    fn plan_test_module(&self, spec: &ProcessSpec) -> Result<ProcessSpec, String> {
         let (cargo, _) = harness_arguments(&spec.args);
         let mut listing = spec.clone();
         listing.args.truncate(cargo.len());
         listing.args.extend(["--".to_owned(), "--list".to_owned()]);
         listing.merge_output = false;
-        Ok(retrowork_projects::TestModulePlan {
-            listing,
-            test_name: |line| {
-                (line.stream == Stream::Stdout)
-                    .then(|| line.text.strip_suffix(": test"))
-                    .flatten()
-            },
-        })
+        Ok(listing)
+    }
+
+    fn listed_test<'a>(&self, line: &'a OutputLine) -> Option<&'a str> {
+        (line.text.strip_suffix(": test")).filter(|_| line.stream == Stream::Stdout)
     }
 
     fn plan_exact_test_batches(
@@ -1368,22 +1393,19 @@ impl ProjectProvider for CargoProvider {
     fn configuration_facts(
         &self,
         project: &Project,
-        query: &mut dyn FnMut(&ProcessSpec) -> Result<Captured, String>,
+        tools: &mut Tools<'_>,
     ) -> Result<Value, String> {
-        settings::facts(
-            &project.root,
-            settings::read_profiles(&project.root)?,
-            query,
-        )
+        let profiles = settings::read_profiles(tools.files(), &project.root)?;
+        settings::facts(&project.root, profiles, tools)
     }
 
     fn refresh_configuration_facts(
         &self,
         project: &Project,
         previous: &Value,
-        query: &mut dyn FnMut(&ProcessSpec) -> Result<Captured, String>,
+        tools: &mut Tools<'_>,
     ) -> Result<Value, String> {
-        settings::facts(&project.root, settings::previous_profiles(previous), query)
+        settings::facts(&project.root, settings::previous_profiles(previous), tools)
     }
 
     fn configuration_inputs(&self, facts: &Value) -> Vec<PathBuf> {
@@ -1517,8 +1539,8 @@ fn cargo_home(environment: impl Fn(&str) -> Option<std::ffi::OsString>) -> Optio
         .or_else(|| environment("HOME").map(|home| PathBuf::from(home).join(".cargo")))
 }
 
-fn cache_roots(home: &Path) -> [PathBuf; 2] {
-    ["registry/src", "git/checkouts"].map(|name| identity(&home.join(name)))
+fn cache_roots(files: &Files, home: &Path) -> [PathBuf; 2] {
+    ["registry/src", "git/checkouts"].map(|name| identity(files, &home.join(name)))
 }
 
 /// Registers [`CargoProvider`] with the Projects module.
@@ -1529,6 +1551,10 @@ impl Module for CargoModule {
     fn manifest(&self) -> ModuleManifest {
         ModuleManifest::bundled(MODULE_ID, "Cargo", Version::new(0, 1, 0))
             .depends_on(Dependency::literal(retrowork_projects::MODULE_ID, "^0.1"))
+    }
+
+    fn works(&self, works: &mut Works) {
+        works::add_to(works);
     }
 
     fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
@@ -1544,17 +1570,18 @@ impl Module for CargoModule {
         )?;
         creation::contribute(cx)?;
         dependencies::contribute(cx)?;
-        if let Some(home) =
-            cargo_home(|name| std::env::var_os(name)).filter(|home| home.is_absolute())
-        {
-            cx.protect_source_roots(cache_roots(&home));
-        }
+        (cx.host())
+            .ask(works::FindCaches, |caches, cx| {
+                cx.shell.protect_source_roots(caches);
+            })
+            .detach();
         Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use retrowork_platform::here;
     use retrowork_projects::{TestCounts, TestEvent, TestOutcome};
     use serde_json::json;
 
@@ -2041,18 +2068,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            settings::read_profiles(directory.path()).unwrap(),
+            settings::read_profiles(here().files(), directory.path()).unwrap(),
             ["profiling"]
         );
         std::fs::write(directory.path().join("Cargo.toml"), "[broken").unwrap();
         assert!(
-            settings::read_profiles(directory.path())
+            settings::read_profiles(here().files(), directory.path())
                 .unwrap_err()
                 .contains("cannot read Cargo.toml")
         );
         std::fs::remove_file(directory.path().join("Cargo.toml")).unwrap();
         assert!(
-            settings::read_profiles(directory.path())
+            settings::read_profiles(here().files(), directory.path())
                 .unwrap_err()
                 .contains("cannot read")
         );
@@ -2087,6 +2114,10 @@ mod tests {
         metadata
     }
 
+    fn discovered(directory: &str, output: &Captured) -> Result<Project, String> {
+        CargoProvider.parse_discovery(here().files(), Path::new(directory), output)
+    }
+
     #[test]
     fn metadata_becomes_a_sorted_project() {
         let metadata = json!({
@@ -2115,16 +2146,15 @@ mod tests {
                 }
             ]
         });
-        let project = CargoProvider
-            .parse_discovery(
-                Path::new("/work"),
-                &captured(
-                    &complete_metadata(metadata).to_string(),
-                    TaskOutcome::Exited(0),
-                    "",
-                ),
-            )
-            .unwrap();
+        let project = discovered(
+            "/work",
+            &captured(
+                &complete_metadata(metadata).to_string(),
+                TaskOutcome::Exited(0),
+                "",
+            ),
+        )
+        .unwrap();
         assert_eq!(project.name, "work");
         assert_eq!(project.root, PathBuf::from("/work"));
         let names: Vec<&str> = project
@@ -2166,24 +2196,21 @@ mod tests {
                 "targets": [{ "name": "hello", "kind": ["bin"], "src_path": "/work/hello/src/main.rs" }]
             }]
         });
-        let project = CargoProvider
-            .parse_discovery(
-                Path::new("/work/hello"),
-                &captured(
-                    &complete_metadata(metadata).to_string(),
-                    TaskOutcome::Exited(0),
-                    "",
-                ),
-            )
-            .unwrap();
+        let project = discovered(
+            "/work/hello",
+            &captured(
+                &complete_metadata(metadata).to_string(),
+                TaskOutcome::Exited(0),
+                "",
+            ),
+        )
+        .unwrap();
         assert_eq!(project.name, "hello");
     }
 
     #[test]
     fn discovery_failures_say_why() {
-        let failed = CargoProvider
-            .parse_discovery(
-                Path::new("/work"),
+        let failed = discovered("/work",
                 &captured(
                     "",
                     TaskOutcome::Exited(101),
@@ -2195,37 +2222,25 @@ mod tests {
             failed,
             "cargo metadata failed (exit code 101): error: failed to parse manifest at `/work/Cargo.toml` Caused by:   missing field `name`"
         );
-        let silent = CargoProvider
-            .parse_discovery(
-                Path::new("/w"),
-                &captured("", TaskOutcome::Signalled(9), ""),
-            )
-            .unwrap_err();
+        let silent = discovered("/w", &captured("", TaskOutcome::Signalled(9), "")).unwrap_err();
         assert_eq!(silent, "cargo metadata failed (signal 9)");
-        let garbage = CargoProvider
-            .parse_discovery(
-                Path::new("/w"),
-                &captured("not json", TaskOutcome::Exited(0), ""),
-            )
-            .unwrap_err();
+        let garbage =
+            discovered("/w", &captured("not json", TaskOutcome::Exited(0), "")).unwrap_err();
         assert!(garbage.contains("invalid JSON"));
-        let incomplete = CargoProvider
-            .parse_discovery(Path::new("/w"), &captured("{}", TaskOutcome::Exited(0), ""))
-            .unwrap_err();
+        let incomplete = discovered("/w", &captured("{}", TaskOutcome::Exited(0), "")).unwrap_err();
         assert!(incomplete.contains("packages"));
         let no_targets = json!({ "workspace_root": "/w", "workspace_members": ["x"], "packages": [{ "id": "x", "name": "x", "manifest_path": "/w/Cargo.toml" }] });
         assert!(
-            CargoProvider
-                .parse_discovery(
-                    Path::new("/w"),
-                    &captured(
-                        &complete_metadata(no_targets).to_string(),
-                        TaskOutcome::Exited(0),
-                        ""
-                    )
+            discovered(
+                "/w",
+                &captured(
+                    &complete_metadata(no_targets).to_string(),
+                    TaskOutcome::Exited(0),
+                    ""
                 )
-                .unwrap_err()
-                .contains("has no targets")
+            )
+            .unwrap_err()
+            .contains("has no targets")
         );
     }
 
@@ -2495,7 +2510,7 @@ mod tests {
     }
 
     fn interpret(line: OutputLine) -> Vec<Interpretation> {
-        CargoProvider.interpret(&project(), &line)
+        CargoProvider.interpret(here().files(), &project(), &line)
     }
 
     fn line(text: &str, tone: Tone) -> Interpretation {
@@ -2638,7 +2653,10 @@ mod tests {
                 help("no place", vec![]),
             ]
         });
-        let found = compiler_diagnostic(&project(), &message).unwrap();
+        let here = here();
+        let project = project();
+        let sources = Sources::of(here.files(), &project);
+        let found = compiler_diagnostic(sources, &message).unwrap();
         let fixes: Vec<_> = (found.details.fixes.iter())
             .map(|fix| (fix.title.as_str(), fix.parts.len()))
             .collect();
@@ -2801,9 +2819,9 @@ mod tests {
     #[test]
     fn detection_looks_for_a_manifest() {
         let directory = tempfile::tempdir().unwrap();
-        assert!(!CargoProvider.detect(directory.path()));
+        assert!(!CargoProvider.detect(here().files(), directory.path()));
         std::fs::write(directory.path().join("Cargo.toml"), "").unwrap();
-        assert!(CargoProvider.detect(directory.path()));
+        assert!(CargoProvider.detect(here().files(), directory.path()));
         assert_eq!(
             CargoProvider.discovery(directory.path()).command_line(),
             "cargo metadata --format-version 1 --no-deps --color never"

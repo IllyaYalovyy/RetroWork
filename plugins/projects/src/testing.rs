@@ -11,6 +11,7 @@ use retrowork_platform::{Followed, RowAction, RunState};
 use super::*;
 use crate::{
     actions::Launch,
+    languages::FindTest,
     model::{TestCounts, TestEvent, TestOutcome},
 };
 
@@ -1023,7 +1024,7 @@ impl ProjectWorkspace {
 
     /// Opens the place where the test that `node` stands for failed, or else the
     /// test itself.
-    fn open_test(&self, node: &str, shell: &mut Shell) {
+    fn open_test(&self, node: &str, cx: &mut CommandContext<'_>) {
         let state = self.state.borrow();
         let (Some(run), Some(current)) = (&state.active.tests, &state.active.current) else {
             return;
@@ -1031,51 +1032,51 @@ impl ProjectWorkspace {
         let Some((suite, case)) = run.test_at(node) else {
             return;
         };
-        let known = case.location.as_ref();
-        let place = (known
-            .filter(|place| place.file.starts_with(&current.project.root))
-            .cloned())
-        .or_else(|| {
-            let scope = suite.debug_scope.as_ref()?;
-            self.declared_test(&current.project, scope, &case.name, shell)
-        })
-        .or_else(|| known.cloned());
+        let known = case.location.clone();
+        if let Some(place) = &known
+            && place.file.starts_with(&current.project.root)
+        {
+            return views::open_place(cx.shell, &place.file, place.point());
+        }
+        let find = (suite.debug_scope.as_ref())
+            .and_then(|scope| find_test(&current.project, scope, &case.name, cx.shell));
         let missing = format!("{} was not found in the sources", case.name);
         drop(state);
-        match place {
+        let open = move |place: Option<Location>, shell: &mut Shell| match place.or(known) {
             Some(place) => views::open_place(shell, &place.file, place.point()),
             None => shell.set_status(missing),
+        };
+        match find {
+            Some(find) => (cx.services.host())
+                .ask(find, |found, cx| open(found.ok().flatten(), cx.shell))
+                .detach(),
+            None => open(None, cx.shell),
         }
     }
+}
 
-    /// Where the target `scope` declares the test `name`.
-    pub(crate) fn declared_test(
-        &self,
-        project: &Project,
-        scope: &Scope,
-        name: &str,
-        shell: &Shell,
-    ) -> Option<Location> {
-        let Scope::Target { unit, target } = scope else {
-            return None;
-        };
-        let mut targets = project.unit(unit)?.targets.iter();
-        let main = targets.find(|found| found.id == *target)?.source.as_ref()?;
-        let read = |file: &Path| {
-            let mut open = shell.documents().iter();
-            let open = open.find(|document| document.backing_file() == Some(file));
-            match open.and_then(|document| document.provider.session()) {
-                Some(session) => Some(session.text().to_string()),
-                None => std::fs::read_to_string(file).ok(),
-            }
-        };
-        let (file, point) = (self.language(main)?.test_place)(main, name, &read)?;
-        Some(Location {
-            file,
-            line: point.line,
-            column: point.column,
-        })
-    }
+/// Asks where the target `scope` declares the test `name`, if the target has a source.
+pub(crate) fn find_test(
+    project: &Project,
+    scope: &Scope,
+    name: &str,
+    shell: &Shell,
+) -> Option<FindTest> {
+    let Scope::Target { unit, target } = scope else {
+        return None;
+    };
+    let mut targets = project.unit(unit)?.targets.iter();
+    let main = targets.find(|found| found.id == *target)?.source.clone()?;
+    let unsaved = shell.documents().iter().filter_map(|document| {
+        let session = document.provider.session()?;
+        let file = (document.backing_file()).filter(|file| file.extension() == main.extension())?;
+        (session.status().dirty).then(|| (file.to_owned(), session.text().to_string()))
+    });
+    Some(FindTest {
+        unsaved: unsaved.collect(),
+        name: name.to_owned(),
+        main,
+    })
 }
 
 /// Lists the active project's last test run beside what it printed.
@@ -1121,7 +1122,7 @@ impl ViewProvider for TestResultsView {
             ViewEvent::TreeActivate(node) => {
                 run.selected = Some(node.clone());
                 drop(state);
-                self.0.open_test(&node, cx.shell);
+                self.0.open_test(&node, cx);
             }
             _ => {}
         }

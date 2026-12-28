@@ -226,23 +226,24 @@ fn a_configuration_that_the_file_lost_holds_nothing_up(cx: &mut TestAppContext) 
     let part = |id: &str| format!("view.projects.configurations.{id}");
     let (kept, branch) = (part("node.r/Kept"), part("node.r/Branch"));
     let (arguments, title) = (part("field.arguments"), part("form.title"));
-    let reason =
-        ".retrowork/project.toml changed on disk and no longer has Branch. Nothing was saved.";
+    let reason = ".retrowork/project.toml has no configuration Branch now.";
     let close = "dialog.projects.configurations.close";
     ui.allowing(Duration::from_secs(30), |ui| {
         ui.expect_text("toolbar.projects.run-configuration", "Selection: workspace")
     })
     .unwrap();
 
-    // The text is sent by a click on another configuration, whose arguments
-    // are empty, too. They do not get it.
+    // The user learns at once that the configuration is gone which gets a text. The
+    // next one, whose arguments are empty, too, does not get it.
     ui.press("alt-shift-f10").unwrap();
     ui.click(&branch).unwrap();
     ui.click(&arguments).unwrap();
     ui.type_text("--typed").unwrap();
     fs::write(&file, &rest).unwrap();
-    ui.click(&kept).unwrap();
-    ui.expect_text(&part("form.problem"), reason).unwrap();
+    ui.allowing(Duration::from_secs(10), |ui| {
+        ui.expect_text(&part("form.problem"), reason)
+    })
+    .unwrap();
     ui.expect_absent(&branch).unwrap();
     ui.click(&kept).unwrap();
     ui.expect_text(&title, "Kept").unwrap();
@@ -251,9 +252,11 @@ fn a_configuration_that_the_file_lost_holds_nothing_up(cx: &mut TestAppContext) 
     ui.expect_absent(close).unwrap();
     assert_eq!(fs::read_to_string(&file).unwrap(), rest);
 
-    // The active one, which the dialog shows first, is lost with Enter.
+    // So it is with the active one, which the dialog shows first.
     fs::write(&file, &all).unwrap();
     ui.press("alt-shift-f10").unwrap();
+    ui.allowing(Duration::from_secs(10), |ui| ui.visible(&branch))
+        .unwrap();
     ui.click(&branch).unwrap();
     ui.click(&part("button.use")).unwrap();
     ui.click(close).unwrap();
@@ -263,8 +266,10 @@ fn a_configuration_that_the_file_lost_holds_nothing_up(cx: &mut TestAppContext) 
     ui.click(&arguments).unwrap();
     ui.type_text("--typed").unwrap();
     fs::write(&file, &rest).unwrap();
-    ui.press("enter").unwrap();
-    ui.expect_text(&part("form.problem"), reason).unwrap();
+    ui.allowing(Duration::from_secs(10), |ui| {
+        ui.expect_text(&part("form.problem"), reason)
+    })
+    .unwrap();
     ui.press("escape").unwrap();
     ui.expect_absent(close).unwrap();
     assert_eq!(fs::read_to_string(&file).unwrap(), rest);

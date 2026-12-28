@@ -2,11 +2,14 @@
 
 use std::{
     collections::BTreeSet,
-    fs::File,
     io::{BufRead, BufReader, Read as _},
     path::{Path, PathBuf},
     sync::Arc,
 };
+
+use retrowork_host::files::Files;
+use retrowork_platform::document_file::identity;
+use serde::{Deserialize, Serialize};
 
 const MAX_LISTS: usize = 4_096;
 const MAX_INPUTS: usize = 8_192;
@@ -14,7 +17,7 @@ const MAX_LIST_BYTES: u64 = 512 * 1024;
 const MAX_TOTAL_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Inputs discovered from a run and whether its lists covered every artifact.
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct CompilerInputs {
     pub(super) paths: Arc<BTreeSet<PathBuf>>,
     pub(super) complete: bool,
@@ -48,24 +51,21 @@ impl DependencyFiles {
     }
 
     /// Reads compiler inputs as document identities and reports any gaps in coverage.
-    pub fn read(self, directory: &Path) -> CompilerInputs {
+    pub fn read(self, files: &Files, directory: &Path) -> CompilerInputs {
         let mut complete = !self.incomplete && !self.candidates.is_empty();
         let mut remaining = MAX_TOTAL_BYTES;
         let mut inputs = BTreeSet::new();
         'artifacts: for candidates in self.candidates {
             let Some(rule) = candidates
                 .iter()
-                .find_map(|path| read_rule(path, &mut remaining, &mut complete))
+                .find_map(|path| read_rule(files, path, &mut remaining, &mut complete))
             else {
                 complete = false;
                 continue;
             };
             // Rustc and Cargo put the full dependency list on the first rule.
             for name in paths(rule.trim_end_matches(['\r', '\n'])) {
-                let path = retrowork_platform::document_file::identity(
-                    retrowork_platform::here().files(),
-                    &directory.join(name),
-                );
+                let path = identity(files, &directory.join(name));
                 if inputs.len() == MAX_INPUTS && !inputs.contains(&path) {
                     complete = false;
                     break 'artifacts;
@@ -81,11 +81,16 @@ impl DependencyFiles {
     }
 }
 
-fn read_rule(path: &Path, remaining: &mut u64, complete: &mut bool) -> Option<String> {
-    if *remaining == 0 || !path.is_file() {
+fn read_rule(
+    files: &Files,
+    path: &Path,
+    remaining: &mut u64,
+    complete: &mut bool,
+) -> Option<String> {
+    if *remaining == 0 || !files.is_file(path) {
         return None;
     }
-    let file = File::open(path).ok()?;
+    let file = files.open(path).ok()?;
     let mut rule = Vec::new();
     let limit = (*remaining).min(MAX_LIST_BYTES);
     let result = BufReader::new(file.take(limit)).read_until(b'\n', &mut rule);
@@ -119,32 +124,31 @@ fn paths(rule: &str) -> impl Iterator<Item = String> + '_ {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use retrowork_host::files::Memory;
 
     use super::*;
 
     #[test]
     fn oversized_missing_and_unreported_dependency_rules_leave_coverage_incomplete() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("compiler.d");
-        let missing = dir.path().join("missing.d");
+        let files: Files = Arc::new(Memory::new());
+        let dir = Path::new("/project");
+        files.create_dir(dir).unwrap();
+        let file = dir.join("compiler.d");
+        let missing = dir.join("missing.d");
         let read = |candidates| {
             let mut lists = DependencyFiles::default();
             lists.insert(candidates);
-            lists.read(dir.path())
+            lists.read(&files, dir)
         };
 
-        assert!(!DependencyFiles::default().read(dir.path()).complete);
+        assert!(!DependencyFiles::default().read(&files, dir).complete);
         assert!(!read(vec![missing.clone()]).complete);
-        fs::write(&file, "target: src.rs\n").unwrap();
+        files.write(&file, b"target: src.rs\n").unwrap();
         assert!(read(vec![missing.clone(), file.clone()]).complete);
 
-        let oversized = dir.path().join("oversized.d");
-        fs::write(
-            &oversized,
-            format!("target: {}\n", "x".repeat(MAX_LIST_BYTES as usize)),
-        )
-        .unwrap();
+        let oversized = dir.join("oversized.d");
+        let rule = format!("target: {}\n", "x".repeat(MAX_LIST_BYTES as usize));
+        files.write(&oversized, rule.as_bytes()).unwrap();
         let inputs = read(vec![oversized, file]);
         assert!(!inputs.complete);
         assert_eq!(inputs.paths.len(), 1);
@@ -154,18 +158,19 @@ mod tests {
     fn the_input_limit_preserves_paths_and_reports_omissions() {
         use std::fmt::Write as _;
 
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let files: Files = Arc::new(Memory::new());
+        let root = Path::new("/project");
+        files.create_dir(root).unwrap();
         let file = root.join("compiler.d");
         let mut rule = String::from("target:");
         for index in 0..MAX_INPUTS {
             write!(rule, " p{index}.txt").unwrap();
         }
         rule.push_str(" omitted.txt\n");
-        fs::write(&file, rule).unwrap();
+        files.write(&file, rule.as_bytes()).unwrap();
         let mut lists = DependencyFiles::default();
         lists.insert(vec![file]);
-        let inputs = lists.read(&root);
+        let inputs = lists.read(&files, root);
         assert!(!inputs.complete);
         assert_eq!(inputs.paths.len(), MAX_INPUTS);
         assert!(!inputs.paths.contains(&root.join("omitted.txt")));

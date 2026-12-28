@@ -325,7 +325,7 @@ fn build(
 
 /// Answers the newest question after each wake.
 fn work(exchange: &Mutex<Exchange>, wake: &Receiver<()>, inbox: &Inbox) {
-    let mut reader = Reader::default();
+    let mut reader = Reader::new(retrowork_platform::here().files());
     let mut answered = Question::default();
     while wake.recv().is_ok() {
         // Nobody waits for the modules while the text is edited.

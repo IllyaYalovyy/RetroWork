@@ -16,11 +16,17 @@ use std::{
 
 pub use crate::configurations::{BuildConfiguration, SettingField, SettingKind};
 
-use retrowork_host::task::{Captured, OutputLine, ProcessSpec};
+use retrowork_host::{
+    files::Files,
+    place::Place,
+    task::{Captured, OutputLine, ProcessSpec},
+    work::Cancellation,
+};
 use retrowork_platform::{TextLine, TextPoint};
+use serde::{Deserialize, Serialize};
 
 /// A project as its build tool reports it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Project {
     /// Id of the provider that discovered it, e.g. `cargo`.
     pub provider: String,
@@ -35,7 +41,7 @@ pub struct Project {
 }
 
 /// Package membership and dependency information from the build tool.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceDetails {
     /// Build tool package IDs, keyed by the stable unit IDs used in configurations.
     pub package_ids: BTreeMap<String, String>,
@@ -61,7 +67,7 @@ pub struct WorkspaceDetails {
 }
 
 /// One edge in the package dependency graph.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct PackageDependency {
     /// Declared alias or package name.
     pub name: String,
@@ -204,7 +210,7 @@ impl Project {
 }
 
 /// A buildable part of a project: a Cargo package, a Maven module, a Go module.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Unit {
     /// Stable within the project; what the provider uses to select the unit.
     pub id: String,
@@ -262,7 +268,7 @@ impl Unit {
 }
 
 /// Something a unit produces.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Target {
     /// Provider-owned identity, independent of the displayed name or kind label.
     pub id: String,
@@ -282,7 +288,7 @@ impl Target {
 }
 
 /// What kind of artifact a target is.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum TargetKind {
     /// A library other targets link against.
     Library,
@@ -316,7 +322,7 @@ impl TargetKind {
 }
 
 /// A validated provider action, including shared IDE actions.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ActionId(Cow<'static, str>);
 impl ActionId {
     /// The shared build action.
@@ -373,7 +379,7 @@ pub const STANDARD_ACTIONS: &[ActionDefinition] = &[
 ];
 
 /// What an action applies to, from the selection in the project tree.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Scope {
     /// The whole project.
     Project,
@@ -428,7 +434,7 @@ pub use retrowork_platform::{
 };
 
 /// A place in a source file; line and column count from 1.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Location {
     /// File the place is in.
     pub file: PathBuf,
@@ -446,7 +452,7 @@ impl Location {
 }
 
 /// A problem a tool reported.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Diagnostic {
     /// How serious the problem is.
     pub severity: Severity,
@@ -461,7 +467,7 @@ pub struct Diagnostic {
 }
 
 /// What one line of tool output means.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Interpretation {
     /// Text to show in the build output.
     Line(TextLine),
@@ -472,7 +478,7 @@ pub enum Interpretation {
 }
 
 /// How one test ended.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TestOutcome {
     /// The test succeeded.
     Passed,
@@ -483,7 +489,7 @@ pub enum TestOutcome {
 }
 
 /// Result counts of one test suite.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TestCounts {
     /// Tests that passed.
     pub passed: usize,
@@ -498,7 +504,7 @@ pub struct TestCounts {
 /// Events after [`TestEvent::Suite`] belong to that suite. Plain output lines
 /// between [`TestEvent::OutputStart`] and the next [`TestEvent::OutputEnd`],
 /// suite or summary are the captured output of the named test.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TestEvent {
     /// A suite, such as one test executable, starts. `scope` runs only this
     /// suite, when the provider can name one.
@@ -561,19 +567,39 @@ pub enum SourceRunnable {
     TestModule(String),
 }
 
-/// How the provider lists the tests of one target.
-pub struct TestModulePlan {
-    /// Lists the tests of the same target and configuration as the run.
-    pub listing: ProcessSpec,
-    /// Extracts a test name from a listing line.
-    pub test_name: fn(&OutputLine) -> Option<&str>,
+/// What a provider may use of the place where the files of a project are.
+pub struct Tools<'a> {
+    files: &'a Files,
+    query: &'a mut dyn FnMut(&ProcessSpec) -> Result<Captured, String>,
+}
+
+impl<'a> Tools<'a> {
+    /// Lets a provider look at `files`, and run programs for a short output with
+    /// `query`, which bounds that output and the time.
+    pub fn new(
+        files: &'a Files,
+        query: &'a mut dyn FnMut(&ProcessSpec) -> Result<Captured, String>,
+    ) -> Self {
+        Self { files, query }
+    }
+
+    /// The files beside which the provider runs.
+    pub fn files(&self) -> &'a Files {
+        self.files
+    }
+
+    /// Runs a program to its end and returns what it printed.
+    pub fn query(&mut self, spec: &ProcessSpec) -> Result<Captured, String> {
+        (self.query)(spec)
+    }
 }
 
 /// Knows one kind of project.
 ///
-/// Implementations must be pure: they describe tool invocations and read
-/// tool output, but do not start processes, touch the UI or keep state.
-/// They are called from worker threads, so they are `Send + Sync`.
+/// The window has an instance, and the place where the files are has one, too. Only
+/// the second one is given files and [`Tools`]. Everything else must be pure: it
+/// describes tool invocations and reads tool output, but does not start processes,
+/// look at files, touch the UI or keep state.
 pub trait ProjectProvider: Send + Sync {
     /// Stable id, e.g. `cargo`.
     fn id(&self) -> &'static str;
@@ -601,7 +627,7 @@ pub trait ProjectProvider: Send + Sync {
 
     /// Whether `directory` looks like a project of this kind. Must be cheap:
     /// it only looks at files.
-    fn detect(&self, directory: &Path) -> bool;
+    fn detect(&self, files: &Files, directory: &Path) -> bool;
 
     /// Whether Open Folder can use this provider without creating
     /// shared metadata when a folder has none.
@@ -636,14 +662,15 @@ pub trait ProjectProvider: Send + Sync {
     }
 
     /// Reads saved workspace membership to find manifests eligible before discovery.
-    /// Runs on a worker. Returns no membership for an unreadable root so the
-    /// user can still correct it in the editor. Errors stop launch preparation.
+    /// Returns no membership for an unreadable root so the user can still correct it
+    /// in the editor. Errors stop launch preparation.
     fn manifest_candidates(
         &self,
+        _files: &Files,
         _root: &Path,
         _open_paths: &[PathBuf],
         _unsaved_paths: &std::collections::BTreeSet<PathBuf>,
-        _cancellation: &retrowork_host::work::Cancellation,
+        _cancellation: &Cancellation,
     ) -> Result<Option<std::collections::BTreeSet<PathBuf>>, String> {
         Ok(None)
     }
@@ -651,21 +678,21 @@ pub trait ProjectProvider: Send + Sync {
     /// The tool invocation that describes the project in `directory`.
     fn discovery(&self, directory: &Path) -> ProcessSpec;
 
-    /// Prepares discovery on a worker, using bounded tool queries if needed.
+    /// Prepares discovery, with questions to the tool if needed.
     fn prepare_discovery(
         &self,
         directory: &Path,
-        _query: &mut dyn FnMut(&ProcessSpec) -> Result<Captured, String>,
+        _tools: &mut Tools<'_>,
     ) -> Result<ProcessSpec, String> {
         Ok(self.discovery(directory))
     }
 
-    /// Adds optional details on the discovery worker using the selected tool.
+    /// Adds optional details with the selected tool.
     fn enrich_discovery(
         &self,
         _project: &mut Project,
         _invocation: ProcessSpec,
-        _query: &mut dyn FnMut(&ProcessSpec) -> Result<Captured, String>,
+        _tools: &mut Tools<'_>,
     ) {
     }
 
@@ -674,14 +701,19 @@ pub trait ProjectProvider: Send + Sync {
         &self,
         _directory: &Path,
         reason: String,
-        _query: &mut dyn FnMut(&ProcessSpec) -> Result<Captured, String>,
+        _tools: &mut Tools<'_>,
     ) -> String {
         reason
     }
 
     /// Reads what the discovery invocation printed. Errors are shown to the
     /// user as the reason the project could not be opened.
-    fn parse_discovery(&self, directory: &Path, output: &Captured) -> Result<Project, String>;
+    fn parse_discovery(
+        &self,
+        files: &Files,
+        directory: &Path,
+        output: &Captured,
+    ) -> Result<Project, String>;
 
     /// Suggests logical files and directories relative to the project root. Missing paths are omitted.
     fn logical_roots(&self, project: &Project) -> Vec<crate::config::LogicalRoot> {
@@ -715,29 +747,29 @@ pub trait ProjectProvider: Send + Sync {
         self.plan(project, request)
     }
 
-    /// Allocates the private output for a coverage invocation. The reader runs
-    /// on the task worker after a successful exit. Dropping it discards the output.
+    /// Makes the private output of a coverage invocation, and has `spec` write there.
+    /// What this returns reads it after a successful end. Dropping that discards the
+    /// output.
     fn prepare_coverage(
         &self,
+        _files: &Files,
         _project: &Project,
-        _request: &Request<'_>,
+        _build: Option<&BuildConfiguration>,
         _spec: &mut ProcessSpec,
     ) -> Result<crate::CoverageRead, String> {
         Err("the provider does not export coverage".into())
     }
 
-    /// Prepares to find out which tests in the scope of `request` run which lines
-    /// of the unit that `file` is in. Tests that probably run the file itself should
-    /// be the first. The request is for [`ActionId::COVERAGE`], and `spec` is what
-    /// [`Self::plan`] returned for it, with the environment of the build
-    /// configuration.
+    /// Runs each test by itself to see which lines it runs, and tells that meanwhile.
+    /// Tests that probably run the file itself should be the first. The error says why
+    /// it ended early. What was told until then holds.
     fn covering_tests(
         &self,
-        _project: &Arc<Project>,
-        _request: &Request<'_>,
-        _spec: ProcessSpec,
-        _file: &Path,
-    ) -> Result<crate::CoveringJob, String> {
+        _place: &Place,
+        _asked: &crate::FindCoveringTests,
+        _stop: &Cancellation,
+        _tell: &(dyn Fn(crate::CoveringNews) + Sync),
+    ) -> Result<(), String> {
         Err(format!(
             "{} cannot tell which tests run a line",
             self.name()
@@ -746,7 +778,8 @@ pub trait ProjectProvider: Send + Sync {
 
     /// What one line of output from a planned invocation means. May return
     /// several items, e.g. a diagnostic and the lines that render it.
-    fn interpret(&self, project: &Project, line: &OutputLine) -> Vec<Interpretation>;
+    fn interpret(&self, files: &Files, project: &Project, line: &OutputLine)
+    -> Vec<Interpretation>;
 
     /// Records dependency lists identified in a successful compilation's tool output.
     fn collect_dependency_files(
@@ -789,10 +822,14 @@ pub trait ProjectProvider: Send + Sync {
         None
     }
 
-    /// Plans listing for a test module. The launch spec
-    /// already names the target, configuration and harness options.
-    fn plan_test_module(&self, _spec: &ProcessSpec) -> Result<TestModulePlan, String> {
+    /// Lists the tests of the target that `spec` runs, with the same configuration.
+    fn plan_test_module(&self, _spec: &ProcessSpec) -> Result<ProcessSpec, String> {
         Err("this provider cannot run a test module".into())
+    }
+
+    /// The name of the test that a line of such a listing has.
+    fn listed_test<'a>(&self, _line: &'a OutputLine) -> Option<&'a str> {
+        None
     }
 
     /// Builds complete argument lists that run only the given names in the
@@ -840,14 +877,12 @@ pub trait ProjectProvider: Send + Sync {
     }
 
     /// Values that build settings are checked against, such as the profiles
-    /// and target platforms the tool accepts. Called on the discovery worker
-    /// after [`Self::parse_discovery`]; unlike other methods it may read the
-    /// project's files and run short tool queries through `query`, which
-    /// bounds their output and time. Errors fail the discovery.
+    /// and target platforms the tool accepts. Called after
+    /// [`Self::parse_discovery`]. Errors fail the discovery.
     fn configuration_facts(
         &self,
         _project: &Project,
-        _query: &mut dyn FnMut(&ProcessSpec) -> Result<Captured, String>,
+        _tools: &mut Tools<'_>,
     ) -> Result<serde_json::Value, String> {
         Ok(serde_json::Value::Null)
     }
@@ -857,7 +892,7 @@ pub trait ProjectProvider: Send + Sync {
         &self,
         _project: &Project,
         previous: &serde_json::Value,
-        _query: &mut dyn FnMut(&ProcessSpec) -> Result<Captured, String>,
+        _tools: &mut Tools<'_>,
     ) -> Result<serde_json::Value, String> {
         Ok(previous.clone())
     }

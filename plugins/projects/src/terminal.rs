@@ -1,16 +1,18 @@
 //! Shells in the folders of projects, and a command that opens one in a terminal
 //! of the desktop.
 
-use std::{
-    ffi::{OsStr, OsString},
-    os::unix::process::CommandExt,
-    process::{Command, Stdio},
-    time::Instant,
-};
+use std::{ffi::OsString, time::Instant};
 
-use retrowork_host::task::ProcessSpec;
+use crossbeam_channel::select;
+use retrowork_host::{
+    RawPath,
+    place::Place,
+    programs,
+    task::ProcessSpec,
+    work::{Link, Lost, Never, Question, Told, Work},
+};
 use retrowork_platform::{DocumentId, SettingDefinition};
-use rustix::fs::{Access, AtFlags, CWD, accessat};
+use serde::{Deserialize, Serialize};
 
 use super::*;
 
@@ -70,31 +72,90 @@ pub(super) fn contribute(
 }
 
 /// A folder for a shell, and the project whose tools it gets.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ShellPlace {
-    /// The folder.
-    pub folder: PathBuf,
-    project: Option<(Arc<Project>, Arc<dyn ProjectProvider>, serde_json::Value)>,
+    /// The folder. Without one it is the home folder of the user.
+    pub folder: Option<RawPath>,
+    /// The project, and what is known about its tools.
+    project: Option<(Arc<Project>, serde_json::Value)>,
 }
 
 impl ShellPlace {
-    /// The program that starts `shell` in the folder, with its arguments. Without
-    /// a `shell` it is the login shell of the user.
-    ///
-    /// The shell gets the tools of the project as far as they are known. This can
-    /// run some of them, so it does not belong on the thread of the window.
-    pub fn command(self, shell: Option<OsString>) -> Vec<OsString> {
-        let login = || std::env::var_os("SHELL").filter(|it| Path::new(it).is_absolute());
-        let shell = shell.or_else(login).unwrap_or_else(|| "/bin/sh".into());
-        self.starting([shell, "-i".into()])
+    /// Asks how to start `shell` in the folder. Without a `shell` it is the login
+    /// shell of the user.
+    pub fn shell(self, shell: Option<String>) -> FindTerminalCommand {
+        FindTerminalCommand {
+            place: self,
+            runs: Runs::Shell(shell),
+        }
+    }
+}
+
+/// Asks for the command that runs something in a terminal.
+///
+/// It gets the tools of its project as far as they are known.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FindTerminalCommand {
+    place: ShellPlace,
+    runs: Runs,
+}
+
+/// What runs in a terminal.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+enum Runs {
+    /// This shell, or the login shell of the user.
+    Shell(Option<String>),
+    Program(Box<ProcessSpec>),
+}
+
+/// The command that runs something in a terminal.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalCommand {
+    /// Where it starts.
+    pub folder: RawPath,
+    /// The program, which its arguments follow. It goes to the folder by itself.
+    pub words: Vec<OsString>,
+    /// The variables that are set for it.
+    pub environment: BTreeMap<String, String>,
+}
+
+impl Question for FindTerminalCommand {
+    const NAME: &'static str = "find the command of a terminal";
+    type Answer = Result<TerminalCommand, String>;
+
+    fn answer(self, place: &Place) -> Self::Answer {
+        let home = || std::env::home_dir().map(RawPath::from);
+        let folder = self.place.folder.or_else(home);
+        let folder = folder.unwrap_or_else(|| Path::new("/").into());
+        let mut tools = BTreeMap::new();
+        if let Some((project, facts)) = &self.place.project
+            && let Ok(Some(provider)) = works::provider_of(place, project)
+        {
+            // A shell without the tools is better than none.
+            tools = (provider.terminal_environment(&project.root, facts)).unwrap_or_default();
+        }
+        let (words, removed, environment) = match self.runs {
+            Runs::Shell(shell) => {
+                let login = || std::env::var_os("SHELL").filter(|it| Path::new(it).is_absolute());
+                let shell = shell.map(OsString::from).or_else(login);
+                let shell = shell.unwrap_or_else(|| "/bin/sh".into());
+                (vec![shell, "-i".into()], Vec::new(), BTreeMap::new())
+            }
+            Runs::Program(spec) => {
+                let words = std::iter::once(spec.program).chain(spec.args);
+                let words = words.map(OsString::from).collect();
+                (words, spec.env_remove, spec.env)
+            }
+        };
+        Ok(TerminalCommand {
+            words: command_in(&folder, words, &removed, tools),
+            environment,
+            folder,
+        })
     }
 
-    /// Starts `program`, which its arguments follow, in the folder with the tools
-    /// of the project.
-    fn starting(self, program: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
-        let environment = (self.project.as_ref()).and_then(|(project, provider, facts)| {
-            provider.terminal_environment(&project.root, facts).ok()
-        });
-        command_in(&self.folder, program, environment.unwrap_or_default())
+    fn lost(lost: Lost) -> Self::Answer {
+        Err(lost.into())
     }
 }
 
@@ -113,28 +174,12 @@ pub struct TerminalProgram {
 }
 
 impl TerminalProgram {
-    /// The folder it starts in.
-    pub fn folder(&self) -> &Path {
-        &self.place.folder
-    }
-
-    /// The program with its arguments, and the variables set for it.
-    ///
-    /// It gets the tools of the project as far as they are known. This can run
-    /// some of them, so it does not belong on the thread of the window.
-    pub fn command(self) -> (Vec<OsString>, BTreeMap<String, String>) {
-        let ProcessSpec {
-            program,
-            args,
-            env,
-            env_remove,
-            ..
-        } = self.spec;
-        let words = std::iter::once(program).chain(args).map(OsString::from);
-        let mut command = self.place.starting(words);
-        let removed = (env_remove.into_iter()).flat_map(|name| ["-u".into(), name.into()]);
-        command.splice(1..1, removed);
-        (command, env)
+    /// Asks how to start it.
+    pub fn command(self) -> FindTerminalCommand {
+        FindTerminalCommand {
+            place: self.place,
+            runs: Runs::Program(Box::new(self.spec)),
+        }
     }
 }
 
@@ -158,18 +203,12 @@ fn from_tree(args: Option<&serde_json::Value>) -> bool {
 }
 
 impl Session {
-    pub(super) fn shell_place(&self, folder: PathBuf) -> ShellPlace {
+    pub(super) fn shell_place(&self, folder: Option<PathBuf>) -> ShellPlace {
         let current = self.current.as_ref();
+        let facts = &self.configured.facts;
         ShellPlace {
-            folder,
-            project: current.and_then(|current| {
-                let provider = current.provider.clone()?;
-                Some((
-                    current.project.clone(),
-                    provider,
-                    self.configured.facts.clone(),
-                ))
-            }),
+            folder: folder.map(RawPath::from),
+            project: current.map(|current| (current.project.clone(), facts.clone())),
         }
     }
 }
@@ -179,14 +218,8 @@ impl ProjectWorkspace {
     /// folder of the user without one.
     pub fn shell_place(&self) -> ShellPlace {
         let session = &self.state.borrow().active;
-        let root = session
-            .current
-            .as_ref()
-            .map(|current| current.project.root.clone());
-        let folder = root
-            .or_else(std::env::home_dir)
-            .unwrap_or_else(|| "/".into());
-        session.shell_place(folder)
+        let current = session.current.as_ref();
+        session.shell_place(current.map(|current| current.project.root.clone()))
     }
 
     /// The place for a shell where the user is in the project trees: the selected
@@ -201,7 +234,7 @@ impl ProjectWorkspace {
             let folder = self.highlighted_folder();
             let row = state.highlighted_item();
             let (folder, (session, _)) = folder.zip(row).ok_or("Select a file or folder")?;
-            return Ok(session.shell_place(folder));
+            return Ok(session.shell_place(Some(folder)));
         }
         let session = &state.active;
         let project = session.current.as_ref().ok_or("Open a project first")?;
@@ -209,7 +242,7 @@ impl ProjectWorkspace {
             .and_then(|row| row.split_once('/'))
             .and_then(|(_, local)| session.navigation.directory(local));
         let folder = selected.unwrap_or(&project.project.root).to_owned();
-        Ok(session.shell_place(folder))
+        Ok(session.shell_place(Some(folder)))
     }
 
     fn open_terminal(
@@ -218,150 +251,152 @@ impl ProjectWorkspace {
         arguments: Vec<String>,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
-        if Arc::strong_count(&self.terminal_launches) > LIMIT {
+        if Rc::strong_count(&self.terminal_launches) > LIMIT {
             return Err(CommandError::failed(
                 "Too many external terminal launchers are still running",
             ));
         }
         let place = (self.selected_shell_place(cx.args)).map_err(CommandError::failed)?;
-        let directory = place.folder.clone();
-        let inbox = cx.services.inbox();
-        let slot = self.terminal_launches.clone();
-        std::thread::Builder::new()
-            .name("external-terminal".into())
-            .spawn(move || {
-                let _slot = slot;
-                let launch = || {
-                    let mut command = launcher(
-                        &executable,
-                        &arguments,
-                        &directory,
-                        std::env::var_os("PATH").as_deref(),
-                    )?;
-                    command.args(place.command(None));
-                    let program = command.get_program().to_string_lossy().into_owned();
-                    let child = command
-                        .spawn()
-                        .map_err(|error| format!("Cannot start {program}: {error}"))?;
-                    Ok::<_, String>((program, child))
+        let slot = Rc::clone(&self.terminal_launches);
+        // The terminal is on the desktop of the user, and its shell beside the files.
+        let desktop = cx.services.own_host();
+        let asked = cx
+            .services
+            .host()
+            .ask(place.shell(None), move |command, cx| {
+                let TerminalCommand { folder, words, .. } = match command {
+                    Ok(command) => command,
+                    Err(error) => return report_error(&error, cx.shell),
                 };
-                match launch() {
-                    Ok((program, mut child)) => {
-                        let _ = inbox.post_blocking(Box::new(move |cx| {
-                            cx.shell
-                                .trace_mut()
-                                .record("terminal.started", directory.display().to_string());
-                            cx.shell.set_status(format!(
-                                "Started terminal launcher for {}",
-                                directory.display()
-                            ));
-                        }));
-                        match child.wait() {
-                            Ok(status) if status.success() => {}
-                            Ok(status) => {
-                                report_error(&inbox, format!("{program} exited with {status}"))
-                            }
-                            Err(error) => {
-                                report_error(&inbox, format!("Cannot wait for {program}: {error}"))
-                            }
+                let shown = folder.display().to_string();
+                let open = OpenTerminal {
+                    executable,
+                    arguments,
+                    folder,
+                    command: words,
+                };
+                let running = desktop.start(open, move |told, cx| {
+                    let _counted = &slot;
+                    match told {
+                        Told::Event(()) => {
+                            (cx.shell.trace_mut()).record("terminal.started", shown.clone());
+                            (cx.shell).set_status(format!("Started terminal launcher for {shown}"));
                         }
+                        Told::Ended(Ok(())) => {}
+                        Told::Ended(Err(error)) => report_error(&error, cx.shell),
                     }
-                    Err(error) => report_error(&inbox, error),
-                }
-            })
-            .map_err(|error| {
-                CommandError::failed(format!("Cannot start terminal worker: {error}"))
-            })?;
+                });
+                running.detach();
+            });
+        asked.detach();
         Ok(())
     }
 }
 
-fn report_error(inbox: &retrowork_platform::services::Inbox, error: String) {
-    let _ = inbox.post_blocking(Box::new(move |cx| {
-        let message = format!("{TITLE}: {error}");
-        cx.shell.trace_mut().record("terminal.failed", &message);
-        cx.shell.report_failure(message);
-    }));
+fn report_error(error: &str, shell: &mut Shell) {
+    let message = format!("{TITLE}: {error}");
+    shell.trace_mut().record("terminal.failed", &message);
+    shell.report_failure(message);
 }
 
+/// Opens a terminal of the desktop.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct OpenTerminal {
+    /// The program that the user has chosen, or nothing, and its arguments.
+    executable: String,
+    arguments: Vec<String>,
+    folder: RawPath,
+    /// What runs in the terminal.
+    command: Vec<OsString>,
+}
+
+impl Work for OpenTerminal {
+    const NAME: &'static str = "open a terminal of the desktop";
+    type Request = Never;
+    /// The program was started.
+    type Event = ();
+    /// Why there is no terminal.
+    type Answer = Result<(), String>;
+
+    fn run(self, place: &Place, link: &Link<Never, ()>) -> Self::Answer {
+        let path = std::env::var_os("PATH");
+        let find = |name: &str| programs::find(place, name, path.as_deref()?);
+        let (program, args) = launcher(&self.executable, &self.arguments, &self.folder, find)?;
+        let args = args.into_iter().chain(self.command);
+        let ended = programs::launch(place, &program, args, &self.folder)?;
+        link.tell(());
+        let program = program.display();
+        select! {
+            recv(ended) -> status => match status {
+                Ok(Ok(status)) if status.success() => Ok(()),
+                Ok(Ok(status)) => Err(format!("{program} exited with {status}")),
+                Ok(Err(error)) => Err(format!("Cannot wait for {program}: {error}")),
+                Err(_) => Ok(()),
+            },
+            // The terminal goes on when RetroWork closes.
+            recv(link.requests()) -> _ => Ok(()),
+        }
+    }
+
+    fn lost(lost: Lost) -> Self::Answer {
+        Err(lost.into())
+    }
+}
+
+/// The program that opens a terminal in `directory`, with the arguments that come
+/// before the command in it. `find` looks for a program by its name.
 fn launcher(
     configured: &str,
     arguments: &[String],
     directory: &Path,
-    path: Option<&OsStr>,
-) -> Result<Command, String> {
-    let on_path = |program: &str| {
-        // A relative PATH entry is relative to the IDE, not to the project.
-        std::env::split_paths(path?)
-            .filter_map(|folder| std::path::absolute(folder.join(program)).ok())
-            .find(|file| {
-                file.is_file() && accessat(CWD, file, Access::EXEC_OK, AtFlags::EACCESS).is_ok()
-            })
-    };
-    let mut command = if !configured.is_empty() {
-        let file = Path::new(configured);
-        let program = if file.components().count() > 1 || configured.contains('/') {
-            std::path::absolute(file)
+    find: impl Fn(&str) -> Option<PathBuf>,
+) -> Result<(PathBuf, Vec<OsString>), String> {
+    if !configured.is_empty() {
+        let program = if configured.contains('/') {
+            std::path::absolute(configured)
                 .map_err(|error| format!("Cannot resolve {configured}: {error}"))?
         } else {
-            on_path(configured).ok_or_else(|| {
+            find(configured).ok_or_else(|| {
                 format!("Configured terminal executable {configured} was not found on PATH")
             })?
         };
-        let mut command = Command::new(program);
-        command.args(arguments.iter().map(|arg| {
-            if arg == "{directory}" {
-                directory.as_os_str()
-            } else {
-                OsStr::new(arg)
-            }
-        }));
-        command
-    } else if let Some(program) = on_path("xdg-terminal-exec") {
-        let mut command = Command::new(program);
+        let args = arguments.iter().map(|argument| match argument.as_str() {
+            "{directory}" => directory.into(),
+            other => other.into(),
+        });
+        return Ok((program, args.collect()));
+    }
+    if let Some(program) = find("xdg-terminal-exec") {
         let mut argument = OsString::from("--dir=");
         argument.push(directory);
-        command.arg(argument).arg("--");
-        command
-    } else if let Some(program) = on_path("cosmic-term") {
-        let mut command = Command::new(program);
-        command
-            .args(["--no-daemon", "--working-directory"])
-            .arg(directory)
-            .arg("--");
-        command
-    } else if let Some(program) = on_path("xterm") {
-        let mut command = Command::new(program);
-        command.arg("-e");
-        command
-    } else {
-        return Err("No external terminal found. Set terminal.executable in user settings or install xdg-terminal-exec, cosmic-term or xterm.".into());
-    };
-    command
-        .current_dir(directory)
-        .process_group(0)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    Ok(command)
+        return Ok((program, vec![argument, "--".into()]));
+    }
+    if let Some(program) = find("cosmic-term") {
+        let folder = ["--no-daemon", "--working-directory"].map(OsString::from);
+        let args = folder.into_iter().chain([directory.into(), "--".into()]);
+        return Ok((program, args.collect()));
+    }
+    if let Some(program) = find("xterm") {
+        return Ok((program, vec!["-e".into()]));
+    }
+    Err("No external terminal found. Set terminal.executable in user settings or install xdg-terminal-exec, cosmic-term or xterm.".into())
 }
 
 /// The command that starts `program`, which its arguments follow, in `directory`
-/// with the changes of `environment`.
+/// without the variables `removed` and with the changes of `environment`.
 fn command_in(
     directory: &Path,
     program: impl IntoIterator<Item = OsString>,
+    removed: &[String],
     environment: BTreeMap<&'static str, Option<OsString>>,
 ) -> Vec<OsString> {
     // A terminal server can ignore the launcher's environment and directory.
     // Put both on the command that runs inside the terminal.
     let mut command = vec!["/usr/bin/env".into(), "-C".into(), directory.into()];
-    command.extend(
-        environment
-            .iter()
-            .filter(|(_, value)| value.is_none())
-            .flat_map(|(name, _)| [OsString::from("-u"), (*name).into()]),
-    );
+    let without_value = environment.iter().filter(|(_, value)| value.is_none());
+    let removed = removed.iter().map(String::as_str);
+    let removed = removed.chain(without_value.map(|(name, _)| *name));
+    command.extend(removed.flat_map(|name| [OsString::from("-u"), name.into()]));
     command.extend(environment.into_iter().filter_map(|(name, value)| {
         let value = value?;
         let mut assignment = OsString::from(name);
@@ -375,7 +410,9 @@ fn command_in(
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, os::unix::fs::PermissionsExt as _};
+    use std::{fs, os::unix::fs::PermissionsExt as _, process::Command};
+
+    use retrowork_host::work::Works;
 
     use super::*;
 
@@ -388,119 +425,105 @@ mod tests {
 
     #[test]
     fn discovers_launchers_and_keeps_configured_arguments_literal() {
-        let bin = tempfile::tempdir().unwrap();
-        let path = Some(bin.path().as_os_str());
         let directory = Path::new("/project/space λ $;[]");
-        let xterm = executable(bin.path(), "xterm");
-        let cosmic = executable(bin.path(), "cosmic-term");
-        let xdg = executable(bin.path(), "xdg-terminal-exec");
-        let args = ["--where".into(), "{directory}".into(), "$HOME;*".into()];
-        let configured = launcher("xterm", &args, directory, path).unwrap();
-        assert_eq!(configured.get_program(), xterm);
-        assert_eq!(configured.get_current_dir(), Some(directory));
-        assert_eq!(
-            configured.get_args().collect::<Vec<_>>(),
-            ["--where", "/project/space λ $;[]", "$HOME;*"]
-        );
-
-        let discovered = launcher("", &args, directory, path).unwrap();
-        assert_eq!(discovered.get_program(), xdg);
-        assert_eq!(
-            discovered.get_args().collect::<Vec<_>>(),
-            ["--dir=/project/space λ $;[]", "--"]
-        );
-        fs::remove_file(xdg).unwrap();
-        let discovered = launcher("", &[], directory, path).unwrap();
-        assert_eq!(discovered.get_program(), cosmic);
-        assert_eq!(
-            discovered.get_args().collect::<Vec<_>>(),
-            [
-                "--no-daemon",
-                "--working-directory",
-                "/project/space λ $;[]",
-                "--"
-            ]
-        );
-        fs::remove_file(cosmic).unwrap();
-        let discovered = launcher("", &[], directory, path).unwrap();
-        assert_eq!(discovered.get_program(), xterm);
-        assert_eq!(discovered.get_args().collect::<Vec<_>>(), ["-e"]);
-        assert!(
-            launcher("missing", &[], directory, path)
-                .unwrap_err()
-                .contains("Configured terminal executable")
-        );
-        fs::remove_file(xterm).unwrap();
-        assert!(
-            launcher("", &[], directory, path)
-                .unwrap_err()
-                .contains("No external terminal found")
-        );
-    }
-
-    #[test]
-    fn absent_path_requires_an_explicit_launcher_path() {
-        const CHILD: &str = "RETROWORK_TEST_TERMINAL_WITHOUT_PATH";
-        if std::env::var_os(CHILD).is_none() {
-            let folder = tempfile::tempdir().unwrap();
-            executable(folder.path(), "cosmic-term");
-            let status = Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "terminal::tests::absent_path_requires_an_explicit_launcher_path",
-                ])
-                .current_dir(folder.path())
-                .env(CHILD, "1")
-                .env_remove("PATH")
-                .status()
-                .unwrap();
-            assert!(status.success());
-            return;
-        }
-
-        let folder = std::env::current_dir().unwrap();
-        let file = folder.join("cosmic-term");
-        let path = std::env::var_os("PATH");
-        assert!(path.is_none());
-        assert_eq!(
-            launcher("", &[], &folder, Some("".as_ref()))
-                .unwrap()
-                .get_program(),
-            file
-        );
-        assert!(
-            launcher("", &[], &folder, path.as_deref())
-                .unwrap_err()
-                .contains("No external terminal found")
-        );
-        assert!(
-            launcher("cosmic-term", &[], &folder, path.as_deref())
-                .unwrap_err()
-                .contains("Configured terminal executable")
-        );
-        let command = launcher(file.to_str().unwrap(), &[], &folder, path.as_deref()).unwrap();
-        assert_eq!(command.get_program(), file);
-    }
-
-    #[test]
-    fn discovery_skips_a_launcher_the_effective_user_cannot_execute() {
-        let first = tempfile::tempdir().unwrap();
-        let second = tempfile::tempdir().unwrap();
-        let inaccessible = executable(first.path(), "cosmic-term");
-        // The effective owner cannot use the other-user bit. Root can use any
-        // execute bit, so it needs a file with no execute bits.
-        let mode = if rustix::process::geteuid().is_root() {
-            0o600
-        } else {
-            0o601
+        let arguments = ["--where".into(), "{directory}".into(), "$HOME;*".into()];
+        let open = |configured: &str, installed: &[&str]| {
+            let find =
+                |name: &str| (installed.contains(&name)).then(|| Path::new("/bin").join(name));
+            let (program, args) = launcher(configured, &arguments, directory, find)?;
+            let args = args.iter().map(|word| word.to_str().unwrap().to_owned());
+            Ok::<_, String>((program.display().to_string(), args.collect::<Vec<_>>()))
         };
-        fs::set_permissions(inaccessible, fs::Permissions::from_mode(mode)).unwrap();
-        let usable = executable(second.path(), "cosmic-term");
-        let path = std::env::join_paths([first.path(), second.path()]).unwrap();
-        let command = launcher("", &[], first.path(), Some(&path)).unwrap();
-        assert_eq!(command.get_program(), usable);
-        let configured = launcher("cosmic-term", &[], first.path(), Some(&path)).unwrap();
-        assert_eq!(configured.get_program(), usable);
+        let all = ["xterm", "cosmic-term", "xdg-terminal-exec"];
+        for (configured, installed, program, args) in [
+            (
+                "xterm",
+                &all[..],
+                "/bin/xterm",
+                &["--where", "/project/space λ $;[]", "$HOME;*"][..],
+            ),
+            (
+                "",
+                &all[..],
+                "/bin/xdg-terminal-exec",
+                &["--dir=/project/space λ $;[]", "--"][..],
+            ),
+            (
+                "",
+                &all[..2],
+                "/bin/cosmic-term",
+                &[
+                    "--no-daemon",
+                    "--working-directory",
+                    "/project/space λ $;[]",
+                    "--",
+                ][..],
+            ),
+            ("", &all[..1], "/bin/xterm", &["-e"][..]),
+        ] {
+            let (found, given) = open(configured, installed).unwrap();
+            assert_eq!(
+                (found.as_str(), given),
+                (
+                    program,
+                    args.iter().map(|word| (*word).to_owned()).collect()
+                )
+            );
+        }
+        let own = open("own/terminal", &[]).unwrap().0;
+        let here = std::env::current_dir().unwrap().join("own/terminal");
+        assert_eq!(own, here.display().to_string());
+        for (configured, problem) in [
+            (
+                "missing",
+                "Configured terminal executable missing was not found",
+            ),
+            ("", "No external terminal found"),
+        ] {
+            assert!(open(configured, &[]).unwrap_err().starts_with(problem));
+        }
+    }
+
+    /// Opens a terminal with a chosen program. Returns whether it was started, and
+    /// how it ended.
+    fn opened(executable: &str, arguments: &[&str]) -> (bool, Result<(), String>) {
+        let folder = tempfile::tempdir().unwrap();
+        let mut works = Works::default();
+        works.add::<OpenTerminal>();
+        let open = OpenTerminal {
+            executable: executable.into(),
+            arguments: arguments.iter().map(|word| (*word).to_owned()).collect(),
+            folder: folder.path().into(),
+            command: vec!["a shell".into()],
+        };
+        let (sender, told) = crossbeam_channel::unbounded();
+        let sink = Arc::new(move |told| sender.send(told).is_ok());
+        let _running = Place::this_computer(works).start(open, sink).unwrap();
+        let mut was_started = false;
+        loop {
+            match told
+                .recv_timeout(std::time::Duration::from_secs(20))
+                .unwrap()
+            {
+                Told::Event(()) => was_started = true,
+                Told::Ended(answer) => return (was_started, answer),
+            }
+        }
+    }
+
+    #[test]
+    fn a_terminal_that_cannot_open_says_why() {
+        let shell = |script| opened("/bin/sh", &["-c", script, "sh"]);
+        assert_eq!(shell("test \"$1\" = 'a shell'"), (true, Ok(())));
+        let failed = Err("/bin/sh exited with exit status: 23".into());
+        assert_eq!(shell("exit 23"), (true, failed));
+        let (was_started, missing) = opened("/no/such/terminal", &[]);
+        assert!(!was_started);
+        assert!(
+            missing
+                .unwrap_err()
+                .starts_with("Cannot start /no/such/terminal: ")
+        );
     }
 
     #[test]
@@ -514,6 +537,7 @@ mod tests {
             &launcher,
             r#"#!/bin/sh
 export PATH=/server/bin RUSTUP_TOOLCHAIN=old-toolchain RUSTUP_TOOLCHAIN_SOURCE=old-source
+export ACTIVE_RUN_SECRET=secret
 exec "$@"
 "#,
         )
@@ -537,6 +561,7 @@ command -v project-only-command || printf 'missing\n'
                 .args(command_in(
                     &directory,
                     [shell.as_os_str().to_owned(), "-i".into()],
+                    &["ACTIVE_RUN_SECRET".into()],
                     BTreeMap::from([
                         ("PATH", path.map(Into::into)),
                         ("RUSTUP_TOOLCHAIN", toolchain.map(Into::into)),

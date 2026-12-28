@@ -205,7 +205,7 @@ impl ViewProvider for TestsView {
         match event {
             ViewEvent::RowSelect(row) => finder.select(row, cx.shell),
             ViewEvent::RowActivate(row) => {
-                finder.open(row, cx.shell).map_err(CommandError::Failed)?;
+                finder.open(row, cx).map_err(CommandError::Failed)?;
             }
             ViewEvent::OpenLink(link) => match link.as_str() {
                 FIND => finder.find(TestsOf::OwnPackage, cx)?,

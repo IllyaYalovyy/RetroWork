@@ -4,7 +4,7 @@ use super::*;
 use retrowork_file_finder::project_search::{
     COMMAND_REPLACE, COMMAND_SEARCH, COMMAND_SEARCH_FOLDER, COMMAND_UNDO_REPLACE, VIEW_SEARCH,
 };
-use retrowork_platform::{BarModel, DocumentId, FieldInput, FieldValue, TreeModel, TreeNode};
+use retrowork_platform::{BarModel, DocumentId, FieldInput, FieldValue, TreeModel, TreeNode, here};
 use std::{ops::Range, path::PathBuf, time::SystemTime};
 
 /// The list and the bar above it.
@@ -236,7 +236,7 @@ fn the_list_is_about_the_projects_that_are_open() {
     let inner = outer.join("inner");
     write(&inner, "two.rs");
     ProjectConfig::new("inner".into(), "projects.files".into(), Vec::new())
-        .create(&inner)
+        .create(here().files(), &inner)
         .unwrap();
     let mut platform = platform();
     open_project(&mut platform, &outer);

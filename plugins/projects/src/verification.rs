@@ -4,6 +4,7 @@ use retrowork_host::task::OutputLine;
 use retrowork_platform::{
     NativeValue, Severity, StatusAction, StatusLabel, StatusPart, StatusProgress,
 };
+use serde::{Deserialize, Serialize};
 
 use super::*;
 
@@ -17,7 +18,7 @@ pub struct VerificationRun {
 }
 
 /// The evidence needed to interpret Cargo's exit status.
-#[derive(Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct CargoOutput {
     complete: Option<bool>,
     error: Option<String>,

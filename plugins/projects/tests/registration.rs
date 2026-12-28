@@ -1,10 +1,12 @@
 //! Provider ownership and activation failure through the public plugin API.
 use retrowork_host::task::{Captured, OutputLine, ProcessSpec};
+use retrowork_host::{files::Files, work::Works};
 use retrowork_platform::{
     ActivationContext, ActivationError, Dependency, Module, ModuleManifest, ModuleState, Platform,
 };
 use retrowork_projects::{
     ActionId, Interpretation, Project, ProjectProvider, ProjectRegistry, ProjectsModule, Scope,
+    share_provider,
 };
 use semver::Version;
 use std::{path::Path, sync::Arc};
@@ -20,13 +22,13 @@ impl ProjectProvider for Provider {
     fn name(&self) -> &'static str {
         self.0
     }
-    fn detect(&self, _: &Path) -> bool {
+    fn detect(&self, _: &Files, _: &Path) -> bool {
         true
     }
     fn discovery(&self, _: &Path) -> ProcessSpec {
         panic!("ambiguous providers must not run")
     }
-    fn parse_discovery(&self, _: &Path, _: &Captured) -> Result<Project, String> {
+    fn parse_discovery(&self, _: &Files, _: &Path, _: &Captured) -> Result<Project, String> {
         unreachable!()
     }
     fn availability(&self, _: &Project, _: &ActionId, _: &Scope) -> Result<(), String> {
@@ -39,7 +41,7 @@ impl ProjectProvider for Provider {
     ) -> Result<ProcessSpec, String> {
         unreachable!()
     }
-    fn interpret(&self, _: &Project, _: &OutputLine) -> Vec<Interpretation> {
+    fn interpret(&self, _: &Files, _: &Project, _: &OutputLine) -> Vec<Interpretation> {
         unreachable!()
     }
 }
@@ -53,6 +55,9 @@ impl Module for Contributor {
     fn manifest(&self) -> ModuleManifest {
         ModuleManifest::bundled(self.id, self.id, Version::new(1, 0, 0))
             .depends_on(Dependency::literal(retrowork_projects::MODULE_ID, "^0.1"))
+    }
+    fn works(&self, works: &mut Works) {
+        share_provider(works, Arc::new(Provider(self.provider)));
     }
     fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
         let registry = cx.require_service::<ProjectRegistry>()?;

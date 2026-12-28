@@ -8,12 +8,11 @@ use std::{
 use cargo_metadata::{
     CrateType, DependencyKind, Metadata, Package, Source, TargetKind as CargoKind,
 };
-use retrowork_host::task::Captured;
+use retrowork_host::{files::Files, task::Captured};
+use retrowork_platform::document_file::identity;
 use retrowork_projects::model::{
     PackageDependency, Project, Target, TargetKind, Unit, WorkspaceDetails,
 };
-
-use crate::identity;
 
 pub(super) fn read(output: &Captured) -> Result<Metadata, String> {
     if !output.outcome.succeeded() {
@@ -68,7 +67,11 @@ fn kind(
 }
 
 /// Retains declarations even when Cargo cannot resolve the locked graph.
-pub(super) fn workspace(directory: &Path, metadata: Metadata) -> Result<Project, String> {
+pub(super) fn workspace(
+    files: &Files,
+    directory: &Path,
+    metadata: Metadata,
+) -> Result<Project, String> {
     let mut details = WorkspaceDetails::default();
     let mut units = Vec::new();
     let members: BTreeSet<_> = metadata.workspace_members.iter().collect();
@@ -77,7 +80,7 @@ pub(super) fn workspace(directory: &Path, metadata: Metadata) -> Result<Project,
         .iter()
         .filter(|package| members.contains(&package.id))
         .filter_map(|package| package.manifest_path.as_std_path().parent())
-        .map(identity)
+        .map(|directory| identity(files, directory))
         .collect();
     for package in metadata
         .packages
@@ -115,7 +118,7 @@ pub(super) fn workspace(directory: &Path, metadata: Metadata) -> Result<Project,
         targets.sort_by(|a, b| (&a.kind, &a.name).cmp(&(&b.kind, &b.name)));
         let mut declared = Vec::new();
         for dep in &package.dependencies {
-            let path = dep.path.as_ref().map(|path| identity(path.as_std_path()));
+            let path = (dep.path.as_ref()).map(|path| identity(files, path.as_std_path()));
             if let Some(path) = &path
                 && !member_roots.contains(path)
             {
@@ -183,7 +186,7 @@ struct ResolvedPackage {
 }
 
 impl ResolvedPackage {
-    fn new(package: &Package, directory: &Path) -> Self {
+    fn new(files: &Files, package: &Package, directory: &Path) -> Self {
         Self {
             name: package.name.to_string(),
             version: package.version.to_string(),
@@ -192,7 +195,7 @@ impl ResolvedPackage {
                 .targets
                 .iter()
                 .find(|target| target_kind(target.kind.first()) == TargetKind::Library)
-                .map(|target| identity(target.src_path.as_std_path())),
+                .map(|target| identity(files, target.src_path.as_std_path())),
         }
     }
 }
@@ -205,6 +208,7 @@ fn checkout_root(directory: &Path, checkouts: &Path) -> Option<PathBuf> {
 
 /// Installs a graph only when it describes the same workspace as the first query.
 pub(super) fn resolve(
+    files: &Files,
     project: &mut Project,
     metadata: Metadata,
     checkouts: Option<&Path>,
@@ -220,11 +224,12 @@ pub(super) fn resolve(
     for package in &metadata.packages {
         let manifest = package.manifest_path.as_std_path();
         let directory = identity(
+            files,
             manifest
                 .parent()
                 .ok_or("package manifest has no directory")?,
         );
-        let resolved_package = ResolvedPackage::new(package, &directory);
+        let resolved_package = ResolvedPackage::new(files, package, &directory);
         if workspace.contains(&package.id) {
             members.insert(package.name.to_string(), (manifest, &package.id));
         } else {

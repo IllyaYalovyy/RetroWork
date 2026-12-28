@@ -1,6 +1,11 @@
 //! The Tests of This Line module through the platform's public API, with a build
 //! tool that only pretends to run tests.
 
+use retrowork_host::{
+    files::Files,
+    place::Place,
+    work::{Cancellation, Works},
+};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -18,10 +23,11 @@ use retrowork_platform::{
     document_session::DocumentSession,
 };
 use retrowork_projects::{
-    ActionDefinition, ActionId, COMMAND_OPEN, CoveringJob, CoveringNews, CoveringTest,
-    Interpretation, Language, Project, ProjectProvider, ProjectRegistry, ProjectWorkspace,
-    ProjectsModule, Request, Scope, Target, TargetKind, Unit, VIEW_OUTPUT,
+    ActionDefinition, ActionId, COMMAND_OPEN, CoveringNews, CoveringTest, FindCoveringTests,
+    Interpretation, Language, Location, Project, ProjectProvider, ProjectRegistry, ProjectsModule,
+    Request, Scope, Target, TargetKind, Unit, VIEW_OUTPUT,
     model::{PackageDependency, WorkspaceDetails},
+    share_language, share_provider,
 };
 use semver::Version;
 use serde_json::json;
@@ -67,7 +73,7 @@ impl ProjectProvider for Made {
             },
         ]
     }
-    fn detect(&self, directory: &Path) -> bool {
+    fn detect(&self, _: &Files, directory: &Path) -> bool {
         directory.join("shop").is_dir()
     }
     fn opens_without_configuration(&self) -> bool {
@@ -76,7 +82,12 @@ impl ProjectProvider for Made {
     fn discovery(&self, directory: &Path) -> ProcessSpec {
         ProcessSpec::new("true", directory)
     }
-    fn parse_discovery(&self, directory: &Path, _: &Captured) -> Result<Project, String> {
+    fn parse_discovery(
+        &self,
+        _: &Files,
+        directory: &Path,
+        _: &Captured,
+    ) -> Result<Project, String> {
         let names = ["shop", "till"];
         let shop = PackageDependency {
             name: "shop".into(),
@@ -128,8 +139,11 @@ impl ProjectProvider for Made {
         true
     }
     fn plan(&self, project: &Project, request: &Request<'_>) -> Result<ProcessSpec, String> {
-        let arguments = request.arguments.iter().cloned();
-        Ok(ProcessSpec::new("echo", &project.root).args(arguments))
+        let mut spec = ProcessSpec::new("echo", &project.root);
+        if *request.action == ActionId::COVERAGE {
+            spec = spec.args(request.scope.units());
+        }
+        Ok(spec.args(request.arguments))
     }
     fn select_tests(
         &self,
@@ -139,7 +153,7 @@ impl ProjectProvider for Made {
     ) -> Result<Vec<String>, String> {
         Ok(tests.to_vec())
     }
-    fn interpret(&self, _: &Project, _: &OutputLine) -> Vec<Interpretation> {
+    fn interpret(&self, _: &Files, _: &Project, _: &OutputLine) -> Vec<Interpretation> {
         Vec::new()
     }
 
@@ -147,59 +161,55 @@ impl ProjectProvider for Made {
     /// is built as long as the source has the word `broken`.
     fn covering_tests(
         &self,
-        project: &Arc<Project>,
-        request: &Request<'_>,
-        _: ProcessSpec,
-        file: &Path,
-    ) -> Result<CoveringJob, String> {
-        assert!(file.ends_with("shop/lib.txt"), "{file:?}");
-        let (root, units) = (project.root.clone(), request.scope.units().to_vec());
-        Ok(Box::new(move |stop, tell| {
-            let path = root.join("shop/lib.txt");
-            let text = fs::read_to_string(&path).unwrap();
-            tell(CoveringNews::Building("Compiling shop".into()));
-            if text.contains("broken") {
-                return Err("The code does not compile: nobody knows `broken`".into());
-            }
-            let targets = TESTS
-                .iter()
-                .filter(|(unit, ..)| units.iter().any(|it| it == unit));
-            let tests: Vec<_> = targets
-                .flat_map(|(unit, target, _, tests)| {
-                    tests.iter().map(move |test| (unit, target, test))
-                })
-                .collect();
-            tell(CoveringNews::Built {
-                tests: tests.len(),
-                sources: vec![(path.canonicalize().unwrap(), text.clone())],
+        _: &Place,
+        asked: &FindCoveringTests,
+        stop: &Cancellation,
+        tell: &(dyn Fn(CoveringNews) + Sync),
+    ) -> Result<(), String> {
+        assert!(asked.file.ends_with("shop/lib.txt"), "{:?}", asked.file);
+        let (root, units) = (&asked.project.root, &asked.spec.args);
+        let path = root.join("shop/lib.txt");
+        let text = fs::read_to_string(&path).unwrap();
+        tell(CoveringNews::Building("Compiling shop".into()));
+        if text.contains("broken") {
+            return Err("The code does not compile: nobody knows `broken`".into());
+        }
+        let targets = TESTS
+            .iter()
+            .filter(|(unit, ..)| units.iter().any(|it| it == unit));
+        let tests: Vec<_> = targets
+            .flat_map(|(unit, target, _, tests)| tests.iter().map(move |test| (unit, target, test)))
+            .collect();
+        tell(CoveringNews::Built {
+            tests: tests.len(),
+            sources: vec![(path.canonicalize().unwrap(), text.clone())],
+        });
+        for (unit, target, test) in tests {
+            let code = text.lines().enumerate().filter_map(|(row, line)| {
+                let (_, tests) = line.split_once(':')?;
+                Some((row..row + 1, tests.split(' ').any(|name| name == *test)))
             });
-            for (unit, target, test) in tests {
-                let code = text.lines().enumerate().filter_map(|(row, line)| {
-                    let (_, tests) = line.split_once(':')?;
-                    Some((row..row + 1, tests.split(' ').any(|name| name == *test)))
-                });
-                let lines = vec![(path.canonicalize().unwrap(), code.collect())];
-                tell(CoveringNews::Ran(CoveringTest {
-                    name: (*test).into(),
-                    scope: Scope::Target {
-                        unit: (*unit).into(),
-                        target: (*target).into(),
-                    },
-                    passed: *test != "many",
-                    lines: match *test {
-                        "lost" => Err("it ended without a word".into()),
-                        _ => Ok(lines),
-                    },
-                }));
-                while root.join("hold").exists() && !stop.is_cancelled() {
-                    thread::sleep(Duration::from_millis(5));
-                }
-                if stop.is_cancelled() {
-                    return Err("This was stopped".into());
-                }
+            let lines = vec![(path.canonicalize().unwrap(), code.collect())];
+            tell(CoveringNews::Ran(CoveringTest {
+                name: (*test).into(),
+                scope: Scope::Target {
+                    unit: (*unit).into(),
+                    target: (*target).into(),
+                },
+                passed: *test != "many",
+                lines: match *test {
+                    "lost" => Err("it ended without a word".into()),
+                    _ => Ok(lines),
+                },
+            }));
+            while root.join("hold").exists() && !stop.is_cancelled() {
+                thread::sleep(Duration::from_millis(5));
             }
-            Ok(())
-        }))
+            if stop.is_cancelled() {
+                return Err("This was stopped".into());
+            }
+        }
+        Ok(())
     }
 }
 
@@ -210,18 +220,25 @@ impl Module for MadeModule {
         ModuleManifest::bundled("test.made", "Made", Version::new(0, 1, 0))
             .depends_on(Dependency::literal(retrowork_projects::MODULE_ID, "^0.1"))
     }
-    fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+    fn works(&self, works: &mut Works) {
+        share_provider(works, Arc::new(Made));
         let language = Language {
             tested_code: str::to_owned,
-            test_files: |_| Default::default(),
+            test_files: |_, _| Default::default(),
             rule: |_, _| None,
-            test_place: |main, name, read| {
+            test_place: |_, main, name, read| {
                 let declared = format!("test {name}");
                 let row = read(main)?.lines().position(|line| line == declared)?;
-                Some((main.to_owned(), TextPoint::new(row + 1, 1)))
+                Some(Location {
+                    file: main.to_owned(),
+                    line: row + 1,
+                    column: 1,
+                })
             },
         };
-        (cx.require_service::<ProjectWorkspace>()?).register_language(cx, "txt", language)?;
+        share_language(works, "txt", language);
+    }
+    fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
         (cx.require_service::<ProjectRegistry>()?).register(cx, Arc::new(Made))
     }
 }

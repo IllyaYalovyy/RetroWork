@@ -32,6 +32,7 @@ use std::{
 
 use gix_imara_diff::{Algorithm, Diff, InternedInput, sources};
 use ropey::RopeSlice;
+use serde::{Deserialize, Serialize};
 
 pub use conflicts::{Conflict, Merged, Version, combine, compare_merged, conflicts, settle};
 pub use heads::{Head, beside, heads, heads_at};
@@ -52,7 +53,7 @@ const MAX_WORD_DIFF_BYTES: usize = 32 * 1024;
 
 /// One run of changed lines. The lines `new` took the place of the lines
 /// `old`; either may be empty.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LineChange {
     /// The lines of the old text.
     pub old: Range<usize>,
@@ -100,7 +101,7 @@ pub fn line_changes(old: &str, new: &str) -> Vec<LineChange> {
 }
 
 /// Whether two lines differ that only have other white space.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Whitespace {
     /// They do.
     #[default]

@@ -9,9 +9,9 @@
 
 use std::{collections::BTreeSet, io::Read as _, path::Path};
 
-use retrowork_host::task::{Captured, ProcessSpec};
+use retrowork_host::{files::Files, task::ProcessSpec};
 
-use retrowork_projects::{BuildConfiguration, Project, SettingField, SettingKind};
+use retrowork_projects::{BuildConfiguration, Project, SettingField, SettingKind, Tools};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -227,10 +227,10 @@ fn manifest_profiles(manifest: &str) -> Result<Vec<String>, String> {
 }
 
 /// Reads the custom build profiles from the root manifest.
-pub(super) fn read_profiles(root: &Path) -> Result<Vec<String>, String> {
+pub(super) fn read_profiles(files: &Files, root: &Path) -> Result<Vec<String>, String> {
     let path = root.join("Cargo.toml");
     let mut manifest = String::new();
-    std::fs::File::open(&path)
+    (files.open(&path))
         .and_then(|file| file.take(MAX_MANIFEST_BYTES).read_to_string(&mut manifest))
         .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
     manifest_profiles(&manifest)
@@ -240,12 +240,12 @@ pub(super) fn read_profiles(root: &Path) -> Result<Vec<String>, String> {
 pub(crate) fn facts(
     root: &Path,
     profiles: Vec<String>,
-    query: &mut dyn FnMut(&ProcessSpec) -> Result<Captured, String>,
+    tools: &mut Tools<'_>,
 ) -> Result<Value, String> {
-    let (toolchain, version) = crate::toolchain::inspect(root, query);
+    let (toolchain, version) = crate::toolchain::inspect(root, tools);
     let targets = toolchain
         .pin(ProcessSpec::new("rustc", root).args(["--print", "target-list"]))
-        .and_then(|spec| crate::toolchain::ask(query, spec));
+        .and_then(|spec| crate::toolchain::ask(tools, spec));
     let mut facts = compiler_facts(profiles, version, targets);
     facts.toolchain = Some(toolchain);
     serde_json::to_value(facts).map_err(|error| error.to_string())

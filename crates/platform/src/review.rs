@@ -9,6 +9,8 @@
 
 use std::{ops::Range, path::PathBuf, sync::Arc};
 
+use serde::{Deserialize, Serialize};
+
 use crate::{
     CommandId, SourceStyle, ViewEvent,
     changes::{
@@ -166,7 +168,7 @@ pub struct TriedChanges {
 }
 
 /// A change that was taken back.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TriedChange {
     /// Where it is in the texts of its [`TriedChanges`].
     pub change: LineChange,
@@ -178,7 +180,7 @@ pub struct TriedChange {
 }
 
 /// What the tests say about the code without a change.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Without {
     /// These fail.
     Fails(Arc<[String]>),
@@ -227,7 +229,7 @@ impl TriedChange {
 }
 
 /// Which lines of a file the tests ran when that was measured.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MeasuredLines {
     /// The text that was measured.
     pub text: Arc<str>,

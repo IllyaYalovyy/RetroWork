@@ -1,15 +1,19 @@
 //! Reads the line information produced by cargo-llvm-cov's LLVM JSON export.
 
 use std::{
-    fs::File,
+    env,
     io::{BufReader, Read},
     path::{Path, PathBuf},
 };
 
-use retrowork_host::task::ProcessSpec;
-use retrowork_platform::MAX_GUTTER_SNAPSHOT_MARKS;
+use retrowork_host::{
+    files::{Files, TemporaryFolder},
+    task::ProcessSpec,
+};
+use retrowork_platform::{MAX_GUTTER_SNAPSHOT_MARKS, document_file::identity};
 use retrowork_projects::{
-    CoverageCounts, CoverageFile, CoverageRead, CoverageReport, Project, Request, SourceLines,
+    BuildConfiguration, CoverageCounts, CoverageFile, CoverageRead, CoverageReport, Project,
+    SourceLines,
 };
 use serde::Deserialize;
 
@@ -97,12 +101,12 @@ pub(super) fn install_hint(line: &str) -> Option<String> {
 }
 
 pub(super) fn prepare(
+    files: &Files,
     project: &Project,
-    request: &Request<'_>,
+    build: Option<&BuildConfiguration>,
     spec: &mut ProcessSpec,
 ) -> Result<CoverageRead, String> {
-    let settings = request
-        .build
+    let settings = build
         .map(CargoSettings::of)
         .transpose()?
         .unwrap_or_default();
@@ -116,9 +120,7 @@ pub(super) fn prepare(
     }
     features.extend(settings.features.iter().map(String::as_str));
     let features = features.join(", ");
-    let private = tempfile::Builder::new()
-        .prefix("retrowork-coverage-")
-        .tempdir()
+    let private = TemporaryFolder::new(files, &env::temp_dir(), "retrowork-coverage-")
         .map_err(|error| format!("Cannot create a private coverage report directory: {error}"))?;
     let path = private.path().join("coverage.json");
     let output = path
@@ -134,22 +136,19 @@ pub(super) fn prepare(
     spec.args
         .splice(position..position, ["--output-path".into(), output]);
     let root = project.root.clone();
-    Ok(Box::new(move || {
+    Ok(Box::new(move |files| {
         let _private = private;
         let file =
-            File::open(path).map_err(|error| format!("Cannot open coverage report: {error}"))?;
+            (files.open(&path)).map_err(|error| format!("Cannot open coverage report: {error}"))?;
         let size = file
             .metadata()
             .map_err(|error| format!("Cannot inspect coverage report: {error}"))?
-            .len();
+            .size;
         if size > MAX_REPORT_BYTES {
             return Err("Coverage report exceeds 64 MiB".into());
         }
-        read(
-            BufReader::new(file.take(MAX_REPORT_BYTES + 1)),
-            &root,
-            features,
-        )
+        let report = BufReader::new(file.take(MAX_REPORT_BYTES + 1));
+        read(files, report, &root, features)
     }))
 }
 
@@ -223,31 +222,34 @@ fn parse(input: impl Read) -> Result<ExportData, String> {
     Ok(data)
 }
 
-fn read(input: impl Read, root: &Path, features: String) -> Result<CoverageReport, String> {
+fn read(
+    files: &Files,
+    input: impl Read,
+    root: &Path,
+    features: String,
+) -> Result<CoverageReport, String> {
     let data = parse(input)?;
-    let mut files = Vec::with_capacity(data.files.len());
+    let mut measured = Vec::with_capacity(data.files.len());
     let mut remaining = MAX_REPORT_LINES;
     for file in data.files {
         if file.filename.as_os_str().is_empty() {
             return Err("Coverage report contains an empty source path".into());
         }
-        let path = root.join(file.filename);
-        let path = path.canonicalize().unwrap_or(path);
         let lines = measured_lines(&file.segments, remaining.min(MAX_GUTTER_SNAPSHOT_MARKS))?;
         remaining -= lines.len();
-        files.push(CoverageFile {
-            path,
+        measured.push(CoverageFile {
+            path: identity(files, &root.join(file.filename)),
             lines,
             counts: file.summary.lines,
         });
     }
-    files.sort_unstable_by(|left, right| left.path.cmp(&right.path));
-    if files.windows(2).any(|pair| pair[0].path == pair[1].path) {
+    measured.sort_unstable_by(|left, right| left.path.cmp(&right.path));
+    if measured.windows(2).any(|pair| pair[0].path == pair[1].path) {
         return Err("Coverage report contains duplicate source paths".into());
     }
     Ok(CoverageReport {
         features,
-        files,
+        files: measured,
         totals: data.totals.lines,
     })
 }
@@ -304,7 +306,13 @@ fn append(
 
 #[cfg(test)]
 mod tests {
+    use retrowork_platform::here;
+
     use super::*;
+
+    fn read_export(export: &[u8], root: &Path) -> Result<CoverageReport, String> {
+        read(here().files(), export, root, "defaults".into())
+    }
 
     #[test]
     fn coverage_json_distinguishes_counted_regions_and_skipped_lines() {
@@ -322,7 +330,7 @@ mod tests {
                 {"filename":"src/unused.rs","summary":{"lines":{"count":0,"covered":0}},"segments":[]}
             ],"totals":{"lines":{"count":8,"covered":5}}}]
         }"#;
-        let report = read(export.as_bytes(), root, "defaults".into()).unwrap();
+        let report = read_export(export.as_bytes(), root).unwrap();
         assert_eq!(report.features, "defaults");
         assert_eq!(report.files[0].path, root.join("src/lib.rs"));
         assert_eq!(
@@ -359,7 +367,7 @@ mod tests {
 
     #[test]
     fn invalid_or_excessive_regions_do_not_produce_a_partial_report() {
-        assert!(read(&b"{\"version\":"[..], Path::new("/"), String::new()).is_err());
+        assert!(read_export(b"{\"version\":", Path::new("/")).is_err());
         assert!(measured_lines(&[Segment(0, 1, 1, true, true, false)], 1).is_err());
         assert!(
             measured_lines(

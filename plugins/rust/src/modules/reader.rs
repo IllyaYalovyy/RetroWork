@@ -2,11 +2,10 @@
 
 use std::{
     collections::{BTreeSet, HashMap},
-    fs,
+    io,
     path::{Path, PathBuf},
     str::FromStr,
     sync::Arc,
-    time::SystemTime,
 };
 
 use cargo_platform::{Cfg, CfgExpr};
@@ -14,6 +13,7 @@ use ra_ap_syntax::{
     AstNode, Edition, SourceFile,
     ast::{self, HasAttrs, HasModuleItem, HasName},
 };
+use retrowork_host::files::{Files, Moment};
 use retrowork_platform::{DocumentId, TextPoint, document_file::identity};
 use ropey::Rope;
 
@@ -62,8 +62,8 @@ pub(super) struct Build {
 }
 
 /// Reads sources and remembers what each one declares until it changes.
-#[derive(Default)]
 pub(super) struct Reader {
+    files: Files,
     sources: HashMap<PathBuf, (Version, Arc<Declarations>)>,
 }
 
@@ -71,7 +71,7 @@ pub(super) struct Reader {
 #[derive(PartialEq)]
 enum Version {
     Open(Revision),
-    Saved(Option<SystemTime>, u64),
+    Saved(Moment, u64),
 }
 
 /// What a source declares, whichever crate it is read for.
@@ -98,6 +98,13 @@ impl Module {
 }
 
 impl Reader {
+    pub(super) fn new(files: &Files) -> Self {
+        Self {
+            files: Arc::clone(files),
+            sources: HashMap::new(),
+        }
+    }
+
     /// The modules of the crate with the root `source`. An error tells why
     /// that file cannot be read.
     pub(super) fn modules(
@@ -121,11 +128,11 @@ impl Reader {
         let version = match open.get(file) {
             Some((revision, _)) => Version::Open(*revision),
             None => {
-                let found = fs::metadata(file).map_err(|error| error.to_string())?;
-                if found.len() > MAX_SOURCE_BYTES {
-                    return Err("the file is too large".into());
-                }
-                Version::Saved(found.modified().ok(), found.len())
+                let found = self
+                    .files
+                    .metadata(file)
+                    .map_err(|error| error.to_string())?;
+                Version::Saved(found.modified, found.size)
             }
         };
         if let Some((known, declarations)) = self.sources.get(file)
@@ -136,7 +143,11 @@ impl Reader {
         let text = match open.get(file) {
             Some((_, text)) => text.to_string(),
             None => {
-                let bytes = fs::read(file).map_err(|error| error.to_string())?;
+                let bytes = self.files.read_up_to(file, MAX_SOURCE_BYTES);
+                let bytes = bytes.map_err(|error| match error.kind() {
+                    io::ErrorKind::FileTooLarge => "the file is too large".into(),
+                    _ => error.to_string(),
+                })?;
                 String::from_utf8_lossy(&bytes).into_owned()
             }
         };
@@ -203,9 +214,10 @@ impl Walk<'_> {
 
     /// The file of a module without braces, and the folder of its modules.
     fn find(&self, module: &Declaration, folder: &Folder) -> Option<(PathBuf, Folder)> {
+        let files = &self.reader.files;
         let exists = |path: &Path| {
-            let file = identity(retrowork_platform::here().files(), path);
-            (self.open.contains_key(&file) || file.is_file()).then_some(file)
+            let file = identity(files, path);
+            (self.open.contains_key(&file) || files.is_file(&file)).then_some(file)
         };
         for (condition, path) in &module.paths {
             let met = (condition.as_ref()).map_or(Some(true), |given| self.build.meets(given));
@@ -347,7 +359,7 @@ impl Declaration {
 
 /// The files of the test modules in the crate with the root `main`, as they are
 /// on disk.
-pub(crate) fn test_files(main: &Path) -> BTreeSet<PathBuf> {
+pub(crate) fn test_files(files: &Files, main: &Path) -> BTreeSet<PathBuf> {
     fn collect(modules: Vec<Module>, is_inside: bool, files: &mut BTreeSet<PathBuf>) {
         for module in modules {
             let is_for_tests = is_inside || module.is_for_tests();
@@ -359,20 +371,25 @@ pub(crate) fn test_files(main: &Path) -> BTreeSet<PathBuf> {
             }
         }
     }
-    let modules = Reader::default().modules(main, &Build::default(), &OpenTexts::default());
-    let mut files = BTreeSet::new();
-    collect(modules.unwrap_or_default(), false, &mut files);
-    files
+    let modules = Reader::new(files).modules(main, &Build::default(), &OpenTexts::default());
+    let mut found = BTreeSet::new();
+    collect(modules.unwrap_or_default(), false, &mut found);
+    found
 }
 
 /// The file of `module`, which the source `file` with this `text` declares
 /// without braces. Whether `file` is the root of a crate is not known here. So
 /// it is looked for in the folder that other files have for their modules, and
 /// then beside `file`.
-pub fn module_file(file: &Path, text: &str, module: &ast::Module) -> Option<PathBuf> {
+pub fn module_file(
+    files: &Files,
+    file: &Path,
+    text: &str,
+    module: &ast::Module,
+) -> Option<PathBuf> {
     let declaration = Declaration::of(module, text).filter(|found| found.braces.is_none())?;
     let walk = Walk {
-        reader: &mut Reader::default(),
+        reader: &mut Reader::new(files),
         open: &OpenTexts::default(),
         build: &Build::default(),
         left: 0,
@@ -469,6 +486,10 @@ impl Build {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
+    use retrowork_platform::here;
+
     use super::*;
 
     /// Writes a crate and lists its modules, each with what leads to it.
@@ -480,7 +501,7 @@ mod tests {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, text).unwrap();
         }
-        let modules = (Reader::default())
+        let modules = (Reader::new(here().files()))
             .modules(&root.join(files[0].0), build, &OpenTexts::new())
             .unwrap();
         let mut lines = Vec::new();
@@ -611,7 +632,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let root = folder.path().canonicalize().unwrap().join("lib.rs");
         fs::write(&root, "mod saved {}").unwrap();
-        let mut reader = Reader::default();
+        let mut reader = Reader::new(here().files());
         let mut names = |open: &OpenTexts| {
             let modules = reader.modules(&root, &Build::default(), open).unwrap();
             let module = &modules[0];
@@ -646,15 +667,16 @@ mod tests {
             fs::write(root.join(name), text).unwrap();
         }
         let files = ["checks.rs", "checks/help.rs"].map(|name| root.join(name));
-        assert_eq!(test_files(&root.join("lib.rs")), files.into());
-        assert_eq!(test_files(&root.join("gone.rs")), BTreeSet::new());
+        let found = |main: &str| test_files(here().files(), &root.join(main));
+        assert_eq!(found("lib.rs"), files.into());
+        assert_eq!(found("gone.rs"), BTreeSet::new());
 
         let found = |file: &str, text: &str| {
             let tree = SourceFile::parse(text, Edition::CURRENT).tree();
             let Some(ast::Item::Module(module)) = tree.items().next() else {
                 panic!("no module in {text}");
             };
-            let found = module_file(&root.join(file), text, &module)?;
+            let found = module_file(here().files(), &root.join(file), text, &module)?;
             Some(found.strip_prefix(&root).unwrap().display().to_string())
         };
         assert_eq!(found("lib.rs", "mod checks;").unwrap(), "checks.rs");

@@ -13,4 +13,5 @@ mod upstream;
 mod without;
 mod workbench;
 
+pub(super) use without::TryChanges;
 pub(super) use workbench::{DELETED, Git, deleted_file, deleted_project};

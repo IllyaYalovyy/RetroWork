@@ -71,45 +71,50 @@ mod testing;
 pub mod trial;
 mod verification;
 mod views;
+mod works;
+#[cfg(test)]
+use actions::summary;
 pub use configurations::RunConfiguration;
 pub use coverage::{CoverageCounts, CoverageFile, CoverageRead, CoverageReport};
-pub use covering::{CoveringJob, CoveringNews, CoveringTest, SourceLines, TestsOf};
+pub use covering::{CoveringNews, CoveringTest, FindCoveringTests, SourceLines, TestsOf};
 pub use dep_info::{CompilerInputs, DependencyFiles};
 pub use dependencies::DependencyPackage;
 pub use files::{COMMAND_NEW_FILE, COMMAND_SELECT_OPENED};
 pub use health::ProjectIssue;
-pub use languages::{Language, ReadSource};
+pub use languages::{Language, ReadSource, share_language};
 pub use references::{References, RenameAlone};
 pub use registry::ProjectRegistry;
-use retrowork_host::work::Cancellation;
 pub use session::MAX_RECENT_PROJECTS;
 pub use source_trees::{SourceLink, SourceTreeTarget, SourceTrees, TargetSourceTree, module_id};
-pub use terminal::{ShellPlace, TerminalProgram};
+pub use terminal::{FindTerminalCommand, ShellPlace, TerminalCommand, TerminalProgram};
 pub use verification::{CargoOutput, VerificationOutcome, VerificationRun};
 use views::{OutputView, TreeView};
-#[cfg(test)]
-use {actions::summary, discovery::resolve_directory};
+pub use works::share_provider;
 
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     rc::Rc,
-    sync::{
-        Arc,
-        atomic::{AtomicU8, Ordering},
-    },
-    time::Duration,
+    sync::Arc,
+    time::{Duration, Instant},
 };
 
-use retrowork_host::task::{self, Batch, TaskEvent, TaskHandle, TaskOutcome};
+use retrowork_host::{
+    Stop,
+    task::{self, TaskOutcome},
+    work::Works,
+};
 use retrowork_platform::{
     ActivationContext, ActivationError, Choice, CommandContext, CommandDefinition, CommandError,
     CommandId, Dependency, MenuContext, MenuId, Module, ModuleId, ModuleManifest, NamedFolder,
     NamedFolders, RowKind, SessionState, Setting, SettingDefinition, Settings, Shell, TableColumn,
     TableModel, TableRow, TextLine, TextLog, TextModel, TextPoint, Tone, TreeModel, TreeNode,
     ViewContent, ViewEvent, ViewId, ViewLocation, ViewProvider,
+    config_files::ConfigFiles,
     core::{MENU_FILE, MENU_START},
+    host::Running,
+    trial::TrialSpace,
 };
 use semver::Version;
 
@@ -117,8 +122,9 @@ pub use crate::model::{
     ActionDefinition, ActionId, BuildConfiguration, Diagnostic, DiagnosticDetails, Fix, FixPart,
     Interpretation, Location, Project, ProjectProvider, RelatedInformation, Request,
     STANDARD_ACTIONS, Scope, SettingField, SettingKind, Severity, SourceRunnable, Target,
-    TargetKind, TestCounts, TestEvent, TestModulePlan, TestOutcome, Unit,
+    TargetKind, TestCounts, TestEvent, TestOutcome, Tools, Unit,
 };
+use crate::module_tests::BatchRun;
 
 /// Module id that build-tool plugins depend on.
 pub const MODULE_ID: &str = "retrowork.projects";
@@ -208,12 +214,16 @@ pub struct DebugProgram {
 type DebugReady = Rc<dyn Fn(DebugProgram, &mut CommandContext<'_>)>;
 
 struct RunningTask {
-    handle: TaskHandle,
+    /// Its tool, which runs beside the files of the project.
+    tool: Running<Stop>,
+    /// What the session shows of it, until that is shown because the tool runs.
+    beginning: Option<actions::Beginning>,
+    since: Instant,
     action: &'static ActionDefinition,
     target: String,
     build: Option<actions::Launch>,
-    verification: Option<(VerificationRun, CargoOutput)>,
-    batches: Option<module_tests::BatchRun>,
+    verification: Option<VerificationRun>,
+    batches: Option<BatchRun>,
     debug: Option<(DebugProgram, DebugReady)>,
     /// What runs in a terminal once this has built it.
     program: Option<TerminalProgram>,
@@ -227,6 +237,8 @@ struct TaskResult {
     action: &'static ActionDefinition,
     target: String,
     outcome: TaskOutcome,
+    /// Why it failed, if that is not the outcome of its tool.
+    problem: Option<String>,
     verification: Option<VerificationOutcome>,
     duration: Duration,
 }
@@ -235,35 +247,6 @@ struct TaskResult {
 struct ProjectSession {
     project: Arc<Project>,
     provider: Option<Arc<dyn ProjectProvider>>,
-}
-
-/// One admitted discovery operation, independent of the current project.
-struct Discovery {
-    generation: u64,
-    directory: PathBuf,
-    /// The failure this operation replaces on completion, even if its path changes.
-    retry: Option<u64>,
-    cancellation: Cancellation,
-    /// 0 prepares, 1 cancels, and 2 publishes configuration without further cancellation.
-    publication: Arc<AtomicU8>,
-}
-impl Discovery {
-    /// Cancels discovery unless the configuration is already being published.
-    fn cancel(&self) -> bool {
-        if self
-            .publication
-            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            self.cancellation.cancel();
-        }
-        self.publication.load(Ordering::Acquire) == 1
-    }
-}
-impl Drop for Discovery {
-    fn drop(&mut self) {
-        self.cancel();
-    }
 }
 
 /// Selection and task results owned by one open project.
@@ -312,7 +295,7 @@ struct Session {
     tests: Option<testing::TestRun>,
 }
 
-/// Open projects and the one pending discovery operation.
+/// Open projects and the folder that is being opened.
 struct State {
     active: Session,
     follow: follow::Follow,
@@ -322,7 +305,7 @@ struct State {
     others: BTreeMap<u64, Session>,
     next_id: u64,
     next_generation: u64,
-    pending: Option<Discovery>,
+    pending: Option<discovery::Discovery>,
     next_discovery: u64,
     open_error: Option<String>,
     discovery_failures: Vec<health::DiscoveryFailure>,
@@ -462,22 +445,28 @@ type CargoSaveObserver = Rc<dyn Fn(Arc<Project>, Option<u64>, &mut CommandContex
 pub struct ProjectWorkspace {
     registry: Rc<ProjectRegistry>,
     state: RefCell<State>,
-    /// A worker holds the second reference until its filesystem scan returns.
-    alias_scan: Arc<()>,
     /// Whether the user wants to be asked before a launch saves files.
     ask_before_saving: Setting<bool>,
     preparing: RefCell<Option<launch_save::PendingLaunch>>,
-    terminal_launches: Arc<()>,
+    terminal_launches: Rc<()>,
     /// Shows programs that run in a terminal, if the window has terminals.
     terminal: RefCell<Option<terminal::StartProgram>>,
-    /// Where local state of projects is stored; `None` keeps it in memory.
+    /// The shared configuration files of all open projects.
+    shared: Rc<ConfigFiles>,
+    /// Where this computer keeps the local state of projects. Without a folder it lasts
+    /// only as long as the window.
     local_state: Option<PathBuf>,
+    /// Saves the local state.
+    local: RefCell<Option<Running<configurations::SaveLocal>>>,
+    /// The local state of each project as it was last given to be saved, by its file. A
+    /// project that is opened again gets it from here, whether it is saved or not.
+    kept_local: RefCell<BTreeMap<PathBuf, configurations::Local>>,
     observers: retrowork_platform::Registry<ConfigurationObserver>,
     refresh_observers: retrowork_platform::Registry<RefreshObserver>,
     cargo_save_observers: retrowork_platform::Registry<CargoSaveObserver>,
     health: retrowork_platform::Registry<health::IssueProvider>,
     source_trees: retrowork_platform::Registry<SourceTrees>,
-    languages: retrowork_platform::Registry<Language>,
+    languages: BTreeMap<&'static str, Language>,
     references: retrowork_platform::Registry<Rc<dyn References>>,
     coverage_editor: RefCell<coverage::Editor>,
 }
@@ -513,17 +502,21 @@ impl ProjectWorkspace {
         registry: Rc<ProjectRegistry>,
         local_state: Option<PathBuf>,
         ask_before_saving: Setting<bool>,
+        languages: BTreeMap<&'static str, Language>,
     ) -> Self {
         Self {
             registry,
+            shared: Rc::default(),
             local_state,
+            local: RefCell::default(),
+            kept_local: RefCell::default(),
             ask_before_saving,
             observers: retrowork_platform::Registry::new(ModuleId::literal(MODULE_ID)),
             refresh_observers: retrowork_platform::Registry::new(ModuleId::literal(MODULE_ID)),
             cargo_save_observers: retrowork_platform::Registry::new(ModuleId::literal(MODULE_ID)),
             health: retrowork_platform::Registry::new(ModuleId::literal(MODULE_ID)),
             source_trees: retrowork_platform::Registry::new(ModuleId::literal(MODULE_ID)),
-            languages: retrowork_platform::Registry::new(ModuleId::literal(MODULE_ID)),
+            languages,
             references: retrowork_platform::Registry::new(ModuleId::literal(MODULE_ID)),
             state: RefCell::new(State {
                 last_launch: None,
@@ -541,9 +534,8 @@ impl ProjectWorkspace {
                 restoring: None,
                 recent: Vec::new(),
             }),
-            alias_scan: Arc::default(),
             preparing: RefCell::default(),
-            terminal_launches: Arc::default(),
+            terminal_launches: Rc::default(),
             terminal: RefCell::default(),
             coverage_editor: RefCell::default(),
         }
@@ -798,6 +790,11 @@ impl ProjectWorkspace {
                 .any(|session| session.task.is_some())
     }
 
+    /// Whether an action is prepared, such as by saving files, and starts then.
+    pub fn is_preparing(&self) -> bool {
+        self.preparing.borrow().is_some()
+    }
+
     /// Whether a pending save or Cargo build owns the next debug launch.
     pub fn debug_build_pending(&self) -> bool {
         if self
@@ -970,25 +967,6 @@ impl ProjectWorkspace {
     }
 }
 
-/// What the runner thread sends to the UI thread.
-enum Update {
-    Output {
-        /// What each line means, line by line.
-        lines: Vec<Vec<Interpretation>>,
-        /// Held until applied, which keeps the runner from running ahead.
-        batch: Batch,
-    },
-    Finished {
-        outcome: TaskOutcome,
-        duration: Duration,
-        listed: Option<Result<Vec<String>, String>>,
-        artifact: Result<Option<PathBuf>, String>,
-        index: Option<PathBuf>,
-        coverage: Option<Result<coverage::Measured, String>>,
-        inputs: CompilerInputs,
-    },
-}
-
 /// The Projects module. Build-tool plugins depend on it and register their
 /// provider with the [`ProjectRegistry`] service it offers.
 #[derive(Default)]
@@ -1013,6 +991,13 @@ impl Module for ProjectsModule {
             .depends_on(Dependency::literal(retrowork_editor::MODULE_ID, "^0.1"))
     }
 
+    fn works(&self, works: &mut Works) {
+        works::add_to(works);
+        if let Some(folder) = &self.local_state {
+            works.share(TrialSpace(folder.join("trials")));
+        }
+    }
+
     fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
         let registry = Rc::new(ProjectRegistry::default());
         cx.provide(Rc::clone(&registry))?;
@@ -1022,8 +1007,13 @@ impl Module for ProjectsModule {
             "Ask before Build, Run, Test, Debug and Git save the files you changed.",
         ))?;
         let local_state = self.local_state.clone();
-        let workspace = ProjectWorkspace::new(registry, local_state, ask_before_saving);
-        let workspace = Rc::new(workspace);
+        let workspace = Rc::new(ProjectWorkspace::new(
+            registry,
+            local_state,
+            ask_before_saving,
+            languages::languages(&cx.host()),
+        ));
+        workspace.keep_configurations(cx);
         cx.provide(Rc::clone(&workspace))?;
         cx.manage(workspace.clone());
         cx.session_state(workspace.clone())?;
@@ -1106,8 +1096,8 @@ impl Module for ProjectsModule {
         let reload = CommandId::literal(COMMAND_RELOAD);
         let projects = Rc::clone(&workspace);
         cx.register_command(
-            CommandDefinition::new(reload.clone(), "Reload Project", move |cx| {
-                projects.reload_project(None, cx)
+            CommandDefinition::new(reload.clone(), "Reload Project", move |_| {
+                projects.reload_project(None)
             })
             .available_when(|_, services, _| {
                 services
@@ -1147,6 +1137,11 @@ impl Module for ProjectsModule {
                 let workspace = workspace.clone();
                 move |cx| {
                     let mut state = workspace.state.borrow_mut();
+                    if let Some(project) = state.active.project() {
+                        workspace
+                            .shared
+                            .forget(&project.root.join(config::CONFIG_PATH));
+                    }
                     state
                         .active
                         .refresh
@@ -1447,9 +1442,7 @@ impl Module for ProjectsModule {
             })
             .available_when(|_, services, _| {
                 if services.get::<ProjectWorkspace>().is_some_and(|workspace| {
-                    workspace.is_running()
-                        || workspace.is_discovering()
-                        || workspace.preparing.borrow().is_some()
+                    workspace.is_running() || workspace.is_discovering() || workspace.is_preparing()
                 }) {
                     Ok(())
                 } else {
@@ -1559,14 +1552,12 @@ impl ProjectsModule {
             )?;
             cx.toolbar_item_in(&format!("projects.{item}"), BUTTONS_BUILD)?;
         }
-        let edited = Rc::clone(workspace);
         cx.register_command(
             CommandDefinition::new(
                 CommandId::literal(COMMAND_EDIT_CONFIGURATIONS),
                 "Edit Configurations…",
                 move |cx| {
-                    edited.reload(cx);
-                    dialog.select_active();
+                    dialog.open();
                     cx.shell.show_view(ViewId::literal(VIEW_CONFIGURATIONS));
                     Ok(())
                 },
@@ -1615,6 +1606,8 @@ impl ProjectsModule {
 impl retrowork_platform::ModuleResource for ProjectWorkspace {
     fn shutdown(&self) {
         self.preparing.borrow_mut().take();
+        self.shared.stop();
+        self.local.take();
         let mut state = self.state.borrow_mut();
         state.pending = None;
         state.active = Session::default();
@@ -1625,7 +1618,6 @@ impl retrowork_platform::ModuleResource for ProjectWorkspace {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
 
     fn result(outcome: TaskOutcome) -> TaskResult {
         TaskResult {
@@ -1634,6 +1626,7 @@ mod tests {
             outcome,
             verification: None,
             duration: Duration::from_millis(1250),
+            problem: None,
         }
     }
 
@@ -1683,35 +1676,6 @@ mod tests {
             summary(&result(TaskOutcome::Cancelled), &[]),
             "Build app: cancelled after 1.2 s"
         );
-    }
-
-    #[test]
-    fn typed_directories_are_resolved_and_checked() {
-        let directory = tempfile::tempdir().unwrap();
-        let canonical = directory.path().canonicalize().unwrap();
-        assert_eq!(
-            resolve_directory(&format!("  {}  ", directory.path().display())).unwrap(),
-            canonical
-        );
-        assert!(
-            resolve_directory("")
-                .unwrap_err()
-                .contains("type the directory")
-        );
-        let file = directory.path().join("file");
-        fs::write(&file, "").unwrap();
-        assert!(
-            resolve_directory(&file.display().to_string())
-                .unwrap_err()
-                .contains("is not a directory")
-        );
-        if let Some(home) = std::env::var_os("HOME") {
-            assert_eq!(
-                resolve_directory("~").unwrap(),
-                PathBuf::from(home).canonicalize().unwrap()
-            );
-        }
-        assert!(resolve_directory("~nobody-in-particular").is_err());
     }
 
     #[test]

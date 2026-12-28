@@ -78,7 +78,7 @@ impl Computer {
         let guard = move |access, path: &Path| {
             let name = path.file_name().unwrap_or_default().to_string_lossy();
             match access {
-                Access::Read => Ok(()),
+                Access::Read | Access::Watch => Ok(()),
                 _ if has_no_recovery_file.load(Ordering::Relaxed)
                     && name.starts_with("recovery-") =>
                 {

@@ -3,14 +3,17 @@
 use std::{
     fs, io,
     os::unix::fs::{
-        DirBuilderExt as _, FileExt as _, MetadataExt as _, OpenOptionsExt as _,
+        DirBuilderExt as _, FileExt as _, FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _,
         PermissionsExt as _,
     },
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
 
-use notify::{RecommendedWatcher, RecursiveMode};
+use notify::{
+    Event, EventKind, RecommendedWatcher, RecursiveMode,
+    event::{AccessKind, AccessMode},
+};
 use rustix::{
     fs::{Access, CWD, Gid, OFlags, RenameFlags, Uid, XattrFlags},
     io::Errno,
@@ -20,6 +23,24 @@ use super::{
     Attributes, ChangeHandler, Entries, Entry, File, FileSystem, Handle, Identity, Kind, Metadata,
     Moment, Open, Watcher, not_regular,
 };
+
+/// Gives an entry another name that is not taken, on a file system that cannot do so in
+/// one step.
+fn rename_in_steps(from: &Path, to: &Path) -> io::Result<()> {
+    // A file can have both names for a moment, which fails as well for a name that is
+    // taken.
+    match fs::hard_link(from, to) {
+        Ok(()) => return fs::remove_file(from),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Err(error),
+        Err(_) => {}
+    }
+    // A folder cannot, and nothing can on some file systems.
+    match fs::symlink_metadata(to) {
+        Ok(_) => Err(io::ErrorKind::AlreadyExists.into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => fs::rename(from, to),
+        Err(error) => Err(error),
+    }
+}
 
 /// Most bytes of names, and of one value, among the extended attributes.
 const MAX_ATTRIBUTE_BYTES: usize = 64 * 1024;
@@ -126,13 +147,11 @@ impl FileSystem for Disk {
     }
 
     fn rename_new(&self, from: &Path, to: &Path) -> io::Result<()> {
-        Ok(rustix::fs::renameat_with(
-            CWD,
-            from,
-            CWD,
-            to,
-            RenameFlags::NOREPLACE,
-        )?)
+        match rustix::fs::renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE) {
+            // Some file systems, such as NFS, cannot do this in one step.
+            Err(Errno::INVAL) => rename_in_steps(from, to),
+            renamed => Ok(renamed?),
+        }
     }
 
     fn set_mode(&self, path: &Path, mode: u32) -> io::Result<()> {
@@ -151,8 +170,17 @@ impl FileSystem for Disk {
         fs::File::open(path)?.sync_all()
     }
 
-    fn watcher(&self, changed: ChangeHandler) -> notify::Result<Box<dyn Watcher>> {
-        Ok(Box::new(notify::recommended_watcher(changed)?))
+    fn watcher(&self, mut changed: ChangeHandler) -> notify::Result<Box<dyn Watcher>> {
+        let watcher = notify::recommended_watcher(move |event: notify::Result<Event>| {
+            let is_read = event.as_ref().is_ok_and(|event| match event.kind {
+                EventKind::Access(kind) => kind != AccessKind::Close(AccessMode::Write),
+                _ => false,
+            });
+            if !is_read {
+                changed(event);
+            }
+        });
+        Ok(Box::new(watcher?))
     }
 }
 
@@ -261,6 +289,8 @@ fn kind(found: fs::FileType) -> Kind {
         Kind::Folder
     } else if found.is_symlink() {
         Kind::Link
+    } else if found.is_socket() {
+        Kind::Socket
     } else {
         Kind::Other
     }
@@ -284,5 +314,39 @@ fn describe(found: &fs::Metadata) -> Metadata {
         },
         modified: moment(found.mtime(), found.mtime_nsec()),
         changed: moment(found.ctime(), found.ctime_nsec()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn steps_never_take_a_name_from_another_entry() {
+        let home = tempfile::tempdir().unwrap();
+        let at = |name: &str| home.path().join(name);
+        let taken = |from, to| {
+            let error = rename_in_steps(&at(from), &at(to)).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{from} {to}");
+        };
+        fs::write(at("file"), "text").unwrap();
+        fs::write(at("other"), "other").unwrap();
+        fs::create_dir(at("folder")).unwrap();
+        fs::write(at("folder/in"), "").unwrap();
+        fs::create_dir(at("empty")).unwrap();
+        taken("file", "other");
+        taken("file", "empty");
+        taken("folder", "empty");
+        taken("folder", "other");
+
+        rename_in_steps(&at("file"), &at("moved")).unwrap();
+        assert_eq!(fs::read_to_string(at("moved")).unwrap(), "text");
+        assert_eq!(fs::metadata(at("moved")).unwrap().nlink(), 1);
+        rename_in_steps(&at("folder"), &at("renamed")).unwrap();
+        assert!(at("renamed/in").exists());
+        assert!(!at("file").exists() && !at("folder").exists());
+        assert_eq!(fs::read_to_string(at("other")).unwrap(), "other");
+        let missing = rename_in_steps(&at("file"), &at("new")).unwrap_err();
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
     }
 }

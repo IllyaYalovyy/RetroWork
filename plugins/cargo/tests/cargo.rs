@@ -4,7 +4,7 @@
 
 use std::{
     collections::BTreeMap,
-    fs,
+    fs, io,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -15,22 +15,25 @@ use std::{
 
 use retrowork_cargo::{CargoModule, CargoProvider};
 use retrowork_host::{
+    files::{Access, Files, Guarded},
+    place::Place,
     task::{Captured, OutputLine, ProcessSpec, capture},
-    work::Cancellation,
+    work::{Cancellation, Works},
 };
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandId, Dependency, FieldInput, FieldValue, Module,
     ModuleManifest, Platform, RowKind, TextModel, TextPoint, TreeModel, TreeNode, ViewContent,
     ViewEvent, ViewId, ViewTarget, here,
-    trial::Trial,
+    trial::{Trial, TrialSpace},
     workspace_edit::{Captured as CapturedFile, Target},
 };
 use retrowork_projects::{
     ActionId, BuildConfiguration, COMMAND_BUILD, COMMAND_RERUN_FAILED, COMMAND_RERUN_TESTS,
     COMMAND_RUN, COMMAND_SELECT_BUILD, COMMAND_SELECT_RUN, COMMAND_STOP, COMMAND_TEST,
-    CoveringNews, Interpretation, Project, ProjectProvider, ProjectRegistry, ProjectWorkspace,
-    ProjectsModule, Request, Scope, SettingField, Severity, TargetKind, TestOutcome,
-    VIEW_CONFIGURATIONS, VIEW_FILES, VIEW_OUTPUT, VIEW_TESTS, VIEW_TREE,
+    CoveringNews, FindCoveringTests, Interpretation, Project, ProjectProvider, ProjectRegistry,
+    ProjectWorkspace, ProjectsModule, Request, Scope, SettingField, Severity, TargetKind,
+    TestOutcome, Tools, VIEW_CONFIGURATIONS, VIEW_FILES, VIEW_OUTPUT, VIEW_TESTS, VIEW_TREE,
+    share_provider,
     trial::{Limits, TestPlan},
 };
 use semver::Version;
@@ -85,7 +88,6 @@ fn tests_run_with_another_text_than_the_file_has() {
     fs::write(&file, code("a + b")).unwrap();
     let plan = TestPlan {
         spec: isolate(ProcessSpec::new("cargo", &root).args(["test", "--message-format=json"])),
-        provider: Arc::new(CargoProvider),
         project: Arc::new(Project {
             provider: "cargo".into(),
             name: "sum".into(),
@@ -94,7 +96,10 @@ fn tests_run_with_another_text_than_the_file_has() {
             workspace: None,
         }),
     };
-    let trial = Trial::new(&root, folder.path()).unwrap();
+    let mut works = Works::default();
+    share_provider(&mut works, Arc::new(CargoProvider));
+    works.share(TrialSpace(folder.path().into()));
+    let trial = Trial::new(&Place::this_computer(works), &root).unwrap();
     let mut limits = Limits {
         build: Duration::from_secs(60),
         tests: Duration::from_secs(60),
@@ -207,18 +212,20 @@ fn each_test_tells_the_lines_that_it_runs() {
         fs::create_dir_all(root.join(name).parent().unwrap()).unwrap();
         fs::write(root.join(name), text).unwrap();
     }
-    let ask = |spec: &ProcessSpec| {
+    let here = here();
+    let mut ask = |spec: &ProcessSpec| {
         capture(
-            &here(),
+            &here,
             &isolate(spec.clone()),
             10 << 20,
             Duration::from_secs(60),
         )
     };
+    let mut tools = Tools::new(here.files(), &mut ask);
     let provider = CargoProvider;
-    let discovery = ask(&provider.discovery(&root)).unwrap();
-    let project = Arc::new(provider.parse_discovery(&root, &discovery).unwrap());
-    let facts = (provider.configuration_facts(&project, &mut |spec| ask(spec))).unwrap();
+    let discovery = tools.query(&provider.discovery(&root)).unwrap();
+    let project = Arc::new((provider.parse_discovery(here.files(), &root, &discovery)).unwrap());
+    let facts = provider.configuration_facts(&project, &mut tools).unwrap();
     let unit = |name: &str| {
         let unit = project.units.iter().find(|unit| unit.name == name);
         unit.unwrap().id.clone()
@@ -235,10 +242,17 @@ fn each_test_tells_the_lines_that_it_runs() {
             in_terminal: false,
             facts: &facts,
         };
-        let spec = isolate(provider.plan(&project, &request).unwrap());
-        let job = provider.covering_tests(&project, &request, spec, &source);
+        let asked = FindCoveringTests {
+            project: Arc::clone(&project),
+            build: None,
+            facts: facts.clone(),
+            spec: isolate(provider.plan(&project, &request).unwrap()),
+            file: source.clone(),
+        };
         let news = Mutex::new(Vec::new());
-        let ended = job.unwrap()(stop, &|told| news.lock().unwrap().push(told));
+        let ended = provider.covering_tests(&here, &asked, stop, &|told| {
+            news.lock().unwrap().push(told);
+        });
         (ended, news.into_inner().unwrap())
     };
     // Whether each test passed, and which lines of the library it ran without
@@ -344,8 +358,8 @@ impl ProjectProvider for Isolated {
     fn name(&self) -> &'static str {
         self.0.name()
     }
-    fn detect(&self, directory: &Path) -> bool {
-        self.0.detect(directory)
+    fn detect(&self, files: &Files, directory: &Path) -> bool {
+        self.0.detect(files, directory)
     }
     fn opens_without_configuration(&self) -> bool {
         self.0.opens_without_configuration()
@@ -358,6 +372,7 @@ impl ProjectProvider for Isolated {
     }
     fn manifest_candidates(
         &self,
+        files: &Files,
         root: &Path,
         open_paths: &[PathBuf],
         unsaved_paths: &std::collections::BTreeSet<PathBuf>,
@@ -374,9 +389,9 @@ impl ProjectProvider for Isolated {
                 .recv_timeout(Duration::from_secs(10))
                 .unwrap();
         }
-        let result = self
-            .0
-            .manifest_candidates(root, open_paths, unsaved_paths, cancellation);
+        let result =
+            self.0
+                .manifest_candidates(files, root, open_paths, unsaved_paths, cancellation);
         if let Some(scan) = &self.1.held_scan {
             scan.finished
                 .send(result.as_ref().map(|_| ()).map_err(Clone::clone))
@@ -394,16 +409,21 @@ impl ProjectProvider for Isolated {
         }
         spec
     }
-    fn parse_discovery(&self, directory: &Path, output: &Captured) -> Result<Project, String> {
-        self.0.parse_discovery(directory, output)
+    fn parse_discovery(
+        &self,
+        files: &Files,
+        directory: &Path,
+        output: &Captured,
+    ) -> Result<Project, String> {
+        self.0.parse_discovery(files, directory, output)
     }
     fn enrich_discovery(
         &self,
         project: &mut Project,
         invocation: ProcessSpec,
-        query: &mut dyn FnMut(&ProcessSpec) -> Result<Captured, String>,
+        tools: &mut Tools<'_>,
     ) {
-        self.0.enrich_discovery(project, invocation, query);
+        self.0.enrich_discovery(project, invocation, tools);
     }
     fn logical_roots(&self, project: &Project) -> Vec<retrowork_projects::config::LogicalRoot> {
         self.0.logical_roots(project)
@@ -427,11 +447,12 @@ impl ProjectProvider for Isolated {
     }
     fn prepare_coverage(
         &self,
+        files: &Files,
         project: &Project,
-        request: &Request<'_>,
+        build: Option<&BuildConfiguration>,
         spec: &mut ProcessSpec,
     ) -> Result<retrowork_projects::CoverageRead, String> {
-        let report = self.0.prepare_coverage(project, request, spec)?;
+        let report = self.0.prepare_coverage(files, project, build, spec)?;
         let output = spec
             .args
             .windows(2)
@@ -454,8 +475,13 @@ impl ProjectProvider for Isolated {
         ]);
         Ok(report)
     }
-    fn interpret(&self, project: &Project, line: &OutputLine) -> Vec<Interpretation> {
-        self.0.interpret(project, line)
+    fn interpret(
+        &self,
+        files: &Files,
+        project: &Project,
+        line: &OutputLine,
+    ) -> Vec<Interpretation> {
+        self.0.interpret(files, project, line)
     }
     fn reports_test_executables(&self) -> bool {
         self.0.reports_test_executables()
@@ -474,10 +500,11 @@ impl ProjectProvider for Isolated {
     fn configuration_facts(
         &self,
         project: &Project,
-        query: &mut dyn FnMut(&ProcessSpec) -> Result<Captured, String>,
+        tools: &mut Tools<'_>,
     ) -> Result<serde_json::Value, String> {
-        self.0
-            .configuration_facts(project, &mut |spec| query(&isolate(spec.clone())))
+        let files = tools.files();
+        let mut query = |spec: &ProcessSpec| tools.query(&isolate(spec.clone()));
+        (self.0).configuration_facts(project, &mut Tools::new(files, &mut query))
     }
     fn build_settings(&self, project: &Project, facts: &serde_json::Value) -> Vec<SettingField> {
         self.0.build_settings(project, facts)
@@ -505,6 +532,9 @@ impl Module for IsolatedCargo {
     fn manifest(&self) -> ModuleManifest {
         ModuleManifest::bundled("test.cargo", "Cargo under test", Version::new(1, 0, 0))
             .depends_on(Dependency::literal(retrowork_projects::MODULE_ID, "^0.1"))
+    }
+    fn works(&self, works: &mut Works) {
+        share_provider(works, Arc::new(Isolated(CargoProvider, self.clone())));
     }
     fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
         cx.require_service::<ProjectRegistry>()?
@@ -620,8 +650,10 @@ fn checkout_open_writes_no_metadata_until_a_configuration_is_saved() {
             |p| !workspace(p).is_discovering(),
         );
     };
+    let files = Guarded::disk();
     let start = || {
         cargo_platform()
+            .files(Arc::new(files.clone()))
             .state_file(temp.path().join("state.json"))
             .build()
     };
@@ -676,8 +708,41 @@ fn checkout_open_writes_no_metadata_until_a_configuration_is_saved() {
             .any(|line| line.text.contains("no RetroWork configuration"))
     );
     assert!(!metadata.exists());
+
+    // The first one finds the disk full. It is taken back, and can be made again.
+    let folder = metadata.clone();
+    let writes = files.pause(move |access, path| {
+        access == Access::Change && path.starts_with(&folder) && path.is_file()
+    });
+    let mark = platform.shell().trace().last_seq();
     create(&mut platform, "new-build", "Third");
-    let saved = retrowork_projects::config::ProjectConfig::load(&root).unwrap();
+    writes.wait(Duration::from_secs(10));
+    writes.fail(io::ErrorKind::StorageFull.into());
+    settle(
+        &mut platform,
+        "the failure is told",
+        Duration::from_secs(10),
+        |p| p.shell().status().starts_with("Cannot change"),
+    );
+    let status = platform.shell().status();
+    let reason = io::Error::from(io::ErrorKind::StorageFull).to_string();
+    assert!(status.ends_with(&reason), "{status}");
+    let events = platform.shell().trace().since(mark);
+    assert!(
+        (events.iter()).all(|event| event.kind != "configuration.invalid"),
+        "{events:?}"
+    );
+    assert_eq!(fs::read_dir(&metadata).unwrap().count(), 0);
+
+    create(&mut platform, "new-build", "Third");
+    let saved = || retrowork_projects::config::ProjectConfig::load(here().files(), &root).ok();
+    settle(
+        &mut platform,
+        "the configuration is saved",
+        Duration::from_secs(10),
+        |_| saved().is_some_and(|saved| saved.build.len() == 3),
+    );
+    let saved = saved().unwrap();
     assert_eq!(saved.provider, "cargo");
     assert_eq!(saved.build.len(), 3);
     open(&mut platform);
@@ -701,7 +766,7 @@ fn reopening_a_checkout_applies_its_new_shared_name_and_keeps_its_selection() {
 
     let name = "Team Dependencies";
     ProjectConfig::new(name.into(), "cargo".into(), Vec::new())
-        .create(&root)
+        .create(here().files(), &root)
         .unwrap();
     for _ in 0..2 {
         open_project(&mut platform, &root);
@@ -714,12 +779,17 @@ fn reopening_a_checkout_applies_its_new_shared_name_and_keeps_its_selection() {
         assert_eq!(platform.shell().status(), "Project is already open");
         assert_eq!(projects.scope(), Scope::Unit("support".into()));
         assert_eq!(projects.open_projects().len(), 2);
-        let Some(ViewContent::Tree(tree)) = platform.view_content(&ViewId::literal(VIEW_TREE))
-        else {
-            panic!("Projects tree is missing");
+        let tree = |platform: &Platform| match platform.view_content(&ViewId::literal(VIEW_TREE)) {
+            Some(ViewContent::Tree(tree)) => tree,
+            _ => panic!("Projects tree is missing"),
         };
-        assert_eq!(tree.selected.as_deref(), Some("p1/unit:support"));
-        assert_eq!(tree.roots[0].display_label(), "Team Dependencies (Cargo)");
+        assert_eq!(tree(&platform).selected.as_deref(), Some("p1/unit:support"));
+        settle(
+            &mut platform,
+            "the project has its shared name",
+            Duration::from_secs(20),
+            |platform| tree(platform).roots[0].display_label() == "Team Dependencies (Cargo)",
+        );
     }
 
     // Returning to an open project needs neither a valid manifest nor valid metadata.
@@ -743,13 +813,16 @@ fn reopening_a_checkout_applies_its_new_shared_name_and_keeps_its_selection() {
         assert_eq!(projects.project().unwrap().root, root);
         assert_eq!(projects.scope(), Scope::Unit("support".into()));
         assert_eq!(fs::read_to_string(&path).unwrap(), "[unfinished\n");
-        assert_eq!(
-            platform
-                .shell()
-                .status()
-                .contains("invalid project configuration"),
-            warned
-        );
+        let is_told = |platform: &Platform| {
+            let status = platform.shell().status();
+            status.contains("invalid project configuration")
+        };
+        if warned {
+            let limit = Duration::from_secs(20);
+            settle(&mut platform, "the user is warned", limit, is_told);
+        } else {
+            assert!(!is_told(&platform));
+        }
         let events = platform.shell().trace().since(0);
         assert!(!events.iter().any(|event| event.kind == "project.failed"));
     }
@@ -786,12 +859,14 @@ fn absent_path_does_not_run_checkout_tools_during_open_or_configuration_probes()
             units: Vec::new(),
             workspace: None,
         };
-        let no_query = &mut |spec: &ProcessSpec| panic!("unexpected probe: {spec:?}");
+        let here = here();
+        let mut no_query = |spec: &ProcessSpec| panic!("unexpected probe: {spec:?}");
+        let mut no_tools = Tools::new(here.files(), &mut no_query);
         let facts = CargoProvider
-            .configuration_facts(&project, no_query)
+            .configuration_facts(&project, &mut no_tools)
             .unwrap();
         let facts = CargoProvider
-            .refresh_configuration_facts(&project, &facts, no_query)
+            .refresh_configuration_facts(&project, &facts, &mut no_tools)
             .unwrap();
         assert!(
             facts["host_error"]
@@ -810,7 +885,7 @@ fn absent_path_does_not_run_checkout_tools_during_open_or_configuration_probes()
         // A caller that explicitly selected a Cargo binary can still query it.
         let spec = ProcessSpec::new(root.join("selected-cargo").to_str().unwrap(), &root);
         assert_eq!(
-            retrowork_cargo::locate_workspace(spec, &Default::default()).unwrap(),
+            retrowork_cargo::locate_workspace(&here, spec, &Default::default()).unwrap(),
             root
         );
         return;
@@ -1538,6 +1613,24 @@ fn dependency_commands_require_consent_and_reload_the_edited_manifest() {
         Some(ViewContent::InputForm(_, form)) if form.placeholder == "Features (optional)"
     ));
     submit(&mut platform, "build", "extra").unwrap();
+    // Nobody is asked about a form that is closed meanwhile, even if there is another.
+    platform.close_dialog();
+    platform.settle(Duration::from_secs(20));
+    assert!(platform.shell_mut().take_confirmation().is_none());
+    for submitted in [true, false] {
+        platform
+            .execute(&CommandId::literal("cargo.add-dependency"), None)
+            .unwrap();
+        submit(&mut platform, "continue", "support@1").unwrap();
+        if submitted {
+            submit(&mut platform, "build", "extra").unwrap();
+            platform.close_dialog();
+        }
+    }
+    platform.settle(Duration::from_secs(20));
+    assert!(platform.shell_mut().take_confirmation().is_none());
+    assert!(platform.shell().is_view_shown(dialog.as_str()));
+    submit(&mut platform, "build", "extra").unwrap();
     let add = launch_question(&mut platform);
     assert!(
         add.question()
@@ -1554,12 +1647,18 @@ fn dependency_commands_require_consent_and_reload_the_edited_manifest() {
     platform
         .execute(&CommandId::literal("cargo.update-dependencies"), None)
         .unwrap();
-    let error = submit(&mut platform, "preview", "").unwrap_err();
-    assert!(error.to_string().contains("Save or discard the edits"));
-    assert!(matches!(
-        platform.view_content(&dialog),
-        Some(ViewContent::InputForm(lines, _)) if lines.iter().any(|line| line.text.contains("Save or discard"))
-    ));
+    submit(&mut platform, "preview", "").unwrap();
+    settle(
+        &mut platform,
+        "the dialog asks to save the manifest",
+        Duration::from_secs(10),
+        |platform| {
+            let Some(ViewContent::InputForm(lines, _)) = platform.view_content(&dialog) else {
+                panic!("the dialog is open");
+            };
+            (lines.iter()).any(|line| line.text.contains("Save or discard the edits"))
+        },
+    );
     assert!(platform.shell_mut().take_confirmation().is_none());
     assert_eq!(fs::read_to_string(&manifest).unwrap(), initial);
     platform
@@ -2469,6 +2568,14 @@ fn reruns_run_only_the_chosen_target_or_explain_why_they_cannot() {
     assert_eq!(rows[0], "Test test-names: 2 failed [failed]");
 }
 
+/// Replaces the shared configurations in one step, so that nobody reads a part of them.
+fn replace_shared(root: &Path, text: &str) {
+    let path = root.join(retrowork_projects::config::CONFIG_PATH);
+    let beside = path.with_extension("new");
+    fs::write(&beside, text).unwrap();
+    fs::rename(beside, path).unwrap();
+}
+
 #[test]
 fn hand_edited_configurations_are_checked_against_cargo_metadata() {
     let (_keep, root) = fixture("workspace");
@@ -2512,7 +2619,7 @@ fn hand_edited_configurations_are_checked_against_cargo_metadata() {
     // the reason is reported before the build starts.
     fs::write(&config, &valid).unwrap();
     let mut platform = opened(&root);
-    fs::write(&config, format!("{valid}{}", invalid[0].0)).unwrap();
+    replace_shared(&root, &format!("{valid}{}", invalid[0].0));
     let (header, lines) = act(&mut platform, COMMAND_BUILD);
     assert!(header.contains("succeeded"), "{header}");
     assert!(lines[0].contains(invalid[0].1), "{lines:#?}");
@@ -2556,7 +2663,7 @@ fn missing_saved_run_target_keeps_other_cargo_configurations() {
     // It is kept, too, when it appears in the file of an open project.
     fs::write(&config, valid).unwrap();
     let mut platform = opened(&root);
-    fs::write(&config, &with_missing).unwrap();
+    replace_shared(&root, &with_missing);
     let (header, lines) = act(&mut platform, COMMAND_BUILD);
     assert!(header.contains("succeeded"), "{header}");
     assert_eq!(lines[0], "Configuration: Odd");
@@ -2703,11 +2810,8 @@ fn cargo_arguments_cannot_override_the_settings_before_anything_runs() {
     let config = root.join(".retrowork/project.toml");
     let valid = fs::read_to_string(&config).unwrap();
     let mut platform = opened(&root);
-    fs::write(
-        &config,
-        format!("{valid}[[build]]\nname = \"Debug\"\nprofile = \"dev\"\ncargo-arguments = [\"--profile=missing\"]\n"),
-    )
-    .unwrap();
+    let build = "[[build]]\nname = \"Debug\"\nprofile = \"dev\"\ncargo-arguments = [\"--profile=missing\"]\n";
+    replace_shared(&root, &format!("{valid}{build}"));
     let mark = platform.shell().trace().last_seq();
     let (header, lines) = act(&mut platform, COMMAND_BUILD);
     // The reason is reported first and the last valid Debug builds.
@@ -2728,13 +2832,13 @@ fn cargo_arguments_cannot_override_the_settings_before_anything_runs() {
         .collect();
     assert_eq!(kinds, ["configuration.invalid", "task.started"]);
     // The dialog refuses the same argument without running anything.
-    fs::write(&config, &valid).unwrap();
-    platform
-        .execute(
-            &CommandId::literal(retrowork_projects::COMMAND_EDIT_CONFIGURATIONS),
-            None,
-        )
-        .unwrap();
+    replace_shared(&root, &valid);
+    settle(
+        &mut platform,
+        "the file is right again",
+        Duration::from_secs(20),
+        |platform| platform.shell().status().ends_with("is used again"),
+    );
     let mark = platform.shell().trace().last_seq();
     let error = type_into(&mut platform, "b/Debug/set/cargo-arguments", "--release").unwrap_err();
     assert!(
@@ -3697,7 +3801,7 @@ fn retargeted_manifest_leaves_the_former_target_in_another_project_dirty() {
         )
         .unwrap();
         retrowork_projects::config::ProjectConfig::new("other".into(), "cargo".into(), vec![])
-            .create(&other)
+            .create(here().files(), &other)
             .unwrap();
         let former = other.join("src/lib.rs");
         let original = "#[test]\nfn smoke() { panic!(\"former disk source\"); }\n";
@@ -3930,7 +4034,7 @@ fn build_saves_symlinked_modules_from_session_restore_and_crash_recovery() {
 }
 
 #[test]
-fn clean_build_skips_membership_and_stop_bounds_dirty_launch_scans() {
+fn a_clean_build_needs_no_scan_and_a_stopped_scan_holds_up_no_build() {
     let (_keep, root) = fixture("test-names");
     let (entered, started) = std::sync::mpsc::channel();
     let (release, held) = std::sync::mpsc::channel();
@@ -3961,18 +4065,30 @@ fn clean_build_skips_membership_and_stop_bounds_dirty_launch_scans() {
         .execute(&CommandId::literal(COMMAND_STOP), None)
         .unwrap();
     assert!(token.is_cancelled());
-    for _ in 0..3 {
-        let error = platform.execute(&build, None).unwrap_err();
-        assert!(error.to_string().contains("check is stopping"), "{error}");
-    }
-    release.send(()).unwrap();
-    assert_eq!(
-        completion.recv_timeout(Duration::from_secs(10)).unwrap(),
-        Err("Workspace manifest scan stopped".into())
-    );
     platform.pump();
     assert!(source.status().dirty);
+
+    platform.execute(&build, None).unwrap();
+    let token = started.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(!token.is_cancelled());
     assert!(!task_started_after(&platform, mark));
+    let mut ends = [(); 2].map(|()| {
+        release.send(()).unwrap();
+        completion.recv_timeout(Duration::from_secs(10)).unwrap()
+    });
+    ends.sort();
+    assert_eq!(
+        ends,
+        [Ok(()), Err("Workspace manifest scan stopped".into())]
+    );
+    // The launch looks for unsaved manifests first, and then for sources.
+    release.send(()).unwrap();
+    settle(
+        &mut platform,
+        "the second build saves the file",
+        Duration::from_secs(20),
+        |_| !source.status().dirty,
+    );
 }
 
 #[test]

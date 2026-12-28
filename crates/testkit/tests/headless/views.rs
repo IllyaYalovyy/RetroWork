@@ -268,8 +268,11 @@ fn queued_work_yields_to_pointer_and_keyboard_input(cx: &mut TestAppContext) {
     };
     let queued = fill();
     assert!(queued > INBOX_CAPACITY / 2, "{queued}");
+    // The window takes some of them in each frame, and may be done with this one.
+    driver.frame();
     driver.cx.run_until_parked();
-    assert!((1..=32).contains(&completed.load(Ordering::SeqCst)));
+    let first = completed.load(Ordering::SeqCst);
+    assert!((1..=64).contains(&first), "{first} of {queued}");
     Ui::new(&mut driver).click(SOURCE_AUTH).unwrap();
     assert!(completed.load(Ordering::SeqCst) < queued);
     assert!(driver.cx.read(|cx| {

@@ -302,7 +302,7 @@ impl ViewProvider for HealthView {
                 directory,
                 mode,
             } => self.0.open_directory(directory, mode, Some(generation), cx),
-            Recovery::Reload(project) => self.0.reload_project(Some(project), cx),
+            Recovery::Reload(project) => self.0.reload_project(Some(project)),
             Recovery::Build(project) => {
                 let launch = {
                     let mut state = self.0.state.borrow_mut();

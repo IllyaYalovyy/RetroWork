@@ -206,7 +206,6 @@ pub(crate) struct Git {
     history: history::History,
     actions: actions::Actions,
     sync: sync::Sync,
-    trials: trials::Trials,
 }
 
 impl Git {
@@ -245,7 +244,6 @@ impl Git {
             history: history::History::default(),
             actions: actions::Actions::new(cx.inbox().clone()),
             sync: sync::Sync::default(),
-            trials: trials::Trials::default(),
         });
         cx.provide(git.clone())?;
         cx.manage(git.clone());
@@ -931,7 +929,7 @@ mod tests {
                 path: "generated".into(),
             }],
         )
-        .create(&project)
+        .create(retrowork_platform::here().files(), &project)
         .unwrap();
         fs::write(&path, "baseline\n").unwrap();
         init(&root);

@@ -798,12 +798,11 @@ impl ModuleResource for Git {
             process.cancel();
         }
         let fetch_finished = self.sync.fetch_finished.borrow_mut().take();
-        let trials = self.end_trials();
         let marks = self.marks.clone();
         Some(
             thread::spawn(move || {
                 let _ = marks.save();
-                for worker in worker.into_iter().chain(trials) {
+                if let Some(worker) = worker {
                     let _ = worker.join();
                 }
                 while (process.as_ref()).is_some_and(|process| !process.is_finished()) {

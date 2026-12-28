@@ -1,11 +1,11 @@
 //! Dependency commands and their package-scoped input dialog.
 
 use super::{CARGO, Toolchain, without_install};
-use retrowork_host::task::ProcessSpec;
+use retrowork_host::{task::ProcessSpec, work::Never};
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, CommandDefinition, CommandError, CommandId,
     InputAction, InputModel, MenuContext, Shell, TextLine, Tone, ViewContent, ViewEvent, ViewId,
-    ViewLocation, ViewProvider,
+    ViewLocation, ViewProvider, host::Running,
 };
 use retrowork_projects::{ActionDefinition, DependencyPackage, ProjectWorkspace, Unit, VIEW_TREE};
 use std::{cell::RefCell, rc::Rc};
@@ -79,10 +79,12 @@ struct Form {
     dependency: Option<String>,
     revision: u64,
     error: Option<String>,
+    /// Leads to the question whether the command may run.
+    asking: Option<Rc<Running<Never>>>,
 }
 
 #[derive(Default)]
-struct Dialog(RefCell<Option<Form>>);
+struct Dialog(Rc<RefCell<Option<Form>>>);
 
 pub(super) fn contribute(cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
     let dialog = Rc::new(Dialog::default());
@@ -121,6 +123,7 @@ pub(super) fn contribute(cx: &mut ActivationContext<'_>) -> Result<(), Activatio
                     dependency: None,
                     revision,
                     error: None,
+                    asking: None,
                 });
                 cx.shell.show_view(ViewId::literal(VIEW));
                 Ok(())
@@ -271,19 +274,32 @@ impl ViewProvider for Dialog {
             .get::<ProjectWorkspace>()
             .expect("Projects service");
         let operation = form.operation;
-        let result = projects.confirm_dependency_action(
-            &form.package,
-            operation.definition(),
-            &lockfile,
-            move |unit, facts| operation.plan(unit, &arguments, facts),
-            cx,
-        );
-        if let Err(error) = result {
-            form.error = Some(error.to_string());
-            *self.0.borrow_mut() = Some(form);
-            return Err(error);
+        let shown = Rc::clone(&self.0);
+        let tell = move |error: &CommandError| {
+            if let Some(form) = shown.borrow_mut().as_mut() {
+                form.error = Some(error.to_string());
+            }
+        };
+        let is_refused = tell.clone();
+        let asking = projects
+            .confirm_dependency_action(
+                &form.package,
+                operation.definition(),
+                &lockfile,
+                move |unit, facts| operation.plan(unit, &arguments, facts),
+                move |asked, cx| match asked {
+                    Ok(()) => cx.shell.close_dialog(),
+                    Err(error) => {
+                        is_refused(&error);
+                        cx.shell.report_failure(error.to_string());
+                    }
+                },
+                cx,
+            )
+            .inspect_err(tell)?;
+        if let Some(form) = self.0.borrow_mut().as_mut() {
+            form.asking = Some(Rc::new(asking));
         }
-        cx.shell.close_dialog();
         Ok(())
     }
 }

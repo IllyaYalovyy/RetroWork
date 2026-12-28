@@ -1,21 +1,23 @@
 //! Resolves Rust tools without installing toolchains or components.
 
-use retrowork_platform::here;
 use std::{
     collections::BTreeMap,
     ffi::OsStr,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
 };
 
-use retrowork_host::task::{Captured, ProcessSpec, shell_word};
-
+use retrowork_host::{
+    files::Files,
+    place::Place,
+    task::{ProcessSpec, shell_word},
+    work::Cancellation,
+};
+use retrowork_platform::document_file::identity;
+use retrowork_projects::Tools;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{COLOR, MESSAGE_FORMAT};
-
-type Query<'a> = dyn FnMut(&ProcessSpec) -> Result<Captured, String> + 'a;
+use crate::{COLOR, MESSAGE_FORMAT, ask_shortly};
 
 const COMPONENTS: [(&str, &str); 5] = [
     ("cargo", "bin/cargo"),
@@ -53,18 +55,10 @@ pub struct Toolchain {
 }
 
 impl Toolchain {
-    /// Inspects the workspace toolchain on a worker before a project is open.
-    pub fn probe(root: &Path, cancellation: &retrowork_host::work::Cancellation) -> Self {
-        inspect(root, &mut |spec| {
-            retrowork_host::task::capture_with_cancel(
-                &here(),
-                spec,
-                64 * 1024,
-                std::time::Duration::from_secs(10),
-                cancellation,
-            )
-        })
-        .0
+    /// Inspects the workspace toolchain before a project is open.
+    pub fn probe(place: &Place, root: &Path, cancellation: &Cancellation) -> Self {
+        let mut query = |spec: &ProcessSpec| ask_shortly(place, spec, cancellation);
+        inspect(root, &mut Tools::new(place.files(), &mut query)).0
     }
 
     /// Reads the toolchain recorded by the Cargo provider.
@@ -275,9 +269,8 @@ pub fn without_install(mut spec: ProcessSpec) -> ProcessSpec {
     spec
 }
 
-fn executable(path: &Path) -> bool {
-    path.metadata()
-        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+fn executable(files: &Files, path: &Path) -> bool {
+    (files.metadata(path)).is_ok_and(|found| found.is_file() && found.mode & 0o111 != 0)
 }
 
 /// A missing PATH supplies no entries. An explicit empty entry means the working directory.
@@ -290,10 +283,10 @@ fn path_directories<'a>(
         .map(move |entry| root.join(entry))
 }
 
-pub(super) fn ask(query: &mut Query<'_>, spec: ProcessSpec) -> Result<String, String> {
+pub(super) fn ask(tools: &mut Tools<'_>, spec: ProcessSpec) -> Result<String, String> {
     let spec = without_install(spec);
     let failure = |reason: &str| format!("{} failed: {reason}", spec.command_line());
-    let output = query(&spec).map_err(|reason| failure(&reason))?;
+    let output = (tools.query(&spec)).map_err(|reason| failure(&reason))?;
     if output.outcome.succeeded() {
         Ok(output.stdout)
     } else {
@@ -327,10 +320,11 @@ fn selection_reason(root: &Path, reason: &str) -> String {
     reason.to_owned()
 }
 
-fn resolve(root: &Path, path: Option<&OsStr>, query: &mut Query<'_>) -> Toolchain {
+fn resolve(root: &Path, path: Option<&OsStr>, tools: &mut Tools<'_>) -> Toolchain {
+    let files = tools.files();
     let rustup = path_directories(root, path)
         .map(|directory| directory.join("rustup"))
-        .find(|path| executable(path));
+        .find(|path| executable(files, path));
     let mut toolchain = Toolchain {
         name: None,
         reason: if path.is_some() {
@@ -357,39 +351,39 @@ fn resolve(root: &Path, path: Option<&OsStr>, query: &mut Query<'_>) -> Toolchai
                 }
                 let path = directory.join(program);
                 toolchain.path_inputs.push(path.clone());
-                if executable(&path) {
+                if executable(files, &path) {
                     toolchain.path_tools.insert(program.to_owned(), path);
                 }
             }
         }
     }
     if let Some(rustup) = &toolchain.rustup {
-        let select = |args: &[&str], query: &mut Query<'_>| {
+        let mut select = |args: &[&str]| {
             ask(
-                query,
+                tools,
                 ProcessSpec::new(path_string(rustup)?, root).args(args.iter().copied()),
             )
         };
-        toolchain.home = select(&["show", "home"], query)
+        toolchain.home = select(&["show", "home"])
             .ok()
             .map(|home| PathBuf::from(home.trim()))
             .filter(|home| home.is_absolute());
-        let selected = select(&["show", "active-toolchain"], query);
+        let selected = select(&["show", "active-toolchain"]);
         match selected.as_deref().map(active) {
             Ok(Some((name, reason))) => {
                 toolchain.name = Some(name.to_owned());
                 toolchain.custom = Path::new(name).is_absolute()
-                    || toolchain
-                        .home
-                        .as_ref()
-                        .is_some_and(|home| home.join("toolchains").join(name).is_symlink());
+                    || toolchain.home.as_ref().is_some_and(|home| {
+                        let folder = home.join("toolchains").join(name);
+                        (files.symlink_metadata(&folder)).is_ok_and(|found| found.is_symlink())
+                    });
                 toolchain.reason = selection_reason(root, reason);
                 let path =
                     ProcessSpec::new(rustup.to_string_lossy(), root).args(["which", "rustc"]);
                 let mut path = path;
                 path.env.insert("RUSTUP_TOOLCHAIN".into(), name.to_owned());
                 path.env_remove.push("RUSTUP_TOOLCHAIN_SOURCE".into());
-                match ask(query, path) {
+                match ask(tools, path) {
                     Ok(path) => {
                         let compiler = Path::new(path.trim());
                         toolchain.sysroot = compiler
@@ -440,34 +434,35 @@ fn resolve(root: &Path, path: Option<&OsStr>, query: &mut Query<'_>) -> Toolchai
             .path_tools
             .extend(PROGRAMS.into_iter().filter_map(|name| {
                 let path = root.join("bin").join(name);
-                executable(&path).then_some((name.to_owned(), path))
+                executable(files, &path).then_some((name.to_owned(), path))
             }));
     }
     toolchain
 }
 
-pub(super) fn inspect(root: &Path, query: &mut Query<'_>) -> (Toolchain, Result<String, String>) {
+pub(super) fn inspect(root: &Path, tools: &mut Tools<'_>) -> (Toolchain, Result<String, String>) {
     let path = std::env::var_os("PATH");
-    inspect_on_path(root, path.as_deref(), query)
+    inspect_on_path(root, path.as_deref(), tools)
 }
 
 fn inspect_on_path(
     root: &Path,
     path: Option<&OsStr>,
-    query: &mut Query<'_>,
+    tools: &mut Tools<'_>,
 ) -> (Toolchain, Result<String, String>) {
-    let mut toolchain = resolve(root, path, query);
+    let files = tools.files();
+    let mut toolchain = resolve(root, path, tools);
     let rustc = |args: &[&str]| ProcessSpec::new("rustc", root).args(args.iter().copied());
     let version = toolchain
         .pin(rustc(&["-vV"]))
-        .and_then(|spec| ask(query, spec));
+        .and_then(|spec| ask(tools, spec));
     if let Ok(version) = &version {
         toolchain.version = version.lines().next().map(str::to_owned);
     }
     if toolchain.rustup.is_none() {
         toolchain.sysroot = toolchain
             .pin(rustc(&["--print", "sysroot"]))
-            .and_then(|spec| ask(query, spec))
+            .and_then(|spec| ask(tools, spec))
             .ok()
             .map(|path| PathBuf::from(path.trim()))
             .filter(|path| path.is_absolute());
@@ -477,7 +472,7 @@ fn inspect_on_path(
     }
     let driver = toolchain
         .program("cargo-clippy")
-        .and_then(|program| program.canonicalize().ok())
+        .and_then(|program| files.canonicalize(&program).ok())
         .map(|binary| binary.with_file_name("clippy-driver"));
     toolchain.path_inputs.extend(driver.iter().cloned());
     for (name, path) in COMPONENTS {
@@ -485,8 +480,8 @@ fn inspect_on_path(
             "rust-src" => toolchain
                 .sysroot
                 .as_ref()
-                .is_some_and(|root| root.join(path).is_file()),
-            "clippy" => driver.as_deref().is_some_and(executable),
+                .is_some_and(|root| files.is_file(&root.join(path))),
+            "clippy" => (driver.as_deref()).is_some_and(|driver| executable(files, driver)),
             _ => toolchain.program(path.trim_start_matches("bin/")).is_some(),
         };
         if !present {
@@ -498,10 +493,10 @@ fn inspect_on_path(
 
 /// The source of the standard library that `command` compiles with, if the
 /// toolchain it is pinned to has the `rust-src` component.
-pub(super) fn library_source(command: &ProcessSpec) -> Option<PathBuf> {
+pub(super) fn library_source(files: &Files, command: &ProcessSpec) -> Option<PathBuf> {
     let sysroot = command.path_tools.get("rustc")?.parent()?.parent()?;
     let library = sysroot.join(RUST_SOURCE);
-    (library.is_dir()).then(|| crate::identity(&library))
+    (files.is_dir(&library)).then(|| identity(files, &library))
 }
 
 /// The command that a person would type for `spec`: without what
@@ -530,11 +525,11 @@ pub(super) fn typed(spec: &ProcessSpec) -> ProcessSpec {
 
 pub(super) fn check_cargo(
     root: &Path,
-    query: &mut Query<'_>,
+    tools: &mut Tools<'_>,
     spec: ProcessSpec,
 ) -> Result<ProcessSpec, String> {
     let path = std::env::var_os("PATH");
-    let mut toolchain = resolve(root, path.as_deref(), query);
+    let mut toolchain = resolve(root, path.as_deref(), tools);
     if toolchain.program("cargo").is_none() {
         toolchain.missing.push("cargo".into());
     }
@@ -543,11 +538,21 @@ pub(super) fn check_cargo(
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, time::Duration};
+    use std::{fs, os::unix::fs::PermissionsExt as _, time::Duration};
 
-    use retrowork_host::task::{TaskOutcome, capture};
+    use retrowork_host::task::{Captured, TaskOutcome, capture};
+    use retrowork_platform::here;
 
     use super::*;
+
+    /// The toolchain that is found on `path`, with `query` in place of the tools.
+    fn found_on(
+        root: &Path,
+        path: Option<&OsStr>,
+        query: &mut dyn FnMut(&ProcessSpec) -> Result<Captured, String>,
+    ) -> Toolchain {
+        inspect_on_path(root, path, &mut Tools::new(here().files(), query)).0
+    }
 
     fn script(path: &Path, body: &str) {
         fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
@@ -579,7 +584,7 @@ mod tests {
             assert_eq!(spec.env["RUSTUP_AUTO_INSTALL"], "0");
             capture(&here(), spec, 8192, Duration::from_secs(5))
         };
-        let (toolchain, _) = inspect_on_path(root, Some("bin:run/bin".as_ref()), &mut query);
+        let toolchain = found_on(root, Some("bin:run/bin".as_ref()), &mut query);
         assert_eq!(toolchain.summary(), "PATH · rustc 1.95.0 · Found on PATH");
         let environment = toolchain
             .terminal_environment(root, Some("bin:run/bin".as_ref()))
@@ -622,7 +627,7 @@ mod tests {
                 .any(|problem| problem.contains("clippy is missing"))
         );
         script(&bin.join("clippy-driver"), "echo selected driver");
-        let (toolchain, _) = inspect_on_path(root, Some("bin:run/bin".as_ref()), &mut query);
+        let toolchain = found_on(root, Some("bin:run/bin".as_ref()), &mut query);
         let spec = toolchain
             .pin(ProcessSpec::new("cargo", root).args(["clippy", COLOR]))
             .unwrap();
@@ -664,7 +669,7 @@ mod tests {
             esac"#,
         );
         let mut query = |spec: &ProcessSpec| capture(&here(), spec, 8192, Duration::from_secs(5));
-        let (toolchain, _) = inspect_on_path(root, Some(root.as_os_str()), &mut query);
+        let toolchain = found_on(root, Some(root.as_os_str()), &mut query);
         let environment = toolchain
             .terminal_environment(root, Some(sdk.as_os_str()))
             .unwrap();
@@ -745,7 +750,7 @@ mod tests {
                 stderr: String::new(),
             })
         };
-        let (toolchain, _) = inspect_on_path(root, Some(bin.as_os_str()), &mut query);
+        let toolchain = found_on(root, Some(bin.as_os_str()), &mut query);
         assert_eq!(
             toolchain.summary(),
             "beta-fixture · rustc 1.96.0 · directory override for '/project'"
@@ -773,7 +778,7 @@ mod tests {
                 .contains("cargo is missing")
         );
         script(&sysroot.join("bin/cargo"), "exit 0");
-        let (toolchain, _) = inspect_on_path(root, Some(bin.as_os_str()), &mut query);
+        let toolchain = found_on(root, Some(bin.as_os_str()), &mut query);
         let spec = toolchain.pin(build()).unwrap();
         assert_eq!(spec.program, rustup.to_str().unwrap());
         assert_eq!(
@@ -818,7 +823,7 @@ mod tests {
                 stderr: "error: override toolchain 'nightly-fixture' is not installed: the toolchain file at '/project/rust-toolchain' specifies an uninstalled toolchain".into(),
             })
         };
-        let (toolchain, _) = inspect_on_path(root, Some(root.as_os_str()), &mut query);
+        let toolchain = found_on(root, Some(root.as_os_str()), &mut query);
         assert!(toolchain.summary().starts_with("nightly-fixture"));
         assert_eq!(toolchain.problems().len(), 1);
         assert!(toolchain.problems()[0].contains("rustup toolchain install nightly-fixture"));

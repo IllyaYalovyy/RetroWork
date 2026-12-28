@@ -10,6 +10,7 @@
 //! A test that fails can be right, because the function has a mistake.
 
 mod ask;
+mod home;
 mod test_code;
 mod trying;
 mod view;
@@ -18,6 +19,7 @@ mod writer;
 use std::rc::Rc;
 
 use retrowork_assistant::Assistant;
+use retrowork_host::work::Works;
 use retrowork_language_server::MENU_CODE;
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandDefinition, CommandError, CommandId, Dependency,
@@ -26,6 +28,8 @@ use retrowork_platform::{
 use retrowork_projects::ProjectWorkspace;
 use semver::Version;
 
+use home::FindHome;
+use trying::TryTests;
 use view::TestsView;
 use writer::Writer;
 
@@ -54,10 +58,14 @@ impl Module for TestWriterModule {
             .depends_on(Dependency::literal(retrowork_projects::MODULE_ID, "^0.1"))
     }
 
+    fn works(&self, works: &mut Works) {
+        works.add::<FindHome>().add::<TryTests>();
+    }
+
     fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
         let assistant = cx.require_service::<Assistant>()?;
         let workspace = cx.require_service::<ProjectWorkspace>()?;
-        let writer = Rc::new(Writer::new(assistant, workspace, cx.inbox()));
+        let writer = Rc::new(Writer::new(assistant, workspace, cx.inbox(), cx.host()));
         cx.provide(Rc::clone(&writer))?;
         cx.manage(writer.clone());
         cx.observe_documents(writer.clone());

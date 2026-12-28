@@ -546,11 +546,12 @@ pub fn new_path(files: &Files, path: &Path) -> Result<PathBuf, FileError> {
     }
 }
 
-/// Writes `text` to a file that must not exist yet, as [`Baseline::save_as`] does,
-/// without any baseline. Resolves the parent directory first. A failed write can
-/// leave a partial file.
-pub(crate) fn create(files: &Files, path: &Path, text: &str) -> Result<(), FileError> {
-    create_new_file(files, &resolve(files, path)?, text).map(drop)
+/// Makes a file that must not exist yet, with all of `text` or not at all. Resolves the
+/// parent directory first.
+pub fn create(files: &Files, path: &Path, text: &str) -> Result<(), FileError> {
+    let path = new_path(files, path)?;
+    let staged = stage_beside(files, &path, text, None)?;
+    publish_new(files, &path, staged)
 }
 
 /// Lets a staged file take a path where nothing is yet.

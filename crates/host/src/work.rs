@@ -31,6 +31,9 @@ use crate::{
 pub(crate) const MAX_WAITING_REQUESTS: usize = 4096;
 
 /// Data that can travel between a window and the place of its files.
+///
+/// It must not have an option directly inside another one, because `Some(None)`
+/// arrives as `None`.
 pub trait Message: Serialize + DeserializeOwned + Send + 'static {}
 
 impl<T: Serialize + DeserializeOwned + Send + 'static> Message for T {}

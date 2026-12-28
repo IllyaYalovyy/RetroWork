@@ -4,7 +4,9 @@
 use std::{ops::Range, time::SystemTime};
 
 use retrowork_editor::MENU_GO;
+use retrowork_host::files::Files;
 use retrowork_platform::{DocumentId, GutterMark, GutterShape, review::MeasuredLines};
+use serde::{Deserialize, Serialize};
 
 use super::{git::Git, *};
 
@@ -15,7 +17,7 @@ pub(crate) const NEXT_UNCOVERED: &str = "projects.next-uncovered-line";
 pub(crate) const NOT_MEASURED: &str = "Run Test Changes with Coverage first";
 
 /// Line counts reported by the coverage tool.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CoverageCounts {
     /// Number of measured lines.
     pub count: u64,
@@ -24,6 +26,7 @@ pub struct CoverageCounts {
 }
 
 /// A source file from a successful coverage export.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CoverageFile {
     /// Canonical source path.
     pub path: PathBuf,
@@ -34,6 +37,7 @@ pub struct CoverageFile {
 }
 
 /// The data the coverage tool finished writing.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CoverageReport {
     /// Feature options used for the run.
     pub features: String,
@@ -43,13 +47,14 @@ pub struct CoverageReport {
     pub totals: CoverageCounts,
 }
 
-/// Reads a private report on the worker and owns its cleanup on every exit path.
-pub type CoverageRead = Box<dyn FnOnce() -> Result<CoverageReport, String> + Send>;
+/// Reads a private report beside the files. Removes it afterwards, also unread.
+pub type CoverageRead = Box<dyn FnOnce(&Files) -> Result<CoverageReport, String> + Send>;
 
 /// The measured lines of the files whose measured text is known.
 type MeasuredFiles = BTreeMap<PathBuf, Arc<MeasuredLines>>;
 
 /// A report together with the texts that were measured.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Measured {
     report: CoverageReport,
     files: MeasuredFiles,
@@ -59,12 +64,12 @@ impl Measured {
     /// Reads the texts that belong to `report`. The tools read the sources
     /// after `started`. Nobody knows which text they saw of a file that was
     /// written since then, so its lines are left out.
-    pub(super) fn read(report: CoverageReport, started: SystemTime) -> Self {
+    pub(super) fn read(files: &Files, report: CoverageReport, started: SystemTime) -> Self {
         let files = (report.files.iter())
             .filter(|file| !file.lines.is_empty())
             .filter_map(|file| {
-                let text = std::fs::read_to_string(&file.path).ok()?;
-                let written = std::fs::metadata(&file.path).ok()?.modified().ok()?;
+                let text = files.read_to_string(&file.path).ok()?;
+                let written = SystemTime::from(files.metadata(&file.path).ok()?.modified);
                 let lines = (file.lines.iter())
                     .filter_map(|(line, covered)| Some((line.checked_sub(1)?, *covered)))
                     .collect();

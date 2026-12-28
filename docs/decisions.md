@@ -70,14 +70,14 @@ dependencies is enough to leave out the packages that cannot run a change.
 Use Rust's standard process API, the desktop's `xdg-terminal-exec` when
 available, and direct COSMIC Terminal and xterm invocation as fallbacks.
 These launchers can take an executable followed by separate arguments.
-Use the workspace's existing rustix access check to skip launchers the
-effective user cannot execute.
+Use the access check of the system, which `retrowork-host` has for files anyway, to skip
+launchers the effective user cannot execute.
 Use GNU `env -C` inside the terminal so a server can start the child with
 the captured directory and toolchain even when its own environment differs.
 Reuse Cargo's workspace toolchain facts and the platform's user settings
-and inbox. The managed task runner kills its groups at shutdown, so the
-terminal worker instead owns and reaps the launcher without joining it
-on IDE exit.
+and works. The managed task runner kills its groups at shutdown, so
+`programs::launch` starts the terminal without it: in a group of its own, without pipes,
+and reaped by a thread that nothing waits for.
 
 The native test uses Python's standard `pty` module for real PTYs and a recording of
 the interactive shell. Its launcher supplies a different environment
@@ -2042,6 +2042,16 @@ turns out to be open.
 **Why settings count before they are written.** The window has the texts of its
 configuration files at hand, so a click on a switch shows its effect at once. Writing
 comes after that, and is taken back with a message if it fails.
+
+**Why providers and languages are at both ends.** The window needs the provider of a
+build tool to name and offer its actions at once, and the works need it to read what the
+tool prints beside the files. A provider has no state, so each end has its own copy of
+the same code, and only the ID travels. A protocol for providers would have to carry
+every line of output twice.
+
+**Why a watch and a tool are works, and not calls of the file system.** What a watch
+sees and what a tool prints is put together beside the files, so that a build with a
+hundred thousand lines or a checkout of a branch costs the connection a few messages.
 
 **New files get the usual rights.** They were readable by their user only, like the
 temporary files that they came from. A new source file that a colleague, a web server or

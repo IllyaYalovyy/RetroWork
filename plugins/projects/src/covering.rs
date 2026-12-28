@@ -3,27 +3,83 @@
 
 use std::{
     collections::BTreeSet,
+    iter,
     ops::Range,
     path::{Path, PathBuf},
     rc::Rc,
+    sync::{Arc, mpsc},
+    thread,
+    time::Duration,
 };
 
-use retrowork_host::work::Cancellation;
-use retrowork_platform::{CommandContext, CommandError, Shell};
+use retrowork_host::{
+    place::Place,
+    task::ProcessSpec,
+    work::{Link, Lost, Never, Work},
+};
+use retrowork_platform::{CommandContext, CommandError};
+use serde::{Deserialize, Serialize};
 
-use crate::{Location, Project, ProjectWorkspace, Scope, State, actions, trial::TestSetup, views};
+use crate::{
+    BuildConfiguration, Location, Project, ProjectWorkspace, Scope, State, actions,
+    testing::find_test, trial::TestSetup, views, works,
+};
 
-/// Runs each test by itself to see which lines it runs, on the thread that calls
-/// it. The error says why it ended early. What was told until then holds.
-pub type CoveringJob =
-    Box<dyn FnOnce(&Cancellation, &(dyn Fn(CoveringNews) + Sync)) -> Result<(), String> + Send>;
+/// How long news are collected before the window hears them.
+const PAUSE: Duration = Duration::from_millis(100);
+
+/// Runs each test by itself to see which lines of a package it runs.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FindCoveringTests {
+    /// The project that has the package. Its provider does it.
+    pub project: Arc<Project>,
+    /// The build configuration.
+    pub build: Option<BuildConfiguration>,
+    /// What the provider knows about the tools.
+    pub facts: serde_json::Value,
+    /// What the provider planned to run the tests with coverage, with the
+    /// environment of the build configuration.
+    pub spec: ProcessSpec,
+    /// A file of the package.
+    pub file: PathBuf,
+}
+
+impl Work for FindCoveringTests {
+    const NAME: &'static str = "find covering tests";
+    type Request = Never;
+    /// What was learned within a short time.
+    type Event = Vec<CoveringNews>;
+    /// Why it ended early. What was told until then holds.
+    type Answer = Result<(), String>;
+
+    fn run(self, place: &Place, link: &Link<Never, Vec<CoveringNews>>) -> Self::Answer {
+        let provider = works::provider(place, &self.project.provider)?;
+        let (sender, learned) = mpsc::channel();
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                while let Ok(first) = learned.recv() {
+                    thread::sleep(PAUSE);
+                    link.tell(iter::once(first).chain(learned.try_iter()).collect());
+                }
+            });
+            let tell = move |news| {
+                let _ = sender.send(news);
+            };
+            provider.covering_tests(place, &self, link.over(), &tell)
+        })
+    }
+
+    fn lost(lost: Lost) -> Self::Answer {
+        Err(lost.into())
+    }
+}
 
 /// The lines of a source that have code, in runs and counted from zero. True means
 /// that a test ran them.
 pub type SourceLines = (PathBuf, Vec<(Range<usize>, bool)>);
 
-/// What a [`CoveringJob`] tells while it works.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// What [`FindCoveringTests`] tells.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CoveringNews {
     /// What the tool does to build the tests.
     Building(String),
@@ -39,7 +95,7 @@ pub enum CoveringNews {
 }
 
 /// What one test did when it ran by itself.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CoveringTest {
     /// Its name with its modules.
     pub name: String,
@@ -60,8 +116,8 @@ pub enum TestsOf {
     OtherPackages,
 }
 
-/// Gets the job once the files are saved.
-type Ready = dyn Fn(CoveringJob, &mut CommandContext<'_>);
+/// Gets the work once the files are saved.
+type Ready = dyn Fn(FindCoveringTests, &mut CommandContext<'_>);
 
 /// What a request for the tests of lines goes on with once the files are saved.
 #[derive(Clone)]
@@ -102,14 +158,15 @@ impl ProjectWorkspace {
     }
 
     /// Prepares to find out which tests run which lines of the package that `file`
-    /// is in. The files of the project are saved first. Then `ready` gets the job,
-    /// with access to the services that this module has, not to those of the caller.
+    /// is in. The files of the project are saved first. Then `ready` gets the work
+    /// that does it, with access to the services that this module has, not to those of
+    /// the caller.
     pub fn find_covering_tests(
         &self,
         file: &Path,
         of: TestsOf,
         cx: &mut CommandContext<'_>,
-        ready: impl Fn(CoveringJob, &mut CommandContext<'_>) + 'static,
+        ready: impl Fn(FindCoveringTests, &mut CommandContext<'_>) + 'static,
     ) -> Result<(), CommandError> {
         let (root, units) = {
             let state = self.state.borrow();
@@ -131,8 +188,8 @@ impl ProjectWorkspace {
         self.launch_covering(&root, Scope::Units(units), covering, cx)
     }
 
-    /// Hands over the job of a request whose files are saved. The status bar has
-    /// nothing more to say then, because the one that asked tells what the job does.
+    /// Hands over the work of a request whose files are saved. The status bar has
+    /// nothing more to say then, because the one that asked tells how it goes on.
     pub(crate) fn start_covering(
         &self,
         scope: &Scope,
@@ -140,10 +197,11 @@ impl ProjectWorkspace {
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
         let setup = TestSetup::of(&self.state.borrow().active);
-        let job = setup.and_then(|setup| setup.covering_tests(scope, &covering.file));
-        let job = job.map_err(CommandError::Failed)?;
+        let asked = setup
+            .and_then(|(setup, provider)| setup.covering_tests(&*provider, scope, &covering.file));
+        let asked = asked.map_err(CommandError::Failed)?;
         cx.shell.set_status("");
-        (covering.ready)(job, cx);
+        (covering.ready)(asked, cx);
         Ok(())
     }
 
@@ -153,19 +211,31 @@ impl ProjectWorkspace {
         project.map_or_else(String::new, |project| Self::describe(&project, scope))
     }
 
-    /// Opens the test `name` that the target `scope` of the project at `root` has,
-    /// and returns its place.
+    /// Opens the test `name` that the target `scope` of the project at `root` has.
+    /// `opened` gets its place, unless the test is not there. The user is told that.
     pub fn open_target_test(
         &self,
         root: &Path,
         scope: &Scope,
         name: &str,
-        shell: &mut Shell,
-    ) -> Result<Location, String> {
+        cx: &mut CommandContext<'_>,
+        opened: impl FnOnce(Location) + 'static,
+    ) -> Result<(), String> {
+        let missing = format!("{name} was not found in the sources");
         let project = self.project_near(root).ok_or(actions::NOT_OPEN)?;
-        let place = (self.declared_test(&project, scope, name, shell))
-            .ok_or_else(|| format!("{name} was not found in the sources"))?;
-        views::open_place(shell, &place.file, place.point());
-        Ok(place)
+        let Some(find) = find_test(&project, scope, name, cx.shell) else {
+            return Err(missing);
+        };
+        let asked = cx.services.host().ask(find, |found, cx| {
+            match found.and_then(|place| place.ok_or(missing)) {
+                Ok(place) => {
+                    views::open_place(cx.shell, &place.file, place.point());
+                    opened(place);
+                }
+                Err(reason) => cx.shell.report_failure(reason),
+            }
+        });
+        asked.detach();
+        Ok(())
     }
 }

@@ -650,7 +650,7 @@ fn generate_workspace(root: &Path, units: usize) -> Outcome {
         "cargo".into(),
         vec![],
     )
-    .create(root)?;
+    .create(here().files(), root)?;
     for name in &names {
         let package = root.join(name);
         io(fs::create_dir_all(package.join("src")), "create a package")?;
@@ -686,7 +686,8 @@ fn measure_projects(workspace: &Path, metrics: &mut BTreeMap<String, Samples>) -
     let spec = provider.discovery(workspace);
     let discover = || -> Outcome<usize> {
         let captured = task::capture(&here(), &spec, MAX_DISCOVERY_BYTES, DISCOVERY_TIMEOUT)?;
-        Ok(provider.parse_discovery(workspace, &captured)?.units.len())
+        let project = provider.parse_discovery(here().files(), workspace, &captured)?;
+        Ok(project.units.len())
     };
     for run in 0..11 {
         let started = Instant::now();
@@ -708,6 +709,7 @@ fn measure_projects(workspace: &Path, metrics: &mut BTreeMap<String, Samples>) -
     }
 
     let project = provider.parse_discovery(
+        here().files(),
         workspace,
         &task::capture(&here(), &spec, MAX_DISCOVERY_BYTES, DISCOVERY_TIMEOUT)?,
     )?;
@@ -717,13 +719,15 @@ fn measure_projects(workspace: &Path, metrics: &mut BTreeMap<String, Samples>) -
         let project = project.clone();
         let started = Instant::now();
         let mut kept = 0usize;
+        let here = here();
+        let place = here.clone();
         let _handle = task::spawn(
-            &here(),
+            &place,
             &ProcessSpec::new("seq", workspace).args(["1", &lines.to_string()]),
             move |event| match event {
                 TaskEvent::Output(batch) => {
                     for line in &batch.lines {
-                        kept += CargoProvider.interpret(&project, line).len();
+                        kept += CargoProvider.interpret(here.files(), &project, line).len();
                     }
                 }
                 TaskEvent::Finished { outcome, .. } => {

@@ -1,11 +1,16 @@
 //! Saves the editor revisions chosen for a project action before starting its process.
 
-use retrowork_host::work::Cancellation;
+mod links;
+
 use std::collections::VecDeque;
+
+pub(crate) use links::CheckLinks;
+use links::{CheckedLinks, LaunchDocuments};
 
 use super::{
     actions::*,
-    refresh::{CargoBoundaries, CargoSourceChange},
+    discovery::PathBindings,
+    refresh::{CargoBoundaries, CargoSourceChange, ProjectRead},
     *,
 };
 use retrowork_platform::{
@@ -31,8 +36,17 @@ pub(super) struct PendingLaunch {
     sources: BTreeMap<DocumentId, SourceRevision>,
     queued: VecDeque<DocumentId>,
     waiting: BTreeMap<PathBuf, DocumentId>,
-    refresh: Option<Refresh>,
+    /// What is asked for it now. Dropping the launch ends that.
+    asking: Option<Asking>,
+    /// The checked paths of a launch that only waits for its configuration.
+    checked: Option<(Aliases, Option<BTreeSet<PathBuf>>)>,
     manifest_phase: bool,
+}
+
+/// What a launch has asked for.
+enum Asking {
+    Links(#[expect(dead_code, reason = "ends the work with the launch")] Running),
+    Project(#[expect(dead_code, reason = "ends the work with the launch")] Running),
 }
 
 impl PendingLaunch {
@@ -45,7 +59,7 @@ impl PendingLaunch {
     }
 
     pub(super) fn preparation_stage(&self) -> &'static str {
-        if self.refresh.is_some() {
+        if matches!(self.asking, Some(Asking::Project(_))) {
             "refreshing Cargo metadata"
         } else if !self.waiting.is_empty() {
             "waiting for saves"
@@ -55,128 +69,21 @@ impl PendingLaunch {
     }
 }
 
-/// Cancels discovery when Stop, shutdown or a failed save drops the request.
-struct Refresh {
-    id: u64,
-    cancellation: Cancellation,
-}
-
-impl Drop for Refresh {
-    fn drop(&mut self) {
-        self.cancellation.cancel();
-    }
-}
-
 /// Canonical backing files indexed by their candidate workspace paths.
 type Aliases = BTreeMap<(DocumentId, PathBuf), PathBuf>;
 
-/// Validated paths and changes observed during one off-thread check.
-struct CheckedAliases {
-    candidates: Aliases,
-    documents: LaunchDocuments,
-    resolved: discovery::PathBindings,
-    eligible: Option<BTreeSet<PathBuf>>,
-    moved_manifests: BTreeMap<PathBuf, PathBuf>,
-    moved_target: Option<(PathBuf, PathBuf)>,
-    moved_open_alias: Option<(DocumentId, PathBuf, PathBuf)>,
-}
-
-impl CheckedAliases {
-    fn check(
-        candidates: Aliases,
-        paths: &discovery::ProjectPaths,
-        changed_links: &BTreeSet<PathBuf>,
-        provider: &dyn ProjectProvider,
-        root: &Path,
-        documents: LaunchDocuments,
-        cancellation: &Cancellation,
-    ) -> Result<Self, String> {
-        let here = retrowork_platform::here();
-        // A saved root may be invalid or describe membership the editor is replacing.
-        let eligible = match provider.workspace_manifest(root) {
-            _ if documents.unsaved_paths.is_empty() && candidates.is_empty() => None,
-            Some(manifest)
-                if documents.unsaved_paths.contains(&manifest)
-                    || documents.unsaved_paths.contains(
-                        &retrowork_platform::document_file::identity(here.files(), &manifest),
-                    ) =>
-            {
-                Some(BTreeSet::from([manifest]))
-            }
-            _ => provider.manifest_candidates(
-                root,
-                &documents.open_paths,
-                &documents.unsaved_paths,
-                cancellation,
-            )?,
-        };
-        let check_cancelled = || {
-            if cancellation.is_cancelled() {
-                Err("Workspace path check stopped")
-            } else {
-                Ok(())
-            }
-        };
-        let mut resolved = discovery::PathBindings::new();
-        let mut moved_manifests = BTreeMap::new();
-        for (backing, manifests) in &paths.manifests {
-            for path in manifests {
-                check_cancelled()?;
-                let current = path.canonicalize().ok();
-                if current.as_ref() != Some(backing) {
-                    moved_manifests.insert(path.clone(), backing.clone());
-                }
-                if let Some(current) = current {
-                    resolved.entry(current).or_default().insert(path.clone());
-                }
-            }
-        }
-        let known: BTreeSet<_> = paths.manifests.values().flatten().collect();
-        for path in changed_links.iter().chain(eligible.iter().flatten()) {
-            check_cancelled()?;
-            if !known.contains(path)
-                && let Ok(backing) = path.canonicalize()
-            {
-                resolved.entry(backing).or_default().insert(path.clone());
-            }
-        }
-        let moved_target = paths
-            .targets
-            .iter()
-            .take_while(|_| !cancellation.is_cancelled())
-            .find_map(|(backing, paths)| {
-                paths
-                    .iter()
-                    .take_while(|_| !cancellation.is_cancelled())
-                    .find(|path| {
-                        retrowork_platform::document_file::identity(here.files(), path) != *backing
-                    })
-                    .map(|path| (path.clone(), backing.clone()))
-            });
-        let moved_open_alias = candidates
-            .iter()
-            .take_while(|_| !cancellation.is_cancelled())
-            .find_map(|((document, alias), backing)| {
-                (!moved_manifests.contains_key(alias)
-                    && alias.canonicalize().as_ref().ok() != Some(backing))
-                .then(|| (*document, alias.clone(), backing.clone()))
-            });
-        check_cancelled()?;
-        Ok(Self {
-            candidates,
-            documents,
-            resolved,
-            eligible,
-            moved_manifests,
-            moved_target,
-            moved_open_alias,
-        })
-    }
-}
-
+/// What a launch does with its links once they are checked.
 enum AliasStep {
     Select,
     Admit,
+}
+
+/// What a launch was like when it had its links checked.
+struct AskedLinks {
+    step: AliasStep,
+    revision: u64,
+    candidates: Aliases,
+    documents: LaunchDocuments,
 }
 
 fn manifest_changed() -> CommandError {
@@ -188,13 +95,6 @@ fn link_changed(path: &Path) -> CommandError {
         "{} no longer points to the same file. Reopen the workspace path and retry",
         path.display()
     ))
-}
-
-/// Editor paths and writes that may change the saved manifest graph.
-#[derive(Default, PartialEq, Eq)]
-struct LaunchDocuments {
-    open_paths: Vec<PathBuf>,
-    unsaved_paths: BTreeSet<PathBuf>,
 }
 
 impl LaunchDocuments {
@@ -244,11 +144,14 @@ impl ProjectWorkspace {
             sources: BTreeMap::new(),
             queued: VecDeque::new(),
             waiting: BTreeMap::new(),
-            refresh: None,
+            asking: None,
+            checked: None,
             manifest_phase: true,
         };
         let verification = pending.verification();
-        self.resolve_aliases(pending, AliasStep::Select, cx)
+        // Nobody tells of a change that another computer makes in a shared folder.
+        self.shared.look();
+        self.check_links(pending, AliasStep::Select, cx)
             .inspect_err(|error| self.launch_failed(verification, error))
     }
 
@@ -313,7 +216,7 @@ impl ProjectWorkspace {
             if stale || !pending.sources.is_empty() {
                 return self.refresh_launch(pending, cx);
             }
-            return self.resolve_aliases(pending, AliasStep::Select, cx);
+            return self.check_links(pending, AliasStep::Select, cx);
         }
         if selected.is_empty() {
             return self.admit_launch(pending, aliases, eligible, cx);
@@ -515,11 +418,11 @@ impl ProjectWorkspace {
         }
         while pending.waiting.is_empty() {
             let Some(id) = pending.queued.pop_front() else {
-                return if pending.manifest_phase {
-                    self.resolve_aliases(pending, AliasStep::Select, cx)
-                } else {
-                    self.resolve_aliases(pending, AliasStep::Admit, cx)
+                let step = match pending.manifest_phase {
+                    true => AliasStep::Select,
+                    false => AliasStep::Admit,
                 };
+                return self.check_links(pending, step, cx);
             };
             let source = pending.sources.get_mut(&id).expect("queued revision");
             let tab = cx.shell.document(id);
@@ -567,8 +470,40 @@ impl ProjectWorkspace {
         state.active.manifest_revision != state.active.discovered_revision
     }
 
-    /// Validates all tabs once against the current provider model before spawn.
+    /// Starts the launch when the window knows the configuration that the project has on
+    /// the disk now.
     fn admit_launch(
+        &self,
+        mut pending: PendingLaunch,
+        aliases: &Aliases,
+        eligible: Option<&BTreeSet<PathBuf>>,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<(), CommandError> {
+        if !self.shared.is_looking() {
+            return self.start_checked(pending, aliases, eligible, cx);
+        }
+        pending.checked = Some((aliases.clone(), eligible.cloned()));
+        *self.preparing.borrow_mut() = Some(pending);
+        self.shared.when_looked(cx, |cx| {
+            let Some(workspace) = cx.services.get::<ProjectWorkspace>() else {
+                return;
+            };
+            let Some(mut pending) = workspace.take_pending_if(|it| it.checked.is_some()) else {
+                return;
+            };
+            let verification = pending.verification();
+            let (aliases, eligible) = pending.checked.take().expect("checked above");
+            let started = workspace.start_checked(pending, &aliases, eligible.as_ref(), cx);
+            if let Err(error) = started {
+                workspace.launch_failed(verification, &error);
+                report_blocked(error, cx);
+            }
+        });
+        Ok(())
+    }
+
+    /// Validates all tabs once against the current provider model before spawn.
+    fn start_checked(
         &self,
         pending: PendingLaunch,
         aliases: &Aliases,
@@ -578,7 +513,6 @@ impl ProjectWorkspace {
         if self.manifest_needs_refresh() {
             return Err(manifest_changed());
         }
-        self.reload(cx);
         self.check_origin(&pending)?;
         self.available_on(&pending.action, &pending.launch.scope)
             .map_err(CommandError::failed)?;
@@ -621,57 +555,23 @@ impl ProjectWorkspace {
         self.start_requested(&pending.action, &pending.launch, pending.requested, cx)
     }
 
-    /// Refreshes ownership off the UI thread. A cancelled or superseded result cannot launch.
+    /// Has the project read again, because it decides which files belong to it.
     fn refresh_launch(
         &self,
         mut pending: PendingLaunch,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
-        let (id, revision, nav_revision, directories, allow_missing_configuration) = {
-            let mut state = self.state.borrow_mut();
-            state.next_generation += 1;
-            (
-                state.next_generation,
-                state.active.manifest_revision,
-                state.active.navigation.revision,
-                state.active.navigation.read_directories(),
-                state.active.configured.text.is_none(),
-            )
-        };
-        let cancellation = Cancellation::default();
-        let worker_cancel = cancellation.clone();
-        let original = Arc::clone(&pending.requested.project);
-        let provider = Arc::clone(&pending.requested.provider);
-        let inbox = cx.services.inbox();
-        std::thread::Builder::new()
-            .name("launch-discovery".into())
-            .spawn(move || {
-                let result = (|| {
-                    let model = refresh::Model::read(&original, provider.as_ref(), &worker_cancel)?;
-                    let navigation = if *model.project() != *original {
-                        Some(refresh::navigation(
-                            model.project(),
-                            Some(provider.as_ref()),
-                            &directories,
-                            allow_missing_configuration,
-                        )?)
-                    } else {
-                        None
-                    };
-                    Ok((model, navigation))
-                })();
-                let _ = inbox.post_blocking(Box::new(move |cx| {
-                    if let Some(workspace) = cx.services.get::<ProjectWorkspace>() {
-                        workspace.finish_refresh(id, revision, nav_revision, result, cx);
-                    }
-                }));
-            })
-            .map_err(|error| {
-                CommandError::failed(format!(
-                    "Cannot refresh project manifests: {error}. Retry the action"
-                ))
-            })?;
-        pending.refresh = Some(Refresh { id, cancellation });
+        let state = self.state.borrow();
+        let revision = state.active.manifest_revision;
+        let navigation_revision = state.active.navigation.revision;
+        let question = state.active.read_again(true);
+        drop(state);
+        let asked = cx.services.host().ask(question, move |read, cx| {
+            if let Some(workspace) = cx.services.get::<ProjectWorkspace>() {
+                workspace.finish_refresh(revision, navigation_revision, read, cx);
+            }
+        });
+        pending.asking = Some(Asking::Project(asked));
         cx.shell.set_status("Refreshing the project manifests…");
         *self.preparing.borrow_mut() = Some(pending);
         Ok(())
@@ -679,20 +579,15 @@ impl ProjectWorkspace {
 
     fn finish_refresh(
         &self,
-        id: u64,
         revision: u64,
-        nav_revision: u64,
-        result: Result<(refresh::Model, Option<navigation::Navigation>), String>,
+        navigation_revision: u64,
+        read: Result<ProjectRead, String>,
         cx: &mut CommandContext<'_>,
     ) {
-        let Some(mut pending) = self.take_pending_if(|pending| {
-            pending
-                .refresh
-                .as_ref()
-                .is_some_and(|refresh| refresh.id == id)
-        }) else {
+        let Some(mut pending) = self.preparing.borrow_mut().take() else {
             return;
         };
+        pending.asking = None;
         let verification = pending.verification();
         let finish = || {
             self.check_origin(&pending)?;
@@ -705,29 +600,25 @@ impl ProjectWorkspace {
                         "The manifest was saved again during discovery; request the action again",
                     ));
                 }
-                let (model, navigation) = result.map_err(|reason| {
+                let read = read.and_then(|read| Ok((read.model?, read.tree)));
+                let (model, tree) = read.map_err(|reason| {
                     refresh::report_failure(active, reason.clone(), cx);
                     CommandError::failed(format!(
                         "Cannot refresh project manifests: {reason}. Fix the manifest and retry"
                     ))
                 })?;
-                active.publish_model(model, cx);
-                if let Some(navigation) = navigation
-                    && active.navigation.revision == nav_revision
-                {
-                    active.show_tree(navigation);
+                if let Some(model) = model {
+                    active.publish_model(model, cx);
+                }
+                if active.navigation.revision == navigation_revision {
+                    active.show_tree(navigation::Navigation::of(&previous.root, tree));
                 }
                 active.reconcile_selection(cx);
-                pending.requested.project = active
-                    .current
-                    .as_ref()
-                    .expect("checked project")
-                    .project
-                    .clone();
+                let current = active.current.as_ref().expect("checked project");
+                pending.requested.project = Arc::clone(&current.project);
             }
             self.project_refreshed(&previous, &pending.requested.project, cx);
-            pending.refresh = None;
-            self.resolve_aliases(pending, AliasStep::Select, cx)
+            self.check_links(pending, AliasStep::Select, cx)
         };
         if let Err(error) = finish() {
             self.launch_failed(verification, &error);
@@ -735,106 +626,78 @@ impl ProjectWorkspace {
         }
     }
 
-    /// Checks workspace aliases on a worker before they can confer ownership.
-    fn resolve_aliases(
+    /// Checks the links of the workspace before they can tell which files belong to it.
+    fn check_links(
         &self,
         mut pending: PendingLaunch,
         step: AliasStep,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
         self.check_origin(&pending)?;
-        let (id, revision, paths, changed_links) = {
-            let mut state = self.state.borrow_mut();
-            state.next_generation += 1;
-            let active = &state.active;
-            (
-                state.next_generation,
-                active.manifest_revision,
-                active.paths.clone(),
-                active.changed_manifest_links.clone(),
-            )
-        };
-        let aliases = self.alias_candidates(&pending, cx.shell, &BTreeMap::new(), None);
-        if aliases.is_empty()
+        let candidates = self.alias_candidates(&pending, cx.shell, &PathBindings::new(), None);
+        let state = self.state.borrow();
+        let revision = state.active.manifest_revision;
+        let paths = state.active.paths.clone();
+        let changed = state.active.changed_manifest_links.clone();
+        drop(state);
+        if candidates.is_empty()
             && paths.manifests.is_empty()
             && paths.targets.is_empty()
-            && changed_links.is_empty()
+            && changed.is_empty()
         {
-            return self.after_aliases(pending, step, &aliases, None, cx);
+            return self.after_aliases(pending, step, &candidates, None, cx);
         }
-        if Arc::strong_count(&self.alias_scan) > 1 {
-            return Err(CommandError::failed(
-                "The previous workspace path check is stopping. Retry shortly",
-            ));
-        }
-        let scan = Arc::clone(&self.alias_scan);
         let documents = LaunchDocuments::capture(cx.shell);
-        let provider = Arc::clone(&pending.requested.provider);
-        let root = pending.requested.project.root.clone();
-        let cancellation = Cancellation::default();
-        let worker_cancel = cancellation.clone();
-        let inbox = cx.services.inbox();
-        std::thread::Builder::new()
-            .name("launch-aliases".into())
-            .spawn(move || {
-                let checked = CheckedAliases::check(
-                    aliases,
-                    &paths,
-                    &changed_links,
-                    provider.as_ref(),
-                    &root,
-                    documents,
-                    &worker_cancel,
-                );
-                drop(scan);
-                if !worker_cancel.is_cancelled() {
-                    let _ = inbox.post_blocking(Box::new(move |cx| {
-                        if let Some(workspace) = cx.services.get::<ProjectWorkspace>() {
-                            workspace.finish_aliases(id, revision, step, checked, cx);
-                        }
-                    }));
-                }
-            })
-            .map_err(|error| {
-                CommandError::failed(format!(
-                    "Cannot check workspace paths: {error}. Retry the action"
-                ))
-            })?;
-        pending.refresh = Some(Refresh { id, cancellation });
+        let aliases = candidates.iter();
+        let check = CheckLinks {
+            provider: pending.requested.provider.id().into(),
+            root: pending.requested.project.root.clone(),
+            aliases: aliases
+                .map(|((_, alias), backing)| (alias.clone(), backing.clone()))
+                .collect(),
+            paths,
+            changed,
+            documents: documents.clone(),
+        };
+        let asked = AskedLinks {
+            step,
+            revision,
+            candidates,
+            documents,
+        };
+        let checking = cx.services.host().ask(check, move |checked, cx| {
+            if let Some(workspace) = cx.services.get::<ProjectWorkspace>() {
+                workspace.links_checked(asked, checked, cx);
+            }
+        });
+        pending.asking = Some(Asking::Links(checking));
         cx.shell
             .set_status("Checking workspace paths before launching…");
         *self.preparing.borrow_mut() = Some(pending);
         Ok(())
     }
 
-    /// Applies worker observations only to the request and manifest revision that sent them.
-    fn finish_aliases(
+    /// Goes on with checked links, unless the open files have changed since then.
+    fn links_checked(
         &self,
-        id: u64,
-        revision: u64,
-        step: AliasStep,
-        checked: Result<CheckedAliases, String>,
+        asked: AskedLinks,
+        checked: Result<CheckedLinks, String>,
         cx: &mut CommandContext<'_>,
     ) {
-        let Some(mut pending) = self.take_pending_if(|pending| {
-            pending
-                .refresh
-                .as_ref()
-                .is_some_and(|refresh| refresh.id == id)
-        }) else {
+        let Some(mut pending) = self.preparing.borrow_mut().take() else {
             return;
         };
-        pending.refresh = None;
+        pending.asking = None;
         let verification = pending.verification();
         let result = (|| {
             self.check_origin(&pending)?;
             let checked = checked.map_err(CommandError::failed)?;
-            let current = LaunchDocuments::capture(cx.shell);
-            if revision != self.state.borrow().active.manifest_revision
-                || checked.documents.unsaved_paths != current.unsaved_paths
-                || checked.eligible.is_some() && checked.documents.open_paths != current.open_paths
-                || checked.candidates
-                    != self.alias_candidates(&pending, cx.shell, &BTreeMap::new(), None)
+            let documents = LaunchDocuments::capture(cx.shell);
+            if asked.revision != self.state.borrow().active.manifest_revision
+                || asked.documents.unsaved_paths != documents.unsaved_paths
+                || checked.eligible.is_some() && asked.documents.open_paths != documents.open_paths
+                || asked.candidates
+                    != self.alias_candidates(&pending, cx.shell, &PathBindings::new(), None)
             {
                 return Err(CommandError::failed(
                     "The open workspace files changed; request the action again",
@@ -862,17 +725,16 @@ impl ProjectWorkspace {
             if let Some(path) = blocked {
                 return Err(link_changed(path));
             }
-            if let Some((document, path, backing)) = checked.moved_open_alias {
-                self.retire_link(Some(document), &backing, &path, cx.shell);
-                return Err(link_changed(&path));
+            if let Some((path, backing)) = &checked.moved_alias {
+                let document = (asked.candidates.iter())
+                    .find(|((_, alias), file)| alias == path && *file == backing)
+                    .map(|((document, _), _)| *document);
+                self.retire_link(document, backing, path, cx.shell);
+                return Err(link_changed(path));
             }
-            let aliases = self.alias_candidates(
-                &pending,
-                cx.shell,
-                &checked.resolved,
-                checked.eligible.as_ref(),
-            );
-            self.after_aliases(pending, step, &aliases, checked.eligible.as_ref(), cx)
+            let eligible = checked.eligible.as_ref();
+            let aliases = self.alias_candidates(&pending, cx.shell, &checked.resolved, eligible);
+            self.after_aliases(pending, asked.step, &aliases, eligible, cx)
         })();
         if let Err(error) = result {
             self.launch_failed(verification, &error);
@@ -884,7 +746,7 @@ impl ProjectWorkspace {
         &self,
         pending: &PendingLaunch,
         shell: &Shell,
-        replacements: &discovery::PathBindings,
+        replacements: &PathBindings,
         eligible: Option<&BTreeSet<PathBuf>>,
     ) -> Aliases {
         let project = &pending.requested.project;
@@ -912,7 +774,7 @@ impl ProjectWorkspace {
                         .targets
                         .iter()
                         .chain(&state.active.paths.manifests)
-                        .any(|(backing, paths)| backing != path && paths.contains(*alias))
+                        .any(|(backing, paths)| **backing != *path && paths.contains(*alias))
             });
             let resolved = replacements.get(path).into_iter().flatten();
             for alias in manifests
@@ -1229,11 +1091,10 @@ impl ProjectWorkspace {
         change: CargoSourceChange,
         cx: &mut CommandContext<'_>,
     ) {
-        let (saved, pending) = {
+        let saved = {
             let mut state = self.state.borrow_mut();
             let State { active, others, .. } = &mut *state;
             let mut saved = Vec::new();
-            let mut pending = Vec::new();
             for session in std::iter::once(active).chain(others.values_mut()) {
                 let mut uncertain = Vec::new();
                 let owned = paths.clone().into_iter().any(|path| {
@@ -1285,47 +1146,20 @@ impl ProjectWorkspace {
                     }
                 }
                 if queued || (revision != 0 && session.refresh.cargo_inputs_error.is_some()) {
-                    pending.push(session.id);
+                    session.refresh.want_cargo_inputs();
                 }
             }
-            (saved, pending)
+            saved
         };
         for (project, revision) in saved {
             self.cargo_save_resolved(project, Some(revision), cx);
         }
-        for id in pending {
-            self.request_cargo_sources(id, cx);
-        }
     }
 }
 
-/// Whether the path can affect this project's discovered model.
-fn is_manifest(project: &Project, provider: &dyn ProjectProvider, path: &Path) -> bool {
-    provider.affects_discovery(path) && ownership(project, path).is_some()
-}
-
-/// The root and previously discovered member manifests remain eligible while the model is stale.
-fn known_manifest(project: &Project, path: &Path) -> bool {
-    path.parent() == Some(project.root.as_path())
-        || project
-            .units
-            .iter()
-            .any(|unit| unit.manifest.parent() == path.parent())
-}
-
-fn report_blocked(error: CommandError, cx: &mut CommandContext<'_>) {
-    let message = error.to_string();
-    cx.shell.trace_mut().record("launch.blocked", &message);
-    cx.shell.report_failure(message);
-}
-
-impl DocumentObserver for ProjectWorkspace {
-    fn update_documents(&self, cx: &mut CommandContext<'_>) {
-        self.update_coverage(cx);
-        self.follow(cx);
-        self.mark_problems(cx.shell);
-        self.follow_problems(cx.shell);
-
+impl ProjectWorkspace {
+    /// Finds out to which Cargo packages the open documents belong.
+    fn follow_cargo_documents(&self, cx: &mut CommandContext<'_>) {
         {
             let state = self.state.borrow();
             if !std::iter::once(&state.active)
@@ -1363,12 +1197,57 @@ impl DocumentObserver for ProjectWorkspace {
         );
     }
 
+    /// Has the configurations read at once whose file was just saved.
+    fn configuration_saved(&self, path: &Path, aliases: &[PathBuf]) {
+        let state = self.state.borrow();
+        let mut projects = std::iter::once(&state.active)
+            .chain(state.others.values())
+            .filter_map(Session::project);
+        if projects.any(|project| {
+            let shared = project.root.join(config::CONFIG_PATH);
+            shared == path || aliases.contains(&shared)
+        }) {
+            self.shared.look();
+        }
+    }
+}
+
+/// Whether the path can affect this project's discovered model.
+fn is_manifest(project: &Project, provider: &dyn ProjectProvider, path: &Path) -> bool {
+    provider.affects_discovery(path) && ownership(project, path).is_some()
+}
+
+/// The root and previously discovered member manifests remain eligible while the model is stale.
+fn known_manifest(project: &Project, path: &Path) -> bool {
+    path.parent() == Some(project.root.as_path())
+        || project
+            .units
+            .iter()
+            .any(|unit| unit.manifest.parent() == path.parent())
+}
+
+pub(super) fn report_blocked(error: CommandError, cx: &mut CommandContext<'_>) {
+    let message = error.to_string();
+    cx.shell.trace_mut().record("launch.blocked", &message);
+    cx.shell.report_failure(message);
+}
+
+impl DocumentObserver for ProjectWorkspace {
+    fn update_documents(&self, cx: &mut CommandContext<'_>) {
+        self.update_coverage(cx);
+        self.follow(cx);
+        self.mark_problems(cx.shell);
+        self.follow_problems(cx.shell);
+        self.follow_cargo_documents(cx);
+        self.read_changed(cx);
+    }
+
     fn document_reloaded(&self, path: &Path, cx: &mut CommandContext<'_>) {
         self.update_cargo_sources([path], CargoSourceChange::Changed, cx);
     }
 
-    fn files_moved(&self, source: &Path, destination: &Path, cx: &mut CommandContext<'_>) {
-        self.follow_moved(source, destination, cx);
+    fn files_moved(&self, source: &Path, destination: &Path, _cx: &mut CommandContext<'_>) {
+        self.follow_moved(source, destination);
     }
 
     fn workspace_files_edited(&self, paths: &[PathBuf], cx: &mut CommandContext<'_>) {
@@ -1388,6 +1267,7 @@ impl DocumentObserver for ProjectWorkspace {
     ) {
         if succeeded {
             self.keep_places(path, cx.shell);
+            self.configuration_saved(path, aliases);
             self.update_cargo_sources(
                 std::iter::once(path).chain(aliases.iter().map(PathBuf::as_path)),
                 CargoSourceChange::Saved,

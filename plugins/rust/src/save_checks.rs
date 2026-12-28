@@ -261,8 +261,10 @@ impl SaveChecks {
             let mut error = None;
             let mut output = CargoOutput::default();
             let mut dependencies = DependencyFiles::default();
+            let here = here();
+            let place = here.clone();
             task::spawn_with_stdout_limit(
-                &here(),
+                &place,
                 &spec,
                 task::MAX_STDOUT_RECORD_BYTES,
                 move |event| {
@@ -286,7 +288,8 @@ impl SaveChecks {
                                             .text
                                             .starts_with("{\"reason\":\"compiler-artifact\"");
                                     if (!omitted || !source_errors)
-                                        && let Some(diagnostic) = check_diagnostic(&project, &line)
+                                        && let Some(diagnostic) =
+                                            check_diagnostic(here.files(), &project, &line)
                                     {
                                         let first_source_error = !source_errors
                                             && diagnostic.severity == Severity::Error
@@ -333,7 +336,8 @@ impl SaveChecks {
                         TaskEvent::Finished { outcome, .. } => {
                             let verdict = output.verdict(&outcome, source_errors);
                             let inputs = if verdict == VerificationOutcome::Passed {
-                                std::mem::take(&mut dependencies).read(&project.root)
+                                std::mem::take(&mut dependencies)
+                                    .read(self::here().files(), &project.root)
                             } else {
                                 CompilerInputs::default()
                             };

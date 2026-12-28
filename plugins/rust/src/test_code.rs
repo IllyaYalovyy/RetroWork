@@ -12,12 +12,13 @@ use ra_ap_syntax::{
     ast::{self, HasAttrs, HasModuleItem, HasName},
 };
 use retrowork_editor::MENU_GO;
+use retrowork_host::files::Files;
 use retrowork_language_server::COMMAND_DEFINITION;
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, CommandDefinition, CommandError, CommandId,
     DocumentId, MenuId, Shell, TextPoint, document_session::DocumentSession,
 };
-use retrowork_projects::ReadSource;
+use retrowork_projects::{Location, ReadSource};
 use serde_json::json;
 
 use crate::modules::reader::{is_test_code, module_file, point};
@@ -184,10 +185,11 @@ pub fn is_test(function: &ast::Fn) -> bool {
 /// `shapes::tests::area`. A macro can make several tests of one function, which
 /// have its name before their own.
 pub(crate) fn test_place(
+    files: &Files,
     main: &Path,
     name: &str,
     read: ReadSource<'_>,
-) -> Option<(PathBuf, TextPoint)> {
+) -> Option<Location> {
     let parse = |text: &str| SourceFile::parse(text, Edition::CURRENT).tree();
     let mut file = main.to_owned();
     let mut text = read(&file)?;
@@ -198,13 +200,17 @@ pub(crate) fn test_place(
             .filter(|_| names.peek().is_some())
             .find(|module| module.name().is_some_and(|found| found.text() == name));
         let Some(module) = module else {
-            let place = function_named(name, &items)?;
-            return Some((file, point(&text, place)));
+            let place = point(&text, function_named(name, &items)?);
+            return Some(Location {
+                file,
+                line: place.line,
+                column: place.column,
+            });
         };
         if let Some(inside) = module.item_list() {
             items = inside.syntax().clone();
         } else {
-            file = module_file(&file, &text, &module)?;
+            file = module_file(files, &file, &text, &module)?;
             text = read(&file)?;
             items = parse(&text).syntax().clone();
         }
@@ -326,8 +332,9 @@ mod tests {
         }
         let find = |name: &str| {
             let read = |file: &Path| fs::read_to_string(file).ok();
-            let (file, place) = test_place(&root.join("lib.rs"), name, &read)?;
-            let file = file.strip_prefix(&root).unwrap().to_str()?.to_owned();
+            let files = retrowork_platform::here().files().clone();
+            let place = test_place(&files, &root.join("lib.rs"), name, &read)?;
+            let file = place.file.strip_prefix(&root).unwrap().to_str()?.to_owned();
             Some((file, place.line, place.column))
         };
         for (name, file, line, column) in [

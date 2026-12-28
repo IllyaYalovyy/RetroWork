@@ -359,7 +359,7 @@ fn require_rust_sources(analyzer: &task::ProcessSpec) -> Outcome {
 }
 
 fn tool_versions(root: &Path) -> Outcome<Value> {
-    let toolchain = Toolchain::probe(root, &Cancellation::default());
+    let toolchain = Toolchain::probe(&here(), root, &Cancellation::default());
     let analyzer = toolchain.analyzer(root)?;
     require_rust_sources(&analyzer)?;
     let version = |spec: task::ProcessSpec| {

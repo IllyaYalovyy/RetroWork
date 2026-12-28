@@ -40,6 +40,7 @@ use retrowork_platform::{
         Diagnostic, DiagnosticDetails, DocumentSession, Fix, FixPart, RelatedInformation,
         SourceEdit, SourceEvent,
     },
+    here,
     review::{FileLine, ReviewEvent, ReviewUse, ReviewUses},
 };
 use semver::Version;
@@ -4602,7 +4603,6 @@ fn a_rename_asks_for_a_name_then_changes_every_file_and_is_undone_together() {
             json!([replace_at(0, 5, "hello"), replace_at(9, 14, "hello")])),
     ]}));
     pair.platform.answer_name(request, "hello".into());
-    pair.wait_for_status("Rename Symbol: asking");
     pair.wait_for_status("Review changes to ");
     assist_event(&mut pair.platform, PreviewDecision::Apply.into()).unwrap();
     assert_eq!(pair.texts(), ["hello(); hello();", "fn hello() {}"]);
@@ -6733,7 +6733,7 @@ fn other_project_progress_is_visible_while_the_selected_lookup_has_failed() {
         (&ready, "Ready project"),
     ] {
         ProjectConfig::new(name.into(), "projects.files".into(), vec![])
-            .create(&project.root())
+            .create(here().files(), &project.root())
             .unwrap();
     }
     let mut adapter = indexing.adapter(

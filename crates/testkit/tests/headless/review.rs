@@ -1,5 +1,6 @@
 //! The review of changed files: editing, staging and undoing in it.
 
+use retrowork_host::{files::Files, work::Works};
 use std::sync::Arc;
 
 use super::*;
@@ -9,10 +10,11 @@ use retrowork_platform::{
     review::{FileLine, ReviewEvent, ReviewUse, ReviewUses},
 };
 use retrowork_projects::{
-    ActionDefinition, ActionId, CoverageCounts, CoverageFile, CoverageRead, CoverageReport,
-    Interpretation, Language, Project, ProjectProvider, ProjectRegistry, ProjectWorkspace, Request,
+    ActionDefinition, ActionId, BuildConfiguration, CoverageCounts, CoverageFile, CoverageRead,
+    CoverageReport, Interpretation, Language, Project, ProjectProvider, ProjectRegistry, Request,
     Scope, TestEvent, TestOutcome, Unit,
     model::{PackageDependency, WorkspaceDetails},
+    share_language, share_provider,
 };
 use retrowork_testkit::scenarios::git_fixture;
 
@@ -167,15 +169,18 @@ impl Module for Tests {
             .depends_on(Dependency::literal(retrowork_projects::MODULE_ID, "^0.1"))
     }
 
-    fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
-        let projects: Rc<ProjectWorkspace> = cx.require_service()?;
+    fn works(&self, works: &mut Works) {
+        share_provider(works, Arc::new(Tests));
         let language = Language {
             tested_code: str::to_owned,
-            test_files: |_| Default::default(),
+            test_files: |_, _| Default::default(),
             rule: |_, _| None,
-            test_place: |_, _, _| None,
+            test_place: |_, _, _, _| None,
         };
-        projects.register_language(cx, "txt", language)?;
+        share_language(works, "txt", language);
+    }
+
+    fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
         cx.require_service::<ProjectRegistry>()?
             .register(cx, Arc::new(Tests))
     }
@@ -203,7 +208,7 @@ impl ProjectProvider for Tests {
         ]
     }
 
-    fn detect(&self, _: &Path) -> bool {
+    fn detect(&self, _: &Files, _: &Path) -> bool {
         true
     }
 
@@ -211,7 +216,12 @@ impl ProjectProvider for Tests {
         ProcessSpec::new("true", directory)
     }
 
-    fn parse_discovery(&self, directory: &Path, _: &Captured) -> Result<Project, String> {
+    fn parse_discovery(
+        &self,
+        _: &Files,
+        directory: &Path,
+        _: &Captured,
+    ) -> Result<Project, String> {
         let names = ["app", "core", "docs"];
         let core = PackageDependency {
             name: "core".into(),
@@ -263,12 +273,13 @@ impl ProjectProvider for Tests {
 
     fn prepare_coverage(
         &self,
+        _: &Files,
         project: &Project,
-        _: &Request<'_>,
+        _: Option<&BuildConfiguration>,
         _: &mut ProcessSpec,
     ) -> Result<CoverageRead, String> {
         let root = project.root.clone();
-        Ok(Box::new(move || {
+        Ok(Box::new(move |_| {
             let counts = CoverageCounts {
                 count: 0,
                 covered: 0,
@@ -295,7 +306,7 @@ impl ProjectProvider for Tests {
         }))
     }
 
-    fn interpret(&self, _: &Project, line: &OutputLine) -> Vec<Interpretation> {
+    fn interpret(&self, _: &Files, _: &Project, line: &OutputLine) -> Vec<Interpretation> {
         let outcome = match line.text.as_str() {
             "passed" => TestOutcome::Passed,
             "failed" => TestOutcome::Failed,

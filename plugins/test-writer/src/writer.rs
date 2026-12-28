@@ -3,18 +3,17 @@
 
 use std::{
     cell::RefCell,
-    fs, mem,
+    mem,
     path::{Path, PathBuf},
     rc::Rc,
-    thread::{self, JoinHandle},
 };
 
 use retrowork_assistant::{Answer, Assistant, Heard, Listener};
 use retrowork_editor::open_source_file;
-use retrowork_host::work::Cancellation;
 use retrowork_platform::{
-    DocumentId, DocumentObserver, Inbox, ModuleResource, Shell, ShutdownWorker, ViewId,
+    DocumentId, DocumentObserver, Inbox, ModuleResource, Shell, ViewId,
     document_session::DocumentSession,
+    host::{Host, Running},
 };
 use retrowork_projects::ProjectWorkspace;
 use ropey::Rope;
@@ -22,8 +21,9 @@ use ropey::Rope;
 use crate::{
     VIEW_TESTS,
     ask::{self, Proposed, Subject, Tests},
-    test_code::{self, Place},
-    trying::{Found, Job, Tried},
+    home::{FindHome, Home},
+    test_code,
+    trying::{Found, Tried, TryTests},
 };
 
 /// A test that was written.
@@ -42,33 +42,23 @@ pub(crate) enum Step {
         doing: String,
         _listener: Listener,
     },
-    /// The tests in the answer run.
+    /// The tests in the answer run, until this is dropped.
     Running {
         tests: Tests,
-        _stop: Stop,
+        _running: Running,
     },
     /// Why there are no tests, or why none could run.
     Failed(String),
     Done,
 }
 
-/// Stops the tests when it is dropped.
-pub(crate) struct Stop(Cancellation);
-
-impl Drop for Stop {
-    fn drop(&mut self) {
-        self.0.cancel();
-    }
-}
-
 /// The work on the tests for one function.
 pub(crate) struct Work {
     number: u64,
     pub(crate) subject: Subject,
-    /// The project folder, the file that the tests go into, and their place there.
+    /// The project folder, and the file that the tests go into.
     root: PathBuf,
-    home: PathBuf,
-    place: Place,
+    home: Home,
     /// Who writes the tests, and what the answer cost in US dollars.
     pub(crate) by: String,
     pub(crate) price: Option<f64>,
@@ -84,6 +74,8 @@ pub(crate) struct Work {
 #[derive(Default)]
 pub(crate) struct State {
     pub(crate) work: Option<Work>,
+    /// Finds the place for the tests of the next one.
+    finding: Option<Running>,
     /// How often a model was asked.
     count: u64,
 }
@@ -93,9 +85,9 @@ pub(crate) struct Writer {
     pub(crate) assistant: Rc<Assistant>,
     workspace: Rc<ProjectWorkspace>,
     inbox: Inbox,
+    /// The computer with the files of the project.
+    host: Host,
     pub(crate) state: RefCell<State>,
-    /// Runs the tests of the last answer.
-    thread: RefCell<Option<JoinHandle<()>>>,
 }
 
 impl Writer {
@@ -103,13 +95,14 @@ impl Writer {
         assistant: Rc<Assistant>,
         workspace: Rc<ProjectWorkspace>,
         inbox: Inbox,
+        host: Host,
     ) -> Self {
         Self {
             assistant,
             workspace,
             inbox,
+            host,
             state: RefCell::default(),
-            thread: RefCell::default(),
         }
     }
 
@@ -127,37 +120,50 @@ impl Writer {
         self.edited(shell).map(drop)
     }
 
-    /// Has tests written for the function at the caret, and shows the view.
-    pub(crate) fn write(&self, shell: &mut Shell) -> Result<(), String> {
+    /// Has tests written for the function at the caret. The view comes up once the
+    /// place for them is known.
+    pub(crate) fn write(&self, shell: &Shell) -> Result<(), String> {
         const NO_FUNCTION: &str = "Put the caret in a function that is not a test";
         let (session, root) = self.edited(shell)?;
         let caret = session.selection().ok_or(NO_FUNCTION)?.end;
         let text = session.text().to_string();
         let function = test_code::function_at(&text, caret).ok_or(NO_FUNCTION)?;
         let file = session.path();
-        let home = test_code::tests_file(&file, &text);
-        let place = match home {
-            Some(_) => Place::File,
-            None => Place::Braces,
-        };
-        let home = home.unwrap_or_else(|| file.clone());
-        if !home.starts_with(&root) {
-            return Err("The tests of this file are outside of the project".into());
-        }
         let subject = Subject {
             name: function.name,
             path: below(&root, &file).display().to_string(),
             first_line: text[..function.range.start].matches('\n').count() + 1,
             code: text[function.range].to_owned(),
-            imports: test_code::imports(&text_of(&home, shell)?, place),
-            unsaved: session.status().dirty.then_some(text),
+            imports: Vec::new(),
+            unsaved: session.status().dirty.then(|| text.clone()),
         };
+        let find = FindHome {
+            unsaved: unsaved(&root, shell).collect(),
+            root: root.clone(),
+            file,
+            text,
+        };
+        let finding = self.host.ask(find, move |home, cx| {
+            let Some(writer) = cx.services.get::<Self>() else {
+                return;
+            };
+            match home {
+                Ok(home) => writer.begin(subject, root, home, cx.shell),
+                Err(problem) => cx.shell.report_failure(problem),
+            }
+        });
+        self.state.borrow_mut().finding = Some(finding);
+        Ok(())
+    }
+
+    /// Shows the view, and has the tests for `subject` written.
+    fn begin(&self, mut subject: Subject, root: PathBuf, home: Home, shell: &mut Shell) {
+        subject.imports.clone_from(&home.imports);
         self.state.borrow_mut().work = Some(Work {
             number: 0,
             subject,
             root,
             home,
-            place,
             by: String::new(),
             price: None,
             step: Step::Unasked,
@@ -168,12 +174,11 @@ impl Writer {
         });
         shell.show_view(ViewId::literal(VIEW_TESTS));
         self.ask();
-        Ok(())
     }
 
     /// Asks a model for the tests, once the user has chosen one.
     pub(crate) fn ask(&self) {
-        let State { work, count } = &mut *self.state.borrow_mut();
+        let State { work, count, .. } = &mut *self.state.borrow_mut();
         let (Some(work), Some(by)) = (work, self.assistant.signature(ask::MODEL)) else {
             return;
         };
@@ -225,59 +230,44 @@ impl Writer {
         }
     }
 
-    /// Runs the tests in `answer` on a thread, with the texts that the editors
-    /// have.
+    /// Runs the tests in `answer`, with the texts that the editors have.
     fn try_out(&self, work: &mut Work, answer: Answer, shell: &Shell) -> Result<Step, String> {
         work.price = answer.price;
         let tests = ask::tests(answer)?;
-        let unsaved = (shell.documents().iter())
-            .filter_map(|open| open.provider.session())
-            .filter(|session| session.status().dirty && session.path() != work.home)
-            .filter(|session| session.path().starts_with(&work.root))
-            .map(|session| {
-                let path = below(&work.root, &session.path()).to_owned();
-                (path, session.text().to_string())
-            });
+        let home = &work.home.file;
+        let unsaved = unsaved(&work.root, shell)
+            .filter(|(file, _)| file != home)
+            .map(|(file, text)| (below(&work.root, &file).to_owned(), text));
+        let open = opened(home, shell).map(|(_, session)| session.text().to_string());
         let codes: Vec<_> = (tests.tests.iter()).map(|test| test.code.clone()).collect();
         let names: Vec<_> = (codes.iter())
             .flat_map(|code| test_code::test_names(&test_code::for_trial(code)))
             .collect();
-        let job = Job {
-            plan: self.workspace.test_plan(&work.home, &names)?,
-            space: self.workspace.trial_space(),
+        let attempt = TryTests {
+            plan: self.workspace.test_plan(home, &names)?,
             root: work.root.clone(),
-            path: below(&work.root, &work.home).to_owned(),
-            text: text_of(&work.home, shell)?,
-            place: work.place,
+            path: below(&work.root, home).to_owned(),
+            text: open,
+            section: work.home.section,
             unsaved: unsaved.collect(),
             imports: tests.imports.clone(),
             tests: codes,
         };
-        let (stop, number, inbox) = (Cancellation::default(), work.number, self.inbox.clone());
-        let stopped = stop.clone();
-        let thread = thread::Builder::new()
-            .name("test-writer".into())
-            .spawn(move || {
-                let tried = job.run(&stopped);
-                // Without a window there is nobody to tell.
-                let _ = inbox.post_blocking(Box::new(move |cx| {
-                    if let Some(writer) = cx.services.get::<Self>() {
-                        writer.tried(number, tried);
-                    }
-                }));
-            })
-            .map_err(|error| format!("Cannot start a thread: {error}"))?;
-        self.thread.replace(Some(thread));
+        let running = self.host.ask(attempt, |tried, cx| {
+            if let Some(writer) = cx.services.get::<Self>() {
+                writer.tried(tried);
+            }
+        });
         Ok(Step::Running {
             tests,
-            _stop: Stop(stop),
+            _running: running,
         })
     }
 
     /// Takes what running the tests showed. Those that could not run come last.
-    fn tried(&self, number: u64, tried: Result<Tried, String>) {
+    fn tried(&self, tried: Result<Tried, String>) {
         let mut state = self.state.borrow_mut();
-        let Some(work) = state.work.as_mut().filter(|work| work.number == number) else {
+        let Some(work) = state.work.as_mut() else {
             return;
         };
         let Step::Running { tests, .. } = &mut work.step else {
@@ -312,9 +302,9 @@ impl Writer {
     pub(crate) fn insert(&self, rows: &[usize], shell: &mut Shell) -> Result<(), String> {
         let mut state = self.state.borrow_mut();
         let work = state.work.as_mut().ok_or("There are no tests")?;
-        let Some((document, session)) = opened(&work.home, shell) else {
+        let Some((document, session)) = opened(&work.home.file, shell) else {
             work.waiting = rows.to_vec();
-            open_source_file(shell, &work.home);
+            open_source_file(shell, &work.home.file);
             return Ok(());
         };
         let code = |row: &usize| Some(work.tests.get(*row)?.proposed.code.as_str());
@@ -324,7 +314,8 @@ impl Writer {
         }
         let all: Vec<_> = (0..work.tests.len()).filter_map(|row| code(&row)).collect();
         let imports = test_code::needed(&work.imports, &all, &chosen);
-        let added = test_code::add(&session.text().to_string(), work.place, &imports, &chosen)?;
+        let text = session.text().to_string();
+        let added = test_code::add(&text, work.home.section, &imports, &chosen)?;
         let start = added.ranges[0].start;
         let text = Rope::from_str(&added.text);
         session.replace_selecting(session.revision(), text, start..start)?;
@@ -350,25 +341,18 @@ fn opened(file: &Path, shell: &Shell) -> Option<(DocumentId, DocumentSession)> {
         .find(|(_, session)| session.path() == file)
 }
 
-/// The text of `file` in its editor, or else on disk.
-fn text_of(file: &Path, shell: &Shell) -> Result<String, String> {
-    match opened(file, shell) {
-        Some((_, session)) => Ok(session.text().to_string()),
-        None => fs::read_to_string(file)
-            .map_err(|error| format!("Cannot read {}: {error}", file.display())),
-    }
+/// The files below `root` whose text is not on disk yet, with that text.
+fn unsaved<'a>(root: &'a Path, shell: &'a Shell) -> impl Iterator<Item = (PathBuf, String)> + 'a {
+    (shell.documents().iter())
+        .filter_map(|open| open.provider.session())
+        .filter(move |session| session.status().dirty && session.path().starts_with(root))
+        .map(|session| (session.path(), session.text().to_string()))
 }
 
 impl ModuleResource for Writer {
     /// Stops the tests that run.
     fn shutdown(&self) {
-        self.state.borrow_mut().work = None;
-    }
-
-    /// The program ends once their folder is deleted.
-    fn begin_shutdown(&self) -> Option<ShutdownWorker> {
-        self.shutdown();
-        self.thread.take().map(ShutdownWorker::from)
+        self.state.take();
     }
 }
 
@@ -382,7 +366,7 @@ impl DocumentObserver for Writer {
             self.ask();
         }
         let rows = match &mut self.state.borrow_mut().work {
-            Some(work) if !work.waiting.is_empty() && opened(&work.home, shell).is_some() => {
+            Some(work) if !work.waiting.is_empty() && opened(&work.home.file, shell).is_some() => {
                 mem::take(&mut work.waiting)
             }
             _ => return,

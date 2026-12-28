@@ -15,17 +15,22 @@ use std::{
     time::Duration,
 };
 
-use retrowork_host::{task::capture_bytes, work::Cancellation};
+use retrowork_host::{
+    place::Place,
+    task::capture_bytes,
+    work::{Cancellation, Link, Lost, Never, Work},
+};
 use retrowork_platform::{
     changes::{LineChange, Whitespace, undo_changes},
-    here,
-    review::{TriedChange, TriedChanges, Without},
+    review::{TriedChange, Without},
     trial::Trial,
 };
+use serde::{Deserialize, Serialize};
 
 use super::mutation::git;
 use crate::{
-    Diagnostic, Language, TestOutcome, Unit,
+    Diagnostic, TestOutcome, Unit,
+    languages::{Language, language},
     trial::{Limits, TestPlan, TestSetup, TrialRun},
 };
 
@@ -43,46 +48,55 @@ const MAX_LIST: usize = 64 << 20;
 const LIST_LIMIT: Duration = Duration::from_secs(60);
 
 /// A changed file.
-pub(super) struct Changed {
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct Changed {
     pub(super) file: PathBuf,
     pub(super) base: Arc<str>,
     pub(super) text: Arc<str>,
     pub(super) whitespace: Whitespace,
-    pub(super) language: Language,
 }
 
-/// Runs the tests without each of the changes.
-pub(super) struct Job {
+/// Runs the tests without each change that a test could notice.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct TryChanges {
     /// The folder that the trial covers.
     pub(super) root: PathBuf,
-    /// Where the trial keeps what the tools write.
-    pub(super) space: PathBuf,
     pub(super) setup: TestSetup,
     pub(super) files: Vec<Changed>,
     /// All texts that are not on disk yet, by file.
     pub(super) unsaved: Vec<(PathBuf, String)>,
 }
 
-/// What a job tells while it runs.
-pub(super) enum News {
+/// What is told while the changes are tried.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) enum News {
     /// All tests pass with the changes in place. So many changes of these files
     /// are tried now.
-    Begins(BTreeMap<PathBuf, Arc<TriedChanges>>, usize),
+    Begins(BTreeSet<PathBuf>, usize),
     /// What the tests say without a change of this file.
     Tried(PathBuf, TriedChange),
 }
 
-impl Job {
-    /// Tries every change that a test could notice. Returns how many files were
-    /// left out because no package of the project has them, so that no test is
-    /// built with them. The error says why the job ended early.
-    pub(super) fn run(self, stop: &Cancellation, tell: impl Fn(News)) -> Result<usize, String> {
+impl Work for TryChanges {
+    const NAME: &'static str = "try changes";
+    type Request = Never;
+    type Event = News;
+    /// How many files were left out because no package of the project has them,
+    /// so that no test is built with them. The error says why it ended early.
+    type Answer = Result<usize, String>;
+
+    fn run(self, place: &Place, link: &Link<Never, News>) -> Self::Answer {
+        let stop = link.over();
         let project = Arc::clone(&self.setup.project);
         let (mut files, mut for_tests, mut left_out) = (Vec::new(), BTreeMap::new(), 0);
         for file in self.files {
+            let Some(language) = language(place, &file.file) else {
+                continue;
+            };
+            let mut read = |main: &Path| (language.test_files)(place.files(), main);
             match project.unit_of(&file.file) {
-                Some(unit) if only_tests_need(&file, unit, &mut for_tests) => {}
-                Some(_) => files.extend(File::new(file)),
+                Some(unit) if only_tests_need(&file.file, unit, &mut read, &mut for_tests) => {}
+                Some(_) => files.extend(File::new(file, language)),
                 None => left_out += 1,
             }
         }
@@ -94,9 +108,9 @@ impl Job {
             .into());
         }
         let paths: Vec<_> = files.iter().map(|file| file.path.clone()).collect();
-        let plan = self.setup.plan_for_changes(&paths)?;
-        let trial = Trial::new(&self.root, &self.space).map_err(|error| error.to_string())?;
-        let kept = trial.keep(sources(&self.root, stop));
+        let plan = self.setup.plan_for_changes(place, &paths)?;
+        let trial = Trial::new(place, &self.root).map_err(|error| error.to_string())?;
+        let kept = trial.keep(sources(place, &self.root, stop));
         kept.map_err(|error| error.to_string())?;
         let code = Code { trial, plan, files };
         for (file, text) in &self.unsaved {
@@ -129,15 +143,8 @@ impl Job {
         limits.tests = run.took.unwrap_or_default() * 2 + PATIENCE;
 
         let count = code.files.iter().map(|file| file.wanted.len()).sum();
-        let begun = code.files.iter().map(|file| {
-            let tried = TriedChanges {
-                base: Arc::clone(&file.base),
-                text: Arc::clone(&file.text),
-                changes: Vec::new(),
-            };
-            (file.path.clone(), Arc::new(tried))
-        });
-        tell(News::Begins(begun.collect(), count));
+        let begun = code.files.iter().map(|file| file.path.clone());
+        link.tell(News::Begins(begun.collect(), count));
         // The same changes can belong to several.
         let mut known = BTreeMap::new();
         for (index, file) in code.files.iter().enumerate() {
@@ -149,16 +156,20 @@ impl Job {
                     others: together.len() - 1,
                     without,
                 };
-                tell(News::Tried(file.path.clone(), tried));
+                link.tell(News::Tried(file.path.clone(), tried));
             }
         }
         Ok(left_out)
+    }
+
+    fn lost(lost: Lost) -> Self::Answer {
+        Err(lost.into())
     }
 }
 
 /// The files below `root` that Git knows or would add. Without Git nobody knows
 /// what the sources are.
-fn sources(root: &Path, stop: &Cancellation) -> Vec<PathBuf> {
+fn sources(place: &Place, root: &Path, stop: &Cancellation) -> Vec<PathBuf> {
     let list = [
         "ls-files",
         "-z",
@@ -166,7 +177,7 @@ fn sources(root: &Path, stop: &Cancellation) -> Vec<PathBuf> {
         "--others",
         "--exclude-standard",
     ];
-    let listed = capture_bytes(&here(), &git(root).args(list), MAX_LIST, LIST_LIMIT, stop);
+    let listed = capture_bytes(place, &git(root).args(list), MAX_LIST, LIST_LIMIT, stop);
     let listed = listed.map_or_else(|_| Vec::new(), |listed| listed.stdout);
     let paths = listed
         .split(|byte| *byte == 0)
@@ -174,21 +185,21 @@ fn sources(root: &Path, stop: &Cancellation) -> Vec<PathBuf> {
     paths.map(|path| OsStr::from_bytes(path).into()).collect()
 }
 
-/// Whether `changed`, a file of `unit`, is only built into tests. `known`
-/// remembers the files of which that is true, by the main file of their target.
+/// Whether `file` of `unit` is only built into tests. `read` finds the files of
+/// which that is true by the main file of their target, and `known` remembers them.
 fn only_tests_need(
-    changed: &Changed,
+    file: &Path,
     unit: &Unit,
+    read: &mut impl FnMut(&Path) -> BTreeSet<PathBuf>,
     known: &mut BTreeMap<PathBuf, BTreeSet<PathBuf>>,
 ) -> bool {
     let is_for_tests = |main: &PathBuf| {
         let files = known.entry(main.clone());
-        let files = files.or_insert_with(|| (changed.language.test_files)(main));
-        files.contains(&changed.file)
+        files.or_insert_with(|| read(main)).contains(file)
     };
-    let targets = unit.targets_with(&changed.file).into_iter();
+    let targets = unit.targets_with(file).into_iter();
     let mut sources = targets.filter_map(|target| target.source.as_ref());
-    unit.only_tests_need(&changed.file) || sources.any(is_for_tests)
+    unit.only_tests_need(file) || sources.any(is_for_tests)
 }
 
 /// A file with changes to try.
@@ -204,13 +215,12 @@ struct File {
 
 impl File {
     /// `None` if there is nothing to try.
-    fn new(changed: Changed) -> Option<Self> {
+    fn new(changed: Changed, language: Language) -> Option<Self> {
         let Changed {
             file,
             base,
             text,
             whitespace,
-            language,
         } = changed;
         let changes = whitespace.line_changes(&base, &text);
         let read = language.tested_code;

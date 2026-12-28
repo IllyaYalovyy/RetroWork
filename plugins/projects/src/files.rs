@@ -2,6 +2,10 @@
 //! them, put them into the trash, tell their paths and lead to the file in the
 //! editor.
 
+mod paths;
+
+pub(crate) use paths::{FindDestination, MakeFolder, Trash};
+
 use super::*;
 use retrowork_editor::move_source;
 use retrowork_platform::{DesktopRequest, FocusTarget, NamePart, NameRequest, Question};
@@ -192,53 +196,47 @@ impl ProjectWorkspace {
 
     /// Asks for the name of a file or folder, and with an answer creates it.
     /// The name can lead through folders, which are created as well.
-    fn create(&self, folder: bool, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
-        let (kind, title, command) = if folder {
-            ("new-folder", "New Folder", NEW_FOLDER)
-        } else {
-            ("new-file", "New File", COMMAND_NEW_FILE)
-        };
+    fn create(&self, is_folder: bool, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
         if cx.args.is_none() {
             let directory = self.target_folder().map_err(CommandError::failed)?;
-            let args = [("directory".to_owned(), json!(directory))];
-            cx.shell.ask_name(NameRequest {
-                kind,
-                title: title.into(),
-                detail: format!("In {}", directory.display()),
-                confirm: "Create",
-                name: String::new(),
-                selected: NamePart::Stem,
-                problem: None,
-                command: CommandId::literal(command),
-                args: args.into_iter().collect(),
-            });
+            cx.shell
+                .ask_name(creation_request(is_folder, as_text(&directory)?));
             return Ok(());
         }
-        let name = PathBuf::from(cx.string_arg("name")?.trim());
+        let name = cx.string_arg("name")?.to_owned();
+        let path = PathBuf::from(name.trim());
         let normal = |part| matches!(part, std::path::Component::Normal(_));
-        if name.as_os_str().is_empty() || !name.components().all(normal) {
+        if path.as_os_str().is_empty() || !path.components().all(normal) {
             return Err(CommandError::failed("Enter a name, such as `parser.rs`"));
         }
-        let path = Path::new(cx.string_arg("directory")?).join(&name);
-        if path.symlink_metadata().is_ok() {
-            let error = format!("{} exists already", name.display());
-            return Err(CommandError::failed(error));
-        }
-        let folders = if folder { Some(&*path) } else { path.parent() };
-        if let Some(folders) = folders {
-            std::fs::create_dir_all(folders).map_err(|error| {
-                CommandError::failed(format!("Cannot create {}: {error}", folders.display()))
-            })?;
-        }
-        if folder {
-            cx.shell.set_status(format!("Created {}", path.display()));
-            if let Some(project) = self.project_with(&path) {
-                self.files_changed(project, cx);
+        let directory = cx.string_arg("directory")?;
+        let request = NameRequest {
+            name,
+            ..creation_request(is_folder, directory)
+        };
+        let question = MakeFolder {
+            directory: directory.into(),
+            name: path,
+            is_folder,
+        };
+        let made = move |made: Result<PathBuf, String>, cx: &mut CommandContext<'_>| {
+            let path = match made {
+                Ok(path) => path,
+                Err(problem) => return ask_again(request, problem, cx.shell),
+            };
+            if !is_folder {
+                let command = CommandId::literal(retrowork_editor::COMMAND_NEW_FILE);
+                cx.shell.run_command(command, Some(json!({ "path": path })));
+                return;
             }
-        } else {
-            let command = CommandId::literal(retrowork_editor::COMMAND_NEW_FILE);
-            cx.shell.run_command(command, Some(json!({ "path": path })));
-        }
+            cx.shell.set_status(format!("Created {}", path.display()));
+            if let Some(workspace) = cx.services.get::<Self>()
+                && let Some(project) = workspace.project_with(&path)
+            {
+                workspace.files_changed(project);
+            }
+        };
+        cx.services.host().ask(question, made).detach();
         Ok(())
     }
 
@@ -277,7 +275,8 @@ impl ProjectWorkspace {
             Some(Item {
                 project: session.id,
                 root: project.root.clone(),
-                is_folder: path.is_dir(),
+                // Else the module has the name of the folder with its source.
+                is_folder: self.module_file(project, local).as_ref() != Some(&path),
                 path,
             })
         });
@@ -289,12 +288,13 @@ impl ProjectWorkspace {
     /// file or folder.
     fn rename(&self, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
         let item = self.renamable().map_err(CommandError::failed)?;
+        let code = match self.references(&item.path) {
+            Ok(_) => "The code that refers to it changes, too. You see that first.".into(),
+            Err(reason) => reason,
+        };
+        let request = item.name_request(code);
         let Some(name) = item.answer(cx)? else {
-            let code = match self.references(&item.path) {
-                Ok(_) => "The code that refers to it changes, too. You see that first.".into(),
-                Err(reason) => reason,
-            };
-            cx.shell.ask_name(item.name_request(code));
+            cx.shell.ask_name(request);
             return Ok(());
         };
         let mut parts = Path::new(&name).components();
@@ -303,52 +303,42 @@ impl ProjectWorkspace {
         if !is_name || name.contains('\0') {
             return Err(CommandError::failed("Enter a name without a folder"));
         }
-        let destination = item.path.with_file_name(name);
-        self.move_to(item, &destination, cx)
+        let destination = item.path.with_file_name(&name);
+        let request = NameRequest { name, ..request };
+        find_destination(item, destination, false, request, cx, Self::move_to);
+        Ok(())
     }
 
     /// Asks for another path, and with an answer moves the highlighted file or
     /// folder there. A folder that is there already gets it under its old name.
     fn relocate(&self, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
         let item = self.movable().map_err(CommandError::failed)?;
-        let Some(answer) = item.answer(cx)? else {
-            cx.shell.ask_name(item.path_request(&item.path, None));
+        let request = item.path_request(&item.path, None);
+        let Some(name) = item.answer(cx)? else {
+            cx.shell.ask_name(request);
             return Ok(());
         };
-        let mut destination = item.root.join(answer.trim());
-        if destination != item.path && (answer.trim().ends_with('/') || destination.is_dir()) {
+        let mut destination = item.root.join(name.trim());
+        let names_folder = name.trim().ends_with('/');
+        if names_folder && destination != item.path {
             destination.push(item.path.file_name().unwrap_or_default());
         }
-        self.move_to(item, &destination, cx)
+        let request = NameRequest { name, ..request };
+        find_destination(item, destination, !names_folder, request, cx, Self::move_to);
+        Ok(())
     }
 
-    /// Gives `item` the path `destination`, for which missing folders are created.
-    /// The code that refers to it can change with its name. Open editors follow it
-    /// with their text and history, and so does its row.
+    /// Gives `item` the path `destination`, which has no links and a folder. The code
+    /// that refers to it can change with its name. Open editors follow it with their
+    /// text and history, and so does its row.
     fn move_to(
         &self,
         item: Item,
-        destination: &Path,
+        destination: PathBuf,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
-        if item.path == destination {
-            return Ok(());
-        }
-        if destination.symlink_metadata().is_ok() {
-            let error = format!("{} exists already", item.within(destination));
-            return Err(CommandError::failed(error));
-        }
-        let (Some(folder), Some(name)) = (destination.parent(), destination.file_name()) else {
-            return Err(CommandError::failed(
-                "Enter a path, such as `src/parser.rs`",
-            ));
-        };
-        let folder = (std::fs::create_dir_all(folder).and_then(|()| folder.canonicalize()))
-            .map_err(|error| {
-                CommandError::failed(format!("Cannot use {}: {error}", item.within(folder)))
-            })?;
-        let (path, destination) = (item.path, folder.join(name));
-        if path.parent() == Some(&*folder)
+        let path = item.path;
+        if path.parent() == destination.parent()
             && let Ok(references) = self.references(&path)
         {
             let (from, to) = (path.clone(), destination.clone());
@@ -368,31 +358,34 @@ impl ProjectWorkspace {
     ) -> Result<(), CommandError> {
         self.pick(into)?;
         let folder = self.target_folder().map_err(CommandError::failed)?;
+        as_text(&folder)?;
         self.pick(node)?;
         let item = self.movable().map_err(CommandError::failed)?;
         if item.path.parent() == Some(&*folder) || folder.starts_with(&item.path) {
             return Ok(());
         }
         let destination = folder.join(item.path.file_name().unwrap_or_default());
-        if destination.symlink_metadata().is_ok() {
-            let problem = format!("{} exists already", item.within(&destination));
-            (cx.shell).ask_name(item.path_request(&destination, Some(problem)));
-            return Ok(());
-        }
-        let into = folder.file_name().unwrap_or_default().to_string_lossy();
-        let question = Question {
-            kind: "move-file",
-            title: format!("Move {} into {into}?", item.name()),
-            detail: folder.display().to_string(),
-            agree: "Move",
-            enter: retrowork_platform::Answer::Agree,
-        };
-        cx.confirm_action(question, move |cx| {
-            let workspace = cx.services.get::<ProjectWorkspace>();
-            let workspace = workspace.ok_or_else(|| CommandError::failed("Projects is closed"))?;
-            workspace.move_to(item, &destination, cx)
-        })
-        .map_err(CommandError::failed)
+        let request = item.path_request(&destination, None);
+        let confirm =
+            move |_: &Self, item: Item, destination: PathBuf, cx: &mut CommandContext<'_>| {
+                let into = folder.file_name().unwrap_or_default().to_string_lossy();
+                let question = Question {
+                    kind: "move-file",
+                    title: format!("Move {} into {into}?", item.name()),
+                    detail: folder.display().to_string(),
+                    agree: "Move",
+                    enter: retrowork_platform::Answer::Agree,
+                };
+                cx.confirm_action(question, move |cx| {
+                    let workspace = cx.services.get::<Self>();
+                    let workspace =
+                        workspace.ok_or_else(|| CommandError::failed("Projects is closed"))?;
+                    workspace.move_to(item, destination, cx)
+                })
+                .map_err(CommandError::failed)
+            };
+        find_destination(item, destination, false, request, cx, confirm);
+        Ok(())
     }
 
     /// Asks whether to move the highlighted file or folder to the trash, and
@@ -434,29 +427,24 @@ impl ProjectWorkspace {
             enter: retrowork_platform::Answer::Agree,
         };
         cx.confirm_action(question, move |cx| {
-            let inbox = cx.services.inbox();
-            std::thread::Builder::new()
-                .name("project-trash".into())
-                .spawn(move || {
-                    let result = trash(&path);
-                    let _ = inbox.post_blocking(Box::new(move |cx| {
-                        match result {
-                            Ok(()) => {
-                                cx.shell.close_files(&path);
-                                cx.shell.set_status(format!("Moved {name} to the trash"));
-                            }
-                            Err(error) => {
-                                let error = format!("Cannot delete {name}: {error}");
-                                cx.shell.report_failure(error);
-                            }
-                        }
-                        if let Some(workspace) = cx.services.get::<ProjectWorkspace>() {
-                            workspace.files_changed(project, cx);
-                        }
-                    }));
-                })
-                .map(drop)
-                .map_err(|error| CommandError::failed(error.to_string()))
+            let question = Trash(path.clone().into());
+            let moved = move |moved: Result<(), String>, cx: &mut CommandContext<'_>| {
+                match moved {
+                    Ok(()) => {
+                        cx.shell.close_files(&path);
+                        cx.shell.set_status(format!("Moved {name} to the trash"));
+                    }
+                    Err(error) => {
+                        let error = format!("Cannot delete {name}: {error}");
+                        cx.shell.report_failure(error);
+                    }
+                }
+                if let Some(workspace) = cx.services.get::<Self>() {
+                    workspace.files_changed(project);
+                }
+            };
+            cx.services.host().ask(question, moved).detach();
+            Ok(())
         })
         .map_err(CommandError::failed)
     }
@@ -720,16 +708,74 @@ pub(super) fn show_tree(shell: &mut Shell) -> ViewId {
     view
 }
 
-/// Moves `path` to the trash of the desktop, which can bring it back.
-fn trash(path: &Path) -> Result<(), String> {
-    let output = std::process::Command::new("gio")
-        .args(["trash", "--"])
-        .arg(path)
-        .output()
-        .map_err(|error| format!("the `gio` program of the desktop did not start: {error}"))?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(String::from_utf8_lossy(&output.stderr).trim().to_owned())
+/// The question for the name of a new file or folder.
+fn creation_request(is_folder: bool, directory: &str) -> NameRequest {
+    let (kind, title, command) = match is_folder {
+        true => ("new-folder", "New Folder", NEW_FOLDER),
+        false => ("new-file", "New File", COMMAND_NEW_FILE),
+    };
+    let args = [("directory".to_owned(), json!(directory))];
+    NameRequest {
+        kind,
+        title: title.into(),
+        detail: format!("In {directory}"),
+        confirm: "Create",
+        name: String::new(),
+        selected: NamePart::Stem,
+        problem: None,
+        command: CommandId::literal(command),
+        args: args.into_iter().collect(),
     }
+}
+
+/// Asks once more for a name, because the one in `request` cannot be used.
+fn ask_again(request: NameRequest, problem: String, shell: &mut Shell) {
+    shell.trace_mut().record("name.refused", &problem);
+    shell.ask_name(NameRequest {
+        problem: Some(problem),
+        ..request
+    });
+}
+
+/// The path of a folder that gets a file or folder.
+fn as_text(folder: &Path) -> Result<&str, CommandError> {
+    (folder.to_str()).ok_or_else(|| CommandError::failed("The path of this folder is not UTF-8"))
+}
+
+/// Finds out whether `item` can have the path `wanted`, and goes on with `then` if it
+/// has another one. It can go into a folder that is there if `goes_into`. If it cannot
+/// have the path, the user is asked once more with `request`.
+fn find_destination(
+    item: Item,
+    wanted: PathBuf,
+    goes_into: bool,
+    request: NameRequest,
+    cx: &CommandContext<'_>,
+    then: impl FnOnce(
+        &ProjectWorkspace,
+        Item,
+        PathBuf,
+        &mut CommandContext<'_>,
+    ) -> Result<(), CommandError>
+    + 'static,
+) {
+    let question = FindDestination {
+        root: item.root.clone(),
+        source: item.path.clone(),
+        path: wanted,
+        goes_into,
+    };
+    let found = move |found, cx: &mut CommandContext<'_>| {
+        let destination = match found {
+            Ok(Some(destination)) => destination,
+            Ok(None) => return,
+            Err(problem) => return ask_again(request, problem, cx.shell),
+        };
+        if let Some(workspace) = cx.services.get::<ProjectWorkspace>()
+            && let Err(error) = then(&workspace, item, destination, cx)
+        {
+            cx.shell.report_failure(error.to_string());
+        }
+    };
+    cx.services.host().ask(question, found).detach();
 }

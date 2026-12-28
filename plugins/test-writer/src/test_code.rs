@@ -10,7 +10,9 @@ use ra_ap_syntax::{
     AstNode, Edition, NodeOrToken, SourceFile, SyntaxKind, SyntaxNode, TextSize,
     ast::{self, HasModuleItem, HasName},
 };
+use retrowork_host::files::Files;
 use retrowork_rust::{is_test, is_test_code, module_file};
+use serde::{Deserialize, Serialize};
 
 const MARGIN: &str = "    ";
 
@@ -23,8 +25,8 @@ pub(crate) struct Function {
 }
 
 /// Where the tests are in their file.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Place {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum Section {
     /// In a module between braces, which is made if there is none.
     Braces,
     /// All of the file is their module.
@@ -72,19 +74,19 @@ pub(crate) fn function_at(file: &str, offset: usize) -> Option<Function> {
 /// The file with the tests of `file`, which has this `text`, if they are in a
 /// file of their own. Other modules that only tests use, such as `test_util`,
 /// are known by their names.
-pub(crate) fn tests_file(file: &Path, text: &str) -> Option<PathBuf> {
+pub(crate) fn tests_file(files: &Files, file: &Path, text: &str) -> Option<PathBuf> {
     let tree = SourceFile::parse(text, Edition::CURRENT).tree();
     let module = test_modules(&tree).last()?;
     let name = module.name()?.text().to_string();
     let name = name.trim_end_matches('s');
     let has_tests = name == "test" || name.ends_with("_test");
-    has_tests.then(|| module_file(file, text, &module))?
+    has_tests.then(|| module_file(files, file, text, &module))?
 }
 
 /// The imports of the module that new tests go into.
-pub(crate) fn imports(file: &str, place: Place) -> Vec<String> {
+pub(crate) fn imports(file: &str, section: Section) -> Vec<String> {
     let tree = SourceFile::parse(file, Edition::CURRENT).tree();
-    match module(&tree, place) {
+    match module(&tree, section) {
         Ok(Some(module)) => (module.items.iter())
             .filter(|item| is_import(item))
             .map(|item| item.syntax().text().to_string())
@@ -102,13 +104,13 @@ const WITH_THE_REST: &str = "use super::*;";
 /// error says what does not fit.
 pub(crate) fn add(
     file: &str,
-    place: Place,
+    section: Section,
     imports: &[String],
     tests: &[&str],
 ) -> Result<Added, String> {
-    let margin = match place {
-        Place::Braces => MARGIN,
-        Place::File => "",
+    let margin = match section {
+        Section::Braces => MARGIN,
+        Section::File => "",
     };
     let new = (tests.iter())
         .map(|test| functions(test))
@@ -119,7 +121,7 @@ pub(crate) fn add(
     let tree = SourceFile::parse(file, Edition::CURRENT).tree();
     let mut text;
     let rest;
-    if let Some(Module { items: had, inside }) = module(&tree, place)? {
+    if let Some(Module { items: had, inside }) = module(&tree, section)? {
         let mut names: HashSet<_> = had.iter().filter_map(name).collect();
         let mut added = new.iter().flat_map(|new| new.items().collect::<Vec<_>>());
         if let Some(taken) =
@@ -197,8 +199,8 @@ struct Module {
 }
 
 /// The module that tests go into, if there is one yet.
-fn module(tree: &SourceFile, place: Place) -> Result<Option<Module>, String> {
-    if place == Place::File {
+fn module(tree: &SourceFile, section: Section) -> Result<Option<Module>, String> {
+    if section == Section::File {
         return Ok(Some(Module {
             items: tree.items().collect(),
             inside: 0..tree.syntax().text_range().end().into(),
@@ -371,10 +373,10 @@ mod tests {
     #[test]
     fn a_file_without_tests_gets_a_module_for_them() {
         let file = "fn add(a: u8, b: u8) -> u8 {\n    a + b\n}\n\n\n";
-        assert_eq!(imports(file, Place::Braces), ["use super::*;"]);
+        assert_eq!(imports(file, Section::Braces), ["use super::*;"]);
         let wanted = texts(&["use std::{rc::Rc};"]);
         let second = "#[tokio::test]\nasync fn two() {}";
-        let added = add(file, Place::Braces, &wanted, &[TEST, second]).unwrap();
+        let added = add(file, Section::Braces, &wanted, &[TEST, second]).unwrap();
         let expected = format!(
             "fn add(a: u8, b: u8) -> u8 {{\n    a + b\n}}\n\n#[cfg(test)]\nmod tests {{\n    use super::*;\n    use std::{{rc::Rc}};\n\n{INDENTED}\n\n    #[tokio::test]\n    async fn two() {{}}\n}}\n"
         );
@@ -393,16 +395,16 @@ mod tests {
                 "#[cfg(test)]\nmod tests {{\n    use super::{{a}};{import}\n\n    #[test]\n    fn one() {{}}\n{added}}}\n\nfn last() {{}}\n"
             )
         };
-        assert_eq!(imports(&file("", ""), Place::Braces), ["use super::{a};"]);
+        assert_eq!(imports(&file("", ""), Section::Braces), ["use super::{a};"]);
         let wanted = texts(&["use  super::{ a };", "use std::rc::Rc;", "use a::b as Rc;"]);
-        let added = add(&file("", ""), Place::Braces, &wanted, &[TEST]).unwrap();
+        let added = add(&file("", ""), Section::Braces, &wanted, &[TEST]).unwrap();
         let expected = file(
             "\n    use std::rc::Rc;\n    use a::b as Rc;",
             &format!("\n{INDENTED}\n"),
         );
         assert_eq!(added.text, expected);
         let empty = "#[cfg(test)]\nmod tests {}\n";
-        let empty = add(empty, Place::Braces, &[], &[TEST]).unwrap();
+        let empty = add(empty, Section::Braces, &[], &[TEST]).unwrap();
         assert_eq!(
             empty.text,
             format!("#[cfg(test)]\nmod tests {{\n{INDENTED}\n}}\n")
@@ -413,7 +415,7 @@ mod tests {
     fn a_file_can_be_all_for_tests() {
         let (one, two) = ("#[test]\nfn one() {}\n", "#[test]\nfn two() {\n    2;\n}\n");
         let add = |file: &str, imports: &[&str]| {
-            add(file, Place::File, &texts(imports), &[two])
+            add(file, Section::File, &texts(imports), &[two])
                 .unwrap()
                 .text
         };
@@ -438,7 +440,8 @@ mod tests {
         for name in ["tests.rs", "test_util.rs"] {
             std::fs::write(root.join(name), "").unwrap();
         }
-        let found = |text: &str| tests_file(&root.join("lib.rs"), text);
+        let files = retrowork_platform::here().files().clone();
+        let found = |text: &str| tests_file(&files, &root.join("lib.rs"), text);
         let tests = Some(root.join("tests.rs"));
         assert_eq!(found("#[cfg(test)]\nmod tests;"), tests);
         assert_eq!(
@@ -454,7 +457,7 @@ mod tests {
     fn only_tests_and_imports_are_added() {
         let file = "#[cfg(test)]\nmod tests {\n    fn it_adds() {}\n}\n";
         let refused = |imports: &[&str], test: &str| {
-            add(file, Place::Braces, &texts(imports), &[test]).unwrap_err()
+            add(file, Section::Braces, &texts(imports), &[test]).unwrap_err()
         };
         assert_eq!(refused(&[], TEST), "There is a `it_adds` already");
         assert_eq!(
@@ -472,7 +475,7 @@ mod tests {
             "`fn evil() {}` is no import"
         );
         assert!(!is_import_code("fn evil() {}") && is_import_code("use a::b;"));
-        let twice = add(file, Place::Braces, &[], &[&other, &other]).unwrap_err();
+        let twice = add(file, Section::Braces, &[], &[&other, &other]).unwrap_err();
         assert_eq!(twice, "There is a `x_adds` already");
     }
 

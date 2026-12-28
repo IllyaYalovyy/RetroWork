@@ -1,33 +1,33 @@
 //! Creates packages with Cargo and hands the result to Projects.
 
-use super::{CARGO, tool_failure, without_install};
-use retrowork_host::task::{self, Captured, ProcessSpec};
+use super::{CARGO, tool_failure, without_install, works::NewPackage};
+use retrowork_host::{
+    files::Files,
+    task::{Captured, ProcessSpec},
+};
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, CommandDefinition, CommandError, CommandId,
-    FolderRequest, InputAction, InputModel, MenuId, ModuleResource, Shell, ShutdownWorker,
-    TextLine, Tone, ViewContent, ViewEvent, ViewId, ViewLocation, ViewProvider,
+    FolderRequest, InputAction, InputModel, MenuId, Shell, TextLine, Tone, ViewContent, ViewEvent,
+    ViewId, ViewLocation, ViewProvider,
     core::{MENU_FILE, MENU_START},
-    here,
+    host::Running,
 };
 use retrowork_projects::ProjectWorkspace;
 use serde::Deserialize;
 use std::{
     cell::RefCell,
-    fs,
     path::{Path, PathBuf},
     rc::Rc,
-    thread::{self, JoinHandle},
-    time::Duration,
 };
 
 const VIEW: &str = "cargo.new-project";
 const PICKED: &str = "cargo.create-in-folder";
 
-/// The open form and the single admitted Cargo creation process.
+/// The open form, and the package that Cargo is making. There is one at a time.
 #[derive(Default)]
 struct Creation {
     form: RefCell<Form>,
-    worker: RefCell<Option<JoinHandle<()>>>,
+    running: RefCell<Option<Running>>,
 }
 
 #[derive(Default)]
@@ -47,7 +47,6 @@ struct FolderChoice {
 pub(super) fn contribute(cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
     let creation = Rc::new(Creation::default());
     cx.provide(creation.clone())?;
-    cx.manage(creation.clone());
     cx.view(
         ViewId::literal(VIEW),
         "New Cargo Package",
@@ -213,7 +212,7 @@ impl ViewProvider for Creation {
 
 impl Creation {
     fn idle(&self) -> Result<(), CommandError> {
-        if self.worker.borrow().is_some() {
+        if self.running.borrow().is_some() {
             return Err(CommandError::failed("Cargo is already creating a package"));
         }
         Ok(())
@@ -231,27 +230,18 @@ impl Creation {
         self.idle()?;
         child_name(&name).map_err(CommandError::failed)?;
         let destination = directory.join(&name);
-        let inbox = cx.services.inbox();
-        let worker = thread::Builder::new()
-            .name("cargo-new".into())
-            .spawn(move || {
-                let result = create(&directory, &name, library, |spec| {
-                    task::capture(&here(), spec, 64 * 1024, Duration::from_secs(60))
-                });
-                let _ = inbox.post_blocking(Box::new(move |cx| {
-                    if let Some(creation) = cx.services.get::<Creation>() {
-                        creation.worker.borrow_mut().take();
-                        creation.finished(directory, &name, member, result, cx);
-                    }
-                }));
-            })
-            .map_err(|error| {
-                CommandError::failed(format!(
-                    "Cannot start cargo new at {}: {error}",
-                    destination.display()
-                ))
-            })?;
-        *self.worker.borrow_mut() = Some(worker);
+        let package = NewPackage {
+            parent: directory.clone(),
+            name: name.clone(),
+            is_library: library,
+        };
+        let running = cx.services.host().ask(package, move |result, cx| {
+            if let Some(creation) = cx.services.get::<Creation>() {
+                creation.running.take();
+                creation.finished(directory, &name, member, result, cx);
+            }
+        });
+        self.running.replace(Some(running));
         cx.shell
             .trace_mut()
             .record("cargo.creation_started", destination.display().to_string());
@@ -309,16 +299,6 @@ impl Creation {
     }
 }
 
-impl ModuleResource for Creation {
-    fn shutdown(&self) {
-        drop(self.begin_shutdown());
-    }
-
-    fn begin_shutdown(&self) -> Option<ShutdownWorker> {
-        self.worker.borrow_mut().take().map(Into::into)
-    }
-}
-
 /// Validates the destination boundary. Cargo validates the actual package name.
 fn child_name(name: &str) -> Result<(), String> {
     if name.contains(['\\', '\0']) || Path::new(name).file_name().is_none_or(|part| part != name) {
@@ -327,19 +307,23 @@ fn child_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Runs Cargo once against a missing direct child. Cargo owns all filesystem changes.
-fn create(
-    parent: &Path,
-    name: &str,
-    library: bool,
+/// Runs Cargo once for a folder that does not exist yet. Only Cargo changes files.
+pub(crate) fn create(
+    files: &Files,
+    package: &NewPackage,
     run: impl FnOnce(&ProcessSpec) -> Result<Captured, String>,
 ) -> Result<Captured, String> {
-    match fs::symlink_metadata(parent.join(name)) {
+    let NewPackage {
+        parent,
+        name,
+        is_library,
+    } = package;
+    match files.symlink_metadata(&parent.join(name)) {
         Ok(_) => return Err("the destination already exists".into()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(format!("cannot check the destination: {error}")),
     }
-    let kind = if library { "--lib" } else { "--bin" };
+    let kind = if *is_library { "--lib" } else { "--bin" };
     let spec = without_install(ProcessSpec::new(CARGO, parent))
         .args(["new", kind, "--color", "never", "--", name]);
     run(&spec)
@@ -347,8 +331,23 @@ fn create(
 
 #[cfg(test)]
 mod tests {
+    use std::{fs, sync::Arc};
+
+    use retrowork_host::{files::Disk, task::TaskOutcome};
+
     use super::*;
-    use task::TaskOutcome;
+
+    fn disk() -> Files {
+        Arc::new(Disk)
+    }
+
+    fn package(parent: &Path, name: &str, is_library: bool) -> NewPackage {
+        NewPackage {
+            parent: parent.to_owned(),
+            name: name.into(),
+            is_library,
+        }
+    }
 
     #[test]
     fn a_name_is_one_literal_child() {
@@ -376,7 +375,8 @@ mod tests {
         let parent = temp.path();
         let destination = parent.join("sample");
         let source = destination.join("Cargo.toml");
-        let output = create(parent, "sample", true, |spec| {
+        let sample = package(parent, "sample", true);
+        let output = create(&disk(), &sample, |spec| {
             assert_eq!(spec.cwd, parent);
             assert_eq!(
                 spec.args,
@@ -392,9 +392,7 @@ mod tests {
         })
         .unwrap();
         assert!(tool_failure("new", &output).contains("Cargo diagnostic"));
-        let retry = create(parent, "sample", true, |_| {
-            panic!("retry must not run Cargo")
-        });
+        let retry = create(&disk(), &sample, |_| panic!("retry must not run Cargo"));
         assert_eq!(
             retry.err().as_deref(),
             Some("the destination already exists")
@@ -407,7 +405,8 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let destination = temp.path().join("link");
         std::os::unix::fs::symlink("missing", &destination).unwrap();
-        let result = create(temp.path(), "link", false, |_| panic!("must not run Cargo"));
+        let link = package(temp.path(), "link", false);
+        let result = create(&disk(), &link, |_| panic!("must not run Cargo"));
         assert_eq!(
             result.err().as_deref(),
             Some("the destination already exists")

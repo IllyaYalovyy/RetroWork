@@ -1,6 +1,6 @@
 //! Runs Git for the active project's worktree and shows what it prints.
 
-use retrowork_host::work::Cancellation;
+use retrowork_host::{task::TaskEvent, work::Cancellation};
 use std::cell::Cell;
 
 use gix::{ObjectId, bstr::ByteSlice as _, config::Boolean};

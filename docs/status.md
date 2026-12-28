@@ -875,8 +875,8 @@ to closed files, but the marks of such a file are right when it is opened.
   `--window-size` overrides both. The very first window takes 85 % of the
   screen.
 - **Reopening.** Tabs reopen before the first frame in their saved order, and their
-  files are read after that, side by side. Projects reopen one at a time through the
-  discovery worker with Open, then the saved active project becomes active again and the
+  files are read after that, side by side. Projects reopen one at a time
+  with Open, then the saved active project becomes active again and the
   status says `Restored N projects`, adding how many could not be reopened. A saved
   selection that no longer exists is reported and the project item is selected instead.
 - **What is skipped.** A folder that is gone or has no configuration is skipped and
@@ -1200,28 +1200,33 @@ brings the default back.
   or taken back with Escape. The variables of this machine are covered until
   the button in their field shows them.
 - **One path.** Build, Run, Test, reruns and provider actions all start in
-  `ProjectWorkspace::launch`, which rereads the shared file, checks the
+  `ProjectWorkspace::launch`, which checks the
   configurations, passes the build configuration to the provider's `plan` and
-  adds the environment. Build Output starts with `Configuration: NAME` and the
+  adds the environment. It has the shared file looked at again first. If the
+  configuration in use has changed there, nothing starts and the status bar says so. Build Output starts with `Configuration: NAME` and the
   command, with the working directory and variables; values stored on this
   machine are shown as `<value on this machine>`.
 - **Storage.** Shared configurations are `[[build]]` and `[[run]]` tables of
   `.retrowork/project.toml`. People may edit them by hand; the dialog writes
   them with `toml_edit`, changing only values that differ, so comments and
-  layout stay. A change is refused if the file changed since the dialog read
-  it; the dialog then shows the new content. The provider defaults are not written until something
+  layout stay. A change in the dialog counts at once and is written after that. If another
+  program has changed the file meanwhile, it is made in the new text; if the
+  configuration is gone there, the dialog says that. A change that cannot be written is
+  taken back with the reason. The provider defaults are not written until something
   changes. The active choices, machine-local environment values and
   absolute working directories are stored in
   `$XDG_STATE_HOME/retrowork-demo/projects/<digest>.toml` (in memory with
-  `--no-state`). The dialog shows the last two under Only on This Computer.
+  `--no-state`). If that file cannot be written, they count until RetroWork closes, and
+  the status bar says so. The dialog shows the last two under Only on This Computer.
   Cargo manifests are only read.
 - **Checks.** Feature names are checked against `cargo metadata`, profiles
   against the built-in ones and the workspace manifest's `[profile]` table,
   and target triples against `rustc --print target-list`, which runs once
   when the project opens. If it cannot run, a configuration with a target
   triple is refused with that reason. Every error names the configuration.
-  A hand-edited file with errors is reported in Build Output and the dialog
-  before the next action, and the last valid configurations stay in effect;
+  A hand-edited file with errors is reported in the status bar, Output and the dialog
+  as soon as it is saved, and so is its repair. The last valid configurations stay in
+  effect meanwhile;
   the dialog refuses changes until the file is fixed. A project whose file
   is invalid when it opens uses the defaults and says why.
 - **Missing targets.** A run configuration whose target the project does not
@@ -1236,13 +1241,13 @@ brings the default back.
 - **Limits.** Cargo may still refuse features of packages a command does not
   build, which it reports in Build Output. Profiles defined only in `.cargo/config.toml` are
   not offered. Ninja projects have no build or run configurations; their
-  selectors and Edit Configurations are disabled with that reason. Shared
-  file reads and writes happen on the UI thread and are bounded to 64 KiB.
+  selectors and Edit Configurations are disabled with that reason. The shared
+  file may have up to 64 KiB.
 - **Tests.** `plugins/projects/tests/projects.rs` (scripted provider: active
   choices kept locally across restart, dialog edits of every kind, comments
   kept, run configurations with arguments, directories and environment,
-  refused deletions, hand-edited errors, and a change whose second file
-  cannot be written leaving both files and what is in effect unchanged),
+  refused deletions, hand-edited errors, a change of the shared file by another program
+  before a launch or an edit, and one that cannot be written),
   `plugins/cargo/tests/cargo.rs`
   (real Cargo: Debug and Release, features, custom profile, target triple,
   run configuration with a pinned build configuration, manifests unchanged,

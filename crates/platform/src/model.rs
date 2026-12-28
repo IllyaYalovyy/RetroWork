@@ -10,6 +10,7 @@
 
 use std::{ops::Range, path::PathBuf, rc::Rc, sync::Arc};
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
@@ -23,7 +24,7 @@ use crate::{
 };
 
 /// Semantic emphasis. The workbench maps tones to theme colours.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Tone {
     #[default]
     /// Ordinary text.
@@ -55,7 +56,7 @@ impl Tone {
 }
 
 /// How serious a diagnostic is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Severity {
     /// A failure that usually blocks the build or run.
     Error,
@@ -87,9 +88,7 @@ impl Severity {
 
 /// A place in a text. The line and the column count from 1; the column
 /// counts characters, not bytes.
-#[derive(
-    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
-)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct TextPoint {
     /// Line number, starting at 1.
     pub line: usize,
@@ -706,7 +705,7 @@ pub struct SourceModel {
 }
 
 /// Where the indentation of a source document comes from.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IndentationOrigin {
     /// The editor settings.
     #[default]

@@ -2,37 +2,34 @@
 //! and only writes down how it would start their programs. Then each test runs by
 //! itself, and its coverage tells which lines it ran.
 
-use retrowork_platform::here;
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet, HashSet},
+    env,
     ffi::OsStr,
-    fs,
     os::unix::ffi::OsStrExt as _,
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::atomic::{AtomicUsize, Ordering},
     thread,
     time::Duration,
 };
 
 use ignore::{DirEntry, WalkBuilder};
 use retrowork_host::{
+    files::{Files, TemporaryFolder},
+    place::Place,
     task::{self, OutputLine, ProcessSpec, Stream},
     work::Cancellation,
 };
-
 use retrowork_projects::{
-    CoveringNews, CoveringTest, Diagnostic, Project, Request, Scope, Severity, SourceLines,
-    TestEvent,
+    CoveringNews, CoveringTest, Diagnostic, FindCoveringTests, Project, Scope, Severity,
+    SourceLines, TestEvent,
 };
 use serde_json::Value;
 
 use crate::{
-    CargoSettings, Toolchain, compiler_diagnostic, coverage, quoted, settings, test_executable,
-    without_install,
+    CargoSettings, Sources, Toolchain, compiler_diagnostic, coverage, quoted, settings,
+    test_executable, without_install,
 };
 
 /// Takes the place of a program and writes down how it would start.
@@ -49,8 +46,9 @@ const MAX_SOURCE: u64 = 2 << 20;
 const STOPPED: &str = "This was stopped";
 
 /// Finds out which tests run which lines of a package.
-pub(crate) struct Covering {
-    project: Arc<Project>,
+pub(crate) struct Covering<'a> {
+    place: &'a Place,
+    project: &'a Project,
     /// Has Cargo build the tests and start them.
     build: ProcessSpec,
     /// The Cargo setting for what starts the programs with tests.
@@ -58,7 +56,7 @@ pub(crate) struct Covering {
     /// Tells where the libraries of the compiler are. Its tools are beside them.
     libraries: ProcessSpec,
     /// A file of the package.
-    file: PathBuf,
+    file: &'a Path,
 }
 
 /// What Cargo tells while it builds the tests.
@@ -85,7 +83,8 @@ struct Program {
 }
 
 /// The tests that were built, and all that it takes to see what they run.
-struct Built {
+struct Built<'a> {
+    place: &'a Place,
     programs: Vec<Program>,
     /// Other programs of the project, which tests can start.
     others: BTreeSet<String>,
@@ -124,8 +123,8 @@ fn nearness(test: &str, main: &Path, file: &Path) -> usize {
 }
 
 /// Runs a program and returns what it wrote.
-fn ask(spec: &ProcessSpec, stop: &Cancellation) -> Result<String, String> {
-    let answer = task::capture_with_cancel(&here(), spec, MAX_OUTPUT, MAX_TIME, stop)?;
+fn ask(place: &Place, spec: &ProcessSpec, stop: &Cancellation) -> Result<String, String> {
+    let answer = task::capture_with_cancel(place, spec, MAX_OUTPUT, MAX_TIME, stop)?;
     if answer.outcome.succeeded() {
         return Ok(answer.stdout);
     }
@@ -136,7 +135,12 @@ fn ask(spec: &ProcessSpec, stop: &Cancellation) -> Result<String, String> {
 
 impl Log {
     /// Takes in a line of Cargo. Returns what Cargo does, if the line tells that.
-    fn read<'a>(&mut self, line: &'a OutputLine, project: &Project) -> Option<&'a str> {
+    fn read<'a>(
+        &mut self,
+        files: &Files,
+        project: &Project,
+        line: &'a OutputLine,
+    ) -> Option<&'a str> {
         if line.stream == Stream::Stderr {
             if let Some(hint) = coverage::install_hint(&line.text) {
                 self.problem = Some(hint);
@@ -152,7 +156,8 @@ impl Log {
                 _ => (self.others).extend(message["executable"].as_str().map(str::to_owned)),
             },
             "compiler-message" => {
-                let problem = compiler_diagnostic(project, &message["message"]);
+                let sources = Sources::of(files, project);
+                let problem = compiler_diagnostic(sources, &message["message"]);
                 (self.errors).extend(problem.filter(|it| it.severity == Severity::Error));
             }
             _ => {}
@@ -179,10 +184,15 @@ impl Log {
 impl Program {
     /// Reads what was written down into `file` about one of the programs in `tests`,
     /// which `build` had started.
-    fn recorded(file: &Path, tests: &[(PathBuf, Scope)], build: &ProcessSpec) -> Option<Self> {
+    fn recorded(
+        files: &Files,
+        file: &Path,
+        tests: &[(PathBuf, Scope)],
+        build: &ProcessSpec,
+    ) -> Option<Self> {
         // Each part ends with a zero byte.
         let read = |file: &Path| {
-            let written = fs::read(file).ok()?;
+            let written = files.read(file).ok()?;
             let parts = written.split_inclusive(|byte| *byte == 0);
             Some(
                 parts
@@ -224,11 +234,11 @@ impl Program {
 
     /// The names of its tests, without those that are ignored. There are none if it
     /// has a test harness of its own, which does not answer in the same way.
-    fn tests(&self, space: &Path, stop: &Cancellation) -> Vec<String> {
+    fn tests(&self, place: &Place, space: &Path, stop: &Cancellation) -> Vec<String> {
         let list = |options: &[&str]| -> Vec<String> {
             let arguments = [&["--list", "--format", "terse"][..], options].concat();
-            let listed = ask(&self.start(&arguments, &space.join("list.profraw")), stop);
-            let listed = listed.unwrap_or_default();
+            let spec = self.start(&arguments, &space.join("list.profraw"));
+            let listed = ask(place, &spec, stop).unwrap_or_default();
             let names = listed
                 .lines()
                 .filter_map(|line| line.strip_suffix(": test"));
@@ -243,16 +253,12 @@ impl Program {
     }
 }
 
-impl Covering {
-    /// `build` is how coverage is measured for `request`.
-    pub(crate) fn new(
-        project: &Arc<Project>,
-        request: &Request<'_>,
-        mut build: ProcessSpec,
-        file: &Path,
-    ) -> Result<Self, String> {
-        let settings = request.build.map(CargoSettings::of).transpose()?;
-        let triple = settings::target_triple(&settings.unwrap_or_default(), request.facts)?;
+impl<'a> Covering<'a> {
+    pub(crate) fn new(place: &'a Place, asked: &'a FindCoveringTests) -> Result<Self, String> {
+        let project = &*asked.project;
+        let settings = asked.build.as_ref().map(CargoSettings::of).transpose()?;
+        let triple = settings::target_triple(&settings.unwrap_or_default(), &asked.facts)?;
+        let mut build = asked.spec.clone();
         let report = ["--json", "--skip-functions"];
         let at = (build.args.windows(report.len())).position(|arguments| arguments == report);
         let at = at.ok_or("Coverage invocation is missing its JSON output option")?;
@@ -260,14 +266,15 @@ impl Covering {
         build.args.splice(at..at + report.len(), messages);
         let libraries = ProcessSpec::new("rustc", &project.root).args(["--print", "target-libdir"]);
         Ok(Self {
-            project: Arc::clone(project),
+            place,
+            project,
             build,
             runner: format!("target.{}.runner", quoted(&triple)),
-            libraries: match Toolchain::from_facts(request.facts) {
+            libraries: match Toolchain::from_facts(&asked.facts) {
                 Some(toolchain) => toolchain.pin(libraries)?,
                 None => without_install(libraries),
             },
-            file: file.to_owned(),
+            file: &asked.file,
         })
     }
 
@@ -277,14 +284,13 @@ impl Covering {
         stop: &Cancellation,
         tell: &(dyn Fn(CoveringNews) + Sync),
     ) -> Result<(), String> {
-        let space = tempfile::Builder::new()
-            .prefix("retrowork-covering-")
-            .tempdir()
+        let files = self.place.files();
+        let space = TemporaryFolder::new(files, &env::temp_dir(), "retrowork-covering-")
             .map_err(|error| format!("Cannot create a folder for the coverage: {error}"))?;
         let built = self.build(space.path(), stop, tell)?;
         let mut tests: Vec<_> = (built.programs.iter())
             .flat_map(|program| {
-                let names = program.tests(space.path(), stop);
+                let names = program.tests(self.place, space.path(), stop);
                 names.into_iter().map(move |name| (program, name))
             })
             .collect();
@@ -294,7 +300,7 @@ impl Covering {
         // The user is waiting for those of the file.
         tests.sort_by_cached_key(|(program, name)| {
             let main = self.main_source(&program.scope);
-            Reverse(main.map_or(0, |main| nearness(name, main, &self.file)))
+            Reverse(main.map_or(0, |main| nearness(name, main, self.file)))
         });
         tell(CoveringNews::Built {
             tests: tests.len(),
@@ -341,11 +347,11 @@ impl Covering {
         space: &Path,
         stop: &Cancellation,
         tell: &(dyn Fn(CoveringNews) + Sync),
-    ) -> Result<Built, String> {
+    ) -> Result<Built<'a>, String> {
         let mut sources = self.sources();
         for number in 0..MAX_BUILDS {
             let records = space.join(format!("records-{number}"));
-            fs::create_dir(&records)
+            (self.place.files().create_dir(&records))
                 .map_err(|error| format!("Cannot create {}: {error}", records.display()))?;
             let log = self.build_once(&records, stop, tell)?;
             let before = std::mem::replace(&mut sources, self.sources());
@@ -355,10 +361,11 @@ impl Covering {
             let programs = self.programs(&records, &log.tests)?;
             let chosen =
                 |variable: &str| Some(programs.first()?.environment.get(variable)?.clone());
-            let libraries = ask(&self.libraries, stop)?;
+            let libraries = ask(self.place, &self.libraries, stop)?;
             let tools = Path::new(libraries.trim()).with_file_name("bin");
             let tool = |name: &str| tools.join(name).to_string_lossy().into_owned();
             return Ok(Built {
+                place: self.place,
                 // cargo-llvm-cov looks at the same variables.
                 merge: chosen("LLVM_PROFDATA").unwrap_or_else(|| tool("llvm-profdata")),
                 export: chosen("LLVM_COV").unwrap_or_else(|| tool("llvm-cov")),
@@ -386,8 +393,9 @@ impl Covering {
         spec.args
             .push(format!("--config={}=[{recorder}]", self.runner));
         let mut log = Log::default();
-        let outcome = task::follow(&here(), &spec, task::MAX_STDOUT_RECORD_BYTES, |line| {
-            if let Some(doing) = line.and_then(|line| log.read(line, &self.project)) {
+        let outcome = task::follow(self.place, &spec, task::MAX_STDOUT_RECORD_BYTES, |line| {
+            let files = self.place.files();
+            if let Some(doing) = line.and_then(|line| log.read(files, self.project, line)) {
                 tell(CoveringNews::Building(doing.to_owned()));
             }
             !stop.is_cancelled()
@@ -402,11 +410,12 @@ impl Covering {
     /// The programs with tests that Cargo would have started, in the order of their
     /// targets.
     fn programs(&self, records: &Path, tests: &[(PathBuf, Scope)]) -> Result<Vec<Program>, String> {
-        let records = fs::read_dir(records).map_err(|error| error.to_string())?;
-        let mut programs: Vec<_> = (records.flatten())
-            .map(|entry| entry.path())
+        let files = self.place.files();
+        let written = (files.read_dir(records)).map_err(|error| error.to_string())?;
+        let mut programs: Vec<_> = (written.flatten())
+            .map(|entry| records.join(entry.name))
             .filter(|path| path.extension().is_some_and(|extension| extension == "run"))
-            .filter_map(|path| Program::recorded(&path, tests, &self.build))
+            .filter_map(|path| Program::recorded(files, &path, tests, &self.build))
             .collect();
         if programs.is_empty() && !tests.is_empty() {
             return Err(
@@ -432,24 +441,32 @@ impl Covering {
 
     /// The sources of the package, by their real paths.
     fn sources(&self) -> BTreeMap<PathBuf, String> {
-        let unit = self.project.unit_of(&self.file);
+        let files = self.place.files();
+        let unit = self.project.unit_of(self.file);
         let Some(folder) = unit.and_then(|unit| unit.manifest.parent()) else {
             return BTreeMap::new();
         };
         // Folders that tools build into have this file.
-        let is_source = |entry: &DirEntry| !entry.path().join("CACHEDIR.TAG").exists();
-        let files = WalkBuilder::new(folder).filter_entry(is_source).build();
-        (files.flatten().map(DirEntry::into_path))
+        let built = {
+            let files = Files::clone(files);
+            move |entry: &DirEntry| files.exists(&entry.path().join("CACHEDIR.TAG"))
+        };
+        let found = (WalkBuilder::new(folder))
+            .filter_entry(move |entry| !built(entry))
+            .build();
+        (found.flatten().map(DirEntry::into_path))
             .filter(|path| path.extension().is_some_and(|extension| extension == "rs"))
-            .filter(|path| path.metadata().is_ok_and(|file| file.len() <= MAX_SOURCE))
             // Another package can be in a folder below.
             .filter(|path| self.project.unit_of(path) == unit)
-            .filter_map(|path| Some((path.canonicalize().ok()?, fs::read_to_string(path).ok()?)))
+            .filter_map(|path| {
+                let text = files.read_to_string_up_to(&path, MAX_SOURCE).ok()?;
+                Some((files.canonicalize(&path).ok()?, text))
+            })
             .collect()
     }
 }
 
-impl Built {
+impl Built<'_> {
     /// Runs one test by itself. No other one has the same `number`.
     fn run(
         &self,
@@ -458,19 +475,20 @@ impl Built {
         number: usize,
         stop: &Cancellation,
     ) -> CoveringTest {
+        let files = self.place.files();
         let folder = self.space.join(number.to_string());
         let mut passed = false;
         let mut lines = || {
-            fs::create_dir(&folder).map_err(|error| error.to_string())?;
+            (files.create_dir(&folder)).map_err(|error| error.to_string())?;
             // Each program that the test starts writes a file of its own.
             let spec = program.start(&["--exact", name], &folder.join("%p.profraw"));
-            let ran = task::capture_with_cancel(&here(), &spec, MAX_OUTPUT, MAX_TIME, stop)?;
+            let ran = task::capture_with_cancel(self.place, &spec, MAX_OUTPUT, MAX_TIME, stop)?;
             passed = ran.outcome.succeeded();
             self.lines(program, &folder, stop)
         };
         let lines = lines();
         // The profiles are large. A folder that stays is deleted with the others.
-        let _ = fs::remove_dir_all(&folder);
+        let _ = files.remove_dir_all(&folder);
         CoveringTest {
             name: name.to_owned(),
             scope: program.scope.clone(),
@@ -487,9 +505,9 @@ impl Built {
         stop: &Cancellation,
     ) -> Result<Vec<SourceLines>, String> {
         let text = |path: &Path| path.to_string_lossy().into_owned();
-        let profiles = fs::read_dir(folder).map_err(|error| error.to_string())?;
+        let profiles = (self.place.files().read_dir(folder)).map_err(|error| error.to_string())?;
         let profiles: Vec<_> = (profiles.flatten())
-            .map(|entry| text(&entry.path()))
+            .map(|entry| text(&folder.join(entry.name)))
             .collect();
         if profiles.is_empty() {
             return Err("it ended without telling what it ran".into());
@@ -498,7 +516,7 @@ impl Built {
         let merge = ProcessSpec::new(&self.merge, folder)
             .args(["merge", "-sparse", "-o", &merged])
             .args(&profiles);
-        ask(&merge, stop)?;
+        ask(self.place, &merge, stop)?;
         let mut export = ProcessSpec::new(&self.export, folder)
             .args([
                 "export",
@@ -513,7 +531,7 @@ impl Built {
             export = export.args(others);
         }
         let export = export.args(self.sources.keys().map(|path| text(path)));
-        let mut lines = coverage::lines_run(&ask(&export, stop)?)?;
+        let mut lines = coverage::lines_run(&ask(self.place, &export, stop)?)?;
         lines.retain(|(path, runs)| !runs.is_empty() && self.sources.contains_key(path));
         Ok(lines)
     }

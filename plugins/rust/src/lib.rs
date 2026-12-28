@@ -40,12 +40,12 @@ use std::{
 use policy::Policy;
 use retrowork_cargo::{CargoSettings, Toolchain, locate_workspace, workspace_root};
 use retrowork_editor::{ClosingPair, SourceLanguage, SourceLanguages};
-use retrowork_host::task::ProcessSpec;
+use retrowork_host::{task::ProcessSpec, work::Works};
 use retrowork_language_server::{LanguageServers, MAX_RESULTS, ResolvedWorkspace, ServerSpec};
 use retrowork_platform::{
-    ActivationContext, ActivationError, Dependency, Module, ModuleManifest, SettingDefinition,
+    ActivationContext, ActivationError, Dependency, Module, ModuleManifest, SettingDefinition, here,
 };
-use retrowork_projects::{BuildConfiguration, Language, ProjectWorkspace};
+use retrowork_projects::{BuildConfiguration, Language, ProjectWorkspace, share_language};
 use save_checks::SaveChecks;
 use semver::Version;
 use serde_json::{Value, json};
@@ -217,11 +217,12 @@ fn resolve_analyzer(
     command: Option<ProcessSpec>,
     cancellation: &retrowork_host::work::Cancellation,
 ) -> Result<ResolvedWorkspace, String> {
+    let place = here();
     let root = match command {
-        Some(command) => locate_workspace(command, cancellation)?,
-        None => workspace_root(folder, cancellation)?,
+        Some(command) => locate_workspace(&place, command, cancellation)?,
+        None => workspace_root(&place, folder, cancellation)?,
     };
-    let process = Toolchain::probe(&root, cancellation).analyzer(&root);
+    let process = Toolchain::probe(&place, &root, cancellation).analyzer(&root);
     Ok(ResolvedWorkspace {
         root,
         process: Some(process),
@@ -250,6 +251,12 @@ impl Module for RustModule {
             .depends_on(Dependency::literal(retrowork_projects::MODULE_ID, "^0.1"))
             .depends_on(Dependency::literal(retrowork_cargo::MODULE_ID, "^0.1"))
             .depends_on(Dependency::literal(retrowork_editor::MODULE_ID, "^0.1"))
+    }
+
+    fn works(&self, works: &mut Works) {
+        for extension in EXTENSIONS {
+            share_language(works, extension, KNOWN);
+        }
     }
 
     fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
@@ -336,9 +343,6 @@ impl Module for RustModule {
         macro_expansion::contribute(cx, &servers, &workspace)?;
         let modules = modules::contribute(cx, &workspace, &servers)?;
         test_code::contribute(cx)?;
-        for extension in EXTENSIONS {
-            workspace.register_language(cx, extension, KNOWN)?;
-        }
         let projects = Rc::downgrade(&workspace);
         servers.register_project_names(cx, move || {
             projects

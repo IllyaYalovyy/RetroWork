@@ -2,8 +2,6 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::BTreeMap,
-    ffi::OsString,
     io,
     path::Path,
     rc::Rc,
@@ -12,9 +10,11 @@ use std::{
 
 use retrowork_platform::{
     Answer, CommandContext, CommandError, DesktopRequest, DocumentObserver, FocusTarget,
-    ModuleResource, Question, Setting, Shell, Tone, services::Inbox,
+    ModuleResource, Question, Setting, Shell, Tone, host::Host, services::Inbox,
 };
-use retrowork_projects::{ProjectWorkspace, ShellPlace, TerminalProgram};
+use retrowork_projects::{
+    FindTerminalCommand, ProjectWorkspace, ShellPlace, TerminalCommand, TerminalProgram,
+};
 use serde_json::Value;
 
 use crate::{
@@ -29,6 +29,8 @@ pub struct Terminals {
     workspace: Rc<ProjectWorkspace>,
     shell: Setting<String>,
     inbox: Inbox,
+    /// The computer with the files of the projects.
+    host: Host,
     wishes: Rc<Wishes>,
     state: RefCell<State>,
 }
@@ -90,11 +92,13 @@ impl Terminals {
         workspace: Rc<ProjectWorkspace>,
         shell: Setting<String>,
         inbox: Inbox,
+        host: Host,
     ) -> Self {
         Self {
             workspace,
             shell,
             inbox,
+            host,
             wishes: Rc::default(),
             state: RefCell::default(),
         }
@@ -180,10 +184,8 @@ impl Terminals {
     fn start(&self, place: ShellPlace) {
         let shell = Some(self.shell.get()).filter(|shell| !shell.is_empty());
         self.wishes.keyboard.set(true);
-        self.launch(&place.folder.clone(), None, true, move || {
-            let command = place.command(shell.map(OsString::from));
-            (command, BTreeMap::new())
-        });
+        let folder = place.folder.as_deref().map(name_of);
+        self.launch(folder.unwrap_or_default(), None, true, place.shell(shell));
     }
 
     /// Runs a program of a project. It takes the place of its last run, if that
@@ -199,29 +201,26 @@ impl Terminals {
         self.wishes
             .keyboard
             .set(program.takes_keyboard && !is_typing);
-        let folder = program.folder().to_owned();
         let name = Some(program.title.clone());
-        self.launch(&folder, name, !is_typing, move || program.command());
+        self.launch(String::new(), name, !is_typing, program.command());
     }
 
-    /// Opens a terminal in `folder` for `program`, or for a shell without one.
-    /// `command` returns what to start, with its arguments and its variables. It
-    /// is called on another thread.
+    /// Opens a terminal for `program`, or for a shell without one. The folder is
+    /// called `folder` until something runs in it.
     fn launch(
         &self,
-        folder: &Path,
+        folder: String,
         program: Option<String>,
         in_front: bool,
-        command: impl FnOnce() -> (Vec<OsString>, BTreeMap<String, String>) + Send + 'static,
+        command: FindTerminalCommand,
     ) {
-        let is_shell = program.is_none();
         let id = {
             let mut state = self.state.borrow_mut();
             state.last_id += 1;
             state.problem = None;
             let terminal = Terminal {
                 id: state.last_id,
-                folder: name_of(folder),
+                folder,
                 program,
                 screen: None,
             };
@@ -235,17 +234,34 @@ impl Terminals {
             }
             state.last_id
         };
-        let folder = folder.to_owned();
+        let asked = self.host.ask(command, move |command, cx| {
+            let terminals = cx.services.get::<Terminals>();
+            let terminals = terminals.expect("only its end takes the service");
+            match command {
+                Ok(command) => terminals.start_in(id, command),
+                Err(error) => terminals.started(id, Err(io::Error::other(error)), cx.shell),
+            }
+        });
+        asked.detach();
+    }
+
+    /// Starts `command` in the terminal with this id, unless it was closed.
+    fn start_in(&self, id: u64, command: TerminalCommand) {
+        let state = &mut *self.state.borrow_mut();
+        let mut terminals = state.terminals.iter_mut();
+        let Some(terminal) = terminals.find(|terminal| terminal.id == id) else {
+            return;
+        };
+        terminal.folder = name_of(&command.folder);
+        let start = Start {
+            command: command.words,
+            folder: command.folder.into(),
+            environment: command.environment,
+            is_shell: terminal.program.is_none(),
+        };
         let inbox = self.inbox.clone();
         let start = move || {
             let news = inbox.clone();
-            let (command, environment) = command();
-            let start = Start {
-                command,
-                folder,
-                environment,
-                is_shell,
-            };
             let screen = Screen::start(start, move |it| tell(&news, id, it));
             let _ = inbox.post_blocking(Box::new(move |cx| {
                 if let Some(terminals) = cx.services.get::<Terminals>() {

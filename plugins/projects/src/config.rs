@@ -1,11 +1,13 @@
 //! Portable project metadata and its non-overwriting publication.
 
-use serde::{Deserialize, Serialize};
 use std::{
-    fs,
-    io::{Read, Write},
+    io::ErrorKind,
     path::{Component, Path, PathBuf},
 };
+
+use retrowork_host::files::Files;
+use retrowork_platform::document_file;
+use serde::{Deserialize, Serialize};
 
 /// Project metadata relative to the project directory.
 pub const CONFIG_PATH: &str = ".retrowork/project.toml";
@@ -14,12 +16,13 @@ pub(crate) const MISSING_CONFIGURATION: &str =
 /// The configuration of a project that is open was removed.
 pub(crate) const LOST_CONFIGURATION: &str = "the project's RetroWork configuration is gone; restore it, or close the project and use File > Open Folder";
 const MAX_BYTES: u64 = 64 * 1024;
+const TOO_LARGE: &str = "project configuration is too large";
 
-/// Tells the user which open project has a configuration that cannot be used,
-/// why, and how to recover.
+/// Tells the user which open project has a configuration that cannot be used, why, and
+/// what helps.
 pub(crate) fn unusable(root: &Path, reason: &str) -> String {
     format!(
-        "Cannot use the configuration of {}:\n{reason}\nFix or restore it, then use File > Open Folder again.",
+        "Cannot use the configuration of {}:\n{reason}\nFix or restore the file. It counts as soon as it is right.",
         root.display()
     )
 }
@@ -105,6 +108,11 @@ impl ProjectConfig {
         }
     }
 
+    /// The metadata of a project that has none yet.
+    pub(crate) fn of(project: &crate::Project) -> Self {
+        Self::new(project.name.clone(), project.provider.clone(), Vec::new())
+    }
+
     /// Rejects unsupported versions, invalid names and escaping or duplicate paths.
     pub fn validate(&self) -> Result<(), String> {
         if self.version != 1 {
@@ -142,93 +150,73 @@ impl ProjectConfig {
 
     /// Reads and checks bounded metadata. Missing metadata directs the user
     /// to Open Folder.
-    pub fn load(directory: &Path) -> Result<Self, String> {
-        Self::parse(&Self::read_text(directory)?)
+    pub fn load(files: &Files, directory: &Path) -> Result<Self, String> {
+        let text = Self::read_text(files, directory)?;
+        Self::parse(&text.ok_or(MISSING_CONFIGURATION)?)
     }
 
     /// Reads and checks metadata from the text of a configuration file.
     pub fn parse(text: &str) -> Result<Self, String> {
-        Self::check_text_size(text)?;
+        if text.len() as u64 > MAX_BYTES {
+            return Err(TOO_LARGE.into());
+        }
         let config: Self =
             toml::from_str(text).map_err(|e| format!("invalid project configuration: {e}"))?;
         config.validate()?;
         Ok(config)
     }
 
-    /// The text of the configuration file in `directory`, at most 64 KiB.
-    pub fn read_text(directory: &Path) -> Result<String, String> {
-        Self::read_optional_text(directory)?.ok_or_else(|| MISSING_CONFIGURATION.to_owned())
-    }
-
-    /// Reads bounded metadata text, allowing the file to be absent. Errors
-    /// name the file inside its project; callers name the project.
-    pub(crate) fn read_optional_text(directory: &Path) -> Result<Option<String>, String> {
+    /// The text of the configuration file in `directory`, or `None` if there is no
+    /// file. Errors name the file inside its project; callers name the project.
+    pub(crate) fn read_text(files: &Files, directory: &Path) -> Result<Option<String>, String> {
         let path = directory.join(CONFIG_PATH);
-        let file = match fs::File::open(&path) {
-            Ok(file) => file,
+        match files.read_to_string_up_to(&path, MAX_BYTES) {
+            Ok(text) => Ok(Some(text)),
             // A link to a missing file is configuration that cannot be read.
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound && !path.is_symlink() => {
-                return Ok(None);
+            Err(error)
+                if error.kind() == ErrorKind::NotFound
+                    && files.symlink_metadata(&path).is_err() =>
+            {
+                Ok(None)
             }
-            Err(error) => return Err(format!("cannot read {CONFIG_PATH}: {error}")),
-        };
-        let mut text = String::new();
-        file.take(MAX_BYTES + 1)
-            .read_to_string(&mut text)
-            .map_err(|error| format!("cannot read {CONFIG_PATH}: {error}"))?;
-        Self::check_text_size(&text)?;
-        Ok(Some(text))
-    }
-
-    fn check_text_size(text: &str) -> Result<(), String> {
-        if text.len() as u64 > MAX_BYTES {
-            Err("project configuration is too large".into())
-        } else {
-            Ok(())
+            Err(error) if error.kind() == ErrorKind::FileTooLarge => Err(TOO_LARGE.into()),
+            Err(error) => Err(format!("cannot read {CONFIG_PATH}: {error}")),
         }
     }
 
-    /// Atomically publishes new metadata without replacing existing configuration.
-    pub fn create(&self, directory: &Path) -> Result<(), String> {
+    /// Makes the configuration file of a project, unless there is one, and returns
+    /// its text. Leaves nothing behind when that fails.
+    pub fn create(&self, files: &Files, directory: &Path) -> Result<String, String> {
         self.validate()?;
-        Self::publish(directory, &self.to_text()?)
+        let text = self.to_text()?;
+        let path = directory.join(CONFIG_PATH);
+        let failed = |reason: String| format!("cannot create {}: {reason}", path.display());
+        let parent = directory.join(".retrowork");
+        let is_new = match files.create_dir(&parent) {
+            Ok(()) => true,
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => false,
+            Err(error) => return Err(failed(error.to_string())),
+        };
+        let is_link = || {
+            files
+                .symlink_metadata(&parent)
+                .map(|found| found.is_symlink())
+        };
+        let written = match is_link() {
+            Ok(true) => Err("project metadata directory must not be a symbolic link".into()),
+            Ok(false) => document_file::create(files, &path, &text)
+                .map_err(|error| failed(error.to_string())),
+            Err(error) => Err(failed(error.to_string())),
+        };
+        if written.is_err() && is_new {
+            let _ = files.remove_dir(&parent);
+        }
+        written.map(|()| text)
     }
 
     /// The text of a new configuration file.
     pub(crate) fn to_text(&self) -> Result<String, String> {
         toml::to_string_pretty(self).map_err(|error| error.to_string())
-    }
-
-    /// Atomically creates the configuration file with checked `text`. Refuses
-    /// to replace one, and leaves nothing behind on failure.
-    pub(crate) fn publish(directory: &Path, text: &str) -> Result<(), String> {
-        let path = directory.join(CONFIG_PATH);
-        let failed = |error: std::io::Error| format!("cannot create {}: {error}", path.display());
-        let parent = directory.join(".retrowork");
-        let created = match fs::create_dir(&parent) {
-            Ok(()) => true,
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => false,
-            Err(error) => return Err(failed(error)),
-        };
-        let result = (|| {
-            if fs::symlink_metadata(&parent)
-                .map_err(failed)?
-                .file_type()
-                .is_symlink()
-            {
-                return Err("project metadata directory must not be a symbolic link".into());
-            }
-            let mut file = tempfile::NamedTempFile::new_in(&parent).map_err(failed)?;
-            file.write_all(text.as_bytes()).map_err(failed)?;
-            file.as_file().sync_all().map_err(failed)?;
-            file.persist_noclobber(&path)
-                .map_err(|error| failed(error.error))?;
-            Ok(())
-        })();
-        if result.is_err() && created {
-            let _ = fs::remove_dir(parent);
-        }
-        result
     }
 }
 
@@ -290,15 +278,20 @@ pub fn conventional_roots(project: &crate::Project) -> Vec<LogicalRoot> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
+    use retrowork_platform::here;
+
     use super::*;
+
+    fn load(directory: &Path) -> Result<ProjectConfig, String> {
+        ProjectConfig::load(here().files(), directory)
+    }
+
     #[test]
     fn import_round_trips_and_never_replaces_existing_metadata() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(
-            ProjectConfig::load(dir.path())
-                .unwrap_err()
-                .contains("Open Folder")
-        );
+        assert!(load(dir.path()).unwrap_err().contains("Open Folder"));
         let config = ProjectConfig::new(
             "Example".into(),
             "cargo".into(),
@@ -307,14 +300,14 @@ mod tests {
                 path: "src".into(),
             }],
         );
-        config.create(dir.path()).unwrap();
-        assert_eq!(ProjectConfig::load(dir.path()).unwrap(), config);
+        config.create(here().files(), dir.path()).unwrap();
+        assert_eq!(load(dir.path()).unwrap(), config);
         assert!(
             ProjectConfig::new("Other".into(), "ninja".into(), vec![])
-                .create(dir.path())
+                .create(here().files(), dir.path())
                 .is_err()
         );
-        assert_eq!(ProjectConfig::load(dir.path()).unwrap(), config);
+        assert_eq!(load(dir.path()).unwrap(), config);
     }
     #[test]
     fn invalid_metadata_is_rejected_without_writing() {
@@ -325,7 +318,7 @@ mod tests {
                 group: Group::Sources,
                 path: path.into(),
             }];
-            assert!(config.create(dir.path()).is_err());
+            assert!(config.create(here().files(), dir.path()).is_err());
         }
         config.roots.clear();
         config.version = 99;
@@ -348,7 +341,7 @@ mod tests {
             "version = 1\nname = 'a'\nprovider = 'cargo'\nunknown = true".into(),
         ] {
             fs::write(dir.path().join(CONFIG_PATH), content).unwrap();
-            assert!(ProjectConfig::load(dir.path()).is_err());
+            assert!(load(dir.path()).is_err());
         }
     }
 }
