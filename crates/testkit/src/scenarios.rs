@@ -66,6 +66,7 @@ pub use rust::*;
 pub use editable_git_change_review::{git_fixture, seed_git};
 pub use editor_groups::{arrange_groups, expect_arranged_groups};
 pub use external_terminal::seed_terminal;
+pub use settings_precedence_and_live_reload::choose_theme;
 
 /// Passes the scenario modules, by tier, to the macro `$then` as
 /// `headless: a, b; native: c, d;`. Native scenarios are listed in the order

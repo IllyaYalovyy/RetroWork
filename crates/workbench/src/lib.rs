@@ -24,7 +24,7 @@ pub mod toolbar;
 mod workbench;
 
 pub use appearance::{SCALE_SETTING, THEME_SETTING, ThemeChoice};
-pub use theme::{CHROME_HEIGHT, px};
+pub use theme::{CHROME_HEIGHT, contrast, px, readable};
 pub use workbench::{KEY_CONTEXT, RunCommand, Workbench, init, open_workbench};
 
 /// Native plugin view registration and rendering.

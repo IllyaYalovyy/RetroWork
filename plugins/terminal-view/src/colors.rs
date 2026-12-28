@@ -4,9 +4,7 @@ use std::cell::RefCell;
 
 use gpui::{Hsla, Rgba, component::Theme};
 use retrowork_terminal::{Color, NamedColor, Rgb};
-
-/// The least contrast of text with what is behind it.
-const LEAST_CONTRAST: f32 = 4.5;
+use retrowork_workbench::readable;
 
 const BLACK: Rgba = grey(0.);
 const WHITE: Rgba = grey(1.);
@@ -131,39 +129,10 @@ fn mix(color: Rgba, other: Rgba, share: f32) -> Rgba {
     color.blend(Rgba { a: share, ..other })
 }
 
-/// `color`, or the nearest one to it that can be read on `background`.
-fn readable(color: Rgba, background: Rgba) -> Rgba {
-    let goal = if contrast(WHITE, background) > contrast(BLACK, background) {
-        WHITE
-    } else {
-        BLACK
-    };
-    (0..10u8)
-        .map(|tenth| mix(color, goal, f32::from(tenth) / 10.))
-        .find(|mixed| contrast(*mixed, background) >= LEAST_CONTRAST)
-        .unwrap_or(goal)
-}
-
-/// How far two colours are apart in brightness, from 1 to 21.
-fn contrast(one: Rgba, other: Rgba) -> f32 {
-    let (one, other) = (luminance(one), luminance(other));
-    (one.max(other) + 0.05) / (one.min(other) + 0.05)
-}
-
-fn luminance(color: Rgba) -> f32 {
-    let light = |share: f32| {
-        if share <= 0.04045 {
-            share / 12.92
-        } else {
-            ((share + 0.055) / 1.055).powf(2.4)
-        }
-    };
-    0.2126 * light(color.r) + 0.7152 * light(color.g) + 0.0722 * light(color.b)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use retrowork_workbench::contrast;
 
     #[test]
     fn text_can_be_read_on_every_background() {

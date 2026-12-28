@@ -31,6 +31,10 @@ toml = { workspace = true }
 shlex = { workspace = true }
 url = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Use the same desktop portal client and executor as GPUI on Linux.
+ashpd = { version = "0.13", default-features = false, features = ["async-io", "settings"] }
+
 [dev-dependencies]
 # GPUI's headless test platform, for unit tests of the editor lifecycle.
 gpui = { workspace = true, features = ["test-support"] }

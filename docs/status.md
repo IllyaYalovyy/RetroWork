@@ -518,9 +518,8 @@ to closed files, but the marks of such a file are right when it is opened.
 - Editor and appearance settings: `editor.font-family`, `editor.font-size`,
   `editor.tab-width`, `editor.insert-spaces`, `editor.soft-wrap`,
   `editor.show-whitespace`, `editor.indent-guides`, `workbench.scale` and
-  `workbench.theme` (`light`, `dark`, `system`, or the name of one of two
-  themes with a high contrast or of a theme file) apply to the open editors
-  and the whole workbench when the settings file is saved. Tab and automatic
+  `workbench.theme` (`light`, `dark`, `system` or a named theme) apply to the
+  open editors and the whole workbench when the settings file is saved. Tab and automatic
   indent insert the indentation in effect; a `rustfmt.toml` (Rust files) and
   then an `.editorconfig` take precedence over the two indentation settings,
   and the status line shows the result and its origin. See [Editor and
@@ -1079,6 +1078,11 @@ brings the default back.
 
 ### Editor and appearance
 
+- **Themes.** View > Theme offers light and dark versions of COSMIC, COSMIC
+  Ember, GNOME Adwaita, KDE Breeze and High Contrast, plus user themes.
+  COSMIC Auto follows light and dark mode and uses the desktop accent when
+  the Linux Settings portal provides one. Same as the Desktop follows mode
+  with the original Light and Dark palettes.
 - **Settings.** `editor.font-family` (empty: the theme's monospace font),
   `editor.font-size` (6–72, default 13), `editor.tab-width` (1–16, default 4),
   `editor.insert-spaces` (default true), `editor.soft-wrap` (default false),

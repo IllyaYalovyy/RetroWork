@@ -1823,10 +1823,11 @@ change after which they were made, and makes them again when it is another
 one.
 
 **Themes.** `"light"` and `"dark"` are the two themes of the library, and
-`"system"` is the one of them that the desktop asks for. Any other value is
-the name of a theme in the library's file format: of the two in
-`crates/workbench/themes/high-contrast.json`, or of those in the folder
-`themes` beside the user's settings file. `Settings::watch_user_folder`
+`"system"` is the one of them that the desktop asks for. Named themes use the
+library's file format. They come from `crates/workbench/themes/high-contrast.json`,
+`crates/workbench/themes/desktops.json` and the folder `themes` beside the user's
+settings file. User themes take precedence over the desktop palettes.
+`Settings::watch_user_folder`
 watches that folder, and all of its files are read again after a change, at
 most 64 of up to 256 KiB. A file that cannot be read, a theme without a name
 and a name that is taken are told in Output, and so are those colours of the
@@ -1835,6 +1836,14 @@ the chosen name, the former one stays, so that a file can be replaced. The
 colours for the meaning of names and for the changes in a review are chosen
 for the two themes of the library. With a named theme they are its colours for
 the syntax and its hues.
+
+**COSMIC Auto.** The window's appearance selects the bundled COSMIC Light or
+Dark palette. On Linux a background task subscribes to the Settings portal's
+accent changes and reads the initial accent. The workbench receives updates
+through a bounded channel and applies them to a copy of the palette. Switching
+away drops the subscription and the colour. Without a portal or a valid
+accent the palette keeps its own colours. Changes to the desktop never write
+to the settings file.
 
 **Scale.** Sizes in the workbench and in the plugins that draw are written as
 they are at 100%. `retrowork_workbench::px` turns them into pixels of the

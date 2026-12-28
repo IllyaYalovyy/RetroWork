@@ -91,7 +91,7 @@ pub struct RunCommand {
 /// Initialises GPUI Kit and the workbench theme. Call once per application.
 pub fn init(cx: &mut App) {
     gpui::init(cx);
-    Look::default().apply(None, cx);
+    Look::default().apply(None, None, cx);
     menus::bind_keys(cx);
     render::bind_table_keys(cx);
 }
@@ -270,6 +270,10 @@ pub struct Workbench {
     side_by_side: Option<Rc<Setting<review::sides::SideBySide>>>,
     /// The look the component library was last set to.
     look: Option<Look>,
+    /// The latest accent and its subscription live only as long as COSMIC Auto.
+    desktop_accent: Option<gpui::Rgba>,
+    #[cfg(target_os = "linux")]
+    accent_watch: Option<Task<()>>,
     /// The sizes of the shown docks the panels were last built for.
     seen_docks: render::ShownDocks,
     /// The docks beside a divider the user let go of, with their sizes before.
@@ -408,7 +412,7 @@ impl Workbench {
                 // The desktop matters only to a workbench that follows it.
                 if this.look.as_ref().is_some_and(Look::follows_desktop) {
                     this.look = None;
-                    this.apply_look(Some(window), cx);
+                    this.apply_look(window, cx);
                 }
             });
         });
@@ -500,10 +504,13 @@ impl Workbench {
             appearance,
             side_by_side,
             look: None,
+            desktop_accent: None,
+            #[cfg(target_os = "linux")]
+            accent_watch: None,
             dock_height: None,
             dock_epoch: 0,
         };
-        workbench.apply_look(Some(window), cx);
+        workbench.apply_look(window, cx);
         workbench.sync_filter_input(window, cx);
         // Offers recovered changes once the window can show a dialog.
         cx.defer_in(window, |this, window, cx| this.after_change(window, cx));
@@ -806,17 +813,55 @@ impl Workbench {
 
     /// Sets the component library's theme to the look the user chose, when that
     /// changed since it was last set. The library repaints every window.
-    fn apply_look(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+    fn apply_look(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let look = (self.appearance.as_ref()).map_or_else(Look::default, |appearance| {
-            appearance.look(&self.platform, self.look.as_ref())
+            appearance.look(
+                &self.platform,
+                self.look.as_ref(),
+                window.appearance().into(),
+            )
         });
         if self.look.as_ref() == Some(&look) {
             return;
         }
-        look.apply(window, cx);
+        #[cfg(target_os = "linux")]
+        if !look.cosmic_auto {
+            self.accent_watch = None;
+            self.desktop_accent = None;
+        } else if self.accent_watch.is_none() && !cx.is_test() {
+            self.accent_watch = Some(Self::watch_accent(window, cx));
+        }
+        look.apply(Some(window), self.desktop_accent, cx);
         // The panels of the docks have the sizes of the scale before.
         self.dock_epoch += 1;
         self.look = Some(look);
+    }
+
+    /// Receive portal updates off the UI thread. Dropping the window's task
+    /// cancels the listener and releases the subscription.
+    #[cfg(target_os = "linux")]
+    fn watch_accent(window: &Window, cx: &mut Context<Self>) -> Task<()> {
+        let (send, mut colors) = futures::channel::mpsc::channel(1);
+        let listener = cx
+            .background_executor()
+            .spawn(crate::appearance::send_accents(send));
+        cx.spawn_in(window, async move |this, cx| {
+            let _listener = listener;
+            while let Some(color) = colors.next().await {
+                let alive = this.update_in(cx, |this, window, cx| {
+                    if let Some(look) = &this.look
+                        && look.cosmic_auto
+                        && color != this.desktop_accent
+                    {
+                        this.desktop_accent = color;
+                        look.apply(Some(window), color, cx);
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
     }
 
     /// Puts the document in front and its project into the title of the window.
@@ -842,7 +887,7 @@ impl Workbench {
     /// Applies what the platform asked of the front end after any change.
     pub(crate) fn after_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.name_window(window);
-        self.apply_look(Some(window), cx);
+        self.apply_look(window, cx);
         self.keymap.reload(&self.platform, cx);
         // The keyboard goes to a document that comes to the front, and to a field of
         // that only then.

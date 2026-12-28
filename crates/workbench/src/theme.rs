@@ -63,6 +63,38 @@ struct Palette {
     named: [Rgba; 6],
 }
 
+/// Adjusts an opaque text colour toward black or white in steps of 10%
+/// until its contrast against the given solid background reaches 4.5 to 1.
+pub fn readable(color: Rgba, background: Rgba) -> Rgba {
+    let (white, black) = (gpui::white().to_rgb(), gpui::black().to_rgb());
+    let goal = if contrast(white, background) > contrast(black, background) {
+        white
+    } else {
+        black
+    };
+    (0..10u8)
+        .map(|tenth| color.blend(goal.alpha(f32::from(tenth) / 10.)))
+        .find(|mixed| contrast(*mixed, background) >= 4.5)
+        .unwrap_or(goal)
+}
+
+/// How far two colours are apart in brightness, from 1 to 21.
+pub fn contrast(one: Rgba, other: Rgba) -> f32 {
+    let (one, other) = (luminance(one), luminance(other));
+    (one.max(other) + 0.05) / (one.min(other) + 0.05)
+}
+
+fn luminance(color: Rgba) -> f32 {
+    let light = |share: f32| {
+        if share <= 0.04045 {
+            share / 12.92
+        } else {
+            ((share + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * light(color.r) + 0.7152 * light(color.g) + 0.0722 * light(color.b)
+}
+
 /// The colour `signal` pulled toward the one of the text, so that it stays
 /// readable on the surface in both light and dark themes. They are mixed as
 /// light, since a mix of hues would be another colour.

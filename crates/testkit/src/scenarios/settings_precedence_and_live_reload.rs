@@ -10,6 +10,8 @@ pub(super) const SCENARIO: NativeScenario = NativeScenario {
         "settings-listed",
         "value-changed",
         "theme-chosen",
+        "cosmic-auto",
+        "cosmic-ember",
         "project-value-shown",
         "invalid-file-named",
         "final",
@@ -46,6 +48,23 @@ fn find_setting(ui: &mut Ui<'_>, words: &str) -> Outcome {
     ui.expect_focused(SEARCH)?;
     ui.type_text(words)?;
     ui.expect_text(SEARCH, words)
+}
+
+/// Choose the theme through View, checking that the menu handled the click.
+pub fn choose_theme(ui: &mut Ui<'_>, id: &str) -> Outcome {
+    ui.click("menu.view")?;
+    ui.click("menu.view.theme")?;
+    let mark = ui.trace_mark()?;
+    ui.click(&format!("menu.view.theme.{id}"))?;
+    ui.expect_absent("menu.view.theme")?;
+    ui.expect_trace(
+        mark,
+        &[
+            ("ui.mouse_down", ""),
+            ("ui.activate", "menu.view.theme"),
+            ("command.executed", "workbench.choose-theme"),
+        ],
+    )
 }
 
 fn settings_precedence_and_live_reload(ui: &mut Ui<'_>) -> Outcome {
@@ -91,6 +110,12 @@ fn settings_precedence_and_live_reload(ui: &mut Ui<'_>) -> Outcome {
     ui.click(&format!("{THEME}.1"))?;
     ui.expect_text(THEME, "Dark")?;
     ui.checkpoint("theme-chosen")?;
+    choose_theme(ui, "cosmic-auto")?;
+    ui.expect_text(THEME, "COSMIC Auto")?;
+    ui.checkpoint("cosmic-auto")?;
+    choose_theme(ui, "cosmic-ember-dark")?;
+    ui.expect_text(THEME, "COSMIC Ember Dark")?;
+    ui.checkpoint("cosmic-ember")?;
     ui.click(&format!("{THEME}.reset"))?;
     ui.expect_text(THEME, "Light")?;
     ui.expect_absent(&format!("{THEME}.reset"))?;

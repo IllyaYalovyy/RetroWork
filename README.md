@@ -1099,12 +1099,27 @@ are read only at start-up say so and can be set only in your own file, because
 they are read before any project opens. Settings files are shared configuration:
 keep secrets and machine-local values out of them.
 
-Appearance and editing are settings too. `workbench.theme` is `"light"` (the
-default), `"dark"`, `"system"`, which follows the desktop's light or dark choice, or
-the name of another theme, such as `"High Contrast Light"` and
-`"High Contrast Dark"`. The whole workbench, the editor and the syntax colours change
-when the file is saved. **View > Theme** lists all themes and changes the setting
-without opening the file.
+Choose **View > Theme** to change the colours of the workbench, the editor and
+syntax highlighting together. On Fedora COSMIC, try **COSMIC Auto**. It follows
+the desktop's light or dark mode. On Linux it also picks up the desktop accent
+for links, buttons, focus rings, selections and the caret. RetroWork adjusts
+the accent for contrast and uses COSMIC teal if the desktop supplies no colour.
+
+For a fixed palette, choose **Light** or **Dark** within one of these families.
+
+| Family | Colours |
+| --- | --- |
+| COSMIC | Neutral grey panels and a teal accent |
+| COSMIC Ember | Warm ivory or plum panels with bronze or gold accents |
+| GNOME Adwaita | Soft neutrals, blue controls and violet keywords |
+| KDE Breeze | Cool grey panels, sky blue highlights and bold keywords |
+| High Contrast | Black and white surfaces with strong borders |
+
+The same choices work in Settings and in the settings file. Set
+`workbench.theme` to the displayed name, for example `"COSMIC Auto"` or
+`"KDE Breeze Dark"`. The original values are `"light"` (the default), `"dark"`
+and `"system"` (**Same as the Desktop**), which follows light or dark mode
+using the original colours. Changes take effect when you save the file.
 
 More themes come from files in the folder `themes` beside your settings file, which
 is `~/.config/retrowork-demo/themes/` by default. They have the format of the
@@ -1112,7 +1127,8 @@ component library. [Its own theme files](https://github.com/longbridge/gpui-kit/
 for example Catppuccin, Gruvbox and Solarized, work as they are, and a copy of one is
 a good start for a theme of yours. A saved change shows at once, and Output tells
 which colours of the chosen theme have no effect. Sizes of fonts in a theme are not
-used, because your settings decide about them.
+used, because your settings decide about them. A custom theme that shares a
+name with a COSMIC, GNOME or KDE theme takes precedence.
 
 `workbench.scale` is the size of everything in the window, in percent from 50 to 300.
 **View > Window Zoom** changes it in steps of ten. The shortcuts are those for the

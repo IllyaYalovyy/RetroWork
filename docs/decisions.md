@@ -850,6 +850,13 @@ reads them for each document; the workbench reads the theme.
   workbench's colour helpers now read that theme instead of fixed light
   values; a per-frame copy in a thread-local avoids passing a context into
   about two hundred drawing calls.
+- **Desktop accents.** GPUI reports changes in light and dark mode but does
+  not expose the accent. For COSMIC Auto on Linux we use `ashpd` 0.13, the
+  same XDG portal client and async runtime GPUI already uses. This lets us
+  read and follow the colour without polling, invoking a command or parsing
+  a desktop's private files. The workbench and terminal share the same
+  contrast calculation. The fixed desktop palettes use GPUI theme files and
+  need no desktop service.
 - **Theme files: the component library's format.** `ThemeSet` and `Theme::apply_config`
   read and apply them, so the library's published themes work and RetroWork has no
   format of its own. `ThemeRegistry::watch_dir` is not used: it creates the folder,

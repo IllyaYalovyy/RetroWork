@@ -846,6 +846,82 @@ fn the_theme_font_and_tab_width_settings_apply_to_open_editors_without_restart(
 }
 
 #[gpui::test]
+fn desktop_themes_apply_from_view_and_keep_the_open_editor(cx: &mut TestAppContext) {
+    use gpui::component::ActiveTheme as _;
+
+    cx.background_executor.allow_parking();
+    let directory = tempfile::tempdir().unwrap();
+    let settings = directory.path().join("settings.toml");
+    let file = directory.path().join("main.rs");
+    fs::write(&file, "fn main() {}").unwrap();
+    let mut driver = Headless::launch(cx, editing_platform(&settings, &[&file]));
+    let mut ui = Ui::new(&mut driver);
+    ui.click("doc.source").unwrap();
+    ui.press("ctrl-end").unwrap();
+    ui.type_text(" // draft").unwrap();
+    let initial = cx.read(|cx| cx.theme().clone());
+
+    let mark = ui.trace_mark().unwrap();
+    ui.click("menu.view").unwrap();
+    ui.click("menu.view.theme").unwrap();
+    ui.expect_selected("menu.view.theme.light", true).unwrap();
+    ui.press("escape").unwrap();
+    ui.expect_absent("menu.view.theme.cosmic-auto").unwrap();
+    ui.expect_no_trace(mark, "command.executed").unwrap();
+    assert!(!settings.exists());
+
+    for name in [
+        "COSMIC Auto",
+        "COSMIC Dark",
+        "COSMIC Light",
+        "COSMIC Ember Dark",
+        "COSMIC Ember Light",
+        "GNOME Adwaita Dark",
+        "GNOME Adwaita Light",
+        "KDE Breeze Dark",
+        "KDE Breeze Light",
+    ] {
+        let id = name.to_lowercase().replace(' ', "-");
+        scenarios::choose_theme(&mut ui, &id).unwrap();
+        let saved = fs::read_to_string(&settings).unwrap();
+        assert!(saved.contains(&format!("theme = \"{name}\"")), "{saved}");
+        ui.expect_text("doc.source", "fn main() {} // draft")
+            .unwrap();
+        cx.read(|cx| {
+            let theme = cx.theme();
+            let applied = if name == "COSMIC Auto" {
+                "COSMIC Light"
+            } else {
+                name
+            };
+            assert_eq!(theme.theme_name().as_str(), applied);
+            assert_eq!(theme.is_dark(), name.ends_with("Dark"));
+            assert_eq!(theme.highlight_theme.name, applied);
+            assert_eq!(theme.mono_font_size, initial.mono_font_size);
+        });
+    }
+    let field = "doc.field.workbench.theme";
+    ui.press("ctrl-alt-p").unwrap();
+    ui.type_text("colours").unwrap();
+    ui.expect_text(field, "KDE Breeze Light").unwrap();
+    ui.click(field).unwrap();
+    ui.click(&format!("{field}.1")).unwrap();
+    ui.expect_text(field, "Dark").unwrap();
+    scenarios::choose_theme(&mut ui, "cosmic-auto").unwrap();
+    ui.expect_text(field, "COSMIC Auto").unwrap();
+    scenarios::choose_theme(&mut ui, "cosmic-ember-dark").unwrap();
+    ui.expect_text(field, "COSMIC Ember Dark").unwrap();
+    ui.click(&format!("{field}.reset")).unwrap();
+    ui.expect_text(field, "Light").unwrap();
+    cx.read(|cx| {
+        assert_eq!(cx.theme().colors, initial.colors);
+        assert_eq!(cx.theme().highlight_theme, initial.highlight_theme);
+        assert_eq!(cx.theme().radius, initial.radius);
+    });
+    assert_eq!(fs::read_to_string(file).unwrap(), "fn main() {}");
+}
+
+#[gpui::test]
 fn the_window_is_zoomed_as_a_whole(cx: &mut TestAppContext) {
     cx.background_executor.allow_parking();
     let directory = tempfile::tempdir().unwrap();

@@ -1,12 +1,16 @@
 //! How the window looks: which theme it has and how large everything is.
 //!
-//! Besides the two themes of the component library there are two with a high
-//! contrast, and those in the folder [`FOLDER`] beside the user's settings file.
-//! Their files have the format of the component library. They are read again when
-//! one of them changes.
+//! Bundled and user themes share the component library's file format. The
+//! files in [`FOLDER`] beside the user's settings file are read again on change.
+
+mod desktop;
+
+#[cfg(target_os = "linux")]
+pub(crate) use desktop::send_accents;
 
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, LazyCell, RefCell},
+    collections::HashSet,
     fs,
     ops::RangeInclusive,
     path::{Path, PathBuf},
@@ -15,7 +19,7 @@ use std::{
 };
 
 use gpui::{
-    App, Window,
+    App, Rgba, Window,
     component::{
         Theme, ThemeConfig, ThemeConfigColors, ThemeMode, ThemeRegistry, ThemeSet,
         try_parse_background,
@@ -50,6 +54,8 @@ const MAX_FILES: usize = 64;
 const MAX_BYTES: u64 = 256 * 1024;
 
 const HIGH_CONTRAST: &str = include_str!("../themes/high-contrast.json");
+const DESKTOPS: &str = include_str!("../themes/desktops.json");
+const COSMIC_AUTO: &str = "COSMIC Auto";
 
 const NORMAL_SCALE: u32 = 100;
 const SCALES: RangeInclusive<u32> = 50..=300;
@@ -102,6 +108,8 @@ pub(crate) struct Look {
     theme: ThemeChoice,
     /// The theme of that name.
     named: Option<Rc<ThemeConfig>>,
+    /// Follow both the desktop mode and its accent.
+    pub(crate) cosmic_auto: bool,
     /// In percent.
     scale: u32,
 }
@@ -111,6 +119,7 @@ impl Default for Look {
         Self {
             theme: ThemeChoice::default(),
             named: None,
+            cosmic_auto: false,
             scale: NORMAL_SCALE,
         }
     }
@@ -119,18 +128,21 @@ impl Default for Look {
 impl PartialEq for Look {
     fn eq(&self, other: &Self) -> bool {
         let named = [&self.named, &other.named].map(|named| named.as_ref().map(Rc::as_ptr));
-        (&self.theme, self.scale) == (&other.theme, other.scale) && named[0] == named[1]
+        self.theme == other.theme
+            && self.scale == other.scale
+            && self.cosmic_auto == other.cosmic_auto
+            && named[0] == named[1]
     }
 }
 
 impl Look {
     pub(crate) fn follows_desktop(&self) -> bool {
-        self.theme == ThemeChoice::System
+        self.theme == ThemeChoice::System || self.cosmic_auto
     }
 
     /// Gives the component library this look. Without a window to ask, the
     /// application tells whether the desktop is light or dark.
-    pub(crate) fn apply(&self, window: Option<&mut Window>, cx: &mut App) {
+    pub(crate) fn apply(&self, window: Option<&mut Window>, accent: Option<Rgba>, cx: &mut App) {
         let registry = ThemeRegistry::global(cx);
         let light = Rc::clone(registry.default_light_theme());
         let dark = Rc::clone(registry.default_dark_theme());
@@ -161,7 +173,13 @@ impl Look {
         Theme::update(cx, |theme| {
             let mut source_surface = None;
             if let Some(named) = &self.named {
-                theme.apply_config(named);
+                if self.cosmic_auto
+                    && let Some(accent) = accent
+                {
+                    theme.apply_config(&desktop::accented(named, accent));
+                } else {
+                    theme.apply_config(named);
+                }
                 let own = named.highlight.as_ref();
                 source_surface = own.and_then(|style| style.editor_background);
             }
@@ -195,18 +213,18 @@ impl Appearance {
     /// The look that the settings ask for now. While there is no theme with the
     /// chosen name, for example because its file is being written, it keeps the one
     /// of `shown`.
-    pub(crate) fn look(&self, platform: &Platform, shown: Option<&Look>) -> Look {
+    pub(crate) fn look(&self, platform: &Platform, shown: Option<&Look>, mode: ThemeMode) -> Look {
         self.themes.refresh(platform);
         let (theme, scale) = (self.theme.get(), self.scale.get());
         let ThemeChoice::Named(name) = &theme else {
             self.told.take();
             return Look {
                 theme,
-                named: None,
                 scale,
+                ..Look::default()
             };
         };
-        let named = self.themes.named(name);
+        let (named, cosmic_auto) = self.themes.named(name, mode);
         let (remark, tone) = match &named {
             Some(named) => (named.remark(), Tone::Info),
             None => {
@@ -226,6 +244,7 @@ impl Appearance {
             Some(named) => Look {
                 theme,
                 named: Some(named.config),
+                cosmic_auto,
                 scale,
             },
             None => Look {
@@ -265,6 +284,8 @@ struct Themes {
     revision: Cell<Option<u64>>,
     files: RefCell<Vec<ThemeFile>>,
     named: RefCell<Vec<NamedTheme>>,
+    /// Read only when a desktop theme is requested or the choices are listed.
+    desktops: LazyCell<Vec<NamedTheme>>,
     /// Why some of the files, or themes in them, cannot be used.
     problems: RefCell<Vec<String>>,
 }
@@ -277,6 +298,7 @@ impl Themes {
             revision: Cell::default(),
             files: RefCell::default(),
             named: RefCell::new(named),
+            desktops: LazyCell::new(|| theme_set(DESKTOPS).expect("bundled desktop themes")),
             problems: RefCell::new(problems),
         }
     }
@@ -303,22 +325,38 @@ impl Themes {
         self.files.replace(files);
     }
 
-    fn named(&self, name: &str) -> Option<NamedTheme> {
-        let named = self.named.borrow();
-        named
+    /// Resolves a name and tells whether to follow the desktop. Automatic
+    /// switching always uses the bundled pair, even if a user file shadows it.
+    fn named(&self, name: &str, mode: ThemeMode) -> (Option<NamedTheme>, bool) {
+        if let Some(theme) = self
+            .named
+            .borrow()
             .iter()
             .find(|theme| theme.config.name == name)
-            .cloned()
+        {
+            return (Some(theme.clone()), false);
+        }
+        let auto = name == COSMIC_AUTO;
+        let name = match (auto, mode) {
+            (true, ThemeMode::Light) => "COSMIC Light",
+            (true, ThemeMode::Dark) => "COSMIC Dark",
+            (false, _) => name,
+        };
+        let theme = self.desktops.iter().find(|theme| theme.config.name == name);
+        (theme.cloned(), auto)
     }
 
     /// All themes that can be chosen.
     fn choices(&self) -> Vec<ThemeChoice> {
         let named = self.named.borrow();
-        let named = (named.iter()).map(|theme| ThemeChoice::Named(theme.config.name.to_string()));
-        [ThemeChoice::Light, ThemeChoice::Dark, ThemeChoice::System]
-            .into_iter()
-            .chain(named)
-            .collect()
+        let choice = |theme: &NamedTheme| ThemeChoice::Named(theme.config.name.to_string());
+        let mut choices = vec![ThemeChoice::Light, ThemeChoice::Dark, ThemeChoice::System];
+        choices.extend(named.iter().map(choice));
+        let mut ids: HashSet<_> = choices.iter().map(ThemeChoice::id).collect();
+        let desktop = std::iter::once(ThemeChoice::Named(COSMIC_AUTO.to_owned()))
+            .chain(self.desktops.iter().map(choice));
+        choices.extend(desktop.filter(|theme| ids.insert(theme.id())));
+        choices
     }
 }
 
@@ -441,7 +479,8 @@ fn contribute_themes(
     let setting = SettingDefinition::new(
         THEME_SETTING,
         ThemeChoice::default(),
-        "The colours of the window: light, dark, those of the desktop, or a theme with a name. \
+        "The colours of the window and editor. COSMIC Auto follows the desktop's light or dark \
+         mode and uses its accent colour when available. \
          Theme files in the folder `themes` beside the settings file add more.",
     );
     let setting = cx.setting(setting.offers(move || {
@@ -558,6 +597,74 @@ mod tests {
         );
         assert_eq!(problems[0], "mine.json: there is a theme “Dark” already");
         assert!(problems[1].starts_with("broken.json: EOF"), "{problems:?}");
+    }
+
+    #[gpui::test]
+    fn automatic_colours_do_not_change_a_fixed_theme_with_the_same_palette(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let themes = Themes::new(None);
+        let look = |name: &str, mode| {
+            let (named, cosmic_auto) = themes.named(name, mode);
+            Look {
+                theme: ThemeChoice::Named(name.to_owned()),
+                named: Some(named.unwrap().config),
+                cosmic_auto,
+                scale: 150,
+            }
+        };
+        cx.update(|cx| {
+            gpui::init(cx);
+            let automatic = look(COSMIC_AUTO, ThemeMode::Dark);
+            assert!(automatic.follows_desktop());
+            automatic.apply(None, None, cx);
+            let original = Theme::global(cx).clone();
+            let gold = gpui::rgb(0xdeba6f);
+            automatic.apply(None, Some(gold), cx);
+            let tinted = Theme::global(cx);
+            assert_eq!(tinted.link, gpui::Hsla::from(gold));
+            assert_ne!(tinted.selection, original.selection);
+            assert_eq!(tinted.radius, original.radius);
+            assert_eq!(
+                tinted.highlight_theme.style.syntax,
+                original.highlight_theme.style.syntax
+            );
+
+            let fixed = look("COSMIC Dark", ThemeMode::Light);
+            assert!(!fixed.follows_desktop());
+            fixed.apply(None, Some(gold), cx);
+            assert_eq!(Theme::global(cx).colors, original.colors);
+            assert_eq!(Theme::global(cx).highlight_theme, original.highlight_theme);
+        });
+    }
+
+    #[test]
+    fn user_themes_keep_their_names_and_menu_ids() {
+        let themes = Themes::new(None);
+        let files = theme_set(
+            r#"{ "themes": [
+            {"name": "COSMIC Auto", "mode": "light"},
+            {"name": "COSMIC Dark", "mode": "light"},
+            {"name": "kde-breeze-light", "mode": "dark"}
+        ] }"#,
+        )
+        .unwrap();
+        themes.named.borrow_mut().extend(files);
+        let choices = themes.choices();
+        for name in ["COSMIC Auto", "COSMIC Dark", "kde-breeze-light"] {
+            let choice = ThemeChoice::Named(name.to_owned());
+            let matches: Vec<_> = choices
+                .iter()
+                .filter(|item| item.id() == choice.id())
+                .collect();
+            assert_eq!(matches, [&choice]);
+            let (theme, auto) = themes.named(name, ThemeMode::Dark);
+            assert!(!auto);
+            assert_eq!(
+                theme.unwrap().config.mode.is_dark(),
+                name == "kde-breeze-light"
+            );
+        }
     }
 
     #[test]

@@ -7867,6 +7867,7 @@ name = "retrowork-workbench"
 version = "0.8.7"
 dependencies = [
  "anstyle",
+ "ashpd",
  "futures",
  "gpui-kit",
  "lsp-types",
