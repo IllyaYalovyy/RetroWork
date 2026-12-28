@@ -136,19 +136,28 @@ pub trait FileSystem: Send + Sync {
     /// Reads a whole file of at most `limit` bytes. A larger one fails with
     /// [`FileTooLarge`](io::ErrorKind::FileTooLarge).
     fn read_up_to(&self, path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        self.read_into(path, limit, &mut bytes)?;
+        Ok(bytes)
+    }
+
+    /// Reads a file as [`Self::read_up_to`] does, and puts it in the place of what is in
+    /// `bytes`. This saves asking for new memory for each of many files.
+    fn read_into(&self, path: &Path, limit: u64, bytes: &mut Vec<u8>) -> io::Result<()> {
+        bytes.clear();
         let file = self.open(path)?;
         let size = file.metadata()?.size;
         let too_large = || io::Error::from(io::ErrorKind::FileTooLarge);
         if size > limit {
             return Err(too_large());
         }
-        let mut bytes = Vec::with_capacity(usize::try_from(size).unwrap_or_default());
+        bytes.reserve(usize::try_from(size).unwrap_or_default());
         // The file may grow while it is read.
-        file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+        file.take(limit.saturating_add(1)).read_to_end(bytes)?;
         if bytes.len() as u64 > limit {
             return Err(too_large());
         }
-        Ok(bytes)
+        Ok(())
     }
 
     /// Reads a whole file of UTF-8 text.

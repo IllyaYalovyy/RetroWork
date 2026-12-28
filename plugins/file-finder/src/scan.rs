@@ -19,7 +19,7 @@ use retrowork_host::{
 };
 use retrowork_platform::{
     CodeMark, EditorText,
-    document_file::{DocumentFile, FileError, SearchFileVersion},
+    document_file::{FileError, SearchFileVersion},
     text_search::expand_captures,
     workspace_edit::ScannedFile,
 };
@@ -30,10 +30,7 @@ use std::{
     io::{self, Read},
     ops::Range,
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering::Relaxed},
-    },
+    sync::atomic::{AtomicBool, Ordering::Relaxed},
     thread::{self, Scope as Threads},
     time::Duration,
 };
@@ -898,13 +895,14 @@ impl Search<'_> {
     /// Searches one source after the other, and tells what is worth it.
     fn search<'a>(&'a self, sources: &Receiver<Source<'a>>, tell: &Sender<Searched<'a>>) {
         let mut searcher = searcher();
+        let mut bytes = Vec::new();
         for Source {
             project,
             path,
             text,
         } in sources
         {
-            let result = self.search_source(&mut searcher, &path, text);
+            let result = self.search_source(&mut searcher, &mut bytes, &path, text);
             if self.is_over() {
                 return;
             }
@@ -923,10 +921,11 @@ impl Search<'_> {
         }
     }
 
-    /// Searches the open `text` or the file at `path`.
+    /// Searches the open `text` or the file at `path`, for which there is room in `bytes`.
     fn search_source(
         &self,
         searcher: &mut Searcher,
+        bytes: &mut Vec<u8>,
         path: &Path,
         text: Option<&EditorText>,
     ) -> FileResult {
@@ -935,43 +934,48 @@ impl Search<'_> {
             return FileResult::Unreadable;
         }
         let replacement = self.job.replacement.as_deref();
-        let (text, source): (Arc<str>, _) = if let Some(text) = text {
-            if text.len() > MAX_SOURCE_BYTES as usize {
-                return FileResult::Oversized;
-            }
-            let version = |_| {
-                let version = SearchFileVersion::capture(self.files, path);
-                ReplacementSource::Open(version.map_err(|error| error.to_string()))
-            };
-            (text.to_string().into(), replacement.map(version))
-        } else {
-            let read = if replacement.is_some() {
-                ScannedFile::read(self.files, path, MAX_SOURCE_BYTES)
-                    .map(|file| (file.text(), Some(ReplacementSource::Closed(Box::new(file)))))
-            } else {
-                DocumentFile::open(self.files, path, MAX_SOURCE_BYTES).and_then(|file| {
-                    if file.path() == path {
-                        Ok((file.text(), None))
-                    } else {
-                        Err(FileError::Conflict)
-                    }
-                })
-            };
-            match read {
-                Ok(read) => read,
-                Err(FileError::TooLarge(_)) => return FileResult::Oversized,
-                Err(FileError::InvalidUtf8) => return FileResult::Nothing,
-                _ => return FileResult::Unreadable,
-            }
-        };
         let is_over = || self.is_over();
-        let result = search_text(searcher, &self.pattern, &text, replacement, &is_over);
-        match result {
+        let mut search = |text: &str, source: Option<ReplacementSource>| match search_text(
+            searcher,
+            &self.pattern,
+            text,
+            replacement,
+            &is_over,
+        ) {
             FileResult::Hits(hits) => FileResult::Hits(Hits {
                 source: source.map(|source| (source, text.len())),
                 ..hits
             }),
             result => result,
+        };
+        if let Some(text) = text {
+            if text.len() > MAX_SOURCE_BYTES as usize {
+                return FileResult::Oversized;
+            }
+            let source = replacement.map(|_| {
+                let version = SearchFileVersion::capture(self.files, path);
+                ReplacementSource::Open(version.map_err(|error| error.to_string()))
+            });
+            return search(&text.to_string(), source);
+        }
+        if replacement.is_none() {
+            // Most of the time goes into thousands of files, so nothing else is asked of them.
+            let read = self.files.read_into(path, MAX_SOURCE_BYTES, bytes);
+            return match read.map(|()| str::from_utf8(bytes)) {
+                Ok(Ok(text)) => search(text, None),
+                Ok(Err(_)) => FileResult::Nothing,
+                Err(error) if error.kind() == io::ErrorKind::FileTooLarge => FileResult::Oversized,
+                Err(_) => FileResult::Unreadable,
+            };
+        }
+        match ScannedFile::read(self.files, path, MAX_SOURCE_BYTES) {
+            Ok(file) => search(
+                &file.text(),
+                Some(ReplacementSource::Closed(Box::new(file))),
+            ),
+            Err(FileError::TooLarge(_)) => FileResult::Oversized,
+            Err(FileError::InvalidUtf8) => FileResult::Nothing,
+            Err(_) => FileResult::Unreadable,
         }
     }
 }
@@ -984,7 +988,7 @@ mod tests {
         files::{Access, Guarded, Memory},
         work::{Told, Works},
     };
-    use std::sync::mpsc;
+    use std::sync::{Arc, mpsc};
 
     const ROOT: &str = "/project";
 
