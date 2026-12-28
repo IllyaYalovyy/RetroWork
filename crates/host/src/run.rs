@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use crossbeam_channel::{select, unbounded};
+use crossbeam_channel::{never, select, unbounded};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -36,6 +36,17 @@ impl Run {
 /// Asks a program to stop, and kills it when it does not soon.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Stop;
+
+/// What becomes of a program when the work that runs it is to end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AtEnd {
+    /// It is killed.
+    Kill,
+    /// It is asked to stop, so that it can tidy up, and killed when it does not soon.
+    Stop,
+    /// It goes on to its own end. The window cannot stop it either.
+    Wait,
+}
 
 /// What a running program reports.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,6 +96,18 @@ pub fn run<E>(
     spec: &ProcessSpec,
     stdout_limit: usize,
     link: &Link<Stop, E>,
+    told: impl FnMut(RunEvent),
+) -> Result<RunEnd, String> {
+    run_with(place, spec, stdout_limit, link, AtEnd::Kill, told)
+}
+
+/// Does the same as [`run`] with a program that needs another end.
+pub fn run_with<E>(
+    place: &Place,
+    spec: &ProcessSpec,
+    stdout_limit: usize,
+    link: &Link<Stop, E>,
+    at_end: AtEnd,
     mut told: impl FnMut(RunEvent),
 ) -> Result<RunEnd, String> {
     let (send, events) = unbounded();
@@ -93,22 +116,29 @@ pub fn run<E>(
     })?;
     told(RunEvent::Started { pid: program.pid() });
     let mut program = Some(program);
+    let nobody = never();
+    let mut requests = match at_end {
+        AtEnd::Wait => &nobody,
+        AtEnd::Kill | AtEnd::Stop => link.requests(),
+    };
     loop {
-        let event = if let Some(running) = &program {
-            select! {
-                recv(events) -> event => event,
-                recv(link.requests()) -> request => {
-                    match request {
-                        Ok(Stop) => running.cancel(),
-                        // Dropping it kills the program. Its end is still
-                        // awaited, so that nothing runs on unnoticed.
-                        Err(_) => program = None,
-                    }
-                    continue;
+        let event = select! {
+            recv(events) -> event => event,
+            recv(requests) -> request => {
+                // The end of the program is still awaited, so that nothing runs on
+                // unnoticed.
+                if request.is_err() {
+                    requests = &nobody;
                 }
+                match (&program, request, at_end) {
+                    (Some(running), Ok(Stop), _) | (Some(running), Err(_), AtEnd::Stop) => {
+                        running.cancel();
+                    }
+                    // Dropping it kills the program.
+                    _ => program = None,
+                }
+                continue;
             }
-        } else {
-            events.recv()
         };
         match event {
             Ok(TaskEvent::Output(batch)) => told(RunEvent::Output(batch.lines)),

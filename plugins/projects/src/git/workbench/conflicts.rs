@@ -5,7 +5,7 @@
 use std::ops::Range;
 
 use retrowork_platform::{
-    BarModel, CommandDefinition, InputAction, LineCommand, LineEdit, MenuContext, Question,
+    Answer, BarModel, CommandDefinition, InputAction, LineCommand, LineEdit, MenuContext, Question,
     changes::{Conflict, Version, conflicts},
     counted,
     document_session::LineTint,
@@ -21,7 +21,7 @@ use crate::{
     coverage::neighbor,
     git::{
         merge::{InProgress, Merge, Unmerged},
-        mutation::{self, Found, Target},
+        mutation::{self, FindInGit, Seen, WriteFile},
     },
 };
 
@@ -43,6 +43,8 @@ const TAKE: [(&str, &str, &str, Version); 3] = [
 ];
 
 const NO_MERGE: &str = "There are no files with conflicts";
+/// Says that a file is what one side has.
+const SETTLED: &str = "Resolved the file";
 
 /// The conflicts in an open file, as its editor shows them.
 struct Shown {
@@ -179,7 +181,7 @@ impl Git {
     fn unmerged<T>(&self, path: &Path, read: impl FnOnce(&Unmerged) -> T) -> Option<T> {
         let (root, file) = self.place_in_worktree(path)?;
         let merge = self.merge_in(&root).ok()??;
-        let file = merge.files.get(&file)?;
+        let file = merge.files.get(file.as_path())?;
         (file.resolved != Staged::Yes).then(|| read(file))
     }
 
@@ -305,7 +307,7 @@ impl Git {
                     .map(|lines| ((index, lines.start), Some(lines.start))),
             );
         }
-        let index_of = |path: &Path| files.iter().position(|(file, _)| *file == path);
+        let index_of = |path: &Path| files.iter().position(|(file, _)| ***file == *path);
         let active = cx.shell.active_document();
         let caret = active.and_then(|document| {
             let line = cx.shell.cursor(document.id)?.line.checked_sub(1)?;
@@ -337,7 +339,7 @@ impl Git {
             }
             _ => {
                 if line.is_none() {
-                    let place = (path.clone(), *start);
+                    let place = (path.to_path_buf(), *start);
                     *self.conflicts.visited.borrow_mut() = Some(Visited { caret, place });
                 }
                 open_review(cx.shell, &root, Some(path), *line);
@@ -386,67 +388,56 @@ impl Git {
         review: &review::Review,
         file: &ReviewFile,
         theirs: bool,
-        cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
         let merged = (file.merged.as_ref())
             .ok_or_else(|| CommandError::failed("The file has no conflicts"))?;
         let [ours_has, theirs_has] = merged.has_file;
         let has_file = if theirs { theirs_has } else { ours_has };
-        let is_open = file.state == Staged::No;
-        if is_open && has_file && ours_has != theirs_has && file.file.symlink_metadata().is_ok() {
-            return self.resolve(review, file, cx);
-        }
+        let can_stay = file.state == Staged::No && has_file && ours_has != theirs_has;
         let mut target = target(review, file, false)?;
         target.kind = Kind::Conflicted;
-        let request = target.clone();
-        self.work(
-            move || {
-                let found = Found::read(&request)?;
-                let has_file = found.side_has_file(theirs)?;
-                Ok((mutation::is_as_merged(&request)?, has_file, found))
-            },
-            move |git, result, cx| {
-                git.actions.busy.set(false);
-                let done = match result {
-                    Ok((true, _, found)) => git.write_side(target, theirs, found, cx),
-                    Ok((false, has_file, found)) => {
-                        ask_to_replace(target, theirs, has_file, found, cx)
-                    }
-                    Err(error) => Err(CommandError::failed(error)),
-                };
-                if let Err(error) = done {
-                    cx.shell.report_failure(error.to_string());
-                    git.refresh_after_write(cx);
+        let (root, id) = (review.root.clone(), file.id.clone());
+        self.look(FindInGit(target.clone()), move |git, seen, cx| {
+            let done = seen.map_err(CommandError::failed).and_then(|seen| {
+                let Seen {
+                    found,
+                    is_as_merged,
+                } = seen;
+                if can_stay && found.is_on_disk() {
+                    let review = git.review_of(&root);
+                    let listed = review.and_then(|review| Some((review.file(&id)?, review)));
+                    let (file, review) = listed
+                        .ok_or_else(|| CommandError::failed("The file is no longer listed"))?;
+                    return git.resolve(&review, &file, cx);
                 }
-            },
-        )
-    }
-
-    fn write_side(
-        &self,
-        target: Target,
-        theirs: bool,
-        found: Found,
-        cx: &mut CommandContext<'_>,
-    ) -> Result<(), CommandError> {
-        let task = self.actions.write_task.clone();
-        let write = {
-            let target = target.clone();
-            move || mutation::settle(&task, &target, theirs, &found).map(|()| "Resolved the file")
-        };
-        self.write_file(&target, write, cx)
+                let has_file = found.side_has_file(theirs).map_err(CommandError::failed)?;
+                let write = WriteFile {
+                    target,
+                    version: mutation::Version::Side { theirs },
+                    found,
+                };
+                if is_as_merged {
+                    git.write_file(write, SETTLED, cx)
+                } else {
+                    ask_to_replace(write, has_file, cx)
+                }
+            });
+            if let Err(error) = done {
+                cx.shell.report_failure(error.to_string());
+                git.refresh_after_write(cx);
+            }
+        })
     }
 }
 
 /// Asks whether to lose what the user changed in a file since Git could not merge it.
+/// The version that takes its place may be no file at all.
 fn ask_to_replace(
-    target: Target,
-    theirs: bool,
+    write: WriteFile,
     has_file: bool,
-    found: Found,
     cx: &mut CommandContext<'_>,
 ) -> Result<(), CommandError> {
-    let path = target.path.display();
+    let path = write.target.path.display();
     let (title, detail, agree) = if has_file {
         let detail = format!("Replace {path}? What you changed in it is lost.");
         ("Replace File", detail, "Replace")
@@ -454,16 +445,16 @@ fn ask_to_replace(
         let detail = format!("Delete {path}? What you changed in it is lost.");
         ("Delete File", detail, "Delete")
     };
-    cx.confirm_action(
-        Question {
-            kind: "git-settle",
-            title: title.into(),
-            detail,
-            agree,
-            enter: retrowork_platform::Answer::Cancel,
-        },
-        move |cx| Git::service(cx)?.write_side(target, theirs, found, cx),
-    )
+    let question = Question {
+        kind: "git-settle",
+        title: title.into(),
+        detail,
+        agree,
+        enter: Answer::Cancel,
+    };
+    cx.confirm_action(question, move |cx| {
+        Git::service(cx)?.write_file(write, SETTLED, cx)
+    })
     .map_err(CommandError::failed)
 }
 
@@ -509,7 +500,7 @@ mod tests {
         super::tests::{await_git, changes_rows, platform, send},
         *,
     };
-    use crate::git::repository::tests::{git, init, stopped_git};
+    use crate::git::repository::tests::{git, init, snapshot, stopped_git};
 
     /// A repository in which both sides changed `one.txt` and `two.txt`.
     struct Fixture {
@@ -827,8 +818,7 @@ mod tests {
             let model = git.review_of(&root).unwrap().model();
             model.merge.is_none() && model.files.iter().all(|file| &*file.path != "two.txt")
         });
-        let status = repository::discover(&root).unwrap().unwrap();
-        let status = repository::status(&status).unwrap();
+        let status = snapshot(&root);
         assert_eq!(status.branch, "topic");
         // The folder got a configuration when it was opened.
         let changed: Vec<_> = (status.files.keys())

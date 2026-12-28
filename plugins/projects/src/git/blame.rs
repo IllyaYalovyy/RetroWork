@@ -1,22 +1,75 @@
 //! Tells which commit a line of a file comes from.
 
-use std::{path::Path, sync::atomic::AtomicBool};
+use std::{
+    path::Path,
+    sync::{Mutex, PoisonError, atomic::AtomicBool},
+};
 
 use gix::{
     blame::{BlameRanges, Options, Start},
     bstr::{BStr, ByteSlice as _},
     date::Time,
 };
+use retrowork_host::{
+    RawPath,
+    files::Files,
+    place::Place,
+    work::{Link, Lost, Never, Work},
+};
+use retrowork_platform::EditorText;
+use serde::{Deserialize, Serialize};
 use std::os::unix::ffi::OsStrExt as _;
 
 use super::{
     index::read as read_index,
-    repository::{discover, stored_text},
+    repository::{MAX_TEXT_BYTES, discover, stored_text},
 };
 
+/// Finds the commit that last changed a line of a file.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct FindOrigin {
+    pub(super) path: RawPath,
+    /// The file as it is in the editor, saved or not.
+    pub(super) text: EditorText,
+    /// Counted from one.
+    pub(super) line: usize,
+}
+
+/// Lets one line be looked up at a time. Going back through a long history takes a
+/// while and cannot be stopped, and the user goes from line to line.
+#[derive(Debug, Default)]
+pub(crate) struct Turn(Mutex<()>);
+
+impl Work for FindOrigin {
+    const NAME: &'static str = "find the commit of a line";
+    type Request = Never;
+    type Event = Never;
+    type Answer = Result<Origin, String>;
+
+    fn run(self, place: &Place, link: &Link<Never, Never>) -> Self::Answer {
+        if self.text.len() > MAX_TEXT_BYTES {
+            return Err("The file is larger than 1 MiB".into());
+        }
+        let turns = place.shared::<Turn>();
+        let _turns: Vec<_> = turns
+            .map(|turn| turn.0.lock().unwrap_or_else(PoisonError::into_inner))
+            .collect();
+        if link.is_over() {
+            return Err("The user went to another line".into());
+        }
+        let text = self.text.to_string();
+        let origin = origin(place.files(), &self.path, &text, self.line);
+        origin.map_err(|error| error.to_string())
+    }
+
+    fn lost(lost: Lost) -> Self::Answer {
+        Err(lost.into())
+    }
+}
+
 /// Where a line comes from.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum Origin {
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum Origin {
     Commit(Authored),
     /// The line is not in the last commit.
     Uncommitted,
@@ -25,8 +78,8 @@ pub(super) enum Origin {
 }
 
 /// The commit that a line comes from.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Authored {
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Authored {
     /// The full id in hexadecimal digits.
     pub(super) id: String,
     /// The author's name, as the repository's mailmap corrects it.
@@ -59,9 +112,9 @@ impl Authored {
 
 /// Finds the commit that last changed `line`, counted from one, of the file at
 /// `path`. `text` is the file as it is in the editor, saved or not. Reads the
-/// history back to that commit, so it belongs on a worker.
-pub(super) fn origin(path: &Path, text: &str, line: usize) -> gix::Result<Origin> {
-    let Some(mut repo) = discover(path.parent().unwrap_or(path))? else {
+/// history back to that commit.
+fn origin(files: &Files, path: &Path, text: &str, line: usize) -> gix::Result<Origin> {
+    let Some(mut repo) = discover(files, path.parent().unwrap_or(path))? else {
         return Ok(Origin::OutsideGit);
     };
     let relative = repo
@@ -71,7 +124,7 @@ pub(super) fn origin(path: &Path, text: &str, line: usize) -> gix::Result<Origin
     let Some(relative) = relative else {
         return Ok(Origin::OutsideGit);
     };
-    let index = read_index(&repo, &AtomicBool::new(false))?;
+    let index = read_index(files, &repo, &AtomicBool::new(false))?;
     let name = BStr::new(relative.as_os_str().as_bytes());
     if index.entry_by_path(name).is_none() {
         return Ok(Origin::Untracked);
@@ -120,7 +173,15 @@ mod tests {
     use std::{fs, process::Command};
 
     use super::*;
-    use crate::git::repository::tests::{git, init};
+    use crate::git::repository::tests::{carry_out, git, init};
+
+    /// What the pane is told about a line of the file at `path`, which has `text` in the
+    /// editor.
+    fn origin(path: &Path, text: &str, line: usize) -> Result<Origin, String> {
+        let text = ropey::Rope::from_str(text).into();
+        let path = path.into();
+        carry_out(FindOrigin { path, text, line })
+    }
 
     /// Commits all files as `author`.
     fn commit(root: &Path, author: &str, message: &str) {

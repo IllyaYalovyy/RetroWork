@@ -495,6 +495,10 @@ impl SourceDocument {
         }
     }
 
+    fn is_refused(&self) -> bool {
+        matches!(&*self.state.borrow(), State::Refused { .. })
+    }
+
     /// The path of the file, once it was read.
     fn path(&self) -> Option<PathBuf> {
         match &*self.state.borrow() {
@@ -569,7 +573,7 @@ impl SourceDocument {
         *self.state.borrow_mut() = state;
         *self.hint.borrow_mut() = hint;
         self.apply_recovery(cx.shell);
-        self.follow();
+        self.follow(cx.shell);
     }
 
     /// Takes over a file that was read, and says what is to be known about it.
@@ -648,11 +652,15 @@ impl SourceDocument {
 
     /// Has the file watched at the path that it has now. A save, a move or an edit of
     /// the workspace can have given it another one.
-    fn follow(&self) {
+    fn follow(&self, shell: &Shell) {
         let path = match &*self.state.borrow() {
             State::Editing(session) => Some(session.path()),
             State::Shown { path, digest, .. } => digest.is_some().then(|| path.clone()),
-            State::Loading(_) | State::Refused { .. } => None,
+            State::Refused { is_foreign, .. } => (shell.document(self.id))
+                .and_then(|document| document.backing_file())
+                .filter(|_| !is_foreign)
+                .map(Path::to_owned),
+            State::Loading(_) => None,
         };
         if *self.watched.borrow() == path {
             return;
@@ -675,8 +683,8 @@ impl SourceDocument {
             || shell.edit_file_reserved(path, None)
     }
 
-    /// Compares the text with the file on disk, at once or when nothing else works with
-    /// the file any more.
+    /// Compares the text with the file on disk, or reads a file that could not be read
+    /// before. This is done at once or when nothing else works with the file any more.
     fn look(&self, shell: &Shell) {
         let Some(path) = self.watched.borrow().clone() else {
             return;
@@ -689,7 +697,8 @@ impl SourceDocument {
         let (known, baseline) = match &*self.state.borrow() {
             State::Editing(session) => (Some(session.saved_digest()), session.baseline()),
             State::Shown { digest, .. } => (*digest, 0),
-            State::Loading(_) | State::Refused { .. } => return,
+            State::Refused { .. } => return self.read_again(path),
+            State::Loading(_) => return,
         };
         let me = self.me.clone();
         let question = LookAtSource {
@@ -702,6 +711,26 @@ impl SourceDocument {
             }
         });
         *self.looking.borrow_mut() = Some(looking);
+    }
+
+    /// Shows the file at `path`, which could not be read before, if that is possible now.
+    /// One that a link leads to is shown only when the user asks for it.
+    fn read_again(&self, path: PathBuf) {
+        let me = self.me.clone();
+        let question = ReadSource {
+            path,
+            is_exact: true,
+        };
+        let reading = self.shared.host.ask(question, move |found, cx| {
+            // The user may have asked for the file meanwhile.
+            if let Some(document) = me.upgrade()
+                && document.is_refused()
+                && document.check_idle().is_ok()
+            {
+                document.show(found, cx);
+            }
+        });
+        *self.looking.borrow_mut() = Some(reading);
     }
 
     /// Makes up for a look that had to wait.
@@ -1290,7 +1319,7 @@ impl Write {
             }
             (cx.shell).document_save_finished_with_aliases(path, aliases, succeeded);
             if let Some(document) = document.upgrade() {
-                document.follow();
+                document.follow(cx.shell);
                 document.look_if_due(cx.shell);
             }
         };
@@ -1300,7 +1329,7 @@ impl Write {
 
 impl ViewProvider for SourceDocument {
     fn content(&self, shell: &Shell) -> ViewContent {
-        self.follow();
+        self.follow(shell);
         self.look_if_due(shell);
         let text = Arc::clone(&self.text.borrow());
         let path = self.path();

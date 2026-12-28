@@ -6,6 +6,7 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
     sync::atomic::AtomicBool,
+    time::{Duration, Instant},
 };
 
 use gix::{
@@ -20,8 +21,15 @@ use gix::{
     revision::walk::Sorting,
     traverse::commit::simple::CommitTimeOrder,
 };
-use retrowork_platform::changes::MovedRows;
+use retrowork_host::{
+    RawPath,
+    files::Files,
+    place::Place,
+    work::{Link, Lost, Never, Question, Work},
+};
+use retrowork_platform::{EditorText, changes::MovedRows};
 use ropey::Rope;
+use serde::{Deserialize, Serialize};
 
 use super::{
     blame::Authored,
@@ -40,16 +48,18 @@ const MAX_LINES: usize = 500;
 const MAX_NAMES: usize = 10_000;
 /// The commits of a file have most of their folders in common.
 const CACHED_BYTES: usize = 16 * 1024 * 1024;
+/// How often commits are told while more are looked for.
+const BATCH: Duration = Duration::from_millis(100);
 
 /// What a history is about.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Subject {
     /// The root of the worktree.
     pub(super) root: PathBuf,
     /// The only file or folder to tell about, from the root on.
-    pub(super) path: Option<PathBuf>,
+    pub(super) path: Option<RawPath>,
     /// The only rows of the file to tell about, and the text that has them.
-    pub(super) rows: Option<(Range<usize>, Rope)>,
+    pub(super) rows: Option<(Range<usize>, EditorText)>,
 }
 
 impl Subject {
@@ -64,15 +74,15 @@ impl Subject {
 }
 
 /// A file or a folder in a commit, or only some rows of a file.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub(super) struct Part {
-    pub(super) path: PathBuf,
+    pub(super) path: RawPath,
     /// The first of the rows and the one after the last.
     pub(super) rows: Option<(usize, usize)>,
 }
 
 /// A commit of a history.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Entry {
     pub(super) commit: Authored,
     /// Where it has what the history is about.
@@ -96,7 +106,7 @@ impl Entry {
 }
 
 /// The branches and tags of a repository, and what is checked out.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Names {
     /// The commit that is checked out.
     pub(super) head: Option<ObjectId>,
@@ -158,8 +168,125 @@ impl Names {
     }
 }
 
+/// Lists the commits of a history.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct ListCommits {
+    pub(super) subject: Subject,
+    /// The full name of the branch, unless it is about what is checked out.
+    pub(super) branch: Option<String>,
+    /// What the commits must have in their message, their author or their id, in lower
+    /// case.
+    pub(super) words: Vec<String>,
+    pub(super) limit: usize,
+    /// The list that the window has is up to date as long as these are the names.
+    pub(super) known: Option<Names>,
+}
+
+/// Commits that were found.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Found {
+    /// Come with the first commits, which take the place of those before.
+    pub(super) names: Option<Names>,
+    pub(super) commits: Vec<Entry>,
+    /// Whether the history goes on after the last one.
+    pub(super) is_cut: bool,
+}
+
+impl ListCommits {
+    fn find(&self, files: &Files, link: &Link<Never, Found>) -> gix::Result<Option<Found>> {
+        let mut repo = open(&self.subject.root)?;
+        let names = Names::read(&repo)?;
+        if self.known.as_ref() == Some(&names) {
+            return Ok(None);
+        }
+        let branch = names.other(self.branch.as_deref()).map(str::to_owned);
+        let mut found = Found {
+            names: Some(names),
+            ..Found::default()
+        };
+        let (mut count, mut told) = (0, Instant::now());
+        read(
+            files,
+            &mut repo,
+            &self.subject,
+            branch.as_deref(),
+            |entry| {
+                if let Some(entry) = entry.filter(|entry| self.is_about(&entry.commit)) {
+                    if count == self.limit {
+                        found.is_cut = true;
+                        return false;
+                    }
+                    count += 1;
+                    found.commits.push(entry);
+                }
+                let has_news = found.names.is_some() || !found.commits.is_empty();
+                if has_news && told.elapsed() >= BATCH {
+                    told = Instant::now();
+                    link.tell(std::mem::take(&mut found));
+                }
+                !link.is_over()
+            },
+        )?;
+        Ok(Some(found))
+    }
+
+    /// Whether a commit has every word that the user looks for.
+    fn is_about(&self, commit: &Authored) -> bool {
+        if self.words.is_empty() {
+            return true;
+        }
+        let text = [&*commit.summary, &commit.body, &commit.author].join("\n");
+        let text = text.to_lowercase();
+        let has = |word: &String| text.contains(word) || commit.id.starts_with(word);
+        self.words.iter().all(has)
+    }
+}
+
+impl Work for ListCommits {
+    const NAME: &'static str = "list commits";
+    type Request = Never;
+    /// The commits that were found while it looks for more.
+    type Event = Found;
+    /// The last ones, unless no branch or tag moved since the window got its list.
+    type Answer = Result<Option<Found>, String>;
+
+    fn run(self, place: &Place, link: &Link<Never, Found>) -> Self::Answer {
+        let found = self.find(place.files(), link);
+        found.map_err(|error| error.to_string())
+    }
+
+    fn lost(lost: Lost) -> Self::Answer {
+        Err(lost.into())
+    }
+}
+
+/// Reads what a commit changed. The changed lines are those of `part`, if that is a
+/// file.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct ReadCommit {
+    pub(super) root: PathBuf,
+    /// The id in hexadecimal digits.
+    pub(super) id: String,
+    pub(super) part: Option<Part>,
+}
+
+impl Question for ReadCommit {
+    const NAME: &'static str = "read what a commit changed";
+    type Answer = Result<Changes, String>;
+
+    fn answer(self, _: &Place) -> Self::Answer {
+        open(&self.root)
+            .and_then(|repo| changes(&repo, &self.id, self.part.as_ref()))
+            .map_err(|error| error.to_string())
+    }
+
+    fn lost(lost: Lost) -> Self::Answer {
+        Err(lost.into())
+    }
+}
+
 /// Opens the worktree at `root` to read many commits.
-pub(super) fn open(root: &Path) -> gix::Result<gix::Repository> {
+fn open(root: &Path) -> gix::Result<gix::Repository> {
     let mut repo = gix::open(root)?;
     repo.object_cache_size_if_unset(CACHED_BYTES);
     Ok(repo)
@@ -169,7 +296,8 @@ pub(super) fn open(root: &Path) -> gix::Result<gix::Repository> {
 /// `found`. They are those of the `branch` with this full name, or of what is checked
 /// out. Gives `None` for each commit that is not about the subject, and stops once
 /// the answer is `false`.
-pub(super) fn read(
+fn read(
+    files: &Files,
     repo: &mut gix::Repository,
     subject: &Subject,
     branch: Option<&str>,
@@ -195,7 +323,7 @@ pub(super) fn read(
     };
     let mut rows = None;
     if let Some((shown, text)) = &subject.rows {
-        rows = committed_rows(repo, head, path, shown, text)?;
+        rows = committed_rows(files, repo, head, path, shown, text)?;
         if rows.is_none() {
             return Ok(());
         }
@@ -224,13 +352,14 @@ pub(super) fn read(
 /// Where the rows `shown` of the `text` in the editor are in the last commit, if
 /// it has any of them.
 fn committed_rows(
+    files: &Files,
     repo: &mut gix::Repository,
     head: ObjectId,
     path: &Path,
     shown: &Range<usize>,
     text: &Rope,
 ) -> gix::Result<Option<(usize, usize)>> {
-    let index = read_index(repo, &AtomicBool::new(false))?;
+    let index = read_index(files, repo, &AtomicBool::new(false))?;
     let stored = stored_text(repo, &index, path, &text.to_string())?;
     let Some((_, id)) = entry_at(&repo.find_commit(head)?.tree()?, path)? else {
         return Ok(None);
@@ -246,7 +375,7 @@ fn committed_rows(
 struct Walk {
     /// Each with its time in seconds, so that the latest is the greatest.
     next: BinaryHeap<(i64, ObjectId, Part)>,
-    known: BTreeSet<(ObjectId, PathBuf)>,
+    known: BTreeSet<(ObjectId, RawPath)>,
 }
 
 impl Walk {
@@ -290,7 +419,7 @@ impl Walk {
                     continue;
                 }
                 None => match renamed_from(repo, &parent.tree()?, &tree, &part.path)? {
-                    Some(old) => old,
+                    Some((path, id)) => (path.into(), id),
                     None => {
                         has_changed = true;
                         continue;
@@ -362,8 +491,8 @@ fn renamed_from(
 }
 
 /// What a commit changed.
-#[derive(Debug, Default)]
-pub(super) struct Changes {
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Changes {
     pub(super) files: Vec<Changed>,
     /// How many more files it changed than are listed.
     pub(super) others: usize,
@@ -373,23 +502,19 @@ pub(super) struct Changes {
 }
 
 /// A file that a commit changed.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Changed {
     pub(super) kind: Kind,
-    pub(super) path: PathBuf,
+    pub(super) path: RawPath,
     /// The path that it had before, if that was another one.
-    pub(super) from: Option<PathBuf>,
+    pub(super) from: Option<RawPath>,
     /// The numbers of added and removed lines, unless it is no text or too large.
     pub(super) counts: Option<(u32, u32)>,
 }
 
 /// Reads what the commit `id` changed. Of a merge, that is what it brought into
 /// the branch. The changed lines are those of `part`, if that is a file.
-pub(super) fn changes(
-    repo: &gix::Repository,
-    id: &str,
-    part: Option<&Part>,
-) -> gix::Result<Changes> {
+fn changes(repo: &gix::Repository, id: &str, part: Option<&Part>) -> gix::Result<Changes> {
     let commit = repo.find_commit(ObjectId::from_hex(id.as_bytes())?)?;
     let old = match commit.parent_ids().next() {
         Some(parent) => match repo.try_find_object(parent)? {
@@ -404,7 +529,7 @@ pub(super) fn changes(
             continue;
         }
         let path = path_from_git(change.location());
-        let is_asked = part.is_some_and(|part| part.path == path);
+        let is_asked = part.is_some_and(|part| *part.path == path);
         if result.files.len() >= MAX_FILES && !is_asked {
             result.others += 1;
             continue;
@@ -448,8 +573,8 @@ pub(super) fn changes(
         }
         result.files.push(Changed {
             kind,
-            path,
-            from,
+            path: path.into(),
+            from: from.map(RawPath::from),
             counts,
         });
     }
@@ -516,7 +641,8 @@ mod tests {
     use std::fs;
 
     use super::*;
-    use crate::git::repository::tests::{git, init};
+    use crate::git::repository::tests::{begin, disk, git, init, place};
+    use retrowork_host::work::Told;
 
     struct Fixture {
         root: PathBuf,
@@ -556,17 +682,78 @@ mod tests {
         fn entries(&self, path: Option<&str>, rows: Option<(Range<usize>, &str)>) -> Vec<Entry> {
             let subject = Subject {
                 root: self.root.clone(),
-                path: path.map(PathBuf::from),
-                rows: rows.map(|(rows, text)| (rows, Rope::from_str(text))),
+                path: path.map(|path| Path::new(path).into()),
+                rows: rows.map(|(rows, text)| (rows, Rope::from_str(text).into())),
             };
             let mut entries = Vec::new();
-            read(&mut open(&self.root).unwrap(), &subject, None, |entry| {
+            let mut repo = open(&self.root).unwrap();
+            read(&disk(), &mut repo, &subject, None, |entry| {
                 entries.extend(entry);
                 true
             })
             .unwrap();
             entries
         }
+
+        /// The subjects of the commits that a list has, and whether more follow.
+        fn list(&self, words: &[&str], limit: usize) -> (Vec<String>, bool) {
+            let list = ListCommits {
+                subject: Subject::whole(self.root.clone()),
+                branch: None,
+                words: words.iter().map(|word| (*word).to_owned()).collect(),
+                limit,
+                known: None,
+            };
+            let place = place();
+            let (_handle, told) = begin(&place, list);
+            let (mut subjects, mut is_cut) = (Vec::new(), false);
+            for news in told {
+                let found = match news {
+                    Told::Event(found) => found,
+                    Told::Ended(answer) => answer.unwrap().unwrap(),
+                };
+                is_cut = found.is_cut;
+                subjects.extend(found.commits.into_iter().map(|it| it.commit.summary));
+            }
+            (subjects, is_cut)
+        }
+    }
+
+    #[test]
+    fn a_list_has_the_commits_with_all_words_up_to_its_limit() {
+        let fixture = Fixture::new();
+        for message in [
+            "Add a list",
+            "Add a note\n\nIt has WORDS.",
+            "Correct the list",
+        ] {
+            fixture.write("file.txt", message);
+            fixture.commit(message);
+        }
+        let subjects = |words: &[&str], limit| fixture.list(words, limit);
+        let all = ["Correct the list", "Add a note", "Add a list"].map(str::to_owned);
+        assert_eq!(subjects(&[], 3), (all.to_vec(), false));
+        assert_eq!(subjects(&[], 2), (all[..2].to_vec(), true));
+        assert_eq!(subjects(&["words", "add"], 3), (all[1..2].to_vec(), false));
+        assert_eq!(subjects(&["list", "note"], 3), (Vec::new(), false));
+
+        // Nothing is told as long as no branch or tag has moved.
+        let place = place();
+        let names = Names::read(&open(&fixture.root).unwrap()).unwrap();
+        let answer = |names: &Names| {
+            let list = ListCommits {
+                subject: Subject::whole(fixture.root.clone()),
+                branch: None,
+                words: Vec::new(),
+                limit: 3,
+                known: Some(names.clone()),
+            };
+            let (_handle, told) = begin(&place, list);
+            told.iter().last()
+        };
+        assert_eq!(answer(&names), Some(Told::Ended(Ok(None))));
+        git(&fixture.root, &["tag", "v1"]);
+        assert!(matches!(answer(&names), Some(Told::Ended(Ok(Some(_))))));
     }
 
     #[test]
@@ -661,12 +848,15 @@ mod tests {
         };
         let changed = &changed.commit.id;
         let part = |rows| Part {
-            path: "a.txt".into(),
+            path: Path::new("a.txt").into(),
             rows,
         };
         let read = changes(&repo, changed, Some(&part(None))).unwrap();
         let mut files: Vec<_> = (read.files.iter())
-            .map(|file| (&*file.path, file.kind, file.from.as_deref(), file.counts))
+            .map(|file| {
+                let from = file.from.as_deref();
+                (&*file.path, file.kind, from, file.counts)
+            })
             .collect();
         files.sort_by_key(|file| file.0);
         let path = Path::new;

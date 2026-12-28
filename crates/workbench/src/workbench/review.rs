@@ -143,7 +143,7 @@ struct Anchor {
 
 /// The document of a file, as far as it is open.
 enum Working {
-    /// It was not asked for or is being read.
+    /// It is not needed, was not asked for or is being read.
     Waiting,
     /// It could not be read, for this reason.
     Failed(String),
@@ -536,7 +536,9 @@ impl Workbench {
             .collect();
         (model.files.iter())
             .map(|file| {
-                let Some(document) = held.get(file.file.as_path()) else {
+                // A deleted file has only its old text here, whatever its document has.
+                let document = held.get(file.file.as_path());
+                let Some(document) = document.filter(|_| file.working.is_some()) else {
                     return Working::Waiting;
                 };
                 match document.provider.loaded() {

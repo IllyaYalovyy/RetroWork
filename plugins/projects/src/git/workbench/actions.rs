@@ -1,16 +1,12 @@
 //! The commands of a changed file, the commit field and the work of Git.
 
-use retrowork_host::work::Cancellation;
 use std::cell::Cell;
 
-use gix::bstr::ByteSlice as _;
-use retrowork_host::task::{self, TaskEvent, TaskHandle};
+use retrowork_host::work::{Never, Told, Work};
 use retrowork_platform::{
-    Answer, CommandDefinition, Completion, InputAction, InputModel, MenuContext, ModuleResource,
-    Question,
-    document_file::{FileIdentity, file_identity},
-    document_session::SaveStatus,
-    here,
+    Answer, CommandDefinition, InputAction, InputModel, MenuContext, Question, core,
+    document_file::FileIdentity,
+    document_session::{DocumentSession, SaveStatus},
     review::left_to_merge,
 };
 use serde_json::Value;
@@ -22,78 +18,21 @@ use super::{
     *,
 };
 use crate::git::{
-    merge::Merge,
-    mutation::{self, Found, STALE, WriteTask},
-    review::working_text,
+    commit::{LastCommit, MakeCommit, ReadLastCommit, UndoCommit},
+    mutation::{FindInGit, Found, Printed, RESOLVED, STALE, Seen, Version, WriteFile},
 };
 
 const MAX_MESSAGE_BYTES: usize = 64 * 1024;
 
 #[derive(Default)]
 pub(super) struct Actions {
+    /// Whether Git does something for the user.
     pub(super) busy: Cell<bool>,
-    pub(super) process: RefCell<Option<TaskHandle>>,
-    worker: RefCell<Option<thread::JoinHandle<()>>>,
-    pub(super) write_task: WriteTask,
     input_root: RefCell<Option<PathBuf>>,
     input_revision: Cell<u64>,
     drafts: RefCell<BTreeMap<PathBuf, String>>,
     /// A commit that waits until the index has what the checkboxes show.
-    next_commit: RefCell<Option<Commit>>,
-}
-
-/// A commit the user asked for.
-struct Commit {
-    root: PathBuf,
-    amend: bool,
-    message: String,
-}
-
-/// The commit that is checked out, to be taken back.
-struct LastCommit {
-    id: String,
-    parents: Vec<String>,
-    message: String,
-}
-
-impl LastCommit {
-    /// Performs repository I/O.
-    fn read(root: &Path) -> Result<Self, String> {
-        let read = || -> gix::Result<Self> {
-            let repo = gix::open(root)?;
-            let commit = repo.head_commit()?;
-            Ok(Self {
-                id: commit.id.to_string(),
-                parents: commit.parent_ids().map(|id| id.to_string()).collect(),
-                message: commit.message_raw()?.to_str_lossy().trim().to_owned(),
-            })
-        };
-        read().map_err(|error| format!("Cannot read the last commit: {error}"))
-    }
-
-    fn subject(&self) -> &str {
-        self.message.lines().next().unwrap_or("No message")
-    }
-
-    /// What moves the branch back to the commit before, if this one is still its last.
-    fn undone_by(&self) -> Result<Vec<String>, String> {
-        let log = format!("undo: {}", self.subject());
-        let args = match &self.parents[..] {
-            [] => vec!["update-ref", "-d", "HEAD", &self.id],
-            [before] => vec!["update-ref", "-m", &log, "HEAD", before, &self.id],
-            _ => return Err("The last commit is a merge. Revert it in the history instead".into()),
-        };
-        Ok(args.into_iter().map(str::to_owned).collect())
-    }
-}
-
-impl Actions {
-    pub(super) fn new(inbox: Inbox) -> Self {
-        Self {
-            write_task: WriteTask::new(inbox),
-            ..Self::default()
-        }
-    }
+    next_commit: RefCell<Option<MakeCommit>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -300,7 +239,7 @@ impl Git {
             ));
         }
         self.edit_commit_message(message.to_owned());
-        let commit = Commit {
+        let commit = MakeCommit {
             root,
             amend,
             message: message.to_owned(),
@@ -321,7 +260,7 @@ impl Git {
     ) -> Result<(), CommandError> {
         self.idle()?;
         let message = self.actions.drafts.borrow().get(&root).cloned();
-        let commit = Commit {
+        let commit = MakeCommit {
             root,
             amend: false,
             message: message.unwrap_or_default(),
@@ -369,41 +308,36 @@ impl Git {
     /// commit staged, and its message is in the field again. Asks before it does so with
     /// one that the remote branch has.
     pub(super) fn undo_commit(&self, root: PathBuf) -> Result<(), CommandError> {
-        let read = root.clone();
-        self.work(
-            move || LastCommit::read(&read),
-            move |git, last, cx| {
-                git.actions.busy.set(false);
-                let done = last.map_err(CommandError::failed).and_then(|last| {
-                    let repos = git.repositories.borrow();
-                    let pushed = (repos.upstream(&root)).filter(|it| it.apart.here == 0);
-                    let Some(pushed) = pushed.and_then(|it| it.follows.as_ref()) else {
-                        drop(repos);
-                        return git.take_back(root, last, cx);
-                    };
-                    let label = pushed.label();
-                    let question = Question {
-                        kind: "git-undo",
-                        title: format!("Undo a commit that {label} has?"),
-                        detail: format!(
-                            "{}\n\nOnly your branch goes back. The commit stays in {label}, \
-                             and Push will ask before it replaces it there. Revert This Commit \
-                             in the history takes it back for everybody.",
-                            last.subject()
-                        ),
-                        agree: "Undo",
-                        enter: Answer::Cancel,
-                    };
-                    cx.confirm_action(question, move |cx| {
-                        Git::service(cx)?.take_back(root, last, cx)
-                    })
-                    .map_err(CommandError::failed)
-                });
-                if let Err(error) = done {
-                    cx.shell.report_failure(error.to_string());
-                }
-            },
-        )
+        self.look(ReadLastCommit(root.clone()), move |git, last, cx| {
+            let done = last.map_err(CommandError::failed).and_then(|last| {
+                let repos = git.repositories.borrow();
+                let pushed = (repos.upstream(&root)).filter(|it| it.apart.here == 0);
+                let Some(pushed) = pushed.and_then(|it| it.follows.as_ref()) else {
+                    drop(repos);
+                    return git.take_back(root, last, cx);
+                };
+                let label = pushed.label();
+                let question = Question {
+                    kind: "git-undo",
+                    title: format!("Undo a commit that {label} has?"),
+                    detail: format!(
+                        "{}\n\nOnly your branch goes back. The commit stays in {label}, and Push \
+                         will ask before it replaces it there. Revert This Commit in the history \
+                         takes it back for everybody.",
+                        last.subject()
+                    ),
+                    agree: "Undo",
+                    enter: Answer::Cancel,
+                };
+                cx.confirm_action(question, move |cx| {
+                    Git::service(cx)?.take_back(root, last, cx)
+                })
+                .map_err(CommandError::failed)
+            });
+            if let Err(error) = done {
+                cx.shell.report_failure(error.to_string());
+            }
+        })
     }
 
     /// Moves the branch in the worktree at `root` to the commit before `last`.
@@ -413,101 +347,43 @@ impl Git {
         last: LastCommit,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
-        let args = last.undone_by().map_err(CommandError::failed)?;
-        let identities = self.repositories.borrow().linked_files(&root);
-        let spec = mutation::git(&root).args(args);
-        self.work(
-            move || {
-                let limit = Duration::from_secs(10);
-                let stop = Cancellation::default();
-                mutation::checked(task::capture_bytes(
-                    &here(),
-                    &spec,
-                    MAX_MESSAGE_BYTES,
-                    limit,
-                    &stop,
-                )?)
-            },
-            move |git, result, cx| {
-                let message = format!("Undid the commit “{}”", last.subject());
-                let result = result.map(|_| {
-                    git.return_commit_message(&root, &last.message);
-                    cx.shell.show_view(ViewId::literal(VIEW));
-                    &*message
-                });
-                git.finish(&root, identities.as_deref(), result, cx);
-            },
-        )
+        let undo = UndoCommit {
+            root: root.clone(),
+            last: last.clone(),
+        };
+        self.look(undo, move |git, result, cx| {
+            let message = format!("Undid the commit “{}”", last.subject());
+            let result = result.map(|()| {
+                git.return_commit_message(&root, &last.message);
+                cx.shell.show_view(ViewId::literal(VIEW));
+                &*message
+            });
+            git.finish(&root, result, cx);
+        })
         .inspect(|()| cx.shell.set_status("Undoing the last commit…"))
     }
 
     fn start_commit(
         &self,
-        commit: Commit,
+        commit: MakeCommit,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
-        let Commit {
-            root,
-            amend,
-            message,
-        } = commit;
-        let input = mutation::input_file(message.as_bytes()).map_err(CommandError::failed)?;
-        let file = input.path().to_string_lossy();
-        let text = if message.trim().is_empty() {
-            // Git has one, with remarks about the conflicts that do not belong to it.
-            ["--no-edit", "--cleanup=strip"]
-        } else {
-            ["--file", &file]
-        };
-        let mut spec = mutation::git(&root).args(["commit"]).args(text);
-        if amend {
-            spec.args.push("--amend".into());
-        }
-        spec.merge_output = true;
-        let inbox = self.inbox.clone();
-        let identities = self.repositories.borrow().linked_files(&root);
-        let task = task::spawn(&here(), &spec, move |event| {
-            // The file must survive until Git and its hooks have finished reading it.
-            let _message = &input;
-            let completion: Completion = match event {
-                TaskEvent::Output(batch) => Box::new(move |cx| {
-                    let lines = batch
-                        .lines
-                        .iter()
-                        .map(|line| TextLine::output(line, Tone::Normal));
-                    cx.shell.output().extend(lines);
-                }),
-                TaskEvent::Finished { outcome, .. } => {
-                    let root = root.clone();
-                    let message = message.clone();
-                    let identities = identities.clone();
-                    let label = if amend {
+        let (root, message, amend) = (commit.root.clone(), commit.message.clone(), commit.amend);
+        self.write(commit, move |git, outcome, cx| {
+            let result = outcome.and_then(|outcome| {
+                if outcome.succeeded() {
+                    git.clear_commit_draft(&root, &message);
+                    return Ok(if amend {
                         "Amended commit"
                     } else {
                         "Created commit"
-                    };
-                    Box::new(move |cx| {
-                        if let Some(git) = cx.services.get::<Git>() {
-                            git.actions.process.borrow_mut().take();
-                            let result = if outcome.succeeded() {
-                                git.clear_commit_draft(&root, &message);
-                                Ok(label)
-                            } else {
-                                cx.shell.show_view(ViewId::literal(
-                                    retrowork_platform::core::VIEW_OUTPUT,
-                                ));
-                                Err(format!("Git commit failed ({outcome:?}). See Output."))
-                            };
-                            git.finish(&root, identities.as_deref(), result, cx);
-                        }
-                    })
+                    });
                 }
-            };
-            let _ = inbox.post_blocking(completion);
-        })
-        .map_err(CommandError::failed)?;
-        self.actions.busy.set(true);
-        *self.actions.process.borrow_mut() = Some(task);
+                cx.shell.show_view(ViewId::literal(core::VIEW_OUTPUT));
+                Err(format!("Git commit failed ({outcome:?}). See Output."))
+            });
+            git.finish(&root, result, cx);
+        })?;
         cx.shell.set_status(if amend {
             "Amending commit…"
         } else {
@@ -539,7 +415,7 @@ impl Git {
             (Action::Discard, _) if change.status.unstaged != Some(Kind::Deleted) => {
                 (change.merged.as_ref()).map(|merged| match merged.resolved {
                     Staged::No => "Take one side of the file instead".into(),
-                    _ => mutation::RESOLVED.into(),
+                    _ => RESOLVED.into(),
                 })
             }
             _ => None,
@@ -552,13 +428,10 @@ impl Git {
     fn act(&self, action: Action, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
         let change = self.selected_change(action)?;
         match action {
-            Action::Open => {
-                if open_working_file(cx.shell, &change.file())? {
-                    Ok(())
-                } else {
-                    Err(CommandError::failed("The file is gone from disk"))
-                }
+            Action::Open if change.status.change() == Some(Kind::Deleted) => {
+                Err(CommandError::failed("The file is gone from disk"))
             }
+            Action::Open => open_working_file(cx.shell, &change.file()),
             Action::Stage | Action::Unstage => {
                 self.ask_staged(vec![change], action == Action::Stage, cx)
             }
@@ -567,7 +440,7 @@ impl Git {
                 let staged = change.status.staged.is_some();
                 let target = Target {
                     root: change.root,
-                    path: change.path,
+                    path: change.path.into(),
                     staged: false,
                     kind,
                     renamed_from: None,
@@ -596,99 +469,46 @@ impl Git {
             return Err(CommandError::failed(reason));
         }
         if target.kind != Kind::Deleted {
-            write_guard(cx.shell, &target)?;
+            write_guard(cx.shell, &target, None)?;
         }
-        let task = self.actions.write_task.clone();
-        let request = target.clone();
-        self.work(
-            move || {
-                let found = Found::read(&request)?;
+        self.look(FindInGit(target.clone()), move |git, seen, cx| {
+            let root = target.root.clone();
+            let done = seen.map_err(CommandError::failed).and_then(|seen| {
+                let Seen { found, .. } = seen;
                 if found.is_unmerged() {
-                    return Err(STALE.into());
+                    return Err(CommandError::failed(STALE));
                 }
                 if found.is_on_disk() {
-                    return Ok(Some(found));
+                    return confirm_discard(target, staged, found, cx);
                 }
-                mutation::bring_back(&task, &request, staged, &found).map(|()| None)
-            },
-            move |git, result, cx| {
-                let result = match result {
-                    Ok(Some(found)) => {
-                        git.actions.busy.set(false);
-                        match git.confirm_discard(target.clone(), staged, found, cx) {
-                            Ok(()) => return,
-                            Err(error) => Err(error.to_string()),
-                        }
-                    }
-                    Ok(None) => Ok("Restored the file"),
-                    Err(error) => Err(error),
+                let write = WriteFile {
+                    target,
+                    version: Version::Older { staged },
+                    found,
                 };
-                let identities = git.repositories.borrow().linked_files(&target.root);
-                git.finish(&target.root, identities.as_deref(), result, cx);
-            },
-        )
+                let root = root.clone();
+                git.write(write, move |git, written, cx| {
+                    git.finish(&root, written.map(|_| "Restored the file"), cx);
+                })
+            });
+            if let Err(error) = done {
+                git.finish(&root, Err(error.to_string()), cx);
+            }
+        })
     }
 
-    /// Asks whether to lose the changes of `target`, and undoes them when the user
-    /// agrees and the file is still as it was `found`.
-    fn confirm_discard(
-        &self,
-        target: Target,
-        staged: bool,
-        found: Found,
-        cx: &mut CommandContext<'_>,
-    ) -> Result<(), CommandError> {
-        write_guard(cx.shell, &target)?;
-        let path = target.root.join(&target.path);
-        let mut detail = if found.has_older(staged) {
-            format!(
-                "Discard the changes in {}? Undo does not bring them back.",
-                path.display()
-            )
-        } else {
-            format!(
-                "Delete the new file {}? Its entire contents will be lost.",
-                path.display()
-            )
-        };
-        if staged && found.has_staged_work() {
-            detail.push_str(" What is staged of it will be lost, too.");
-        }
-        cx.confirm_action(
-            Question {
-                kind: "git-discard",
-                title: "Discard Changes".into(),
-                detail,
-                agree: "Discard",
-                enter: retrowork_platform::Answer::Cancel,
-            },
-            move |cx| {
-                let git = Git::service(cx)?;
-                let task = git.actions.write_task.clone();
-                let write = {
-                    let target = target.clone();
-                    move || {
-                        mutation::discard(&task, &target, staged, &found)?;
-                        Ok("Discarded file changes")
-                    }
-                };
-                git.write_file(&target, write, cx)
-            },
-        )
-        .map_err(CommandError::failed)
-    }
-
-    /// Runs `write`, which changes the file of `target` on disk or deletes it. Until
-    /// it is done nobody edits or saves the file in the IDE. The text that `write`
-    /// returns tells the user what it did. The text that the file loses is reported.
+    /// Makes the file of `target` on disk another version that Git has. Until that is
+    /// done nobody edits or saves the file in the IDE. The text that it loses is reported,
+    /// and `label` tells the user what was done.
     pub(super) fn write_file(
         &self,
-        target: &Target,
-        write: impl FnOnce() -> Result<&'static str, String> + Send + 'static,
+        write: WriteFile,
+        label: &'static str,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
         self.idle()?;
-        let (path, identity) = write_guard(cx.shell, target)?;
+        let identity = write.found.identity();
+        let path = write_guard(cx.shell, &write.target, identity)?;
         let lease = (cx.shell)
             .reserve_edit(vec![(path.clone(), identity)])
             .ok_or_else(|| CommandError::failed("A workspace edit is in progress"))?;
@@ -697,72 +517,78 @@ impl Git {
                 .protect_edits(&lease)
                 .map_err(CommandError::failed)?;
         }
-        let root = target.root.clone();
-        let identities = self.repositories.borrow().linked_files(&root);
-        let replaced = path.clone();
-        let write = move || {
-            let lost = working_text(&replaced).ok().flatten();
-            write().map(|message| (message, lost))
-        };
-        self.work(write, move |git, result, cx| {
+        let root = write.target.root.clone();
+        self.write(write, move |git, written, cx| {
             drop(lease);
-            let result = result.map(|(message, lost)| {
-                if path.symlink_metadata().is_err() {
+            let result = written.map(|written| {
+                if !written.is_there {
                     cx.shell.close_files(&path);
                 }
-                let lost = lost.map(|lost| (path, lost));
+                let lost = written.lost.map(|lost| (path, lost));
                 cx.shell.files_replaced(lost.into_iter().collect());
-                message
+                label
             });
-            git.finish(&root, identities.as_deref(), result, cx);
+            git.finish(&root, result, cx);
         })
     }
 
-    /// Serializes writes and confirmation preparation, leaving the UI responsive.
-    pub(super) fn work<T: Send + 'static>(
+    /// Lets Git write, and gives the answer to `done`. No other operation of Git can begin
+    /// before. What Git prints goes to Output.
+    pub(super) fn write<W: Work<Event = Printed>>(
         &self,
-        run: impl FnOnce() -> Result<T, String> + Send + 'static,
-        complete: impl FnOnce(&Git, Result<T, String>, &mut CommandContext<'_>) + Send + 'static,
+        write: W,
+        done: impl FnOnce(&Git, W::Answer, &mut CommandContext<'_>) + 'static,
     ) -> Result<(), CommandError> {
         self.idle()?;
-        let worker = self.in_background(run, complete)?;
-        *self.actions.worker.borrow_mut() = Some(worker);
         self.actions.busy.set(true);
+        let mut done = Some(done);
+        let running = self.host.start(write, move |told, cx| match told {
+            Told::Event(lines) => {
+                let lines = (lines.iter()).map(|line| TextLine::output(line, Tone::Normal));
+                cx.shell.output().extend(lines);
+            }
+            Told::Ended(answer) => {
+                if let Some((git, done)) = cx.services.get::<Git>().zip(done.take()) {
+                    git.actions.busy.set(false);
+                    done(&git, answer, cx);
+                }
+            }
+        });
+        running.detach();
         Ok(())
     }
 
-    /// Runs `run` on a thread of its own and gives the result to `complete`.
-    pub(super) fn in_background<T: Send + 'static>(
+    /// Asks what a write needs to know, and gives the answer to `then`. No operation of
+    /// Git can begin before.
+    pub(super) fn look<W: Work<Event = Never>>(
         &self,
-        run: impl FnOnce() -> T + Send + 'static,
-        complete: impl FnOnce(&Git, T, &mut CommandContext<'_>) + Send + 'static,
-    ) -> Result<thread::JoinHandle<()>, CommandError> {
-        let inbox = self.inbox.clone();
-        thread::Builder::new()
-            .name("retrowork-git-action".into())
-            .spawn(move || {
-                let result = run();
-                let _ = inbox.post_blocking(Box::new(move |cx| {
-                    if let Some(git) = cx.services.get::<Git>() {
-                        complete(&git, result, cx);
-                    }
-                }));
-            })
-            .map_err(|error| CommandError::failed(format!("Cannot start Git action: {error}")))
+        question: W,
+        then: impl FnOnce(&Git, W::Answer, &mut CommandContext<'_>) + 'static,
+    ) -> Result<(), CommandError> {
+        self.idle()?;
+        self.actions.busy.set(true);
+        let asking = self.host.ask(question, move |answer, cx| {
+            if let Some(git) = cx.services.get::<Git>() {
+                git.actions.busy.set(false);
+                then(&git, answer, cx);
+            }
+        });
+        asking.detach();
+        Ok(())
     }
 
+    /// Tells how an operation in the worktree at `root` ended, and has Git read again.
     pub(super) fn finish(
         &self,
         root: &Path,
-        identities: Option<&[FileIdentity]>,
         result: Result<&str, String>,
         cx: &mut CommandContext<'_>,
     ) {
-        self.actions.busy.set(false);
         if result.is_ok() {
             self.end_review_of_file(root, cx.shell);
         }
-        let unsaved = unsaved_files(cx.shell, root, identities);
+        let identities = self.repositories.borrow().linked_files(root);
+        let unsaved = unsaved_files(cx.shell, root, identities.as_deref());
         match result {
             Ok(label) if unsaved.is_empty() => cx.shell.set_status(label),
             Ok(label) => cx.shell.set_status(format!(
@@ -775,46 +601,50 @@ impl Git {
     }
 
     pub(super) fn refresh_after_write(&self, cx: &mut CommandContext<'_>) {
-        self.update_documents(cx);
-        self.document_saved(Path::new(""), cx);
+        self.look_again();
         self.write_next(cx);
     }
 }
 
-impl ModuleResource for Git {
-    fn shutdown(&self) {
-        self.actions.write_task.cancel();
-        drop(self.begin_shutdown());
-    }
-
-    fn begin_shutdown(&self) -> Option<retrowork_platform::ShutdownWorker> {
-        // The platform closes the inbox before joining this worker, so an
-        // undelivered completion cannot keep the worker or index lock alive.
-        let worker = self.actions.worker.borrow_mut().take();
-        let process = self.actions.process.borrow_mut().take();
-        if let Some(process) = &process
-            && self.sync.running()
-        {
-            process.cancel();
-        }
-        let fetch_finished = self.sync.fetch_finished.borrow_mut().take();
-        let marks = self.marks.clone();
-        Some(
-            thread::spawn(move || {
-                let _ = marks.save();
-                if let Some(worker) = worker {
-                    let _ = worker.join();
-                }
-                while (process.as_ref()).is_some_and(|process| !process.is_finished()) {
-                    thread::sleep(Duration::from_millis(10));
-                }
-                if let Some(finished) = fetch_finished {
-                    let _ = finished.recv();
-                }
-            })
-            .into(),
+/// Asks whether to lose the changes of `target`, and undoes them when the user agrees and
+/// the file is still as it was `found`.
+fn confirm_discard(
+    target: Target,
+    staged: bool,
+    found: Found,
+    cx: &mut CommandContext<'_>,
+) -> Result<(), CommandError> {
+    let path = write_guard(cx.shell, &target, found.identity())?;
+    let mut detail = if found.has_older(staged) {
+        format!(
+            "Discard the changes in {}? Undo does not bring them back.",
+            path.display()
         )
+    } else {
+        format!(
+            "Delete the new file {}? Its entire contents will be lost.",
+            path.display()
+        )
+    };
+    if staged && found.has_staged_work() {
+        detail.push_str(" What is staged of it will be lost, too.");
     }
+    let question = Question {
+        kind: "git-discard",
+        title: "Discard Changes".into(),
+        detail,
+        agree: "Discard",
+        enter: Answer::Cancel,
+    };
+    let write = WriteFile {
+        target,
+        version: Version::Older { staged },
+        found,
+    };
+    cx.confirm_action(question, move |cx| {
+        Git::service(cx)?.write_file(write, "Discarded file changes", cx)
+    })
+    .map_err(CommandError::failed)
 }
 
 /// The files of the worktree at `root` whose text in the editor is not on disk yet.
@@ -858,7 +688,7 @@ fn sessions_for_file<'a>(
     shell: &'a Shell,
     path: &'a Path,
     identity: Option<FileIdentity>,
-) -> impl Iterator<Item = retrowork_platform::document_session::DocumentSession> + 'a {
+) -> impl Iterator<Item = DocumentSession> + 'a {
     shell.documents().iter().filter_map(move |document| {
         let session = document.provider.session()?;
         (session.backing_path().as_deref() == Some(path)
@@ -867,15 +697,15 @@ fn sessions_for_file<'a>(
     })
 }
 
-/// The path and the identity of the file of `target`, if Git can change it on disk
-/// without a loss of what the user does with it in the IDE.
+/// The path of the file of `target`, if Git can change it on disk without a loss of what the
+/// user does with it in the IDE. The file may be open under another path when it has the
+/// `identity` there.
 fn write_guard(
     shell: &Shell,
     target: &Target,
-) -> Result<(PathBuf, Option<FileIdentity>), CommandError> {
+    identity: Option<FileIdentity>,
+) -> Result<PathBuf, CommandError> {
     let path = target.file();
-    mutation::reject_directory(&path).map_err(CommandError::failed)?;
-    let identity = file_identity(here().files(), &path);
     if sessions_for_file(shell, &path, identity).any(|session| {
         let status = session.status();
         status.dirty || status.saving
@@ -895,5 +725,5 @@ fn write_guard(
     if let Some(reason) = shell.file_reservation_reason(&path, identity) {
         return Err(CommandError::failed(reason));
     }
-    Ok((path, identity))
+    Ok(path)
 }

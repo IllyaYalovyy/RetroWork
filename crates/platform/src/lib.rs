@@ -55,6 +55,8 @@ pub mod dap;
 mod diagnostics;
 pub mod document_file;
 pub mod document_session;
+mod editor_text;
+pub use editor_text::EditorText;
 pub mod external;
 mod form;
 pub mod framing;
@@ -164,6 +166,7 @@ use retrowork_host::{place::Place, work::Works};
 /// Adds the works of the platform itself.
 pub fn works(works: &mut Works) {
     works
+        .add::<host::Rest>()
         .add::<external::PluginProcess>()
         .add::<watch::WatchFiles>()
         .add::<document_file::FindNewPath>()

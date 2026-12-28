@@ -1,16 +1,19 @@
-//! Git snapshots and line changes. All repository I/O belongs on a worker.
+//! What Git tells about a worktree and the lines of its files, read beside them.
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     io::Read,
     ops::ControlFlow,
     os::unix::ffi::OsStrExt as _,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
-    sync::mpsc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use gix::{
@@ -20,6 +23,7 @@ use gix::{
         index::ChangeRef,
     },
     dir::walk::EmissionMode,
+    filter::plumbing::ident,
     index::Entry,
     status::{
         index_worktree::Options,
@@ -34,10 +38,20 @@ use gix::{
     },
 };
 
+use retrowork_host::{
+    RawPath,
+    files::{Files, Identity},
+    work::Cancellation,
+};
 use retrowork_platform::{RowMark, Tone, changes::Staged};
+use serde::{Deserialize, Serialize};
 
 use super::index::{MAX_INDEX_BYTES, invalid_index, read as read_index};
+
+/// How long the status of one worktree may take.
 const SCAN_TIME: Duration = Duration::from_secs(3);
+/// How often a scan looks whether it is wanted any more.
+const LOOK: Duration = Duration::from_millis(50);
 const MAX_COMPARE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_HEAD_DEPTH: usize = 128;
 const MAX_HEAD_PATH_BYTES: usize = 32 * 1024 * 1024;
@@ -46,7 +60,7 @@ const RENAME_LIMIT: usize = 16;
 pub(super) const MAX_TEXT_BYTES: usize = 1024 * 1024;
 
 /// Status on either side of the index.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum Kind {
     Added,
     Modified,
@@ -90,11 +104,11 @@ impl Kind {
 }
 
 /// One path can have both staged and unstaged changes.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct FileStatus {
     pub(super) staged: Option<Kind>,
     pub(super) unstaged: Option<Kind>,
-    pub(super) renamed_from: Option<PathBuf>,
+    pub(super) renamed_from: Option<RawPath>,
 }
 
 impl FileStatus {
@@ -125,19 +139,20 @@ impl FileStatus {
 }
 
 /// Read-only snapshot of one worktree, keyed by repository-relative paths.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Status {
     pub(super) branch: String,
     /// The commit that is checked out, once there is one.
     pub(super) commit: Option<gix::ObjectId>,
-    pub(super) files: BTreeMap<PathBuf, FileStatus>,
+    pub(super) files: BTreeMap<RawPath, FileStatus>,
     pub(super) limited: bool,
     pub(super) skipped_filters: usize,
-    pub(super) linked_files: std::sync::Arc<[retrowork_platform::document_file::FileIdentity]>,
+    /// The files that have another name as well.
+    pub(super) linked_files: Arc<[Identity]>,
 }
 
 /// Finds the nearest worktree, including a linked worktree's per-worktree index.
-pub(super) fn discover(directory: &Path) -> gix::Result<Option<gix::Repository>> {
+pub(super) fn discover(files: &Files, directory: &Path) -> gix::Result<Option<gix::Repository>> {
     let options = gix::discover::upwards::Options {
         match_ceiling_dir_or_error: false,
         ..Default::default()
@@ -153,10 +168,10 @@ pub(super) fn discover(directory: &Path) -> gix::Result<Option<gix::Repository>>
                     .take_while(|path| !ceilings.iter().any(|ceiling| ceiling == path))
                     .any(|path| {
                         let git = path.join(".git");
-                        git.is_file()
+                        files.is_file(&git)
                             || ["HEAD", "config", "objects"]
                                 .iter()
-                                .any(|name| git.join(name).exists())
+                                .any(|name| files.exists(&git.join(name)))
                     }) =>
         {
             return Ok(None);
@@ -187,7 +202,12 @@ pub(super) fn remove_drivers(repo: &mut gix::Repository, section: &str) -> gix::
 
 /// Reads the repository without refreshing or writing the index.
 /// A fresh handle is used on each poll so checkout and index replacement are visible.
-pub(super) fn status(repo: &gix::Repository) -> gix::Result<Status> {
+/// Once it is `over`, the files are left out.
+pub(super) fn status(
+    files: &Files,
+    repo: &gix::Repository,
+    over: &Cancellation,
+) -> gix::Result<Status> {
     let head = repo.head()?;
     let branch = head.referent_name().map_or_else(
         || {
@@ -208,23 +228,27 @@ pub(super) fn status(repo: &gix::Repository) -> gix::Result<Status> {
         skipped_filters: 0,
         linked_files: Default::default(),
     };
-    let stop = AtomicBool::new(false);
-    let (done, wait) = mpsc::channel::<()>();
+    let (stop, done) = (AtomicBool::new(false), AtomicBool::new(false));
     let scan = thread::scope(|scope| {
-        let stop = &stop;
-        thread::Builder::new()
-            .name("retrowork-git-deadline".into())
+        let (stop, done) = (&stop, &done);
+        let limit = thread::Builder::new()
+            .name("limit a scan of Git".into())
             .spawn_scoped(scope, move || {
-                if wait.recv_timeout(SCAN_TIME) == Err(mpsc::RecvTimeoutError::Timeout) {
-                    stop.store(true, Ordering::Relaxed);
+                let end = Instant::now() + SCAN_TIME;
+                while !done.load(Ordering::Relaxed) {
+                    if over.is_cancelled() || Instant::now() >= end {
+                        return stop.store(true, Ordering::Relaxed);
+                    }
+                    thread::park_timeout(LOOK);
                 }
             })
             .map_err(gix::Error::from_error)?;
-        let scan = scan_status(repo, &mut result, stop);
-        drop(done);
+        let scan = scan_status(files, repo, &mut result, stop);
+        done.store(true, Ordering::Relaxed);
+        limit.thread().unpark();
         scan
     });
-    if stop.load(Ordering::Relaxed) {
+    if stop.load(Ordering::Relaxed) || over.is_cancelled() {
         result.limited = true;
         result.files.clear();
         result.skipped_filters = 0;
@@ -235,8 +259,13 @@ pub(super) fn status(repo: &gix::Repository) -> gix::Result<Status> {
     Ok(result)
 }
 
-fn scan_status(repo: &gix::Repository, result: &mut Status, stop: &AtomicBool) -> gix::Result<()> {
-    let index = match read_index(repo, stop) {
+fn scan_status(
+    files: &Files,
+    repo: &gix::Repository,
+    result: &mut Status,
+    stop: &AtomicBool,
+) -> gix::Result<()> {
+    let index = match read_index(files, repo, stop) {
         Ok(index) => index,
         Err(error) if error.is_resource_exhausted() => {
             result.limited = true;
@@ -249,7 +278,7 @@ fn scan_status(repo: &gix::Repository, result: &mut Status, stop: &AtomicBool) -
         stop.store(true, Ordering::Relaxed);
         return Ok(());
     }
-    let files = &mut result.files;
+    let changed = &mut result.files;
     let mut staged_repo = repo.clone();
     // A named diff driver can force text and bypass gix's large-blob cutoff.
     remove_drivers(&mut staged_repo, "diff")?;
@@ -269,7 +298,7 @@ fn scan_status(repo: &gix::Repository, result: &mut Status, stop: &AtomicBool) -
             ..Default::default()
         }),
         |change, _, _| {
-            if stop.load(Ordering::Relaxed) || files.len() == MAX_ENTRIES {
+            if stop.load(Ordering::Relaxed) || changed.len() == MAX_ENTRIES {
                 stop.store(true, Ordering::Relaxed);
                 return Ok(ControlFlow::Break(()));
             }
@@ -287,13 +316,14 @@ fn scan_status(repo: &gix::Repository, result: &mut Status, stop: &AtomicBool) -
                 ChangeRef::Rewrite { .. } => Kind::Renamed,
                 _ => Kind::Modified,
             };
-            let file = files.entry(path_from_git(change.location())).or_default();
+            let path = path_from_git(change.location());
+            let file = changed.entry(path.into()).or_default();
             file.staged = Some(kind);
             if let ChangeRef::Rewrite {
                 source_location, ..
             } = change
             {
-                file.renamed_from = Some(path_from_git(&source_location));
+                file.renamed_from = Some(path_from_git(&source_location).into());
             }
             Ok(ControlFlow::Continue(()))
         },
@@ -318,12 +348,16 @@ fn scan_status(repo: &gix::Repository, result: &mut Status, stop: &AtomicBool) -
             ..Options::default()
         };
         let submodule = SubmoduleHeads {
+            files,
             root: repo.workdir().expect("discovered worktree"),
         };
         repo.index_worktree_status(
             &index,
             std::iter::empty::<&BStr>(),
-            &mut WorktreeChanges { files, stop },
+            &mut WorktreeChanges {
+                files: changed,
+                stop,
+            },
             BoundedHash {
                 stop,
                 index: &index,
@@ -340,26 +374,20 @@ fn scan_status(repo: &gix::Repository, result: &mut Status, stop: &AtomicBool) -
         .entries()
         .iter()
         .map(|entry| path_from_git(entry.path(&index)));
-    let untracked = files
+    let untracked = changed
         .iter()
         .filter(|(_, status)| status.unstaged == Some(Kind::Untracked))
-        .map(|(path, _)| path.clone());
+        .map(|(path, _)| path.to_path_buf());
+    let linked_file = |path: PathBuf| {
+        let found = files.symlink_metadata(&root.join(path)).ok()?;
+        (found.is_file() && found.links > 1).then_some(found.identity)
+    };
     result.linked_files = tracked
         .chain(untracked)
         .take_while(|_| !stop.load(Ordering::Relaxed))
-        .filter_map(|path| hard_link_identity(&root.join(path)))
+        .filter_map(linked_file)
         .collect();
     Ok(())
-}
-
-fn hard_link_identity(path: &Path) -> Option<retrowork_platform::document_file::FileIdentity> {
-    use std::os::unix::fs::MetadataExt as _;
-    let metadata = path.symlink_metadata().ok()?;
-    if metadata.is_file() && metadata.nlink() > 1 {
-        retrowork_platform::document_file::file_identity(retrowork_platform::here().files(), path)
-    } else {
-        None
-    }
 }
 
 /// Checks the cost of expanding HEAD before gix builds its in-memory index.
@@ -498,7 +526,7 @@ impl CompareBlobs for BoundedHash<'_> {
 }
 
 struct WorktreeChanges<'a> {
-    files: &'a mut BTreeMap<PathBuf, FileStatus>,
+    files: &'a mut BTreeMap<RawPath, FileStatus>,
     stop: &'a AtomicBool,
 }
 
@@ -530,7 +558,7 @@ impl<'index> VisitEntry<'index> for WorktreeChanges<'_> {
             },
             WorktreeEntry::Rewrite { .. } => return,
         };
-        let file = self.files.entry(path).or_default();
+        let file = self.files.entry(path.into()).or_default();
         if kind == Kind::Conflicted {
             file.staged = None;
         }
@@ -543,6 +571,7 @@ impl<'index> VisitEntry<'index> for WorktreeChanges<'_> {
 /// helper would independently reopen the parent index.
 #[derive(Clone)]
 struct SubmoduleHeads<'a> {
+    files: &'a Files,
     root: &'a Path,
 }
 
@@ -551,7 +580,7 @@ impl SubmoduleStatus for SubmoduleHeads<'_> {
 
     fn status(&mut self, entry: &Entry, relative: &BStr) -> gix::Result<Option<()>> {
         let path = self.root.join(path_from_git(relative));
-        if !path.join(".git").exists() {
+        if !self.files.exists(&path.join(".git")) {
             return Ok(None);
         }
         let repo = gix::open(path)?;
@@ -605,30 +634,78 @@ pub(super) fn sparse_parent(index: &gix::index::State, relative: &Path) -> bool 
         })
 }
 
-/// Compares UTF-8 buffer text to stage zero. A file without a [`baseline`] has
-/// no line marks.
-pub(super) fn gutter(path: &Path, text: &str, limit: usize) -> gix::Result<Vec<(usize, Kind)>> {
-    let Some((before, after)) = baseline(path, text)? else {
-        return Ok(Vec::new());
-    };
-    let lines = text.bytes().filter(|byte| *byte == b'\n').count() + 1;
-    Ok(line_changes(&before, &after, lines, limit))
+/// The staged text of a file, and what Git takes out of the file before it stores it.
+/// With both the lines that differ can be found where the text is edited.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Baseline {
+    pub(super) text: Arc<str>,
+    /// Whether the lines lose the carriage return at their end.
+    drops_returns: bool,
+    /// Whether `$Id$` loses what Git wrote into it.
+    drops_ids: bool,
 }
 
-/// The staged text of the file at `path`, and `text` as Git would store it, by
-/// the built-in attributes. Both have the lines of `text` where nothing changed.
-/// There is none for conflict stages, binary blobs and oversized inputs.
-pub(super) fn baseline(path: &Path, text: &str) -> gix::Result<Option<(String, String)>> {
-    if text.contains('\0') || text.len() > MAX_TEXT_BYTES {
-        return Ok(None);
+impl Baseline {
+    /// Has every part that Git can take out of a text.
+    const PROBE: &str = "$Id: 0$ é\r\n";
+
+    /// `stored` is what Git makes of the probe. There is no baseline if it does more
+    /// than this can repeat, such as storing the text in another encoding.
+    fn new(text: Arc<str>, stored: &[u8]) -> Option<Self> {
+        let (id, end) = std::str::from_utf8(stored).ok()?.split_once(" é")?;
+        Some(Self {
+            text,
+            drops_ids: match id {
+                "$Id: 0$" => false,
+                "$Id$" => true,
+                _ => return None,
+            },
+            drops_returns: match end {
+                "\r\n" => false,
+                "\n" => true,
+                _ => return None,
+            },
+        })
     }
-    let Some(mut repo) = discover(path.parent().unwrap_or(path))? else {
+
+    /// `text` as Git would store it, with the same lines.
+    pub(super) fn stored<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        let mut stored = Cow::Borrowed(text);
+        if self.drops_returns && text.contains('\r') {
+            stored = text.replace("\r\n", "\n").into();
+        }
+        let mut without = Vec::new();
+        if self.drops_ids
+            && let Ok(true) = ident::undo(stored.as_bytes(), &mut without)
+            && let Ok(without) = String::from_utf8(without)
+        {
+            stored = without.into();
+        }
+        stored
+    }
+
+    /// The lines of `text` that are not in the index as they are, `limit` at most.
+    /// A text that is not worth comparing has none.
+    pub(super) fn marks(&self, text: &str, limit: usize) -> Vec<(usize, Kind)> {
+        if text.contains('\0') || text.len() > MAX_TEXT_BYTES {
+            return Vec::new();
+        }
+        let lines = text.bytes().filter(|byte| *byte == b'\n').count() + 1;
+        line_changes(&self.text, &self.stored(text), lines, limit)
+    }
+}
+
+/// The baseline of the file at `path`, by the built-in attributes. There is none for
+/// conflict stages, binary blobs and files that are too large or that Git ignores.
+/// Fails when an external filter decides what Git stores.
+pub(super) fn baseline(files: &Files, path: &Path) -> gix::Result<Option<Baseline>> {
+    let Some(mut repo) = discover(files, path.parent().unwrap_or(path))? else {
         return Ok(None);
     };
     let Some(relative) = repo.workdir().and_then(|root| path.strip_prefix(root).ok()) else {
         return Ok(None);
     };
-    let index = read_index(&repo, &AtomicBool::new(false))?;
+    let index = read_index(files, &repo, &AtomicBool::new(false))?;
     let mut attrs = repo.attributes(
         &index,
         gix::worktree::stack::state::attributes::Source::WorktreeThenIdMapping,
@@ -666,16 +743,10 @@ pub(super) fn baseline(path: &Path, text: &str) -> gix::Result<Option<(String, S
     };
     drop(attrs);
     let relative = relative.to_owned();
-    let normalized = stored_text(&mut repo, &index, &relative, text)?;
-    let (Ok(before), Ok(after)) = (String::from_utf8(baseline), String::from_utf8(normalized))
-    else {
-        return Ok(None);
-    };
-    let is_comparable = after.len() <= MAX_TEXT_BYTES
-        && !before.contains('\0')
-        && !after.contains('\0')
-        && after.lines().count() == text.lines().count();
-    Ok(is_comparable.then_some((before, after)))
+    let stored = stored_text(&mut repo, &index, &relative, Baseline::PROBE)?;
+    let text = String::from_utf8(baseline).ok();
+    let text = text.filter(|text| !text.contains('\0'));
+    Ok(text.and_then(|text| Baseline::new(text.into(), &stored)))
 }
 
 /// `text`, that of the file at `relative`, as Git would store it. It has one
@@ -747,7 +818,60 @@ pub(super) mod tests {
         process::{Command, Output},
     };
 
+    use crossbeam_channel::{Receiver, unbounded};
+    use retrowork_host::{
+        place::Place,
+        work::{Handle, Told, Work, Works},
+    };
+
     use super::*;
+
+    /// The files of this computer, where the repositories of the tests are.
+    pub(in crate::git) fn disk() -> Files {
+        Arc::new(retrowork_host::files::Disk)
+    }
+
+    /// A place on this computer with the works of this crate.
+    pub(in crate::git) fn place() -> Place {
+        let mut works = Works::default();
+        crate::works::add_to(&mut works);
+        Place::this_computer(works)
+    }
+
+    /// Gets what a work tells, last its answer.
+    pub(in crate::git) type News<W> = Receiver<Told<<W as Work>::Event, <W as Work>::Answer>>;
+
+    /// Begins a work, which goes on until the handle is dropped.
+    pub(in crate::git) fn begin<W: Work>(place: &Place, work: W) -> (Handle<W::Request>, News<W>) {
+        let (send, told) = unbounded();
+        let handle = place.start(work, Arc::new(move |news| send.send(news).is_ok()));
+        (handle.unwrap(), told)
+    }
+
+    /// The answer of a work that needs no requests.
+    pub(in crate::git) fn carry_out<W: Work>(work: W) -> W::Answer {
+        let place = place();
+        let (_handle, told) = begin(&place, work);
+        let answer = told.iter().find_map(|news| match news {
+            Told::Event(_) => None,
+            Told::Ended(answer) => Some(answer),
+        });
+        answer.expect("each work ends with an answer")
+    }
+
+    pub(in crate::git) fn discover(directory: &Path) -> gix::Result<Option<gix::Repository>> {
+        super::discover(&disk(), directory)
+    }
+
+    pub(in crate::git) fn status(repo: &gix::Repository) -> gix::Result<Status> {
+        super::status(&disk(), repo, &Cancellation::default())
+    }
+
+    /// The marks beside `text`, which the file at `path` has in an editor.
+    fn gutter(path: &Path, text: &str, limit: usize) -> gix::Result<Vec<(usize, Kind)>> {
+        let baseline = baseline(&disk(), path)?;
+        Ok(baseline.map_or_else(Vec::new, |baseline| baseline.marks(text, limit)))
+    }
 
     fn run(root: &Path, args: &[&str]) -> Output {
         Command::new("git")
@@ -765,13 +889,19 @@ pub(super) mod tests {
             .expect("Git is required for repository fixtures")
     }
 
-    pub(in crate::git) fn git(root: &Path, args: &[&str]) {
+    /// What Git prints for a command.
+    pub(in crate::git) fn printed(root: &Path, args: &[&str]) -> Vec<u8> {
         let output = run(root, args);
         assert!(
             output.status.success(),
             "{args:?}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+        output.stdout
+    }
+
+    pub(in crate::git) fn git(root: &Path, args: &[&str]) {
+        printed(root, args);
     }
 
     /// Runs a command that Git ends early because of conflicts.
@@ -1179,7 +1309,7 @@ pub(super) mod tests {
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         fs::write(&file, "tracked\n").unwrap();
         let repo = discover(root).unwrap().unwrap();
-        let index = read_index(&repo, &AtomicBool::new(false)).unwrap();
+        let index = read_index(&disk(), &repo, &AtomicBool::new(false)).unwrap();
         assert!(index.is_sparse());
         assert!(
             index
@@ -1196,6 +1326,53 @@ pub(super) mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn marks_beside_a_text_leave_out_what_git_does_not_store() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        init(root);
+        fs::write(
+            root.join(".gitattributes"),
+            "*.both text eol=crlf ident\n*.id -text ident\n*.lines text eol=crlf\n\
+             *.old working-tree-encoding=ISO-8859-1\n*.wide working-tree-encoding=UTF-16\n",
+        )
+        .unwrap();
+        let text = "$Id$\nfirst\nsecond\n";
+        for name in ["a.both", "a.id", "a.lines", "a.plain"] {
+            fs::write(root.join(name), text).unwrap();
+        }
+        git(root, &["add", "."]);
+        let marks = |name: &str, text: &str| gutter(&root.join(name), text, 20).unwrap();
+        let expanded = "$Id: 0123456789abcdef $\nfirst\nsecond\n";
+        let returned = "$Id$\r\nfirst\r\nsecond\r\n";
+        let all = "$Id: 0123456789abcdef $\r\nfirst\r\nchanged\r\n";
+        let of_line = |line| (line, Kind::Modified);
+        assert_eq!(marks("a.both", all), [of_line(3)]);
+        assert_eq!(marks("a.id", expanded), []);
+        assert_eq!(marks("a.id", returned), [1, 2, 3].map(of_line));
+        assert_eq!(marks("a.lines", returned), []);
+        assert_eq!(marks("a.lines", expanded), [of_line(1)]);
+        assert_eq!(marks("a.plain", text), []);
+        assert_eq!(marks("a.plain", all), [1, 2, 3].map(of_line));
+        assert_ne!(marks("new.plain", text), []);
+        // These files are not in the encoding that Git stores, which only Git can change.
+        assert_eq!(marks("new.old", text), []);
+        assert_eq!(marks("new.wide", text), []);
+    }
+
+    #[test]
+    fn a_scan_that_nobody_waits_for_tells_no_files() {
+        let temp = tempfile::tempdir().unwrap();
+        init(temp.path());
+        fs::write(temp.path().join("new.txt"), "").unwrap();
+        let repo = discover(temp.path()).unwrap().unwrap();
+        assert_eq!(status(&repo).unwrap().files.len(), 1);
+        let over = Cancellation::default();
+        over.cancel();
+        let status = super::status(&disk(), &repo, &over).unwrap();
+        assert!(status.limited && status.files.is_empty());
     }
 
     #[test]

@@ -214,6 +214,30 @@ fn metadata_tells_files_and_their_versions_apart() {
 }
 
 #[test]
+fn a_copy_can_be_as_old_as_its_original() {
+    everywhere(|files, home| {
+        let path = home.join("a");
+        files.write(&path, b"old").unwrap();
+        let before = files.metadata(&path).unwrap();
+        let time = Moment {
+            seconds: 1_000_000_000,
+            nanoseconds: 500_000_000,
+        };
+        files
+            .open_with(&path, Open::change())
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+        let after = files.metadata(&path).unwrap();
+        assert_eq!(after.modified, time);
+        assert!(
+            after.changed >= before.changed,
+            "this tells that it was set"
+        );
+    });
+}
+
+#[test]
 fn an_open_file_survives_the_loss_of_its_name() {
     everywhere(|files, home| {
         let path = home.join("a");

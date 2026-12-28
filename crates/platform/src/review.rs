@@ -21,7 +21,7 @@ use crate::{
 };
 
 /// What happened to a file since the text it is compared with.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FileChange {
     /// It is new.
     Added,
@@ -52,7 +52,9 @@ impl FileChange {
 }
 
 /// One file of a review and its texts.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// It travels without what the window adds, which are its uses and what the tests say.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewFile {
     /// Names the file in events and stays the same while it is listed.
     pub id: String,
@@ -61,16 +63,20 @@ pub struct ReviewFile {
     /// Its path before it was renamed.
     pub old_path: Option<String>,
     /// Where it is on disk.
+    #[serde(with = "retrowork_host::raw_path")]
     pub file: PathBuf,
     /// What happened to it.
     pub change: FileChange,
     /// The text it is compared with. `None` when there was no such file.
+    #[serde(with = "retrowork_host::once")]
     pub base: Option<Arc<str>>,
     /// The base with the changes that are checked, which are those that the next
     /// commit would have or that the user reviewed. `None` when it has no such
     /// file.
+    #[serde(with = "retrowork_host::once")]
     pub checked: Option<Arc<str>>,
     /// The text on disk. `None` when the file is gone.
+    #[serde(with = "retrowork_host::once")]
     pub working: Option<Arc<str>>,
     /// The changes between the base and the text on disk.
     pub changes: Arc<[LineChange]>,
@@ -83,10 +89,13 @@ pub struct ReviewFile {
     /// Why the file cannot be shown as text; it then has no texts.
     pub problem: Option<String>,
     /// What the user asked to see of the file beside its changes.
+    #[serde(skip)]
     pub uses: Option<Arc<FileUses>>,
     /// Which of its lines the tests ran, once that was measured.
+    #[serde(skip)]
     pub measured: Option<Arc<MeasuredLines>>,
     /// What the tests say without single changes, as far as that was tried.
+    #[serde(skip)]
     pub tried: Option<Arc<TriedChanges>>,
     /// What a merge knows of the file that it could not decide by itself. The
     /// file is checked once the user has decided that, all of it at once.
@@ -94,10 +103,11 @@ pub struct ReviewFile {
 }
 
 /// A file that a merge could not decide by itself.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MergedFile {
     /// What both sides started from. `None` if there was no such file, or if it
     /// cannot be shown as text.
+    #[serde(with = "retrowork_host::once")]
     pub before: Option<Arc<str>>,
     /// Whether the side that is checked out has the file, and whether the one
     /// that is merged has it.

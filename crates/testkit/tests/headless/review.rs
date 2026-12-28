@@ -427,6 +427,15 @@ fn a_merge_with_conflicts_is_finished_in_the_review(cx: &mut TestAppContext) {
     ui.expect_text(merge, "3 conflicts left, 1 file to resolve")
         .unwrap();
     assert_eq!(height(&mut ui, &format!("{gone}.old")), before);
+    // Should the file come back, it is there to be edited.
+    fs::write(root.join("gone.txt"), "back\n").unwrap();
+    ui.expect_text(&format!("{gone}.source"), "back").unwrap();
+    ui.expect_text(merge, "3 conflicts left, 2 files to resolve")
+        .unwrap();
+    fs::remove_file(root.join("gone.txt")).unwrap();
+    ui.expect_text(merge, "3 conflicts left, 1 file to resolve")
+        .unwrap();
+    assert_eq!(height(&mut ui, &format!("{gone}.old")), before);
 
     // Undo takes back what decided all conflicts, and shows the first one again.
     ui.press("f7").unwrap();

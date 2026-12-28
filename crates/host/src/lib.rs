@@ -8,9 +8,10 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 pub mod codes;
 mod connection;
 pub mod files;
+pub mod once;
 pub mod place;
 pub mod programs;
-mod raw_path;
+pub mod raw_path;
 mod route;
 mod run;
 mod running;
@@ -21,7 +22,7 @@ pub mod work;
 pub use connection::{Connection, serve};
 pub use raw_path::RawPath;
 pub use route::Route;
-pub use run::{Run, RunEnd, RunEvent, Stop, run};
+pub use run::{AtEnd, Run, RunEnd, RunEvent, Stop, run, run_with};
 
 /// Locks a value. What another thread did to it before it broke off is kept, as
 /// each change of a locked value here is complete in itself.

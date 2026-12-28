@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use gix::{ObjectId, refs::FullNameRef, remote::Direction};
+use serde::{Deserialize, Serialize};
 
 use super::comparison::{Title, followed, main_branch, short, tip};
 
@@ -11,7 +12,7 @@ use super::comparison::{Title, followed, main_branch, short, tip};
 const MAX_COMMITS: usize = 1_000;
 
 /// A remote branch that a local one follows.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Followed {
     /// Its full name here, such as `refs/remotes/origin/main`.
     pub(super) name: String,
@@ -36,7 +37,7 @@ impl Followed {
 }
 
 /// What Push and Pull of the branch that is checked out are about.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Upstream {
     /// `None` for a branch that is only here. Push makes a remote one then.
     pub(super) follows: Option<Followed>,
@@ -99,7 +100,7 @@ impl Upstream {
 }
 
 /// What only one of two ends of a history has.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Apart {
     /// How many commits only this end has.
     pub(super) here: usize,

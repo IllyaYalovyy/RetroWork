@@ -832,7 +832,7 @@ impl ChangeLayout {
 }
 
 /// How much of a change is checked: in the index, or reviewed by the user.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Staged {
     /// None of it.
     #[default]

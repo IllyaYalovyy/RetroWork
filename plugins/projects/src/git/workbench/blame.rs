@@ -1,14 +1,14 @@
 //! A pane that tells who last changed the line of the caret, and why.
 
 use chrono::{DateTime, FixedOffset};
+use gix::{ObjectId, date::Time};
 use retrowork_platform::{CommandDefinition, DesktopRequest, MarkdownModel, ago, markdown_text};
 
 use super::*;
 use crate::git::{
-    blame::{Authored, Origin, origin},
+    blame::{Authored, FindOrigin, Origin},
     comparison::Since,
 };
-use gix::{ObjectId, date::Time};
 
 pub(super) const VIEW: &str = "git.blame";
 const SHOW: &str = "git.show-blame";
@@ -44,10 +44,8 @@ struct Shown {
 #[derive(Default)]
 pub(super) struct Blame {
     asked: RefCell<Option<Line>>,
+    asking: RefCell<Option<Running>>,
     shown: RefCell<Option<Shown>>,
-    /// The newest question for the worker.
-    question: Arc<Mutex<Option<(Line, ropey::Rope)>>>,
-    worker: RefCell<Option<SyncSender<()>>>,
 }
 
 impl Git {
@@ -127,23 +125,29 @@ impl Git {
         let line = (cx.shell.is_view_shown(VIEW))
             .then(|| active_line(cx.shell, worktrees))
             .flatten();
-        let mut asked = self.blame.asked.borrow_mut();
-        if *asked == line {
+        if *self.blame.asked.borrow() == line {
             return;
         }
-        asked.clone_from(&line);
+        self.blame.asked.replace(line.clone());
         let Some((line, text)) = line.and_then(|line| {
             let session = cx.shell.document(line.document)?.provider.session()?;
             Some((line, session.text()))
         }) else {
-            *self.blame.shown.borrow_mut() = None;
+            self.blame.asking.replace(None);
+            self.blame.shown.replace(None);
             return;
         };
-        *self.blame.question.lock().expect("Git blame") = Some((line, text));
-        if let Err(error) = self.blame.wake(&self.inbox) {
-            cx.shell
-                .report_failure(format!("Git blame could not start: {error}"));
-        }
+        let question = FindOrigin {
+            path: line.path.clone().into(),
+            text: text.into(),
+            line: line.number,
+        };
+        let asking = self.host.ask_after(REST, question, move |origin, cx| {
+            if let Some(git) = cx.services.get::<Git>() {
+                git.blame.shown.replace(Some(Shown::new(line, origin)));
+            }
+        });
+        self.blame.asking.replace(Some(asking));
     }
 }
 
@@ -163,47 +167,6 @@ fn active_line(shell: &Shell, worktrees: usize) -> Option<Line> {
 impl Blame {
     fn commit(&self) -> Option<String> {
         self.shown.borrow().as_ref()?.commit.clone()
-    }
-
-    /// Lets the worker answer the newest question.
-    fn wake(&self, inbox: &Inbox) -> std::io::Result<()> {
-        let mut worker = self.worker.borrow_mut();
-        if worker.is_none() {
-            let (send, receive) = mpsc::sync_channel(1);
-            let (question, inbox) = (self.question.clone(), inbox.clone());
-            thread::Builder::new()
-                .name("retrowork-git-blame".into())
-                .spawn(move || answer(&question, &receive, &inbox))?;
-            *worker = Some(send);
-        }
-        // A queued wake already covers the newest question.
-        let _ = (worker.as_ref()).map(|worker| worker.try_send(()));
-        Ok(())
-    }
-}
-
-/// Answers the newest question after each wake, once the caret rests.
-fn answer(question: &Mutex<Option<(Line, ropey::Rope)>>, wake: &Receiver<()>, inbox: &Inbox) {
-    while wake.recv().is_ok() {
-        while wake.recv_timeout(REST).is_ok() {}
-        let Some((line, text)) = question.lock().expect("Git blame").take() else {
-            continue;
-        };
-        let result = if text.len() > repository::MAX_TEXT_BYTES {
-            Err("The file is larger than 1 MiB".to_owned())
-        } else {
-            origin(&line.path, &text.to_string(), line.number).map_err(|error| error.to_string())
-        };
-        let posted = inbox.post_blocking(Box::new(move |cx| {
-            if let Some(git) = cx.services.get::<Git>()
-                && git.blame.asked.borrow().as_ref() == Some(&line)
-            {
-                *git.blame.shown.borrow_mut() = Some(Shown::new(line, result));
-            }
-        }));
-        if posted.is_err() {
-            return;
-        }
     }
 }
 

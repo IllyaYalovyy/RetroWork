@@ -1,12 +1,8 @@
 //! The list that asks for a branch, and the question for the name of a new one.
 
-use std::{
-    cmp::Reverse,
-    collections::{HashMap, HashSet},
-    iter,
-};
+use std::{collections::HashSet, iter};
 
-use gix::{ObjectId, bstr::ByteSlice as _};
+use gix::ObjectId;
 use retrowork_platform::{
     ChooserCommand, ChooserModel, ChooserRow, NamePart, NameRequest, ago, matching_names,
 };
@@ -16,34 +12,19 @@ use super::{
     sync::{Operation, SHORT_ID},
     *,
 };
+use crate::{
+    files::ask_again,
+    git::refs::{Branch, FindBranch, ListBranches},
+};
 
 pub(super) const SWITCH: &str = "git.switch-branch";
 pub(super) const NEW: &str = "git.new-branch";
 pub(super) const MERGE: &str = "git.merge-branch";
 pub(super) const REBASE: &str = "git.rebase";
-const MAX_BRANCHES: usize = 100_000;
 /// The most branches that are listed at once.
 const MAX_ROWS: usize = 100;
 
-/// A branch here, or what is known here about one of a remote repository.
-pub(super) struct Branch {
-    /// Its full name.
-    pub(super) reference: String,
-    pub(super) name: String,
-    /// The name that a branch here has if it follows this remote one.
-    here: Option<String>,
-    is_checked_out: bool,
-    /// Whether a tag has the same name.
-    is_tag: bool,
-    /// The subject of its last commit, and when that was made.
-    last: Option<(String, i64)>,
-}
-
 impl Branch {
-    pub(super) fn is_remote(&self) -> bool {
-        self.reference.starts_with("refs/remotes/")
-    }
-
     /// How the list shows it, with the `letters` of its name that match, `now`.
     fn row(&self, letters: Vec<usize>, now: i64) -> ChooserRow {
         let (subject, time) = self.last.clone().unzip();
@@ -69,81 +50,8 @@ impl Branch {
     }
 }
 
-/// Lists the branches of the repository at `root`: first those that were checked out
-/// before, the last one of them first, then the others here and the remote ones, each
-/// with the latest work first. The one that is checked out comes last. Performs
-/// repository I/O.
-pub(super) fn read_branches(root: &Path) -> Result<Vec<Branch>, String> {
-    let read = || -> gix::Result<Vec<Branch>> {
-        let repo = gix::open(root)?;
-        let head = repo.head_name()?;
-        let left = (repo.head()?.prior_checked_out_branches()?).unwrap_or_default();
-        let left: HashMap<_, _> = (left.into_iter().enumerate())
-            .map(|(number, (name, _))| (name, number))
-            .collect();
-        let remotes = repo.remote_names();
-        let refs = repo.references()?;
-        let mut branches = Vec::new();
-        let all = refs.local_branches()?.chain(refs.remote_branches()?);
-        for reference in all.take(MAX_BRANCHES + 1) {
-            let Ok(reference) = reference else { continue };
-            // Every remote names its main branch twice.
-            if matches!(reference.target(), gix::refs::TargetRef::Symbolic(_)) {
-                continue;
-            }
-            let full_name = reference.name();
-            let (Ok(whole), Ok(name)) = (
-                std::str::from_utf8(full_name.as_bstr()),
-                std::str::from_utf8(full_name.shorten()),
-            ) else {
-                continue;
-            };
-            let tag = repo.try_find_reference(&format!("refs/tags/{name}"));
-            let commit =
-                (reference.try_id()).and_then(|id| id.object().ok()?.try_into_commit().ok());
-            let last = commit.and_then(|commit| {
-                let subject = commit.message().ok()?.summary().to_string();
-                Some((subject, commit.time().ok()?.seconds))
-            });
-            let mut branch = Branch {
-                reference: whole.to_owned(),
-                name: name.to_owned(),
-                here: None,
-                is_checked_out: head.as_ref().is_some_and(|head| head.as_ref() == full_name),
-                is_tag: matches!(tag, Ok(Some(_))),
-                last,
-            };
-            if branch.is_remote() {
-                branch.here = (remotes.iter()).find_map(|remote| {
-                    let here = name.strip_prefix(remote.to_str().ok()?)?;
-                    here.strip_prefix('/').map(str::to_owned)
-                });
-            }
-            branches.push(branch);
-        }
-        branches.sort_by_cached_key(|branch| {
-            let left = left.get(branch.name.as_bytes().as_bstr());
-            let time = branch.last.as_ref().map(|(_, time)| *time);
-            (
-                branch.is_checked_out,
-                Reverse(left.filter(|_| !branch.is_remote()).copied()),
-                branch.is_remote(),
-                Reverse(time),
-            )
-        });
-        Ok(branches)
-    };
-    let branches = read().map_err(|error| format!("Cannot read Git branches: {error}"))?;
-    if branches.len() > MAX_BRANCHES {
-        return Err("Too many Git branches to list".into());
-    }
-    Ok(branches)
-}
-
 /// The list of branches while an operation asks for one.
 pub(super) struct Choice {
-    /// Tells it from lists that were opened before.
-    number: u64,
     operation: Operation,
     root: PathBuf,
     /// The branch that is checked out.
@@ -158,6 +66,7 @@ pub(super) struct Choice {
     count: usize,
     /// Whether the user pressed Enter before the branches were read.
     is_submitted: bool,
+    _reading: Running,
 }
 
 impl Choice {
@@ -333,40 +242,40 @@ impl Git {
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
         let root = self.sync_root()?;
-        let number = (self.sync.choice.borrow().as_ref()).map_or(0, |choice| choice.number + 1);
+        let reading = (self.host).ask(ListBranches(root.clone()), move |branches, cx| {
+            let Some(git) = cx.services.get::<Git>() else {
+                return;
+            };
+            let is_submitted = {
+                let mut choice = git.sync.choice.borrow_mut();
+                let Some(choice) = choice.as_mut() else {
+                    return;
+                };
+                choice.branches = Some(branches);
+                choice.update();
+                std::mem::take(&mut choice.is_submitted)
+            };
+            if is_submitted
+                && cx.shell.is_view_shown(view)
+                && let Err(error) = git.submit_branch(cx)
+            {
+                cx.shell.report_failure(error.to_string());
+            }
+        });
         self.sync.choice.replace(Some(Choice {
-            number,
             operation,
             current: self.checked_out_branch(&root),
-            root: root.clone(),
+            root,
             branches: None,
             typed: String::new(),
             listed: Vec::new(),
             rows: Rc::default(),
             count: 0,
             is_submitted: false,
+            _reading: reading,
         }));
         cx.shell.show_view(ViewId::literal(view));
-        self.in_background(
-            move || read_branches(&root),
-            move |git, branches, cx| {
-                let is_submitted = {
-                    let mut choice = git.sync.choice.borrow_mut();
-                    let choice = choice.as_mut().filter(|choice| choice.number == number);
-                    let Some(choice) = choice else { return };
-                    choice.branches = Some(branches);
-                    choice.update();
-                    std::mem::take(&mut choice.is_submitted)
-                };
-                if is_submitted
-                    && cx.shell.is_view_shown(view)
-                    && let Err(error) = git.submit_branch(cx)
-                {
-                    cx.shell.report_failure(error.to_string());
-                }
-            },
-        )
-        .map(drop)
+        Ok(())
     }
 
     /// The name of the branch that is checked out in the worktree at `root`, for the user.
@@ -419,16 +328,28 @@ impl Git {
             return self.ask_for_branch(&root, typed, None, cx.shell);
         };
         let name = new_name(name).map_err(CommandError::failed)?;
-        let reference = format!("refs/heads/{name}");
-        let known =
-            gix::open(&root).and_then(|repo| Ok(repo.try_find_reference(&reference)?.is_some()));
-        if known.unwrap_or(false) {
-            return Err(CommandError::failed(format!(
-                "There is a branch {name} already"
-            )));
-        }
-        let names: Vec<_> = iter::once(&*name).chain(given("start")).collect();
-        self.start_sync(Operation::New, &root, &names, cx)
+        let start = given("start").and_then(|id| ObjectId::from_hex(id.as_bytes()).ok());
+        let start = start.map(|id| (id, given("subject").unwrap_or_default().to_owned()));
+        let request = self.branch_request(&root, name.clone(), start.clone())?;
+        let question = FindBranch {
+            root: root.clone(),
+            name: name.clone(),
+        };
+        let asking = self.host.ask(question, move |is_there, cx| {
+            if is_there {
+                let problem = format!("There is a branch {name} already");
+                return ask_again(request, problem, cx.shell);
+            }
+            let start = start.map(|(id, _)| id.to_string());
+            let names: Vec<_> = iter::once(&*name).chain(start.as_deref()).collect();
+            let started =
+                Git::service(cx).and_then(|git| git.start_sync(Operation::New, &root, &names, cx));
+            if let Err(error) = started {
+                cx.shell.report_failure(error.to_string());
+            }
+        });
+        asking.detach();
+        Ok(())
     }
 
     /// Asks for the name of a branch in the worktree at `root`, with `name` in the field.
@@ -441,17 +362,29 @@ impl Git {
         start: Option<(ObjectId, String)>,
         shell: &mut Shell,
     ) -> Result<(), CommandError> {
+        shell.ask_name(self.branch_request(root, name, start)?);
+        Ok(())
+    }
+
+    fn branch_request(
+        &self,
+        root: &Path,
+        name: String,
+        start: Option<(ObjectId, String)>,
+    ) -> Result<NameRequest, CommandError> {
         let folder = (root.to_str())
             .ok_or_else(|| CommandError::failed("The path of the worktree is not UTF-8"))?;
         let mut args = serde_json::Map::from_iter([("root".to_owned(), folder.into())]);
         let place = match start {
             Some((id, subject)) => {
                 args.insert("start".to_owned(), id.to_string().into());
-                format!("{} “{subject}”", id.to_hex_with_len(SHORT_ID))
+                let place = format!("{} “{subject}”", id.to_hex_with_len(SHORT_ID));
+                args.insert("subject".to_owned(), subject.into());
+                place
             }
             None => format!("the last commit of {}", self.checked_out_branch(root)),
         };
-        shell.ask_name(NameRequest {
+        Ok(NameRequest {
             kind: "new-branch",
             title: "New Branch".into(),
             detail: format!("It starts at {place} and is checked out at once."),
@@ -461,8 +394,7 @@ impl Git {
             problem: None,
             command: CommandId::literal(NEW),
             args,
-        });
-        Ok(())
+        })
     }
 }
 
@@ -474,26 +406,7 @@ mod tests {
     };
     use crate::git::repository::tests::{git, init};
     use retrowork_platform::{PathRequest, Platform, ViewTarget};
-    use std::fs;
-
-    #[test]
-    fn branches_are_read_from_packed_refs_in_a_linked_worktree() {
-        let directory = tempfile::tempdir().unwrap();
-        let root = directory.path().canonicalize().unwrap();
-        init(&root);
-        git(&root, &["commit", "--allow-empty", "-m", "Base"]);
-        let (main, head) = ("refs/remotes/origin/main", "refs/remotes/origin/HEAD");
-        git(&root, &["update-ref", main, "HEAD"]);
-        git(&root, &["symbolic-ref", head, main]);
-        git(&root, &["pack-refs", "--all"]);
-        let linked = root.join("linked");
-        let folder = linked.to_str().unwrap();
-        git(&root, &["worktree", "add", folder, "-b", "linked"]);
-
-        let branches = read_branches(&linked).unwrap();
-        let names: Vec<_> = branches.iter().map(|branch| &*branch.reference).collect();
-        assert_eq!(names, ["refs/heads/main", main, "refs/heads/linked"]);
-    }
+    use std::{fs, time::Instant};
 
     /// Opens the list of branches to switch to and types this into it.
     fn type_into_list(platform: &mut Platform, text: &str) {
@@ -522,6 +435,19 @@ mod tests {
             !list.busy
         });
         rows.iter().map(|row| row.label.clone()).collect()
+    }
+
+    /// Waits until a name is asked for.
+    fn asked_name(platform: &mut Platform) -> NameRequest {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(PathRequest::Name(request)) = platform.shell_mut().take_path_request() {
+                return request;
+            }
+            assert!(Instant::now() < deadline, "no name is asked for");
+            platform.wait(Duration::from_millis(20));
+            platform.pump();
+        }
     }
 
     #[test]
@@ -588,9 +514,7 @@ mod tests {
                 Some("Reference name cannot contain repeated dots"),
             ),
         ] {
-            let Some(PathRequest::Name(request)) = platform.shell_mut().take_path_request() else {
-                panic!("the name of a new branch is asked for");
-            };
+            let request = asked_name(&mut platform);
             assert_eq!(request.problem.as_deref(), refusal, "{name}");
             let next = match name {
                 "mian" => "docs",

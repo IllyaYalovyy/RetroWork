@@ -231,6 +231,10 @@ impl Handle for Opened {
         self.file.set_permissions(fs::Permissions::from_mode(mode))
     }
 
+    fn set_modified(&self, time: Moment) -> io::Result<()> {
+        self.file.set_modified(time.into())
+    }
+
     fn set_owner(&self, owner: Option<u32>, group: Option<u32>) -> io::Result<()> {
         Ok(rustix::fs::fchown(
             &self.file,

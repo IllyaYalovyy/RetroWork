@@ -23,15 +23,17 @@ use super::{
     order::ReadingOrder,
     trials::{self, Trying},
     uses::Uses,
+    watching::Read,
     *,
 };
 use crate::{
     coverage::{self, Coverage, Gap},
     git::{
-        comparison::{Choice, Comparison, Since},
+        comparison::{Choice, Difference, Since},
         marks::Branch,
-        mutation::{self, Target},
-        review::{Snapshot, Text, Wanted, changes, is_worktree},
+        mutation::{Target, Write, WriteIndex},
+        review::{Snapshot, Text, Wanted, changes},
+        reviewed::{Compared, Comparison},
         without::News,
     },
 };
@@ -86,19 +88,6 @@ impl Base {
     }
 }
 
-/// How a staged state gets into the index.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum Write {
-    /// As `git add` does it, with the file on disk.
-    Add,
-    /// As `git reset` does it, with the last commit.
-    Reset,
-    /// With the versions of a merge that the user decided before.
-    Unresolve,
-    /// With this text in place of the entry it was made from.
-    Text(Arc<str>),
-}
-
 /// How far a write to the index is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Progress {
@@ -141,10 +130,29 @@ impl Asked {
     }
 }
 
+/// The files with an answer to what is left to review of them. That takes long for large
+/// texts, so it is found out elsewhere.
+#[derive(Default)]
+struct Finding {
+    /// The question, until its answer is here.
+    running: Option<Running>,
+    /// The answers that are in no comparison yet, by the ids of the files.
+    found: BTreeMap<String, Compared>,
+    /// Why there is no answer.
+    problem: Option<String>,
+}
+
 #[derive(Default)]
 struct State {
-    /// What the worker read last, or why it could not.
+    /// What was read last, or why that failed. The changes since an older commit are not
+    /// in it, but in `comparison`.
     snapshot: Option<Result<Snapshot, String>>,
+    /// The number of that reading.
+    shown: u64,
+    /// The changes since the older commit that was asked for then, with what the user
+    /// reviewed of them.
+    comparison: Option<(Since, Result<Comparison, String>)>,
+    finding: Finding,
     /// The branch that the base is for.
     branch: Option<Branch>,
     base: Base,
@@ -202,9 +210,7 @@ impl State {
             (Some(Ok(snapshot)), Base::Index) => {
                 self.show_uncommitted(&snapshot.index, snapshot, &mut model);
             }
-            (Some(Ok(snapshot)), Base::Since(since)) => {
-                self.show_since(since, snapshot, &mut model);
-            }
+            (Some(Ok(_)), Base::Since(since)) => self.show_since(since, &mut model),
         }
         self.order.sort(&mut model.files, |file| &file.file);
         // The user has to decide these before anything else.
@@ -306,7 +312,7 @@ impl State {
         };
     }
 
-    fn show_since(&self, since: &Since, snapshot: &Snapshot, model: &mut ReviewModel) {
+    fn show_since(&self, since: &Since, model: &mut ReviewModel) {
         if matches!(since, Since::Only(_)) {
             let steps = [compare::PREVIOUS_COMMIT, compare::NEXT_COMMIT];
             model.steps = Some(steps.map(CommandId::literal));
@@ -314,7 +320,7 @@ impl State {
         }
         model.boxes = Boxes::Review;
         model.hides_reviewed = self.hides_reviewed;
-        let read = snapshot.since.as_ref().filter(|(read, _)| read == since);
+        let read = self.comparison.as_ref().filter(|(read, _)| read == since);
         let files = match read {
             None => return model.empty_hint = READING.into(),
             Some((_, Err(reason))) => return model.empty_hint.clone_from(reason),
@@ -387,10 +393,10 @@ impl State {
 
     /// The comparison with an older commit that is shown.
     fn comparison(&mut self) -> Option<&mut Comparison> {
-        let (Some(Ok(snapshot)), Base::Since(since)) = (&mut self.snapshot, &self.base) else {
+        let (Some((read, comparison)), Base::Since(since)) = (&mut self.comparison, &self.base)
+        else {
             return None;
         };
-        let (read, comparison) = snapshot.since.as_mut()?;
         comparison.as_mut().ok().filter(|_| read == since)
     }
 
@@ -407,9 +413,9 @@ impl State {
         if let Some(Ok(snapshot)) = &mut self.snapshot {
             snapshot.commit.retain(|file| stays(file));
             snapshot.index.retain(|file| stays(file));
-            if let Some((_, Ok(comparison))) = &mut snapshot.since {
-                comparison.files.retain(|compared| stays(&compared.file));
-            }
+        }
+        if let Some((_, Ok(comparison))) = &mut self.comparison {
+            comparison.files.retain(|compared| stays(&compared.file));
         }
         Some(uses)
     }
@@ -473,7 +479,7 @@ impl Review {
     }
 
     /// The file `id` as the review shows it now.
-    fn file(&self, id: &str) -> Option<Arc<ReviewFile>> {
+    pub(super) fn file(&self, id: &str) -> Option<Arc<ReviewFile>> {
         let state = self.state.borrow();
         state.model.files.iter().find(|file| file.id == id).cloned()
     }
@@ -488,7 +494,7 @@ impl Review {
     /// The files that stay listed although Git may call them unchanged, which
     /// are the one that the user works in and those with unsaved edits. The
     /// ids of the latter come second.
-    fn files_in_use(&self, shell: &Shell) -> (BTreeSet<PathBuf>, BTreeSet<String>) {
+    fn files_in_use(&self, shell: &Shell) -> (BTreeSet<RawPath>, BTreeSet<String>) {
         let front = shell.active_document().map(|document| document.id);
         let (mut files, mut unsaved) = (BTreeSet::new(), BTreeSet::new());
         for document in shell.documents() {
@@ -502,7 +508,7 @@ impl Review {
             let session = document.provider.session();
             let dirty = session.is_some_and(|session| session.status().dirty);
             if dirty || front == Some(document.id) && self.keeps(&id) {
-                files.insert(path.to_owned());
+                files.insert(path.into());
             }
             if dirty {
                 unsaved.insert(id);
@@ -796,7 +802,8 @@ impl Review {
                 marks.set_base(&snapshot.branch, base.id());
                 choices = &snapshot.choices;
                 if let Base::Since(since) = &base {
-                    state.next = Some(since.clone()).filter(|since| !snapshot.has_read(since));
+                    let read = state.comparison.as_ref().map(|(read, _)| read);
+                    state.next = Some(since.clone()).filter(|since| read != Some(since));
                 }
             }
             let chosen = beside(choices, &base);
@@ -807,22 +814,72 @@ impl Review {
         });
     }
 
-    /// Shows what the worker read after the write `written`, with the present
-    /// `marks`.
-    fn publish(&self, written: u64, mut snapshot: Result<Snapshot, String>, marks: &Marks) {
+    /// Works what the user reviewed into the `difference` that was read. There is nothing
+    /// as long as that has to be found out for some files.
+    fn compare(
+        self: &Rc<Self>,
+        difference: &Difference,
+        branch: &Branch,
+        git: &Git,
+    ) -> Option<Result<Comparison, String>> {
+        let State {
+            comparison,
+            finding,
+            ..
+        } = &mut *self.state.borrow_mut();
+        if finding.running.is_some() {
+            return None;
+        }
+        if let Some(problem) = finding.problem.take() {
+            return Some(Err(problem));
+        }
+        let shown = (comparison.as_ref()).and_then(|(_, shown)| shown.as_ref().ok());
+        let known = |id: &str| (finding.found.get(id)).or_else(|| shown?.file(id));
+        match Comparison::new(difference, branch, &git.marks, known) {
+            Ok(comparison) => {
+                finding.found.clear();
+                Some(Ok(comparison))
+            }
+            Err(question) => {
+                let review = Rc::downgrade(self);
+                finding.running = Some(git.own.ask(question, move |answer, _| {
+                    let Some(review) = review.upgrade() else {
+                        return;
+                    };
+                    let finding = &mut review.state.borrow_mut().finding;
+                    finding.running = None;
+                    match answer {
+                        // Those that were found before may be asked for by now.
+                        Ok(found) => finding.found.extend(found.0),
+                        Err(problem) => finding.problem = Some(problem),
+                    }
+                }));
+                None
+            }
+        }
+    }
+
+    /// Shows what was `read` of the worktree, and the comparison with the older commit that
+    /// was asked for.
+    fn publish(
+        &self,
+        read: &Read,
+        comparison: Option<(Since, Result<Comparison, String>)>,
+        marks: &Marks,
+    ) {
         self.update(|state| {
+            state.shown = read.number;
             state.asked.retain(
-                |_, asked| !matches!(asked.progress, Progress::Written(number) if number <= written),
+                |_, asked| !matches!(asked.progress, Progress::Written(number) if number <= read.seen),
             );
-            let has_read =
-                |since: &mut Since| (snapshot.as_ref()).is_ok_and(|read| read.has_read(since));
-            if let Some(next) = state.next.take_if(has_read) {
+            let compared = comparison.as_ref().map(|(since, _)| since);
+            if let Some(next) = state.next.take_if(|next| compared == Some(&*next)) {
                 state.base = Base::Since(next);
             }
+            state.comparison = comparison;
+            let mut snapshot = read.result.clone();
             if let Ok(snapshot) = &mut snapshot {
-                if let Some((_, Ok(comparison))) = &mut snapshot.since {
-                    comparison.follow(marks);
-                }
+                snapshot.since = None;
                 let had_merge =
                     matches!(&state.snapshot, Some(Ok(before)) if before.merge.is_some());
                 if state.branch.as_ref() != Some(&snapshot.branch)
@@ -942,6 +999,11 @@ pub(super) fn shown_text(shell: &Shell, path: &Path) -> Text {
     Some(session.text().to_string().into())
 }
 
+/// Whether there is no such file in the worktree.
+fn is_gone(file: &ReviewFile) -> bool {
+    file.change == FileChange::Deleted || file.working.is_none() && file.problem.is_none()
+}
+
 pub(super) fn target(
     review: &Review,
     file: &ReviewFile,
@@ -952,10 +1014,10 @@ pub(super) fn target(
     let renamed_from = file.old_path.as_ref().filter(|_| staged);
     Ok(Target {
         root: review.root.clone(),
-        path: path.into_owned(),
+        path: path.into_owned().into(),
         staged,
         kind: Kind::Modified,
-        renamed_from: renamed_from.map(PathBuf::from),
+        renamed_from: renamed_from.map(|path| PathBuf::from(path).into()),
     })
 }
 
@@ -1131,7 +1193,7 @@ impl Git {
         }
     }
 
-    /// What the worker has to read for each open review.
+    /// What has to be read for each open review.
     pub(super) fn wanted_reviews(&self, cx: &CommandContext<'_>) -> BTreeMap<PathBuf, Wanted> {
         let reviews = self.reviews.list();
         if reviews.is_empty() {
@@ -1175,22 +1237,39 @@ impl Git {
         reviews.into_iter().map(wanted).collect()
     }
 
-    /// Shows what the worker read, unless it started before the last write.
-    /// Another reading follows then.
-    pub(super) fn publish_reviews(
-        &self,
-        written: u64,
-        snapshots: Vec<(PathBuf, Result<Snapshot, String>)>,
-    ) {
-        if written < self.written.get() {
-            return;
-        }
-        let reviews = self.reviews.list();
-        for (root, snapshot) in snapshots {
-            for review in reviews.iter().filter(|review| review.root == root) {
-                review.publish(written, snapshot.clone(), &self.marks);
+    /// Shows what was read last of each worktree under review. What was read before the
+    /// last write to an index does not count, as another reading follows then.
+    pub(super) fn show_reviews(&self) {
+        let watching = self.watching.borrow();
+        for review in self.reviews.list() {
+            if let Some(read) = watching.read(&review.root)
+                && read.seen >= self.written.get()
+                && review.state.borrow().shown != read.number
+            {
+                self.show_review(&review, read);
             }
         }
+    }
+
+    /// Shows what was `read`, once it is known what the user reviewed of that.
+    fn show_review(&self, review: &Rc<Review>, read: &Read) {
+        let mut comparison = None;
+        if let Ok(snapshot) = &read.result {
+            if !self.know_marks(&review.root, &snapshot.branch) {
+                return;
+            }
+            if let Some((since, difference)) = &snapshot.since {
+                let compared = match difference {
+                    Ok(difference) => review.compare(difference, &snapshot.branch, self),
+                    Err(reason) => Some(Err(reason.clone())),
+                };
+                let Some(compared) = compared else {
+                    return;
+                };
+                comparison = Some((since.clone(), compared));
+            }
+        }
+        review.publish(read, comparison, &self.marks);
     }
 
     fn review_event(
@@ -1210,20 +1289,18 @@ impl Git {
                 let Some(host) = host.map(|host| host.id) else {
                     return Ok(());
                 };
-                let mut result = Ok(());
                 for file in files.iter().filter_map(|id| review.file(id)) {
-                    match working_file(&file.file) {
-                        Ok(Some(path)) => {
-                            let kind = DocumentKind::literal(DOCUMENT_SOURCE);
-                            cx.shell.hold_document(host, kind, path);
-                        }
-                        Ok(None) => {}
-                        Err(error) => result = Err(error),
+                    if !is_gone(&file) {
+                        let kind = DocumentKind::literal(DOCUMENT_SOURCE);
+                        cx.shell.hold_document(host, kind, file.file.clone());
                     }
                 }
-                result
+                Ok(())
             }
-            ReviewEvent::Compare(id) if id == CHOOSE => self.choose_base(&review.root, cx),
+            ReviewEvent::Compare(id) if id == CHOOSE => {
+                self.choose_base(&review.root, cx.shell);
+                Ok(())
+            }
             ReviewEvent::Compare(id) => {
                 if let Some(base) = Base::from_id(id) {
                     review.compare_with(base, &self.marks);
@@ -1270,16 +1347,13 @@ impl Git {
                 Ok(())
             }
             ReviewEvent::Discard(file) => self.discard_file(review, &*listed(file)?, cx),
-            ReviewEvent::Settle { file, theirs } => {
-                self.settle(review, &*listed(file)?, *theirs, cx)
-            }
+            ReviewEvent::Settle { file, theirs } => self.settle(review, &*listed(file)?, *theirs),
             ReviewEvent::OpenTab(file) => {
                 let file = listed(file)?;
-                if open_working_file(cx.shell, &file.file)? {
-                    Ok(())
-                } else {
-                    Err(CommandError::failed("The file is gone from disk"))
+                if is_gone(&file) {
+                    return Err(CommandError::failed("The file is gone from disk"));
                 }
+                open_working_file(cx.shell, &file.file)
             }
         }
     }
@@ -1305,7 +1379,7 @@ impl Git {
                 return;
             };
             let branch = comparison.branch.clone();
-            let Some(compared) = comparison.file(&file.id) else {
+            let Some(compared) = comparison.file_mut(&file.id) else {
                 return;
             };
             let mark = if reviewed {
@@ -1322,8 +1396,8 @@ impl Git {
             };
             self.marks.set(&branch, &file.id, mark);
             comparison.follow(&self.marks);
+            state.finding.found.remove(&file.id);
         });
-        self.wake(cx);
     }
 
     /// Tells Git that a file which it could not merge is to be as the editor shows
@@ -1431,27 +1505,17 @@ impl Git {
             .file(&id)
             .ok_or_else(|| CommandError::failed("The file is no longer listed"))
             .and_then(|file| target(&review, &file, write == Write::Reset));
-        let task = self.actions.write_task.clone();
         let (root, file) = (review.root.clone(), id.clone());
         let started = target.and_then(|target| {
-            self.work(
-                move || match write {
-                    Write::Text(text) => {
-                        mutation::stage_text(&task, &target, expected.as_deref(), &text).map(Some)
-                    }
-                    Write::Add | Write::Reset => {
-                        mutation::file(&task, &target)?;
-                        mutation::entry_id(&target)
-                    }
-                    Write::Unresolve => {
-                        mutation::unresolve(&task, &target.root, &target.paths()).map(|()| None)
-                    }
-                },
-                move |git, result, cx| {
-                    git.actions.busy.set(false);
-                    git.finish_write(&root, &file, result, cx);
-                },
-            )
+            let write = WriteIndex {
+                paths: target.paths(),
+                root: target.root,
+                write,
+                expected,
+            };
+            self.write(write, move |git, result, cx| {
+                git.finish_write(&root, &file, result, cx);
+            })
         });
         if let Err(error) = started {
             self.finish_write(&review.root, &id, Err(error.to_string()), cx);
@@ -1607,9 +1671,9 @@ impl DocumentFactory for Git {
     ) -> Result<OpenedDocument, CommandError> {
         let root = request.resource;
         let path = PathBuf::from(root);
-        if !is_worktree(&path) {
+        if !path.is_absolute() {
             return Err(CommandError::failed(format!(
-                "Cannot review {root}: it is not a Git worktree"
+                "Cannot review {root}: it is not a folder"
             )));
         }
         let name = path.file_name().unwrap_or(path.as_os_str());
@@ -1641,7 +1705,10 @@ mod tests {
         super::tests::{await_git, changes_rows, platform, question, select_file, send},
         *,
     };
-    use crate::git::repository::tests::{git, init, stopped_git};
+    use crate::git::{
+        mutation::{RESOLVED, STALE},
+        repository::tests::{git, init, stopped_git},
+    };
 
     /// An open review of a repository.
     struct Fixture {
@@ -2049,7 +2116,7 @@ mod tests {
         assert!(asked.question().detail.starts_with("Delete image.bin?"));
         fs::write(&path, b"\0edited\xfe").unwrap();
         review.platform.answer_confirmation(&asked, true);
-        status(&mut review, mutation::STALE);
+        status(&mut review, STALE);
         assert_eq!(fs::read(&path).unwrap(), b"\0edited\xfe");
         assert_eq!(index(&review), both);
 
@@ -2070,7 +2137,7 @@ mod tests {
         assert_ne!(sides, both);
         review.platform.shell_mut().set_status("");
         review.platform.answer_confirmation(&asked, true);
-        status(&mut review, mutation::STALE);
+        status(&mut review, STALE);
         assert_eq!(fs::read(&path).unwrap(), b"\0edited\xfe");
         assert_eq!(index(&review), sides);
 
@@ -2129,7 +2196,7 @@ mod tests {
             review.platform.shell_mut().set_status("");
             review.send(ReviewEvent::Settle { file, theirs });
             await_git(&mut review.platform, |platform| {
-                platform.shell().status() == mutation::RESOLVED
+                platform.shell().status() == RESOLVED
             });
         };
         let (index, gone) = state(&review);
@@ -2259,6 +2326,7 @@ mod tests {
         );
         review.platform.answer_confirmation(&question, false);
         settle(&mut review, "gone.txt", false);
+        review.wait(is_resolved("gone.txt"));
         review.settle();
         assert_eq!(review.file("gone.txt").state, Staged::Yes);
         assert_eq!(review.saved("gone.txt"), "edited\n");
@@ -2726,14 +2794,14 @@ mod tests {
         send(&mut review, ViewEvent::InputEdited("HEAD~7".into()));
         assert!(rows(&review).roots.is_empty());
         send(&mut review, ViewEvent::InputSubmitted("HEAD~7".into()));
-        await_git(&mut review.platform, |platform| {
-            match platform.view_content(&view) {
-                Some(ViewContent::Tree(tree)) => tree.input.unwrap().caption.is_some(),
-                _ => false,
-            }
-        });
         let caption = rows(&review).input.unwrap().caption;
-        assert_eq!(caption.as_deref(), Some("There is no commit HEAD~7"));
+        assert_eq!(caption.as_deref(), Some("Looking for this commit…"));
+        await_git(&mut review.platform, |platform| {
+            let Some(ViewContent::Tree(tree)) = platform.view_content(&view) else {
+                panic!("the dialog is still open");
+            };
+            tree.input.unwrap().caption.as_deref() == Some("There is no commit HEAD~7")
+        });
         send(&mut review, ViewEvent::InputSubmitted("HEAD~0".into()));
         review.wait(|model| base(model).ends_with(" Topic"));
         assert_eq!(review.file("note.txt").base.as_deref(), Some("new\n"));
@@ -2797,9 +2865,14 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut platform = platform();
         open_review(platform.shell_mut(), directory.path(), None, None);
-        let error = platform.flush_requests().unwrap_err().to_string();
-        assert!(error.contains("not a Git worktree"), "{error}");
-        let review = CommandId::literal(REVIEW);
-        assert!(platform.execute(&review, None).is_err());
+        platform.flush_requests().unwrap();
+        let review = platform.shell().active_document().unwrap().id;
+        await_git(&mut platform, |platform| {
+            let Some(ViewContent::Review(model)) = platform.document_content(review) else {
+                panic!("expected a review");
+            };
+            assert!(model.files.is_empty());
+            model.empty_hint == "There is no Git worktree here"
+        });
     }
 }

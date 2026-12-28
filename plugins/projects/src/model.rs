@@ -437,6 +437,7 @@ pub use retrowork_platform::{
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Location {
     /// File the place is in.
+    #[serde(with = "retrowork_host::raw_path")]
     pub file: PathBuf,
     /// 1-based line.
     pub line: usize,

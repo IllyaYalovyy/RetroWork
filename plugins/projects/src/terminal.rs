@@ -412,9 +412,53 @@ fn command_in(
 mod tests {
     use std::{fs, os::unix::fs::PermissionsExt as _, process::Command};
 
-    use retrowork_host::work::Works;
+    use retrowork_host::{files::Memory, work::Works};
 
     use super::*;
+
+    #[test]
+    fn a_shell_and_a_program_start_in_their_folder() {
+        let place = Place::without_programs(Arc::new(Memory::new()), Works::default());
+        let words = |command: &TerminalCommand| -> Vec<_> {
+            let words = command.words.iter();
+            words.map(|it| it.to_str().unwrap().to_owned()).collect()
+        };
+        let at = |folder: Option<&str>| ShellPlace {
+            folder: folder.map(|folder| Path::new(folder).into()),
+            project: None,
+        };
+
+        let shell = at(Some("/project")).shell(Some("/bin/fish".into()));
+        let shell = shell.answer(&place).unwrap();
+        let expected = ["/usr/bin/env", "-C", "/project", "/bin/fish", "-i"];
+        assert_eq!(words(&shell), expected);
+        assert_eq!(*shell.folder, *Path::new("/project"));
+
+        let mut spec = ProcessSpec::new("cargo", "/project").args(["run"]);
+        spec.env.insert("LEVEL".into(), "1".into());
+        spec.env_remove.push("SECRET".into());
+        let program = FindTerminalCommand {
+            place: at(Some("/project")),
+            runs: Runs::Program(Box::new(spec)),
+        };
+        let program = program.answer(&place).unwrap();
+        let expected = [
+            "/usr/bin/env",
+            "-C",
+            "/project",
+            "-u",
+            "SECRET",
+            "cargo",
+            "run",
+        ];
+        assert_eq!(words(&program), expected);
+        let environment = BTreeMap::from([("LEVEL".into(), "1".into())]);
+        assert_eq!(program.environment, environment);
+
+        let at_home = at(None).shell(None).answer(&place).unwrap();
+        let home = std::env::home_dir().unwrap_or_else(|| "/".into());
+        assert_eq!(*at_home.folder, *home);
+    }
 
     fn executable(folder: &Path, name: &str) -> PathBuf {
         let file = folder.join(name);

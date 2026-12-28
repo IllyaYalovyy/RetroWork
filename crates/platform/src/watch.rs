@@ -25,7 +25,7 @@ use std::{
 
 use crossbeam_channel::{after, bounded, never, select};
 use notify::{
-    Event, EventKind, RecursiveMode,
+    ErrorKind, Event, EventKind, RecursiveMode,
     event::{ModifyKind, RenameMode},
 };
 use retrowork_host::{
@@ -167,9 +167,13 @@ impl<New: Fn() -> notify::Result<Box<dyn Watcher>>> Watches<New> {
         let file = self.files.entry(path.to_owned()).or_default();
         file.starts += 1;
         touch(&mut file.change, now);
-        match self.folders.get(folder) {
-            Some(Folder::Watched) => Ok(()),
-            _ => (self.watch(folder, now)).map_err(|error| error.to_string()),
+        if let Some(Folder::Watched) = self.folders.get(folder) {
+            return Ok(());
+        }
+        match self.watch(folder, now) {
+            // Nothing in there can change before the folder exists.
+            Err(error) if !matches!(error.kind, ErrorKind::PathNotFound) => Err(error.to_string()),
+            _ => Ok(()),
         }
     }
 
@@ -403,16 +407,17 @@ mod tests {
     fn a_file_is_watched_as_soon_as_it_has_a_folder() {
         let (_folder, root) = folder();
         let watching = Watching::new();
+        watching.work.send(Follow::Start("/".into()));
+        let Followed::Unwatched(which, reason) = watching.event() else {
+            panic!("the root is in no folder");
+        };
+        assert_eq!(
+            (which.as_path(), reason.is_empty()),
+            (Path::new("/"), false)
+        );
+
         let path = root.join("later/a.rs");
-        for path in [Path::new("/"), &path] {
-            watching.work.send(Follow::Start(path.to_owned()));
-            let Followed::Unwatched(which, reason) = watching.event() else {
-                panic!("{} is watched", path.display());
-            };
-            assert_eq!(which, path);
-            assert!(!reason.is_empty());
-        }
-        assert_eq!(watching.next(), [path.as_path()], "it is read once");
+        watching.start(&path);
         fs::create_dir(root.join("later")).unwrap();
         assert_eq!(watching.next(), [path.as_path()]);
         watching.calm();
@@ -510,7 +515,7 @@ mod tests {
         let now = Instant::now();
         let mut watches = Watches::new(|| Ok(Box::new(Nothing)));
         let path = Path::new("/gone/a.rs");
-        assert!(watches.start(path, now).is_err());
+        assert_eq!(watches.start(path, now), Ok(()));
         assert_eq!(watches.take_due(now + QUIET).len(), 1);
         assert_eq!(watches.pause(now), Some(RECOVERY_PAUSE));
         let next = now + RECOVERY_PAUSE;

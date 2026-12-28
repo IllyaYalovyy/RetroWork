@@ -854,6 +854,11 @@ impl Handle for Opened {
         Ok(())
     }
 
+    fn set_modified(&self, time: Moment) -> io::Result<()> {
+        self.change(|node| node.modified = time);
+        Ok(())
+    }
+
     fn set_owner(&self, owner: Option<u32>, group: Option<u32>) -> io::Result<()> {
         if owner.is_some_and(|owner| owner != USER) {
             return Err(Errno::PERM.into());

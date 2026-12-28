@@ -1,10 +1,12 @@
 //! The dialog that chooses what a review compares the files with.
 
-use gix::{revision::walk::Sorting, traverse::commit::simple::CommitTimeOrder};
 use retrowork_platform::{CommandDefinition, FocusTarget, InputAction, InputModel};
 
 use super::{review::Base, *};
-use crate::git::comparison::{Since, Title};
+use crate::git::{
+    comparison::Since,
+    refs::{FindRevision, ListRevisions, Revision},
+};
 
 /// Names the entry among the texts to compare with that opens the dialog.
 pub(super) const CHOOSE: &str = "choose";
@@ -14,9 +16,6 @@ const COMMAND: &str = "git.compare";
 pub(super) const NEXT_COMMIT: &str = "git.next-commit";
 pub(super) const PREVIOUS_COMMIT: &str = "git.previous-commit";
 const NO_REVIEW: &str = "Open the review of your changes first";
-/// The commits that are listed, latest first.
-const MAX_COMMITS: usize = 1_000;
-const MAX_TAGS: usize = 10_000;
 const MAX_MATCHES: usize = 100;
 /// The button that shows only what the chosen commit changed.
 pub(super) const ALONE: &str = "alone";
@@ -52,8 +51,10 @@ struct Form {
     rows: Vec<Row>,
     filter: String,
     selected: Option<String>,
-    /// Whether more rows are on their way.
-    reading: bool,
+    /// The question for more rows, until its answer is here.
+    reading: Option<Running>,
+    /// The question for the commit that the user named, until its answer is here.
+    looking: Option<Running>,
     error: Option<String>,
 }
 
@@ -83,52 +84,6 @@ pub(super) struct Compare {
 
 struct CompareView(Rc<Git>);
 
-/// Lists the commits, the branches and the tags of the repository at `root`.
-fn read_rows(root: &Path) -> Result<Vec<Row>, String> {
-    let commits = || -> gix::Result<_> {
-        let repo = gix::open(root)?;
-        let latest = Sorting::ByCommitTime(CommitTimeOrder::NewestFirst);
-        let mut rows = Vec::new();
-        for commit in repo
-            .head_commit()?
-            .ancestors()
-            .sorting(latest)
-            .all()?
-            .take(MAX_COMMITS)
-        {
-            let commit = commit?.object()?;
-            let title = Title::of(&commit)?;
-            let since = Base::Since(Since::Commit(commit.id));
-            let detail = format!("{} · {}", title.id, title.day);
-            rows.push(Row::new(&since, title.subject, detail));
-        }
-        let mut tags = Vec::new();
-        for tag in repo.references()?.tags()?.take(MAX_TAGS) {
-            let Ok(mut tag) = tag else { continue };
-            // A tag can name something else than a commit.
-            if let Ok(commit) = tag.peel_to_commit() {
-                let since = Base::Since(Since::Commit(commit.id));
-                let title = Title::of(&commit)?;
-                let detail = format!("Tag · {} · {}", title.id, title.day);
-                tags.push(Row::new(&since, tag.name().shorten().to_string(), detail));
-            }
-        }
-        Ok((rows, tags))
-    };
-    let (mut rows, tags) = commits().map_err(|error| error.to_string())?;
-    for branch in branches::read_branches(root)? {
-        let kind = if branch.is_remote() {
-            "Remote"
-        } else {
-            "Local"
-        };
-        let since = Base::Since(Since::Branch(branch.reference));
-        rows.push(Row::new(&since, branch.name, format!("{kind} branch")));
-    }
-    rows.extend(tags);
-    Ok(rows)
-}
-
 /// The choice that shows only what the commit changed that the choice `id`
 /// starts from, if it names one.
 fn alone(id: &str) -> Option<String> {
@@ -136,16 +91,6 @@ fn alone(id: &str) -> Option<String> {
         Since::Commit(id) | Since::Only(id) => Some(Since::Only(id).id()),
         Since::Branch(_) => None,
     }
-}
-
-/// The commit that `revision` names, in any way that Git knows.
-fn resolve(root: &Path, revision: &str) -> gix::Result<Since> {
-    let repo = gix::open(root)?;
-    let commit = repo
-        .rev_parse_single(revision)?
-        .object()?
-        .peel_to_commit()?;
-    Ok(Since::Commit(commit.id))
 }
 
 impl Git {
@@ -162,7 +107,8 @@ impl Git {
             if git.review_of(&root).is_none() {
                 review::open_review(cx.shell, &root, file.as_deref(), None);
             }
-            git.choose_base(&root, cx)
+            git.choose_base(&root, cx.shell);
+            Ok(())
         });
         cx.register_command(command.available_when(move |shell, _, _| {
             let place = available.review_or_place(shell);
@@ -222,44 +168,46 @@ impl Git {
     /// Asks what the review of the worktree at `root` is to compare with. The
     /// dialog takes the keyboard at once, and lists commits, branches and tags
     /// as soon as they were read.
-    pub(super) fn choose_base(
-        &self,
-        root: &Path,
-        cx: &mut CommandContext<'_>,
-    ) -> Result<(), CommandError> {
+    pub(super) fn choose_base(&self, root: &Path, shell: &mut Shell) {
+        let reading = (self.host).ask(ListRevisions(root.to_owned()), |revisions, cx| {
+            if let Some(git) = cx.services.get::<Git>() {
+                git.list_revisions(revisions);
+            }
+        });
         let revision = self.compare.form.borrow().revision + 1;
-        *self.compare.form.borrow_mut() = Form {
+        self.compare.form.replace(Form {
             root: root.to_owned(),
             revision,
             rows: self.offered_rows(root),
-            reading: true,
+            reading: Some(reading),
             ..Form::default()
-        };
+        });
         let view = ViewId::literal(VIEW);
-        cx.shell.show_view(view.clone());
-        cx.shell.request_focus(FocusTarget::ViewInput(view));
-        let root = root.to_owned();
-        self.in_background(
-            move || read_rows(&root),
-            move |git, others, _| {
-                let mut form = git.compare.form.borrow_mut();
-                // The dialog may be about something else by now.
-                if form.revision != revision {
-                    return;
-                }
-                form.reading = false;
-                match others {
-                    Ok(others) => {
-                        let mut rows = git.offered_rows(&form.root);
-                        let known: BTreeSet<_> = rows.iter().map(|row| row.id.clone()).collect();
-                        rows.extend(others.into_iter().filter(|row| !known.contains(&row.id)));
-                        form.rows = rows;
-                    }
-                    Err(error) => form.error = Some(error),
-                }
-            },
-        )
-        .map(drop)
+        shell.show_view(view.clone());
+        shell.request_focus(FocusTarget::ViewInput(view));
+    }
+
+    /// Lists what the repository has beside what the review offers.
+    fn list_revisions(&self, revisions: Result<Vec<Revision>, String>) {
+        let mut form = self.compare.form.borrow_mut();
+        form.reading = None;
+        match revisions {
+            Ok(revisions) => {
+                let mut rows = self.offered_rows(&form.root);
+                let known: BTreeSet<_> = rows.iter().map(|row| row.id.clone()).collect();
+                let others = revisions.into_iter().map(|revision| {
+                    let Revision {
+                        since,
+                        name,
+                        detail,
+                    } = revision;
+                    Row::new(&Base::Since(since), name, detail)
+                });
+                rows.extend(others.filter(|row| !known.contains(&row.id)));
+                form.rows = rows;
+            }
+            Err(problem) => form.error = Some(problem),
+        }
     }
 
     /// What the review of the worktree at `root` offers anyway.
@@ -285,34 +233,28 @@ impl Git {
     }
 
     /// Takes the row that the user means, or the revision that they typed.
-    fn submit_choice(&self, text: String, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
-        let (root, revision) = {
-            let mut form = self.compare.form.borrow_mut();
-            form.filter.clone_from(&text);
-            if let Some(id) = form.chosen() {
-                drop(form);
-                self.compare_with(&id, cx);
-                return Ok(());
-            }
-            (form.root.clone(), form.revision)
+    fn submit_choice(&self, text: String, cx: &mut CommandContext<'_>) {
+        let mut form = self.compare.form.borrow_mut();
+        form.filter.clone_from(&text);
+        if let Some(id) = form.chosen() {
+            drop(form);
+            return self.compare_with(&id, cx);
+        }
+        let question = FindRevision {
+            root: form.root.clone(),
+            name: text.trim().to_owned(),
         };
-        self.work(
-            move || {
-                let since = resolve(&root, text.trim());
-                since.map_err(|_| format!("There is no commit {}", text.trim()))
-            },
-            move |git, since, cx| {
-                git.actions.busy.set(false);
-                // The dialog may be about something else by now.
-                if git.compare.form.borrow().revision != revision {
-                    return;
-                }
-                match since {
-                    Ok(since) => git.compare_with(&since.id(), cx),
-                    Err(error) => git.compare.form.borrow_mut().error = Some(error),
-                }
-            },
-        )
+        form.looking = Some(self.host.ask(question, |since, cx| {
+            let Some(git) = cx.services.get::<Git>() else {
+                return;
+            };
+            git.compare.form.borrow_mut().looking = None;
+            match since {
+                Ok(since) if cx.shell.is_view_shown(VIEW) => git.compare_with(&since.id(), cx),
+                Ok(_) => {}
+                Err(problem) => git.compare.form.borrow_mut().error = Some(problem),
+            }
+        }));
     }
 }
 
@@ -322,7 +264,9 @@ impl ViewProvider for CompareView {
         let matches = form.matches();
         let caption = if form.error.is_some() {
             form.error.clone()
-        } else if form.reading {
+        } else if form.looking.is_some() {
+            Some("Looking for this commit…".into())
+        } else if form.reading.is_some() {
             Some("Reading commits, branches and tags…".into())
         } else {
             (matches.len() > MAX_MATCHES).then(|| {
@@ -368,6 +312,7 @@ impl ViewProvider for CompareView {
                 let mut form = git.compare.form.borrow_mut();
                 form.filter = filter;
                 form.selected = None;
+                form.looking = None;
                 form.error = None;
                 Ok(())
             }
@@ -387,7 +332,8 @@ impl ViewProvider for CompareView {
                 Ok(())
             }
             ViewEvent::InputSubmitted(text) | ViewEvent::InputAction { text, .. } => {
-                git.submit_choice(text, cx)
+                git.submit_choice(text, cx);
+                Ok(())
             }
             _ => Ok(()),
         }

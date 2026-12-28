@@ -729,7 +729,7 @@ fn creation_request(is_folder: bool, directory: &str) -> NameRequest {
 }
 
 /// Asks once more for a name, because the one in `request` cannot be used.
-fn ask_again(request: NameRequest, problem: String, shell: &mut Shell) {
+pub(crate) fn ask_again(request: NameRequest, problem: String, shell: &mut Shell) {
     shell.trace_mut().record("name.refused", &problem);
     shell.ask_name(NameRequest {
         problem: Some(problem),

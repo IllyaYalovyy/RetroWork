@@ -3,10 +3,11 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::{Path, PathBuf},
+    path::Path,
     sync::Arc,
 };
 
+use retrowork_host::RawPath;
 use retrowork_platform::{
     Shell, counted,
     review::{FileChange, FileUses, ReviewFile, ReviewUses, ShownUses},
@@ -18,7 +19,7 @@ use crate::{git::review::Text, navigation};
 /// The lines of one file, counted from zero.
 struct Found {
     /// The path of the file in the worktree.
-    path: PathBuf,
+    path: RawPath,
     /// The text that the lines are from. Without one the file was not open, and
     /// they are from the text on disk.
     text: Text,
@@ -64,7 +65,7 @@ impl Uses {
                 continue;
             };
             let found = (files.entry(navigation::file_id(path))).or_insert_with(|| Found {
-                path: path.to_owned(),
+                path: path.into(),
                 text: shown_text(shell, file),
                 lines: BTreeSet::new(),
                 around: BTreeSet::new(),
@@ -94,7 +95,7 @@ impl Uses {
     }
 
     /// The files that the review has to show.
-    pub(super) fn paths(&self) -> impl Iterator<Item = &PathBuf> {
+    pub(super) fn paths(&self) -> impl Iterator<Item = &RawPath> {
         self.files.values().map(|found| &found.path)
     }
 
@@ -150,7 +151,7 @@ impl Uses {
     pub(super) fn enter(
         &mut self,
         files: &[Arc<ReviewFile>],
-        kept: &BTreeSet<PathBuf>,
+        kept: &BTreeSet<RawPath>,
     ) -> Option<(String, usize)> {
         if !self.entering || !self.paths().all(|path| kept.contains(path)) {
             return None;

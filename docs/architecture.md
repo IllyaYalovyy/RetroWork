@@ -195,11 +195,19 @@ projects use their nearest repository, and linked worktrees use their own
 index and HEAD. The repository reader is independent of the workbench and
 uses gix for both sides of the index and for ignore and attribute processing.
 
-One worker coalesces edits and saves for 120 ms and polls every two seconds
-while projects or an editor file are open. A fresh read picks up externally
-replaced indexes and refs, including those outside the visible project tree.
-The platform inbox hands results back to the UI, which checks the project set
-or the document identity and revision before applying them. Shown marks stay
+Everything that reads a repository or starts Git runs beside the files of the
+project, in works of `plugins/projects/src/git`. `WatchGit` is the one that
+goes on for as long as the window is open. The window tells it what it shows: the
+open projects, the file in front and the worktrees under review. It collects such
+requests for 120 ms, reads everything every two seconds, and tells only what is
+another one than before. A fresh read picks up externally replaced indexes and
+refs, including those outside the visible project tree. Each request has a number,
+and all news say which request they have seen, so the window knows whether a
+write of its own is in them. Without a project, a file or a review it waits.
+
+The marks beside the lines need the text of the editor, which changes with each
+key. So the work tells only the text that Git has of the file, and the window
+compares it on its own computer (`CompareLines`). Shown marks stay
 while a comparison is pending and after a tab change. The platform moves them
 with each edit, and the next result replaces them. They are cleared first only
 when the document's file changes. Gutter comparison
@@ -211,7 +219,7 @@ in the status bar.
 Status limits both the encoded index and the expanded version 4 paths to
 32 MiB. Split indexes report limited status because the merge would open an
 additional index outside the checked snapshot. Before building an in-memory
-index from HEAD, the worker checks byte and depth budgets and a separate cap
+index from HEAD, it checks byte and depth budgets and a separate cap
 of 10,000 committed entries, including directories. A scan stops at 10,000
 changed or ignored paths, a 32 MiB dirty-file comparison, or a cooperative
 three-second deadline. When a limit is reached, the status bar
@@ -221,15 +229,16 @@ comparison accepts UTF-8 text and index blobs up to 1 MiB and shares the
 editor's 256-mark budget. Materialized files under collapsed sparse index
 directories report unavailable gutter comparisons.
 
-The Blame pane has a worker of its own, because the history of a line can take
-longer to read than the status. Once the caret rests, it takes the newest line
-and drops the ones before it. It gives gix the text of the editor, normalized as Git
+The Blame pane asks a question of its own (`FindOrigin`), because the history of a
+line can take longer to read than the status. It is asked once the caret rests.
+A question about another line ends the one before, and only one is answered at a
+time. gix gets the text of the editor, normalized as Git
 would store it, on top of the last commit, so that lines without a commit are
 those the user changed. An answer is shown only while the caret is still on that
 line of that text.
 
-The History pane reads each list on a thread of its own, which sends the commits
-in parts and ends when another list is asked for. The walk for a file goes back
+The History pane reads each list in a work of its own (`ListCommits`), which sends
+the commits in parts and ends when another list is asked for. The walk for a file goes back
 through its versions by their object ids and compares texts only for a commit that
 changed the file, to find a rename or to move the rows on. Of a merge it follows
 only the side that the file came from. A list is read again only if a branch or a
@@ -311,8 +320,8 @@ them. A change that was visible stays so, which means that nothing disappears
 while the user types.
 
 `Whitespace` says whether two lines differ that only have other white space. The
-plugin reads it from the setting `review.ignore-white-space` and gives it to the
-worker with the files to read, so the files come with the changes that count. A
+plugin reads it from the setting `review.ignore-white-space` and sends it with the
+files to read, so the files come with the changes that count. A
 `ReviewFile` carries it for all later comparisons: with the text of an editor, and
 with the text that is staged or reviewed when a change is checked. What a check
 takes is therefore what the user sees. A file counts as reviewed once only such
@@ -337,13 +346,15 @@ the server cannot tell calls. A function that implements one of a trait in the
 project also has the calls of that one, and the function of a trait has its
 implementations. The lines are those of the texts that were open
 when the user asked. `FileUses::in_text` follows them through later edits, and
-a line that is gone is no longer a use. The worker lists the files that have
+a line that is gone is no longer a use. The review lists the files that have
 any, also without a change, which is `FileChange::Unchanged`. Such files have
 no check box and do not count as files to review. They stay in place when the
 user edits them, and are dropped with the uses if nothing in them changed.
 
-The Git worker reads the review with the status of the worktree and reads a
-file again only when it changed on disk or in the index. Texts are read as Git
+`WatchGit` reads the review with the status of the worktree and reads a
+file again only when it changed on disk or in the index. The first message has the
+whole review. The later ones have only the files that are other ones now
+(`Fresh`), and a text that several files share travels once (`OnceEach`). Texts are read as Git
 would check them out, with line endings and built-in attributes applied and
 without external filters. A file with unsaved edits remains in the review, and
 so does the one that the user is in after its last change was undone there,
@@ -356,7 +367,7 @@ and files that need an external filter are listed with the reason.
 
 ### Files that Git could not merge
 
-With the status the worker reads what Git left to the user: the operation that
+With the status `WatchGit` reads what Git left to the user: the operation that
 waits, what the two sides are called, and the files that Git could not merge.
 Their versions come from the index, which also remembers them of files that are
 resolved by now. So these stay listed, and can be taken back, until the operation
@@ -419,15 +430,20 @@ file is reviewed once all are seen, too.
 
 Marks belong to a branch of a repository, or to a worktree without one, and
 all worktrees share them. They are in the folder `reviewed` of the state
-directory, one JSON file for each marked source file. The worker writes them
-after a change and before the program ends, and removes those of deleted
-branches. A review that is about to stage and one that marks what was seen use
+directory, one JSON file for each marked source file. That folder is on the
+computer of the user, wherever the project is, and so is the work `KeepMarks`, which
+writes a mark after its change and removes those of deleted
+branches. The files of a comparison and their marks come together there, too
+(`FindLeft`), so what the user has seen never leaves their computer. A review that is
+about to stage and one that marks what was seen use
 the same events, and `Boxes` tells the front end which words to use.
 
 ### Git writes
 
-The Projects plugin sends explicit Git actions through the platform task
-runner. Whole-file stage and unstage use native add and reset with literal
+Each write is one work beside the files (`WriteIndex`, `WriteFile`, `MakeCommit`,
+`UndoCommit`, `DoTask`), and the window starts them one after another. A write that
+has begun goes on to its end, also when the window closes, which waits for it.
+Whole-file stage and unstage use native add and reset with literal
 paths. The selected worktree controls which index these actions and the
 commit field address. File staging reads disk, after the file was saved
 exactly as its editor has it. A check box in Changes shows what the user asked
@@ -483,7 +499,7 @@ side of a conflict. The new index entry is made in the private copy of the index
 the file is written from there, so the index is published only when the file is in
 place. Git writes the file into a temporary folder beside the old one, which a
 rename then replaces. If Git fails, for example in a filter, both stay as they
-were. Paths have to be UTF-8.
+were.
 Taking one side needs an open conflict. Once a file is resolved the index has the
 decision in place of the sides, so a side is refused, and the review has no buttons
 for it. Discard Changes then only brings back a file that is gone from disk.
@@ -498,19 +514,19 @@ The Changes field and action result flag unsaved text in the target worktree,
 including open hard links to tracked files elsewhere on disk, even when
 those files have no Changes row. If a status scan is incomplete, the warning
 also includes external drafts whose relationship to the worktree is unknown.
-After a write attempt the worker refreshes status and the open reviews.
+After a write attempt the window has `WatchGit` read everything again.
 
 ### Branches and remotes
 
 The Git menu and branch indicator share commands that resolve the active
 project to its nearest worktree. The picker reads local and remote-tracking
-refs with gix on the Git action worker. It skips symbolic aliases and branch
+refs with gix (`ListBranches`). It skips symbolic aliases and branch
 names that cannot be passed to the runner as UTF-8. It shows up to 100 matches
 at once and rejects a scan exceeding 10,000 refs of either kind. A picker
 opened for a different worktree cannot start a write.
 
 Native Git runs switch, fetch, pull, push, stash and what ends a merge or a
-rebase through the platform task runner. Continue makes the commit of a merge
+rebase (`DoTask`). Continue makes the commit of a merge
 itself, with the message from the commit field or the one that Git prepared. For
 anything else it runs `--continue` with the messages as they are. Skip and Abort ask
 first. These three are about the worktree of the review in front, else of the
@@ -554,7 +570,7 @@ may leave remote-tracking refs updated by the fetch. Push follows the user's
 configured push remote and refspec. A branch without an upstream gets one
 through `push.autoSetupRemote`.
 
-The worker that reads the status also compares the branch with its
+`WatchGit` also compares the branch of a worktree with its
 remote-tracking ref, up to 1,000 commits on each side, and again only when one
 of them has moved. A commit that only the remote side has counts as rewritten
 if a commit here has the same author and time of writing, or if one here has
@@ -1232,10 +1248,13 @@ found, so a tab never edits another file than its own. Callers that have checked
 open it with `Shell::open_document_at_checked_path`, which refuses a path that leads
 elsewhere by now.
 
-A tab whose file cannot be read stays, says why and has the button Try Again. Requests
-to open can carry a view event, so navigation from a list of problems reaches its
-document even before that is read. Each open document has a `DocumentId` that is never
-used again. Answers name it, so what was asked for one tab cannot reach another one.
+A tab whose file cannot be read stays, says why and has the button Try Again. Its file
+is followed too, so the text appears by itself once the file is there or has changed,
+but not if the path is a link by then. Opening the file once more reads it again in the
+same tab. Requests to open can carry a view event, so navigation from a list of problems
+reaches its document even before that is read. Each open document has a `DocumentId`
+that is never used again. Answers name it, so what was asked for one tab cannot reach
+another one.
 
 A document has one thing at a time that must end before the next: a save, a reload, a
 question to the user. It says so when it is asked for more. An answer to a tab that was

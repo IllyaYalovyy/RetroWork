@@ -1,12 +1,9 @@
 //! Runs Git for the active project's worktree and shows what it prints.
 
-use retrowork_host::{task::TaskEvent, work::Cancellation};
-use std::cell::Cell;
-
-use gix::{ObjectId, bstr::ByteSlice as _, config::Boolean};
+use retrowork_host::{Stop, work::Told};
 use retrowork_platform::{
     Answer, BarModel, FocusTarget, InputAction, Question, counted, document_session::SaveStatus,
-    here, review::left_to_merge,
+    review::left_to_merge,
 };
 
 use super::{
@@ -18,8 +15,8 @@ use super::{
 use crate::git::{
     comparison::short,
     merge::InProgress,
-    mutation,
-    upstream::{Apart, Followed},
+    sync::{DoTask, Fork, Task, TaskEnd},
+    upstream::Apart,
 };
 
 const OUTPUT: &str = "git.output";
@@ -37,205 +34,6 @@ const MAX_NAMED: usize = 8;
 /// commits that were not fetched yet.
 const UNFETCHED: &str = "(fetch first)";
 const NOTHING_WAITS: &str = "No merge or rebase in progress";
-
-fn git_query<const N: usize>(root: &Path, args: [&str; N]) -> Result<Vec<u8>, String> {
-    mutation::checked(task::capture_bytes(
-        &here(),
-        &mutation::git(root).args(args),
-        64 * 1024,
-        Duration::from_secs(2),
-        &Cancellation::default(),
-    )?)
-}
-
-/// The commit that is checked out in the worktree at `root`. Performs repository I/O.
-fn head(root: &Path) -> Option<ObjectId> {
-    Some(gix::open(root).ok()?.head_id().ok()?.detach())
-}
-
-fn current_branch(root: &Path) -> Result<String, String> {
-    let branch = git_query(root, ["symbolic-ref", "--quiet", "HEAD"])
-        .map_err(|error| format!("Cannot read the current branch: {error}"))?;
-    String::from_utf8(branch.strip_suffix(b"\n").unwrap_or(&branch).to_vec())
-        .map_err(|_| "The current branch name is not UTF-8".into())
-}
-
-/// Identifies the branch and the temporary ref owned by one Pull.
-struct PullSource {
-    branch: String,
-    reference: String,
-    _name: tempfile::TempDir,
-}
-
-impl PullSource {
-    fn remove(&self, root: &Path) -> Result<(), String> {
-        git_query(root, ["update-ref", "--no-deref", "-d", &self.reference])
-            .map(drop)
-            .map_err(|error| format!("Cannot remove temporary ref {}: {error}", self.reference))
-    }
-
-    /// Runs after Git exits, even if the fetch failed or was cancelled after publishing its ref.
-    fn finish_fetch(&self, root: &Path, fetched: bool) -> Result<Next, String> {
-        let next = if fetched {
-            pull_merge(root, self)
-        } else {
-            Ok(Next::Nothing)
-        };
-        self.remove(root)?;
-        next
-    }
-}
-
-/// What follows the first step of an operation.
-enum Next {
-    Nothing,
-    Run(task::ProcessSpec),
-    Join(Box<Fork>),
-}
-
-/// The two sides of a pull that both have commits of their own.
-struct Fork {
-    /// The remote side as Git knows it, and as the user does.
-    with: String,
-    label: String,
-    apart: Apart,
-    /// How the settings of Git join them.
-    join: Option<Operation>,
-}
-
-impl Fork {
-    /// Compares the branch of a pull with `there`, the last commit that it fetched.
-    /// Returns `None` if one side has all commits. Performs repository I/O.
-    fn read(root: &Path, branch: &str, there: &str) -> gix::Result<Option<Self>> {
-        let repo = repository::discover(root)?.filter(|repo| repo.workdir() == Some(root));
-        let Some(repo) = repo else {
-            return Ok(None);
-        };
-        let head = repo.head()?;
-        let (Some(name), Some(here)) = (head.referent_name(), head.id()) else {
-            return Ok(None);
-        };
-        let there = ObjectId::from_hex(there.as_bytes()).map_err(gix::Error::from_error)?;
-        let apart = Apart::read(&repo, here.detach(), Some(there))?;
-        if apart.here == 0 || apart.there == 0 {
-            return Ok(None);
-        }
-        let followed = Followed::read(&repo, name);
-        let label =
-            (followed.as_ref()).map_or("the remote branch", |(followed, _)| followed.label());
-        let label = label.to_owned();
-        // A merge names what it merges in its message.
-        let with = (followed.filter(|(_, tip)| *tip == there))
-            .map_or_else(|| there.to_string(), |(followed, _)| followed.name);
-        let config = repo.config_snapshot();
-        let own = config.string(&*format!("branch.{}.rebase", short(branch)));
-        let join = own.or_else(|| config.string("pull.rebase")).map(|way| {
-            // Other values than these name kinds of a rebase.
-            match Boolean::try_from(way.as_bstr()) {
-                Ok(way) if !way.is_true() => Operation::Merge,
-                _ => Operation::Rebase,
-            }
-        });
-        Ok(Some(Self {
-            with,
-            label,
-            apart,
-            join,
-        }))
-    }
-}
-
-/// Fetches the configured source explicitly into a ref that no other Pull shares.
-fn pull_fetch(root: &Path) -> Result<(task::ProcessSpec, PullSource), String> {
-    let branch = current_branch(root)?;
-    let target = git_query(
-        root,
-        [
-            "for-each-ref",
-            "--format=%(upstream:remotename)%00%(upstream:remoteref)",
-            &branch,
-        ],
-    )?;
-    let target = std::str::from_utf8(&target).map_err(|_| "The upstream name is not UTF-8")?;
-    let (remote, reference) = target
-        .strip_suffix('\n')
-        .and_then(|target| target.split_once('\0'))
-        .filter(|(remote, reference)| {
-            !remote.is_empty()
-                && reference.starts_with("refs/")
-                && !reference.contains(['*', ':', '\n', '\0'])
-        })
-        .ok_or("The current branch has no configured upstream to fetch")?;
-    let name = tempfile::Builder::new()
-        .prefix("pull-")
-        .rand_bytes(24)
-        .tempdir()
-        .map_err(|error| format!("Cannot reserve a temporary Git ref name: {error}"))?;
-    let temporary_ref = format!(
-        "refs/worktree/retrowork/{}",
-        name.path()
-            .file_name()
-            .expect("temporary directory name")
-            .to_string_lossy()
-    );
-    let refspec = format!("{reference}:{temporary_ref}");
-    let mut fetch = mutation::git(root).args([
-        "fetch",
-        "--no-all",
-        "--no-recurse-submodules",
-        "--no-write-fetch-head",
-        "--",
-        remote,
-        &refspec,
-    ]);
-    fetch.merge_output = true;
-    fetch.env.insert("GIT_TERMINAL_PROMPT".into(), "0".into());
-    Ok((
-        fetch,
-        PullSource {
-            branch,
-            reference: temporary_ref,
-            _name: name,
-        },
-    ))
-}
-
-/// Resolves the fetched commit before removing the temporary ref. The branch moves to
-/// it if it has no commits of its own.
-fn pull_merge(root: &Path, source: &PullSource) -> Result<Next, String> {
-    if current_branch(root)? != source.branch {
-        return Err("The current branch changed during Pull".into());
-    }
-    let output = git_query(
-        root,
-        [
-            "rev-parse",
-            "--verify",
-            &format!("{}^{{commit}}", source.reference),
-        ],
-    )?;
-    let oid = std::str::from_utf8(&output)
-        .map_err(|_| "Git returned an invalid commit ID")?
-        .trim_end_matches('\n');
-    let fork = Fork::read(root, &source.branch, oid)
-        .map_err(|error| format!("Cannot compare the fetched commits: {error}"))?;
-    if let Some(fork) = fork {
-        return Ok(Next::Join(Box::new(fork)));
-    }
-    // Native pull does not forward the ignored-file overwrite guard to merge.
-    let mut merge = mutation::git(root).args([
-        "-c",
-        "submodule.recurse=false",
-        "merge",
-        "--ff-only",
-        "--no-overwrite-ignore",
-        "--no-autostash",
-        "--no-squash",
-        oid,
-    ]);
-    merge.merge_output = true;
-    Ok(Next::Run(merge))
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Operation {
@@ -381,15 +179,8 @@ pub(super) struct Sync {
     waiting: RefCell<Option<Waiting>>,
     output: RefCell<TextLog>,
     summary: RefCell<Option<TextLine>>,
-    running: Cell<bool>,
-    cancelled: Cell<bool>,
-    pub(super) fetch_finished: RefCell<Option<Receiver<()>>>,
-}
-
-impl Sync {
-    pub(super) fn running(&self) -> bool {
-        self.running.get()
-    }
+    /// The task that Git does now.
+    running: RefCell<Option<Running<Stop>>>,
 }
 
 /// A task that starts as soon as the user's edits are on disk.
@@ -400,23 +191,12 @@ struct Waiting {
     names: Vec<String>,
 }
 
-/// What a Git task is called, and whether it can stop at files that Git cannot merge.
-#[derive(Clone)]
+/// A task that Git does.
 struct Action {
     label: String,
-    merges: bool,
-    /// The commit that was checked out before, if the task does nothing when the branch
-    /// has everything already.
-    before: Option<ObjectId>,
-}
-
-/// How a Git task ended, and how many files of the worktree it left with conflicts.
-struct Ended {
     root: PathBuf,
-    outcome: TaskOutcome,
-    conflicts: usize,
-    /// Whether it was about commits that the branch has already.
-    is_unchanged: bool,
+    /// Keeps the editors from changing files that Git may change.
+    lease: Option<Arc<()>>,
 }
 
 /// Shows what Git printed.
@@ -571,7 +351,7 @@ impl Git {
     fn sync_available(&self, op: Operation, shell: &Shell) -> Result<(), CommandError> {
         match op {
             Operation::Output => Ok(()),
-            Operation::Cancel if self.sync.running() => Ok(()),
+            Operation::Cancel if self.sync.running.borrow().is_some() => Ok(()),
             Operation::Cancel => Err(CommandError::failed("No Git task is running")),
             _ => {
                 self.idle()?;
@@ -646,9 +426,8 @@ impl Git {
         match op {
             Operation::Output => cx.shell.show_view(ViewId::literal(OUTPUT)),
             Operation::Cancel => {
-                self.sync.cancelled.set(true);
-                if let Some(task) = self.actions.process.borrow().as_ref() {
-                    task.cancel();
+                if let Some(task) = &*self.sync.running.borrow() {
+                    task.send(Stop);
                 }
             }
             Operation::New => self.new_branch(cx)?,
@@ -714,7 +493,7 @@ impl Git {
             with,
             label,
             apart,
-            join,
+            rebases,
         } = fork;
         if apart.new.is_empty() {
             let message = format!("{label} has nothing new. You rebased or amended its commits");
@@ -722,8 +501,13 @@ impl Git {
         }
         let new = commits(apart.there);
         self.finish_sync(format!("Fetched {new} of {label}"), Tone::Info, cx);
-        let started = match join {
-            Some(join) => {
+        let started = match rebases {
+            Some(rebases) => {
+                let join = if rebases {
+                    Operation::Rebase
+                } else {
+                    Operation::Merge
+                };
                 (self.start_sync(join, &root, &[&with], cx)).map_err(|error| error.to_string())
             }
             None => {
@@ -820,12 +604,7 @@ impl Git {
             None
         };
         let args = op.arguments(names, state);
-        let mut spec = mutation::git(root).args(args.iter().copied());
-        spec.merge_output = true;
-        spec.env.insert("GIT_TERMINAL_PROMPT".into(), "0".into());
-        // Nobody could type into one, so messages stay as they are.
-        spec.env.insert("GIT_EDITOR".into(), ":".into());
-        let action = match names.first() {
+        let label = match names.first() {
             _ if op == Operation::Push => "Git push".to_owned(),
             Some(name) => {
                 let (verb, name) = match op {
@@ -843,53 +622,46 @@ impl Git {
             }
             None => format!("Git {}", args[0]),
         };
-        let adds = matches!(op, Operation::Merge | Operation::Rebase | Operation::Pick);
-        let action = Action {
-            label: action,
-            merges: op.merges(),
-            before: adds.then(|| head(root)).flatten(),
-        };
-        self.sync.cancelled.set(false);
-        let launch = if op == Operation::Pull {
-            let root = root.to_owned();
-            let action = action.clone();
-            self.work(
-                move || pull_fetch(&root),
-                move |git, result, cx| {
-                    if git.sync.cancelled.get() {
-                        drop(lease);
-                        let message = format!("{} cancelled", action.label);
-                        git.finish_sync(message, Tone::Warning, cx);
-                    } else {
-                        match result {
-                            Ok((spec, source)) => {
-                                git.launch_sync(spec, Some(source), lease, action, cx)
-                            }
-                            Err(error) => {
-                                drop(lease);
-                                let message = format!("{} failed: {error}", action.label);
-                                git.finish_sync(message, Tone::Error, cx);
-                            }
-                        }
-                    }
-                },
-            )?;
-            self.sync.running.set(true);
-            None
+        let task = if op == Operation::Pull {
+            Task::Pull
         } else {
-            Some((spec, lease))
+            Task::Run {
+                args: args.into_iter().map(str::to_owned).collect(),
+                merges: op.merges(),
+                adds: matches!(op, Operation::Merge | Operation::Rebase | Operation::Pick),
+            }
         };
         let mut output = self.sync.output.borrow_mut();
         output.clear();
-        let label = &action.label;
-        let task = format!("{label} · {}", root.display());
-        output.push(TextLine::new(task, Tone::Info));
+        let line = format!("{label} · {}", root.display());
+        output.push(TextLine::new(line, Tone::Info));
         drop(output);
         self.report_sync(format!("{label} running…"), Tone::Info, cx.shell);
-        cx.shell.trace_mut().record("git.task-started", label);
-        if let Some((spec, lease)) = launch {
-            self.launch_sync(spec, None, lease, action, cx);
-        }
+        cx.shell.trace_mut().record("git.task-started", &label);
+        self.actions.busy.set(true);
+        let root = root.to_owned();
+        let work = DoTask {
+            root: root.clone(),
+            task,
+        };
+        let mut action = Some(Action { label, root, lease });
+        let running = self.host.start(work, move |told, cx| {
+            let Some(git) = cx.services.get::<Git>() else {
+                return;
+            };
+            match told {
+                Told::Event(lines) => {
+                    let lines = (lines.iter()).map(|line| TextLine::output(line, Tone::Normal));
+                    git.sync.output.borrow_mut().extend(lines);
+                }
+                Told::Ended(answer) => {
+                    if let Some(action) = action.take() {
+                        git.end_task(action, answer, cx);
+                    }
+                }
+            }
+        });
+        self.sync.running.replace(Some(running));
         Ok(())
     }
 
@@ -974,169 +746,45 @@ impl Git {
         actions::unsaved_files(shell, root, identities.as_deref())
     }
 
-    /// Retains the worktree lease until the final command and its output are delivered.
-    fn launch_sync(
-        &self,
-        spec: task::ProcessSpec,
-        pull: Option<PullSource>,
-        mut lease: Option<Arc<()>>,
-        action: Action,
-        cx: &mut CommandContext<'_>,
-    ) {
-        let inbox = self.inbox.clone();
-        let title = action.label.clone();
-        let root = spec.cwd.clone();
-        let pull = pull.map(Arc::new);
-        let fetch = pull.clone();
-        let (finished, receive) = mpsc::channel();
-        let mut finished = Some(finished);
-        let task = task::spawn(&here(), &spec, move |event| {
-            let completion: retrowork_platform::Completion = match event {
-                TaskEvent::Output(batch) => Box::new(move |cx| {
-                    if let Some(git) = cx.services.get::<Git>() {
-                        let lines = batch
-                            .lines
-                            .iter()
-                            .map(|line| TextLine::output(line, Tone::Normal));
-                        git.sync.output.borrow_mut().extend(lines);
-                    }
-                }),
-                TaskEvent::Finished { outcome, .. } => {
-                    let action = action.clone();
-                    // Only the next command holds the files, not this thread as well.
-                    let lease = lease.take();
-                    let next = fetch.as_deref().map_or(Ok(Next::Nothing), |source| {
-                        source.finish_fetch(&root, outcome.succeeded())
-                    });
-                    let conflicts = if outcome.succeeded() || !action.merges {
-                        0
-                    } else {
-                        mutation::versions(&root).map_or(0, |[left, _]| left.len())
-                    };
-                    let is_unchanged = outcome.succeeded()
-                        && action.before.is_some()
-                        && head(&root) == action.before;
-                    // Shutdown can wait for ref cleanup without waiting for inbox delivery.
-                    drop(finished.take());
-                    let ended = Ended {
-                        root: root.clone(),
-                        outcome,
-                        conflicts,
-                        is_unchanged,
-                    };
-                    Box::new(move |cx| {
-                        if let Some(git) = cx.services.get::<Git>() {
-                            git.sync_stage_finished(next, lease, action, ended, cx);
-                        }
-                    })
-                }
-            };
-            let _ = inbox.post_blocking(completion);
-        });
-        match task {
-            Ok(task) => {
-                self.sync.running.set(true);
-                self.actions.busy.set(true);
-                *self.actions.process.borrow_mut() = Some(task);
-                *self.sync.fetch_finished.borrow_mut() = pull.is_some().then_some(receive);
-            }
-            Err(error) => {
-                let message = format!("{title} could not start: {error}");
-                if let Some(source) = pull {
-                    self.clean_failed_fetch(source, spec.cwd, message, cx);
-                } else {
-                    self.finish_sync(message, Tone::Error, cx);
-                }
-            }
-        }
-    }
-
-    /// A runner startup failure can happen after the Git process was launched.
-    fn clean_failed_fetch(
-        &self,
-        source: Arc<PullSource>,
-        root: PathBuf,
-        message: String,
-        cx: &mut CommandContext<'_>,
-    ) {
-        self.actions.busy.set(false);
-        let remove = source.clone();
-        let directory = root.clone();
-        let report = message.clone();
-        if self
-            .work(
-                move || remove.remove(&directory),
-                move |git, result, cx| {
-                    let message = result
-                        .err()
-                        .map_or(report.clone(), |error| format!("{report}. {error}"));
-                    git.finish_sync(message, Tone::Error, cx);
-                },
-            )
-            .is_err()
-        {
-            let message = source
-                .remove(&root)
-                .err()
-                .map_or(message.clone(), |error| format!("{message}. {error}"));
-            self.finish_sync(message, Tone::Error, cx);
-        }
-    }
-
-    fn sync_stage_finished(
-        &self,
-        next: Result<Next, String>,
-        lease: Option<Arc<()>>,
-        action: Action,
-        ended: Ended,
-        cx: &mut CommandContext<'_>,
-    ) {
-        let mut outcome = ended.outcome;
-        match next {
-            Ok(Next::Nothing) => {}
-            Ok(_) if self.sync.cancelled.get() => outcome = TaskOutcome::Cancelled,
-            Ok(Next::Run(spec)) => {
-                self.launch_sync(spec, None, lease, action, cx);
-                return;
-            }
-            Ok(Next::Join(fork)) => {
-                drop(lease);
-                self.join(ended.root, *fork, cx);
-                return;
-            }
-            Err(error) => {
-                drop(lease);
-                let message = format!("{} failed: {error}", action.label);
-                self.finish_sync(message, Tone::Error, cx);
-                return;
-            }
-        }
-        if lease.is_some() {
-            self.end_review_of_file(&ended.root, cx.shell);
-        }
+    /// Tells how a task ended, and leads the user on if there is more to do.
+    fn end_task(&self, action: Action, end: Result<TaskEnd, String>, cx: &mut CommandContext<'_>) {
+        let Action { label, root, lease } = action;
+        let writes_files = lease.is_some();
         drop(lease);
+        let end = match end {
+            Ok(TaskEnd {
+                fork: Some(fork), ..
+            }) => return self.join(root, fork, cx),
+            Ok(end) => end,
+            Err(error) => {
+                return self.finish_sync(format!("{label} failed: {error}"), Tone::Error, cx);
+            }
+        };
+        if writes_files {
+            self.end_review_of_file(&root, cx.shell);
+        }
         let is_behind = |line: &TextLine| line.text.trim_end().ends_with(UNFETCHED);
-        let (result, tone) = match outcome {
-            TaskOutcome::Exited(0) if ended.is_unchanged => {
+        let (result, tone) = match end.outcome {
+            TaskOutcome::Exited(0) if end.is_unchanged => {
                 let reason = "changed nothing: the branch has all of it already";
                 (reason.into(), Tone::Info)
             }
             TaskOutcome::Exited(0) => ("completed".into(), Tone::Info),
             TaskOutcome::Exited(_) if self.sync.output.borrow().iter().any(is_behind) => {
-                return self.pull_first(ended.root, cx);
+                return self.pull_first(root, cx);
             }
-            TaskOutcome::Exited(_) if ended.conflicts > 0 => {
+            TaskOutcome::Exited(_) if end.conflicts > 0 => {
                 // The user goes on there.
                 cx.shell.show_view(ViewId::literal(VIEW));
-                open_at_conflict(cx.shell, &ended.root);
-                let files = counted(ended.conflicts, "file");
+                open_at_conflict(cx.shell, &root);
+                let files = counted(end.conflicts, "file");
                 (format!("stopped at conflicts in {files}"), Tone::Warning)
             }
             TaskOutcome::Cancelled => ("cancelled".into(), Tone::Warning),
             TaskOutcome::Exited(code) => (format!("failed (exit {code})"), Tone::Error),
             TaskOutcome::Signalled(signal) => (format!("failed (signal {signal})"), Tone::Error),
         };
-        self.finish_sync(format!("{} {result}", action.label), tone, cx);
+        self.finish_sync(format!("{label} {result}"), tone, cx);
     }
 
     /// Offers a pull after a push that would have lost commits of someone else.
@@ -1165,10 +813,8 @@ impl Git {
         if tone == Tone::Error {
             cx.shell.show_view(ViewId::literal(OUTPUT));
         }
-        self.actions.process.borrow_mut().take();
-        self.sync.fetch_finished.borrow_mut().take();
+        self.sync.running.replace(None);
         self.actions.busy.set(false);
-        self.sync.running.set(false);
         cx.shell.trace_mut().record("git.task-finished", &message);
         self.report_sync(message, tone, cx.shell);
         self.count_write();
@@ -1244,74 +890,9 @@ mod tests {
         super::tests::{await_git, changes_rows, platform, send},
         *,
     };
-    use crate::git::repository::tests::{git, init};
+    use crate::git::repository::tests::{git, printed};
     use retrowork_platform::Platform;
-    use std::fs;
-
-    #[test]
-    fn pull_keeps_its_own_tip_when_another_fetch_replaces_fetch_head() {
-        let directory = tempfile::tempdir().unwrap();
-        let remote = directory.path().join("remote");
-        fs::create_dir(&remote).unwrap();
-        init(&remote);
-        git(&remote, &["commit", "--allow-empty", "-m", "Base"]);
-        let root = directory.path().join("local");
-        git(
-            directory.path(),
-            &["clone", remote.to_str().unwrap(), root.to_str().unwrap()],
-        );
-        let base = git_query(&root, ["rev-parse", "HEAD"]).unwrap();
-        git(&remote, &["commit", "--allow-empty", "-m", "Upstream"]);
-        let upstream = git_query(&remote, ["rev-parse", "HEAD"]).unwrap();
-        git(&remote, &["switch", "-c", "other", "HEAD^"]);
-        git(&remote, &["commit", "--allow-empty", "-m", "Other tip"]);
-        let other = git_query(&remote, ["rev-parse", "HEAD"]).unwrap();
-
-        let run = |spec: &task::ProcessSpec| {
-            mutation::checked(
-                task::capture_bytes(
-                    &here(),
-                    spec,
-                    64 * 1024,
-                    Duration::from_secs(5),
-                    &Cancellation::default(),
-                )
-                .unwrap(),
-            )
-            .unwrap();
-        };
-        let (fetch, interrupted) = pull_fetch(&root).unwrap();
-        run(&fetch);
-        assert_eq!(
-            git_query(&root, ["rev-parse", "--verify", &interrupted.reference]).unwrap(),
-            upstream
-        );
-        let next = interrupted.finish_fetch(&root, false);
-        assert!(matches!(next, Ok(Next::Nothing)));
-        assert!(git_query(&root, ["rev-parse", "--verify", &interrupted.reference]).is_err());
-        assert_eq!(git_query(&root, ["rev-parse", "HEAD"]).unwrap(), base);
-
-        let (retry, source) = pull_fetch(&root).unwrap();
-        assert_ne!(source.reference, interrupted.reference);
-        run(&retry);
-        git(&root, &["fetch", "origin", "refs/heads/other"]);
-        assert_eq!(
-            git_query(&root, ["rev-parse", "FETCH_HEAD"]).unwrap(),
-            other
-        );
-        git(
-            &root,
-            &["merge-base", "--is-ancestor", "HEAD", "FETCH_HEAD"],
-        );
-        assert_ne!(upstream, other);
-
-        let Ok(Next::Run(merge)) = source.finish_fetch(&root, true) else {
-            panic!("the branch can move to the fetched commit");
-        };
-        assert!(git_query(&root, ["rev-parse", "--verify", &source.reference]).is_err());
-        run(&merge);
-        assert_eq!(git_query(&root, ["rev-parse", "HEAD"]).unwrap(), upstream);
-    }
+    use std::{fs, time::Instant};
 
     /// The buttons above the changed files.
     fn waiting(platform: &Platform) -> Vec<String> {
@@ -1373,7 +954,7 @@ mod tests {
             let author = format!("--author=T <{}>", root.display());
             git(root, &["commit", "-q", "-m", name, &author]);
         };
-        let tip = |root: &Path, name: &str| git_query(root, ["rev-parse", name]).unwrap();
+        let tip = |root: &Path, name: &str| printed(root, &["rev-parse", name]);
         let pushed = || fs::read(hub.join("refs/heads/topic")).unwrap();
         clone(&root);
         // Opening a folder as a project gives it a configuration.

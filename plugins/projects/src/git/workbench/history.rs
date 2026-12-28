@@ -1,16 +1,15 @@
 //! A pane with the commits of a repository, of a part of it or of some lines,
 //! and what the selected one did. Opening a commit reviews it.
 
+use std::iter;
+
 use gix::ObjectId;
+use retrowork_host::work::Told;
 use retrowork_platform::{
     BarModel, CommandDefinition, DesktopRequest, FieldInput, FieldValue, FocusTarget, Followed,
     FormField, InputAction, MarkdownModel, RowKind, counted, markdown_text,
 };
 use serde_json::{Value, json};
-use std::{
-    iter,
-    sync::atomic::{AtomicBool, Ordering::Relaxed},
-};
 
 use super::{
     blame::{describe, made, now},
@@ -21,7 +20,7 @@ use super::{
 use crate::git::{
     blame::Authored,
     comparison::{Since, short},
-    history::{self, Changes, Entry, Names, Subject},
+    history::{Changes, Entry, Found, ListCommits, Names, ReadCommit, Subject},
 };
 
 const VIEW: &str = "git.history";
@@ -48,8 +47,6 @@ pub(super) const LISTED: &str = "listed";
 
 /// How many commits are listed at first, and with each request for more.
 const PAGE: usize = 1_000;
-/// How often the list grows while the history is read.
-const BATCH: Duration = Duration::from_millis(100);
 /// How long the user rests before the text that they typed is looked for, or the
 /// files of the commit that they went to are read.
 const REST: Duration = Duration::from_millis(80);
@@ -79,10 +76,10 @@ struct State {
     problem: Option<String>,
     selected: Option<String>,
     shown: Shown,
-    /// Stops the reading of the list. There is one as long as it goes on.
-    reading: Option<Arc<AtomicBool>>,
+    /// The reading of the list, as long as it goes on.
+    reading: Option<Running>,
     /// The same for the files of the selected commit.
-    looking: Option<Arc<AtomicBool>>,
+    looking: Option<Running>,
 }
 
 /// What the text beside the list tells.
@@ -92,83 +89,7 @@ struct Shown {
     about: Option<(Entry, String)>,
     text: Rc<str>,
     /// The files that it has links to.
-    files: Vec<PathBuf>,
-}
-
-/// What a thread looks for in a repository.
-struct Question {
-    subject: Subject,
-    branch: Option<String>,
-    /// Each in lower case.
-    words: Vec<String>,
-    limit: usize,
-    /// The list is up to date as long as these are.
-    known: Option<Names>,
-}
-
-/// Commits that were found.
-#[derive(Default)]
-struct Found {
-    /// Come with the first commits, which take the place of those before.
-    names: Option<Names>,
-    commits: Vec<Entry>,
-    is_cut: bool,
-}
-
-/// Stops the work before and returns what stops the next.
-fn restart(work: &mut Option<Arc<AtomicBool>>) -> Arc<AtomicBool> {
-    let stop = Arc::<AtomicBool>::default();
-    if let Some(before) = work.replace(stop.clone()) {
-        before.store(true, Relaxed);
-    }
-    stop
-}
-
-impl Question {
-    /// Reads the commits. Gives them to `tell` in parts when that takes long, and
-    /// returns the rest. Returns `None` if no branch or tag moved since the list
-    /// was read, or once it is to `stop`.
-    fn answer(&self, stop: &AtomicBool, tell: &dyn Fn(Found)) -> gix::Result<Option<Found>> {
-        let mut repo = history::open(&self.subject.root)?;
-        let names = Names::read(&repo)?;
-        if self.known.as_ref() == Some(&names) {
-            return Ok(None);
-        }
-        let branch = names.other(self.branch.as_deref());
-        let mut found = Found {
-            names: Some(names),
-            ..Found::default()
-        };
-        let (mut count, mut told) = (0, Instant::now());
-        history::read(&mut repo, &self.subject, branch, |entry| {
-            if let Some(entry) = entry.filter(|entry| self.is_about(&entry.commit)) {
-                if count == self.limit {
-                    found.is_cut = true;
-                    return false;
-                }
-                count += 1;
-                found.commits.push(entry);
-            }
-            let has_news = found.names.is_some() || !found.commits.is_empty();
-            if has_news && told.elapsed() >= BATCH {
-                told = Instant::now();
-                tell(std::mem::take(&mut found));
-            }
-            !stop.load(Relaxed)
-        })?;
-        Ok(Some(found))
-    }
-
-    /// Whether a commit has every word that the user looks for.
-    fn is_about(&self, commit: &Authored) -> bool {
-        if self.words.is_empty() {
-            return true;
-        }
-        let text = [&*commit.summary, &commit.body, &commit.author].join("\n");
-        let text = text.to_lowercase();
-        let has = |word: &String| text.contains(word) || commit.id.starts_with(word);
-        self.words.iter().all(has)
-    }
+    files: Vec<RawPath>,
 }
 
 impl State {
@@ -351,7 +272,8 @@ impl Git {
             let (git, asked) = (self.clone(), self.clone());
             let command = CommandDefinition::new(id.clone(), title, move |cx| {
                 let subjects = subjects(&git, cx.shell, cx.args);
-                git.show_history(subjects.map_err(CommandError::failed)?, cx)
+                git.show_history(subjects.map_err(CommandError::failed)?, cx.shell);
+                Ok(())
             });
             let command = command
                 .available_when(move |shell, _, args| subjects(&asked, shell, args).map(drop))
@@ -518,7 +440,7 @@ impl Git {
             return Ok(vec![whole]);
         }
         let part = Subject {
-            path: Some(path),
+            path: Some(path.into()),
             ..whole.clone()
         };
         Ok(vec![whole, part])
@@ -534,7 +456,7 @@ impl Git {
             let line = session.cursor().line;
             let rows = session.selected_rows().unwrap_or(line - 1..line);
             let lines = Subject {
-                rows: Some((rows, session.text())),
+                rows: Some((rows, session.text().into())),
                 ..file.clone()
             };
             subjects.push(lines);
@@ -544,14 +466,10 @@ impl Git {
 
     /// Lists the commits about the last of `subjects`, and gives the list the
     /// keyboard. The user can choose the others.
-    fn show_history(
-        &self,
-        subjects: Vec<Subject>,
-        cx: &mut CommandContext<'_>,
-    ) -> Result<(), CommandError> {
+    fn show_history(&self, subjects: Vec<Subject>, shell: &mut Shell) {
         let view = ViewId::literal(VIEW);
-        cx.shell.show_view(view.clone());
-        cx.shell.request_focus(FocusTarget::ViewTree(view));
+        shell.show_view(view.clone());
+        shell.request_focus(FocusTarget::ViewTree(view));
         {
             let mut state = self.history.0.borrow_mut();
             state.about = subjects.len() - 1;
@@ -562,7 +480,7 @@ impl Git {
             state.worktrees = self.worktrees_read();
             state.selected = None;
         }
-        self.read_history(None, Duration::ZERO)
+        self.read_history(None, Duration::ZERO);
     }
 
     /// Tells the states of the worktrees that were read one after the other apart.
@@ -597,104 +515,72 @@ impl Git {
             // What the user asked for is still to be listed while it is read.
             (is_there && state.reading.is_none()).then(|| state.names.clone())
         };
-        if let Err(error) = self.read_history(known, Duration::ZERO) {
-            cx.shell.report_failure(error.to_string());
-        }
+        self.read_history(known, Duration::ZERO);
     }
 
-    /// Reads the commits that the list is about, unless no branch or tag moved
-    /// since it was read, with the `known` names.
-    fn read_history(&self, known: Option<Names>, rest: Duration) -> Result<(), CommandError> {
-        let (question, stop) = {
-            let mut state = self.history.0.borrow_mut();
-            let Some(subject) = state.subject().cloned() else {
-                return Ok(());
-            };
-            let words = state.query.split_whitespace();
-            let question = Question {
-                branch: state.other_branch().map(str::to_owned),
-                subject,
-                words: words.map(str::to_lowercase).collect(),
-                limit: state.limit,
-                known,
-            };
-            (question, restart(&mut state.reading))
+    /// Reads the commits that the list is about after a `rest`, unless no branch or tag
+    /// moved since it was read with the `known` names.
+    fn read_history(&self, known: Option<Names>, rest: Duration) {
+        let mut state = self.history.0.borrow_mut();
+        let Some(subject) = state.subject().cloned() else {
+            return;
         };
-        let (inbox, stopped) = (self.inbox.clone(), stop.clone());
-        let tell = move |found: Found| {
-            let stopped = stopped.clone();
-            let _ = inbox.post_blocking(Box::new(move |cx| {
-                if let Some(git) = cx.services.get::<Git>()
-                    && !stopped.load(Relaxed)
-                {
-                    git.list_commits(found, cx);
-                }
-            }));
+        let words = state.query.split_whitespace();
+        let list = ListCommits {
+            branch: state.other_branch().map(str::to_owned),
+            subject,
+            words: words.map(str::to_lowercase).collect(),
+            limit: state.limit,
+            known,
         };
-        let stopped = stop.clone();
-        let answer = move || {
-            thread::sleep(rest);
-            if stopped.load(Relaxed) {
-                return Ok(None);
-            }
-            let found = question.answer(&stopped, &tell);
-            found.map_err(|error| error.to_string())
-        };
-        self.in_background(answer, move |git, found, cx| {
-            if stop.load(Relaxed) {
+        state.reading = Some(self.host.start_after(rest, list, |told, cx| {
+            let Some(git) = cx.services.get::<Git>() else {
                 return;
+            };
+            match told {
+                Told::Event(found) => git.list_commits(found),
+                Told::Ended(answer) => {
+                    git.history.0.borrow_mut().reading = None;
+                    match answer {
+                        Ok(Some(found)) => git.list_commits(found),
+                        Ok(None) => {}
+                        Err(problem) => git.history.0.borrow_mut().problem = Some(problem),
+                    }
+                }
             }
-            git.history.0.borrow_mut().reading = None;
-            match found {
-                Ok(Some(found)) => git.list_commits(found, cx),
-                Ok(None) => {}
-                Err(error) => git.history.0.borrow_mut().problem = Some(error),
-            }
-        })
-        .map(drop)
+        }));
     }
 
-    fn list_commits(&self, found: Found, cx: &mut CommandContext<'_>) {
+    fn list_commits(&self, found: Found) {
         self.history.0.borrow_mut().take(found);
-        if let Err(error) = self.look_at_commit() {
-            cx.shell.report_failure(error.to_string());
-        }
+        self.look_at_commit();
     }
 
     /// Tells about the selected commit: what its message says at once, and which
     /// files it changed as soon as they were read.
-    fn look_at_commit(&self) -> Result<(), CommandError> {
-        let (root, entry, stop) = {
-            let mut state = self.history.0.borrow_mut();
-            let (Some(subject), Some(entry)) = (state.subject(), state.current()) else {
-                state.shown = Shown::default();
-                return Ok(());
-            };
-            let names = state.names.of(&entry.commit.id).join(", ");
-            let (root, about) = (subject.root.clone(), (entry.clone(), names));
-            if state.shown.about.as_ref() == Some(&about) {
-                return Ok(());
-            }
-            let entry = about.0.clone();
-            state.shown = Shown::new(about.0, about.1);
-            (root, entry, restart(&mut state.looking))
+    fn look_at_commit(&self) {
+        let mut state = self.history.0.borrow_mut();
+        let (Some(subject), Some(entry)) = (state.subject(), state.current()) else {
+            state.shown = Shown::default();
+            state.looking = None;
+            return;
         };
-        let stopped = stop.clone();
-        let read = move || {
-            thread::sleep(REST);
-            if stopped.load(Relaxed) {
-                return None;
-            }
-            let changes = history::open(&root)
-                .and_then(|repo| history::changes(&repo, &entry.commit.id, entry.part.as_ref()));
-            Some(changes.map_err(|error| error.to_string()))
+        let names = state.names.of(&entry.commit.id).join(", ");
+        let (root, entry) = (subject.root.clone(), entry.clone());
+        if (state.shown.about.as_ref()).is_some_and(|about| about.0 == entry && about.1 == names) {
+            return;
+        }
+        let read = ReadCommit {
+            root,
+            id: entry.commit.id.clone(),
+            part: entry.part.clone(),
         };
-        self.in_background(read, move |git, changes, _| {
-            if let Some(changes) = changes.filter(|_| !stop.load(Relaxed)) {
+        state.shown = Shown::new(entry, names);
+        state.looking = Some(self.host.ask_after(REST, read, |changes, cx| {
+            if let Some(git) = cx.services.get::<Git>() {
                 git.history.0.borrow_mut().shown.add(changes);
             }
-        })
-        .map(drop)
+        }));
     }
 
     /// The worktree and the id of the selected commit.
@@ -743,7 +629,7 @@ impl Git {
 
     /// Reviews what the selected commit changed. Goes to `file` in the review, or
     /// else to what the history is about.
-    fn review_listed(&self, file: Option<PathBuf>, shell: &mut Shell) -> Result<(), CommandError> {
+    fn review_listed(&self, file: Option<RawPath>, shell: &mut Shell) -> Result<(), CommandError> {
         let (root, id) = self.listed_commit()?;
         let place = file.map(|file| (file, None)).or_else(|| {
             let state = self.history.0.borrow();
@@ -751,6 +637,7 @@ impl Git {
             let line = subject.rows.as_ref().map(|(rows, _)| rows.start);
             Some((subject.path.clone()?, line))
         });
+        let place = place.map(|(file, line)| (file.into(), line));
         review::open_with_base(shell, &root, Base::Since(Since::Only(id)), place);
         Ok(())
     }
@@ -849,12 +736,13 @@ impl ViewProvider for Pane {
             ViewEvent::TreeSelect(id) => {
                 state.selected = Some(id);
                 drop(state);
-                return git.look_at_commit();
+                git.look_at_commit();
+                return Ok(());
             }
             ViewEvent::TreeActivate(id) => {
                 state.selected = Some(id);
                 drop(state);
-                git.look_at_commit()?;
+                git.look_at_commit();
                 return git.review_listed(None, cx.shell);
             }
             ViewEvent::OpenLink(link) => {
@@ -867,20 +755,24 @@ impl ViewProvider for Pane {
             _ => return Ok(()),
         };
         drop(state);
-        git.read_history(None, rest)
+        git.read_history(None, rest);
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use std::{fs, time::Instant};
 
     use retrowork_platform::{PathRequest, Platform, TextPoint, ViewTarget, review::ReviewModel};
 
-    use super::{super::tests::platform, *};
+    use super::{
+        super::tests::{platform, repositories},
+        *,
+    };
     use crate::{
         config::{Group, LogicalRoot, ProjectConfig},
-        git::repository::tests::{git, init},
+        git::repository::tests::{disk, git, init},
     };
 
     /// The pane of an open project whose repository has three commits.
@@ -909,7 +801,7 @@ mod tests {
                 path: "src".into(),
             };
             ProjectConfig::new("app".into(), "projects.files".into(), vec![sources])
-                .create(retrowork_platform::here().files(), &root)
+                .create(&disk(), &root)
                 .unwrap();
             fs::create_dir(root.join("src")).unwrap();
             let mut fixture = Self {
@@ -1138,8 +1030,7 @@ mod tests {
         fixture.run(SHOW);
         fixture.await_commits(&all, "");
         let service = fixture.platform.services().get::<Git>().unwrap();
-        let news = Repositories::read(std::slice::from_ref(&fixture.root));
-        *service.repositories.borrow_mut() = Arc::new(news);
+        (service.repositories).replace(repositories(std::slice::from_ref(&fixture.root)));
         fixture.choose_branch("early");
         fixture.await_commits(&all[2..], "early");
     }

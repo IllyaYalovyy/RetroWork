@@ -10,14 +10,13 @@ use retrowork_platform::{
 };
 
 use super::{
-    review::{Progress, Write, open_document, save_exactly},
+    review::{Progress, open_document, save_exactly},
     sync::Operation,
     *,
 };
 use crate::git::{
     merge::{Unmerged, branch_name},
-    mutation,
-    repository::FileStatus,
+    mutation::{Write, WriteIndex},
 };
 
 /// The most files listed for one worktree. The checkbox of the worktree is
@@ -121,14 +120,16 @@ impl Change {
 
     /// The entries of the index that staging the change, or taking it back,
     /// is about. A rename has two.
-    fn paths(&self, staged: bool) -> Vec<PathBuf> {
+    fn paths(&self, staged: bool) -> Vec<RawPath> {
         let side = if staged {
             self.status.unstaged
         } else {
             self.status.staged
         };
         let from = (self.status.renamed_from.clone()).filter(|_| side == Some(Kind::Renamed));
-        std::iter::once(self.path.clone()).chain(from).collect()
+        std::iter::once(self.path.clone().into())
+            .chain(from)
+            .collect()
     }
 }
 
@@ -136,7 +137,7 @@ impl Change {
 /// until the status that was read after the write takes its place.
 struct Asked {
     write: Write,
-    paths: Vec<PathBuf>,
+    paths: Vec<RawPath>,
     progress: Progress,
 }
 
@@ -664,15 +665,15 @@ impl Git {
             1 => format!("{verb} file"),
             count => format!("{verb} {count} files"),
         };
-        let task = self.actions.write_task.clone();
-        let worktree = root.clone();
-        let run = move || match write {
-            Write::Unresolve => mutation::unresolve(&task, &worktree, &paths),
-            _ => mutation::files(&task, &worktree, &paths, stages),
+        let write = WriteIndex {
+            root: root.clone(),
+            paths,
+            write,
+            expected: None,
         };
-        let started = self.work(run, {
+        let started = self.write(write, {
             let (root, label) = (root.clone(), label.clone());
-            move |git, result, cx| git.finish_wishes(&root, &label, result, cx)
+            move |git, result, cx| git.finish_wishes(&root, &label, result.map(drop), cx)
         });
         if let Err(error) = started {
             self.finish_wishes(&root, &label, Err(error.to_string()), cx);
@@ -698,8 +699,7 @@ impl Git {
                 }
             }
         }
-        let identities = self.repositories.borrow().linked_files(root);
-        self.finish(root, identities.as_deref(), result.map(|()| label), cx);
+        self.finish(root, result.map(|()| label), cx);
     }
 
     /// Highlights the change of the active document and opens the rows above it.
@@ -716,7 +716,7 @@ impl Git {
             let mut above = vec![format!("{list}{}", worktree_row_id(&root))];
             if list.is_empty()
                 && let Some(merge) = self.repositories.borrow().merge(&root)
-                && merge.files.contains_key(&path)
+                && merge.files.contains_key(path.as_path())
             {
                 above.push(merge_row_id(&root));
             }
@@ -848,10 +848,13 @@ mod tests {
     use retrowork_platform::Platform;
 
     use super::{
-        super::tests::{await_git, changes_rows, platform, question, send},
+        super::tests::{await_git, changes_rows, platform, question, repositories, send},
         *,
     };
-    use crate::git::repository::tests::{git, init, stopped_git};
+    use crate::git::{
+        mutation::STALE,
+        repository::tests::{git, init, stopped_git},
+    };
 
     /// The Changes view of an open project in a repository.
     struct Fixture {
@@ -896,8 +899,8 @@ mod tests {
 
         /// Shows the state that Git has now.
         fn read(&mut self) {
-            let repositories = Repositories::read(std::slice::from_ref(&self.root));
-            *self.service().repositories.borrow_mut() = Arc::new(repositories);
+            let repositories = repositories(std::slice::from_ref(&self.root));
+            self.service().repositories.replace(repositories);
             let row = worktree_row_id(&self.root);
             send(&mut self.platform, ViewEvent::TreeSelect(row)).unwrap();
         }
@@ -1288,7 +1291,7 @@ mod tests {
         fs::write(changes.root.join("b.txt"), "working\n").unwrap();
         let index = changes.index();
         changes.platform.answer_confirmation(&asked, true);
-        changes.await_status(mutation::STALE);
+        changes.await_status(STALE);
         assert_eq!(changes.bytes("b.txt").unwrap(), b"working\n");
         assert_eq!(changes.index(), index);
 
@@ -1301,7 +1304,7 @@ mod tests {
         let index = changes.index();
         changes.platform.shell_mut().set_status("");
         changes.platform.answer_confirmation(&asked, true);
-        changes.await_status(mutation::STALE);
+        changes.await_status(STALE);
         assert_eq!(changes.bytes("b.txt").unwrap(), b"working\n");
         assert_eq!(changes.index(), index);
 

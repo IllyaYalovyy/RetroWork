@@ -174,7 +174,8 @@ dependency in the test harness.
 
 Use [gix 0.90](https://docs.rs/gix/0.90.0/gix/) (MIT or Apache-2.0) for
 discovery, linked-worktree handling, both sides of status, branch state and
-index blobs. Enable SHA-1, SHA-256, status, blame and mailmap. Its filtered hash
+index blobs. Enable SHA-1, SHA-256, status, blame and mailmap, and serde, because
+object ids travel between the window and the place of the files. Its filtered hash
 comparison handles raw byte-size changes due to line-ending conversion. The
 library provides structured errors, ignore handling and built-in attribute
 normalization. Running Git for each refresh would require
@@ -185,7 +186,7 @@ Use the Histogram line diff re-exported by gix's blob support. Gix 0.90 pins
 [gix-imara-diff 0.3](https://docs.rs/gix-imara-diff/0.3.4/gix_imara_diff/),
 the Apache-2.0 fork of imara-diff. Its line hunk API covers the gutter and
 avoids adding upstream imara-diff 0.2 alongside the fork. Reuse the platform's
-existing tree, status item, gutter and inbox contributions. The worker receives
+existing tree, status item and gutter contributions. The comparison receives
 a Ropey snapshot from the editing session and converts it to text off the UI
 thread.
 
@@ -200,8 +201,8 @@ tested. The standard prerequisite script reports a missing executable.
 
 Blame uses gix-blame through gix. It can blame text that is not saved, which
 `git blame` does only for a text on its standard input, and it reads a single line
-without parsing command output. It cannot be interrupted, so the pane reads on
-its own thread and skips the lines that the caret has left. The lock file holds
+without parsing command output. It cannot be interrupted, so each question of the
+pane waits for the end of the one before and skips a line that the caret has left. The lock file holds
 gix-mailmap at 0.36.1: 0.36.2 needs a newer gix-actor than gix 0.90 uses, and
 the two do not compile together.
 
@@ -220,16 +221,16 @@ second Git implementation or invoking write-side hooks ourselves. Use
 `git checkout-index` for confirmed working-tree discards, because a reverse patch
 tells nothing about the staged version. To keep validation
 and single-path changes atomic, hold Git's real index lock and let native
-Git write a bounded private copy before publishing it. Use the platform's
-shutdown cleanup to wait for the worker. Use Git 2.56's configured hooks to
+Git write a bounded private copy before publishing it. A write that has begun
+is a work that goes on to its end, and the shutdown waits for that. Use Git 2.56's configured hooks to
 record post-index-change arguments through the system shell without running
 an executable from the temporary directory. During the private write,
 suppress the user's hooks for that event. After publication, Git runs the
 original hook set with the recorded arguments. Filter execution and hook
 notifications stream diagnostics through the task runner and run without
 the deadline used for bounded read queries.
-Reuse the workspace's existing tempfile library for path lists, indexes,
-commit messages and files that replace others.
+Path lists, indexes, commit messages and files that replace others are temporary
+files of `retrowork-host`, which are beside the project, wherever that is.
 
 ## Branches and remotes
 

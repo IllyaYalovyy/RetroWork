@@ -1141,12 +1141,12 @@ fn a_change_is_made_again_in_the_text_that_another_program_has_written() {
     kept.set(7);
     kept.set(8);
     paused.wait(Duration::from_secs(10));
-    // The other program removes the value and adds one of its own.
+    // The other program removes the value and adds one of its own, before the write fails.
     let theirs = "# Theirs.\n[sample]\nmode = \"thorough\"\n";
-    paused.fail(std::io::Error::other("too late"));
     kept.files
         .write(Path::new(USER_FILE), theirs.as_bytes())
         .unwrap();
+    paused.fail(std::io::Error::other("too late"));
     kept.pump_until(|kept| kept.text() == format!("{theirs}limit = 8\n"));
     assert_eq!(kept.limit(), Some(8.into()));
     assert!(!output(&kept.platform).contains("Cannot change"));

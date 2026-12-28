@@ -197,6 +197,31 @@ fn the_files_of_the_project_and_of_the_user_are_apart() {
 }
 
 #[test]
+fn a_work_that_follows_the_user_begins_once_they_rest() {
+    let mut fixture = Fixture::new();
+    let (heard, hear) = listener();
+    let (rest, start) = (Duration::from_millis(50), Instant::now());
+    let heard_first = hear.clone();
+    let passed = (fixture.project).start_after(rest, Count, move |told, _| heard_first(told));
+    assert!(passed.is_running() && !passed.send(1), "it has not begun");
+    drop(passed);
+    let work = (fixture.project).start_after(rest, Count, move |told, _| hear(told));
+    fixture.pump_until(|| work.send(1));
+    assert!(start.elapsed() >= rest);
+    work.send(0);
+    fixture.pump_until(|| !work.is_running());
+    let told = [Told::Event(0), Told::Ended("counted".into())];
+    assert_eq!(heard.take(), told);
+    assert!(!has_ended(&fixture.files), "the first one never began");
+
+    let (heard, hear) = listener();
+    let asked = (fixture.project).ask_after(rest, Read("/b".into()), move |answer, _| hear(answer));
+    fixture.platform.settle(LIMIT);
+    assert!(!asked.is_running());
+    assert_eq!(*heard.borrow(), [Ok("the end".into())]);
+}
+
+#[test]
 fn nobody_is_told_after_letting_go() {
     let mut fixture = Fixture::new();
     let (heard, hear) = listener();

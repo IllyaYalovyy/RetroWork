@@ -1,16 +1,12 @@
 //! What Git left to the user in the middle of a merge, a rebase or the like: the
 //! files that it could not merge, and what the two sides of them are.
 
-use std::{
-    collections::BTreeMap,
-    fs::File,
-    io::Read as _,
-    ops::Range,
-    path::{Path, PathBuf},
-};
+use std::{collections::BTreeMap, io::Read as _, ops::Range, path::Path};
 
 use gix::{ObjectId, state};
+use retrowork_host::{RawPath, files::Files, place::Place};
 use retrowork_platform::changes::{Staged, conflicts};
+use serde::{Deserialize, Serialize};
 
 use super::{
     comparison::{Title, name_of, short},
@@ -23,7 +19,7 @@ use super::{
 const MAX_NOTE: u64 = 64 * 1024;
 
 /// An operation of Git that waits for the user.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum InProgress {
     Merge,
     Rebase,
@@ -70,7 +66,7 @@ pub(super) type Version = (ObjectId, bool);
 pub(super) type Versions = [Option<Version>; 3];
 
 /// A file that Git could not merge.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Unmerged {
     pub(super) versions: Versions,
     /// Whether the user told Git what the file should be. Not all of it is told
@@ -91,7 +87,7 @@ impl Unmerged {
 }
 
 /// What Git left to the user in a worktree.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Merge {
     /// The operation that waits for them. There is none after a stash that did not
     /// fit, for example.
@@ -105,12 +101,12 @@ pub(super) struct Merge {
     /// The first line of the message that Git has for the commit.
     pub(super) message: Option<String>,
     /// The files that Git could not merge, also those that are resolved by now.
-    pub(super) files: BTreeMap<PathBuf, Unmerged>,
+    pub(super) files: BTreeMap<RawPath, Unmerged>,
 }
 
 impl Merge {
     /// The files that are not resolved yet.
-    pub(super) fn unresolved(&self) -> impl Iterator<Item = (&PathBuf, &Unmerged)> {
+    pub(super) fn unresolved(&self) -> impl Iterator<Item = (&RawPath, &Unmerged)> {
         (self.files.iter()).filter(|(_, file)| file.resolved != Staged::Yes)
     }
 
@@ -139,8 +135,9 @@ pub(super) fn branch_name<'a>(status: &'a Status, merge: Option<&'a Merge>) -> &
 }
 
 /// Reads what waits for the user in the worktree of `repo`, which has the `status`
-/// that was read before. Performs repository I/O.
+/// that was read before.
 pub(super) fn read(
+    place: &Place,
     repo: &gix::Repository,
     status: Option<&Status>,
 ) -> Result<Option<Merge>, String> {
@@ -155,7 +152,7 @@ pub(super) fn read(
         return Ok(None);
     };
     let mut files = BTreeMap::new();
-    let [left, decided] = mutation::versions(root)?;
+    let [left, decided] = mutation::versions(place, root)?;
     for (path, versions) in decided {
         let resolved = match unstaged(&path) {
             None => Staged::Yes,
@@ -176,7 +173,7 @@ pub(super) fn read(
         };
         // Those that nobody looks into are not decided together with others.
         if index < MAX_FILES
-            && let Ok(text) = working_text(&root.join(&path))
+            && let Ok(text) = working_text(place.files(), &root.join(&path))
         {
             file.is_whole = file.has_file() != [true; 2];
             let found = conflicts(&text.unwrap_or_default()).into_iter();
@@ -184,94 +181,132 @@ pub(super) fn read(
         }
         files.insert(path, file);
     }
+    let notes = Notes {
+        files: place.files(),
+        repo,
+    };
     let message = || {
-        let text = note(repo, "MERGE_MSG")?;
+        let text = notes.text("MERGE_MSG")?;
         text.lines().next().map(str::to_owned)
     };
     let message = (operation.filter(|operation| operation.has_message())).and_then(|_| message());
-    let (title, sides) = describe(repo, operation, message.as_deref());
+    let (title, sides) = notes.describe(operation, message.as_deref());
     let is_rebase = operation == Some(InProgress::Rebase);
     Ok(Some(Merge {
         operation,
         title,
         sides,
-        branch: is_rebase.then(|| rebased_branch(repo)).flatten(),
+        branch: is_rebase.then(|| notes.rebased_branch()).flatten(),
         message,
         files,
     }))
 }
 
-/// Says what goes on, and what the user knows the two sides by.
-fn describe(
-    repo: &gix::Repository,
-    operation: Option<InProgress>,
-    message: Option<&str>,
-) -> (String, [String; 2]) {
-    let branch = repo.head_name().ok().flatten();
-    let ours = branch.map_or_else(
-        || "HEAD".to_owned(),
-        |name| short(&name.as_bstr().to_string()).to_owned(),
-    );
-    match operation {
-        Some(InProgress::Merge) => {
-            let id = || commit_in(repo, "MERGE_HEAD").map(|id| id.to_hex_with_len(7).to_string());
-            let theirs = (message.and_then(merged_name).map(str::to_owned))
-                .or_else(id)
-                .unwrap_or_else(|| "the other side".into());
-            (format!("Merging {theirs} into {ours}"), [ours, theirs])
-        }
-        Some(InProgress::Rebase) => rebase(repo),
-        Some(InProgress::CherryPick) => {
-            let (id, subject) = title_of(repo, "CHERRY_PICK_HEAD");
-            (format!("Picking {id} into {ours}: {subject}"), [ours, id])
-        }
-        Some(InProgress::Revert) => {
-            let (id, subject) = title_of(repo, "REVERT_HEAD");
-            let title = format!("Reverting {id} on {ours}: {subject}");
-            (title, [ours, "the revert".into()])
-        }
-        None => {
-            let is_stash = matches!(repo.try_find_reference("refs/stash"), Ok(Some(_)));
-            let theirs = if is_stash {
-                "the stash"
-            } else {
-                "the other side"
-            };
-            (format!("Conflicts with {theirs}"), [ours, theirs.into()])
-        }
-    }
+/// What Git has noted in its folder for a worktree.
+struct Notes<'a> {
+    files: &'a Files,
+    repo: &'a gix::Repository,
 }
 
-/// The same for a rebase, which has the commit checked out that the others are put
-/// onto, and merges each of these into it.
-fn rebase(repo: &gix::Repository) -> (String, [String; 2]) {
-    let [folder, step, count] = if repo.path().join("rebase-merge").is_dir() {
-        ["rebase-merge", "msgnum", "end"]
-    } else {
-        ["rebase-apply", "next", "last"]
-    };
-    let told = |name: &str| note(repo, &format!("{folder}/{name}")).unwrap_or_default();
-    let branch = rebased_branch(repo).unwrap_or_else(|| "your commits".to_owned());
-    let onto = commit_in(repo, &format!("{folder}/onto"));
-    let onto = onto.map_or_else(
-        || "HEAD".to_owned(),
-        |id| name_of(repo, id, &told("head-name")),
-    );
-    let mut title = format!("Rebasing {branch} onto {onto}");
-    let (step, count) = (told(step), told(count));
-    if !step.is_empty() && !count.is_empty() {
-        title.push_str(&format!(", commit {step} of {count}"));
+impl Notes<'_> {
+    /// Says what goes on, and what the user knows the two sides by.
+    fn describe(
+        &self,
+        operation: Option<InProgress>,
+        message: Option<&str>,
+    ) -> (String, [String; 2]) {
+        let branch = self.repo.head_name().ok().flatten();
+        let ours = branch.map_or_else(
+            || "HEAD".to_owned(),
+            |name| short(&name.as_bstr().to_string()).to_owned(),
+        );
+        match operation {
+            Some(InProgress::Merge) => {
+                let id = self.commit("MERGE_HEAD");
+                let id = || id.map(|id| id.to_hex_with_len(7).to_string());
+                let theirs = (message.and_then(merged_name).map(str::to_owned))
+                    .or_else(id)
+                    .unwrap_or_else(|| "the other side".into());
+                (format!("Merging {theirs} into {ours}"), [ours, theirs])
+            }
+            Some(InProgress::Rebase) => self.describe_rebase(),
+            Some(InProgress::CherryPick) => {
+                let (id, subject) = self.title("CHERRY_PICK_HEAD");
+                (format!("Picking {id} into {ours}: {subject}"), [ours, id])
+            }
+            Some(InProgress::Revert) => {
+                let (id, subject) = self.title("REVERT_HEAD");
+                let title = format!("Reverting {id} on {ours}: {subject}");
+                (title, [ours, "the revert".into()])
+            }
+            None => {
+                let stash = self.repo.try_find_reference("refs/stash");
+                let theirs = match stash {
+                    Ok(Some(_)) => "the stash",
+                    _ => "the other side",
+                };
+                (format!("Conflicts with {theirs}"), [ours, theirs.into()])
+            }
+        }
     }
-    if commit_in(repo, "REBASE_HEAD").is_some() {
-        title.push_str(&format!(": {}", title_of(repo, "REBASE_HEAD").1));
-    }
-    (title, [onto, branch])
-}
 
-fn rebased_branch(repo: &gix::Repository) -> Option<String> {
-    let mut names = ["rebase-merge/head-name", "rebase-apply/head-name"].into_iter();
-    let head = names.find_map(|name| note(repo, name))?;
-    head.strip_prefix("refs/heads/").map(str::to_owned)
+    /// The same for a rebase, which has the commit checked out that the others are put
+    /// onto, and merges each of these into it.
+    fn describe_rebase(&self) -> (String, [String; 2]) {
+        let merges = self.repo.path().join("rebase-merge");
+        let [folder, step, count] = if self.files.is_dir(&merges) {
+            ["rebase-merge", "msgnum", "end"]
+        } else {
+            ["rebase-apply", "next", "last"]
+        };
+        let told = |name: &str| self.text(&format!("{folder}/{name}")).unwrap_or_default();
+        let branch = (self.rebased_branch()).unwrap_or_else(|| "your commits".to_owned());
+        let onto = self.commit(&format!("{folder}/onto"));
+        let onto = onto.map_or_else(
+            || "HEAD".to_owned(),
+            |id| name_of(self.repo, id, &told("head-name")),
+        );
+        let mut title = format!("Rebasing {branch} onto {onto}");
+        let (step, count) = (told(step), told(count));
+        if !step.is_empty() && !count.is_empty() {
+            title.push_str(&format!(", commit {step} of {count}"));
+        }
+        if self.commit("REBASE_HEAD").is_some() {
+            title.push_str(&format!(": {}", self.title("REBASE_HEAD").1));
+        }
+        (title, [onto, branch])
+    }
+
+    fn rebased_branch(&self) -> Option<String> {
+        let mut names = ["rebase-merge/head-name", "rebase-apply/head-name"].into_iter();
+        let head = names.find_map(|name| self.text(name))?;
+        head.strip_prefix("refs/heads/").map(str::to_owned)
+    }
+
+    /// The text of a file.
+    fn text(&self, name: &str) -> Option<String> {
+        let mut bytes = Vec::new();
+        let file = self.files.open(&self.repo.path().join(name)).ok()?;
+        file.take(MAX_NOTE).read_to_end(&mut bytes).ok()?;
+        Some(String::from_utf8_lossy(&bytes).trim_end().to_owned())
+    }
+
+    /// The commit that a file names first.
+    fn commit(&self, name: &str) -> Option<ObjectId> {
+        ObjectId::from_hex(self.text(name)?.lines().next()?.as_bytes()).ok()
+    }
+
+    /// The start of the id of that commit, and what its message says first.
+    fn title(&self, name: &str) -> (String, String) {
+        let title = self.commit(name).and_then(|id| {
+            let commit = self.repo.find_object(id).ok()?.peel_to_commit().ok()?;
+            Title::of(&commit).ok()
+        });
+        title.map_or_else(
+            || ("a commit".to_owned(), String::new()),
+            |title| (title.id, title.subject),
+        )
+    }
 }
 
 /// The name in a message such as `Merge branch 'topic' into main`.
@@ -279,44 +314,16 @@ fn merged_name(message: &str) -> Option<&str> {
     message.strip_prefix("Merge ")?.split('\'').nth(1)
 }
 
-/// The text of a file in Git's folder for this worktree.
-fn note(repo: &gix::Repository, name: &str) -> Option<String> {
-    let mut bytes = Vec::new();
-    let file = File::open(repo.path().join(name)).ok()?;
-    file.take(MAX_NOTE).read_to_end(&mut bytes).ok()?;
-    Some(String::from_utf8_lossy(&bytes).trim_end().to_owned())
-}
-
-/// The commit that such a file names first.
-fn commit_in(repo: &gix::Repository, name: &str) -> Option<ObjectId> {
-    ObjectId::from_hex(note(repo, name)?.lines().next()?.as_bytes()).ok()
-}
-
-/// The start of the id of that commit, and what its message says first.
-fn title_of(repo: &gix::Repository, name: &str) -> (String, String) {
-    let title = commit_in(repo, name).and_then(|id| {
-        let commit = repo.find_object(id).ok()?.peel_to_commit().ok()?;
-        Title::of(&commit).ok()
-    });
-    title.map_or_else(
-        || ("a commit".to_owned(), String::new()),
-        |title| (title.id, title.subject),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs;
 
     use super::*;
-    use crate::git::repository::{
-        discover, status,
-        tests::{git, init, stopped_git},
-    };
+    use crate::git::repository::tests::{discover, git, init, place, status, stopped_git};
 
     fn merge(root: &Path) -> Option<Merge> {
         let repo = discover(root).unwrap().unwrap();
-        read(&repo, Some(&status(&repo).unwrap())).unwrap()
+        read(&place(), &repo, Some(&status(&repo).unwrap())).unwrap()
     }
 
     /// Commits these files, or that they are gone.

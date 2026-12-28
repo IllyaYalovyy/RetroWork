@@ -462,6 +462,9 @@ pub trait Handle: Send + Sync {
     /// Sets the permission bits.
     fn set_mode(&self, mode: u32) -> io::Result<()>;
 
+    /// Sets when the contents changed, for a copy that has to look as old as they are.
+    fn set_modified(&self, time: Moment) -> io::Result<()>;
+
     /// Gives the file to another user, group or both.
     fn set_owner(&self, owner: Option<u32>, group: Option<u32>) -> io::Result<()>;
 

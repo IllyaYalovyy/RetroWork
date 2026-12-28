@@ -15,8 +15,8 @@ use std::{
 use notify::RecursiveMode;
 
 use super::{
-    Attributes, ChangeHandler, Disk, Entries, File, FileSystem, Files, Handle, Metadata, Open,
-    Watcher,
+    Attributes, ChangeHandler, Disk, Entries, File, FileSystem, Files, Handle, Metadata, Moment,
+    Open, Watcher,
 };
 
 /// What is about to happen to a path.
@@ -285,6 +285,10 @@ impl Handle for GuardedHandle {
 
     fn set_mode(&self, mode: u32) -> io::Result<()> {
         self.properties()?.set_mode(mode)
+    }
+
+    fn set_modified(&self, time: Moment) -> io::Result<()> {
+        self.properties()?.set_modified(time)
     }
 
     fn set_owner(&self, owner: Option<u32>, group: Option<u32>) -> io::Result<()> {

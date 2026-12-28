@@ -1937,6 +1937,14 @@ impl Shell {
         self.documents.len() - 1
     }
 
+    /// Lets another provider supply the document at `index`, which had nothing to show.
+    pub(crate) fn replace_provider(&mut self, index: usize, provider: Rc<dyn ViewProvider>) {
+        let document = &mut self.documents[index];
+        document.provider = provider;
+        let name = format!("{}:{}", document.kind, document.resource);
+        self.trace.record("document.reopened", name);
+    }
+
     /// Opens (or activates, if already open) a document once the current
     /// handler returns.
     pub fn open_document(&mut self, kind: DocumentKind, resource: impl Into<String>) {

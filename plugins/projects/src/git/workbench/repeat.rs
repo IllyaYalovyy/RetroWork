@@ -1,28 +1,25 @@
 //! Does to other code what the user changed in one place.
 
-use retrowork_platform::{MenuContext, changes::line_changes};
-use ropey::Rope;
+use retrowork_platform::{EditorText, MenuContext};
 use serde_json::json;
 
 use super::*;
-use crate::{Language, git::without::undone};
+use crate::git::rule::{Before, FindRule, NO_CHANGE};
 
 const COMMAND: &str = "git.repeat-change";
 const TITLE: &str = "Repeat Change Elsewhere…";
 /// Shows a rule, and replaces code by it when the user agrees. The module for
 /// language servers has it.
 const REPLACE: &str = "language-server.replace";
-const NO_CHANGE: &str = "Put the caret in changed lines first";
 
 /// A line of an editor, to make a rule from its change.
 struct Example {
     path: PathBuf,
-    text: Rope,
+    text: EditorText,
     /// Counted from zero.
     line: usize,
     /// What a review compares the text with. Otherwise it is the staged text.
     base: Option<Arc<str>>,
-    language: Language,
 }
 
 impl Example {
@@ -31,33 +28,31 @@ impl Example {
         let document = shell.active_document()?;
         let path = document.backing_file()?;
         let session = document.provider.session()?;
+        git.workspace.language(path)?;
         let review = git.front_review(shell);
         Some(Self {
-            language: git.workspace.language(path)?,
             base: review.and_then(|review| review.base_of(path)),
             line: session.cursor().line.checked_sub(1)?,
-            text: session.text(),
+            text: session.text().into(),
             path: path.to_owned(),
         })
     }
 
-    /// The rule that does elsewhere what was changed in the line. Reads the
-    /// staged text, so it belongs on a thread.
-    fn rule(self) -> Result<String, String> {
-        let text = self.text.to_string();
-        let (base, text) = match self.base {
-            Some(base) => (base.to_string(), text),
-            None => repository::baseline(&self.path, &text)
-                .map_err(|error| error.to_string())?
-                .ok_or(NO_CHANGE)?,
+    /// Asks for the rule that does elsewhere what was changed in the line.
+    fn question(self, git: &Git) -> Result<FindRule, String> {
+        let lines = git.lines.borrow();
+        let before = match (self.base, lines.baseline()) {
+            (Some(base), _) => Before::Text(base),
+            (None, Some(Ok(Some(baseline)))) => Before::Staged(Arc::clone(baseline)),
+            (None, Some(Ok(None))) => return Err(NO_CHANGE.into()),
+            (None, Some(Err(problem))) => return Err(problem.clone()),
+            (None, None) => return Err("Git is still reading this file".into()),
         };
-        let changes = line_changes(&base, &text);
-        let line = self.line..self.line + 1;
-        let change = (changes.iter()).find(|change| change.touches(&line));
-        let before = change.and_then(|change| undone(&base, &text, std::slice::from_ref(change)));
-        (self.language.rule)(&before.ok_or(NO_CHANGE)?, &text).ok_or_else(|| {
-            "There is no rule for this. Change one expression or type, and use each value once"
-                .into()
+        Ok(FindRule {
+            file: self.path.into(),
+            text: self.text,
+            before,
+            line: self.line,
         })
     }
 }
@@ -92,7 +87,7 @@ impl Git {
         let marks = session.gutter_marks();
         let kinds = [Kind::Added, Kind::Modified].map(review::mark_kind);
         example.base.is_some()
-            || self.compared.get() != Some((document.id, session.revision()))
+            || !(self.lines.borrow()).are_of(document.id, session.revision())
             || marks.len() >= MAX_GUTTER_MARKS
             || (marks.iter()).any(|placed| {
                 placed.mark.line == example.line + 1 && kinds.contains(&placed.mark.kind)
@@ -104,7 +99,7 @@ impl Git {
         let example = Example::at_caret(self, cx.shell);
         let example = example.ok_or_else(|| CommandError::failed(NO_CHANGE))?;
         let document = cx.shell.active_document().map(|document| document.id);
-        let show = move |_: &Git, rule: Result<String, String>, cx: &mut CommandContext<'_>| {
+        let show = move |rule: Result<String, String>, cx: &mut CommandContext<'_>| {
             if cx.shell.active_document().map(|document| document.id) != document {
                 return;
             }
@@ -118,6 +113,10 @@ impl Git {
                 }
             }
         };
-        self.in_background(move || example.rule(), show).map(drop)
+        match example.question(self) {
+            Ok(question) => self.own.ask(question, show).detach(),
+            Err(problem) => show(Err(problem), cx),
+        }
+        Ok(())
     }
 }

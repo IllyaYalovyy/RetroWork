@@ -1,4 +1,6 @@
 //! Paths that travel as the disk has them.
+//!
+//! A `PathBuf` field with `#[serde(with = "retrowork_host::raw_path")]` does so, too.
 
 use std::{
     borrow::Borrow,
@@ -73,11 +75,21 @@ impl fmt::Debug for RawPath {
 
 impl Serialize for RawPath {
     fn serialize<S: Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
-        match self.0.to_str() {
-            Some(text) => to.serialize_str(text),
-            None => to.serialize_bytes(self.0.as_os_str().as_encoded_bytes()),
-        }
+        serialize(self, to)
     }
+}
+
+/// Writes a path as a [`RawPath`] is written.
+pub fn serialize<S: Serializer>(path: &Path, to: S) -> Result<S::Ok, S::Error> {
+    match path.to_str() {
+        Some(text) => to.serialize_str(text),
+        None => to.serialize_bytes(path.as_os_str().as_encoded_bytes()),
+    }
+}
+
+/// Reads a path that was written as a [`RawPath`].
+pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<PathBuf, D::Error> {
+    RawPath::deserialize(from).map(PathBuf::from)
 }
 
 impl<'de> Deserialize<'de> for RawPath {

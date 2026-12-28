@@ -1,5 +1,5 @@
 //! Everything that changed in a worktree since an older commit, whether it is
-//! committed or not, and what the user reviewed of it.
+//! committed or not.
 //!
 //! A single commit is shown in the same way. Its changes are taken out of the
 //! files as the last commit has them, which gives the texts to compare with. So
@@ -9,7 +9,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error,
-    ops::Range,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -24,15 +23,16 @@ use gix::{
     refs::{FullName, TargetRef},
     remote::Direction,
 };
+use retrowork_host::files::Metadata;
 use retrowork_platform::{
-    changes::{Staged, Whitespace, take_changes, without_older},
+    changes::{Staged, Whitespace, without_older},
     review::{FileChange, ReviewFile},
 };
+use serde::{Deserialize, Serialize};
 
 use super::{
-    marks::{Branch, Mark, Marks},
     repository::{Kind, path_from_git, sparse_parent},
-    review::{Budget, LazyTexts, MAX_FILES, Stamp, Text, Texts, Worktree, changes, working_text},
+    review::{Budget, LazyTexts, MAX_FILES, Text, Texts, Worktree, changes, is_executable},
 };
 use crate::navigation;
 
@@ -42,7 +42,7 @@ const MAX_COMMITS: usize = 12;
 const MAX_WALKED: usize = 1_000;
 
 /// An older commit to compare the files with.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub(super) enum Since {
     /// The last commit that is also in the branch with this full name.
     Branch(String),
@@ -158,7 +158,7 @@ fn usual(repo: &gix::Repository) -> Vec<Since> {
 }
 
 /// What tells a commit from others.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Title {
     pub(super) id: String,
     pub(super) day: String,
@@ -181,7 +181,7 @@ impl Title {
 }
 
 /// An older commit that a review offers to compare with.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Choice {
     pub(super) since: Since,
     pub(super) label: String,
@@ -227,170 +227,27 @@ impl Choice {
 }
 
 /// The files of a worktree that changed since an older commit.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Comparison {
-    /// The branch that the marks belong to.
-    pub(super) branch: Branch,
-    pub(super) files: Vec<Compared>,
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Difference {
+    pub(super) files: Vec<Arc<Differing>>,
     /// Which files are missing from the list.
     pub(super) note: Option<String>,
 }
 
-impl Comparison {
-    /// Takes over the marks that changed since the files were read.
-    pub(super) fn follow(&mut self, marks: &Marks) {
-        for compared in &mut self.files {
-            let marked = marks_in(marks, &self.branch, &compared.file);
-            if marked != compared.marked {
-                *compared = compared.with(marked);
-            }
-        }
-    }
-
-    pub(super) fn file(&mut self, id: &str) -> Option<&mut Compared> {
-        (self.files.iter_mut()).find(|compared| compared.file.id == id)
-    }
-}
-
-/// The marks in a file, which can be from before it was renamed.
-fn marks_in(marks: &Marks, branch: &Branch, file: &ReviewFile) -> Option<Arc<Mark>> {
-    let before = || {
-        let old = Path::new(file.old_path.as_ref()?);
-        marks.of(branch, &navigation::file_id(old))
-    };
-    marks.of(branch, &file.id).or_else(before)
-}
-
-/// A file of a comparison, with what the user reviewed of it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Compared {
-    /// The file with all changes. Those that were reviewed are checked.
+/// A file of a comparison, without what the user reviewed of it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Differing {
+    /// The file with all changes. None of them is checked.
     pub(super) file: Arc<ReviewFile>,
-    /// The file with what is left to review.
-    pub(super) open: Arc<ReviewFile>,
     /// The text that the file is compared with, and the one on disk. For a
     /// file that cannot be shown they only tell one content from another.
-    base: Text,
-    working: Text,
+    #[serde(with = "retrowork_host::once")]
+    pub(super) base: Text,
+    #[serde(with = "retrowork_host::once")]
+    pub(super) working: Text,
     /// What changed that no lines show: the name of the file, whether it can be
     /// executed, or contents that cannot be shown.
-    facts: BTreeSet<String>,
-    marked: Option<Arc<Mark>>,
-}
-
-impl Compared {
-    /// Tells what is left to review of `file`.
-    fn new(
-        mut file: ReviewFile,
-        [base, working]: [Text; 2],
-        facts: BTreeSet<String>,
-        marked: Option<Arc<Mark>>,
-    ) -> Self {
-        let (kept, lines) = match &marked {
-            Some(mark) if file.problem.is_none() => mark.apply(&base, &working),
-            _ => (file.base.clone(), Staged::No),
-        };
-        let has_seen = |mark: &Arc<Mark>| facts.is_subset(&mark.facts);
-        let has_lines = file.problem.is_none() && base != working;
-        let state = match (lines, marked.as_ref().is_some_and(has_seen)) {
-            (Staged::Yes, false) => Staged::Partly,
-            (Staged::No, true) if !has_lines && !facts.is_empty() => Staged::Yes,
-            (lines, _) => lines,
-        };
-        file.state = state;
-        file.checked = kept;
-        let mut open = file.clone();
-        if state != Staged::No {
-            open.state = Staged::No;
-            open.base.clone_from(&file.checked);
-            open.changes = changes(file.whitespace, &open.base, &open.working);
-        }
-        Self {
-            file: Arc::new(file),
-            open: Arc::new(open),
-            base,
-            working,
-            facts,
-            marked,
-        }
-    }
-
-    /// The same file with other marks.
-    fn with(&self, marked: Option<Arc<Mark>>) -> Self {
-        let file = ReviewFile::clone(&self.file);
-        let texts = [self.base.clone(), self.working.clone()];
-        Self::new(file, texts, self.facts.clone(), marked)
-    }
-
-    /// Takes `text` for the one on disk, which is about to have it.
-    pub(super) fn expect(&mut self, text: Arc<str>) {
-        if self.file.problem.is_none() && self.working.as_ref() != Some(&text) {
-            let mut file = ReviewFile::clone(&self.file);
-            file.working = Some(text);
-            if file.change == FileChange::Unchanged {
-                file.change = FileChange::Modified;
-            }
-            let texts = [self.base.clone(), file.working.clone()];
-            file.changes = changes(file.whitespace, &texts[0], &texts[1]);
-            *self = Self::new(file, texts, self.facts.clone(), self.marked.clone());
-        }
-    }
-
-    /// The marks once the changes that touch `lines` are reviewed, or all of
-    /// them without lines. Returns `None` when the lines have no change.
-    pub(super) fn check(&self, lines: Option<&[Range<usize>]>) -> Option<Mark> {
-        let mut mark = self.mark();
-        let mut is_all = true;
-        if self.file.problem.is_none() {
-            let seen = match (lines, &self.working) {
-                (Some(lines), Some(text)) => {
-                    let (kept, _) = mark.apply(&self.base, &self.working);
-                    let (whitespace, kept) = (self.file.whitespace, kept.unwrap_or_default());
-                    let next = take_changes(whitespace, &kept, text, lines)?;
-                    // The user does not see what is left then.
-                    if whitespace.line_changes(&next, text).is_empty() {
-                        self.working.clone()
-                    } else {
-                        Some(next.into())
-                    }
-                }
-                _ => self.working.clone(),
-            };
-            is_all = seen == self.working;
-            mark = mark.next(&self.base, &self.working, seen);
-        }
-        // The user saw the rest of the file as well, once no lines are left.
-        if is_all {
-            mark.facts.extend(self.facts.iter().cloned());
-        }
-        Some(mark)
-    }
-
-    /// The marks without those of the changes that touch `lines` of the older
-    /// text, or without all that this comparison shows. Returns `None` when none
-    /// is left.
-    pub(super) fn uncheck(&self, lines: Option<&[Range<usize>]>) -> Option<Mark> {
-        let mut mark = self.mark();
-        if self.file.problem.is_none() {
-            let kept = lines.and_then(|_| mark.apply(&self.base, &self.working).0);
-            let seen = match (lines, &self.base, kept) {
-                (Some(lines), Some(base), Some(kept)) => {
-                    let next = take_changes(self.file.whitespace, &kept, base, lines);
-                    Some(next.map_or(kept, Arc::from))
-                }
-                _ => self.base.clone(),
-            };
-            mark = mark.next(&self.base, &self.working, seen);
-        }
-        if lines.is_none() {
-            mark.facts.retain(|fact| !self.facts.contains(fact));
-        }
-        (mark.old != mark.new || !mark.facts.is_empty()).then_some(mark)
-    }
-
-    fn mark(&self) -> Mark {
-        (self.marked.as_ref()).map_or_else(Mark::default, |mark| Mark::clone(mark))
-    }
+    pub(super) facts: BTreeSet<String>,
 }
 
 /// What a file is read from, and how it is compared. Files from equal sources are
@@ -403,7 +260,7 @@ struct Source {
     old_path: Option<PathBuf>,
     /// What the index has, if the file on disk is the same.
     stored: Option<ObjectId>,
-    working: Option<Stamp>,
+    working: Option<Metadata>,
     conflicted: bool,
     /// Whether the worktree leaves the file out.
     sparse: bool,
@@ -427,7 +284,7 @@ impl Source {
             let [made, last] = ids.map(|id| id.map(|id| texts.blob(id, path)).transpose());
             base = without(base, made?, last?);
         }
-        Ok([base, working_text(&root.join(path))?])
+        Ok([base, texts.working(root, path)?])
     }
 
     /// Whether there was no such file before.
@@ -449,7 +306,7 @@ impl Source {
         path: &Path,
         texts: Result<[Text; 2], String>,
         checks_mode: bool,
-    ) -> Compared {
+    ) -> Differing {
         let (shown, problem) = match texts {
             Ok(texts) => (texts, None),
             Err(problem) => ([None, None], Some(problem)),
@@ -478,7 +335,7 @@ impl Source {
             facts.insert(format!("was {}", old.display()));
         }
         if checks_mode && self.changed_mode() {
-            let runs = self.working.is_some_and(|now| now.is_executable());
+            let runs = self.working.as_ref().is_some_and(is_executable);
             facts.insert(format!("executable: {runs}"));
         }
         if problem.is_some() {
@@ -493,7 +350,7 @@ impl Source {
             change,
             changes: changes(self.whitespace, &shown[0], &shown[1]),
             whitespace: self.whitespace,
-            checked: None,
+            checked: shown[0].clone(),
             state: Staged::No,
             discards: matches!(change, FileChange::Modified | FileChange::Unchanged)
                 && problem.is_none(),
@@ -505,14 +362,19 @@ impl Source {
             base: shown[0].clone(),
             working: shown[1].clone(),
         };
-        Compared::new(file, [base, working], facts, None)
+        Differing {
+            file: Arc::new(file),
+            base,
+            working,
+            facts,
+        }
     }
 
     /// Whether the user may execute the file now but not before, or the other
     /// way round.
     fn changed_mode(&self) -> bool {
         (self.old.zip(self.working)).is_some_and(|((_, before), now)| {
-            before.is_blob() && now.is_executable() != before.is_executable()
+            before.is_blob() && is_executable(&now) != before.is_executable()
         })
     }
 }
@@ -579,13 +441,12 @@ pub(super) struct Comparer {
     own: Option<([ObjectId; 2], Vec<ObjectId>)>,
     /// What differs between two trees, for those that were compared last.
     paths: Vec<([ObjectId; 2], Paths)>,
-    known: BTreeMap<PathBuf, (Source, Compared)>,
+    known: BTreeMap<PathBuf, (Source, Arc<Differing>)>,
 }
 
 impl Comparer {
     /// The commits to offer in the worktree of `repo`, with the one that is
     /// `chosen`, and all commits that only its branch has, the first one first.
-    /// Performs repository I/O.
     pub(super) fn choices(
         &mut self,
         repo: &gix::Repository,
@@ -660,19 +521,18 @@ impl Comparer {
     }
 
     /// Reads the files of `worktree` that changed `since` a commit, and those
-    /// that stay listed. Performs repository I/O.
+    /// that stay listed.
     pub(super) fn read(
         &mut self,
         worktree: &Worktree<'_>,
         texts: &mut LazyTexts<'_>,
         since: &Since,
-        marks: &Marks,
-    ) -> Result<Comparison, String> {
+    ) -> Result<Difference, String> {
         let choice = self.choice(worktree.repo, since);
         let commit = choice.commit.ok_or(choice.detail)?;
         let is_alone = matches!(since, Since::Only(_));
         Older::read(worktree.repo, commit, is_alone)
-            .and_then(|older| self.read_since(worktree, texts, &older, marks))
+            .and_then(|older| self.read_since(worktree, texts, &older))
             .map_err(|error| error.to_string())
     }
 
@@ -681,10 +541,8 @@ impl Comparer {
         worktree: &Worktree<'_>,
         texts: &mut LazyTexts<'_>,
         older: &Older<'_>,
-        marks: &Marks,
-    ) -> gix::Result<Comparison> {
+    ) -> gix::Result<Difference> {
         let (root, repo) = (worktree.root, worktree.repo);
-        let branch = worktree.branch.clone();
         let Older { tree: old, alone } = older;
         let (mut paths, moved) = match alone {
             Some([made, _]) => self.paths_of_commit(worktree, old, made)?,
@@ -695,7 +553,7 @@ impl Comparer {
             paths.pop_last();
         }
         for path in worktree.keep {
-            paths.entry(path.clone()).or_default();
+            paths.entry(path.to_path_buf()).or_default();
         }
 
         let checks_mode = repo.config_snapshot().boolean("core.fileMode") != Some(false);
@@ -706,17 +564,17 @@ impl Comparer {
             let made_path = moved.get(&path).unwrap_or(&path);
             let entry = old.lookup_entry_by_path(old_path.as_ref().unwrap_or(made_path))?;
             let index = worktree.entry(&path);
-            let file = worktree.status.files.get(&path);
+            let file = worktree.status.files.get(path.as_path());
             let alone = match alone {
                 Some([made, last]) => {
-                    let last_path = file.and_then(|file| file.renamed_from.as_ref());
+                    let last_path = file.and_then(|file| file.renamed_from.as_deref());
                     let last = id_at(last, last_path.unwrap_or(&path))?;
                     Some([id_at(made, made_path)?, last])
                 }
                 None => None,
             };
             let clean = file.is_none_or(|file| file.unstaged.is_none());
-            let working = Stamp::of(&root.join(&path));
+            let working = worktree.files.symlink_metadata(&root.join(&path)).ok();
             let source = Source {
                 whitespace: worktree.whitespace,
                 old_path: old_path.filter(|_| entry.is_some()),
@@ -739,32 +597,26 @@ impl Comparer {
             if has_gone || went_later {
                 continue;
             }
-            let mut compared = match self.known.remove(&path) {
-                Some((read, compared)) if read == source => compared,
+            let differing = match self.known.remove(&path) {
+                Some((read, differing)) if read == source => differing,
                 _ => {
                     let read = match budget.check() {
                         Ok(()) => source.read(root, &path, texts.get()?),
                         Err(problem) => Err(problem),
                     };
-                    source.describe(root, &path, read, checks_mode)
+                    Arc::new(source.describe(root, &path, read, checks_mode))
                 }
             };
-            let marked = marks_in(marks, &branch, &compared.file);
-            if marked != compared.marked {
-                compared = compared.with(marked);
+            budget.spend(&[&differing.base, &differing.working]);
+            let changed = differing.file.change != FileChange::Unchanged;
+            if changed || worktree.keep.contains(path.as_path()) {
+                files.push(Arc::clone(&differing));
             }
-            let kept = &compared.file.checked;
-            budget.spend(&[&compared.base, &compared.working, kept]);
-            let changed = compared.file.change != FileChange::Unchanged;
-            if changed || worktree.keep.contains(&path) {
-                files.push(compared.clone());
-            }
-            known.insert(path, (source, compared));
+            known.insert(path, (source, differing));
         }
         self.known = known;
-        Ok(Comparison {
-            note: worktree.note(count, files.iter().map(|compared| &compared.file)),
-            branch,
+        Ok(Difference {
+            note: worktree.note(count, files.iter().map(|differing| &differing.file)),
             files,
         })
     }
@@ -781,9 +633,9 @@ impl Comparer {
         let head = repo.find_tree(repo.head_tree_id_or_empty()?.detach())?;
         let mut paths = self.paths_between(repo, old, &head)?;
         for (path, file) in worktree.changed_files() {
-            let from = file.renamed_from.as_ref();
-            let older = paths.get(from.map_or(path, PathBuf::as_path)).cloned();
-            let older = older.flatten().or_else(|| from.cloned());
+            let from = file.renamed_from.as_deref();
+            let older = paths.get(from.unwrap_or(path)).cloned();
+            let older = older.flatten().or_else(|| from.map(Path::to_owned));
             if let Some(from) = from
                 && !worktree.status.files.contains_key(from)
             {
@@ -855,12 +707,14 @@ impl Comparer {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use std::{fs, ops::Range};
 
     use super::*;
     use crate::git::{
-        repository::tests::{git, init, snapshot},
+        marks::Marks,
+        repository::tests::{carry_out, disk, git, init, snapshot},
         review::{Reader, Snapshot, Wanted},
+        reviewed::{Compared, Comparison},
     };
 
     /// A repository on a branch, and what a review reads of it.
@@ -908,12 +762,19 @@ mod tests {
         fn read(&mut self) -> Snapshot {
             let status = snapshot(&self.root);
             (self.reader)
-                .read(&self.root, &status, None, &self.wanted, &self.marks)
+                .read(&disk(), &self.root, &status, None, &self.wanted)
                 .unwrap()
         }
 
         fn compare(&mut self) -> Comparison {
-            self.read().since.unwrap().1.unwrap()
+            let read = self.read();
+            let difference = read.since.unwrap().1.unwrap();
+            let compare = |known: &BTreeMap<String, Compared>| {
+                Comparison::new(&difference, &read.branch, &self.marks, |id| known.get(id))
+            };
+            compare(&BTreeMap::new())
+                .or_else(|question| compare(&carry_out(question).unwrap().0))
+                .unwrap()
         }
 
         /// Each file with what happened to it and how much of it is reviewed.
@@ -927,7 +788,7 @@ mod tests {
 
         /// Marks the changes that touch `lines` of a file, or all of them.
         fn mark(&mut self, path: &str, lines: Option<Range<usize>>) {
-            let mut comparison = self.compare();
+            let comparison = self.compare();
             let id = navigation::file_id(Path::new(path));
             let lines = lines.as_ref().map(std::slice::from_ref);
             let mark = comparison.file(&id).unwrap().check(lines);
@@ -937,7 +798,7 @@ mod tests {
 
         /// Takes all marks that the comparison shows in a file.
         fn unmark(&mut self, path: &str) {
-            let mut comparison = self.compare();
+            let comparison = self.compare();
             let id = navigation::file_id(Path::new(path));
             let mark = comparison.file(&id).unwrap().uncheck(None);
             self.marks.set(&comparison.branch, &id, mark);
@@ -946,7 +807,7 @@ mod tests {
         /// The base and the text of what is left to review in a file.
         fn left(&mut self, path: &str) -> Option<(String, String)> {
             let id = navigation::file_id(Path::new(path));
-            let mut comparison = self.compare();
+            let comparison = self.compare();
             let compared = comparison.file(&id).unwrap();
             let open = (compared.file.state != Staged::Yes).then_some(&compared.open)?;
             let text = |text: &Text| text.as_deref().unwrap_or("-").to_owned();
@@ -993,8 +854,8 @@ mod tests {
                 row("staged.txt", FileChange::Modified),
             ]
         );
-        let mut comparison = fixture.compare();
-        let mut file = |path: &str| {
+        let comparison = fixture.compare();
+        let file = |path: &str| {
             let id = navigation::file_id(Path::new(path));
             Arc::clone(&comparison.file(&id).unwrap().file)
         };
@@ -1010,7 +871,7 @@ mod tests {
         fixture.write(".git/info/exclude", "ignored.txt\n");
         fixture.write("ignored.txt", "new\n");
         let kept = ["back.txt", "ignored.txt", "same.txt", "saved.txt"];
-        fixture.wanted.keep = kept.map(PathBuf::from).into();
+        fixture.wanted.keep = kept.map(|path| Path::new(path).into()).into();
         let listed = fixture.listed().into_iter();
         let kept: Vec<_> = (listed.map(|(path, change, _)| (path, change)))
             .filter(|(path, _)| kept.contains(&path.as_str()))
@@ -1058,7 +919,7 @@ mod tests {
             fixture.left("list.txt"),
             Some((format!("0\n{both}"), now.clone()))
         );
-        let mut comparison = fixture.compare();
+        let comparison = fixture.compare();
         let id = navigation::file_id(Path::new("list.txt"));
         let compared = comparison.file(&id).unwrap();
         let third = 3..4;

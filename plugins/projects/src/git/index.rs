@@ -1,12 +1,13 @@
 //! Bounded snapshots of the Git index.
 
 use std::{
-    fs::File,
     io::{self, Read},
     sync::atomic::{AtomicBool, Ordering},
+    time::SystemTime,
 };
 
 use gix::index::State;
+use retrowork_host::files::Files;
 
 pub(super) const MAX_INDEX_BYTES: u64 = 32 * 1024 * 1024;
 
@@ -28,15 +29,15 @@ pub(super) fn native_path(repo: &gix::Repository) -> std::path::PathBuf {
 
 /// Reads one bounded snapshot from a single descriptor. The bytes inspected
 /// here are the same ones gix decodes, even if Git replaces the index meanwhile.
-pub(super) fn read(repo: &gix::Repository, stop: &AtomicBool) -> gix::Result<State> {
+pub(super) fn read(files: &Files, repo: &gix::Repository, stop: &AtomicBool) -> gix::Result<State> {
     let kind = repo.object_hash();
-    let file = match File::open(native_path(repo)) {
+    let file = match files.open(&native_path(repo)) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(State::new(kind)),
         Err(error) => return Err(gix::Error::from_error(error)),
     };
     let metadata = file.metadata().map_err(gix::Error::from_error)?;
-    if metadata.len() > MAX_INDEX_BYTES {
+    if metadata.size > MAX_INDEX_BYTES {
         return Err(index_limit("Git index exceeds the 32 MiB limit"));
     }
     let mut bytes = Vec::new();
@@ -76,7 +77,7 @@ pub(super) fn read(repo: &gix::Repository, stop: &AtomicBool) -> gix::Result<Sta
     }
     let (index, _) = State::from_bytes(
         &bytes,
-        metadata.modified().map_err(gix::Error::from_error)?.into(),
+        SystemTime::from(metadata.modified).into(),
         kind,
         gix::index::decode::Options {
             thread_limit: Some(1),

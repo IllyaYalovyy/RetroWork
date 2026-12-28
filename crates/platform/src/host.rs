@@ -16,8 +16,10 @@ use std::{
 use crossbeam_channel::{Receiver, bounded};
 use retrowork_host::{
     Route,
-    work::{Handle, Lost, Message, Never, Sink, Told, Work},
+    place::Place,
+    work::{Handle, Link, Lost, Message, Never, Sink, Told, Work},
 };
+use serde::{Deserialize, Serialize};
 
 use crate::{CommandContext, services::Inbox};
 
@@ -65,8 +67,19 @@ impl Host {
         question: W,
         then: impl FnOnce(W::Answer, &mut CommandContext<'_>) + 'static,
     ) -> Running<W::Request> {
+        self.ask_after(Duration::ZERO, question, then)
+    }
+
+    /// Asks something once the user has rested for so long. See
+    /// [`start_after`](Self::start_after).
+    pub fn ask_after<W: Work<Event = Never>>(
+        &self,
+        rest: Duration,
+        question: W,
+        then: impl FnOnce(W::Answer, &mut CommandContext<'_>) + 'static,
+    ) -> Running<W::Request> {
         let mut then = Some(then);
-        self.start(question, move |told, cx| match told {
+        self.start_after(rest, question, move |told, cx| match told {
             Told::Ended(answer) => {
                 if let Some(then) = then.take() {
                     then(answer, cx);
@@ -83,38 +96,89 @@ impl Host {
         work: W,
         told: impl FnMut(Told<W::Event, W::Answer>, &mut CommandContext<'_>) + 'static,
     ) -> Running<W::Request> {
+        self.start_after(Duration::ZERO, work, told)
+    }
+
+    /// Starts a work after a `rest`. This is for work that follows the user, who types on
+    /// or goes elsewhere: dropped before the end of the rest, it never begins and nothing
+    /// of it travels. It takes no requests before.
+    pub fn start_after<W: Work>(
+        &self,
+        rest: Duration,
+        work: W,
+        told: impl FnMut(Told<W::Event, W::Answer>, &mut CommandContext<'_>) + 'static,
+    ) -> Running<W::Request> {
+        let running = self.enter::<W>(Box::new(told));
+        let id = running.id;
+        if rest.is_zero() {
+            self.begin(id, work);
+        } else {
+            let host = self.clone();
+            let resting = self.rest(rest, Box::new(move || host.begin(id, work)));
+            self.hold(id, resting);
+        }
+        running
+    }
+
+    /// Calls `then` once so much time has passed, unless the result is dropped before.
+    fn rest(&self, rest: Duration, then: Box<dyn FnOnce()>) -> Running {
+        let own = Self::new(&self.started, self.inbox.clone(), true);
+        let mut then = Some(then);
+        let resting = own.enter::<Rest>(Box::new(move |told, _| match told {
+            Told::Ended(()) => {
+                if let Some(then) = then.take() {
+                    then();
+                }
+            }
+            Told::Event(never) => match never {},
+        }));
+        own.begin(resting.id, Rest(rest));
+        resting
+    }
+
+    /// Makes room for a work that tells `callback` something.
+    fn enter<W: Work>(&self, callback: Callback<W>) -> Running<W::Request> {
         let id = self.started.next.get();
         self.started.next.set(id + 1);
-        let running = Running {
-            id,
-            started: Rc::downgrade(&self.started),
-            requests: PhantomData,
-        };
-        let Some(route) = self.started.route(self.is_own) else {
-            return running;
-        };
-        let callback: Callback<W> = Box::new(told);
-        self.started.works.borrow_mut().insert(
-            id,
-            StartedWork {
+        if self.started.route(self.is_own).is_some() {
+            let work = StartedWork {
                 handle: None,
                 told: Some(Box::new(callback)),
                 #[cfg(feature = "test-support")]
                 question: (std::any::TypeId::of::<W::Event>() == std::any::TypeId::of::<Never>())
                     .then_some(W::NAME),
-            },
-        );
+            };
+            self.started.works.borrow_mut().insert(id, work);
+        }
+        Running {
+            id,
+            started: Rc::downgrade(&self.started),
+            requests: PhantomData,
+        }
+    }
+
+    /// Starts the work with this id, unless nobody holds it any more.
+    fn begin<W: Work>(&self, id: u64, work: W) {
+        let Some(route) = self.started.route(self.is_own) else {
+            return;
+        };
         match route.start(work, self.sink::<W>(id)) {
-            Ok(handle) => {
-                if let Some(work) = self.started.works.borrow_mut().get_mut(&id) {
-                    work.handle = Some(Box::new(handle));
-                }
-            }
+            Ok(handle) => self.hold(id, handle),
             Err(lost) => (self.inbox).post_from_window(Box::new(move |cx| {
                 deliver::<W>(id, Told::Ended(W::lost(lost)), cx);
             })),
         }
-        running
+    }
+
+    /// Keeps `handle` in place of the one before for as long as the work with this id is
+    /// held.
+    fn hold(&self, id: u64, handle: impl Any) {
+        let mut other: Option<Box<dyn Any>> = Some(Box::new(handle));
+        if let Some(work) = self.started.works.borrow_mut().get_mut(&id) {
+            std::mem::swap(&mut work.handle, &mut other);
+        }
+        // Dropped after the table is free, as it can be a hold on another work there.
+        drop(other);
     }
 
     /// Hands what a work tells to the window's thread.
@@ -133,6 +197,24 @@ impl Host {
             posted.is_ok()
         })
     }
+}
+
+/// Lets some time pass on the computer of the user.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct Rest(Duration);
+
+impl Work for Rest {
+    const NAME: &'static str = "rest";
+    type Request = Never;
+    type Event = Never;
+    type Answer = ();
+
+    fn run(self, _: &Place, link: &Link<Never, Never>) {
+        // The channel closes when nobody waits any more.
+        let _ = link.requests().recv_timeout(self.0);
+    }
+
+    fn lost(_: Lost) {}
 }
 
 /// Counts as a message that waits for the window until it is dropped.
@@ -234,7 +316,7 @@ pub(crate) struct Routes {
 }
 
 struct StartedWork {
-    /// Its [`Handle`], which ends the work when it is dropped.
+    /// Its [`Handle`], which ends the work when it is dropped, or what it still waits for.
     handle: Option<Box<dyn Any>>,
     /// Its [`Callback`], except while that runs.
     told: Option<Box<dyn Any>>,

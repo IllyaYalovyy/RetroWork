@@ -2,9 +2,8 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, File},
-    io::Read as _,
-    os::unix::{ffi::OsStrExt as _, fs::MetadataExt as _},
+    io::{ErrorKind, Read as _},
+    os::unix::ffi::OsStrExt as _,
     path::{Path, PathBuf},
     sync::{Arc, atomic::AtomicBool},
 };
@@ -15,15 +14,20 @@ use gix::{
     index::entry::{Flags, Mode, Stage},
     worktree::stack::state::{attributes, ignore},
 };
+use retrowork_host::{
+    RawPath,
+    files::{Files, Metadata},
+};
 use retrowork_platform::{
     changes::{LineChange, Staged, Whitespace},
     review::{FileChange, MergedFile, ReviewFile},
 };
+use serde::{Deserialize, Serialize};
 
 use super::{
-    comparison::{Choice, Comparer, Comparison, Since, Title},
+    comparison::{Choice, Comparer, Difference, Since, Title},
     index::read as read_index,
-    marks::{Branch, Marks},
+    marks::Branch,
     merge::{Merge, Unmerged, Version},
     repository::{
         FileStatus, Kind, MAX_TEXT_BYTES, Status, binary_attribute, external_clean_drivers,
@@ -39,12 +43,14 @@ pub(super) const MAX_FILES: usize = 500;
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 /// Why a file has no text once a review holds that much.
 const TOO_LARGE: &str = "The review is too large";
+/// Why a file has no text that has more bytes than one may have.
+const TOO_LONG: &str = "The file is larger than 1 MiB";
 
 /// What an open review shows of a worktree.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Wanted {
     /// The files that stay listed although Git may call them unchanged.
-    pub(super) keep: BTreeSet<PathBuf>,
+    pub(super) keep: BTreeSet<RawPath>,
     /// An older commit to offer beside the usual ones.
     pub(super) chosen: Option<Since>,
     /// The older commit that the files are compared with, if they are.
@@ -54,7 +60,7 @@ pub(super) struct Wanted {
 }
 
 /// The changed files of a worktree at one moment, compared with each base.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Snapshot {
     /// The branch that the worktree is on.
     pub(super) branch: Branch,
@@ -67,24 +73,17 @@ pub(super) struct Snapshot {
     /// Which files are missing from the lists.
     pub(super) note: Option<String>,
     /// The files that were to stay listed.
-    pub(super) kept: BTreeSet<PathBuf>,
+    pub(super) kept: BTreeSet<RawPath>,
     /// Which commit is the last one, unless there is none yet.
     pub(super) head: Option<String>,
     /// The older commits that the files can be compared with.
     pub(super) choices: Vec<Choice>,
     /// The commits that only the present branch has, the first one first.
     pub(super) commits: Vec<ObjectId>,
-    /// The comparison with the older commit that was asked for.
-    pub(super) since: Option<(Since, Result<Comparison, String>)>,
+    /// What changed since the older commit that was asked for.
+    pub(super) since: Option<(Since, Result<Difference, String>)>,
     /// What Git left to the user there.
     pub(super) merge: Option<Arc<Merge>>,
-}
-
-impl Snapshot {
-    /// Whether it tells what changed since the commit `since`.
-    pub(super) fn has_read(&self, since: &Since) -> bool {
-        self.since.as_ref().is_some_and(|(read, _)| read == since)
-    }
 }
 
 /// What a file's texts are read from, and how they are compared. Files from equal
@@ -94,53 +93,31 @@ struct Source {
     whitespace: Whitespace,
     staged: Option<Kind>,
     unstaged: Option<Kind>,
-    renamed_from: Option<PathBuf>,
+    renamed_from: Option<RawPath>,
     commit: Option<(ObjectId, bool)>,
     /// The entry, whether it is a regular file, and whether it has a text.
     index: Option<(ObjectId, bool, bool)>,
-    working: Option<Stamp>,
+    /// Tells one state of the file on disk from another.
+    working: Option<Metadata>,
     /// What Git could not merge of the file.
     unmerged: Option<Unmerged>,
 }
 
-/// Tells one state of a file on disk from another.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Stamp {
-    modified: (i64, i64),
-    changed: (i64, i64),
-    inode: u64,
-    size: u64,
-    mode: u32,
-}
-
-impl Stamp {
-    pub(super) fn of(path: &Path) -> Option<Self> {
-        let metadata = path.symlink_metadata().ok()?;
-        Some(Self {
-            modified: (metadata.mtime(), metadata.mtime_nsec()),
-            changed: (metadata.ctime(), metadata.ctime_nsec()),
-            inode: metadata.ino(),
-            size: metadata.len(),
-            mode: metadata.mode(),
-        })
-    }
-
-    /// Whether the user may execute the file.
-    pub(super) fn is_executable(&self) -> bool {
-        self.mode & 0o100 != 0
-    }
+/// Whether the user may execute the file.
+pub(super) fn is_executable(file: &Metadata) -> bool {
+    file.mode & 0o100 != 0
 }
 
 /// A worktree at one moment.
 pub(super) struct Worktree<'a> {
+    pub(super) files: &'a Files,
     pub(super) root: &'a Path,
-    pub(super) branch: &'a Branch,
     pub(super) repo: &'a gix::Repository,
     pub(super) index: &'a gix::index::State,
     pub(super) status: &'a Status,
     pub(super) merge: Option<&'a Arc<Merge>>,
     /// The files that stay listed although Git may call them unchanged.
-    pub(super) keep: &'a BTreeSet<PathBuf>,
+    pub(super) keep: &'a BTreeSet<RawPath>,
     /// Which changes count.
     pub(super) whitespace: Whitespace,
 }
@@ -151,7 +128,7 @@ impl Worktree<'_> {
     pub(super) fn changed_files(&self) -> impl Iterator<Item = (&Path, &FileStatus)> {
         (self.status.files.iter())
             .filter(|(_, file)| file.staged.is_some() || file.change().is_some())
-            .map(|(path, file)| (path.as_path(), file))
+            .map(|(path, file)| (&**path, file))
             .take(MAX_FILES + 1)
     }
 
@@ -224,25 +201,22 @@ pub(super) struct Reader {
 impl Reader {
     /// Reads the files that `status` lists, those that Git could not `merge`, and
     /// those to keep that it tracks. A file whose text cannot be shown says why.
-    /// Performs repository I/O and belongs on the Git worker.
     pub(super) fn read(
         &mut self,
+        files: &Files,
         root: &Path,
         status: &Status,
         merge: Option<&Arc<Merge>>,
         wanted: &Wanted,
-        marks: &Marks,
     ) -> Result<Snapshot, String> {
         let mut read = || -> gix::Result<Snapshot> {
             let repo = gix::open(root)?;
-            let index = read_index(&repo, &AtomicBool::new(false))?;
-            let branch = Branch::of(&repo)?;
-            marks.load(&repo, &branch);
+            let index = read_index(files, &repo, &AtomicBool::new(false))?;
             let mut plain = repo.clone();
             remove_drivers(&mut plain, "filter")?;
             let worktree = Worktree {
+                files,
                 root,
-                branch: &branch,
                 repo: &repo,
                 index: &index,
                 status,
@@ -251,6 +225,7 @@ impl Reader {
                 whitespace: wanted.whitespace,
             };
             let mut texts = LazyTexts {
+                files,
                 repo: &repo,
                 plain: &plain,
                 index: &index,
@@ -259,15 +234,15 @@ impl Reader {
             let mut snapshot = self.read_uncommitted(&worktree, &mut texts)?;
             snapshot.kept.clone_from(&wanted.keep);
             snapshot.merge = merge.cloned();
-            snapshot.branch.clone_from(&branch);
+            snapshot.branch = Branch::of(files, &repo)?;
             snapshot.head = (repo.head_commit().and_then(|head| Title::of(&head)).ok())
                 .map(|title| title.since());
             (snapshot.choices, snapshot.commits) =
                 self.comparer.choices(&repo, wanted.chosen.as_ref());
             let since = wanted.since.clone();
             snapshot.since = since.map(|since| {
-                let files = self.comparer.read(&worktree, &mut texts, &since, marks);
-                (since, files)
+                let difference = self.comparer.read(&worktree, &mut texts, &since);
+                (since, difference)
             });
             Ok(snapshot)
         };
@@ -290,6 +265,7 @@ impl Reader {
             .map(|(path, file)| (key(path), file))
             .collect();
         for path in worktree.merge.iter().flat_map(|merge| merge.files.keys()) {
+            let path: &Path = path;
             let file = worktree.status.files.get(path).unwrap_or(&clean);
             files.insert(key(path), file);
         }
@@ -298,7 +274,7 @@ impl Reader {
             files.pop_last();
         }
         for path in worktree.keep {
-            files.entry(key(path)).or_insert(&clean);
+            files.entry(key(&**path)).or_insert(&clean);
         }
 
         let mut known = BTreeMap::new();
@@ -320,7 +296,7 @@ impl Reader {
                         !entry.flags.contains(Flags::INTENT_TO_ADD),
                     )
                 }),
-                working: Stamp::of(&root.join(path)),
+                working: worktree.files.symlink_metadata(&root.join(path)).ok(),
                 unmerged: unmerged(path).cloned(),
             };
             // An ignored file or one that was never saved is not a change.
@@ -494,6 +470,7 @@ fn merged_file(
 
 /// The reader of texts, which is made once there is something to read.
 pub(super) struct LazyTexts<'a> {
+    files: &'a Files,
     repo: &'a gix::Repository,
     plain: &'a gix::Repository,
     index: &'a gix::index::State,
@@ -505,7 +482,7 @@ impl<'a> LazyTexts<'a> {
         match self.texts {
             Some(ref mut texts) => Ok(texts),
             None => {
-                let texts = Texts::new(self.repo, self.plain, self.index)?;
+                let texts = Texts::new(self.files, self.repo, self.plain, self.index)?;
                 Ok(self.texts.insert(texts))
             }
         }
@@ -515,6 +492,7 @@ impl<'a> LazyTexts<'a> {
 /// Reads texts as Git would check them out, so that they compare with files
 /// on disk. No external filter runs.
 pub(super) struct Texts<'a> {
+    files: &'a Files,
     repo: &'a gix::Repository,
     attributes: gix::AttributeStack<'a>,
     matches: gix::attrs::search::Outcome,
@@ -525,6 +503,7 @@ pub(super) struct Texts<'a> {
 impl<'a> Texts<'a> {
     /// `plain` is `repo` without its external filters.
     fn new(
+        files: &'a Files,
         repo: &'a gix::Repository,
         plain: &'a gix::Repository,
         index: &gix::index::State,
@@ -543,6 +522,7 @@ impl<'a> Texts<'a> {
             drivers: external_clean_drivers(repo)?,
             pipeline: gix::filter::Pipeline::new(plain, stack(plain)?.detach())?,
             attributes,
+            files,
             repo,
         })
     }
@@ -564,7 +544,7 @@ impl<'a> Texts<'a> {
         Ok(FileTexts {
             commit: commit.transpose()?,
             index: index.transpose()?,
-            working: working_text(&root.join(path))?,
+            working: self.working(root, path)?,
             before: None,
         })
     }
@@ -600,16 +580,21 @@ impl<'a> Texts<'a> {
         Ok(FileTexts {
             commit: base.or_else(|| before.clone()),
             index: None,
-            working: working_text(&root.join(path))?,
+            working: self.working(root, path)?,
             before,
         })
+    }
+
+    /// The text that the file at `path` has on disk.
+    pub(super) fn working(&self, root: &Path, path: &Path) -> Result<Text, String> {
+        working_text(self.files, &root.join(path))
     }
 
     /// Checks that the file at `path` can be shown as text. `regular` tells
     /// whether Git stores it as a regular file.
     pub(super) fn check(&mut self, root: &Path, path: &Path, regular: bool) -> Result<(), String> {
-        let on_disk = root.join(path).symlink_metadata().ok();
-        if !regular || on_disk.is_some_and(|metadata| !metadata.is_file()) {
+        let on_disk = self.files.symlink_metadata(&root.join(path)).ok();
+        if !regular || on_disk.is_some_and(|found| !found.is_file()) {
             return Err("Not a regular file, such as a link or a submodule".into());
         }
         self.attributes
@@ -651,23 +636,21 @@ impl<'a> Texts<'a> {
 }
 
 /// The text of the file at `path`, or `None` when it is gone.
-pub(super) fn working_text(path: &Path) -> Result<Text, String> {
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(format!("The file cannot be read: {error}")),
-    };
-    let mut bytes = Vec::new();
-    file.take(MAX_TEXT_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("The file cannot be read: {error}"))?;
-    text(bytes).map(Some)
+pub(super) fn working_text(files: &Files, path: &Path) -> Result<Text, String> {
+    match files.read_up_to(path, MAX_TEXT_BYTES as u64) {
+        Ok(bytes) => text(bytes).map(Some),
+        Err(error) => match error.kind() {
+            ErrorKind::NotFound => Ok(None),
+            ErrorKind::FileTooLarge => Err(TOO_LONG.into()),
+            _ => Err(format!("The file cannot be read: {error}")),
+        },
+    }
 }
 
 /// Checks that `bytes` are a text within the limits of a review.
 fn text(bytes: Vec<u8>) -> Result<Arc<str>, String> {
     if bytes.len() > MAX_TEXT_BYTES {
-        return Err("The file is larger than 1 MiB".into());
+        return Err(TOO_LONG.into());
     }
     if bytes.contains(&0) {
         return Err("Binary file".into());
@@ -679,15 +662,12 @@ fn text(bytes: Vec<u8>) -> Result<Arc<str>, String> {
     Ok(text.into())
 }
 
-/// Whether a review of `root` can be opened, which must be a worktree.
-pub(super) fn is_worktree(root: &Path) -> bool {
-    root.is_absolute() && fs::exists(root.join(".git")).unwrap_or(false)
-}
-
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
-    use crate::git::repository::tests::{git, init, snapshot};
+    use crate::git::repository::tests::{disk, git, init, snapshot};
 
     #[test]
     fn texts_are_read_as_git_checks_them_out_and_only_when_they_changed() {
@@ -717,12 +697,14 @@ mod tests {
 
         let mut reader = Reader::default();
         let wanted = Wanted {
-            keep: BTreeSet::from([PathBuf::from("same.txt"), PathBuf::from("gone.txt")]),
+            keep: ["same.txt", "gone.txt"]
+                .map(|path| Path::new(path).into())
+                .into(),
             ..Wanted::default()
         };
         let mut read = || {
             let status = snapshot(&root);
-            (reader.read(&root, &status, None, &wanted, &Marks::default())).unwrap()
+            (reader.read(&disk(), &root, &status, None, &wanted)).unwrap()
         };
         let first = read();
         let file = |snapshot: &Snapshot, path: &str| {

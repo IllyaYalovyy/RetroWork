@@ -2192,6 +2192,43 @@ fn a_restored_source_that_fails_to_load_is_closed_and_named() {
         source_model(p, id).editing.is_some()
     });
     assert!(source_model(&platform, id).actions.is_empty());
+
+    // Whoever opens such a file once more means what is there now.
+    let id = open_source(&mut platform, &large);
+    let refusal = source_model(&platform, id).message;
+    assert!(refusal.contains("larger than 64 MiB"), "{refusal}");
+    fs::write(&large, "less").unwrap();
+    assert_eq!(open_source(&mut platform, &large), id);
+    assert_eq!(session_of(&platform, id).text(), "less");
+}
+
+#[test]
+fn a_missing_file_is_shown_as_soon_as_it_is_there() {
+    let directory = sources();
+    let root = directory.path().canonicalize().unwrap();
+    let file = root.join("later/new.src");
+    let mut platform = platform();
+    let id = open_source(&mut platform, &file);
+    let refusal = source_model(&platform, id).message;
+    assert!(refusal.contains("No such file"), "{refusal}");
+    let place = TextPoint::new(2, 1);
+    (platform.view_event(&ViewTarget::Document(id), ViewEvent::Reveal(place))).unwrap();
+
+    fs::create_dir(root.join("later")).unwrap();
+    fs::write(&file, "one\ntwo\n").unwrap();
+    settle(&mut platform, "the file is shown", |p| {
+        source_model(p, id).editing.is_some()
+    });
+    let session = session_of(&platform, id);
+    assert_eq!(session.text(), "one\ntwo\n");
+    assert_eq!(session.cursor(), place);
+    assert!(!output_mentions(&platform, "Cannot watch"));
+
+    // From now on it is followed as any other.
+    fs::write(&file, "three\n").unwrap();
+    settle(&mut platform, "the new text is shown", |_| {
+        session.text() == "three\n"
+    });
 }
 
 /// A file that is not UTF-8 or too large to edit is shown, and read again only when

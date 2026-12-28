@@ -886,9 +886,9 @@ impl Platform {
         Ok(index)
     }
 
-    /// Finds the open document for `resource`, or opens it without showing it. With
-    /// `as_left` it is as it was when the user closed it. See
-    /// [`OpenRequest::is_exact`] for the last one.
+    /// Finds the open document for `resource`, or opens it without showing it. One that
+    /// could not be loaded is opened again in its place. With `as_left` it is as it was
+    /// when the user closed it. See [`OpenRequest::is_exact`] for the last one.
     fn load_document(
         &mut self,
         kind: &DocumentKind,
@@ -905,7 +905,13 @@ impl Platform {
                 CommandError::Failed(format!("no module can open documents of kind `{kind}`"))
             })?;
         let resource = factory.identify(resource)?;
-        if let Some(index) = self.shell.find_document(kind, &resource) {
+        let known = self.shell.find_document(kind, &resource);
+        if let Some(index) = known
+            && !matches!(
+                self.shell.documents()[index].provider.loaded(),
+                Some(Err(_))
+            )
+        {
             return Ok(index);
         }
         let backing_file = factory.backing_file(&resource);
@@ -917,7 +923,10 @@ impl Platform {
                 path.display()
             )));
         }
-        let id = self.shell.new_document_id();
+        let id = match known {
+            Some(index) => self.shell.documents()[index].id,
+            None => self.shell.new_document_id(),
+        };
         let request = OpenRequest {
             document: id,
             resource: &resource,
@@ -932,6 +941,10 @@ impl Platform {
         let state = as_left.then(|| self.shell.closed.state(kind, &resource));
         if let Some(state) = state.flatten() {
             opened.provider.restore_state(state);
+        }
+        if let Some(index) = known {
+            self.shell.replace_provider(index, opened.provider);
+            return Ok(index);
         }
         Ok(self.shell.push_document(Document {
             id,
