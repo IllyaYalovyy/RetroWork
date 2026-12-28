@@ -594,7 +594,8 @@ impl Git {
                     ..State::default()
                 };
             }
-            is_there.then(|| state.names.clone())
+            // What the user asked for is still to be listed while it is read.
+            (is_there && state.reading.is_none()).then(|| state.names.clone())
         };
         if let Err(error) = self.read_history(known, Duration::ZERO) {
             cx.shell.report_failure(error.to_string());
@@ -1127,6 +1128,20 @@ mod tests {
             fixture.choose_branch("early");
             fixture.await_commits(&all[1..], "early");
         }
+    }
+
+    #[test]
+    fn a_chosen_branch_is_listed_when_git_has_news_at_the_same_moment() {
+        let mut fixture = Fixture::new();
+        git(&fixture.root, &["branch", "early", "HEAD~2"]);
+        let all = ["Correct the list", "Add a note", "Add the list"];
+        fixture.run(SHOW);
+        fixture.await_commits(&all, "");
+        let service = fixture.platform.services().get::<Git>().unwrap();
+        let news = Repositories::read(std::slice::from_ref(&fixture.root));
+        *service.repositories.borrow_mut() = Arc::new(news);
+        fixture.choose_branch("early");
+        fixture.await_commits(&all[2..], "early");
     }
 
     #[test]
