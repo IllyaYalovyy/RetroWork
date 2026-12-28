@@ -89,6 +89,8 @@ pub(super) struct SourceEditor {
     language: Option<&'static str>,
     match_brackets: bool,
     reveal: Option<Reveal>,
+    /// The last place in the text that gave this editor the keyboard.
+    entered_at: Option<Reveal>,
     /// The indentation the editor was last given.
     indentation: Option<Indentation>,
     /// The look that the editor was last given.
@@ -271,6 +273,7 @@ impl Workbench {
             language: None,
             match_brackets: false,
             reveal: None,
+            entered_at: None,
             indentation: None,
             look: None,
             replacements: 0,
@@ -549,12 +552,15 @@ impl Workbench {
             editor.reveal = model.reveal;
         }
         if editor.reveal != model.reveal {
-            if let Some(Reveal { point, .. }) = model.reveal {
+            if let Some(reveal) = model.reveal {
+                // The text can arrive long after the user went to a place in it. By then
+                // something else may have the keyboard, and keeps it.
+                let enters = focused && editor.entered_at.replace(reveal) != Some(reveal);
                 editor.input.update(cx, |input, cx| {
-                    let position = editor_position(point);
+                    let position = editor_position(reveal.point);
                     // The caret cannot go to a line that is folded away.
                     input.unfold_at(position, cx);
-                    place_caret(input, position, focused, window, cx)
+                    place_caret(input, position, enters, window, cx)
                 });
                 // A review scrolls the editors that it shows.
                 if place.review.is_none() && !editor.shows_caret(cx) {
@@ -1306,16 +1312,18 @@ mod tests {
         DocumentKind, Module, ModuleManifest, OpenRequest, OpenedDocument, Shell, SourceLanguage,
         ViewProvider,
     };
+    use std::cell::RefCell;
 
-    /// A read-only Rust document whose text keeps its identity between frames.
+    /// A read-only Rust document that the user opens at a place. The text keeps its
+    /// identity between frames, and a test can deliver it later.
     #[derive(Clone)]
-    struct RustSource(Arc<str>);
+    struct RustSource(Rc<RefCell<Arc<str>>>, Option<Reveal>);
     impl ViewProvider for RustSource {
         fn content(&self, _: &Shell) -> ViewContent {
             ViewContent::Source(SourceModel {
-                text: self.0.clone(),
+                text: self.0.borrow().clone(),
                 editing: None,
-                reveal: None,
+                reveal: self.1,
                 message: String::new(),
                 actions: Vec::new(),
                 language: Some("rust"),
@@ -2299,9 +2307,55 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_text_that_arrives_late_leaves_the_keyboard_in_place(cx: &mut TestAppContext) {
+        let text: Rc<RefCell<Arc<str>>> = Rc::default();
+        let place = Reveal {
+            point: TextPoint::new(2, 4),
+            serial: 1,
+        };
+        let platform = Platform::builder()
+            .module(RustSource(text.clone(), Some(place)))
+            .build();
+        let (window, workbench) = open_test_workbench(platform, cx);
+        let caret = |cx: &mut TestAppContext| {
+            draw(cx, window);
+            cx.update_window(window, |_, window, cx| {
+                let editor = (workbench.read(cx).source_editors.values().next().unwrap())
+                    .input
+                    .read(cx);
+                let has_keyboard = editor.focus_handle(cx).is_focused(window);
+                (editor.cursor_position(), has_keyboard)
+            })
+            .unwrap()
+        };
+        let change = |cx: &mut TestAppContext,
+                      change: &dyn Fn(&mut Workbench, &mut Window, &mut App)| {
+            cx.update_window(window, |_, window, cx| {
+                workbench.update(cx, |workbench, cx| {
+                    change(workbench, window, cx);
+                    workbench.after_change(window, cx);
+                })
+            })
+            .unwrap();
+        };
+        change(cx, &|workbench, _, _| {
+            (workbench.platform.shell_mut())
+                .open_document(DocumentKind::literal("test.rust"), "main.rs");
+            workbench.platform.flush_requests().unwrap();
+        });
+        assert_eq!(caret(cx), (Position::new(0, 0), true));
+
+        change(cx, &|workbench, window, cx| {
+            workbench.focus.focus(window, cx);
+        });
+        *text.borrow_mut() = "mod a;\nmod b;\n".into();
+        assert_eq!(caret(cx), (Position::new(1, 3), false));
+    }
+
+    #[gpui::test]
     fn closing_a_document_releases_its_editor_and_pending_parse(cx: &mut TestAppContext) {
         let platform = Platform::builder()
-            .module(RustSource(large_source()))
+            .module(RustSource(Rc::new(RefCell::new(large_source())), None))
             .build();
         let (window, workbench) = open_test_workbench(platform, cx);
         let run = |cx: &mut TestAppContext, change: &dyn Fn(&mut Workbench)| {

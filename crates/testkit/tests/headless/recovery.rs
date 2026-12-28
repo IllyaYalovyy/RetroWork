@@ -316,6 +316,8 @@ fn recovered_text_without_its_file_is_saved_to_a_new_one(cx: &mut TestAppContext
     ui.expect_absent(DRAFT).unwrap();
     ui.press("escape").unwrap();
     ui.expect_count("dialog.recovery.", 0).unwrap();
+    ui.expect_text_contains("status.message", "Saved the recovered changes")
+        .unwrap();
     assert_eq!(fs::read_to_string(&copy).unwrap(), "recovered text");
     assert_eq!(fs::read_to_string(&other).unwrap(), "original");
     assert!(interrupted.stored(&driver).is_empty());

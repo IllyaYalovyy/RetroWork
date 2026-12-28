@@ -205,6 +205,7 @@ fn files_are_made_renamed_and_deleted_in_the_tree(cx: &mut TestAppContext) {
         middle(&mut ui, &row("sub")),
     );
     ui.drag(from, to).unwrap();
+    ui.expect_present("dialog.move-file.message").unwrap();
     ui.press("enter").unwrap();
     ui.expect_absent(&row("renamed.txt")).unwrap();
     ui.expect_text("doc.source", "My new text of b.txt")

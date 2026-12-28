@@ -1280,9 +1280,10 @@ A tab whose file cannot be read stays, says why and has the button Try Again. It
 is followed too, so the text appears by itself once the file is there or has changed,
 but not if the path is a link by then. Opening the file once more reads it again in the
 same tab. Requests to open can carry a view event, so navigation from a list of problems
-reaches its document even before that is read. Each open document has a `DocumentId`
-that is never used again. Answers name it, so what was asked for one tab cannot reach
-another one.
+reaches its document even before that is read. The editor takes the keyboard when the tab
+appears, not when the text arrives: what the user went to in the meantime keeps it. Each
+open document has a `DocumentId` that is never used again. Answers name it, so what was
+asked for one tab cannot reach another one.
 
 A document has one thing at a time that must end before the next: a save, a reload, a
 question to the user. It says so when it is asked for more. An answer to a tab that was
