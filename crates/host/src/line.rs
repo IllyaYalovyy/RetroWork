@@ -225,6 +225,12 @@ impl Line {
         (self.0.changed.wait(state)).unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Writes nothing more, which the other end learns after all that was written.
+    pub fn finish(&self) {
+        lock(&self.0.state).is_finished = true;
+        self.0.changed.notify_all();
+    }
+
     /// Ends the stream for good. Those who read and write it learn the reason.
     pub fn break_off(&self, reason: impl Into<String>) {
         let mut state = lock(&self.0.state);
@@ -340,8 +346,7 @@ impl AsyncWrite for Line {
     }
 
     fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-        lock(&self.0.state).is_finished = true;
-        self.0.changed.notify_all();
+        self.finish();
         Poll::Ready(Ok(()))
     }
 }

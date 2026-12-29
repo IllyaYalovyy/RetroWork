@@ -79,6 +79,8 @@ fn printed_lines_are_copied_searched_and_followed_to_their_places(cx: &mut TestA
     ui.click("doc.source").unwrap();
     ui.press(PRINT).unwrap();
     ui.expect_text(&line(60), ERROR).unwrap();
+    // The page is known before the file was looked for.
+    ui.expect_present("view.test.printer.place.60.1").unwrap();
     ui.click("view.test.printer.place.60.0").unwrap();
     ui.type_text("x").unwrap();
     ui.expect_text("doc.source", "two xwords").unwrap();

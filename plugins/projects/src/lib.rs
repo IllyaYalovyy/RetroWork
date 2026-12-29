@@ -1257,7 +1257,8 @@ impl Module for ProjectsModule {
             CommandDefinition::new(open_docs.clone(), title, move |cx| {
                 generated.open_documentation(cx)
             })
-            .available_when(|_, services, _| {
+            .available_when(|shell, services, _| {
+                shell.desktop_has_projects()?;
                 services
                     .get::<ProjectWorkspace>()
                     .ok_or("project service unavailable")?

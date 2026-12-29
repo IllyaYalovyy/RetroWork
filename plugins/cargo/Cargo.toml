@@ -9,7 +9,7 @@ publish.workspace = true
 
 [dependencies]
 retrowork-host = { workspace = true }
-glob = "0.3.4"
+glob = { workspace = true }
 cargo_metadata = "0.23"
 retrowork-platform = { workspace = true }
 retrowork-projects = { workspace = true }

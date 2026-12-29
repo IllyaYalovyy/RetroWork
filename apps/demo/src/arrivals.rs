@@ -9,9 +9,12 @@ use std::{
     collections::VecDeque,
     fs::{self, File, Permissions, TryLockError},
     io::{self, BufRead as _, BufReader, Read as _, Write as _},
-    os::unix::{
-        fs::PermissionsExt as _,
-        net::{UnixListener, UnixStream},
+    os::{
+        fd::AsRawFd as _,
+        unix::{
+            fs::PermissionsExt as _,
+            net::{UnixListener, UnixStream},
+        },
     },
     path::{Path, PathBuf},
     rc::Rc,
@@ -22,7 +25,8 @@ use std::{
 
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, Dependency, DesktopRequest,
-    DocumentObserver, Module, ModuleManifest, Platform, TextPoint, Tone, places::name_and_place,
+    DocumentObserver, Module, ModuleManifest, Platform, Tone, here,
+    places::{FindNamed, Named},
     services::Inbox,
 };
 use retrowork_projects::ProjectWorkspace;
@@ -37,33 +41,29 @@ const PATIENCE: Duration = Duration::from_secs(10);
 /// The most bytes that a start may send.
 const MOST_BYTES: u64 = 1024 * 1024;
 
-/// A folder, or a file and maybe a place in it.
+/// Something that a start of the program wants to be opened.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Place {
-    /// The absolute path of something that exists.
-    pub path: PathBuf,
-    /// Where to go in the file.
-    pub point: Option<TextPoint>,
-    /// Whether it is a folder.
-    pub is_folder: bool,
+pub enum Arrival {
+    /// On this computer, where it was found.
+    Here(Named),
+    /// The readings of a word for the computer that has the projects.
+    There(Vec<String>),
 }
 
-#[expect(clippy::disallowed_methods, reason = "there is no window yet")]
-impl Place {
+impl Arrival {
     /// Reads a word of the command line, such as `src/main.rs:12:5`.
-    pub fn read(word: &str) -> Result<Self, String> {
-        let find = |name: &str| fs::canonicalize(name).ok();
-        // The name of a file can end like a place, too.
-        let found = find(word).map(|path| (path, None)).or_else(|| {
-            let (name, point) = name_and_place(word);
-            Some((find(name).filter(|path| path.is_file())?, point))
-        });
-        let (path, point) = found.ok_or_else(|| format!("there is no file or folder `{word}`"))?;
-        Ok(Self {
-            is_folder: path.is_dir(),
-            path,
-            point,
-        })
+    #[expect(clippy::disallowed_methods, reason = "there is no window yet")]
+    pub fn here(word: &str) -> Result<Self, String> {
+        let folder = std::env::current_dir().map_err(|error| error.to_string())?;
+        Named::find(here().files(), &folder, word).map(Self::Here)
+    }
+
+    /// The shell puts the `home` folder of the user here where they typed `~`, so a path in
+    /// it can also mean the same one in their home folder there.
+    pub fn there(word: String, home: Option<&Path>) -> Self {
+        let below = home.and_then(|home| Path::new(&word).strip_prefix(home).ok());
+        let below = below.map(|below| format!("~/{}", below.display()));
+        Self::There([word].into_iter().chain(below).collect())
     }
 }
 
@@ -81,28 +81,28 @@ pub enum Start {
 pub struct Window(io::Result<(File, UnixListener)>);
 
 /// Makes this process the one that shows the window of the state folder `state`,
-/// or gives `places` to the window that is open. It fails if that one does not
+/// or gives `arrivals` to the window that is open. It fails if that one does not
 /// answer.
 #[expect(
     clippy::disallowed_methods,
     clippy::disallowed_types,
     reason = "there is no window yet"
 )]
-pub fn start(state: &Path, places: &[Place]) -> io::Result<Start> {
-    let socket = state.join(SOCKET);
+pub fn start(state: &Path, arrivals: &[Arrival]) -> io::Result<Start> {
     let deadline = Instant::now() + PATIENCE;
-    let lock = fs::create_dir_all(state).and_then(|()| {
+    let opened = fs::create_dir_all(state).and_then(|()| {
         let mut lock = File::options();
-        lock.create(true)
-            .write(true)
-            .truncate(false)
-            .open(state.join(LOCK))
+        lock.create(true).write(true).truncate(false);
+        Ok((lock.open(state.join(LOCK))?, File::open(state)?))
     });
     let first = |channel| Ok(Start::First(Window(channel)));
-    let lock = match lock {
-        Ok(lock) => lock,
+    let (lock, folder) = match opened {
+        Ok(opened) => opened,
         Err(error) => return first(Err(error)),
     };
+    // The path of a socket has about a hundred bytes at most. That of the folder can have
+    // more, as it names the computer that has the projects.
+    let socket = PathBuf::from(format!("/proc/self/fd/{}/{SOCKET}", folder.as_raw_fd()));
     loop {
         match lock.try_lock() {
             Ok(()) => return first(listen(&socket).map(|listener| (lock, listener))),
@@ -110,7 +110,7 @@ pub fn start(state: &Path, places: &[Place]) -> io::Result<Start> {
             Err(TryLockError::WouldBlock) => {}
         }
         // The other process may be about to show its window or to end.
-        match give(&socket, places, deadline) {
+        match give(&socket, arrivals, deadline) {
             Ok(()) => return Ok(Start::GivenAway),
             Err(error) if Instant::now() >= deadline => return Err(error),
             Err(_) => thread::sleep(Duration::from_millis(50)),
@@ -131,11 +131,11 @@ fn listen(socket: &Path) -> io::Result<UnixListener> {
     Ok(listener)
 }
 
-fn give(socket: &Path, places: &[Place], deadline: Instant) -> io::Result<()> {
+fn give(socket: &Path, arrivals: &[Arrival], deadline: Instant) -> io::Result<()> {
     let mut stream = UnixStream::connect(socket)?;
     let left = deadline.saturating_duration_since(Instant::now());
     stream.set_read_timeout(Some(left.max(Duration::from_millis(1))))?;
-    let mut request = serde_json::to_vec(places)?;
+    let mut request = serde_json::to_vec(arrivals)?;
     request.push(b'\n');
     stream.write_all(&request)?;
     let mut answer = Vec::new();
@@ -180,11 +180,11 @@ fn receive(mut stream: UnixStream, inbox: &Inbox) -> io::Result<()> {
     BufReader::new(&stream)
         .take(MOST_BYTES)
         .read_line(&mut line)?;
-    let places: Vec<Place> = serde_json::from_str(&line)?;
+    let given: Vec<Arrival> = serde_json::from_str(&line)?;
     let (tell, told) = mpsc::channel();
     let open = Box::new(move |cx: &mut CommandContext<'_>| {
         if let Some(arrivals) = cx.services.get::<Arrivals>() {
-            arrivals.open(places, cx);
+            arrivals.open(given, cx);
             cx.shell.ask_desktop(DesktopRequest::Raise);
             let _ = tell.send(());
         }
@@ -196,7 +196,7 @@ fn receive(mut stream: UnixStream, inbox: &Inbox) -> io::Result<()> {
 }
 
 /// Opens files and folders from outside in the window.
-pub(crate) struct ArrivalsModule(pub(crate) Vec<Place>);
+pub(crate) struct ArrivalsModule(pub(crate) Vec<Arrival>);
 
 impl Module for ArrivalsModule {
     fn manifest(&self) -> ModuleManifest {
@@ -214,10 +214,10 @@ impl Module for ArrivalsModule {
         cx.observe_documents(arrivals);
         if !self.0.is_empty() {
             // The documents of the last session open first.
-            let places = self.0.clone();
+            let first = self.0.clone();
             let open = move |cx: &mut CommandContext<'_>| {
                 if let Some(arrivals) = cx.services.get::<Arrivals>() {
-                    arrivals.open(places, cx);
+                    arrivals.open(first, cx);
                 }
             };
             let _ = cx.inbox().try_post(Box::new(open));
@@ -234,18 +234,40 @@ struct Arrivals {
 }
 
 impl Arrivals {
-    fn open(&self, places: Vec<Place>, cx: &mut CommandContext<'_>) {
-        for Place {
+    fn open(&self, arrivals: Vec<Arrival>, cx: &mut CommandContext<'_>) {
+        let mut words = Vec::new();
+        for arrival in arrivals {
+            match arrival {
+                Arrival::Here(named) => self.open_named(named, cx),
+                Arrival::There(readings) => words.push(readings),
+            }
+        }
+        if words.is_empty() {
+            return;
+        }
+        let open = |found: Vec<Result<Named, String>>, cx: &mut CommandContext<'_>| {
+            let arrivals = cx.services.get::<Self>();
+            for named in found {
+                match (named, &arrivals) {
+                    (Ok(named), Some(arrivals)) => arrivals.open_named(named, cx),
+                    (Err(reason), _) => cx.shell.report_failure(reason),
+                    (Ok(_), None) => {}
+                }
+            }
+        };
+        cx.services.host().ask(FindNamed(words), open).detach();
+    }
+
+    fn open_named(&self, named: Named, cx: &mut CommandContext<'_>) {
+        let Named {
             path,
             point,
             is_folder,
-        } in places
-        {
-            match point {
-                _ if is_folder => self.folders.borrow_mut().push_back(path),
-                Some(point) => retrowork_editor::open_source(cx.shell, &path, point),
-                None => retrowork_editor::open_source_file(cx.shell, &path),
-            }
+        } = named;
+        match point {
+            _ if is_folder => self.folders.borrow_mut().push_back(path),
+            Some(point) => retrowork_editor::open_source(cx.shell, &path, point),
+            None => retrowork_editor::open_source_file(cx.shell, &path),
         }
     }
 }
@@ -265,61 +287,25 @@ impl DocumentObserver for Arrivals {
 
 #[cfg(test)]
 mod tests {
-    use retrowork_platform::ViewContent;
+    use retrowork_platform::{TextPoint, ViewContent};
 
     use super::*;
-
-    #[test]
-    fn a_word_names_a_file_with_a_place_or_a_folder() {
-        let folder = tempfile::tempdir().unwrap();
-        let root = folder.path().canonicalize().unwrap();
-        fs::create_dir(root.join("src")).unwrap();
-        for name in ["src/main.rs", "odd:7"] {
-            fs::write(root.join(name), "").unwrap();
-        }
-        let at = |line, column| Some(TextPoint { line, column });
-        for (word, path, point) in [
-            (".", "", None),
-            ("src", "src", None),
-            ("src/main.rs", "src/main.rs", None),
-            ("src/../src/main.rs:12", "src/main.rs", at(12, 1)),
-            ("src/main.rs:12:5", "src/main.rs", at(12, 5)),
-            ("odd:7", "odd:7", None),
-        ] {
-            let path = root.join(path).components().collect();
-            let place = Place::read(&root.join(word).display().to_string());
-            let is_folder = matches!(word, "." | "src");
-            let expected = Place {
-                path,
-                point,
-                is_folder,
-            };
-            assert_eq!(place, Ok(expected), "{word}");
-        }
-        for word in ["gone.rs", "gone.rs:3", "src:3"] {
-            let word = root.join(word).display().to_string();
-            let error = Place::read(&word).unwrap_err();
-            assert_eq!(error, format!("there is no file or folder `{word}`"));
-        }
-    }
 
     #[test]
     fn a_later_start_opens_its_files_in_the_window_that_is_open() {
         let folder = tempfile::tempdir().unwrap();
         let root = folder.path().canonicalize().unwrap();
-        let (project, state) = (root.join("project"), root.join("state"));
+        let (project, state) = (root.join("project"), root.join("state".repeat(30)));
         fs::create_dir_all(&project).unwrap();
         fs::write(project.join("a.txt"), "one\ntwo\n").unwrap();
         fs::write(root.join("b.txt"), "three\n").unwrap();
         fs::create_dir(&state).unwrap();
-        // The socket of a process that was killed.
-        drop(UnixListener::bind(state.join(SOCKET)).unwrap());
+        // In place of the socket of a process that was killed.
+        fs::write(state.join(SOCKET), "").unwrap();
 
-        let read = |words: &[&str]| -> Vec<Place> {
-            let places = words
-                .iter()
-                .map(|word| root.join(word).display().to_string());
-            places.map(|word| Place::read(&word).unwrap()).collect()
+        let read = |words: &[&str]| -> Vec<Arrival> {
+            let words = (words.iter()).map(|word| root.join(word).display().to_string());
+            words.map(|word| Arrival::here(&word).unwrap()).collect()
         };
         let options = crate::Options {
             open: read(&["b.txt"]),
@@ -343,8 +329,8 @@ mod tests {
             title(platform).as_deref() == Some("b.txt")
         });
 
-        let places = read(&["project", "project/a.txt:2"]);
-        let later = thread::spawn(move || start(&state, &places));
+        let given = read(&["project", "project/a.txt:2"]);
+        let later = thread::spawn(move || start(&state, &given));
         until("the second file", &|platform| {
             title(platform).as_deref() == Some("a.txt")
         });

@@ -34,7 +34,9 @@ use crate::{
         Module, ModuleDirectory, ModuleReport, ModuleState, PLATFORM_API_VERSION, RejectReason,
     },
     own_log::{Watched, complain},
+    path_list::PathList,
     persistence::{Writer, wake},
+    program_questions::ProgramQuestions,
     recovery::{
         self, AdoptDrafts, Adopted, Fate, FinishedEdit, MAX_RECOVERY_BYTES, Notice,
         RECOVERY_INTERVAL, RecoveredText, SessionFiles, SharedFiles, Snapshot, StoredDocument,
@@ -42,7 +44,10 @@ use crate::{
     resolve::resolve,
     services::Services,
     settings::{Setting, Settings},
-    shell::{DETACHED_RESOURCE_PREFIX, Document, DocumentId, NameRequest, Shell, ShellRequest},
+    shell::{
+        DETACHED_RESOURCE_PREFIX, Document, DocumentId, NameRequest, PathRequest, Shell,
+        ShellRequest,
+    },
     state::{
         LoadOutcome, PersistedDocument, PersistedSplit, PersistedState, STATE_SCHEMA_VERSION,
         StateStore,
@@ -83,7 +88,7 @@ pub struct PlatformBuilder {
     user_settings: Option<PathBuf>,
     start_empty: bool,
     place: Option<Box<dyn FnOnce(Works) -> Place>>,
-    project: Option<Route>,
+    project: Option<(String, Route)>,
 }
 
 /// The way to a project whose files are at the place of the user's own ones. Tests go
@@ -130,10 +135,10 @@ impl PlatformBuilder {
         self.place(move |works| Place::with_files(files, works))
     }
 
-    /// Finds the files and programs of the project at the end of `route`. Without
-    /// one they are where the user's own files are.
-    pub fn project(mut self, route: Route) -> Self {
-        self.project = Some(route);
+    /// Finds the files and programs of the project at the end of `route`, on a computer
+    /// that the user calls `name`. Without one they are where the user's own files are.
+    pub fn project(mut self, name: impl Into<String>, route: Route) -> Self {
+        self.project = Some((name.into(), route));
         self
     }
 
@@ -198,7 +203,13 @@ impl PlatformBuilder {
             None => Place::this_computer(works),
         };
         let files = Files::clone(place.files());
-        let project = (self.project).unwrap_or_else(|| beside(&place));
+        let project = match self.project {
+            Some((name, route)) => {
+                shell.name_computer(name);
+                route
+            }
+            None => beside(&place),
+        };
         let own = Route::Here(place);
 
         let manifests: Vec<_> = modules.iter().map(|module| module.manifest()).collect();
@@ -363,7 +374,7 @@ impl PlatformBuilder {
         }
         (platform.host())
             .ask(DescribeComputer, |computer, cx| {
-                cx.shell.set_computer(computer)
+                cx.shell.describe_computer(computer)
             })
             .detach();
         platform
@@ -388,6 +399,8 @@ struct Recovery {
     undecided: bool,
     /// The offer was handed to the front end.
     offered: bool,
+    /// The user has asked for a new window and knows that it restores the texts.
+    is_agreed: bool,
     /// Draft copies that were written, or failed, and that nobody has looked at.
     exports: Rc<RefCell<Vec<Export>>>,
     /// Documents already reported as too large to protect.
@@ -588,6 +601,33 @@ impl Platform {
             });
         }
         self.save_if_changed();
+    }
+
+    /// Lets the user choose a path on the computer that has the projects, in a list over
+    /// the window. The dialogs of the desktop do not know that computer.
+    pub fn choose_path(&mut self, request: PathRequest) {
+        if let Some(paths) = self.services.get::<PathList>() {
+            let mut cx = CommandContext {
+                shell: &mut self.shell,
+                services: self.services.access(None),
+                args: None,
+            };
+            paths.open(request, &mut cx);
+        }
+    }
+
+    /// The question of a program that the user has to answer next. It stays the same until
+    /// [`answer_name`](Self::answer_name) or [`refuse_name`](Self::refuse_name) gets it.
+    pub fn program_question(&self) -> Option<NameRequest> {
+        self.services.get::<ProgramQuestions>()?.first()
+    }
+
+    /// Tells the command that wants to know of it that the user gave no answer to `request`.
+    pub fn refuse_name(&mut self, request: NameRequest) {
+        if let Some(command) = request.cancel {
+            // It reports itself when it fails.
+            let _ = self.execute(&command, Some(&request.args.into()));
+        }
     }
 
     /// Runs `command` and what its handler asks for.
@@ -1437,6 +1477,7 @@ impl Platform {
                 .map(|(location, view)| (location.as_str().to_owned(), view.to_string()))
                 .collect(),
             window: self.shell.window_size(),
+            begins_again: self.shell.restart_requested(),
             layout: serde_json::to_value(shown.layout).ok(),
             profiles: Some(profiles),
             modules: self
@@ -1662,6 +1703,7 @@ impl Platform {
         for stored in &mut self.recovery.stored {
             adopted[stored.file].push(advance(stored, &self.shell, &live));
         }
+        self.shell.protected = live.iter().map(|live| live.document).collect();
         self.forget_covered_edits();
         let edits: Vec<_> = (self.shell.finished_edits.iter())
             .filter(|edit| edit.can_be_covered(&omitted))
@@ -1791,6 +1833,9 @@ impl Platform {
                 "recovery.found",
                 crate::counted(self.recovery.stored.len(), "document"),
             );
+            if self.recovery.is_agreed {
+                self.answer_recovery(true);
+            }
         }
     }
 
@@ -2012,6 +2057,7 @@ impl Platform {
         if let Some(size) = state.window {
             self.shell.set_window_size(size);
         }
+        self.recovery.is_agreed = state.begins_again;
         let mut active = None;
         let mut reopened = Vec::new();
         let documents = if !reopen {

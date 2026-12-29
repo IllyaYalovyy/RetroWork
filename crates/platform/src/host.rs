@@ -9,7 +9,10 @@ use std::{
     collections::BTreeMap,
     marker::PhantomData,
     rc::{Rc, Weak},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -159,6 +162,7 @@ impl Host {
             let work = StartedWork {
                 handle: None,
                 told: Some(Box::new(callback)),
+                is_dismissed: Arc::default(),
                 #[cfg(feature = "test-support")]
                 question: (std::any::TypeId::of::<W::Event>() == std::any::TypeId::of::<Never>())
                     .then_some(W::NAME),
@@ -180,7 +184,7 @@ impl Host {
         match route.start(work, self.sink::<W>(id)) {
             Ok(handle) => self.hold(id, handle),
             Err(lost) => {
-                let letter = Letter::<W>::new(Told::Ended(W::lost(lost)), &self.started.unheard());
+                let letter = self.letters::<W>(id)(Told::Ended(W::lost(lost)));
                 (self.inbox).post_from_window(Box::new(move |cx| deliver(id, letter, cx)));
             }
         }
@@ -197,13 +201,29 @@ impl Host {
         drop(other);
     }
 
+    /// Puts what the work with this id tells into letters for the window's thread.
+    fn letters<W: Work>(
+        &self,
+        id: u64,
+    ) -> impl Fn(Told<W::Event, W::Answer>) -> Letter<W> + Send + Sync + use<W> {
+        let works = self.started.works.borrow();
+        let is_dismissed = works.get(&id).map(|work| Arc::clone(&work.is_dismissed));
+        let is_dismissed = is_dismissed.unwrap_or_default();
+        let unheard = self.started.unheard();
+        move |told| Letter {
+            told: Some(told),
+            unheard: unheard.clone(),
+            is_dismissed: Arc::clone(&is_dismissed),
+        }
+    }
+
     /// Hands what a work tells to the window's thread.
     fn sink<W: Work>(&self, id: u64) -> Sink<W> {
         let inbox = self.inbox.clone();
-        let unheard = self.started.unheard();
+        let letter = self.letters::<W>(id);
         let (waiting, handled) = bounded(MAX_WAITING);
         Arc::new(move |told| {
-            let letter = Letter::<W>::new(told, &unheard);
+            let letter = letter(told);
             if waiting.send(()).is_err() {
                 return false;
             }
@@ -249,15 +269,7 @@ impl Drop for Waiting {
 struct Letter<W: Work> {
     told: Option<Told<W::Event, W::Answer>>,
     unheard: Unheard,
-}
-
-impl<W: Work> Letter<W> {
-    fn new(told: Told<W::Event, W::Answer>, unheard: &Unheard) -> Self {
-        Self {
-            told: Some(told),
-            unheard: unheard.clone(),
-        }
-    }
+    is_dismissed: Arc<AtomicBool>,
 }
 
 impl<W: Work> Drop for Letter<W> {
@@ -266,22 +278,38 @@ impl<W: Work> Drop for Letter<W> {
             Told::Event(event) => Told::Event(event),
             Told::Ended(answer) => Told::Ended(answer),
         });
-        self.unheard.lock().extend(told.and_then(W::unheard));
+        if let Some(problem) = told.and_then(W::unheard) {
+            let is_dismissed = Arc::clone(&self.is_dismissed);
+            self.unheard.lock().push(Note {
+                problem,
+                is_dismissed,
+            });
+        }
     }
 }
 
 /// What the user has to know of works that the window had let go of.
 #[derive(Clone, Default)]
-pub(crate) struct Unheard(Arc<Mutex<Vec<String>>>);
+pub(crate) struct Unheard(Arc<Mutex<Vec<Note>>>);
+
+struct Note {
+    problem: String,
+    /// The work can still be dismissed after it told this.
+    is_dismissed: Arc<AtomicBool>,
+}
 
 impl Unheard {
-    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<String>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Note>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Everything that was noted since the last time.
+    /// Everything that was noted since the last time and matters.
     pub(crate) fn take(&self) -> Vec<String> {
-        std::mem::take(&mut *self.lock())
+        let notes = std::mem::take(&mut *self.lock());
+        (notes.into_iter())
+            .filter(|note| !note.is_dismissed.load(Ordering::SeqCst))
+            .map(|note| note.problem)
+            .collect()
     }
 }
 
@@ -309,7 +337,7 @@ fn deliver<W: Work>(id: u64, mut letter: Letter<W>, cx: &mut CommandContext<'_>)
 }
 
 /// A window's hold on a work. Dropping it asks the work to end, and nothing that
-/// it tells is handed on any more.
+/// it tells is handed on any more. But the user reads what they have to know of it.
 #[must_use = "dropping it ends the work; `detach` lets it go on"]
 pub struct Running<R = Never> {
     id: u64,
@@ -333,6 +361,16 @@ impl<R: Message> Running<R> {
     pub fn is_running(&self) -> bool {
         (self.started.upgrade())
             .is_some_and(|started| started.works.borrow().contains_key(&self.id))
+    }
+
+    /// Asks the work to end. The user need not know how it does, because nothing depends
+    /// on it any more.
+    pub fn dismiss(self) {
+        if let Some(started) = self.started.upgrade()
+            && let Some(work) = started.works.borrow().get(&self.id)
+        {
+            work.is_dismissed.store(true, Ordering::SeqCst);
+        }
     }
 
     /// Lets the work go on to its end without anyone holding it.
@@ -383,6 +421,8 @@ struct StartedWork {
     handle: Option<Box<dyn Any>>,
     /// Its [`Callback`], except while that runs.
     told: Option<Box<dyn Any>>,
+    /// Whether the user need not know what nobody hears of it.
+    is_dismissed: Arc<AtomicBool>,
     /// The name, if it only has an answer to give.
     #[cfg(feature = "test-support")]
     question: Option<&'static str>,

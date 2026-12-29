@@ -157,7 +157,9 @@ it is left out.
 A work can go on for a while after its window has let go of it, and find out then that
 something is lost that the user did, such as a last change that cannot be written.
 `Work::unheard` says what the user has to know of a message that nobody heard. The window
-shows that, or tells it in a dialog before it closes.
+shows that, or tells it in a dialog before it closes. When the module knows that nothing
+can be lost, it lets go with `Running::dismiss`. This also counts for what was told before
+and not heard.
 
 Before the window opens, the platform reads its settings, packages and state itself.
 
@@ -201,6 +203,48 @@ read unsaved sources: `TextChange` finds it by comparing two versions.
 Tests of the window can send the works of the project through such a connection in the
 same process: `RETROWORK_TEST_HELPER=MILLISECONDS` says how long every byte needs each way.
 The full check runs them so without a delay.
+
+### Projects on other computers
+
+The plugin `remote` (`plugins/remote`) leads a window elsewhere. `Options::remote` in the
+application makes its `Elsewhere` from the option `--on` before there is a window: the
+name, the `Target` with the words that run a shell there, and the `Line` whose far end is
+the helper. The route of the project's works begins at this `Line`, so they can be asked
+for at once and wait until there is a connection. If any of that fails the program ends;
+it never falls back to the files of this computer.
+
+One work of the window's own computer, `StayConnected`, carries the `Line`. It starts
+`ssh`, `podman` or `docker`, copies the helper when it is missing, and tries again when the
+connection breaks, after pauses from one to thirty seconds. An attempt in which nothing is
+heard for thirty seconds ends, and each time the next one gets twice as long, up to two
+minutes. The time in which the user has to answer something does not count. Before the first
+connection the user waits for it, so a failure and each question of `ssh` open a dialog.
+Later the status bar tells about them. A dialog opens only when the user clicks there, and
+then also for the questions that follow in the same attempt.
+
+Each session has a random name. The window writes it into its state folder before it
+starts the helper and deletes it after both have ended as they should. So the next window
+of the same place ends the helper that a killed window has left, and deletes the files that
+a killed helper has left.
+
+`Shell::computer` has the name of the other computer. What needs the user's desktop
+looks at it: paths are chosen in a list of our own (`workbench.paths`), other programs are
+not asked to open files, and an external terminal gets the words of the `Target` before its
+shell. Git and `ssh` can be told which program asks the user. There it is the helper itself
+(`retrowork_host::ask`), and the question reaches the window as an event of the work that
+needs the answer. `Platform::program_question` has the first one without an answer. The
+window shows it as soon as no other dialog is open, so none is lost.
+
+A web address of the other computer itself goes through a port of this one. `StandForPort`
+listens here, and starts `CarryBytes` there for each connection. At most sixteen messages are
+on the way in each direction, so a slow program slows the one that it talks with and nothing
+else.
+
+A window begins again by becoming a new process with the same state
+(`Shell::request_restart`). Files on the command line of the first one are not opened once
+more. The state that it leaves says so, and then the next window restores unsaved texts
+from the recovery files without a question. The user is only asked about a text that those
+files do not have, because it is too large or nothing is kept.
 
 ## Terminal
 

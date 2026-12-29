@@ -296,6 +296,10 @@ pub struct NameRequest {
     pub selected: NamePart,
     /// Why this name cannot be used, if the user has to change it.
     pub problem: Option<String>,
+    /// Whether nobody may see what is typed, as for a password.
+    pub is_secret: bool,
+    /// Command that hears of it, with the same arguments, when the user gives no answer.
+    pub cancel: Option<CommandId>,
     /// Command that receives the answer.
     pub command: CommandId,
     /// Arguments carried to the command, with the answer as its `name`.
@@ -322,8 +326,11 @@ pub enum PathRequest {
 pub enum DesktopRequest {
     /// Open a local file or folder in the program the user chose for it.
     Open(PathBuf),
-    /// Open a web page, an `http` or `https` address, in the browser.
+    /// Open a web page, an `http` or `https` address, in the browser. It can be one of the
+    /// computer that has the projects, see [`AddressCommand`](crate::AddressCommand).
     Browse(String),
+    /// Open a web page whose address is right on the computer of the user.
+    BrowseHere(String),
     /// Put text on the clipboard.
     Copy(String),
     /// Bring the window to the front.
@@ -541,6 +548,8 @@ pub struct Shell {
     pub(crate) edit_recovery: Option<String>,
     /// Why there is no recovery file.
     pub(crate) edit_recovery_error: Option<String>,
+    /// The documents whose unsaved texts the recovery files have.
+    pub(crate) protected: BTreeSet<DocumentId>,
     next_document_id: u64,
     resource_sequence: u64,
     documents: Vec<Document>,
@@ -567,6 +576,7 @@ pub struct Shell {
     output: Rc<OutputLog>,
     trace: Trace,
     quit_requested: bool,
+    restart_requested: bool,
     focus_request: Option<FocusTarget>,
     field_request: Option<(ViewTarget, String)>,
     line_command: Option<LineCommand>,
@@ -601,6 +611,7 @@ impl Default for Shell {
             finished_edits: Vec::new(),
             edit_recovery: None,
             edit_recovery_error: None,
+            protected: BTreeSet::new(),
             next_document_id: 0,
             resource_sequence: 0,
             documents: Vec::new(),
@@ -626,6 +637,7 @@ impl Default for Shell {
             output: Rc::default(),
             trace: Trace::new(Trace::DEFAULT_CAPACITY),
             quit_requested: false,
+            restart_requested: false,
             focus_request: None,
             field_request: None,
             line_command: None,
@@ -847,8 +859,24 @@ impl Shell {
         &self.computer
     }
 
-    pub(crate) fn set_computer(&mut self, computer: Computer) {
-        self.computer = computer;
+    /// Whether the other programs of the user's desktop can open files of a project, which
+    /// is not so when they are on another computer.
+    pub fn desktop_has_projects(&self) -> Result<(), String> {
+        self.computer.name.as_ref().map_or(Ok(()), |name| {
+            Err(format!(
+                "Other programs here do not see the files on {name}"
+            ))
+        })
+    }
+
+    /// Takes what was found out about it. The window knows its name from the beginning.
+    pub(crate) fn describe_computer(&mut self, computer: Computer) {
+        let name = self.computer.name.take();
+        self.computer = Computer { name, ..computer };
+    }
+
+    pub(crate) fn name_computer(&mut self, name: String) {
+        self.computer.name = Some(name);
     }
 
     /// The open projects and their libraries, as the module with the projects last said.
@@ -1779,7 +1807,7 @@ impl Shell {
         if let Some((index, Ok(()))) = ready {
             self.remove_document(index);
             if quitting {
-                self.request_quit();
+                self.go_on_quitting();
             }
         }
     }
@@ -1834,7 +1862,7 @@ impl Shell {
             Consent::Close { quitting, .. } => {
                 self.remove_document(index);
                 if quitting {
-                    self.request_quit();
+                    self.go_on_quitting();
                 }
             }
             Consent::Discard { event, .. } | Consent::Event(event) => {
@@ -2379,10 +2407,25 @@ impl Shell {
         }
     }
 
-    /// Asks the front end to quit after the current action.
+    /// Asks the front end to quit after the current action, once the user has decided about
+    /// each unsaved text.
     pub fn request_quit(&mut self) {
+        self.restart_requested = false;
+        self.go_on_quitting();
+    }
+
+    /// Does the same, and has the front end begin again at once with the same words. The
+    /// next window restores the unsaved texts that the recovery files have, so nobody is
+    /// asked about those.
+    pub fn request_restart(&mut self) {
+        self.restart_requested = true;
+        self.go_on_quitting();
+    }
+
+    /// Asks about the next document that would lose something, or else quits.
+    fn go_on_quitting(&mut self) {
         for index in 0..self.documents.len() {
-            if let Err(reason) = self.document_can_close(index) {
+            if let Err(reason) = self.document_can_end(index) {
                 self.request_discard(index, &reason, |revision| Consent::Close {
                     quitting: true,
                     revision,
@@ -2394,13 +2437,27 @@ impl Shell {
         self.quit_requested = true;
     }
 
-    /// The first document preventing normal shutdown, with its title and reason.
+    /// Whether the front end is to begin again after its end.
+    pub fn restart_requested(&self) -> bool {
+        self.quit_requested && self.restart_requested
+    }
+
+    /// Fails when the end of the window would lose something of a document.
+    fn document_can_end(&self, index: usize) -> Result<(), crate::CloseError> {
+        if self.restart_requested && self.protected.contains(&self.documents[index].id) {
+            return Ok(());
+        }
+        self.document_can_close(index)
+    }
+
+    /// The first document that would lose something when the window ends, with its title
+    /// and the reason.
     pub fn close_blocker(&self) -> Option<String> {
         self.documents
             .iter()
             .enumerate()
             .find_map(|(index, document)| {
-                self.document_can_close(index)
+                self.document_can_end(index)
                     .err()
                     .map(|reason| format!("{}: {reason}", document.title))
             })
@@ -2934,6 +2991,29 @@ mod tests {
         shell.answer_confirmation(&second, true);
         assert!(shell.quit_requested());
         assert!(shell.documents.is_empty());
+    }
+
+    #[test]
+    fn beginning_again_asks_only_about_texts_that_are_not_protected() {
+        let mut shell = shell_with(&["protected", "too large"]);
+        for document in &mut shell.documents {
+            let unsaved = crate::CloseError::Unsaved { revision: 0 };
+            document.provider = Rc::new(Guard(RefCell::new(Err(unsaved))));
+        }
+        let [protected, too_large] = [0, 1].map(|index| shell.documents[index].id);
+        shell.protected.insert(protected);
+        let mut ask = |begin: fn(&mut Shell), agrees| {
+            begin(&mut shell);
+            assert!(!shell.quit_requested());
+            let question = shell.take_confirmation().unwrap();
+            shell.answer_confirmation(&question, agrees);
+            question.document()
+        };
+        assert_eq!(ask(Shell::request_restart, false), Some(too_large));
+        assert_eq!(ask(Shell::request_quit, false), Some(protected));
+        assert_eq!(ask(Shell::request_restart, true), Some(too_large));
+        assert!(shell.restart_requested() && shell.close_blocker().is_none());
+        assert_eq!(shell.documents.len(), 1);
     }
 
     #[test]

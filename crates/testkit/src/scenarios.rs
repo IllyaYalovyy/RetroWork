@@ -48,6 +48,7 @@ mod keyboard_shortcuts;
 mod menu_by_pointer;
 mod native_plugin_view;
 mod project_text_search;
+mod projects_on_another_computer;
 mod record_detail;
 mod rust_analyzer_diagnostics_and_navigation;
 mod session_restore_across_restart;
@@ -66,6 +67,7 @@ pub use rust::*;
 pub use editable_git_change_review::{git_fixture, seed_git};
 pub use editor_groups::{arrange_groups, expect_arranged_groups};
 pub use external_terminal::seed_terminal;
+pub use projects_on_another_computer::{end_computer, seed_computer};
 pub use settings_precedence_and_live_reload::choose_theme;
 
 /// Passes the scenario modules, by tier, to the macro `$then` as
@@ -102,7 +104,8 @@ macro_rules! scenario_modules {
                 rust_analyzer_diagnostics_and_navigation,
                 project_text_search,
                 settings_precedence_and_live_reload,
-                session_restore_across_restart;
+                session_restore_across_restart,
+                projects_on_another_computer;
         }
     };
 }
@@ -217,6 +220,8 @@ pub enum NativeRun {
     /// Starts it once with `fixtures/debug-rust` open from a saved session
     /// and a bottom dock tall enough for every problem of the fixture.
     DebugProject(Steps),
+    /// Starts it once for projects on the computer that [`seed_computer`] creates.
+    OtherComputer(Steps),
     /// The steps start the application, exit it and start it again
     /// themselves.
     Restarts(fn(&mut Restarts<'_>) -> Outcome),

@@ -189,6 +189,8 @@ pub enum RowKind {
     GeneratedSource,
     /// A file.
     File,
+    /// A computer or container that a window can work on.
+    Computer,
     /// A Git worktree.
     Repository,
     /// A branch of a Git repository.
@@ -842,6 +844,15 @@ pub struct ChooserRow {
     pub tone: Tone,
 }
 
+/// A text for the field of a [`ChooserModel`], which the user can change.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Typed {
+    /// Another number than before puts the text into the field.
+    pub change: u64,
+    /// The text.
+    pub text: String,
+}
+
 /// A command that a [`ChooserModel`] offers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChooserCommand {
@@ -854,7 +865,7 @@ pub struct ChooserCommand {
 /// A list over the window that is narrowed by typing. Only for views at
 /// [`crate::ViewLocation::Dialog`].
 ///
-/// The list opens without any text. What is typed is reported as
+/// The list opens without any text, unless the model gives one. What is typed is reported as
 /// [`ViewEvent::FilterChanged`]. A row that is clicked, or highlighted when
 /// Enter is pressed, is reported as [`ViewEvent::RowActivate`]. If Enter is
 /// pressed while there is no row or the rows are not up to date, the typed text
@@ -863,6 +874,8 @@ pub struct ChooserCommand {
 pub struct ChooserModel {
     /// Shown while nothing is typed.
     pub placeholder: String,
+    /// What the module puts into the field, if it does so.
+    pub typed: Option<Typed>,
     /// The rows in display order, shared so that they can be compared cheaply.
     pub rows: Rc<Vec<ChooserRow>>,
     /// Whether the rows do not answer the typed text yet.

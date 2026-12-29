@@ -1320,6 +1320,55 @@ fn a_dirty_source_that_becomes_a_dependency_can_be_recovered_as_a_copy() {
 }
 
 #[test]
+fn a_window_that_begins_again_restores_texts_without_a_question() {
+    let directory = sources();
+    let state = directory.path().join("state");
+    let window = || {
+        let mut platform = Platform::builder()
+            .module(EditorModule)
+            .state_file(state.join("state.json"))
+            .recovery_directory(&state)
+            .build();
+        platform.settle(Duration::from_secs(20));
+        platform
+    };
+    let mut first = window();
+    let id = open_source(&mut first, &directory.path().join("main.src"));
+    replace_text(&mut first, id, "not\nsaved\nfirst\nsecond");
+    let caret = TextPoint::new(3, 2);
+    session_of(&first, id).set_cursor(caret);
+    first.shell_mut().request_restart();
+    assert!(first.shell().restart_requested());
+    let shutdown = first.begin_shutdown().unwrap();
+    shutdown.shutdown(Duration::from_secs(5)).unwrap();
+    drop(first);
+
+    let mut second = window();
+    assert!(second.take_recovery_offer().is_none());
+    settle(&mut second, "the text is back", |platform| {
+        let sessions = shown_sessions(platform);
+        (sessions.iter()).any(|it| it.text().to_string().starts_with("not\nsaved"))
+    });
+    // The caret is where it was in that text, whichever text came first.
+    let id = second.shell().active_document().unwrap().id;
+    assert_eq!(session_of(&second, id).cursor(), caret);
+    let revealed = source_model(&second, id).reveal.unwrap();
+    assert_eq!(revealed.point, caret);
+    assert!(session_of(&second, id).status().dirty);
+    // It was not asked to begin again, so the next one cannot know what the user wants.
+    end_session(second);
+    assert!(window().take_recovery_offer().is_some());
+
+    // The user is asked when nothing keeps the text.
+    let mut platform = platform();
+    let id = open_source(&mut platform, &directory.path().join("main.src"));
+    replace_text(&mut platform, id, "not saved");
+    platform.shell_mut().request_restart();
+    assert!(platform.shell_mut().take_confirmation().is_some());
+    assert!(!platform.shell().restart_requested());
+}
+
+#[test]
 fn recovered_text_reaches_documents_before_and_after_they_load() {
     let directory = sources();
     let state = directory.path().join("state");

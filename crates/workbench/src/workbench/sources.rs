@@ -530,6 +530,12 @@ impl Workbench {
                 let text = (model.editing.as_ref())
                     .map_or_else(|| Rope::from(&*model.text), |session| session.text());
                 editor.show_text(&text, None, None, window, cx);
+                // One that comes with a place, such as a text that was not saved, is shown
+                // like one that was just opened: from its first line, unless that place is
+                // further below.
+                if model.reveal.is_some() {
+                    (editor.input).update(cx, |input, cx| input.set_scroll_y_f64(0., cx));
+                }
             }
             editor.text = model.text.clone();
             editor.reveal = None;
@@ -1352,15 +1358,6 @@ mod tests {
         }
     }
 
-    fn draw(cx: &mut TestAppContext, window: AnyWindowHandle) {
-        cx.run_until_parked();
-        cx.update_window(window, |_, window, cx| {
-            window.refresh();
-            window.draw(cx).clear(cx);
-        })
-        .unwrap();
-    }
-
     /// Text above the size the editor parses synchronously, so each change
     /// leaves a background parse pending.
     fn large_source() -> Arc<str> {
@@ -1995,6 +1992,8 @@ mod tests {
             name: "name".into(),
             selected: retrowork_platform::NamePart::All,
             problem: None,
+            is_secret: false,
+            cancel: None,
             command: CommandId::literal("output.clear"),
             args: Default::default(),
         };
@@ -2032,6 +2031,8 @@ mod tests {
             name: name.into(),
             selected: retrowork_platform::NamePart::All,
             problem: problem.map(str::to_owned),
+            is_secret: false,
+            cancel: None,
             command: CommandId::literal("output.clear"),
             args: Default::default(),
         };
@@ -2350,6 +2351,15 @@ mod tests {
         });
         *text.borrow_mut() = "mod a;\nmod b;\n".into();
         assert_eq!(caret(cx), (Position::new(1, 3), false));
+
+        // The place is the same in what the user had not saved, which comes later still.
+        *text.borrow_mut() = "mod new;\nmod a;\nmod b;\n".into();
+        assert_eq!(caret(cx), (Position::new(1, 3), false));
+        draw(cx, window);
+        workbench.read_with(cx, |workbench, cx| {
+            let editor = workbench.source_editors.values().next().unwrap();
+            assert_eq!(editor.input.read(cx).scroll_y_f64(), 0.);
+        });
     }
 
     #[gpui::test]

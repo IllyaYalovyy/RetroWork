@@ -28,6 +28,12 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let is_elsewhere = self.platform.shell().computer().name.is_some();
+        if is_elsewhere && !matches!(request, PathRequest::Name(_)) {
+            self.platform.choose_path(request);
+            self.after_change(window, cx);
+            return;
+        }
         let (kind, command, response) = match request {
             PathRequest::Folder(request) => {
                 self.prompt_path(
@@ -64,15 +70,20 @@ impl Workbench {
         });
     }
 
-    /// Asks for a name in a small dialog.
-    fn ask_name(&mut self, request: NameRequest, window: &mut Window, cx: &mut Context<Self>) {
-        if self.path_prompt.is_some() {
+    /// Asks for a name in a small dialog, unless the user has to do something else first.
+    pub(super) fn ask_name(
+        &mut self,
+        request: NameRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.path_prompt.is_some() || self.dialog_open {
             return;
         }
         let input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Name")
                 .default_value(request.name.clone())
+                .masked(request.is_secret)
         });
         let owner = cx.weak_entity();
         let frame = self.frame.clone();
@@ -92,7 +103,10 @@ impl Workbench {
             move |dialog, window, cx| {
                 let request = question.request.borrow();
                 let input = question.input.read(cx);
-                let value = input.value().to_string();
+                let value = match request.is_secret {
+                    true => "•".repeat(input.value().chars().count()),
+                    false => input.value().to_string(),
+                };
                 let focused = input.focus_handle(cx).is_focused(window);
                 let answer = |agree| {
                     let (owner, question) = (owner.clone(), question.clone());
@@ -104,11 +118,13 @@ impl Workbench {
                                 .record("dialog.closed", format!("{kind}.{outcome}"));
                             this.name_dialog = None;
                             this.close_dialog_view(window, cx);
+                            let request = question.request.borrow().clone();
                             if agree {
-                                let request = question.request.borrow().clone();
                                 this.platform.answer_name(request, name);
-                                this.after_change(window, cx);
+                            } else {
+                                this.platform.refuse_name(request);
                             }
+                            this.after_change(window, cx);
                         });
                     }
                 };
@@ -148,12 +164,14 @@ impl Workbench {
                     .title(request.title.clone())
                     .child(div().text_color(text_muted()).child(request.detail.clone()))
                     .child(
-                        div().relative().child(Input::new(&question.input)).child(
-                            Probe::new(field, Role::TextField, "Name")
-                                .value(value)
-                                .focused(focused)
-                                .element(&frame),
-                        ),
+                        (div().relative().mt_2())
+                            .child(Input::new(&question.input))
+                            .child(
+                                Probe::new(field, Role::TextField, "Name")
+                                    .value(value)
+                                    .focused(focused)
+                                    .element(&frame),
+                            ),
                     )
                     .children(problem)
                     .close_button(false)
@@ -234,14 +252,15 @@ impl Workbench {
                     this.focus.focus(window, cx);
                 }
                 match result {
-                    Ok(Some(answer)) => chosen(this, answer, window, cx),
-                    Ok(None) => cx.notify(),
+                    Ok(Some(answer)) => return chosen(this, answer, window, cx),
+                    Ok(None) => {}
                     Err(reason) => {
                         let message = format!("Cannot open system picker: {reason}");
                         this.platform.shell_mut().report_failure(message);
-                        cx.notify();
                     }
                 }
+                // A program may have asked something meanwhile.
+                this.after_change(window, cx);
             });
         }));
     }
@@ -302,4 +321,71 @@ fn save_path(
 fn path_text(path: &std::path::Path) -> Result<&str, String> {
     path.to_str()
         .ok_or_else(|| "Selected path is not UTF-8".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::TestAppContext;
+    use retrowork_host::ask::{Asked, Expects};
+    use retrowork_platform::{ActivationContext, ActivationError, Module, ModuleManifest};
+
+    use super::*;
+
+    /// Lets a program ask with the command `test.ask`, and remembers the answers.
+    struct Asking(Rc<RefCell<Vec<Option<String>>>>);
+
+    impl Module for Asking {
+        fn manifest(&self) -> ModuleManifest {
+            ModuleManifest::bundled("test.asking", "Asking", semver::Version::new(0, 1, 0))
+        }
+
+        fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+            let answers = Rc::clone(&self.0);
+            cx.command(CommandId::literal("test.ask"), "Ask", move |cx| {
+                let asked = Asked {
+                    number: 1,
+                    text: "Password:".into(),
+                    expects: Expects::Secret,
+                    is_again: false,
+                };
+                let answers = Rc::clone(&answers);
+                cx.ask_for_program("Git push", asked, move |answer| {
+                    answers.borrow_mut().push(answer.text);
+                });
+                Ok(())
+            })
+        }
+    }
+
+    #[gpui::test]
+    fn a_program_asks_as_soon_as_the_user_can_answer(cx: &mut TestAppContext) {
+        let answers = Rc::<RefCell<Vec<_>>>::default();
+        let platform = Platform::builder().module(Asking(Rc::clone(&answers)));
+        let (window, workbench) = open_test_workbench(platform.build(), cx);
+        let (close, closed) = futures::channel::oneshot::channel::<()>();
+        cx.update_window(window, |_, window, cx| {
+            workbench.update(cx, |workbench, cx| {
+                let picker: Prompt<()> = Box::new(|_| {
+                    let ended = async move { closed.await.map(|()| None).map_err(|_| "".into()) };
+                    ended.boxed_local()
+                });
+                workbench.prompt_path("open-file", picker, window, cx, |_, (), _, _| {});
+                for _ in 0..2 {
+                    workbench.execute(&CommandId::literal("test.ask"), None, window, cx);
+                }
+                assert!(workbench.name_dialog.is_none(), "the picker is in front");
+            });
+        })
+        .unwrap();
+        close.send(()).unwrap();
+        cx.run_until_parked();
+        for typed in ["o n e enter", "escape"] {
+            draw(cx, window);
+            assert!(workbench.read_with(cx, |workbench, _| workbench.name_dialog.is_some()));
+            cx.simulate_keystrokes(window, typed);
+            draw(cx, window);
+        }
+        assert_eq!(*answers.borrow(), [Some("one".into()), None]);
+        assert!(workbench.read_with(cx, |workbench, _| workbench.name_dialog.is_none()));
+    }
 }

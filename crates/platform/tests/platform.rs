@@ -1630,6 +1630,8 @@ fn a_refused_name_is_asked_for_again() {
         name: "old.name".to_owned(),
         selected: NamePart::Stem,
         problem: None,
+        is_secret: false,
+        cancel: None,
         command: command("names.take"),
         args: serde_json::Map::from_iter([("greeting".to_owned(), json!("Hello"))]),
     });

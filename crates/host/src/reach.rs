@@ -5,7 +5,9 @@
 
 use std::{
     collections::BTreeMap,
+    ffi::OsString,
     io::{BufRead as _, BufReader, Read as _, Write as _},
+    os::unix::ffi::{OsStrExt as _, OsStringExt as _},
     path::{Path, PathBuf},
     process::{ChildStdin, ChildStdout},
     time::Duration,
@@ -72,7 +74,6 @@ impl Target {
             // Sees within seconds that the network is gone.
             "-oServerAliveInterval=5",
             "-oServerAliveCountMax=3",
-            "-oConnectTimeout=20",
             "-oCompression=yes",
             "--",
             host,
@@ -91,6 +92,26 @@ impl Target {
             args: ["exec", "-i", name].map(Into::into).into(),
             takes_text: false,
         }
+    }
+
+    /// What starts a program there from a terminal here. The program and its arguments are
+    /// `words`, which must not have a zero byte.
+    pub fn in_terminal(&self, words: &[OsString]) -> Result<Vec<OsString>, String> {
+        let args = self.args.iter().map(|arg| match arg.as_str() {
+            // The helper must not have a terminal, and this program needs one.
+            "-T" => "-t",
+            "-i" => "-it",
+            other => other,
+        });
+        let mut command: Vec<OsString> = vec![(&self.program).into()];
+        command.extend(args.map(OsString::from));
+        if self.takes_text {
+            let text = shlex::bytes::try_join(words.iter().map(|word| word.as_bytes()));
+            command.push(OsString::from_vec(text.map_err(|error| error.to_string())?));
+        } else {
+            command.extend(words.iter().cloned());
+        }
+        Ok(command)
     }
 
     fn command(&self, script: &str, folder: &Path) -> ProcessSpec {
@@ -224,9 +245,13 @@ pub enum Unreached {
 
 /// A connection with the helper that begins.
 pub struct Reaching {
+    /// The name of the program that leads to the target.
+    program: String,
     process: Process,
     input: ChildStdin,
     output: BufReader<ChildStdout>,
+    /// What the program has said until the helper was there.
+    said: Vec<String>,
 }
 
 impl Reaching {
@@ -242,9 +267,11 @@ impl Reaching {
         spec.env.extend(environment);
         let (process, input, output) = Process::start(place, &spec)?;
         Ok(Self {
+            program: target.program.clone(),
             process,
             input,
             output: BufReader::new(output),
+            said: Vec::new(),
         })
     }
 
@@ -264,6 +291,7 @@ impl Reaching {
             let said = self.next()?;
             if let Some(version) = said.strip_prefix(READY) {
                 if version == helpers.version {
+                    self.said = self.process.stderr_snapshot();
                     return Ok(());
                 }
                 let folder = helpers.folder.display();
@@ -290,11 +318,11 @@ impl Reaching {
     fn next(&mut self) -> Result<String, Unreached> {
         loop {
             let mut line = Vec::new();
-            let read = (&mut self.output)
+            let _ = (&mut self.output)
                 .take(MAX_NOISE)
                 .read_until(b'\n', &mut line);
             if !line.ends_with(b"\n") {
-                return Err(self.away(read.err()));
+                return Err(self.away());
             }
             let line = String::from_utf8_lossy(&line);
             if let Some(said) = line.trim_end().strip_prefix(MARK) {
@@ -318,23 +346,25 @@ impl Reaching {
         match line.carry(&mut self.output, &mut self.input) {
             Ok(()) => Ok(()),
             Err(Break::Foreign) => Err(Unreached::Ended(Break::Foreign.to_string())),
-            Err(Break::Ended(error)) => Err(self.away(Some(error))),
-            Err(Break::Replaced) => Err(self.away(None)),
+            Err(Break::Ended(_) | Break::Replaced) => Err(self.away()),
         }
     }
 
     /// Why the program that leads to the target has ended.
-    fn away(&self, error: Option<std::io::Error>) -> Unreached {
+    fn away(&self) -> Unreached {
         let outcome = self.process.wait(ERROR_LIMIT);
         self.process.kill();
         let said = self.process.stderr_tail(ERROR_LIMIT);
+        // What was said on the way there is not why a connection has ended.
+        let said = said.strip_prefix(&*self.said).unwrap_or(&said);
         let said = said.iter().map(|line| line.trim());
         let said: Vec<_> = said.filter(|line| !line.is_empty()).collect();
-        Unreached::Away(match (said.is_empty(), outcome, error) {
-            (false, ..) => said.join("\n"),
-            (_, Some(TaskOutcome::Exited(code)), _) => format!("it ended with {code}"),
-            (_, _, Some(error)) => error.to_string(),
-            _ => "the connection ended".into(),
+        Unreached::Away(match (said.is_empty(), outcome) {
+            (false, _) => said.join("\n"),
+            (_, Some(TaskOutcome::Exited(code))) if code != 0 => {
+                format!("{} ended with code {code}", self.program)
+            }
+            _ => "the connection has ended".into(),
         })
     }
 }
@@ -359,5 +389,32 @@ mod tests {
         for name in ["", "-oProxyCommand=x", "podman:", "docker:-v", "two words"] {
             assert!(Target::named(name).is_err(), "{name}");
         }
+    }
+
+    #[test]
+    fn a_program_gets_a_terminal_of_this_computer() {
+        let words = ["/bin/sh", "-c", "cd \"$0\"", "/a b"].map(OsString::from);
+        let command = |name: &str| {
+            let command = Target::named(name).unwrap().in_terminal(&words).unwrap();
+            let command = command.into_iter().map(|word| word.into_string().unwrap());
+            command.collect::<Vec<_>>()
+        };
+        let container = [
+            "podman",
+            "exec",
+            "-it",
+            "tools",
+            "/bin/sh",
+            "-c",
+            "cd \"$0\"",
+            "/a b",
+        ];
+        assert_eq!(command("podman:tools"), container);
+        let ssh = command("host");
+        assert_eq!(ssh[..2], ["ssh", "-t"]);
+        assert_eq!(
+            ssh[ssh.len() - 3..],
+            ["--", "host", "/bin/sh -c 'cd \"$0\"' '/a b'"]
+        );
     }
 }

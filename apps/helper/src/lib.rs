@@ -40,6 +40,7 @@ pub fn works(state: &Path) -> Works {
     SuggestionsModule.works(&mut works);
     TerminalModule.works(&mut works);
     TestWriterModule.works(&mut works);
+    retrowork_remote::works_there(&mut works);
     works.share(EditJournals::in_folder(state));
     works
 }

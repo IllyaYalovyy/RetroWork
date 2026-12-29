@@ -2,11 +2,17 @@
 
 #![cfg_attr(not(test), deny(clippy::disallowed_methods, clippy::disallowed_types))]
 
-use std::process::ExitCode;
+use std::{
+    cell::Cell,
+    os::unix::process::CommandExt as _,
+    path::Path,
+    process::{Command, ExitCode},
+    rc::Rc,
+};
 
 use gpui::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
 use retrowork_demo::{
-    BUILD_INFO, Environment, Options, Start, USAGE, build_platform, own_log, start,
+    BUILD_INFO, Environment, Options, Start, USAGE, build_platform_on, own_log, start,
 };
 use retrowork_host::errands;
 use retrowork_platform::{Tone, WindowSize, own_log::complain};
@@ -34,9 +40,16 @@ fn main() -> ExitCode {
         println!("{BUILD_INFO}");
         return ExitCode::SUCCESS;
     }
-    if let Ok(executable) = std::env::current_exe() {
-        options.find_installed_samples(&executable);
-    }
+    let executable = std::env::current_exe().unwrap_or_default();
+    options.find_installed_samples(&executable);
+    let words_again = options.words_again();
+    let remote = match options.remote(&executable) {
+        Ok(remote) => remote,
+        Err(message) => {
+            complain(message);
+            return ExitCode::FAILURE;
+        }
+    };
 
     let (mut first, mut failure) = (None, None);
     if let Some(state) = &options.state_dir {
@@ -62,10 +75,12 @@ fn main() -> ExitCode {
         complain("there is no display; WAYLAND_DISPLAY and DISPLAY are not set");
         return ExitCode::FAILURE;
     }
+    let begins_again = Rc::new(Cell::new(false));
+    let asked = Rc::clone(&begins_again);
     let application = gpui::application().with_assets(gpui::assets::AllAssets);
     application.run(move |cx| {
         retrowork_workbench::init(cx);
-        let platform = build_platform(&options);
+        let platform = build_platform_on(&options, remote);
         if let Some(window) = first {
             window.serve(&platform);
         }
@@ -87,7 +102,16 @@ fn main() -> ExitCode {
         };
         let opening = open_workbench(platform, window_options, cx);
         cx.spawn(async move |cx| match opening.await {
-            Ok((window, workbench)) => cx.update(|cx| opened(&options, window, workbench, cx)),
+            Ok((window, workbench)) => cx.update(|cx| {
+                let shown = workbench.clone();
+                cx.on_app_quit(move |cx| {
+                    let shell = shown.read(cx).platform().shell();
+                    asked.set(shell.restart_requested());
+                    std::future::ready(())
+                })
+                .detach();
+                opened(&options, window, workbench, cx);
+            }),
             Err(error) => {
                 complain(format_args!("cannot open a window: {error:#}"));
                 std::process::exit(1);
@@ -95,7 +119,19 @@ fn main() -> ExitCode {
         })
         .detach();
     });
+    if begins_again.get() {
+        return begin_again(&executable, &words_again);
+    }
     ExitCode::SUCCESS
+}
+
+/// Becomes the program once more. Its file can be a newer one now. Comes back when that
+/// fails.
+#[expect(clippy::disallowed_types, reason = "there is no window any more")]
+fn begin_again(program: &Path, words: &[String]) -> ExitCode {
+    let error = Command::new(program).args(words).exec();
+    complain(format_args!("cannot begin again: {error}"));
+    ExitCode::FAILURE
 }
 
 /// How large the window opens: as `asked` on the command line, else as the

@@ -413,6 +413,8 @@ fn ask(shell: &mut Shell, command: &'static str, title: &str, renamed: Option<&O
         name: renamed.map(|group| group.name.clone()).unwrap_or_default(),
         selected: NamePart::All,
         problem: None,
+        is_secret: false,
+        cancel: None,
         command: CommandId::literal(command),
         args,
     });

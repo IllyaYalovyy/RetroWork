@@ -11,6 +11,7 @@ use std::{
 use regex::Regex;
 use retrowork_host::{
     RawPath,
+    files::Files,
     place::Place,
     work::{Lost, Question},
 };
@@ -99,6 +100,63 @@ impl Question for FindNamedFiles {
 
     fn lost(_: Lost) -> Self::Answer {
         Vec::new()
+    }
+}
+
+/// A folder, or a file and maybe a place in it, which the user has named.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Named {
+    /// The absolute path of something that exists.
+    pub path: PathBuf,
+    /// Where to go in the file.
+    pub point: Option<TextPoint>,
+    /// Whether it is a folder.
+    pub is_folder: bool,
+}
+
+impl Named {
+    /// Finds what a word such as `src/main.rs:12:5` means in `folder`.
+    pub fn find(files: &Files, folder: &Path, word: &str) -> Result<Self, String> {
+        let find = |name: &str| files.canonicalize(&folder.join(name)).ok();
+        // The name of a file can end like a place, too.
+        let found = find(word).map(|path| (path, None)).or_else(|| {
+            let (name, point) = name_and_place(word);
+            Some((find(name).filter(|path| files.is_file(path))?, point))
+        });
+        let (path, point) = found.ok_or_else(|| format!("there is no file or folder `{word}`"))?;
+        Ok(Self {
+            is_folder: files.is_dir(&path),
+            path,
+            point,
+        })
+    }
+}
+
+/// Finds what words name on the computer that has the projects. A word can have several
+/// readings, of which the first one counts that names something.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct FindNamed(pub Vec<Vec<String>>);
+
+impl Question for FindNamed {
+    const NAME: &'static str = "find what the user has named";
+    type Answer = Vec<Result<Named, String>>;
+
+    fn answer(self, place: &Place) -> Self::Answer {
+        let home = std::env::home_dir().unwrap_or_else(|| "/".into());
+        let find = |word: &String| {
+            let word = word.strip_prefix("~/").unwrap_or(word);
+            Named::find(place.files(), &home, word)
+        };
+        (self.0.iter())
+            .filter_map(|readings| {
+                let found = readings.iter().map(find).find(Result::is_ok);
+                found.or_else(|| readings.first().map(find))
+            })
+            .collect()
+    }
+
+    fn lost(lost: Lost) -> Self::Answer {
+        vec![Err(lost.into())]
     }
 }
 
@@ -255,6 +313,60 @@ mod tests {
     };
 
     use super::*;
+
+    /// A project and a file whose name ends like a place.
+    fn project() -> Arc<Memory> {
+        let memory = Arc::new(Memory::new());
+        memory.create_dir_all(Path::new("/home/app/src")).unwrap();
+        for file in ["/home/app/src/main.rs", "/home/app/odd:7"] {
+            memory.write(Path::new(file), b"").unwrap();
+        }
+        memory
+    }
+
+    #[test]
+    fn a_word_names_a_file_with_a_place_or_a_folder() {
+        let files: Files = project();
+        let folder = Path::new("/home/app");
+        let at = |line, column| Some(TextPoint { line, column });
+        for (word, path, point) in [
+            (".", "/home/app", None),
+            ("src", "/home/app/src", None),
+            ("src/main.rs", "/home/app/src/main.rs", None),
+            ("/home/app/src/main.rs", "/home/app/src/main.rs", None),
+            ("src/../src/main.rs:12", "/home/app/src/main.rs", at(12, 1)),
+            ("src/main.rs:12:5", "/home/app/src/main.rs", at(12, 5)),
+            ("odd:7", "/home/app/odd:7", None),
+        ] {
+            let expected = Named {
+                path: path.into(),
+                point,
+                is_folder: matches!(word, "." | "src"),
+            };
+            assert_eq!(Named::find(&files, folder, word), Ok(expected), "{word}");
+        }
+        for word in ["gone.rs", "gone.rs:3", "src:3"] {
+            let error = Named::find(&files, folder, word).unwrap_err();
+            assert_eq!(error, format!("there is no file or folder `{word}`"));
+        }
+    }
+
+    #[test]
+    fn a_word_from_another_computer_is_read_as_often_as_it_makes_sense() {
+        let place = Place::without_programs(project(), Works::default());
+        let words = |readings: &[&str]| readings.iter().map(|&word| word.to_owned()).collect();
+        let found = FindNamed(vec![
+            words(&["/home/app"]),
+            words(&["/home/me/none", "/home/app/src"]),
+            words(&["/none", "~/none"]),
+        ])
+        .answer(&place);
+        let path = |index: usize| found[index].as_ref().map(|named| named.path.clone());
+        assert_eq!(path(0), Ok("/home/app".into()));
+        assert_eq!(path(1), Ok("/home/app/src".into()));
+        // What the user has typed is told.
+        assert_eq!(path(2), Err(&"there is no file or folder `/none`".into()));
+    }
 
     /// Goes through a text with these names.
     fn files<const N: usize>(named: &mut NamedFiles, names: [&str; N]) -> [Option<PathBuf>; N] {

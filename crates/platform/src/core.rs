@@ -15,6 +15,8 @@ use crate::{
     module::{
         ActivationError, Module, ModuleDirectory, ModuleManifest, ModuleState, PLATFORM_API_VERSION,
     },
+    path_list::{PathList, PathListView, VIEW_PATHS},
+    program_questions::ProgramQuestions,
     review::ReviewCommand,
     settings::{Setting, SettingDefinition},
     shell::{FocusTarget, OutputLog, Shell},
@@ -308,6 +310,17 @@ impl Module for CoreModule {
             Rc::new(OutputView(Rc::clone(&self.output))),
         )?;
 
+        let paths = Rc::<PathList>::default();
+        let view = PathListView(Rc::clone(&paths));
+        cx.provide(paths)?;
+        cx.view(
+            ViewId::literal(VIEW_PATHS),
+            "Choose a Path",
+            ViewLocation::Dialog,
+            90,
+            Rc::new(view),
+        )?;
+        ProgramQuestions::contribute(cx)?;
         cx.command(
             CommandId::literal(COMMAND_PALETTE),
             "Command Palette",

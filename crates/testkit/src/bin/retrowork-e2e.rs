@@ -347,16 +347,17 @@ fn run_scenario(
     let directory = artifacts.join(scenario.name);
     let mut evidence = Vec::new();
     let outcome = match scenario.run {
-        NativeRun::Fresh(steps) | NativeRun::GitProject(steps) | NativeRun::DebugProject(steps) => {
-            run_once(
-                server,
-                setup,
-                &directory,
-                &scenario.run,
-                steps,
-                &mut evidence,
-            )
-        }
+        NativeRun::Fresh(steps)
+        | NativeRun::GitProject(steps)
+        | NativeRun::DebugProject(steps)
+        | NativeRun::OtherComputer(steps) => run_once(
+            server,
+            setup,
+            &directory,
+            &scenario.run,
+            steps,
+            &mut evidence,
+        ),
         NativeRun::Restarts(steps) => {
             let mut run = Restarts {
                 server,
@@ -372,6 +373,9 @@ fn run_scenario(
             packaging::run(server, setup, &directory, bundled, external, &mut evidence)
         }
     };
+    if let NativeRun::OtherComputer(_) = scenario.run {
+        scenarios::end_computer(&directory);
+    }
     finish(scenario, started, outcome, evidence, &directory)
 }
 
@@ -438,6 +442,14 @@ fn launch_once<'a>(
             let workspace = directory.join("fixtures/debug-rust");
             let open = serde_json::json!([{ "root": workspace }]);
             (workspace, open)
+        }
+        NativeRun::OtherComputer(_) => {
+            let (demo, configure) = scenarios::seed_computer(directory, setup)?;
+            let setup = Setup {
+                demo,
+                ..setup.clone()
+            };
+            return App::launch_configured(server, &setup, &state, directory, "app", configure);
         }
         _ => return App::launch(server, setup, &state, directory, "app"),
     };

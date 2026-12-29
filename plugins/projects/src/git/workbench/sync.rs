@@ -1,12 +1,13 @@
 //! Runs Git for the active project's worktree and shows what it prints.
 
-use retrowork_host::{Stop, work::Told};
+use retrowork_host::work::Told;
 use retrowork_platform::{
     Answer, BarModel, FocusTarget, InputAction, Question, counted, document_session::SaveStatus,
     review::left_to_merge,
 };
 
 use super::{
+    actions::GitWork,
     branches::{Choice, MERGE, NEW, REBASE, SWITCH},
     conflicts::{is_ended_by_commit, refusal},
     review::{open_at_conflict, save_exactly},
@@ -15,6 +16,7 @@ use super::{
 use crate::git::{
     comparison::short,
     merge::InProgress,
+    mutation::{News, Say},
     sync::{DoTask, Fork, Task, TaskEnd},
     upstream::Apart,
 };
@@ -180,7 +182,7 @@ pub(super) struct Sync {
     output: RefCell<TextLog>,
     summary: RefCell<Option<TextLine>>,
     /// The task that Git does now.
-    running: RefCell<Option<Running<Stop>>>,
+    running: GitWork,
 }
 
 /// A task that starts as soon as the user's edits are on disk.
@@ -427,7 +429,7 @@ impl Git {
             Operation::Output => cx.shell.show_view(ViewId::literal(OUTPUT)),
             Operation::Cancel => {
                 if let Some(task) = &*self.sync.running.borrow() {
-                    task.send(Stop);
+                    task.send(Say::Stop);
                 }
             }
             Operation::New => self.new_branch(cx)?,
@@ -650,7 +652,11 @@ impl Git {
                 return;
             };
             match told {
-                Told::Event(lines) => {
+                Told::Event(News::Asks(asked)) => {
+                    let title = action.as_ref().map_or("Git", |action| &action.label);
+                    actions::ask(title, asked, &git.sync.running, cx);
+                }
+                Told::Event(News::Printed(lines)) => {
                     let lines = (lines.iter()).map(|line| TextLine::output(line, Tone::Normal));
                     git.sync.output.borrow_mut().extend(lines);
                 }

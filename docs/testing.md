@@ -63,6 +63,7 @@ holds them, in the order the runner deals them to its workers:
 | Git review and commit | `editable-git-change-review` |
 | Restore and recovery | `session-restore-across-restart` |
 | Settings | `settings-precedence-and-live-reload` |
+| Projects on another computer | `projects-on-another-computer` |
 
 Every other scenario is in the `headless` list and runs only headless, as a
 test named after its module in `crates/testkit/tests/headless/main.rs`; the

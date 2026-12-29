@@ -144,7 +144,9 @@ fn ssh_leads_to_a_computer_that_it_does_not_know_yet() {
 
     // The network is gone for a while. Then nothing is asked any more.
     process.kill();
-    assert!(matches!(carrying.join().unwrap(), Err(Unreached::Away(_))));
+    // What `ssh` has said about the key is not the reason.
+    let ended = Unreached::Away("the connection has ended".into());
+    assert_eq!(carrying.join().unwrap(), Err(ended));
     fs::write(home.join("sign"), "").unwrap();
     let (reaching, _) = server.reach(&Session::Known("one".into()), &asked, &[]);
     let _connected = carried(reaching.unwrap(), &line);

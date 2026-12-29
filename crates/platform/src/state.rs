@@ -111,6 +111,10 @@ pub struct PersistedState {
         skip_serializing_if = "Option::is_none"
     )]
     pub window: Option<WindowSize>,
+    /// The program begins again, so the next window restores unsaved texts without a
+    /// question.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub begins_again: bool,
     /// The profile in use, which `active_views` and `layout` belong to, and how
     /// the others were left. A session saved before there were profiles has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -347,6 +351,7 @@ mod tests {
                 height: 900.,
                 maximized: true,
             }),
+            begins_again: true,
             modules: BTreeMap::from([(
                 "sample.projects".into(),
                 serde_json::json!({ "open": ["/work/app"] }),

@@ -73,13 +73,13 @@ start_xvfb() {
 
 build_native_runner() {
     # Cargo reports the actual executable paths, including configured target directories.
-    cargo build --locked -p retrowork-demo -p retrowork-plugin-sample -p retrowork-testkit \
-        --message-format=json-render-diagnostics | python3 -c '
+    cargo build --locked -p retrowork-demo -p retrowork-helper -p retrowork-plugin-sample \
+        -p retrowork-testkit --message-format=json-render-diagnostics | python3 -c '
 import json
 import sys
 from pathlib import Path
 
-required = {"retrowork", "retrowork-plugin-sample", "retrowork-e2e"}
+required = {"retrowork", "retrowork-helper", "retrowork-plugin-sample", "retrowork-e2e"}
 binaries = {}
 for line in sys.stdin:
     message = json.loads(line)
@@ -239,7 +239,7 @@ fi
 step "License policy for private path dependencies"
 bash scripts/test-install-licenses.sh
 
-step "Line coverage (at least 90% across host, helper, platform, editor, projects, assistant, suggestions, test-writer, line-tests, comments, local-history, file-finder, cargo, ninja, language-server, rust, terminal, logs and log-stats, and at least 90% across host, platform, projects, cargo, logs and log-stats)"
+step "Line coverage (at least 90% across host, helper, platform, editor, projects, assistant, suggestions, test-writer, line-tests, comments, local-history, file-finder, remote, cargo, ninja, language-server, rust, terminal, logs and log-stats, and at least 90% across host, platform, projects, cargo, logs and log-stats)"
 bash scripts/test-coverage.sh
 bash scripts/coverage.sh
 

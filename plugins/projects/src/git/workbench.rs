@@ -870,7 +870,7 @@ mod tests {
         let shutdown = platform.begin_shutdown().unwrap();
         fs::write(goes_on, "").unwrap();
         let told = shutdown.shutdown(Duration::from_secs(5));
-        let problem = "The commit was not made: Git ended with Exited(1)";
+        let problem = "There is a problem with the last commit: Git ended with Exited(1)";
         assert_eq!(told, Err(problem.into()));
     }
 

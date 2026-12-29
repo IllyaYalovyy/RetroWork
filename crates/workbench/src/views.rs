@@ -61,6 +61,7 @@ pub fn row_icon(kind: RowKind) -> Icon {
         RowKind::Folder => IconName::Folder,
         RowKind::GeneratedSource => IconName::Sparkles,
         RowKind::File => IconName::FileText,
+        RowKind::Computer => IconName::Server,
         RowKind::Repository | RowKind::Branch { remote: false } => IconName::GitBranch,
         RowKind::Branch { remote: true } => IconName::Cloud,
         RowKind::Commit => IconName::GitCommitHorizontal,

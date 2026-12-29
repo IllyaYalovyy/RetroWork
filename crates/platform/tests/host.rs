@@ -12,10 +12,13 @@ use retrowork_host::{
     Route,
     files::{Files, Memory},
     place::Place,
+    task::ProcessSpec,
     work::{Link, Lost, Never, Question, Told, Work, Works},
 };
 use retrowork_platform::{
-    ActivationContext, ActivationError, CommandError, Module, ModuleManifest, Platform,
+    ActivationContext, ActivationError, CommandError, Module, ModuleManifest, ModuleResource,
+    Platform,
+    dap::{Client, requests::Command},
     host::{Host, Running},
 };
 use semver::Version;
@@ -104,7 +107,23 @@ impl Work for Lose {
 }
 
 /// Offers its services to the test.
-struct Tester(Rc<RefCell<Vec<Host>>>);
+#[derive(Clone, Default)]
+struct Tester {
+    hosts: Rc<RefCell<Vec<Host>>>,
+    owner: Rc<Owner>,
+}
+
+/// Keeps a work until the window closes. Nothing depends on it then.
+#[derive(Default)]
+struct Owner(RefCell<Option<Running>>);
+
+impl ModuleResource for Owner {
+    fn shutdown(&self) {
+        if let Some(work) = self.0.take() {
+            work.dismiss();
+        }
+    }
+}
 
 /// Seen by callbacks of [`Tester`] only when they run with its services.
 struct Known;
@@ -120,7 +139,8 @@ impl Module for Tester {
 
     fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
         cx.provide(Rc::new(Known))?;
-        *self.0.borrow_mut() = vec![cx.host(), cx.own_host()];
+        cx.manage(self.owner.clone());
+        self.hosts.replace(vec![cx.host(), cx.own_host()]);
         Ok(())
     }
 }
@@ -130,6 +150,7 @@ struct Fixture {
     platform: Platform,
     project: Host,
     own: Host,
+    owner: Rc<Owner>,
     files: Files,
 }
 
@@ -142,21 +163,24 @@ impl Fixture {
         retrowork_platform::works(&mut works);
         works.add::<Read>().add::<Count>().add::<Lose>();
         let project = Route::Here(Place::without_programs(Arc::clone(&files), works));
-        let hosts = Rc::default();
-        let platform = Platform::builder()
-            .module(Tester(Rc::clone(&hosts)))
+        let tester = Tester::default();
+        let mut platform = Platform::builder()
+            .module(tester.clone())
             .place(|works| {
                 let own: Files = Arc::new(Memory::new());
                 own.write(Path::new("/mine"), b"mine").unwrap();
                 Place::without_programs(own, works)
             })
-            .project(project)
+            .project("elsewhere", project)
             .build();
-        let [project, own] = hosts.take().try_into().ok().unwrap();
+        // What it asks by itself is not what a test waits for.
+        platform.settle(LIMIT);
+        let [project, own] = tester.hosts.take().try_into().ok().unwrap();
         Self {
             platform,
             project,
             own,
+            owner: tester.owner,
             files,
         }
     }
@@ -298,6 +322,16 @@ fn the_user_hears_what_is_lost_after_letting_go() {
         let shutdown = fixture.platform.begin_shutdown().unwrap();
         assert_eq!(shutdown.shutdown(LIMIT), Err(problem.into()));
         drop(work);
+
+        // Not when nothing depends on it.
+        let fixture = Fixture::new();
+        let work = fixture
+            .project
+            .start(Lose { is_late }, |_, _| panic!("it had no turn"));
+        assert!(is_late || fixture.platform.wait(LIMIT));
+        fixture.owner.0.replace(Some(work));
+        let shutdown = fixture.platform.begin_shutdown().unwrap();
+        assert_eq!(shutdown.shutdown(LIMIT), Ok(()));
     }
 }
 
@@ -346,6 +380,25 @@ fn a_work_that_breaks_off_says_so() {
     assert!(reason.contains("that number brings bad luck"), "{reason}");
     let error = CommandError::from(Lost::Disconnected("cable".into()));
     assert_eq!(error.to_string(), "the connection is lost: cable");
+}
+
+#[test]
+fn a_debugger_that_does_not_start_says_why() {
+    let mut fixture = Fixture::new();
+    let (heard, hear) = listener();
+    let spec = ProcessSpec::new("adapter", "/");
+    let adapter = Client::start(&fixture.project, spec, move |told, _| hear(told));
+    // It has ended already, and the window did not hear of it yet.
+    assert!(fixture.platform.wait(LIMIT));
+    std::thread::sleep(Duration::from_millis(20));
+    assert_eq!(adapter.request(Command::Threads), Ok(1));
+    fixture.pump_until(|| !heard.borrow().is_empty());
+    let [Told::Ended(Err(reason))] = &heard.take()[..] else {
+        panic!("only the end is told");
+    };
+    assert!(reason.contains("cannot start"), "{reason}");
+    let refused = adapter.request(Command::Threads).unwrap_err();
+    assert!(refused.contains("closed"), "{refused}");
 }
 
 #[test]

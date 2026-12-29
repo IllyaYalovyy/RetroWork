@@ -53,7 +53,7 @@ pub mod buttons;
 pub mod changes;
 pub mod command;
 mod computer;
-pub use computer::Computer;
+pub use computer::{Computer, TRASH_TOOL};
 pub mod config_files;
 pub mod contribution;
 pub mod core;
@@ -86,9 +86,11 @@ mod persistence;
 pub mod recovery;
 pub use named_folders::{NamedFolder, NamedFolders};
 pub use native::{NativeModel, NativeProvider, NativeValue};
+mod path_list;
 pub mod places;
 mod platform;
 pub mod profiles;
+mod program_questions;
 mod registry;
 pub mod resolve;
 pub use registry::Registry;
@@ -113,7 +115,8 @@ pub mod workspace_edit;
 
 pub use activation::{ActivationContext, ContributedExtension, ExtensionCommit};
 pub use command::{
-    Choice, CommandContext, CommandDefinition, CommandError, CommandSpec, SourceDefinition,
+    AddressCommand, Choice, CommandContext, CommandDefinition, CommandError, CommandSpec,
+    SourceDefinition,
 };
 pub use contribution::{
     ContextMenuItem, Contributions, DocumentFactory, DocumentObserver, KeyBinding, KeyChord,
@@ -139,7 +142,7 @@ pub use model::{
     FilterModel, Followed, Indentation, IndentationOrigin, InputAction, InputModel, MarkdownModel,
     NameKind, PropertyModel, Reveal, RowAction, RowKind, RowMark, RunState, Severity, SourceChoice,
     SourceChoiceEvent, SourceChoices, SourceModel, SourceStyle, TableColumn, TableModel, TableRow,
-    TextModel, TextPoint, Tone, TreeModel, TreeNode, ViewContent, ViewEvent, ViewProvider,
+    TextModel, TextPoint, Tone, TreeModel, TreeNode, Typed, ViewContent, ViewEvent, ViewProvider,
     nodes_to, typed_letters,
 };
 pub use module::{
@@ -183,6 +186,8 @@ pub fn works(works: &mut Works) {
         .add::<document_file::EnsureFile>()
         .add::<computer::DescribeComputer>()
         .add::<config_files::KeepTexts>()
+        .add::<path_list::ListFolder>()
+        .add::<places::FindNamed>()
         .add::<workspace_edit::CaptureFiles>()
         .add::<workspace_edit::EditFiles>()
         .add::<workspace_edit::RecoveredEdits>()

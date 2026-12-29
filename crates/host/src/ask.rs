@@ -10,7 +10,10 @@ use std::{
     fmt,
     io::{self, Read as _, Write as _},
     net::Shutdown,
-    os::unix::net::{UnixListener, UnixStream},
+    os::unix::{
+        net::{UnixListener, UnixStream},
+        process::parent_id,
+    },
     path::{Path, PathBuf},
     process::ExitCode,
     sync::{
@@ -64,7 +67,8 @@ pub(crate) fn main() -> Option<ExitCode> {
 fn pass_on(socket: &Path, question: &str, is_note: bool) -> io::Result<()> {
     let mut stream = UnixStream::connect(socket)?;
     let kind = if is_note { NOTE } else { QUESTION };
-    stream.write_all(&[&[kind], question.as_bytes()].concat())?;
+    let head = [&[kind][..], &parent_id().to_le_bytes()].concat();
+    stream.write_all(&[&head, question.as_bytes()].concat())?;
     stream.shutdown(Shutdown::Write)?;
     if is_note {
         return Ok(());
@@ -86,6 +90,8 @@ pub struct Asked {
     pub text: String,
     /// What it waits for.
     pub expects: Expects,
+    /// Whether it has just asked the same, so the answer was not right.
+    pub is_again: bool,
 }
 
 /// What a program that asks waits for.
@@ -160,21 +166,27 @@ impl Questions {
             .spawn(move || {
                 // Other questions of the window are not mistaken for these.
                 let mut number = fastrand::u64(..);
+                let mut last = None;
                 for stream in listener.incoming().flatten() {
                     if over.load(Ordering::SeqCst) {
                         return;
                     }
-                    let Ok((question, expects)) = read(&stream) else {
+                    let Ok((asker, text, expects)) = read(&stream) else {
                         continue;
                     };
                     number = number.wrapping_add(1);
+                    let mut is_again = false;
                     if expects != Expects::Nothing {
                         lock(&waits).insert(number, stream);
+                        let present = Some((asker, text.clone()));
+                        is_again = last == present;
+                        last = present;
                     }
                     asked(Asked {
                         number,
-                        text: question,
+                        text,
                         expects,
+                        is_again,
                     });
                 }
             })?;
@@ -201,38 +213,52 @@ impl Questions {
         .map(|(name, value)| (name.to_owned(), value))
     }
 
-    /// Gives an answer to the program that waits for it. One to another question changes
-    /// nothing.
-    pub fn answer(&self, answer: Answer) {
-        let stream = lock(&self.waiting).remove(&answer.number);
-        if let Some((mut stream, text)) = stream.zip(answer.text) {
+    /// Gives an answer to the program that waits for it. Returns false if the question is
+    /// not open any more, which changes nothing.
+    pub fn answer(&self, answer: Answer) -> bool {
+        let Some(mut stream) = lock(&self.waiting).remove(&answer.number) else {
+            return false;
+        };
+        if let Some(text) = answer.text {
             // The program that asked may have ended.
             let _ = stream.write_all(&[text.as_bytes(), &[ANSWERED]].concat());
         }
+        true
+    }
+
+    /// Whether a program waits for an answer.
+    pub fn are_open(&self) -> bool {
+        !lock(&self.waiting).is_empty()
+    }
+
+    /// Refuses to answer the questions that are open now.
+    pub fn refuse_all(&self) {
+        lock(&self.waiting).clear();
     }
 }
 
 impl Drop for Questions {
     fn drop(&mut self) {
         self.is_over.store(true, Ordering::SeqCst);
-        // The programs hear that nobody answers.
-        lock(&self.waiting).clear();
+        self.refuse_all();
         // Wakes the thread, which ends then.
         let _ = UnixStream::connect(self.folder.path().join(SOCKET));
     }
 }
 
-fn read(mut stream: &UnixStream) -> io::Result<(String, Expects)> {
+/// Returns the process that asks, and what.
+fn read(mut stream: &UnixStream) -> io::Result<(u32, String, Expects)> {
     stream.set_read_timeout(Some(ARRIVAL_LIMIT))?;
-    let mut kind = [0];
+    let (mut kind, mut asker) = ([0], [0; 4]);
     stream.read_exact(&mut kind)?;
+    stream.read_exact(&mut asker)?;
     let mut question = String::new();
     stream.read_to_string(&mut question)?;
     let expects = match kind {
         [NOTE] => Expects::Nothing,
         _ => Expects::of(&question),
     };
-    Ok((question, expects))
+    Ok((u32::from_le_bytes(asker), question, expects))
 }
 
 fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {

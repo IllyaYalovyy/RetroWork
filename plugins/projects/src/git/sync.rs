@@ -7,7 +7,7 @@ use std::{
 
 use gix::{ObjectId, config::Boolean};
 use retrowork_host::{
-    AtEnd, Stop,
+    AtEnd,
     files::TemporaryFolder,
     place::Place,
     task::{self, ProcessSpec, TaskOutcome},
@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     comparison::short,
-    mutation::{self, Printed, Writer},
+    mutation::{self, News, Say, Writer},
     repository,
     upstream::{Apart, Followed},
 };
@@ -81,19 +81,18 @@ pub(super) struct Fork {
 
 impl Work for DoTask {
     const NAME: &'static str = "do a task of Git";
-    type Request = Stop;
-    type Event = Printed;
+    type Request = Say;
+    type Event = News;
     /// Fails when Git cannot start, or when a pull cannot go on.
     type Answer = Result<TaskEnd, String>;
 
-    fn run(self, place: &Place, link: &Link<Stop, Printed>) -> Self::Answer {
-        let writer = Writer { place, link };
+    fn run(self, place: &Place, link: &Link<Say, News>) -> Self::Answer {
+        let writer = Writer::new(place, link).with_questions();
         let root = &*self.root;
         let Task::Run { args, merges, adds } = self.task else {
             return pull(&writer, root);
         };
         let mut spec = mutation::git(root).args(args);
-        spec.env.insert("GIT_TERMINAL_PROMPT".into(), "0".into());
         // Nobody could type into one, so messages stay as they are.
         spec.env.insert("GIT_EDITOR".into(), ":".into());
         let before = adds.then(|| head(root)).flatten();
@@ -139,8 +138,8 @@ fn current_branch(place: &Place, root: &Path) -> Result<String, String> {
 }
 
 /// Whether the user or the end of the window wants nothing more to begin.
-fn is_stopped(link: &Link<Stop, Printed>) -> bool {
-    link.is_over() || link.requests().try_recv().is_ok()
+fn is_stopped(link: &Link<Say, News>) -> bool {
+    link.is_over() || link.requests().try_iter().any(|say| say == Say::Stop)
 }
 
 fn pull(writer: &Writer<'_>, root: &Path) -> Result<TaskEnd, String> {
@@ -217,7 +216,7 @@ impl Source {
     }
 
     fn fetch(&self, root: &Path) -> ProcessSpec {
-        let mut fetch = mutation::git(root).args([
+        mutation::git(root).args([
             "fetch",
             "--no-all",
             "--no-recurse-submodules",
@@ -225,9 +224,7 @@ impl Source {
             "--",
             &self.remote,
             &format!("{}:{}", self.theirs, self.ours),
-        ]);
-        fetch.env.insert("GIT_TERMINAL_PROMPT".into(), "0".into());
-        fetch
+        ])
     }
 
     /// Finds out how to go on with the fetched commit.

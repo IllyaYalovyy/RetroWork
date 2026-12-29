@@ -43,6 +43,8 @@ pub struct ConfigFiles {
     files: RefCell<BTreeMap<PathBuf, ConfigFile>>,
     revision: Cell<u64>,
     keeper: RefCell<Option<Running<Keep>>>,
+    /// How many texts the keeper has to write and has not told of yet.
+    rewrites: Cell<usize>,
     /// How many times the files are still to be read.
     looks: Cell<usize>,
     /// What goes on after that.
@@ -94,17 +96,15 @@ impl ConfigFile {
         changes.map(|(_, taken_back)| taken_back).collect()
     }
 
-    /// Has the changes written that wait for earlier ones.
-    fn write_rest(&self, path: &Path, keeper: &Running<Keep>) {
-        if let (Some((written, count)), Some(Ok(text))) = (&self.written, &self.text)
-            && *count < self.changes.len()
-        {
-            keeper.send(Keep::Rewrite(Rewrite {
-                path: path.to_owned(),
-                from: Some(written.clone()),
-                text: text.clone(),
-            }));
-        }
+    /// The changes that wait for earlier ones.
+    fn rest(&self, path: &Path) -> Option<Rewrite> {
+        let (written, count) = self.written.as_ref()?;
+        let text = self.text.as_ref()?.as_ref().ok()?;
+        (*count < self.changes.len()).then(|| Rewrite {
+            path: path.to_owned(),
+            from: Some(written.clone()),
+            text: text.clone(),
+        })
     }
 }
 
@@ -138,8 +138,8 @@ impl ConfigFiles {
         self.wanted.borrow_mut().retain(|it| *it != wanted);
         let file = self.files.borrow_mut().remove(path);
         if let Some(keeper) = &*self.keeper.borrow() {
-            if let Some(file) = file {
-                file.write_rest(path, keeper);
+            if let Some(rest) = file.and_then(|file| file.rest(path)) {
+                self.rewrite(keeper, rest);
             }
             keeper.send(Keep::Forget(path.to_owned()));
         }
@@ -211,11 +211,24 @@ impl ConfigFiles {
 
     /// Follows the files no more. What the window has changed is still written.
     pub fn stop(&self) {
-        if let Some(keeper) = self.keeper.take() {
-            for (path, file) in &*self.files.borrow() {
-                file.write_rest(path, &keeper);
+        let Some(keeper) = self.keeper.take() else {
+            return;
+        };
+        for (path, file) in &*self.files.borrow() {
+            if let Some(rest) = file.rest(path) {
+                self.rewrite(&keeper, rest);
             }
         }
+        // Without a change, nothing can be lost with it.
+        if self.rewrites.take() == 0 {
+            keeper.dismiss();
+        }
+    }
+
+    /// Has a text written.
+    fn rewrite(&self, keeper: &Running<Keep>, rewrite: Rewrite) {
+        self.rewrites.set(self.rewrites.get() + 1);
+        keeper.send(Keep::Rewrite(rewrite));
     }
 
     /// The texts that the disk has, as far as the window knows.
@@ -292,11 +305,12 @@ impl ConfigFiles {
             return;
         }
         if let (Some(Ok(text)), Some(keeper)) = (&file.text, &*self.keeper.borrow()) {
-            keeper.send(Keep::Rewrite(Rewrite {
+            let rewrite = Rewrite {
                 path: path.to_owned(),
                 from: file.disk.clone().and_then(Result::ok),
                 text: text.clone(),
-            }));
+            };
+            self.rewrite(keeper, rewrite);
             file.written = Some((text.clone(), file.changes.len()));
         }
     }
@@ -311,6 +325,7 @@ impl ConfigFiles {
                 }
             }
             Kept::Rewritten(path, result) => {
+                self.rewrites.set(self.rewrites.get().saturating_sub(1));
                 if let Err((reason, taken_back)) = self.take_written(&path, result) {
                     tell_unwritten(&path, &reason, cx.shell);
                     taken_back.into_iter().for_each(|taken_back| taken_back(cx));
@@ -379,6 +394,7 @@ impl ConfigFiles {
     /// Takes back all changes that nobody writes any more.
     fn give_up(&self, reason: &str, cx: &mut CommandContext<'_>) {
         self.looks.set(0);
+        self.rewrites.set(0);
         tell_unwatched(reason, cx.shell);
         let mut given_up = Vec::new();
         for (path, file) in &mut *self.files.borrow_mut() {
@@ -389,6 +405,12 @@ impl ConfigFiles {
             }
         }
         given_up.into_iter().for_each(|taken_back| taken_back(cx));
+    }
+}
+
+impl Drop for ConfigFiles {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 

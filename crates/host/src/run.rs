@@ -99,10 +99,12 @@ pub fn run<R, E>(
     link: &Link<R, E>,
     told: impl FnMut(RunEvent),
 ) -> Result<RunEnd, String> {
-    run_with(place, spec, stdout_limit, link, AtEnd::Kill, told)
+    run_with(place, spec, stdout_limit, link, AtEnd::Kill, told, |_| true)
 }
 
-/// Does the same as [`run`] with a program that needs another end.
+/// Does the same as [`run`] with a program that needs another end. `heard` gets the
+/// requests that come while it runs, and tells whether it is to stop. It gets `None` when
+/// the window lets go.
 pub fn run_with<R, E>(
     place: &Place,
     spec: &ProcessSpec,
@@ -110,6 +112,7 @@ pub fn run_with<R, E>(
     link: &Link<R, E>,
     at_end: AtEnd,
     mut told: impl FnMut(RunEvent),
+    mut heard: impl FnMut(Option<R>) -> bool,
 ) -> Result<RunEnd, String> {
     let (send, events) = unbounded();
     let program = spawn_with_stdout_limit(place, spec, stdout_limit, move |event| {
@@ -118,25 +121,24 @@ pub fn run_with<R, E>(
     told(RunEvent::Started { pid: program.pid() });
     let mut program = Some(program);
     let nobody = never();
-    let mut requests = match at_end {
-        AtEnd::Wait => &nobody,
-        AtEnd::Kill | AtEnd::Stop => link.requests(),
-    };
+    let mut requests = link.requests();
     loop {
         let event = select! {
             recv(events) -> event => event,
             recv(requests) -> request => {
-                // The end of the program is still awaited, so that nothing runs on
-                // unnoticed.
-                if request.is_err() {
+                let is_over = request.is_err();
+                if is_over {
                     requests = &nobody;
                 }
-                match (&program, request, at_end) {
-                    (Some(running), Ok(_), _) | (Some(running), Err(_), AtEnd::Stop) => {
-                        running.cancel();
-                    }
+                let stops = heard(request.ok()) || is_over;
+                // The end of the program is still awaited, so that nothing runs on
+                // unnoticed.
+                match (at_end, &program) {
+                    (AtEnd::Wait, _) => {}
                     // Dropping it kills the program.
-                    _ => program = None,
+                    (AtEnd::Kill, _) if is_over => program = None,
+                    (_, Some(running)) if stops => running.cancel(),
+                    _ => {}
                 }
                 continue;
             }

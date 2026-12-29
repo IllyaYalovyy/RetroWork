@@ -35,6 +35,8 @@ pub(super) fn question(word: &str, name: String, problem: Option<String>) -> Nam
         name,
         selected: NamePart::All,
         problem,
+        is_secret: false,
+        cancel: None,
         command: CommandId::literal(COMMAND_RENAME),
         args: Default::default(),
     }

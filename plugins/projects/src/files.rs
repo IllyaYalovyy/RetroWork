@@ -4,11 +4,11 @@
 
 mod paths;
 
-pub(crate) use paths::{Destination, FindDestination, FindModule, MakeFolder, Trash};
+pub(crate) use paths::{Delete, Destination, FindDestination, FindModule, MakeFolder};
 
 use super::*;
 use retrowork_editor::move_source;
-use retrowork_platform::{DesktopRequest, FocusTarget, NamePart, NameRequest, Question};
+use retrowork_platform::{Answer, DesktopRequest, FocusTarget, NamePart, NameRequest, Question};
 use serde_json::{Value, json};
 
 /// The projects plugin's command to create a file in a folder of a tree.
@@ -29,6 +29,70 @@ pub(super) const COMMAND_SHOW: &str = "projects.show-file";
 /// The argument of a command for paths that is about the document in front, not about
 /// the highlighted row.
 const IN_FRONT: &str = "in-front";
+
+/// Asks whether to move something to the trash, or to delete it for good if there is a
+/// `problem` with that.
+fn ask_deletion(
+    item: Item,
+    problem: Option<String>,
+    cx: &mut CommandContext<'_>,
+) -> Result<(), CommandError> {
+    let (name, path) = (item.name(), item.path.display());
+    let what = match item.is_folder {
+        true => "the folder and everything in it",
+        false => "the file",
+    };
+    let question = match &problem {
+        None => Question {
+            kind: "delete-file",
+            title: format!("Delete {name}?"),
+            detail: format!("This moves {what} to the trash.\n{path}"),
+            agree: "Move to Trash",
+            enter: Answer::Agree,
+        },
+        Some(problem) => Question {
+            kind: "delete-for-good",
+            title: format!("Delete {name} for good?"),
+            detail: format!("{problem}. This deletes {what} for good.\n{path}"),
+            agree: "Delete for Good",
+            enter: Answer::Cancel,
+        },
+    };
+    let for_good = problem.is_some();
+    cx.confirm_action(question, move |cx| {
+        let delete = Delete {
+            path: item.path.clone().into(),
+            for_good,
+        };
+        let deleted = move |deleted: Result<(), String>, cx: &mut CommandContext<'_>| {
+            if deleted.is_ok() {
+                cx.shell.close_files(&item.path);
+                cx.shell.set_status(match for_good {
+                    true => format!("Deleted {name}"),
+                    false => format!("Moved {name} to the trash"),
+                });
+            }
+            if let Some(workspace) = cx.services.get::<ProjectWorkspace>() {
+                workspace.files_changed(item.project);
+            }
+            match deleted {
+                Err(reason) if !for_good => {
+                    let problem = format!("The trash does not take {name}: {reason}");
+                    if let Err(error) = ask_deletion(item, Some(problem), cx) {
+                        cx.shell.report_failure(error.to_string());
+                    }
+                }
+                Err(reason) => {
+                    (cx.shell).report_failure(format!("Cannot delete {name}: {reason}"));
+                }
+                Ok(()) => {}
+            }
+        };
+        cx.services.host().ask(delete, deleted).detach();
+        Ok(())
+    })
+    .map_err(CommandError::failed)
+}
 
 /// The file of the document in front.
 fn front_file(shell: &Shell) -> Result<&Path, String> {
@@ -72,6 +136,8 @@ impl Item {
                 NamePart::Stem
             },
             problem: None,
+            is_secret: false,
+            cancel: None,
             command: CommandId::literal(COMMAND_RENAME_FILE),
             args: self.args(),
         }
@@ -91,6 +157,8 @@ impl Item {
             name: self.within(path),
             selected: NamePart::Folder,
             problem,
+            is_secret: false,
+            cancel: None,
             command: CommandId::literal(MOVE),
             args: self.args(),
         }
@@ -401,24 +469,17 @@ impl ProjectWorkspace {
         Ok(())
     }
 
-    /// Asks whether to move the highlighted file or folder to the trash, and
-    /// closes its documents once that is done.
+    /// Asks whether to delete the highlighted file or folder, and closes its documents
+    /// once that is done.
     fn delete(&self, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
         let item = self.item().map_err(CommandError::failed)?;
-        let name = item.name();
-        let Item {
-            project,
-            root,
-            path,
-            is_folder,
-        } = item;
-        if path == root {
+        if item.path == item.root {
             return Err(CommandError::failed(
                 "The folder of an open project cannot be deleted here",
             ));
         }
         let edited = cx.shell.documents().iter().find(|document| {
-            (document.backing_file()).is_some_and(|file| file.starts_with(&path))
+            (document.backing_file()).is_some_and(|file| file.starts_with(&item.path))
                 && (document.provider.session()).is_some_and(|session| session.status().dirty)
         });
         if let Some(document) = edited {
@@ -427,39 +488,10 @@ impl ProjectWorkspace {
                 document.title
             )));
         }
-        let what = if is_folder {
-            "the folder and everything in it"
-        } else {
-            "the file"
-        };
-        let question = Question {
-            kind: "delete-file",
-            title: format!("Delete {name}?"),
-            detail: format!("This moves {what} to the trash.\n{}", path.display()),
-            agree: "Move to Trash",
-            enter: retrowork_platform::Answer::Agree,
-        };
-        cx.confirm_action(question, move |cx| {
-            let question = Trash(path.clone().into());
-            let moved = move |moved: Result<(), String>, cx: &mut CommandContext<'_>| {
-                match moved {
-                    Ok(()) => {
-                        cx.shell.close_files(&path);
-                        cx.shell.set_status(format!("Moved {name} to the trash"));
-                    }
-                    Err(error) => {
-                        let error = format!("Cannot delete {name}: {error}");
-                        cx.shell.report_failure(error);
-                    }
-                }
-                if let Some(workspace) = cx.services.get::<Self>() {
-                    workspace.files_changed(project);
-                }
-            };
-            cx.services.host().ask(question, moved).detach();
-            Ok(())
-        })
-        .map_err(CommandError::failed)
+        let computer = cx.shell.computer();
+        let on = || (computer.name.as_ref()).map_or("this computer".into(), Clone::clone);
+        let problem = (computer.lacks_trash).then(|| format!("There is no trash on {}", on()));
+        ask_deletion(item, problem, cx)
     }
 
     /// The path that a command is about, whether it is a folder, and the project it is in.
@@ -736,6 +768,8 @@ fn creation_request(is_folder: bool, directory: &str) -> NameRequest {
         name: String::new(),
         selected: NamePart::Stem,
         problem: None,
+        is_secret: false,
+        cancel: None,
         command: CommandId::literal(command),
         args: args.into_iter().collect(),
     }

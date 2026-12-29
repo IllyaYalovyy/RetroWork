@@ -18,6 +18,8 @@ use retrowork_platform::{ChooserCommand, ChooserModel, ChooserRow};
 pub(super) struct OpenChooser {
     view: ViewId,
     state: Entity<CommandState>,
+    /// The number of the text that its module has put into the field.
+    change: u64,
 }
 
 impl Workbench {
@@ -36,7 +38,23 @@ impl Workbench {
             window,
             cx,
         );
-        self.chooser = Some(OpenChooser { view, state });
+        self.chooser = Some(OpenChooser {
+            view,
+            state,
+            change: 0,
+        });
+        self.change_chooser_text(window, cx);
+    }
+
+    /// Puts the text of the module into the field, if it has a new one.
+    pub(super) fn change_chooser_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let typed = self.chooser_model().and_then(|model| model.typed);
+        if let Some((chooser, typed)) = self.chooser.as_mut().zip(typed)
+            && chooser.change != typed.change
+        {
+            chooser.change = typed.change;
+            (chooser.state).update(cx, |state, cx| state.set_query(typed.text, window, cx));
+        }
     }
 
     /// Closes the list, which returns the keyboard to what had it.

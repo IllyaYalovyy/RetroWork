@@ -617,6 +617,51 @@ rebase, whose commits keep their messages. **Abort** brings back what was there
 before the merge, and Git > **Skip This Commit** leaves a commit out of a rebase.
 Both ask first.
 
+## Projects on other computers and in containers
+
+**File > Open on Another Computer…** opens a window whose projects are somewhere else: on
+a computer that you reach with `ssh`, or in a container that runs in Podman or Docker. The
+list has the computers of your `~/.ssh/config` and the containers that run now. You can
+also type a name, such as `me@example.org` or `podman:tools`. In a terminal,
+`retrowork --on me@example.org work/app` does the same.
+
+The window, what you type and your settings stay on your computer, so typing is as fast as
+ever. The files, Git, Cargo, rust-analyzer, the debugger, searches and terminals are
+those of the other one. Each computer has a window and a session of its own.
+
+You install nothing there. RetroWork copies a helper into `~/.cache/retrowork` when it is
+not there yet, and talks to it through `ssh`, `podman` or `docker`. The other computer needs:
+
+- Linux on x86-64 or 64-bit ARM, and a home folder that you can write to. If its type of
+  processor differs from yours, install RetroWork with `--all-helpers`;
+- the tools of your projects, such as Git, the Rust toolchain with `rust-analyzer`, and GDB.
+
+RetroWork uses your own `ssh`, with its settings and keys. Each window has a connection of
+its own, also when your terminals share one. What `ssh` or Git there want to know, such as
+a passphrase or whether to trust a new computer, they ask in a dialog.
+
+The status bar names the computer. When the connection is gone, because your laptop slept
+or the network changed, go on typing. What runs there runs on, and what you save arrives
+once RetroWork is connected again, which it does by itself. If `ssh` needs an answer for
+that, the status bar says so, and a click on the name offers **Answer…**. The same menu has
+**Connect Now**. If the helper itself has ended, for example because the other computer
+was started again, RetroWork offers to begin again with the same files and your unsaved
+text. If you want to do that later, choose **Connect Now** then.
+
+A click on `http://localhost:8080` in a terminal or in the output opens the page of the
+program there in the browser here. For any other program, click the computer's name and
+choose **Forward a Port…**.
+
+Some things are different there:
+
+- *Open Containing Folder* and *Open Generated Documentation* are not available, as other
+  programs here do not see these files. *Open in External Terminal* opens a terminal here
+  that is connected with the other computer.
+- *Delete* deletes for good after a question that says so, if there is no trash.
+- A program with a window of its own cannot show it here.
+- Most containers do not allow the isolated copy in which RetroWork tries a test that a
+  model has written.
+
 ## Start with files or folders
 
 ```sh
@@ -1870,6 +1915,7 @@ UI test; [docs/quality.md](docs/quality.md) explains the gates and budgets.
 | `plugins/rust` | Bundled module: the rust-analyzer adapter for Cargo workspaces and standalone packages. |
 | `plugins/cargo` | Bundled module: the Cargo provider (`cargo metadata`, JSON compiler messages). |
 | `plugins/ninja` | Bundled module: Ninja discovery, shared actions and a custom Clean action. |
+| `plugins/remote` | Bundled module: windows for projects on other computers and in containers, and the connection to them. |
 | `plugins/logs` | Bundled module: log sources, records table, filter, record detail. |
 | `plugins/log-stats` | Bundled module built only on public APIs: statistics view and summary command. |
 | `plugins/external-sample` | Out-of-process plugin executable; shares no code with RetroWork. |

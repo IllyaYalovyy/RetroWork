@@ -153,6 +153,7 @@ impl Choice {
         };
         ChooserModel {
             placeholder,
+            typed: None,
             rows: self.rows.clone(),
             busy: self.branches.is_none(),
             empty_hint: match &self.branches {
@@ -392,6 +393,8 @@ impl Git {
             name,
             selected: NamePart::All,
             problem: None,
+            is_secret: false,
+            cancel: None,
             command: CommandId::literal(NEW),
             args,
         })

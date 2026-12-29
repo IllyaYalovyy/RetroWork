@@ -529,6 +529,7 @@ impl Automation {
 }
 
 /// Where the things a run needs are.
+#[derive(Clone)]
 pub struct Setup {
     /// The application executable under test.
     pub demo: PathBuf,

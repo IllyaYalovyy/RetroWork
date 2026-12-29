@@ -50,9 +50,9 @@ use gpui::{
     uniform_list,
 };
 use retrowork_platform::{
-    CommandId, DesktopRequest, FocusTarget, Followed, InputModel, KeyChord, MenuId, Platform,
-    PropertyModel, Setting, TableModel, TextModel, Tone, TreeModel, ViewAction, ViewContent,
-    ViewEvent, ViewId, ViewLocation, ViewTarget,
+    AddressCommand, CommandId, DesktopRequest, FocusTarget, Followed, InputModel, KeyChord, MenuId,
+    Platform, PropertyModel, Setting, TableModel, TextModel, Tone, TreeModel, ViewAction,
+    ViewContent, ViewEvent, ViewId, ViewLocation, ViewTarget,
     core::COMMAND_EXIT,
     own_log::{Watched, complain},
 };
@@ -125,6 +125,18 @@ fn open_test_workbench(
     });
     cx.run_until_parked();
     (futures::FutureExt::now_or_never(opening).expect("the window opened")).unwrap()
+}
+
+/// Lets all that waits happen, and draws the window for a test.
+#[cfg(test)]
+fn draw(cx: &mut gpui::TestAppContext, window: AnyWindowHandle) {
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.simulate_next_frame(cx);
+        window.refresh();
+        window.draw(cx).clear(cx);
+    })
+    .unwrap();
 }
 
 /// Scroll position of one row of tabs, and the tab last scrolled into view with
@@ -856,7 +868,8 @@ impl Workbench {
         // The title of a review has the name of the project already.
         let project = (shell.named_folders().title(file))
             .filter(|project| file.is_some() || !front.contains(project));
-        let parts = [Some(front), project, self.name.as_deref()];
+        let computer = shell.computer().name.as_deref();
+        let parts = [Some(front), project, computer, self.name.as_deref()];
         let parts: Vec<_> = (parts.into_iter().flatten())
             .filter(|part| !part.is_empty())
             .collect();
@@ -881,6 +894,7 @@ impl Workbench {
             self.enter_form_field(view, field, window, cx);
         }
         self.change_name_dialog(window, cx);
+        self.change_chooser_text(window, cx);
         if self.dialog_open {
             // A module can close its dialog at any time, for example when a
             // worker has finished.
@@ -904,15 +918,27 @@ impl Workbench {
             }
             return;
         }
-        match self.platform.shell_mut().take_desktop_request() {
+        let mut request = self.platform.shell_mut().take_desktop_request();
+        if let Some(DesktopRequest::Browse(address)) = &request
+            && let Some(command) = self.platform.services().get::<AddressCommand>()
+        {
+            let address = serde_json::json!({ "address": address });
+            // It reports itself when it fails.
+            let _ = self.platform.execute(&command.0, Some(&address));
+            request = self.platform.shell_mut().take_desktop_request();
+        }
+        match request {
             Some(DesktopRequest::Open(path)) => {
-                if let Ok(url) = url::Url::from_file_path(&path) {
+                let shell = self.platform.shell_mut();
+                if let Err(reason) = shell.desktop_has_projects() {
+                    shell.report_failure(reason);
+                } else if let Ok(url) = url::Url::from_file_path(&path) {
                     cx.open_url(url.as_str());
                     (self.platform.shell_mut().trace_mut())
                         .record("desktop.open-url", url.as_str());
                 }
             }
-            Some(DesktopRequest::Browse(address)) => {
+            Some(DesktopRequest::Browse(address) | DesktopRequest::BrowseHere(address)) => {
                 cx.open_url(&address);
                 (self.platform.shell_mut().trace_mut()).record("desktop.open-url", address);
             }
@@ -1050,6 +1076,8 @@ impl Workbench {
             self.offer_recovery(offer, window, cx);
         } else if let Some(view) = self.platform.shell().active_view(ViewLocation::Dialog) {
             self.show_dialog_view(view.clone(), window, cx);
+        } else if let Some(question) = self.platform.program_question() {
+            self.ask_name(question, window, cx);
         } else {
             self.offer_new_refusals(window, cx);
         }

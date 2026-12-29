@@ -2,7 +2,10 @@
 
 use std::cell::Cell;
 
-use retrowork_host::work::{Never, Told, Work};
+use retrowork_host::{
+    ask::Asked,
+    work::{Never, Told, Work},
+};
 use retrowork_platform::{
     Answer, CommandDefinition, InputAction, InputModel, MenuContext, Question, core,
     document_file::FileIdentity,
@@ -19,15 +22,30 @@ use super::{
 };
 use crate::git::{
     commit::{LastCommit, MakeCommit, ReadLastCommit, UndoCommit},
-    mutation::{FindInGit, Found, Printed, RESOLVED, STALE, Seen, Version, WriteFile},
+    mutation::{FindInGit, Found, News, RESOLVED, STALE, Say, Seen, Version, WriteFile},
 };
 
 const MAX_MESSAGE_BYTES: usize = 64 * 1024;
+
+/// Something that Git does or did, which can need answers of the user.
+pub(super) type GitWork = Rc<RefCell<Option<Running<Say>>>>;
+
+/// Lets the user answer a question of what `work` does.
+pub(super) fn ask(title: &str, asked: Asked, work: &GitWork, cx: &mut CommandContext<'_>) {
+    let work = Rc::clone(work);
+    cx.ask_for_program(title, asked, move |answer| {
+        if let Some(running) = &*work.borrow() {
+            running.send(Say::Answer(answer));
+        }
+    });
+}
 
 #[derive(Default)]
 pub(super) struct Actions {
     /// Whether Git does something for the user.
     pub(super) busy: Cell<bool>,
+    /// The last write that it did.
+    writing: GitWork,
     input_root: RefCell<Option<PathBuf>>,
     input_revision: Cell<u64>,
     drafts: RefCell<BTreeMap<PathBuf, String>>,
@@ -534,7 +552,7 @@ impl Git {
 
     /// Lets Git write, and gives the answer to `done`. No other operation of Git can begin
     /// before. What Git prints goes to Output.
-    pub(super) fn write<W: Work<Event = Printed>>(
+    pub(super) fn write<W: Work<Request = Say, Event = News>>(
         &self,
         write: W,
         done: impl FnOnce(&Git, W::Answer, &mut CommandContext<'_>) + 'static,
@@ -543,9 +561,14 @@ impl Git {
         self.actions.busy.set(true);
         let mut done = Some(done);
         let running = self.host.start(write, move |told, cx| match told {
-            Told::Event(lines) => {
+            Told::Event(News::Printed(lines)) => {
                 let lines = (lines.iter()).map(|line| TextLine::output(line, Tone::Normal));
                 cx.shell.output().extend(lines);
+            }
+            Told::Event(News::Asks(asked)) => {
+                if let Some(git) = cx.services.get::<Git>() {
+                    ask("Git", asked, &git.actions.writing, cx);
+                }
             }
             Told::Ended(answer) => {
                 if let Some((git, done)) = cx.services.get::<Git>().zip(done.take()) {
@@ -554,7 +577,7 @@ impl Git {
                 }
             }
         });
-        running.detach();
+        self.actions.writing.replace(Some(running));
         Ok(())
     }
 

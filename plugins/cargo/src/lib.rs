@@ -141,6 +141,9 @@ const CLIPPY: &str = "cargo.clippy";
 const CLEAN: &str = "cargo.clean";
 const DOC: &str = "cargo.doc";
 
+/// Has a shell start a program in the folder that comes before it. Not every `env` can.
+const CHANGE_FOLDER: &str = r#"cd "$0" && exec "$@""#;
+
 /// `text` as a value in the configuration of Cargo.
 fn quoted(text: &str) -> String {
     toml::Value::String(text.to_owned()).to_string()
@@ -1095,9 +1098,8 @@ impl ProjectProvider for CargoProvider {
                     args.push(format!("--target={triple}"));
                 }
                 // Written without spaces, so the command line reads as typed.
-                let runner: Vec<String> = ["env", "-C", &directory.to_string_lossy()]
-                    .map(quoted)
-                    .to_vec();
+                let runner = ["sh", "-c", CHANGE_FOLDER, &directory.to_string_lossy()];
+                let runner: Vec<String> = runner.map(quoted).to_vec();
                 args.push(format!(
                     "--config=target.{}.runner=[{}]",
                     quoted(&triple),
@@ -1830,6 +1832,7 @@ mod tests {
         // Tests run from Cargo in the workspace, and a runner for the exact
         // target triple starts each test executable in the directory. The
         // command names the host triple, so Cargo cannot pick another.
+        let in_data = r#"["sh","-c",'cd "$0" && exec "$@"',"/data"]"#;
         let test = Request {
             action: &ActionId::TEST,
             ..elsewhere
@@ -1842,8 +1845,7 @@ mod tests {
                 .into_iter()
                 .chain([
                     "--target=x86_64-unknown-linux-gnu".to_owned(),
-                    r#"--config=target."x86_64-unknown-linux-gnu".runner=["env","-C","/data"]"#
-                        .to_owned()
+                    format!("--config=target.\"x86_64-unknown-linux-gnu\".runner={in_data}")
                 ])
                 .collect::<Vec<_>>()
         );
@@ -1872,9 +1874,9 @@ mod tests {
                 },
             )
             .unwrap();
-        assert!(tested.args.contains(
-            &r#"--config=target."wasm32-wasip1".runner=["env","-C","/data"]"#.to_owned()
-        ));
+        assert!((tested.args).contains(&format!(
+            "--config=target.\"wasm32-wasip1\".runner={in_data}"
+        )));
         let targets: Vec<&String> = (tested.args.iter())
             .filter(|arg| arg.starts_with("--target"))
             .collect();

@@ -48,14 +48,14 @@ refuse() {
     exit 125
 }
 mount -t overlay overlay -o "lowerdir=$1,upperdir=$2,workdir=$3,userxattr" "$1" &&
-mount --bind "$4" "$5" || exit 125
+mount --bind "$4" "$5" || refuse
 mount --all --fstab "$9" 2> /dev/null
 while IFS= read -r line; do
     [ ! -S "${line#??}" ] || refuse
 done < "$9"
-mount -o remount,bind,ro=recursive / || exit 125
+mount -o remount,bind,ro=recursive / || refuse
 for folder in "$1" "$5" /proc; do
-    mount -o remount,bind,rw=recursive "$folder" || exit 125
+    mount -o remount,bind,rw=recursive "$folder" || refuse
 done
 open=0
 while read -r _ _ _ _ folder options _; do

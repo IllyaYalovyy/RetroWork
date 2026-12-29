@@ -7619,6 +7619,7 @@ dependencies = [
  "retrowork-ninja",
  "retrowork-platform",
  "retrowork-projects",
+ "retrowork-remote",
  "retrowork-rust",
  "retrowork-suggestions",
  "retrowork-terminal",
@@ -7688,10 +7689,13 @@ dependencies = [
  "retrowork-ninja",
  "retrowork-platform",
  "retrowork-projects",
+ "retrowork-remote",
  "retrowork-rust",
  "retrowork-suggestions",
  "retrowork-terminal",
  "retrowork-test-writer",
+ "semver",
+ "serde_json",
  "tempfile",
 ]
 
@@ -7868,6 +7872,24 @@ dependencies = [
  "tempfile",
  "toml 0.8.23",
  "toml_edit 0.25.19+spec-1.1.0",
+ "url",
+]
+
+[[package]]
+name = "retrowork-remote"
+version = "0.8.9"
+dependencies = [
+ "crossbeam-channel",
+ "fastrand",
+ "glob",
+ "retrowork-host",
+ "retrowork-platform",
+ "semver",
+ "serde",
+ "serde_bytes",
+ "serde_json",
+ "shlex",
+ "tempfile",
  "url",
 ]
 

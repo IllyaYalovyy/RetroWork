@@ -21,7 +21,7 @@ use crate::place::Place;
 /// `path`, which lists them like the variable `PATH`. A relative folder begins where
 /// RetroWork was started.
 pub fn find(place: &Place, name: &str, path: &OsStr) -> Option<PathBuf> {
-    std::env::split_paths(path)
+    (std::env::split_paths(path).filter(|_| place.has_programs()))
         .filter_map(|folder| std::path::absolute(folder.join(name)).ok())
         .find(|file| {
             place.files().is_file(file)

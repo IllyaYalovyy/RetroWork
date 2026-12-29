@@ -50,10 +50,12 @@ impl Listening {
     }
 
     fn answer(&self, asked: &Asked, text: Option<&str>) {
-        self.questions.answer(Answer {
+        let answer = Answer {
             number: asked.number,
             text: text.map(Into::into),
-        });
+        };
+        assert!(self.questions.answer(answer.clone()));
+        assert!(!self.questions.answer(answer), "it has an answer");
     }
 }
 
@@ -97,8 +99,25 @@ fn several_programs_can_ask_at_the_same_time() {
     let second = listening.start("\"$SSH_ASKPASS\" second");
     listening.answer(&listening.next(), Some("2"));
     assert_eq!(end(second), (Some(0), "2\n".into()));
+    assert!(listening.questions.are_open());
     listening.answer(&asked, Some("1"));
+    assert!(!listening.questions.are_open());
     assert_eq!(end(first), (Some(0), "1\n".into()));
+}
+
+#[test]
+fn a_program_that_asks_the_same_again_got_a_wrong_answer() {
+    let listening = Listening::new();
+    // One key can be for the computer and for another one on the way there.
+    for _ in 0..2 {
+        let asking = listening.start("for _ in 1 2; do \"$SSH_ASKPASS\" question; done; :");
+        for is_again in [false, true] {
+            let asked = listening.next();
+            assert_eq!(asked.is_again, is_again);
+            listening.answer(&asked, Some("1"));
+        }
+        assert_eq!(end(asking), (Some(0), "1\n1\n".into()));
+    }
 }
 
 #[test]
@@ -116,6 +135,11 @@ fn a_note_waits_for_no_answer() {
 #[test]
 fn nobody_waits_for_an_answer_when_it_is_over() {
     let listening = Listening::new();
+    let asking = listening.start("\"$SSH_ASKPASS\" question");
+    listening.next();
+    listening.questions.refuse_all();
+    assert_eq!(end(asking), (Some(1), "".into()));
+
     let asking = listening.start("\"$SSH_ASKPASS\" question");
     listening.next();
     let (_, program) = (listening.questions.environment())

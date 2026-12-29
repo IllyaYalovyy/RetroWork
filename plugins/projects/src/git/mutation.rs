@@ -3,6 +3,7 @@
 mod index_edit;
 
 use std::{
+    cell::RefCell,
     collections::BTreeMap,
     io::Write as _,
     path::{Path, PathBuf},
@@ -12,7 +13,9 @@ use std::{
 
 use gix::ObjectId;
 use retrowork_host::{
-    AtEnd, RawPath, RunEvent, Stop,
+    AtEnd, RawPath, RunEvent,
+    ask::{Answer, Asked, Questions},
+    errands::Errands,
     files::{Files, Identity, Metadata, TemporaryFile, TemporaryFolder},
     place::Place,
     run_with,
@@ -129,29 +132,93 @@ pub(super) fn checked(output: CapturedBytes) -> Result<Vec<u8>, String> {
     })
 }
 
-/// What Git and its hooks print during a write, line by line.
-pub(super) type Printed = Vec<OutputLine>;
+/// What the user says to Git during a write.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum Say {
+    /// It is to stop.
+    Stop,
+    /// The answer to a question.
+    Answer(Answer),
+}
+
+/// What Git tells during a write.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum News {
+    /// What it and its hooks print, line by line.
+    Printed(Vec<OutputLine>),
+    /// A program that it runs needs to know something, such as a password.
+    Asks(Asked),
+}
 
 /// Runs the programs of a write, for as long as they need. The window gets what they
 /// print.
 pub(super) struct Writer<'a> {
     pub(super) place: &'a Place,
-    pub(super) link: &'a Link<Stop, Printed>,
+    pub(super) link: &'a Link<Say, News>,
+    questions: RefCell<Option<Questions>>,
 }
 
-impl Writer<'_> {
+impl<'a> Writer<'a> {
+    pub(super) fn new(place: &'a Place, link: &'a Link<Say, News>) -> Self {
+        Self {
+            place,
+            link,
+            questions: RefCell::default(),
+        }
+    }
+
+    /// Lets the programs ask the user.
+    pub(super) fn with_questions(self) -> Self {
+        if let Some(errands) = self.place.shared::<Errands>().next() {
+            let teller = self.link.teller();
+            let questions = Questions::listen(self.files(), errands, move |asked| {
+                teller.tell(News::Asks(asked));
+            });
+            // Without them, a program fails when it needs to know something.
+            self.questions.replace(questions.ok());
+        }
+        self
+    }
+
     fn files(&self) -> &Files {
         self.place.files()
     }
 
     pub(super) fn run(&self, mut spec: ProcessSpec, at_end: AtEnd) -> Result<TaskOutcome, String> {
         spec.merge_output = true;
+        // The output takes no input, so a question there would never end.
+        spec.env.insert("GIT_TERMINAL_PROMPT".into(), "0".into());
+        if let Some(questions) = &*self.questions.borrow() {
+            spec.env.extend(questions.environment());
+        }
         let told = |event| {
             if let RunEvent::Output(lines) = event {
-                self.link.tell(lines);
+                self.link.tell(News::Printed(lines));
             }
         };
-        let end = run_with(self.place, &spec, MAX_LINE_BYTES, self.link, at_end, told)?;
+        let heard = |say| match say {
+            Some(Say::Stop) => true,
+            Some(Say::Answer(answer)) => {
+                if let Some(questions) = &*self.questions.borrow() {
+                    questions.answer(answer);
+                }
+                false
+            }
+            None => {
+                // Nobody answers any more.
+                self.questions.take();
+                false
+            }
+        };
+        let end = run_with(
+            self.place,
+            &spec,
+            MAX_LINE_BYTES,
+            self.link,
+            at_end,
+            told,
+            heard,
+        )?;
         Ok(end.outcome)
     }
 
@@ -194,12 +261,12 @@ pub(crate) struct WriteIndex {
 
 impl Work for WriteIndex {
     const NAME: &'static str = "write the index of Git";
-    type Request = Stop;
-    type Event = Printed;
+    type Request = Say;
+    type Event = News;
     type Answer = Result<Option<String>, String>;
 
-    fn run(self, place: &Place, link: &Link<Stop, Printed>) -> Self::Answer {
-        let writer = &Writer { place, link };
+    fn run(self, place: &Place, link: &Link<Say, News>) -> Self::Answer {
+        let writer = &Writer::new(place, link);
         let (root, paths) = (&*self.root, &self.paths[..]);
         let stages = match &self.write {
             Write::Add => true,
@@ -222,15 +289,17 @@ impl Work for WriteIndex {
         Err(lost.into())
     }
 
-    fn unheard(told: Told<&Printed, &Self::Answer>) -> Option<String> {
+    fn unheard(told: Told<&News, &Self::Answer>) -> Option<String> {
         unmade(told)
     }
 }
 
 /// What the user has to know of a write that nobody waits for any more.
-fn unmade<T>(told: Told<&Printed, &Result<T, String>>) -> Option<String> {
+fn unmade<T>(told: Told<&News, &Result<T, String>>) -> Option<String> {
     match told {
-        Told::Ended(Err(reason)) => Some(format!("The last change in Git was not made: {reason}")),
+        Told::Ended(Err(reason)) => Some(format!(
+            "There is a problem with the last change in Git: {reason}"
+        )),
         _ => None,
     }
 }
@@ -266,12 +335,12 @@ pub(crate) struct Written {
 
 impl Work for WriteFile {
     const NAME: &'static str = "write a file with Git";
-    type Request = Stop;
-    type Event = Printed;
+    type Request = Say;
+    type Event = News;
     type Answer = Result<Written, String>;
 
-    fn run(self, place: &Place, link: &Link<Stop, Printed>) -> Self::Answer {
-        let writer = &Writer { place, link };
+    fn run(self, place: &Place, link: &Link<Say, News>) -> Self::Answer {
+        let writer = &Writer::new(place, link);
         let (files, file) = (place.files(), self.target.file());
         let lost = working_text(files, &file).ok().flatten();
         match self.version {
@@ -293,7 +362,7 @@ impl Work for WriteFile {
         Err(lost.into())
     }
 
-    fn unheard(told: Told<&Printed, &Self::Answer>) -> Option<String> {
+    fn unheard(told: Told<&News, &Self::Answer>) -> Option<String> {
         unmade(told)
     }
 }

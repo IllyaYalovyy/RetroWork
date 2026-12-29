@@ -119,15 +119,17 @@ fn connect(version: &str, session: &str, before: Option<&[&str]>) -> io::Result<
         Err(error) => return say(FAILED, &error.to_string()),
     };
     let socket = folder.join(session);
-    let agent = lead_to_agent(&socket);
     let stream = match (UnixStream::connect(&socket), before) {
-        (Ok(stream), _) => stream,
+        (Ok(stream), _) => {
+            lead_to_agent(&socket);
+            stream
+        }
         (Err(_), None) => return say(ENDED, &last_words(&socket)),
         (Err(_), Some(before)) => {
             for earlier in before {
                 end(&folder.join(earlier));
             }
-            match start(&socket, agent) {
+            match start(&socket, lead_to_agent(&socket)) {
                 Ok((stream, note)) => {
                     if let Some(note) = note {
                         say(NOTE, note)?;
@@ -185,7 +187,7 @@ fn last_words(socket: &Path) -> String {
     let words = fs::read(errors(socket)).unwrap_or_default();
     let words = String::from_utf8_lossy(&words[words.len().saturating_sub(2000)..]).into_owned();
     match words.trim() {
-        "" => "it was stopped, or the computer was started again".into(),
+        "" => "the helper was stopped, or the computer was started again".into(),
         words => words.into(),
     }
 }
@@ -204,12 +206,18 @@ fn lead_to_agent(socket: &Path) -> Option<PathBuf> {
     Some(link)
 }
 
-/// Ends the process that serves an earlier session.
+/// Ends the process that serves an earlier session, and deletes what one that was killed
+/// has left.
 fn end(socket: &Path) {
-    if let Ok(mut stream) = UnixStream::connect(socket) {
-        let _ = stream.write_all(&[END]);
+    let mut left = vec![errors(socket), agent(socket)];
+    match UnixStream::connect(socket) {
+        // It deletes the socket itself.
+        Ok(mut stream) => {
+            let _ = stream.write_all(&[END]);
+        }
+        Err(_) => left.push(socket.to_owned()),
     }
-    for left in [errors(socket), agent(socket)] {
+    for left in left {
         let _ = fs::remove_file(left);
     }
 }
@@ -354,14 +362,14 @@ fn serve(socket: &Path, mut works: Works) -> io::Result<()> {
     thread::Builder::new()
         .name("connections".into())
         .spawn(move || accept(&listener, &reached.0, &reached.1))?;
-    let path = socket.to_owned();
+    let (path, awaited) = (socket.to_owned(), Arc::clone(&window));
     thread::Builder::new()
         .name("patience".into())
-        .spawn(move || expect(&expected, &window, &path, LOOK))?;
+        .spawn(move || expect(&expected, &awaited, &path, LOOK))?;
 
     works.share(Errands::of_this_program());
     let place = Place::this_computer(works);
-    let served = connection::serve(&place, line.clone(), line);
+    let served = connection::serve(&place, line.clone(), line.clone());
     if !place.close(END_LIMIT) {
         place.kill_programs();
     }
@@ -371,6 +379,9 @@ fn serve(socket: &Path, mut works: Works) -> io::Result<()> {
     if served.is_ok() {
         let _ = fs::remove_file(errors(socket));
     }
+    // A window that is still connected knows now that nothing of it is left here.
+    line.finish();
+    window.leave(END_LIMIT);
     served
 }
 
@@ -380,6 +391,15 @@ struct Window {
     state: Mutex<Connected>,
     /// Notified when a connection begins or ends.
     changed: Condvar,
+}
+
+impl Window {
+    /// Waits until the last connection has ended, at most as long as `limit`.
+    fn leave(&self, limit: Duration) {
+        let state = lock(&self.state);
+        let is_there = |state: &mut Connected| state.stream.is_some();
+        drop(self.changed.wait_timeout_while(state, limit, is_there));
+    }
 }
 
 #[derive(Default)]

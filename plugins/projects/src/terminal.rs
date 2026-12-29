@@ -8,6 +8,7 @@ use retrowork_host::{
     RawPath,
     place::Place,
     programs,
+    reach::Target,
     task::ProcessSpec,
     work::{Link, Lost, Never, Question, Told, Work},
 };
@@ -319,11 +320,19 @@ impl Work for OpenTerminal {
     type Answer = Result<(), String>;
 
     fn run(self, place: &Place, link: &Link<Never, ()>) -> Self::Answer {
+        let (folder, command) = match place.shared::<Target>().next() {
+            // The folder is there as well, so the terminal begins at home.
+            Some(elsewhere) => (
+                std::env::home_dir().unwrap_or_else(|| "/".into()),
+                elsewhere.in_terminal(&self.command)?,
+            ),
+            None => (self.folder.to_path_buf(), self.command),
+        };
         let path = std::env::var_os("PATH");
         let find = |name: &str| programs::find(place, name, path.as_deref()?);
-        let (program, args) = launcher(&self.executable, &self.arguments, &self.folder, find)?;
-        let args = args.into_iter().chain(self.command);
-        let ended = programs::launch(place, &program, args, &self.folder)?;
+        let (program, args) = launcher(&self.executable, &self.arguments, &folder, find)?;
+        let args = args.into_iter().chain(command);
+        let ended = programs::launch(place, &program, args, &folder)?;
         link.tell(());
         let program = program.display();
         select! {
@@ -391,8 +400,10 @@ fn command_in(
     environment: BTreeMap<&'static str, Option<OsString>>,
 ) -> Vec<OsString> {
     // A terminal server can ignore the launcher's environment and directory.
-    // Put both on the command that runs inside the terminal.
-    let mut command = vec!["/usr/bin/env".into(), "-C".into(), directory.into()];
+    // Put both on the command that runs inside the terminal. Not every `env` can change
+    // the directory.
+    let mut command = Vec::from(["/bin/sh", "-c", r#"cd "$0" && exec "$@""#].map(OsString::from));
+    command.extend([directory.into(), "/usr/bin/env".into()]);
     let without_value = environment.iter().filter(|(_, value)| value.is_none());
     let removed = removed.iter().map(String::as_str);
     let removed = removed.chain(without_value.map(|(name, _)| *name));
@@ -430,8 +441,14 @@ mod tests {
 
         let shell = at(Some("/project")).shell(Some("/bin/fish".into()));
         let shell = shell.answer(&place).unwrap();
-        let expected = ["/usr/bin/env", "-C", "/project", "/bin/fish", "-i"];
-        assert_eq!(words(&shell), expected);
+        let begin = [
+            "/bin/sh",
+            "-c",
+            r#"cd "$0" && exec "$@""#,
+            "/project",
+            "/usr/bin/env",
+        ];
+        assert_eq!(words(&shell), [&begin[..], &["/bin/fish", "-i"]].concat());
         assert_eq!(*shell.folder, *Path::new("/project"));
 
         let mut spec = ProcessSpec::new("cargo", "/project").args(["run"]);
@@ -442,15 +459,7 @@ mod tests {
             runs: Runs::Program(Box::new(spec)),
         };
         let program = program.answer(&place).unwrap();
-        let expected = [
-            "/usr/bin/env",
-            "-C",
-            "/project",
-            "-u",
-            "SECRET",
-            "cargo",
-            "run",
-        ];
+        let expected = [&begin[..], &["-u", "SECRET", "cargo", "run"]].concat();
         assert_eq!(words(&program), expected);
         let environment = BTreeMap::from([("LEVEL".into(), "1".into())]);
         assert_eq!(program.environment, environment);
@@ -531,9 +540,17 @@ mod tests {
     /// Opens a terminal with a chosen program. Returns whether it was started, and
     /// how it ended.
     fn opened(executable: &str, arguments: &[&str]) -> (bool, Result<(), String>) {
-        let folder = tempfile::tempdir().unwrap();
         let mut works = Works::default();
         works.add::<OpenTerminal>();
+        opened_with(works, executable, arguments)
+    }
+
+    fn opened_with(
+        works: Works,
+        executable: &str,
+        arguments: &[&str],
+    ) -> (bool, Result<(), String>) {
+        let folder = tempfile::tempdir().unwrap();
         let open = OpenTerminal {
             executable: executable.into(),
             arguments: arguments.iter().map(|word| (*word).to_owned()).collect(),
@@ -553,6 +570,20 @@ mod tests {
                 Told::Ended(answer) => return (was_started, answer),
             }
         }
+    }
+
+    #[test]
+    fn a_terminal_here_has_a_shell_where_the_project_is() {
+        let folder = tempfile::tempdir().unwrap();
+        let said = folder.path().join("said");
+        let mut works = Works::default();
+        (works.add::<OpenTerminal>()).share(Target::container("podman", "tools"));
+        let script = format!("printf '%s|' \"$PWD\" \"$@\" > '{}'", said.display());
+        let ended = opened_with(works, "/bin/sh", &["-c", &script, "sh"]);
+        assert_eq!(ended, (true, Ok(())));
+        let home = std::env::home_dir().unwrap();
+        let expected = format!("{}|podman|exec|-it|tools|a shell|", home.display());
+        assert_eq!(fs::read_to_string(said).unwrap(), expected);
     }
 
     #[test]

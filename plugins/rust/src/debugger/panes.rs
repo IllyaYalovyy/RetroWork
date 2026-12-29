@@ -208,6 +208,8 @@ impl Debugger {
                 name: slot.text,
                 selected: NamePart::All,
                 problem: None,
+                is_secret: false,
+                cancel: None,
                 command: CommandId::literal(SET_VALUE),
                 args: serde_json::Map::new(),
             });

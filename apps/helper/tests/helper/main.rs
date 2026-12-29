@@ -3,6 +3,7 @@
 #[path = "../../../../crates/host/tests/session/computer.rs"]
 #[allow(dead_code, reason = "the tests of the host crate use the rest")]
 mod computer;
+mod window;
 
 use std::{collections::BTreeSet, fs};
 
@@ -47,5 +48,14 @@ fn the_helper_knows_all_works_of_the_window() {
         .filter(|name| !known.contains(name))
         .collect();
     // These only reach what belongs to the user of the window.
-    assert_eq!(missing, ["read the log of the application"]);
+    assert_eq!(
+        missing,
+        [
+            "find other computers",
+            "open another window",
+            "read the log of the application",
+            "stand for a port",
+            "stay connected",
+        ]
+    );
 }

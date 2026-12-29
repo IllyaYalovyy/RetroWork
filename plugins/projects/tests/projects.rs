@@ -8,7 +8,7 @@ use retrowork_host::{
 };
 use std::{
     ffi::OsStr,
-    fs,
+    fs, io,
     os::unix::ffi::OsStrExt as _,
     path::{Path, PathBuf},
     rc::Rc,
@@ -20,8 +20,8 @@ use retrowork_host::task::{Captured, OutputLine, ProcessSpec};
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandError, CommandId, Dependency, DesktopRequest,
     DocumentKind, FieldInput, FieldValue, FormModel, MenuContext, Module, ModuleManifest,
-    NameRequest, PathRequest, Platform, RowKind, SourceModel, TableModel, TextLine, TextLog,
-    TextModel, TextPoint, Tone, TreeModel, ViewContent, ViewEvent, ViewId, ViewLocation,
+    NameRequest, PathRequest, Platform, RowKind, SourceModel, TRASH_TOOL, TableModel, TextLine,
+    TextLog, TextModel, TextPoint, Tone, TreeModel, ViewContent, ViewEvent, ViewId, ViewLocation,
     ViewTarget,
     document_session::{self, PendingSave},
     here, nodes_to,
@@ -3554,6 +3554,47 @@ fn the_active_build_configuration_decides_every_action_and_is_kept_locally() {
 }
 
 #[test]
+fn a_file_is_deleted_for_good_where_there_is_no_trash() {
+    let directory = project("echo ok");
+    let root = directory.path().canonicalize().unwrap();
+    let files = Guarded::disk();
+    files.set_guard(|_, path| match path.ends_with(TRASH_TOOL) {
+        true => Err(io::ErrorKind::NotFound.into()),
+        false => Ok(()),
+    });
+    let mut platform = built(Platform::builder().files(Arc::new(files)));
+    open(&mut platform, &root);
+    settle(&mut platform, "the computer is known", |platform| {
+        platform.shell().computer().lacks_trash
+    });
+    let files = ViewId::literal(retrowork_projects::VIEW_FILES);
+    platform.shell_mut().show_view(files.clone());
+    platform.flush_requests().unwrap();
+    let row = ViewEvent::TreeSelect("p1/files/file:tool.src".into());
+    platform.view_event(&ViewTarget::View(files), row).unwrap();
+    let mut delete = |agrees| {
+        execute(&mut platform, "projects.delete-file").unwrap();
+        let question = platform.shell_mut().take_confirmation().unwrap();
+        assert_eq!(question.question().title, "Delete tool.src for good?");
+        assert_eq!(
+            question.question().enter,
+            retrowork_platform::Answer::Cancel
+        );
+        let detail = &question.question().detail;
+        assert!(
+            detail.starts_with("There is no trash on this computer. "),
+            "{detail}"
+        );
+        platform.answer_confirmation(&question, agrees);
+        platform.settle(Duration::from_secs(20));
+        root.join("tool.src").exists()
+    };
+    assert!(delete(false));
+    assert!(!delete(true));
+    assert_eq!(platform.shell().status(), "Deleted tool.src");
+}
+
+#[test]
 fn the_dialog_creates_duplicates_renames_edits_and_deletes_configurations() {
     let directory = project("echo ok\n");
     let local = tempfile::tempdir().unwrap();
@@ -5169,7 +5210,10 @@ fn terminal_reports_missing_context_and_failed_launchers_then_retries() {
     execute(&mut platform, id).unwrap();
     // What runs in the terminal is a shell of the user in the folder of the project.
     let folder = project.path().canonicalize().unwrap();
-    let start = format!("{0}\n/usr/bin/env\n-C\n{0}\n", folder.display());
+    let start = format!(
+        "{0}\n/bin/sh\n-c\ncd \"$0\" && exec \"$@\"\n{0}\n/usr/bin/env\n",
+        folder.display()
+    );
     settle(&mut platform, "a terminal gets its command", |_| {
         let text = fs::read_to_string(&output).unwrap_or_default();
         text.starts_with(&start) && text.ends_with("\n-i\n")

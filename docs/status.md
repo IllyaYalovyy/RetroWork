@@ -32,9 +32,10 @@ native workbench views still need to be compiled into the application.
 | Terminal | Run the login shell in the bottom dock, in the project or a selected folder, with the project's toolchain. Several terminals, colours, selection, copy and paste, 10,000 lines of history, and programs that fill the screen or use the mouse. Places in files and web addresses in the text open with a click. Run in Terminal, or Run with a run configuration that asks for it, builds a program and runs it there. Input methods that compose characters do not work there yet, and the text cannot be searched. |
 | External terminal | Open a Linux terminal from the Project menu, palette or Projects tree. The shell starts in the selected directory or project root with the Cargo workspace's toolchain, and survives project and IDE closure. User settings override discovery. Launchers that delegate to a server can report only the handoff. |
 | Check, Clippy, Clean and Build Documentation | The Run and Projects context menus and keyboard shortcuts launch the selected Cargo scope in the shared task runner with Stop and visible commands. Check and Clippy diagnostics open their source from Problems and Clippy includes lint names. Check, Clippy and Doc use Cargo's default members at the workspace root. A target Clean applies to the owning package across profiles. Doc builds HTML for libraries, binaries and examples without dependency docs. A successful Doc offers to open the first reported index through the desktop handler until the next task starts for that project. |
-| Debug | Launch a local Cargo binary, example or single Rust test. Attach to a process under the current Linux user with GDB and detach without terminating it. One local session is supported at a time. Remote debugging is outside the MVP. |
+| Debug | Launch a local Cargo binary, example or single Rust test. Attach to a process under the current Linux user with GDB and detach without terminating it. One session is supported at a time. GDB runs on the computer of the project; a GDB that controls a program on yet another one is outside the MVP. |
 | Search and Git | Find text in open projects, including open editor revisions. Review, stage, discard, commit or amend changes, switch, merge and rebase branches, fetch, fast-forward pull and push. Decide the conflicts of a merge, a rebase, a cherry-pick or a stash in the review, then continue or abort it. |
 | Restore and recover | Restore projects, source tabs and saved breakpoint state after normal exit. Restore drafts durably recorded before interruption. Conflicting disk revisions require explicit resolution. Project Health reports bad manifests and missing tools and offers actions to retry discovery or restart analysis. |
+| Projects on another computer | Open a window for a computer that the user's `ssh` reaches or for a container that runs in Podman or Docker. The files, Git, Cargo, rust-analyzer, the debugger, searches and terminals are those of that computer, which needs Linux on x86-64 or 64-bit ARM and gets a helper program without an installation. When the connection is gone, typing goes on, programs there run on, and the window connects again by itself. Containers are not made from a `devcontainer.json` yet. |
 
 Search covers open projects. Generated sources are excluded by default.
 Click the problem counts in the status bar after a compiler error to open
@@ -45,8 +46,9 @@ the Retry Check action. Cargo can execute build scripts and macros. Analysis
 of code that needs them requires workspace consent.
 
 The gate checks open and edit with analysis, build, run and test, debug,
-search, Git review and commit, restore and settings with one native scenario
-each, using real rust-analyzer, Cargo, GDB and Git and X11 XTEST input and
+search, Git review and commit, restore, settings and projects on another
+computer with one native scenario each, using real rust-analyzer, Cargo, GDB and
+Git and X11 XTEST input and
 recording screenshots, semantic snapshots and event traces; see
 [Testing](testing.md#scenarios).
 
@@ -84,6 +86,10 @@ to closed files, but the marks of such a file are right when it is opened.
   were never opened for that, up to 20,000 files and without those that Git
   ignores, and Projects the modules of closed targets. Dependencies are found
   only below a Dependencies row that is open.
+- A window can have its projects on another computer or in a container. The status
+  bar names that computer and tells when it is not reached. What is saved
+  meanwhile arrives later. `ssh`, and Git there, ask for passwords and unknown
+  computers in a dialog. Each computer has a session of its own.
 - Files and folders can be created, renamed, moved into another folder and put
   into the trash of the desktop, their path copied and their folder opened,
   from the context menu or by key. The pointer can carry a row onto a folder,

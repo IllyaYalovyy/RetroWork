@@ -467,8 +467,7 @@ impl ViewProvider for SymbolsView {
             busy: search.busy,
             empty_hint,
             summary,
-            commands: Vec::new(),
-            action: None,
+            ..ChooserModel::default()
         })
     }
 

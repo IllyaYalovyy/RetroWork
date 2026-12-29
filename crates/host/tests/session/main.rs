@@ -4,7 +4,9 @@ mod computer;
 mod ssh;
 
 use std::{
-    fs, thread,
+    fs,
+    process::Command,
+    thread,
     time::{Duration, SystemTime},
 };
 
@@ -22,16 +24,23 @@ fn computer() -> Computer {
     Computer::new(HELPER, "for tests")
 }
 
+/// The names of the sessions that have files there.
+fn left(computer: &Computer) -> Vec<String> {
+    let folders = fs::read_dir(computer.folder.path().join("tmp")).unwrap();
+    let files = (folders.flatten())
+        .flat_map(|folder| fs::read_dir(folder.path()).into_iter().flatten().flatten());
+    let mut names: Vec<_> = files
+        .map(|file| file.path().with_extension(""))
+        .map(|path| path.file_name().unwrap().to_str().unwrap().to_owned())
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
 #[test]
 fn a_computer_gets_the_helper_once() {
     let computer = computer();
-    let sockets = || {
-        fs::read_dir(computer.folder.path().join("tmp"))
-            .unwrap()
-            .flatten()
-            .flat_map(|folder| fs::read_dir(folder.path()).into_iter().flatten().flatten())
-            .count()
-    };
     // What a shell says in a session of its own, and how it was reached.
     let ask = |name: &str| {
         let (reaching, steps) = computer.reach(&new(name));
@@ -42,9 +51,9 @@ fn a_computer_gets_the_helper_once() {
         let said = output(&told);
         // The end of the window is the end of the helper.
         drop((run, connection));
-        carrying.join().unwrap().ok();
+        assert_eq!(carrying.join().unwrap(), Ok(()));
         assert!(line.is_finished());
-        until("the helper ends", || sockets() == 0);
+        until("the helper ends", || left(&computer).is_empty());
         (said, steps)
     };
     let (first, steps) = ask("one");
@@ -126,12 +135,11 @@ fn a_session_that_is_over_says_so() {
 
     // A window that was killed leaves a session, which ends with the next one.
     let first = computer.reach(&new("one")).0.unwrap();
-    let next = Session::New {
-        name: "two".into(),
-        before: vec!["one".into()],
+    let after = |before: &str, name: &str| Session::New {
+        name: name.into(),
+        before: vec![before.into()],
     };
-    let (second, _) = computer.reach(&next);
-    assert!(second.is_ok());
+    let second = computer.reach(&after("one", "two")).0.unwrap();
     drop(first);
     until("the first session ends", || {
         matches!(
@@ -139,6 +147,16 @@ fn a_session_that_is_over_says_so() {
             Err(Unreached::Ended(_))
         )
     });
+    until("it leaves nothing", || left(&computer) == ["two"]);
+
+    // The next one also deletes what a helper has left that was killed.
+    let serving = format!("serve {}", computer.folder.path().join("tmp").display());
+    let killed = Command::new("pkill").args(["-9", "-f", &serving]).status();
+    assert!(killed.unwrap().success());
+    drop(second);
+    assert_eq!(left(&computer), ["two"]);
+    let _third = computer.reach(&after("two", "three")).0.unwrap();
+    assert_eq!(left(&computer), ["three"]);
 }
 
 #[test]

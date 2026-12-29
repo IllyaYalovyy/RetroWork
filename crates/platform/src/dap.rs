@@ -241,11 +241,13 @@ impl Client {
         }
     }
 
-    /// Sends a request and returns the number that its response has.
+    /// Sends a request and returns the number that its response has. An adapter that has
+    /// just ended gives no response, but the reason for its end is told after this.
     pub fn request(&self, command: requests::Command) -> Result<i64, String> {
         let seq = self.next.get();
         let request = requests::Request { seq, command };
-        if !self.running.send(Order::Ask(Box::new(request))) {
+        let is_sent = self.running.send(Order::Ask(Box::new(request)));
+        if !is_sent && !self.running.is_running() {
             return Err("cannot send debugger request: the connection is closed".into());
         }
         self.next.set(seq + 1);

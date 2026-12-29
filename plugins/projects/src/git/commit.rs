@@ -7,14 +7,14 @@ use std::{
 
 use gix::bstr::ByteSlice as _;
 use retrowork_host::{
-    AtEnd, Stop,
+    AtEnd,
     place::Place,
     task::{self, TaskOutcome},
     work::{Cancellation, Link, Lost, Question, Told, Work},
 };
 use serde::{Deserialize, Serialize};
 
-use super::mutation::{Printed, Writer, checked, git, input_file};
+use super::mutation::{News, Say, Writer, checked, git, input_file};
 
 /// Commits what is staged.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -28,11 +28,11 @@ pub(crate) struct MakeCommit {
 
 impl Work for MakeCommit {
     const NAME: &'static str = "make a commit";
-    type Request = Stop;
-    type Event = Printed;
+    type Request = Say;
+    type Event = News;
     type Answer = Result<TaskOutcome, String>;
 
-    fn run(self, place: &Place, link: &Link<Stop, Printed>) -> Self::Answer {
+    fn run(self, place: &Place, link: &Link<Say, News>) -> Self::Answer {
         // Git and its hooks read the file until they end.
         let input = input_file(place.files(), self.message.as_bytes())?;
         let file = input.path().to_string_lossy();
@@ -47,14 +47,15 @@ impl Work for MakeCommit {
             spec.args.push("--amend".into());
         }
         // Once begun it is made, also when the window closes meanwhile.
-        Writer { place, link }.run(spec, AtEnd::Wait)
+        let writer = Writer::new(place, link).with_questions();
+        writer.run(spec, AtEnd::Wait)
     }
 
     fn lost(lost: Lost) -> Self::Answer {
         Err(lost.into())
     }
 
-    fn unheard(told: Told<&Printed, &Self::Answer>) -> Option<String> {
+    fn unheard(told: Told<&News, &Self::Answer>) -> Option<String> {
         let reason = match told {
             Told::Ended(Err(reason)) => reason.clone(),
             Told::Ended(Ok(outcome)) if !outcome.succeeded() => {
@@ -62,7 +63,8 @@ impl Work for MakeCommit {
             }
             _ => return None,
         };
-        Some(format!("The commit was not made: {reason}"))
+        // Without a connection it is not known whether the commit was made.
+        Some(format!("There is a problem with the last commit: {reason}"))
     }
 }
 

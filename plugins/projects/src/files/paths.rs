@@ -1,4 +1,4 @@
-//! Finds places for files and folders of a project, and puts them into the trash.
+//! Finds places for files and folders of a project, and deletes them.
 
 use std::{
     path::{Path, PathBuf},
@@ -11,6 +11,7 @@ use retrowork_host::{
     task::{self, ProcessSpec},
     work::{Lost, Question},
 };
+use retrowork_platform::TRASH_TOOL;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -142,29 +143,40 @@ impl Question for FindModule {
     }
 }
 
-/// Moves a file or folder to the trash of the desktop, which can bring it back.
+/// Deletes a file or folder. The trash of the desktop can bring it back if it is not `for_good`.
 #[derive(Debug, Serialize, Deserialize)]
-pub(crate) struct Trash(pub(super) RawPath);
-
-impl Trash {
-    /// An address can have any name, also one that is no text.
-    fn spec(&self) -> Result<ProcessSpec, String> {
-        let address = Url::from_file_path(&self.0).map_err(|()| "its path is not whole")?;
-        Ok(ProcessSpec::new("gio", "/").args(["trash", "--", address.as_str()]))
-    }
+pub(crate) struct Delete {
+    pub(super) path: RawPath,
+    pub(super) for_good: bool,
 }
 
-impl Question for Trash {
-    const NAME: &'static str = "move to the trash";
+impl Question for Delete {
+    const NAME: &'static str = "delete a file or folder";
     type Answer = Result<(), String>;
 
     fn answer(self, place: &Place) -> Self::Answer {
-        move_to_trash(place, &self.spec()?)
+        if !self.for_good {
+            return move_to_trash(place, &trash(&self.path)?);
+        }
+        let files = place.files();
+        // A link is deleted and not what it leads to.
+        let is_folder = (files.symlink_metadata(&self.path)).map(|found| found.is_dir());
+        let deleted = is_folder.and_then(|is_folder| match is_folder {
+            true => files.remove_dir_all(&self.path),
+            false => files.remove_file(&self.path),
+        });
+        deleted.map_err(|error| error.to_string())
     }
 
     fn lost(lost: Lost) -> Self::Answer {
         Err(lost.into())
     }
+}
+
+/// How to move something to the trash. An address can have any name, also one that is no text.
+fn trash(path: &Path) -> Result<ProcessSpec, String> {
+    let address = Url::from_file_path(path).map_err(|()| "its path is not whole")?;
+    Ok(ProcessSpec::new(TRASH_TOOL, "/").args(["trash", "--", address.as_str()]))
 }
 
 fn move_to_trash(place: &Place, spec: &ProcessSpec) -> Result<(), String> {
@@ -339,19 +351,45 @@ mod tests {
         .unwrap();
         let place = Place::this_computer(Works::default());
         let name = OsStr::from_bytes(b"/a b/caf\xe9 %");
-        let trash = |status: &str, reason: &str| {
-            let mut spec = Trash(PathBuf::from(name).into()).spec().unwrap();
+        let ask = |status: &str, reason: &str| {
+            let mut spec = trash(Path::new(name)).unwrap();
             spec.cwd = folder.path().into();
-            spec.path_tools.insert("gio".into(), "/bin/sh".into());
+            spec.path_tools.insert(TRASH_TOOL.into(), "/bin/sh".into());
             spec.env.insert("STATUS".into(), status.into());
             spec.env.insert("REASON".into(), reason.into());
             move_to_trash(&place, &spec)
         };
-        assert_eq!(trash("0", "gone"), Ok(()));
+        assert_eq!(ask("0", "gone"), Ok(()));
         assert_eq!(
-            trash("1", "no trash for"),
+            ask("1", "no trash for"),
             Err("no trash for file:///a%20b/caf%E9%20%25".into())
         );
-        assert!(Trash(PathBuf::from("a/b").into()).spec().is_err());
+        assert!(trash(Path::new("a/b")).is_err());
+    }
+
+    #[test]
+    fn a_link_is_deleted_for_good_and_not_what_it_leads_to() {
+        let place = computer(&[
+            "/work/src/",
+            "/work/src/a.rs",
+            "/work/src/deep/",
+            "/work/b.rs",
+        ]);
+        let files = place.files();
+        (files.symlink(Path::new("src"), Path::new("/work/link"))).unwrap();
+        let delete = |path: &str| {
+            let path = PathBuf::from(path).into();
+            let delete = Delete {
+                path,
+                for_good: true,
+            };
+            delete.answer(&place)
+        };
+        assert_eq!(delete("/work/link"), Ok(()));
+        assert!(files.exists(Path::new("/work/src/a.rs")));
+        assert_eq!(delete("/work/src"), Ok(()));
+        assert_eq!(delete("/work/b.rs"), Ok(()));
+        assert!(files.read_dir(Path::new("/work")).unwrap().next().is_none());
+        assert!(delete("/work/b.rs").is_err());
     }
 }

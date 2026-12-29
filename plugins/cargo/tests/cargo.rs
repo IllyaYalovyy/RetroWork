@@ -24,6 +24,7 @@ use retrowork_platform::{
     ActivationContext, ActivationError, CommandId, Dependency, FieldInput, FieldValue, Module,
     ModuleManifest, Platform, RowKind, TextModel, TextPoint, TreeModel, TreeNode, ViewContent,
     ViewEvent, ViewId, ViewTarget, here,
+    test_support::write_script,
     trial::{Trial, TrialSpace},
     workspace_edit::{Captured as CapturedFile, Target},
 };
@@ -69,6 +70,52 @@ fn isolate(mut spec: ProcessSpec) -> ProcessSpec {
     spec
 }
 
+/// Runs all tests of the package `sum` at `root`.
+fn plan(root: &Path) -> TestPlan {
+    TestPlan {
+        spec: isolate(ProcessSpec::new("cargo", root).args(["test", "--message-format=json"])),
+        project: Arc::new(Project {
+            provider: "cargo".into(),
+            name: "sum".into(),
+            root: root.into(),
+            units: Vec::new(),
+            workspace: None,
+        }),
+    }
+}
+
+/// Prepares a trial for tests in `root` that takes up space in `space`.
+fn trial(root: &Path, space: &Path) -> Trial {
+    let mut works = Works::default();
+    share_provider(&mut works, Arc::new(CargoProvider));
+    works.share(TrialSpace(space.into()));
+    Trial::new(&Place::this_computer(works), root).unwrap()
+}
+
+/// As in most containers.
+#[test]
+fn a_system_that_keeps_no_tests_apart_is_named_as_the_reason() {
+    let folder = tempfile::tempdir().unwrap();
+    let [root, tools] = ["sum", "tools"].map(|name| {
+        let folder = folder.path().join(name);
+        fs::create_dir(&folder).unwrap();
+        folder
+    });
+    let refuses = "echo 'unshare: unshare failed: Operation not permitted' >&2; exit 1";
+    write_script(&tools.join("unshare"), refuses);
+    let mut plan = plan(&root);
+    let tools = format!("{}:/usr/bin:/bin", tools.display());
+    plan.spec.env.insert("PATH".into(), tools);
+    let limits = Limits {
+        build: Duration::from_secs(60),
+        tests: Duration::from_secs(60),
+    };
+    let ended = plan.run(&trial(&root, folder.path()), limits, &Default::default());
+    let reason = "Tests cannot run apart from your files on this system: unshare failed: \
+                  Operation not permitted";
+    assert_eq!(ended.unwrap_err(), reason);
+}
+
 /// Runs the tests of a file as if it had another text. The file and what was
 /// built from it stay as they are.
 #[test]
@@ -86,20 +133,8 @@ fn tests_run_with_another_text_than_the_file_has() {
     };
     let file = root.join("src/lib.rs");
     fs::write(&file, code("a + b")).unwrap();
-    let plan = TestPlan {
-        spec: isolate(ProcessSpec::new("cargo", &root).args(["test", "--message-format=json"])),
-        project: Arc::new(Project {
-            provider: "cargo".into(),
-            name: "sum".into(),
-            root: root.clone(),
-            units: Vec::new(),
-            workspace: None,
-        }),
-    };
-    let mut works = Works::default();
-    share_provider(&mut works, Arc::new(CargoProvider));
-    works.share(TrialSpace(folder.path().into()));
-    let trial = Trial::new(&Place::this_computer(works), &root).unwrap();
+    let plan = plan(&root);
+    let trial = trial(&root, folder.path());
     let mut limits = Limits {
         build: Duration::from_secs(60),
         tests: Duration::from_secs(60),
@@ -2782,7 +2817,7 @@ fn a_test_run_configuration_starts_the_tests_in_its_working_directory() {
     );
     let shown = lines[1].strip_prefix("> ").unwrap();
     let runner = format!(
-        r#"--config=target."{host}".runner=["env","-C","{}"]"#,
+        r#"--config=target."{host}".runner=["sh","-c",'cd "$0" && exec "$@"',"{}"]"#,
         root.join("data").display()
     );
     assert_eq!(

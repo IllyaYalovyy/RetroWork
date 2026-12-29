@@ -167,6 +167,11 @@ pub type CommandHandler = Rc<dyn Fn(&mut CommandContext<'_>) -> Result<(), Comma
 /// With arguments, it looks up the supplied `TextPoint` in the active source.
 pub struct SourceDefinition(pub CommandId);
 
+/// The command that opens web pages when the projects are on another computer, which
+/// addresses such as `localhost` can mean. Its argument is the `address`. It asks the
+/// desktop for one that is right here.
+pub struct AddressCommand(pub CommandId);
+
 /// Why a command, view event or document could not do what was asked.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum CommandError {

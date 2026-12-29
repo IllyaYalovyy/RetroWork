@@ -9,6 +9,7 @@
 mod about;
 mod arrivals;
 mod custom_view;
+mod elsewhere;
 mod gutter_sample;
 mod language_sample;
 #[expect(
@@ -36,6 +37,7 @@ use retrowork_log_stats::LogStatsModule;
 use retrowork_logs::LogsModule;
 use retrowork_platform::{Platform, Tone, here, load_packages};
 use retrowork_projects::ProjectsModule;
+use retrowork_remote::RemoteModule;
 use retrowork_rust::RustModule;
 use retrowork_suggestions::SuggestionsModule;
 use retrowork_terminal::TerminalModule;
@@ -43,7 +45,7 @@ use retrowork_terminal_view::TerminalViewModule;
 use retrowork_test_writer::TestWriterModule;
 
 pub use about::BUILD_INFO;
-pub use arrivals::{Place, Start, Window, start};
+pub use arrivals::{Arrival, Start, Window, start};
 
 /// Help text printed for `--help` and after a command-line error.
 pub const USAGE: &str = "\
@@ -57,6 +59,10 @@ Arguments:
                               in the window that is open already, if there is one.
 
 Options:
+  --on <NAME>                 Open a window for the projects of another computer, as `ssh`
+                              takes its name, or of a container that runs, as podman:NAME
+                              or docker:NAME. Paths are those of that place then, relative
+                              to your home folder there.
   --samples                  Enable the optional log, native-view, gutter and language demonstrations
   --packages <DIR>            Directory of packages to load
                               [default: $RETROWORK_PACKAGES, then installed samples with --samples]
@@ -84,7 +90,9 @@ Options:
 #[derive(Clone, Debug, PartialEq)]
 pub struct Options {
     /// Folders and files to open, after what the last session left open.
-    pub open: Vec<Place>,
+    pub open: Vec<Arrival>,
+    /// The computer or container that has the projects, if that is not this computer.
+    pub on: Option<String>,
     /// Whether the optional sample packages are enabled.
     pub samples: bool,
     /// Directory of packages to load; `None` loads none.
@@ -112,6 +120,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             open: Vec::new(),
+            on: None,
             samples: false,
             packages: None,
             state_dir: None,
@@ -182,6 +191,7 @@ impl Options {
                 .map(|folder| folder.join("settings.toml")),
             ..Options::default()
         };
+        let mut words = Vec::new();
         let mut args = args.into_iter();
         while let Some(arg) = args.next() {
             let mut value =
@@ -189,6 +199,7 @@ impl Options {
             match arg.as_str() {
                 "-h" | "--help" => options.help = true,
                 "-V" | "--version" => options.version = true,
+                "--on" => options.on = Some(value("--on")?),
                 "--samples" => options.samples = true,
                 "--packages" => options.packages = Some(value("--packages")?.into()),
                 "--state-dir" => options.state_dir = Some(value("--state-dir")?.into()),
@@ -214,17 +225,20 @@ impl Options {
                         })?;
                     options.window_size = Some(size);
                 }
-                "--" => {
-                    for path in args.by_ref() {
-                        options.open.push(Place::read(&path)?);
-                    }
-                }
+                "--" => words.extend(args.by_ref()),
                 option if option.starts_with('-') => {
                     return Err(format!("unknown argument `{option}`"));
                 }
-                path => options.open.push(Place::read(path)?),
+                _ => words.push(arg),
             }
         }
+        let home = environment.home.as_ref().map(Path::new);
+        options.open = (words.into_iter())
+            .map(|word| match &options.on {
+                None => Arrival::here(&word),
+                Some(_) => Ok(Arrival::there(word, home)),
+            })
+            .collect::<Result<_, _>>()?;
         Ok(options)
     }
 
@@ -246,11 +260,21 @@ impl Options {
     }
 }
 
-/// Builds the platform of the demo: bundled modules, then packages from
-/// disk, then the user settings file and persisted state.
-#[expect(clippy::disallowed_methods, reason = "there is no window yet")]
+/// Builds the platform of the demo for projects on this computer.
 pub fn build_platform(options: &Options) -> Platform {
-    let mut builder = Platform::builder()
+    build_platform_on(options, RemoteModule::default())
+}
+
+/// Builds the platform of the demo for projects where `remote` leads to: bundled modules,
+/// then packages from disk, then the user settings file and persisted state.
+#[expect(clippy::disallowed_methods, reason = "there is no window yet")]
+pub fn build_platform_on(options: &Options, remote: RemoteModule) -> Platform {
+    let mut builder = Platform::builder();
+    if let Some(elsewhere) = &remote.elsewhere {
+        builder = builder.project(elsewhere.name(), elsewhere.route());
+    }
+    let mut builder = builder
+        .module(remote)
         .module(retrowork_workbench::views::WorkbenchModule)
         .module(about::AboutModule(options.state_dir.clone()))
         .module(arrivals::ArrivalsModule(options.open.clone()))
@@ -319,6 +343,32 @@ mod tests {
 
     fn parse(args: &[&str], environment: &Environment) -> Result<Options, String> {
         Options::parse(args.iter().map(|arg| (*arg).to_owned()), environment)
+    }
+
+    #[test]
+    fn words_for_another_computer_are_looked_up_there() {
+        let environment = Environment {
+            home: Some("/home/me".into()),
+            ..Environment::default()
+        };
+        let there = |readings: &[&str]| {
+            Arrival::There(readings.iter().map(|&reading| reading.to_owned()).collect())
+        };
+        // The place can also follow the files.
+        let words = [
+            "app",
+            "/home/me/app/main.rs:3",
+            "--on",
+            "devbox",
+            "--",
+            "-odd",
+        ];
+        let options = parse(&words, &environment).unwrap();
+        assert_eq!(options.on.as_deref(), Some("devbox"));
+        // The shell here writes the home folder of this computer in place of `~`.
+        let main = there(&["/home/me/app/main.rs:3", "~/app/main.rs:3"]);
+        assert_eq!(options.open, [there(&["app"]), main, there(&["-odd"])]);
+        assert!(parse(&["--on"], &environment).is_err());
     }
 
     #[test]
@@ -507,6 +557,7 @@ mod tests {
             options,
             Options {
                 open: Vec::new(),
+                on: None,
                 samples: false,
                 packages: Some("p".into()),
                 state_dir: Some("s".into()),

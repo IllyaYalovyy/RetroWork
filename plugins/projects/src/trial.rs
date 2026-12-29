@@ -224,6 +224,12 @@ impl TestPlan {
         }
         reader.run.succeeded = outcome.succeeded();
         let Reader { mut run, begun, .. } = reader;
+        // Most containers forbid what the trial needs, which this tool says first.
+        if let Some(reason) = run.last_words.strip_prefix("unshare: ") {
+            return Err(format!(
+                "Tests cannot run apart from your files on this system: {reason}"
+            ));
+        }
         if run.hangs && begun.is_none() {
             let minutes = limits.build.as_secs() / 60;
             return Err(format!("The code does not build within {minutes} minutes"));

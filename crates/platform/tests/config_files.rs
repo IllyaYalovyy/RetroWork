@@ -9,7 +9,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use retrowork_host::files::{Access, Guarded};
+use retrowork_host::{
+    Connection, Route,
+    files::{Access, Guarded},
+    line::Line,
+};
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandDefinition, CommandId, Module, ModuleManifest,
     Platform, config_files::ConfigFiles,
@@ -199,6 +203,28 @@ fn a_change_of_a_forgotten_file_that_another_program_changed_is_told() {
         status.contains("Cannot change") && status.ends_with("another program has just changed it")
     });
     assert_eq!(fs::read_to_string(&file).unwrap(), "b");
+}
+
+#[test]
+fn a_window_without_a_connection_tells_when_a_change_is_lost() {
+    let lost = "The last changes of settings can be lost: the connection is lost: it is closed";
+    for (is_changed, expected) in [(false, Ok(())), (true, Err(lost.to_owned()))] {
+        let line = Line::default();
+        let connection = Connection::new(line.clone(), line.clone()).unwrap();
+        let platform = Platform::builder()
+            .module(Follower)
+            .project("elsewhere", Route::Helper(connection))
+            .build();
+        let files = Rc::clone(&platform.services().get::<Followed>().unwrap().files);
+        files.follow(Path::new("/one.toml"), Some("a".into()));
+        if is_changed {
+            files.change(Path::new("/one.toml"), append("b")).unwrap();
+        }
+        files.stop();
+        let shutdown = platform.begin_shutdown().unwrap();
+        line.break_off("it is closed");
+        assert_eq!(shutdown.shutdown(Duration::from_secs(10)), expected);
+    }
 }
 
 #[test]

@@ -592,6 +592,8 @@ fn ask(
         name: name.to_owned(),
         selected: NamePart::All,
         problem: None,
+        is_secret: false,
+        cancel: None,
         command: CommandId::literal(command),
         args: serde_json::Map::new(),
     });

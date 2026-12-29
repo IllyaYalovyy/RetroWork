@@ -1004,9 +1004,12 @@ impl SourceDocument {
             outcome,
             Ok(RecoveryOutcome::Restored | RecoveryOutcome::Stale)
         ) {
-            // A new text identity makes editors show the recovered session text.
+            // A new text identity makes editors show the recovered session text. The place
+            // that was saved is one in this text, so they go there again.
             *self.text.borrow_mut() = Arc::from(recovered.text.to_string());
-            self.reveal.set(None);
+            if let Some(Reveal { point, .. }) = self.reveal.get() {
+                session.set_cursor(point);
+            }
         }
         let (message, tone) = match outcome {
             Ok(RecoveryOutcome::Restored) => (

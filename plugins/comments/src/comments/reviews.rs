@@ -509,8 +509,8 @@ impl Comments {
             busy: choice.listing.is_none(),
             empty_hint,
             summary,
-            commands: Vec::new(),
             action: Some("Review"),
+            ..ChooserModel::default()
         }
     }
 

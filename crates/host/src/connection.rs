@@ -277,7 +277,7 @@ async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
     let mut wanted = pin!(wanted);
     let mut waiting = VecDeque::new();
     let mut is_closing = false;
-    poll_fn(|cx| {
+    let ended = poll_fn(|cx| {
         loop {
             while !is_closing {
                 match wanted.as_mut().poll_next(cx) {
@@ -304,7 +304,11 @@ async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
             }
         }
     })
-    .await
+    .await;
+    // The channel would keep what was asked in the last moment, without an answer.
+    wanted.close();
+    while wanted.try_recv().is_ok() {}
+    ended
 }
 
 /// One stream made of two that go one way each.
@@ -338,5 +342,70 @@ impl<I: Unpin, O: AsyncWrite + Unpin> AsyncWrite for Both<I, O> {
 
     fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.output).poll_close(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crossbeam_channel::{Receiver, Sender, bounded};
+    use serde::{Deserialize, Serialize};
+
+    use super::*;
+    use crate::work::Question;
+
+    /// An input that breaks when the test wants it, while the connection waits for that.
+    struct Breaks {
+        is_read: Sender<()>,
+        breaks: Receiver<()>,
+    }
+
+    impl AsyncRead for Breaks {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut [u8],
+        ) -> Poll<io::Result<usize>> {
+            let _ = self.is_read.send(());
+            let _ = self.breaks.recv();
+            Poll::Ready(Err(io::Error::other("it broke")))
+        }
+    }
+
+    #[derive(Serialize, Deserialize)]
+    struct Nothing;
+
+    impl Question for Nothing {
+        const NAME: &'static str = "nothing";
+        type Answer = String;
+
+        fn answer(self, _: &Place) -> String {
+            String::new()
+        }
+
+        fn lost(lost: Lost) -> String {
+            lost.into()
+        }
+    }
+
+    #[test]
+    fn a_work_that_starts_while_the_connection_breaks_hears_of_it() {
+        let (is_read, reads) = bounded(1);
+        let (breaks_now, breaks) = bounded(0);
+        let input = Breaks { is_read, breaks };
+        let connection = Connection::new(input, futures_lite::io::sink()).unwrap();
+        reads.recv().unwrap();
+        let (tell, told) = bounded(1);
+        let sink = move |told| match told {
+            Told::Event(never) => match never {},
+            Told::Ended(answer) => tell.send(answer).is_ok(),
+        };
+        let _work = connection.start(Nothing, Arc::new(sink)).unwrap();
+        while connection.streams.is_empty() {
+            thread::yield_now();
+        }
+        drop(breaks_now);
+        let answer = told.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert_eq!(answer, "the connection is lost: it broke");
+        assert!(connection.close(Duration::from_secs(20)));
     }
 }

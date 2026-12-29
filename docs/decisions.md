@@ -2103,7 +2103,9 @@ computers that a user reaches from there. Another one takes as long to build as 
 first, so it only comes with `--all-helpers`.
 
 **Why the user's own `ssh`.** It knows the user's keys, agent, jump hosts and settings. A
-library would know a part of them and would have to be kept safe by us.
+library would know a part of them and would have to be kept safe by us. Only the limit for
+an attempt is ours. `ConnectTimeout` also counts the time in which the user types a password
+for a jump host, and does not count when the network goes away while they log in.
 
 **Why the stream outlives its connection.** A laptop that sleeps or changes its network
 loses the connection many times a day. If works ended with it, a build would be killed, a
