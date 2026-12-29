@@ -40,6 +40,7 @@ retrowork-terminal = { workspace = true }
 retrowork-terminal-view = { workspace = true }
 retrowork-test-writer = { workspace = true }
 retrowork-workbench = { workspace = true }
+sha2 = { workspace = true }
 
 [dev-dependencies]
 retrowork-platform = { workspace = true, features = ["test-support"] }

@@ -4,11 +4,15 @@
 //! open between the two computers.
 
 use std::{
+    collections::BTreeMap,
     io::{self, ErrorKind, Read as _, Write as _},
     net::{Shutdown, TcpStream},
-    os::{fd::OwnedFd, unix::net::UnixStream},
+    os::{
+        fd::{AsFd, OwnedFd},
+        unix::net::UnixStream,
+    },
     sync::{
-        Arc,
+        Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -36,6 +40,38 @@ const PATIENCE: Duration = Duration::from_millis(200);
 /// How long to wait when no connection can be taken, because too many are open.
 const FULL: Duration = Duration::from_millis(100);
 
+/// What a connection leads to there.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) enum End {
+    /// The program that listens at this port.
+    Port(There),
+    /// The program that has come to a socket of ours, by its number.
+    Caller(u64),
+}
+
+/// The connections of programs that have come to a socket of ours, and wait for their
+/// [`CarryBytes`].
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Callers(Arc<Mutex<BTreeMap<u64, UnixStream>>>);
+
+impl Callers {
+    /// Keeps a connection and returns its number.
+    pub fn add(&self, stream: UnixStream) -> u64 {
+        let mut waiting = self.waiting();
+        let number = (waiting.last_key_value()).map_or(0, |(last, _)| last + 1);
+        waiting.insert(number, stream);
+        number
+    }
+
+    fn take(&self, number: u64) -> Option<UnixStream> {
+        self.waiting().remove(&number)
+    }
+
+    fn waiting(&self) -> MutexGuard<'_, BTreeMap<u64, UnixStream>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 /// What the two ends of a connection tell each other.
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) enum Part {
@@ -47,7 +83,7 @@ pub(crate) enum Part {
 
 /// Carries a connection with a program there.
 #[derive(Debug, Serialize, Deserialize)]
-pub(crate) struct CarryBytes(There);
+pub(crate) struct CarryBytes(End);
 
 impl Work for CarryBytes {
     const NAME: &'static str = "carry bytes";
@@ -55,15 +91,23 @@ impl Work for CarryBytes {
     type Event = Part;
     type Answer = Result<(), String>;
 
-    fn run(self, _: &Place, link: &Link<Part, Part>) -> Self::Answer {
-        let stream = TcpStream::connect(self.0.address()).map(socket);
-        stream
-            .and_then(|stream| {
-                let send = |part| link.tell(part);
-                relay(&stream, link.requests(), send, link.over())
-            })
-            .map(drop)
-            .map_err(|error| error.to_string())
+    fn run(self, place: &Place, link: &Link<Part, Part>) -> Self::Answer {
+        let stream = match self.0 {
+            End::Port(there) => TcpStream::connect(there.address())
+                .map(socket)
+                .map_err(|error| error.to_string())?,
+            End::Caller(number) => (place.shared::<Callers>().next())
+                .and_then(|callers| callers.take(number))
+                .ok_or("the program is gone")?,
+        };
+        relay(
+            &stream,
+            link.requests(),
+            |part| link.tell(part),
+            link.over(),
+        )
+        .map(drop)
+        .map_err(|error| error.to_string())
     }
 
     fn lost(lost: Lost) -> Self::Answer {
@@ -73,7 +117,7 @@ impl Work for CarryBytes {
 
 /// Connects a program here with one there. `over` is the end of the work that wants it.
 /// Without a thread for that, the program here finds its connection closed.
-pub(crate) fn connect(stream: UnixStream, route: &Route, there: There, over: &Cancellation) {
+pub(crate) fn connect(stream: UnixStream, route: &Route, end: End, over: &Cancellation) {
     let (route, over) = (route.clone(), over.clone());
     let _ = (thread::Builder::new().name("connection".into())).spawn(move || {
         let (come, parts) = unbounded();
@@ -82,7 +126,7 @@ pub(crate) fn connect(stream: UnixStream, route: &Route, there: There, over: &Ca
             // The channel closes, as this function goes away with the work.
             Told::Ended(_) => true,
         };
-        let Ok(program) = route.start(CarryBytes(there), Arc::new(sink)) else {
+        let Ok(program) = route.start(CarryBytes(end), Arc::new(sink)) else {
             return;
         };
         let is_whole = relay(&stream, &parts, |part| program.send(part), &over);
@@ -203,14 +247,16 @@ pub(crate) fn socket(stream: TcpStream) -> UnixStream {
     OwnedFd::from(stream).into()
 }
 
-/// Hands on each connection that comes in until the window lets go, which closes
-/// `requests`. `wake` makes one more connection, because nothing else ends the waiting.
+/// Hands on each connection that comes to the `listener` until the window lets go, which
+/// closes `requests`.
 pub(crate) fn each_caller(
     requests: &Receiver<Never>,
+    listener: &impl AsFd,
     incoming: impl Iterator<Item = io::Result<UnixStream>>,
-    wake: impl FnOnce() + Send,
     mut take: impl FnMut(UnixStream),
-) -> Result<(), String> {
+) -> io::Result<()> {
+    // Shutting it down ends the waiting, also when nobody can connect with it any more.
+    let listening = UnixStream::from(listener.as_fd().try_clone_to_owned()?);
     let is_over = AtomicBool::new(false);
     thread::scope(|scope| {
         let over = &is_over;
@@ -219,9 +265,8 @@ pub(crate) fn each_caller(
             .spawn_scoped(scope, move || {
                 let _ = requests.recv();
                 over.store(true, Ordering::SeqCst);
-                wake();
-            })
-            .map_err(|error| error.to_string())?;
+                let _ = listening.shutdown(Shutdown::Both);
+            })?;
         for stream in incoming {
             match stream {
                 _ if is_over.load(Ordering::SeqCst) => break,

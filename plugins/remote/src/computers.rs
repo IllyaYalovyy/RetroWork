@@ -2,7 +2,7 @@
 
 use std::{
     cell::RefCell,
-    collections::VecDeque,
+    collections::{BTreeSet, VecDeque},
     env,
     ffi::OsString,
     path::{Path, PathBuf},
@@ -16,8 +16,7 @@ use retrowork_host::{
     files::Files,
     place::Place,
     programs,
-    task::{ProcessSpec, capture},
-    work::{Lost, Question, Works},
+    work::{Cancellation, Link, Lost, Never, Question, Work, Works},
 };
 use retrowork_platform::{
     ActivationContext, ActivationError, ChooserModel, ChooserRow, CommandContext, CommandError,
@@ -27,7 +26,13 @@ use retrowork_platform::{
     host::Running,
     matching_names,
 };
+use retrowork_projects::ProjectWorkspace;
 use serde::{Deserialize, Serialize};
+
+use crate::{
+    devcontainer::{descriptions, project_of},
+    target::{Engine, LOCAL_FOLDER, PROJECT, Target},
+};
 
 const OPEN: &str = "remote.open";
 const VIEW: &str = "remote.computers";
@@ -36,41 +41,77 @@ const HERE: &str = "This computer";
 
 /// Most files with settings of `ssh` that are read.
 const MAX_FILES: usize = 64;
-/// Most bytes that a list of containers may have, and how long it may take.
-const MAX_BYTES: usize = 1024 * 1024;
+/// How long the list of containers may take.
 const LIST_LIMIT: Duration = Duration::from_secs(10);
 /// A window that cannot open says so within this time.
 const START_LIMIT: Duration = Duration::from_secs(3);
 
 /// Something that a window can work on.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Computer {
     /// What the option `--on` takes.
     name: String,
+    /// What the user reads instead, if that says more.
+    label: Option<String>,
     /// What is known about it.
     detail: String,
+    /// The folder of its project, from where it begins, if it is there for one.
+    opens: Option<String>,
 }
 
-/// Finds the computers that the user's `ssh` has settings for, and the containers that run.
+/// Finds the containers that projects describe, the computers that the user's `ssh` has
+/// settings for, and the containers that are there.
 #[derive(Serialize, Deserialize)]
-struct FindComputers;
+struct FindComputers {
+    /// The folders that the user has opened here, also those that could not be opened.
+    projects: Vec<PathBuf>,
+}
 
-impl Question for FindComputers {
+impl Work for FindComputers {
     const NAME: &'static str = "find other computers";
+    type Request = Never;
+    type Event = Never;
     type Answer = Vec<Computer>;
 
-    fn answer(self, place: &Place) -> Vec<Computer> {
+    fn run(self, place: &Place, link: &Link<Never, Never>) -> Vec<Computer> {
         let home = env::home_dir().unwrap_or_default();
-        let mut found = hosts(place.files(), &home);
-        for engine in ["podman", "docker"] {
-            found.extend(containers(place, engine, &home));
-        }
-        found
+        let files = place.files();
+        let described = (self.projects.iter()).flat_map(|root| described(files, &home, root));
+        let containers = containers(place, link.over()).into_iter();
+        let containers = containers.flat_map(|container| container.offered(files, &home));
+        let mut known = BTreeSet::new();
+        (described.chain(hosts(files, &home)).chain(containers))
+            .filter(|computer| known.insert(computer.name.clone()))
+            .collect()
     }
 
     fn lost(_: Lost) -> Vec<Computer> {
         Vec::new()
     }
+}
+
+/// The containers that the project at `root` describes.
+fn described(files: &Files, home: &Path, root: &Path) -> Vec<Computer> {
+    let found = descriptions(files, root);
+    let is_only = found.len() == 1;
+    let computers = found.iter().map(|file| {
+        let folder = project_of(file);
+        let named = if is_only { folder } else { file };
+        let project = folder.file_name().unwrap_or(folder.as_os_str());
+        let below = Path::new(".").join(root.strip_prefix(folder).unwrap_or(root));
+        // Joined with nothing, it would end with a slash.
+        let below: PathBuf = below.components().collect();
+        Computer {
+            name: format!("{PROJECT}{}", named.display()),
+            label: Some(format!("Container of {}", project.display())),
+            detail: match named.strip_prefix(home) {
+                Ok(below) => Path::new("~").join(below).display().to_string(),
+                Err(_) => named.display().to_string(),
+            },
+            opens: Some(below.display().to_string()),
+        }
+    });
+    computers.collect()
 }
 
 /// The computers with a name of their own in the settings of `ssh`, in that order.
@@ -96,12 +137,13 @@ fn hosts(files: &Files, home: &Path) -> Vec<Computer> {
             }
         }
     }
-    let mut known = std::collections::BTreeSet::new();
+    let mut known = BTreeSet::new();
     names.retain(|name| known.insert(name.clone()));
     (names.into_iter())
         .map(|name| Computer {
             name,
             detail: "SSH".into(),
+            ..Computer::default()
         })
         .collect()
 }
@@ -130,23 +172,87 @@ fn included(files: &Files, folder: &Path, home: &Path, value: &str) -> Vec<PathB
     found
 }
 
-/// The containers that run in `engine`, if that is installed.
-fn containers(place: &Place, engine: &str, home: &Path) -> Vec<Computer> {
-    let path = env::var_os("PATH").unwrap_or_default();
-    if programs::find(place, engine, &path).is_none() {
-        return Vec::new();
+/// A container that an engine lists.
+struct Listed {
+    id: String,
+    /// The folder of the project that it was made for.
+    project: Option<PathBuf>,
+    computer: Computer,
+}
+
+impl Listed {
+    /// The one of a project has a name by chance, and is made again when it is missing. So
+    /// the project stands for it, as long as that describes one.
+    fn offered(self, files: &Files, home: &Path) -> Vec<Computer> {
+        let project = self.project.iter();
+        let mut offered: Vec<_> = project
+            .flat_map(|project| described(files, home, project))
+            .collect();
+        if offered.is_empty() {
+            offered.push(self.computer);
+        }
+        offered
     }
-    let list = ProcessSpec::new(engine, home).args(["ps", "--format", "{{.Names}}\t{{.Image}}"]);
-    let Ok(listed) = capture(place, &list, MAX_BYTES, LIST_LIMIT) else {
-        return Vec::new();
-    };
-    (listed.stdout.lines())
-        .filter_map(|line| line.split_once('\t'))
-        .map(|(name, image)| Computer {
-            name: format!("{engine}:{name}"),
-            detail: image.into(),
+}
+
+/// The containers of the engines that are installed. One can be another name for the other.
+fn containers(place: &Place, over: &Cancellation) -> Vec<Listed> {
+    let path = env::var_os("PATH").unwrap_or_default();
+    let mut known = BTreeSet::new();
+    let engines = ["podman", "docker"].into_iter();
+    engines
+        .filter(|program| programs::find(place, program, &path).is_some())
+        .flat_map(|program| {
+            let engine = Engine {
+                place,
+                program,
+                over,
+            };
+            let row = [
+                "Names",
+                "State",
+                "Image",
+                &format!("Label \"{LOCAL_FOLDER}\""),
+                "ID",
+            ];
+            let row = row.map(|column| format!("{{{{.{column}}}}}")).join("\t");
+            let listed = engine.run(&["ps", "--all", "--format", &row], LIST_LIMIT);
+            read_containers(program, &listed.unwrap_or_default())
         })
+        .filter(|container| known.insert(container.id.clone()))
         .collect()
+}
+
+/// Reads the names, state, image, project and ID of each container. Those that run come
+/// first.
+fn read_containers(program: &str, listed: &str) -> Vec<Listed> {
+    let rows = listed.lines().filter_map(|row| {
+        let [name, state, image, project, id] = *row.split('\t').collect::<Vec<_>>() else {
+            return None;
+        };
+        // One that others are linked with has more names.
+        let name = name.split(',').next()?;
+        let project = Some(project).filter(|project| !project.is_empty());
+        let what = project.map_or_else(|| image.to_owned(), |project| format!("for {project}"));
+        let computer = Computer {
+            name: format!("{program}:{name}"),
+            detail: match state {
+                "running" => what,
+                state => format!("{state}, {what}"),
+            },
+            opens: project.map(|_| ".".to_owned()),
+            label: None,
+        };
+        let container = Listed {
+            id: id.to_owned(),
+            project: project.map(Into::into),
+            computer,
+        };
+        Some((state != "running", container))
+    });
+    let mut found: Vec<_> = rows.collect();
+    found.sort_by_key(|(is_stopped, _)| *is_stopped);
+    found.into_iter().map(|(_, container)| container).collect()
 }
 
 /// Opens another window of RetroWork.
@@ -186,6 +292,7 @@ pub(crate) fn works(works: &mut Works) {
 
 /// The list to choose a computer or container from.
 struct Chooser {
+    projects: Rc<ProjectWorkspace>,
     /// What starts a window, and the words that each one of this user gets.
     program: PathBuf,
     words: Vec<String>,
@@ -207,11 +314,15 @@ impl List {
     fn update(&mut self) {
         let here = Computer {
             name: HERE.into(),
-            detail: String::new(),
+            ..Computer::default()
         };
         let known: Vec<_> = self.found.iter().chain([&here]).collect();
-        let names = known.iter().map(|computer| computer.name.as_str());
-        let matches = matching_names(names, &self.typed);
+        let shown = |computer: &Computer| {
+            let label = computer.label.as_ref();
+            label.unwrap_or(&computer.name).clone()
+        };
+        let labels: Vec<_> = known.iter().map(|computer| shown(computer)).collect();
+        let matches = matching_names(labels.iter().map(String::as_str), &self.typed);
         let typed = self.typed.trim();
         let is_new = !typed.is_empty() && known.iter().all(|computer| computer.name != typed);
         let row = |label: &str, letters, detail: &str| ChooserRow {
@@ -221,14 +332,23 @@ impl List {
             kind: Some(RowKind::Computer),
             ..ChooserRow::default()
         };
-        let mut rows: Vec<_> = (matches.into_iter())
+        let (mut names, mut rows): (Vec<_>, Vec<_>) = (matches.into_iter())
             .map(|found| {
                 let computer = known[found.index];
-                row(&computer.name, found.letters, &computer.detail)
+                let row = row(&labels[found.index], found.letters, &computer.detail);
+                (computer.name.clone(), row)
             })
-            .collect();
-        rows.extend(is_new.then(|| row(typed, Vec::new(), "SSH")));
-        self.names = rows.iter().map(|row| row.label.clone()).collect();
+            .unzip();
+        if is_new {
+            let detail = match Target::named(typed) {
+                Ok(Target::Always(_)) => "SSH".to_owned(),
+                Ok(_) => "Container".into(),
+                Err(reason) => reason,
+            };
+            names.push(typed.to_owned());
+            rows.push(row(typed, Vec::new(), &detail));
+        }
+        self.names = names;
         self.rows = Rc::new(rows);
     }
 }
@@ -239,6 +359,7 @@ pub(crate) fn contribute(
     cx: &mut ActivationContext<'_>,
 ) -> Result<(), ActivationError> {
     let chooser = Rc::new(Chooser {
+        projects: cx.require_service()?,
         program: program.to_owned(),
         words: words.to_vec(),
         list: RefCell::default(),
@@ -276,7 +397,15 @@ impl Chooser {
     /// Shows the list, which fills once the computers were found.
     fn show(self: &Rc<Self>, cx: &mut CommandContext<'_>) {
         let chooser = Rc::clone(self);
-        let reading = cx.services.own_host().ask(FindComputers, move |found, _| {
+        let mut projects = Vec::new();
+        if cx.shell.computer().name.is_none() {
+            let open = self.projects.open_projects().into_iter();
+            projects.extend(open.map(|project| project.root));
+            // The tools of a project can be only in its container.
+            projects.extend(self.projects.unopened_folders());
+        }
+        let finding = FindComputers { projects };
+        let reading = cx.services.own_host().ask(finding, move |found, _| {
             let mut list = chooser.list.borrow_mut();
             list.found = found;
             list.reading = None;
@@ -300,6 +429,10 @@ impl Chooser {
         if name != HERE {
             words.extend(["--on".to_owned(), name.to_owned()]);
         }
+        let list = self.list.borrow();
+        let known = list.found.iter().find(|computer| computer.name == name);
+        words.extend(known.and_then(|computer| computer.opens.clone()));
+        drop(list);
         let opened = |opened: Result<(), String>, cx: &mut CommandContext<'_>| {
             if let Err(reason) = opened {
                 (cx.shell).report_failure(format!("Cannot open another window: {reason}"));
@@ -418,11 +551,77 @@ Match host other
     }
 
     #[test]
+    fn a_project_offers_the_containers_that_it_describes() {
+        let memory: Files = Arc::new(Memory::default());
+        let describe = |file: &str| {
+            let file = Path::new(file);
+            memory.create_dir_all(file.parent().unwrap()).unwrap();
+            memory.write(file, b"{}").unwrap();
+        };
+        describe("/work/app/.git");
+        describe("/work/app/.devcontainer/devcontainer.json");
+        let home = Path::new("/work");
+        let texts = |found: Vec<Computer>| {
+            let texts = found.into_iter().map(|found| {
+                let (label, opens) = (found.label.unwrap(), found.opens.unwrap());
+                [found.name, label, found.detail, opens].join(" | ")
+            });
+            texts.collect::<Vec<_>>()
+        };
+        let offered = |root: &str| texts(described(&memory, home, Path::new(root)));
+        let only = "devcontainer:/work/app | Container of app | ~/app | ";
+        assert_eq!(offered("/work/app"), [format!("{only}.")]);
+        assert_eq!(
+            offered("/work/app/crates/one"),
+            [format!("{only}./crates/one")]
+        );
+        assert!(offered("/work").is_empty());
+        // A container that was made for a project has a name by chance.
+        let row = "witty_lamport\texited\tvsc-app\t/work/app\ta1";
+        let made = || read_containers("podman", row).remove(0);
+        assert_eq!(texts(made().offered(&memory, home)), [format!("{only}.")]);
+        let nothing: Files = Arc::new(Memory::default());
+        assert_eq!(made().offered(&nothing, home), [made().computer]);
+
+        describe("/work/app/.devcontainer/go/devcontainer.json");
+        let several = offered("/work/app");
+        assert_eq!(several.len(), 2);
+        assert!(several[1].starts_with(
+            "devcontainer:/work/app/.devcontainer/go/devcontainer.json | Container of app | \
+             ~/app/.devcontainer/go/devcontainer.json | "
+        ));
+    }
+
+    #[test]
+    fn containers_that_run_come_first_and_name_their_project() {
+        let listed = "old\texited\tdebian:13\t\ta1\n\
+                      app\tpaused\tvsc-app\t/home/me/app\ta2\n\
+                      tools,web/tools\trunning\trust:1\t\ta3\n\
+                      other\trunning\tvsc-other\t/home/me/other\ta4\n\
+                      not a row\n";
+        let found = read_containers("docker", listed);
+        assert_eq!(found[0].id, "a3");
+        let rows = found.iter().map(|found| {
+            let computer = &found.computer;
+            (&*computer.name, &*computer.detail, computer.opens.is_some())
+        });
+        assert_eq!(
+            rows.collect::<Vec<_>>(),
+            [
+                ("docker:tools", "rust:1", false),
+                ("docker:other", "for /home/me/other", true),
+                ("docker:old", "exited, debian:13", false),
+                ("docker:app", "paused, for /home/me/app", true),
+            ]
+        );
+    }
+
+    #[test]
     fn the_typed_name_can_be_chosen_when_it_is_not_known() {
         let mut list = List {
             found: vec![Computer {
                 name: "devbox".into(),
-                detail: "SSH".into(),
+                ..Computer::default()
             }],
             ..List::default()
         };
@@ -434,5 +633,18 @@ Match host other
         list.typed = " devbox ".into();
         list.update();
         assert_eq!(list.names, ["devbox"]);
+        for (typed, detail) in [
+            ("me@host", "SSH"),
+            ("podman:tools", "Container"),
+            ("devcontainer:/work/app", "Container"),
+            (
+                "two words",
+                "`two words` is no name of a computer or container",
+            ),
+        ] {
+            list.typed = typed.into();
+            list.update();
+            assert_eq!(list.rows.last().unwrap().detail, detail);
+        }
     }
 }

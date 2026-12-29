@@ -2,8 +2,8 @@
 
 use std::path::{Path, PathBuf};
 
-use retrowork_host::reach::Target;
-use retrowork_remote::{ComingHelpers, Elsewhere, RemoteModule};
+use retrowork_remote::{ComingHelpers, Elsewhere, RemoteModule, Target};
+use sha2::{Digest as _, Sha256};
 
 use crate::Options;
 
@@ -27,8 +27,14 @@ impl Options {
         })
     }
 
+    #[expect(clippy::disallowed_methods, reason = "there is no window yet")]
     fn elsewhere(&mut self, name: String, executable: &Path) -> Result<Elsewhere, String> {
-        let target = Target::named(&name)?;
+        let mut target = Target::named(&name)?;
+        if let Target::Project(path) = &mut target {
+            // A project has one window, whichever way leads to it.
+            *path = path.canonicalize().unwrap_or_else(|_| path.clone());
+        }
+        let name = target.name(&name);
         if let Some(state) = &mut self.state_dir {
             *state = state.join("elsewhere").join(folder_name(&name));
         }
@@ -37,7 +43,9 @@ impl Options {
             version: env!("RETROWORK_SOURCES").into(),
         };
         let record = (self.state_dir.as_ref()).map(|state| state.join(SESSIONS));
-        Elsewhere::new(name, target, helpers, record).map_err(|error| error.to_string())
+        let title = target.title(&name);
+        self.on = Some(name);
+        Elsewhere::new(title, target, helpers, record).map_err(|error| error.to_string())
     }
 
     /// The words that start this window again. Its state has the files that are open and its
@@ -94,13 +102,23 @@ fn add_paths<const N: usize>(words: &mut Vec<String>, options: [(&str, &Option<P
 
 /// A name for a folder that stands for the name of a place.
 fn folder_name(name: &str) -> String {
-    (name.bytes().enumerate())
+    let name: String = (name.bytes().enumerate())
         .map(|(index, byte)| match byte {
             b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'@' => char::from(byte).into(),
             b'.' if index > 0 => ".".to_owned(),
             _ => format!("%{byte:02X}"),
         })
-        .collect()
+        .collect();
+    // A name of a file has at most 255 bytes.
+    if name.len() <= 200 {
+        return name;
+    }
+    let digest = Sha256::digest(&name);
+    let digest: String = digest[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("{}-{digest}", &name[name.len() - 100..])
 }
 
 /// The helpers that come with the program: those of an installation, or else those that
@@ -129,6 +147,12 @@ mod tests {
         ] {
             assert_eq!(folder_name(name), folder);
         }
+        let deep = |last: &str| folder_name(&format!("devcontainer:{}/{last}", "/deep".repeat(60)));
+        assert!(deep("app").len() < 255 && deep("app").contains("deep%2Fapp-"));
+        assert_ne!(
+            deep("app"),
+            folder_name(&format!("devcontainer:{}/app", "/deep".repeat(61)))
+        );
     }
 
     #[test]
@@ -154,6 +178,32 @@ mod tests {
             options.words_again().join(" "),
             "--samples --state-dir /state --on devbox --exit-report /report"
         );
+    }
+
+    #[test]
+    fn the_container_of_a_project_has_one_window_whichever_way_leads_to_it() {
+        let folder = tempfile::tempdir().unwrap();
+        let folder = folder.path().canonicalize().unwrap();
+        std::fs::create_dir(folder.join("app")).unwrap();
+        std::os::unix::fs::symlink("app", folder.join("link")).unwrap();
+        let window = |path: &Path| {
+            let mut options = Options {
+                on: Some(format!("devcontainer:{}", path.display())),
+                state_dir: Some("/state".into()),
+                ..Options::default()
+            };
+            options.remote(Path::new("/usr/bin/retrowork")).unwrap();
+            (options.on.unwrap(), options.state_dir.unwrap())
+        };
+        let app = folder.join("app");
+        let expected = window(&app);
+        assert_eq!(expected.0, format!("devcontainer:{}", app.display()));
+        for path in ["app/", "link", "app/../app"] {
+            assert_eq!(window(&folder.join(path)), expected, "{path}");
+        }
+        // Another project has another one, also if the user is just there.
+        let here = std::env::current_dir().unwrap().canonicalize().unwrap();
+        assert_eq!(window(Path::new(".")), window(&here));
     }
 
     #[test]

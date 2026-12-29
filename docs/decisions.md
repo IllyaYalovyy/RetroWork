@@ -2113,6 +2113,17 @@ terminal lost and a half-sent save would leave the user in doubt. `mosh` and
 `EternalTerminal` solve this for terminals, also with a process that stays there. Both
 have to be installed there and need a port of their own.
 
+**Why the program `devcontainer` makes the containers of projects.** It comes from the
+authors of `devcontainer.json` and knows all of that format: images, Dockerfiles, Compose
+files, features, and commands at several times. Reading a part of the format ourselves
+would make containers that differ from those of other editors. The program is only needed
+on the user's own computer, and only for this. RetroWork enters the container that it made
+as any other one, and does what the format leaves to editors: it forwards ports and stops
+the container.
+
+**Why no question before a container is made.** Its description can run commands on the
+user's computer, as a build script does. As with a build, the user has asked for it.
+
 **Libraries.** `yamux` carries many streams over one connection, each with its own
 limit on what is under way, and needs no runtime. `rmp-serde` writes the messages: it
 keeps the names of fields, as JSON does, and stores bytes as bytes. `postcard` and

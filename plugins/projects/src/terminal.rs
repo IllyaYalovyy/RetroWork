@@ -8,7 +8,7 @@ use retrowork_host::{
     RawPath,
     place::Place,
     programs,
-    reach::Target,
+    reach::Reached,
     task::ProcessSpec,
     work::{Link, Lost, Never, Question, Told, Work},
 };
@@ -320,12 +320,15 @@ impl Work for OpenTerminal {
     type Answer = Result<(), String>;
 
     fn run(self, place: &Place, link: &Link<Never, ()>) -> Self::Answer {
-        let (folder, command) = match place.shared::<Target>().next() {
+        let (folder, command) = match place.shared::<Reached>().next() {
             // The folder is there as well, so the terminal begins at home.
-            Some(elsewhere) => (
-                std::env::home_dir().unwrap_or_else(|| "/".into()),
-                elsewhere.in_terminal(&self.command)?,
-            ),
+            Some(reached) => {
+                let way = reached.way().ok_or("The project was not reached yet")?;
+                (
+                    std::env::home_dir().unwrap_or_else(|| "/".into()),
+                    way.in_terminal(&self.command)?,
+                )
+            }
             None => (self.folder.to_path_buf(), self.command),
         };
         let path = std::env::var_os("PATH");
@@ -423,7 +426,7 @@ fn command_in(
 mod tests {
     use std::{fs, os::unix::fs::PermissionsExt as _, process::Command};
 
-    use retrowork_host::{files::Memory, work::Works};
+    use retrowork_host::{files::Memory, reach::Way, work::Works};
 
     use super::*;
 
@@ -576,11 +579,23 @@ mod tests {
     fn a_terminal_here_has_a_shell_where_the_project_is() {
         let folder = tempfile::tempdir().unwrap();
         let said = folder.path().join("said");
-        let mut works = Works::default();
-        (works.add::<OpenTerminal>()).share(Target::container("podman", "tools"));
         let script = format!("printf '%s|' \"$PWD\" \"$@\" > '{}'", said.display());
-        let ended = opened_with(works, "/bin/sh", &["-c", &script, "sh"]);
-        assert_eq!(ended, (true, Ok(())));
+        let reached = Reached::default();
+        let open = || {
+            let mut works = Works::default();
+            works.add::<OpenTerminal>().share(reached.clone());
+            opened_with(works, "/bin/sh", &["-c", &script, "sh"])
+        };
+        assert_eq!(
+            open(),
+            (false, Err("The project was not reached yet".into()))
+        );
+        reached.set(Way {
+            program: "podman".into(),
+            args: ["exec", "-i", "tools"].map(Into::into).into(),
+            takes_text: false,
+        });
+        assert_eq!(open(), (true, Ok(())));
         let home = std::env::home_dir().unwrap();
         let expected = format!("{}|podman|exec|-it|tools|a shell|", home.display());
         assert_eq!(fs::read_to_string(said).unwrap(), expected);

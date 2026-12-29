@@ -28,8 +28,10 @@ retrowork-test-writer = { workspace = true }
 
 [dev-dependencies]
 retrowork-demo = { workspace = true }
+retrowork-platform = { workspace = true, features = ["test-support"] }
 semver = { workspace = true }
 serde_json = { workspace = true }
+shlex = { workspace = true }
 tempfile = { workspace = true }
 
 [lints]

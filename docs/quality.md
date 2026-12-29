@@ -9,7 +9,7 @@ its step with an installation hint.
 | Step | Command | Fails when |
 |---|---|---|
 | Disk space | `scripts/prune-target.sh` | fewer than 100 GiB are free after stale build output is removed |
-| Build prerequisites | `scripts/prereqs.sh build` | a compiler, a Rust target for the helpers, OpenSSH, Ninja, `pkg-config` module, rustfmt or Clippy is missing |
+| Build prerequisites | `scripts/prereqs.sh build` | a compiler, a Rust target for the helpers, OpenSSH, Podman, Ninja, `pkg-config` module, rustfmt or Clippy is missing |
 | Formatting | `cargo fmt --all -- --check` | any file is not formatted |
 | Lints | `cargo clippy --workspace --all-targets -- -D warnings` | any warning |
 | Helper for 64-bit ARM | `cargo check -p retrowork-helper --target aarch64-unknown-linux-musl` | it does not compile |

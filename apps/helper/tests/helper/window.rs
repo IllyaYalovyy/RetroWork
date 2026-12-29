@@ -10,23 +10,24 @@ use std::{
     time::{Duration, Instant},
 };
 
-use retrowork_demo::{Options, build_platform_on};
-use retrowork_host::{errands::Errands, work::Works};
+use retrowork_demo::{Arrival, Options, build_platform_on};
+use retrowork_editor::EditorModule;
+use retrowork_host::{errands::Errands, reach::Way, work::Works};
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandId, Confirmation, DesktopRequest, Module,
     ModuleManifest, NameRequest, Platform, StatusLabel,
 };
-use retrowork_projects::{COMMAND_OPEN, ProjectWorkspace};
-use retrowork_remote::{ComingHelpers, Elsewhere, RemoteModule};
+use retrowork_projects::{COMMAND_OPEN, ProjectWorkspace, ProjectsModule};
+use retrowork_remote::{ComingHelpers, Elsewhere, RemoteModule, Target};
 use semver::Version;
 use serde_json::json;
 
 use super::*;
 
 /// A window of the application and the computer that has its projects.
-struct Window {
-    computer: Computer,
-    platform: Platform,
+pub struct Window {
+    pub computer: Computer,
+    pub platform: Platform,
 }
 
 /// The program that puts the questions of others. A test is none.
@@ -47,67 +48,54 @@ impl Module for ErrandsModule {
 }
 
 impl Window {
-    /// The way there leads through the lines `before` of a shell script. The folder of the
-    /// computer is `$0` for them.
-    fn new(before: &str) -> Self {
-        let (computer, remote) = Self::other_computer(before);
+    /// The user calls the target `name` and names these words of it. The state of the
+    /// window is in the folder of the computer.
+    pub fn at(name: &str, target: Target, computer: Computer, words: &[&str]) -> Self {
         let options = Options {
             state_dir: Some(computer.folder.path().join("state")),
+            open: (words.iter())
+                .map(|word| Arrival::there((*word).to_owned(), None))
+                .collect(),
             ..Options::default()
         };
+        let remote = remote(name, target, &computer);
         Self {
             platform: build_platform_on(&options, remote),
             computer,
         }
     }
 
-    /// Without what works on projects, but the way there can ask something.
+    /// The way there leads through the lines `before` of a shell script. The folder of the
+    /// computer is `$0` for them.
+    fn new(before: &str) -> Self {
+        let computer = computer();
+        let target = Target::Always(way(before, &computer));
+        Self::at("the other one", target, computer, &[])
+    }
+
+    /// It has less than the application, but the way there can ask something.
     fn asking(before: &str) -> Self {
-        let (computer, remote) = Self::other_computer(before);
+        let computer = computer();
+        let target = Target::Always(way(before, &computer));
+        let remote = remote("the other one", target, &computer);
         let elsewhere = remote.elsewhere.as_ref().unwrap();
         let platform = Platform::builder().project(elsewhere.name(), elsewhere.route());
+        let platform = platform
+            .module(ErrandsModule)
+            .module(EditorModule)
+            .module(ProjectsModule::default())
+            .module(remote);
         Self {
-            platform: platform.module(ErrandsModule).module(remote).build(),
+            platform: platform.build(),
             computer,
         }
     }
 
-    fn other_computer(before: &str) -> (Computer, RemoteModule) {
-        let computer = computer();
-        let folder = computer.folder.path().to_owned();
-        let mut target = computer.target.clone();
-        // The user has the same tools there.
-        let home = env::home_dir().unwrap();
-        for (name, tools) in [("RUSTUP_HOME", ".rustup"), ("CARGO_HOME", ".cargo")] {
-            let tools = env::var_os(name).map_or_else(|| home.join(tools), PathBuf::from);
-            (target.args).push(format!("{name}={}", tools.display()));
-        }
-        (target.args).push(format!("PATH={}", env::var("PATH").unwrap()));
-        let words = [vec![target.program.clone()], target.args.clone()].concat();
-        target.program = "sh".into();
-        let script = format!("echo $$ >> \"$0/ways\"\n{before}\nexec \"$@\"");
-        target.args = vec!["-c".into(), script, folder.display().to_string()];
-        target.args.extend(words);
-        let helpers = ComingHelpers {
-            folder: folder.join("helpers"),
-            version: env!("RETROWORK_SOURCES").into(),
-        };
-        let record = Some(folder.join("sessions"));
-        let elsewhere = Elsewhere::new("the other one".into(), target, helpers, record);
-        let remote = RemoteModule {
-            elsewhere: Some(elsewhere.unwrap()),
-            ..RemoteModule::default()
-        };
-        (computer, remote)
-    }
-
     #[track_caller]
-    fn settle(&mut self, what: &str, is_so: impl Fn(&Platform) -> bool) {
+    pub fn settle(&mut self, what: &str, is_so: impl Fn(&Platform) -> bool) {
         let end = Instant::now() + LIMIT;
         while !is_so(&self.platform) {
-            let (status, label) = (self.platform.shell().status(), self.label());
-            let said = (label.text, label.detail);
-            assert!(Instant::now() < end, "{what}: {status}, {said:?}");
+            assert!(Instant::now() < end, "{what}: {}", self.says());
             self.platform.wait(Duration::from_millis(10));
             self.platform.pump();
         }
@@ -115,16 +103,22 @@ impl Window {
 
     /// Goes on until the user has to do something.
     #[track_caller]
-    fn next<T>(&mut self, what: &str, take: impl Fn(&mut Platform) -> Option<T>) -> T {
+    pub fn next<T>(&mut self, what: &str, take: impl Fn(&mut Platform) -> Option<T>) -> T {
         let end = Instant::now() + LIMIT;
         loop {
             if let Some(found) = take(&mut self.platform) {
                 return found;
             }
-            assert!(Instant::now() < end, "{what}: {:?}", self.label().text);
+            assert!(Instant::now() < end, "{what}: {}", self.says());
             self.platform.wait(Duration::from_millis(10));
             self.platform.pump();
         }
+    }
+
+    /// What a test that waits in vain tells.
+    fn says(&self) -> String {
+        let label = find_label(&self.platform).map(|label| (label.text, label.detail));
+        format!("{}, {label:?}", self.platform.shell().status())
     }
 
     /// The dialog in which a program asks something.
@@ -141,11 +135,11 @@ impl Window {
     }
 
     /// What the status bar says about the other computer.
-    fn label(&self) -> StatusLabel {
+    pub fn label(&self) -> StatusLabel {
         label(&self.platform)
     }
 
-    fn execute(&mut self, command: &'static str, args: Option<serde_json::Value>) {
+    pub fn execute(&mut self, command: &'static str, args: Option<serde_json::Value>) {
         let command = CommandId::literal(command);
         self.platform.execute(&command, args.as_ref()).unwrap();
     }
@@ -182,7 +176,7 @@ impl Window {
         );
     }
 
-    fn close(self) -> (Result<(), String>, Computer) {
+    pub fn close(self) -> (Result<(), String>, Computer) {
         let shutdown = self.platform.begin_shutdown().unwrap();
         let ended = shutdown.shutdown(LIMIT);
         drop(self.platform);
@@ -190,11 +184,48 @@ impl Window {
     }
 }
 
-fn label(platform: &Platform) -> StatusLabel {
+/// The way to a computer, through the lines `before` of a shell script.
+fn way(before: &str, computer: &Computer) -> Way {
+    let mut way = computer.way.clone();
+    // The user has the same tools there.
+    let home = env::home_dir().unwrap();
+    for (name, tools) in [("RUSTUP_HOME", ".rustup"), ("CARGO_HOME", ".cargo")] {
+        let tools = env::var_os(name).map_or_else(|| home.join(tools), PathBuf::from);
+        (way.args).push(format!("{name}={}", tools.display()));
+    }
+    (way.args).push(format!("PATH={}", env::var("PATH").unwrap()));
+    let script = format!("cd \"$0/home\"\necho $$ >> \"$0/ways\"\n{before}\nexec \"$@\"");
+    let folder = computer.folder.path().display().to_string();
+    let mut args = vec!["-c".to_owned(), script, folder];
+    args.push(std::mem::replace(&mut way.program, "sh".into()));
+    args.append(&mut way.args);
+    way.args = args;
+    way
+}
+
+/// What leads a window to the target.
+fn remote(name: &str, target: Target, computer: &Computer) -> RemoteModule {
+    let folder = computer.folder.path();
+    let helpers = ComingHelpers {
+        folder: folder.join("helpers"),
+        version: env!("RETROWORK_SOURCES").into(),
+    };
+    let record = Some(folder.join("sessions"));
+    let elsewhere = Elsewhere::new(target.title(name), target, helpers, record);
+    RemoteModule {
+        elsewhere: Some(elsewhere.unwrap()),
+        ..RemoteModule::default()
+    }
+}
+
+pub fn label(platform: &Platform) -> StatusLabel {
+    find_label(platform).expect("the status bar names the other computer")
+}
+
+fn find_label(platform: &Platform) -> Option<StatusLabel> {
     let shell = platform.shell();
     let mut entries = platform.contributions().status_entries(shell);
-    let label = entries.find_map(|(id, label, _)| (id == Some("status.computer")).then_some(label));
-    label.expect("the status bar names the other computer")
+    entries.find_map(|(id, label, _)| (id == Some("status.computer")).then_some(label))
 }
 
 fn is_connected(platform: &Platform) -> bool {

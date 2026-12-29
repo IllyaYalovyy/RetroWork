@@ -57,6 +57,13 @@ impl ProjectWorkspace {
             .register(cx, &format!("health:{}", cx.module()), Rc::new(issues))
     }
 
+    /// The folders that could not be opened, oldest first.
+    pub fn unopened_folders(&self) -> Vec<PathBuf> {
+        let state = self.state.borrow();
+        let failures = state.discovery_failures.iter();
+        failures.map(|failed| failed.directory.clone()).collect()
+    }
+
     pub(super) fn record_discovery_failure(
         &self,
         generation: u64,

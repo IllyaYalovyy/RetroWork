@@ -40,6 +40,7 @@ if [ -e "$computer/away" ]; then
     exit 255
 fi
 echo $$ > "$computer/connected"
+cd "$computer/home" || exit
 for command; do :; done
 exec env RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" \
     HOME="$computer/home" TMPDIR="$COMPUTER_TMPDIR" SHELL=/bin/sh sh -c "$command"

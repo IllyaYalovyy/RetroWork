@@ -7629,6 +7629,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "tracing",
  "tracing-subscriber",
@@ -7696,6 +7697,7 @@ dependencies = [
  "retrowork-test-writer",
  "semver",
  "serde_json",
+ "shlex",
  "tempfile",
 ]
 
@@ -7884,6 +7886,7 @@ dependencies = [
  "glob",
  "retrowork-host",
  "retrowork-platform",
+ "retrowork-projects",
  "semver",
  "serde",
  "serde_bytes",

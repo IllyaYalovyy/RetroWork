@@ -37,6 +37,8 @@ build)
     need "Git for worktree operations, remotes and fixtures" "Provide the git executable" git --version
     need "OpenSSH for tests with another computer" "Fedora: dnf install openssh-clients openssh-server | Debian: apt install openssh-client openssh-server" \
         sh -c 'command -v ssh ssh-keygen && { [ -x /usr/sbin/sshd ] || [ -x /usr/bin/sshd ]; }'
+    need "Podman for tests with containers" "Fedora: dnf install podman | Debian: apt install podman" \
+        podman --version
     need "C compiler and linker (cc)" "Fedora: dnf install gcc | Debian: apt install build-essential" command -v cc
     # Libraries GPUI links against on Linux (X11 and Wayland back ends, text).
     for entry in \

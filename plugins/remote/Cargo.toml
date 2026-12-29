@@ -13,6 +13,7 @@ fastrand = { workspace = true }
 glob = { workspace = true }
 retrowork-host = { workspace = true }
 retrowork-platform = { workspace = true }
+retrowork-projects = { workspace = true }
 semver = { workspace = true }
 serde = { workspace = true }
 serde_bytes = { workspace = true }

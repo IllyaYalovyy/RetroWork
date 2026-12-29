@@ -320,13 +320,20 @@ fn all_folders(shell: &OsStr, before: &OsStr) -> OsString {
     env::join_paths(folders).unwrap_or_else(|_| before.into())
 }
 
+/// Where a session begins: in the folder that a container has for its programs, or at home.
+fn first_folder() -> PathBuf {
+    let here = env::current_dir().ok();
+    let here = here.filter(|here| here.parent().is_some());
+    here.or_else(env::home_dir).unwrap_or_else(|| "/".into())
+}
+
 fn start_with(mut command: Command, socket: &Path) -> io::Result<UnixStream> {
     let errors = errors(socket);
     let _ = fs::remove_file(&errors);
     // What is added later begins at the start again when the file was emptied.
     let errors = File::options().create(true).append(true).open(errors)?;
     let mut process = command
-        .current_dir(env::home_dir().unwrap_or_else(|| "/".into()))
+        .current_dir(first_folder())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(errors)

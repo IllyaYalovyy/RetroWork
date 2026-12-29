@@ -208,10 +208,10 @@ The full check runs them so without a delay.
 
 The plugin `remote` (`plugins/remote`) leads a window elsewhere. `Options::remote` in the
 application makes its `Elsewhere` from the option `--on` before there is a window: the
-name, the `Target` with the words that run a shell there, and the `Line` whose far end is
-the helper. The route of the project's works begins at this `Line`, so they can be asked
-for at once and wait until there is a connection. If any of that fails the program ends;
-it never falls back to the files of this computer.
+name, the `Target` that it stands for, and the `Line` whose far end is the helper. The
+route of the project's works begins at this `Line`, so they can be asked for at once and
+wait until there is a connection. If any of that fails the program ends; it never falls
+back to the files of this computer.
 
 One work of the window's own computer, `StayConnected`, carries the `Line`. It starts
 `ssh`, `podman` or `docker`, copies the helper when it is missing, and tries again when the
@@ -229,7 +229,7 @@ a killed helper has left.
 
 `Shell::computer` has the name of the other computer. What needs the user's desktop
 looks at it: paths are chosen in a list of our own (`workbench.paths`), other programs are
-not asked to open files, and an external terminal gets the words of the `Target` before its
+not asked to open files, and an external terminal gets the words of the `Way` before its
 shell. Git and `ssh` can be told which program asks the user. There it is the helper itself
 (`retrowork_host::ask`), and the question reaches the window as an event of the work that
 needs the answer. `Platform::program_question` has the first one without an answer. The
@@ -238,7 +238,24 @@ window shows it as soon as no other dialog is open, so none is lost.
 A web address of the other computer itself goes through a port of this one. `StandForPort`
 listens here, and starts `CarryBytes` there for each connection. At most sixteen messages are
 on the way in each direction, so a slow program slows the one that it talks with and nothing
-else.
+else. `LendAgent` does the same the other way round for the SSH agent of the user:
+`TakeCalls` listens there, and each caller is connected with the agent here. Only the
+container of a project gets that. `ssh` does it itself where its settings say so.
+
+A `Target` is what the user names, and a `Way` how a shell runs there now. The way to a
+computer is always the same. For a container, each attempt first asks the engine, `podman`
+or `docker`. Its answer has the user, the variables and the folder that programs need
+there, in the labels that tools for `devcontainer.json` leave. The first attempt of a
+window starts a container that has stopped. Later the user has stopped it, so the works
+that ran there are over and the window offers to begin again.
+
+The target `devcontainer:PATH` is the container that a project describes. The program
+`devcontainer` finds it or makes it, which is part of the first attempt. What it prints
+goes to the Output. Such a container is there for one window and stops with it, together
+with the others of its Compose project, unless its description says otherwise. The window
+does not wait for that. A process with the name of the project among its words stops them,
+and the next window of the project waits until that process has ended. The path is made
+canonical first, so a project has one window whichever way leads to it.
 
 A window begins again by becoming a new process with the same state
 (`Shell::request_restart`). Files on the command line of the first one are not opened once

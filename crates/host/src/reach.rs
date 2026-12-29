@@ -10,6 +10,7 @@ use std::{
     os::unix::ffi::{OsStrExt as _, OsStringExt as _},
     path::{Path, PathBuf},
     process::{ChildStdin, ChildStdout},
+    sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
 
@@ -24,6 +25,9 @@ use crate::{
     task::{Process, ProcessSpec, TaskOutcome},
 };
 
+/// Runs the helper where the project is.
+const START_HELPER: &str = include_str!("start-helper.sh");
+
 /// Follows the mark, before the kind of computer whose helper is to be sent.
 const WANTED: &str = "wanted: ";
 
@@ -35,7 +39,7 @@ const ERROR_LIMIT: Duration = Duration::from_secs(1);
 
 /// How to run a shell where the project is.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Target {
+pub struct Way {
     /// The program that does so.
     pub program: String,
     /// What it has to know before the shell's own words.
@@ -44,25 +48,8 @@ pub struct Target {
     pub takes_text: bool,
 }
 
-impl Target {
-    /// Reads what a user calls a place for projects: `podman:NAME` or `docker:NAME` for a
-    /// container that runs, or else a computer as `ssh` takes it.
-    pub fn named(name: &str) -> Result<Self, String> {
-        let is_name = |name: &str| {
-            !name.is_empty() && !name.starts_with('-') && !name.contains(char::is_whitespace)
-        };
-        let container = ["podman", "docker"].into_iter().find_map(|engine| {
-            let name = name.strip_prefix(engine)?.strip_prefix(':')?;
-            Some((name, Self::container(engine, name)))
-        });
-        let (name, target) = container.unwrap_or_else(|| (name, Self::ssh(name)));
-        match is_name(name) {
-            true => Ok(target),
-            false => Err(format!("`{name}` is no name of a computer or container")),
-        }
-    }
-
-    /// A computer that the user's `ssh` knows by this name.
+impl Way {
+    /// To a computer that the user's `ssh` knows by this name.
     pub fn ssh(host: &str) -> Self {
         let args = [
             "-T",
@@ -82,15 +69,6 @@ impl Target {
             program: "ssh".into(),
             args: args.map(Into::into).into(),
             takes_text: true,
-        }
-    }
-
-    /// A container that runs, as `podman` or `docker` name it.
-    pub fn container(engine: &str, name: &str) -> Self {
-        Self {
-            program: engine.into(),
-            args: ["exec", "-i", name].map(Into::into).into(),
-            takes_text: false,
         }
     }
 
@@ -174,24 +152,21 @@ impl Helpers {
 
     /// Runs the helper, or asks for it if this version was never there.
     fn script(&self, session: &Session) -> String {
-        let cases = (self.known.iter())
-            .map(|(kind, helper)| format!("\"{kind}\") h={};; ", helper.name))
-            .collect::<String>();
+        let known: String = (self.known.iter())
+            .map(|(kind, helper)| format!("\"{kind}\") echo helper-{};; ", helper.name))
+            .collect();
         let words = session.words().join(" ");
-        format!(
-            "k=$(uname -sm); case \"$k\" in {cases}\
-             *) echo; echo \"{MARK}{FAILED}RetroWork has no helper for $k. With \
-             --all-helpers, scripts/install.sh installs those for Linux on x86_64 and aarch64.\"; \
-             exit 1;; esac; \
-             d=\"${{XDG_CACHE_HOME:-$HOME/.cache}}/retrowork\"; f=\"$d/helper-$h\"; \
-             [ -x \"$f\" ] || {{ echo; echo \"{MARK}{WANTED}$k\"; \
-             e=$({{ read -r n && umask 077 && mkdir -p \"$d\" && \
-             head -c \"$n\" > \"$f.$$\" && [ \"$(wc -c < \"$f.$$\")\" -eq \"$n\" ] && \
-             chmod 700 \"$f.$$\" && mv -f \"$f.$$\" \"$f\"; }} 2>&1); }} || {{ \
-             rm -f \"$f.$$\"; \
-             echo; echo \"{MARK}{FAILED}the helper cannot be copied into $d${{e:+: $e}}\"; \
-             exit 1; }}; exec \"$f\" {words}"
-        )
+        let given = format!(
+            "known() {{ case \"$1\" in {known} esac; }}; mark=\"{MARK}\"; wanted=\"{WANTED}\"; \
+             failed=\"{FAILED}\"; set -- {words};"
+        );
+        let lines = START_HELPER.lines().map(str::trim);
+        let lines = lines.filter(|line| !line.is_empty() && !line.starts_with('#'));
+        [&*given]
+            .into_iter()
+            .chain(lines)
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 }
 
@@ -243,9 +218,27 @@ pub enum Unreached {
     Ended(String),
 }
 
+/// The way that led to the helper of a window the last time.
+#[derive(Clone, Debug, Default)]
+pub struct Reached(Arc<Mutex<Option<Way>>>);
+
+impl Reached {
+    /// Keeps the way that led there now.
+    pub fn set(&self, way: Way) {
+        *(self.0.lock()).unwrap_or_else(PoisonError::into_inner) = Some(way);
+    }
+
+    /// Nothing before the first connection.
+    pub fn way(&self) -> Option<Way> {
+        (self.0.lock())
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
 /// A connection with the helper that begins.
 pub struct Reaching {
-    /// The name of the program that leads to the target.
+    /// The name of the program that leads there.
     program: String,
     process: Process,
     input: ChildStdin,
@@ -255,19 +248,19 @@ pub struct Reaching {
 }
 
 impl Reaching {
-    /// Starts the program that leads to the target.
+    /// Starts the program that leads there.
     pub fn start(
         place: &Place,
-        target: &Target,
+        way: &Way,
         helpers: &Helpers,
         session: &Session,
         environment: impl IntoIterator<Item = (String, String)>,
     ) -> Result<Self, String> {
-        let mut spec = target.command(&helpers.script(session), &std::env::temp_dir());
+        let mut spec = way.command(&helpers.script(session), &std::env::temp_dir());
         spec.env.extend(environment);
         let (process, input, output) = Process::start(place, &spec)?;
         Ok(Self {
-            program: target.program.clone(),
+            program: way.program.clone(),
             process,
             input,
             output: BufReader::new(output),
@@ -275,7 +268,7 @@ impl Reaching {
         })
     }
 
-    /// The program that leads to the target. The connection ends with it.
+    /// The program that leads there. The connection ends with it.
     pub fn process(&self) -> &Process {
         &self.process
     }
@@ -350,7 +343,7 @@ impl Reaching {
         }
     }
 
-    /// Why the program that leads to the target has ended.
+    /// Why the program that leads there has ended.
     fn away(&self) -> Unreached {
         let outcome = self.process.wait(ERROR_LIMIT);
         self.process.kill();
@@ -374,30 +367,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_name_stands_for_a_container_or_a_computer() {
-        let words = |name: &str| {
-            let target = Target::named(name).unwrap();
-            (target.program, target.args.last().unwrap().clone())
-        };
-        let is = |program: &str, name: &str| (program.to_owned(), name.to_owned());
-        assert_eq!(words("podman:tools"), is("podman", "tools"));
-        assert_eq!(words("docker:a-b_1"), is("docker", "a-b_1"));
-        assert_eq!(words("me@example.org"), is("ssh", "me@example.org"));
-        assert_eq!(words("ssh://me@host:2222"), is("ssh", "ssh://me@host:2222"));
-        // A computer can have this name.
-        assert_eq!(words("podman"), is("ssh", "podman"));
-        for name in ["", "-oProxyCommand=x", "podman:", "docker:-v", "two words"] {
-            assert!(Target::named(name).is_err(), "{name}");
-        }
-    }
-
-    #[test]
     fn a_program_gets_a_terminal_of_this_computer() {
         let words = ["/bin/sh", "-c", "cd \"$0\"", "/a b"].map(OsString::from);
-        let command = |name: &str| {
-            let command = Target::named(name).unwrap().in_terminal(&words).unwrap();
+        let command = |way: Way| {
+            let command = way.in_terminal(&words).unwrap();
             let command = command.into_iter().map(|word| word.into_string().unwrap());
             command.collect::<Vec<_>>()
+        };
+        let tools = Way {
+            program: "podman".into(),
+            args: ["exec", "-i", "tools"].map(Into::into).into(),
+            takes_text: false,
         };
         let container = [
             "podman",
@@ -409,8 +389,8 @@ mod tests {
             "cd \"$0\"",
             "/a b",
         ];
-        assert_eq!(command("podman:tools"), container);
-        let ssh = command("host");
+        assert_eq!(command(tools), container);
+        let ssh = command(Way::ssh("host"));
         assert_eq!(ssh[..2], ["ssh", "-t"]);
         assert_eq!(
             ssh[ssh.len() - 3..],

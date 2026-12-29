@@ -8,7 +8,7 @@ use std::{
     cell::RefCell,
     collections::BTreeMap,
     fmt,
-    net::{Ipv4Addr, TcpListener, TcpStream},
+    net::{Ipv4Addr, TcpListener},
     rc::{Rc, Weak},
 };
 
@@ -19,12 +19,12 @@ use retrowork_host::{
 };
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, CommandDefinition, CommandError, CommandId,
-    DesktopRequest, MenuId, NamePart, NameRequest, host::Running,
+    DesktopRequest, MenuId, NamePart, NameRequest, Tone, host::Running,
 };
 use serde::{Deserialize, Serialize};
 use url::{Host, Url};
 
-use crate::carry::{self, socket};
+use crate::carry::{self, End, socket};
 
 /// Opens an address that means a program where the projects are.
 pub(crate) const BROWSE: &str = "remote.browse";
@@ -93,13 +93,11 @@ impl Work for StandForPort {
             (listen(self.0.port).or_else(|_| listen(0))).map_err(|error| error.to_string())?;
         let here = listener.local_addr().map_err(|error| error.to_string())?;
         link.tell(here.port());
-        let wake = || {
-            let _ = TcpStream::connect(here);
-        };
         let incoming = listener.incoming().map(|stream| stream.map(socket));
-        carry::each_caller(link.requests(), incoming, wake, |stream| {
-            carry::connect(stream, route, self.0.clone(), link.over());
+        carry::each_caller(link.requests(), &listener, incoming, |stream| {
+            carry::connect(stream, route, End::Port(self.0.clone()), link.over());
         })
+        .map_err(|error| error.to_string())
     }
 
     fn lost(lost: Lost) -> Self::Answer {
@@ -112,7 +110,7 @@ pub(crate) fn works(works: &mut Works) {
 }
 
 /// The ports here that stand for others.
-struct Ports {
+pub(crate) struct Ports {
     name: String,
     known: RefCell<BTreeMap<There, Port>>,
 }
@@ -127,11 +125,13 @@ struct Port {
 
 /// What the user wants of a port.
 #[derive(Clone)]
-enum Wish {
+pub(crate) enum Wish {
     /// To see this address in the browser.
     Browse(Url),
     /// To know its number here.
     Tell,
+    /// To find its number in the Output when it is needed.
+    Note,
 }
 
 /// The port that an address means if a program where the projects are has printed it.
@@ -156,7 +156,7 @@ pub(crate) fn contribute(
     name: &str,
     menu: &MenuId,
     cx: &mut ActivationContext<'_>,
-) -> Result<(), ActivationError> {
+) -> Result<Rc<Ports>, ActivationError> {
     let ports = Rc::new(Ports {
         name: name.to_owned(),
         known: RefCell::default(),
@@ -179,6 +179,7 @@ pub(crate) fn contribute(
 
     let title = "Forward a Port…";
     let command = CommandId::literal(FORWARD);
+    let forwarding = Rc::clone(&ports);
     cx.command(command.clone(), title, move |cx| {
         let Ok(port) = cx.string_arg("name") else {
             cx.shell.ask_name(NameRequest {
@@ -186,7 +187,7 @@ pub(crate) fn contribute(
                 title: "Forward a port".into(),
                 detail: format!(
                     "A port of {}, such as 8080, or one that it reaches, such as db:5432:",
-                    ports.name
+                    forwarding.name
                 ),
                 confirm: "Forward",
                 name: String::new(),
@@ -201,16 +202,17 @@ pub(crate) fn contribute(
         };
         let port = There::read(port);
         let port = port.ok_or_else(|| CommandError::failed("Type a number from 1 to 65535"))?;
-        ports.want(port, Wish::Tell, cx);
+        forwarding.want(port, Wish::Tell, cx);
         Ok(())
     })?;
     cx.command_keywords(&command, &["ssh", "tunnel", "localhost", "web"])?;
-    cx.menu_item(menu.clone(), "forward-port", title, command, None, 5)
+    cx.menu_item(menu.clone(), "forward-port", title, command, None, 5)?;
+    Ok(ports)
 }
 
 impl Ports {
     /// Does something with the port here that stands for `port`, as soon as there is one.
-    fn want(self: &Rc<Self>, port: There, wish: Wish, cx: &mut CommandContext<'_>) {
+    pub fn want(self: &Rc<Self>, port: There, wish: Wish, cx: &mut CommandContext<'_>) {
         if let Some(known) = self.known.borrow_mut().get_mut(&port) {
             match known.here {
                 Some(here) => self.fulfil(wish, &port, here, cx),
@@ -251,16 +253,15 @@ impl Ports {
     }
 
     fn fulfil(&self, wish: Wish, port: &There, here: u16, cx: &mut CommandContext<'_>) {
+        let known = || format!("Port {port} of {} is localhost:{here} here", self.name);
         match wish {
             Wish::Browse(address) => {
                 if let Some(address) = at_port(&address, here) {
                     (cx.shell).ask_desktop(DesktopRequest::BrowseHere(address.into()));
                 }
             }
-            Wish::Tell => cx.shell.set_status(format!(
-                "Port {port} of {} is localhost:{here} here",
-                self.name
-            )),
+            Wish::Tell => cx.shell.set_status(known()),
+            Wish::Note => cx.shell.output().append(known(), Tone::Info),
         }
     }
 }
@@ -269,7 +270,7 @@ impl Ports {
 mod tests {
     use std::{
         io::{Read as _, Write as _},
-        net::Shutdown,
+        net::{Shutdown, TcpStream},
         sync::Arc,
         thread,
         time::Duration,

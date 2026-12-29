@@ -143,9 +143,11 @@ impl Question for FindNamed {
 
     fn answer(self, place: &Place) -> Self::Answer {
         let home = std::env::home_dir().unwrap_or_else(|| "/".into());
-        let find = |word: &String| {
-            let word = word.strip_prefix("~/").unwrap_or(word);
-            Named::find(place.files(), &home, word)
+        // A login begins at home, and a container where its project is.
+        let here = std::env::current_dir().unwrap_or_else(|_| home.clone());
+        let find = |word: &String| match word.strip_prefix("~/") {
+            Some(word) => Named::find(place.files(), &home, word),
+            None => Named::find(place.files(), &here, word),
         };
         (self.0.iter())
             .filter_map(|readings| {

@@ -14,7 +14,7 @@ use computer::*;
 use retrowork_host::{
     Connection, RunEvent,
     line::Line,
-    reach::{Helpers, Reaching, Session, Step, Target, Unreached},
+    reach::{Helpers, Reaching, Session, Step, Unreached, Way},
     work::Told,
 };
 
@@ -111,8 +111,8 @@ fn programs_find_the_agent_of_the_newest_connection() {
     let line = Line::default();
     let connection = Connection::new(line.clone(), line.clone()).unwrap();
     let mut connect = |agent: &str, session: &Session| {
-        computer.target = computer.with_shell("/bin/sh");
-        computer.target.args.push(format!("SSH_AUTH_SOCK={agent}"));
+        computer.way = computer.with_shell("/bin/sh");
+        computer.way.args.push(format!("SSH_AUTH_SOCK={agent}"));
         carried(computer.reach(session).0.unwrap(), &line)
     };
     let agent = || {
@@ -182,7 +182,7 @@ fn a_shell_may_print_and_fail() {
     let has = |folder: &str| folders.trim_end().split(':').any(|found| found == folder);
     assert!(has("/of/the/profile") && has("/of/the/image"), "{folders}");
 
-    computer.target = computer.with_shell("/bin/false");
+    computer.way = computer.with_shell("/bin/false");
     let (path, steps) = path(&computer, "two");
     assert!(!path.contains("/of/the/profile"));
     assert!(
@@ -194,17 +194,17 @@ fn a_shell_may_print_and_fail() {
 }
 
 #[test]
-fn a_target_that_cannot_be_used_says_why() {
+fn a_way_that_leads_to_no_helper_says_why() {
     let computer = computer();
-    let failure = |target: Target, helpers: &Helpers| {
+    let failure = |way: Way, helpers: &Helpers| {
         let mut reaching =
-            Reaching::start(&computer.place, &target, helpers, &new("one"), []).unwrap();
+            Reaching::start(&computer.place, &way, helpers, &new("one"), []).unwrap();
         reaching
             .wait(computer.place.files(), helpers, |_| {})
             .unwrap_err()
     };
     let none = Helpers::default();
-    let unfit = failure(computer.target.clone(), &none);
+    let unfit = failure(computer.way.clone(), &none);
     assert!(
         matches!(&unfit, Unreached::Unfit(why) if why.contains("has no helper for Linux")),
         "{unfit:?}"
@@ -212,13 +212,13 @@ fn a_target_that_cannot_be_used_says_why() {
 
     let folder = computer.folder.path().join("helpers");
     let other = Helpers::find(computer.place.files(), &folder, "other").unwrap();
-    let unfit = failure(computer.target.clone(), &other);
+    let unfit = failure(computer.way.clone(), &other);
     assert!(
         matches!(&unfit, Unreached::Unfit(why) if why.contains("another version")),
         "{unfit:?}"
     );
 
-    let missing = Target {
+    let missing = Way {
         program: "sh".into(),
         args: vec!["-c".into(), "echo no route >&2; exit 255".into()],
         takes_text: false,
@@ -229,12 +229,39 @@ fn a_target_that_cannot_be_used_says_why() {
     );
 
     // Nothing was copied there yet.
-    let computer = self::computer();
+    let mut computer = self::computer();
     fs::write(computer.home().join(".cache"), "no folder").unwrap();
-    let unfit = failure(computer.target.clone(), &computer.helpers);
+    computer.way.args.push("TMPDIR=/no/such/folder".into());
+    let unfit = failure(computer.way.clone(), &computer.helpers);
     assert!(
         matches!(&unfit, Unreached::Unfit(why)
             if why.contains("cannot be copied") && why.contains("mkdir: ")),
         "{unfit:?}"
     );
+}
+
+/// As in a container whose user is only a number.
+#[test]
+fn a_user_without_a_home_folder_gets_the_helper_too() {
+    let mut computer = computer();
+    computer.way.args.push("HOME=/no/such/folder".into());
+    let line = Line::default();
+    let connection = Connection::new(line.clone(), line.clone()).unwrap();
+    let (reaching, steps) = computer.reach(&new("one"));
+    let (_process, _carrying) = carried(reaching.unwrap(), &line);
+    assert!(matches!(steps[..], [Step::Copies(_)]), "{steps:?}");
+    let (_run, told) = start(&connection, shell("echo there"));
+    assert_eq!(output(&told), "there\n");
+    // It is there now.
+    let (reaching, steps) = computer.reach(&new("two"));
+    assert!(reaching.is_ok() && steps.is_empty(), "{steps:?}");
+
+    // Nobody else can put another program there.
+    let folders = fs::read_dir(computer.folder.path().join("tmp")).unwrap();
+    let folder = folders.flatten().next().unwrap().path();
+    let elsewhere = computer.folder.path().join("elsewhere");
+    fs::rename(&folder, &elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &folder).unwrap();
+    let (refused, _) = computer.reach(&new("three"));
+    assert!(matches!(refused, Err(Unreached::Unfit(_))));
 }

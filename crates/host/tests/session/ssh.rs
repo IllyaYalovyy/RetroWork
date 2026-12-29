@@ -61,9 +61,9 @@ impl Server {
             program.display()
         );
         fs::write(computer.folder.path().join("client"), client).unwrap();
-        let mut target = Target::named("computer").unwrap();
-        target.args.insert(0, format!("-F{folder}/client"));
-        computer.target = target;
+        let mut way = Way::ssh("computer");
+        way.args.insert(0, format!("-F{folder}/client"));
+        computer.way = way;
 
         let errands = Errands(HELPER.into());
         let (tell, asked) = mpsc::channel();
@@ -89,12 +89,12 @@ impl Server {
     ) -> (Result<Reaching, Unreached>, Vec<Asked>) {
         let Computer {
             place,
-            target,
+            way,
             helpers,
             ..
         } = &self.computer;
         let environment = self.questions.environment();
-        let mut reaching = Reaching::start(place, target, helpers, session, environment).unwrap();
+        let mut reaching = Reaching::start(place, way, helpers, session, environment).unwrap();
         thread::scope(|scope| {
             let ended = scope.spawn(move || {
                 let ended = reaching.wait(place.files(), helpers, |_| {});

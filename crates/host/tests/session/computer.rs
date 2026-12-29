@@ -13,7 +13,7 @@ use retrowork_host::{
     Connection, Run, RunEvent,
     line::Line,
     place::Place,
-    reach::{Helpers, Reaching, Session, Step, Target, Unreached},
+    reach::{Helpers, Reaching, Session, Step, Unreached, Way},
     task::{Process, ProcessSpec},
     work::{Handle, Told, Work, Works},
 };
@@ -25,7 +25,8 @@ pub struct Computer {
     pub folder: tempfile::TempDir,
     pub helpers: Helpers,
     pub place: Place,
-    pub target: Target,
+    /// Leads there.
+    pub way: Way,
 }
 
 impl Computer {
@@ -45,9 +46,9 @@ impl Computer {
             folder,
             helpers,
             place,
-            target: Target::container("", ""),
+            way: Way::ssh(""),
         };
-        computer.target = computer.with_shell("/bin/sh");
+        computer.way = computer.with_shell("/bin/sh");
         computer
     }
 
@@ -56,10 +57,10 @@ impl Computer {
     }
 
     /// Runs a shell with a home of its own.
-    pub fn with_shell(&self, shell: &str) -> Target {
+    pub fn with_shell(&self, shell: &str) -> Way {
         let home = self.home();
         let temporary = self.folder.path().join("tmp");
-        Target {
+        Way {
             program: "env".into(),
             args: vec![
                 "-u".into(),
@@ -78,7 +79,7 @@ impl Computer {
     /// Connects once. Returns what was told on the way.
     pub fn reach(&self, session: &Session) -> (Result<Reaching, Unreached>, Vec<Step>) {
         let mut reaching =
-            Reaching::start(&self.place, &self.target, &self.helpers, session, []).unwrap();
+            Reaching::start(&self.place, &self.way, &self.helpers, session, []).unwrap();
         let mut steps = Vec::new();
         let ended = reaching.wait(self.place.files(), &self.helpers, |step| steps.push(step));
         (ended.map(|()| reaching), steps)

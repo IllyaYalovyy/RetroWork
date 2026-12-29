@@ -3,8 +3,12 @@
 //! This runs on the user's computer, which has the programs that lead elsewhere.
 
 use std::{
+    env,
     path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::{
+        Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::Duration,
 };
@@ -16,11 +20,18 @@ use retrowork_host::{
     files::Files,
     line::Line,
     place::Place,
-    reach::{Helpers, Reaching, Session, Step, Target, Unreached},
-    task::Process,
-    work::{Link, Lost, Never, Work},
+    programs,
+    reach::{Helpers, Reached, Reaching, Session, Step, Unreached},
+    task::{OutputLine, Process, Stream},
+    work::{Cancellation, Link, Lost, Never, Question as _, Work},
 };
 use serde::{Deserialize, Serialize};
+
+use crate::{
+    devcontainer::{self, DeleteContainer, Made},
+    ports::There,
+    target::{Engine, Entrance, Target},
+};
 
 /// How long to wait before trying again, which doubles each time.
 const FIRST_PAUSE: Duration = Duration::from_secs(1);
@@ -34,14 +45,23 @@ pub(crate) const PATIENCE: Duration = Duration::from_secs(30);
 /// let somebody in.
 const MOST_PATIENCE: u32 = 4;
 
+/// Stops the containers that a filter finds. The last command keeps the shell until then,
+/// and with it the words by which others find it.
+const STOP: &str = r#""$0" stop $("$0" ps --quiet --filter "$1"); :"#;
+/// How often to look whether that is over.
+const STOP_PAUSE: Duration = Duration::from_millis(100);
+
 /// Most sessions of windows that were killed which the next one ends.
 const MAX_BEFORE: usize = 8;
 
 /// Connects with the helper, and does so again when the connection breaks. The stream that
-/// the works of the project use has to be [shared](retrowork_host::work::Works::share).
+/// the works of the project use has to be [shared](retrowork_host::work::Works::share), and
+/// what keeps the way that was found.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct StayConnected {
     pub target: Target,
+    /// Where programs there find an agent with SSH keys, if the user lends theirs.
+    pub agent: Option<PathBuf>,
     /// The folder of the helpers that come with RetroWork.
     pub helpers: PathBuf,
     /// What they say when they were made for this RetroWork.
@@ -60,12 +80,22 @@ pub(crate) enum Order {
     /// The answer to a question. A refusal ends the attempt, and the user has to begin the
     /// next one.
     Answer(Answer),
+    /// To delete the container of the project when the window has closed.
+    Delete,
 }
 
 /// What the user has to know.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Said {
     Tries,
+    /// The container has to be started first.
+    Starts,
+    /// What the program that makes the container prints.
+    Printed(Vec<OutputLine>),
+    /// A command of the project failed in its new container.
+    Failed(String),
+    /// The user needs these ports of the other end here.
+    Ports(Vec<There>),
     Step(Step),
     /// The works of the project go on.
     Connected,
@@ -115,19 +145,22 @@ impl StayConnected {
         .map_err(|error| format!("cannot take questions: {error}"))?;
         let attempts = Attempts {
             target: &self.target,
+            agent: self.agent.as_deref(),
             helpers: &helpers,
             place,
             line,
             link,
             questions: &questions,
             present: Mutex::default(),
+            made: Mutex::default(),
+            deletes: AtomicBool::default(),
         };
         let (tries, try_now) = bounded(1);
         // Closes when the attempts are over.
         let (attempting, over) = bounded::<Never>(0);
         thread::scope(|scope| {
             let attempts = &attempts;
-            thread::Builder::new()
+            let orders = thread::Builder::new()
                 .name("orders".into())
                 .spawn_scoped(scope, move || {
                     attempts.take_orders(&over, &tries);
@@ -135,6 +168,11 @@ impl StayConnected {
                 })
                 .map_err(|error| error.to_string())?;
             let ended = self.go_on(attempts, &try_now);
+            if ended.is_ok() {
+                // The window has let go, so this ends after the last order.
+                let _ = orders.join();
+                attempts.leave();
+            }
             drop(attempting);
             ended
         })
@@ -200,12 +238,17 @@ impl StayConnected {
 /// What each attempt to connect needs.
 struct Attempts<'a> {
     target: &'a Target,
+    agent: Option<&'a Path>,
     helpers: &'a Helpers,
     place: &'a Place,
     line: &'a Line,
     link: &'a Link<Order, Said>,
     questions: &'a Questions,
     present: Mutex<Present>,
+    /// The container of the project, and which ones are only there for the window.
+    made: Mutex<Option<(Made, Option<String>)>>,
+    /// Whether that container is to be deleted.
+    deletes: AtomicBool,
 }
 
 /// The attempt that is under way.
@@ -248,6 +291,7 @@ impl Attempts<'_> {
                             self.give_up(Cut::Refused);
                         }
                     }
+                    Ok(Order::Delete) => self.deletes.store(true, Ordering::SeqCst),
                     Err(_) => break,
                 },
                 recv(over) -> _ => break,
@@ -266,10 +310,10 @@ impl Attempts<'_> {
         // What the user wants from now on is for this attempt.
         let mut present = lock(&self.present);
         self.link.tell(Said::Tries);
+        let Entrance { way, ports, .. } = self.enter(matches!(session, Session::New { .. }))?;
         let environment = self.questions.environment();
-        let mut reaching =
-            Reaching::start(self.place, self.target, self.helpers, session, environment)
-                .map_err(Unreached::Unfit)?;
+        let mut reaching = Reaching::start(self.place, &way, self.helpers, session, environment)
+            .map_err(Unreached::Unfit)?;
         present.process = Some(reaching.process().clone());
         drop(present);
         if self.link.is_over() {
@@ -280,9 +324,99 @@ impl Attempts<'_> {
         lock(&self.present).process.take();
         self.questions.refuse_all();
         reached?;
+        if let Some(reached) = self.place.shared::<Reached>().next() {
+            reached.set(way);
+        }
         connected();
         self.link.tell(Said::Connected);
+        if !ports.is_empty() {
+            self.link.tell(Said::Ports(ports));
+        }
         reaching.carry(self.line)
+    }
+
+    /// Finds out how the target is reached now. A window that `begins` starts what has to
+    /// run for that.
+    fn enter(&self, begins: bool) -> Result<Entrance, Unreached> {
+        let over = self.link.over();
+        let starts = || {
+            self.link.tell(Said::Starts);
+        };
+        match self.target {
+            Target::Always(way) => Ok(Entrance {
+                way: way.clone(),
+                ports: Vec::new(),
+                only_for_window: None,
+            }),
+            Target::Container { engine, name } => {
+                self.engine(engine, over).enter(name, begins, starts)
+            }
+            Target::Project(named) => {
+                let known = lock(&self.made).clone().filter(|_| !begins);
+                if let Some((made, _)) = known {
+                    let engine = self.engine(&made.engine, over);
+                    return engine.enter_made(&made, self.agent, false);
+                }
+                starts();
+                self.wait_for_stop(named);
+                let (made, problem) = devcontainer::up(self.place, named, over, |lines| {
+                    self.link.tell(Said::Printed(lines));
+                })?;
+                if let Some(problem) = problem {
+                    self.link.tell(Said::Failed(problem));
+                }
+                // It runs for this window now, whether or not the window gets there.
+                let this_one = format!("id={}", made.id);
+                *lock(&self.made) = Some((made.clone(), Some(this_one)));
+                let engine = self.engine(&made.engine, over);
+                let entrance = engine.enter_made(&made, self.agent, true)?;
+                devcontainer::introduce_user(&engine, &entrance.way, named);
+                *lock(&self.made) = Some((made, entrance.only_for_window.clone()));
+                Ok(entrance)
+            }
+        }
+    }
+
+    fn engine<'a>(&'a self, program: &'a str, over: &'a Cancellation) -> Engine<'a> {
+        Engine {
+            place: self.place,
+            program,
+            over,
+        }
+    }
+
+    /// Waits until the containers have stopped that the window before does not need any
+    /// more. Until then they seem to run, and would end in the middle of the work.
+    fn wait_for_stop(&self, named: &Path) {
+        let (files, word) = (self.place.files(), stops(named));
+        if !has_process(files, &word) {
+            return;
+        }
+        self.link.tell(Said::Printed(vec![OutputLine {
+            stream: Stream::Stderr,
+            text: "Waiting until the containers of the last window have stopped".into(),
+            styles: Vec::new(),
+            truncated: false,
+        }]));
+        while has_process(files, &word) && !self.link.is_over() {
+            thread::sleep(STOP_PAUSE);
+        }
+    }
+
+    /// The window is closed, so nobody needs the container of the project now.
+    fn leave(&self) {
+        if self.deletes.load(Ordering::SeqCst)
+            && let Target::Project(named) = self.target
+        {
+            DeleteContainer(named.clone()).answer(self.place);
+        } else if let Target::Project(named) = self.target
+            && let Some((made, Some(which))) = lock(&self.made).take()
+        {
+            let home = env::home_dir().unwrap_or_else(|| "/".into());
+            let words = ["-c", STOP, &made.engine, &which, &stops(named)].map(Into::into);
+            // It takes some seconds, for which this window does not wait.
+            let _ = programs::launch(self.place, Path::new("/bin/sh"), words, &home);
+        }
     }
 
     /// Waits until the helper is there.
@@ -317,6 +451,22 @@ impl Attempts<'_> {
         present.cut = Some(cut);
         true
     }
+}
+
+/// The word that a process has while it stops the containers of a project.
+fn stops(named: &Path) -> String {
+    format!("stops {}", named.display())
+}
+
+/// Whether there is a process that was started with this word.
+fn has_process(files: &Files, word: &str) -> bool {
+    let all = Path::new("/proc");
+    let mut processes = files.read_dir(all).into_iter().flatten().flatten();
+    processes.any(|process| {
+        let words = files.read(&all.join(process.name).join("cmdline"));
+        let is_it = |other: &[u8]| other == word.as_bytes();
+        words.is_ok_and(|words| words.split(|byte| *byte == 0).any(is_it))
+    })
 }
 
 /// Waits for the end of `silence`, at most as long as `patience`. The time in which the user
@@ -376,7 +526,10 @@ mod tests {
         sync::{Arc, mpsc},
     };
 
-    use retrowork_host::work::{Told, Works};
+    use retrowork_host::{
+        reach::Way,
+        work::{Told, Works},
+    };
 
     use super::*;
 
@@ -402,11 +555,12 @@ mod tests {
         works.share(Errands("/bin/false".into()));
         let place = Place::this_computer(works);
         let work = StayConnected {
-            target: Target {
+            target: Target::Always(Way {
                 program: "sh".into(),
                 args: ["-c", "exec sleep 1000"].map(Into::into).into(),
                 takes_text: false,
-            },
+            }),
+            agent: None,
             helpers: folder.path().into(),
             version: "one".into(),
             record: None,

@@ -620,10 +620,11 @@ Both ask first.
 ## Projects on other computers and in containers
 
 **File > Open on Another Computer…** opens a window whose projects are somewhere else: on
-a computer that you reach with `ssh`, or in a container that runs in Podman or Docker. The
-list has the computers of your `~/.ssh/config` and the containers that run now. You can
-also type a name, such as `me@example.org` or `podman:tools`. In a terminal,
-`retrowork --on me@example.org work/app` does the same.
+a computer that you reach with `ssh`, or in a container of Podman or Docker. The list has
+the computers of your `~/.ssh/config`, your containers, and those that the open projects
+describe. A container that has stopped is started. You can also type a name, such as
+`me@example.org` or `podman:tools`. In a terminal, `retrowork --on me@example.org work/app`
+does the same.
 
 The window, what you type and your settings stay on your computer, so typing is as fast as
 ever. The files, Git, Cargo, rust-analyzer, the debugger, searches and terminals are
@@ -661,6 +662,27 @@ Some things are different there:
 - A program with a window of its own cannot show it here.
 - Most containers do not allow the isolated copy in which RetroWork tries a test that a
   model has written.
+
+### Containers that projects describe
+
+A project can say in `.devcontainer/devcontainer.json` which container its tools need. Open
+the project, then **File > Open on Another Computer… > Container of …**. That also works
+when the project could not be opened because its tools are missing here. A window opens for
+it, and Output shows how the container is made, which can take some minutes the first time.
+`retrowork --on devcontainer:. .` does the same in the folder of the project.
+
+The [program `devcontainer`](https://github.com/devcontainers/cli#install-script) reads that
+file and makes the container, so install that and Docker or Podman. For projects with a
+Compose file, Podman also needs `podman-compose`. Like a build script, the file can also run
+commands on your computer.
+
+- Ports in `forwardPorts` are forwarded. Output says which number each one has here.
+- Git there gets your name and e-mail address if it has none, and programs there can use
+  the keys of your SSH agent while the window is open.
+- The container stops when you close the window, and so do the others of its Compose
+  file. They go on if the file has `"shutdownAction": "none"`.
+- When the file has changed, click the container's name in the status bar and choose **Build
+  the Container Again…**.
 
 ## Start with files or folders
 

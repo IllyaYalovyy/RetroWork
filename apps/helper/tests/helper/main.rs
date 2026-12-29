@@ -3,6 +3,7 @@
 #[path = "../../../../crates/host/tests/session/computer.rs"]
 #[allow(dead_code, reason = "the tests of the host crate use the rest")]
 mod computer;
+mod container;
 mod window;
 
 use std::{collections::BTreeSet, fs};
@@ -51,7 +52,9 @@ fn the_helper_knows_all_works_of_the_window() {
     assert_eq!(
         missing,
         [
+            "delete a container",
             "find other computers",
+            "lend the agent",
             "open another window",
             "read the log of the application",
             "stand for a port",
