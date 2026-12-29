@@ -406,6 +406,8 @@ impl Debugger {
                             .into(),
                             false,
                         )
+                    } else if let Some(lack) = adapter::lack(&reason) {
+                        (format!("Cannot debug: {lack}"), true)
                     } else {
                         (format!("Debug session ended: {reason}"), true)
                     }

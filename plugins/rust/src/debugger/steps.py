@@ -141,19 +141,19 @@ def stops_in(functions):
                 entry.delete()
 
 
-def run(command, *options):
+def run(command, *options, **named):
     """Starts what the user has asked for with a GDB command."""
     global commands
     name = command.removesuffix(" &")
     if name not in ("next", "step", "finish"):
-        return execute(command, *options)
+        return execute(command, *options, **named)
     commands = go(name)
     try:
         start_next()
     except Exception:
         # GDB does it in its own way, or says why it cannot.
         end()
-        execute(command, *options)
+        execute(command, *options, **named)
 
 
 def start_next():

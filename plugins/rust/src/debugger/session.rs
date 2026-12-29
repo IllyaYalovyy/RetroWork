@@ -401,7 +401,11 @@ impl Session {
                 self.panic = result.breakpoints.iter().filter_map(|at| at.id).collect();
             }
             (Pending::Threads, Some(ResponseBody::Threads(result))) => {
-                self.inspection.threads = result.threads.into_iter().take(256).collect();
+                // An adapter can name them in any order. The first one is the oldest here.
+                let mut threads = result.threads;
+                threads.sort_by_key(|thread| thread.id);
+                threads.truncate(256);
+                self.inspection.threads = threads;
                 if self.thread.is_none() {
                     if let Some(thread) = self.inspection.threads.first() {
                         self.select_thread(thread.id)?;

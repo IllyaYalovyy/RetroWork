@@ -81,6 +81,8 @@ impl Adapter {
             "-iex",
             "python gdb.execute('set logging enabled on', to_string=True)",
             "-iex",
+            &python(include_str!("versions.py")),
+            "-iex",
             &python(include_str!("values.py")),
             "-iex",
             &python(include_str!("breakpoints.py")),
@@ -90,6 +92,8 @@ impl Adapter {
             "dap",
         ]);
         spec.env.insert("RUSTUP_AUTO_INSTALL".into(), "0".into());
+        // The shell that starts the program, if one has to.
+        spec.env.insert("SHELL".into(), "/bin/sh".into());
         spec
     }
 }
@@ -106,6 +110,18 @@ pub(super) fn complete(adapter: &str, start: &mut Command, inherited: BTreeMap<S
         for (name, value) in inherited {
             own.entry(name).or_insert_with(|| value.into());
         }
+    }
+}
+
+/// What GDB lacks, if it could not even start because of that and `reason` is why it ended.
+pub(super) fn lack(reason: &str) -> Option<&'static str> {
+    let is = |end: &str| reason.ends_with(end);
+    if is("gdb: not found") {
+        Some("GDB is not installed")
+    } else if is("Interpreter `dap' unrecognized") {
+        Some("GDB has to be version 15 or a later one, with Python")
+    } else {
+        None
     }
 }
 

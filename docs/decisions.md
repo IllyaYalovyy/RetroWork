@@ -316,7 +316,7 @@ writes otherwise than the protocol has them.
 process runner and the language client's Content-Length framing rather
 than introduce an additional transport dependency.
 
-GDB 18.1 with its built-in DAP interpreter is the Linux default and backs
+GDB with its built-in DAP interpreter is the Linux default. Version 18.1 backs
 the real-session tests. The Rust toolchain's `rust-gdb` wrapper exposes its
 Python pretty-printers for types such as vectors and strings.
 [CodeLLDB 1.12.1](https://github.com/vadimcn/codelldb/tree/v1.12.1)
@@ -361,6 +361,19 @@ A third one (`debugger/steps.py`) decides which GDB commands one step takes:
   it, for example to dereference an `Rc`.
 - GDB leaves a closure into the library that has called it. The script goes on to
   the next closure of the same function, or finishes the library's functions.
+
+A fourth one (`debugger/versions.py`) makes up for what versions before 17 do in another
+way, since containers and other computers have the GDB of their system:
+
+- GDB 15 starts a program before it has its breakpoints, and refuses new ones while the
+  program runs, although it can set them.
+- GDB 15 and 16 fail when they are asked for more values than there are, and need a shell
+  to give a program an argument with a space in it. The shell stays off elsewhere, because
+  some shells drop variables with unusual names.
+
+GDB 17.2 shows some variants without data as another one, such as `None` of an
+`Option<char>` as `Some`. It does so without the scripts, too. Versions before 14 do not
+have the protocol, and RetroWork says which one is needed.
 
 The scripts replace functions of GDB's Python code for the protocol, which has no
 settings for this. Where GDB has other functions there, a script fails to load

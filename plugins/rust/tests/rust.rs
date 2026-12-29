@@ -4872,10 +4872,20 @@ launch = receive()
 assert launch["command"] == "launch"
 send(dict(seq=2, type="response", command="launch", request_seq=launch["seq"], success=False, message="fixture rejected the launch"))
 "#).unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    // How the wrapper of the toolchain ends without GDB, and how a GDB before version 14 does.
+    let without = root.join("without-gdb");
+    fs::write(&without, "#!/bin/sh\nexec no-such-gdb \"$@\"\n").unwrap();
+    let old = root.join("old-gdb");
+    let says = "#!/bin/sh\necho \"Interpreter \\`dap' unrecognized\" >&2\nexit 1\n";
+    fs::write(&old, says).unwrap();
+    for script in [&script, &without, &old] {
+        fs::set_permissions(script, fs::Permissions::from_mode(0o700)).unwrap();
+    }
     for (program, reason) in [
         (root.join("missing-adapter"), "cannot start"),
         (script, "fixture rejected the launch"),
+        (without, "Cannot debug: GDB is not installed"),
+        (old, "Cannot debug: GDB has to be version 15 or a later one"),
     ] {
         fs::write(
             &settings,
@@ -5976,7 +5986,8 @@ while True:
     elif command == "threads":
         if first:
             event("thread", reason="started", threadId=1)
-        reply(request, dict(threads=[dict(id=1, name="main")]))
+        # Older versions of GDB name the newest first.
+        reply(request, dict(threads=[dict(id=2, name="worker"), dict(id=1, name="main")]))
     elif command == "stackTrace":
         assert args["threadId"] == 1
         reply(request, dict(totalFrames=257, stackFrames=[
@@ -6114,6 +6125,7 @@ while True:
             row(1, "main", Some("main.rs:13"), ""),
             row(1, "external", None, "[No source]"),
             row(1, "More frames omitted", None, ""),
+            row(0, "worker", Some("Thread 2"), ""),
         ]
     );
     send(

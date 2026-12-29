@@ -160,8 +160,11 @@ fn write_request(input: &mut impl Write, request: &requests::Request) -> io::Res
     let mut message = serde_json::to_value(request)?;
     message["type"] = json!("request");
     name_as_the_protocol(&mut message);
+    // What is missing is not named. GDB 16 refuses a request with `null` as its arguments.
     if let Some(arguments) = message["arguments"].as_object_mut() {
         arguments.retain(|_, value| !value.is_null());
+    } else if let Some(message) = message.as_object_mut() {
+        message.remove("arguments");
     }
     framing::write(input, &message)
 }

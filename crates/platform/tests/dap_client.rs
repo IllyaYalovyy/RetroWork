@@ -126,11 +126,15 @@ send(seq=1, type='response', command='initialize', request_seq=request['seq'],
      success=True, body={'supportsConfigurationDoneRequest':True})
 send(seq=2, type='event', event='futureEvent', body={})
 send(seq=3, type='event', event='initialized')
+request = receive()
+assert request['command'] == 'configurationDone'
+assert 'arguments' not in request
 raise SystemExit(27)
 "#;
     for _ in 0..2 {
         let adapter = Adapter::run(folder.path(), script, &[]);
         adapter.initialize();
+        adapter.ask(2, Command::ConfigurationDone);
         let Sendable::Response(response) = adapter.message() else {
             panic!("not a response")
         };

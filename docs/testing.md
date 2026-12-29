@@ -545,6 +545,7 @@ cargo run -p retrowork-testkit --bin retrowork-e2e -- --only debug-rust --artifa
 cargo run -p retrowork-testkit --bin retrowork-e2e -- --list --shard 2/4
 cargo run -p retrowork-testkit --bin retrowork-e2e -- --list
 cargo test -p retrowork-testkit --test headless filter_by_keyboard
+RUST_GDB=/path/to/gdb cargo test -p retrowork-rust --test rust gdb_   # the debugger with another GDB
 ```
 
 The gate runs the native suite in four concurrent workers. `scripts/check.sh`

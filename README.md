@@ -81,8 +81,9 @@ Checked on Fedora 45, x86_64, in a COSMIC Wayland session (see
   Rust 1.100 or newer with `rustfmt`, `clippy` and `rust-analyzer`.
 - `rust-analyzer` in the toolchain of every Rust project that you open
   (`rustup component add rust-analyzer`). The tested version is 1.100.0.
-- GDB 18.1, including its Debug Adapter Protocol (DAP) interpreter, is the
-  tested debug adapter. Use the toolchain's `rust-gdb` wrapper for Rust debugging.
+- GDB 15 or later with its Python support, to debug. The toolchain's `rust-gdb` starts
+  it. The checks use GDB 18.1. The versions of Ubuntu 24.04 (15.1), Debian 13 (16.3) and
+  AlmaLinux 9 (17.2) have been tried as well.
   Python 3 runs the scripted adapter tests.
 - ACL tools (`setfacl`) for metadata-preservation tests, Ninja (used by the second provider and its tests), a C toolchain, `pkg-config`, and development files for libxcb, libxkbcommon,
   libxkbcommon-x11, wayland, freetype and fontconfig.
@@ -635,7 +636,8 @@ not there yet, and talks to it through `ssh`, `podman` or `docker`. The other co
 
 - Linux on x86-64 or 64-bit ARM, and a home folder that you can write to. If its type of
   processor differs from yours, install RetroWork with `--all-helpers`;
-- the tools of your projects, such as Git, the Rust toolchain with `rust-analyzer`, and GDB.
+- the tools of your projects, such as Git, the Rust toolchain with `rust-analyzer`, and GDB
+  15 or later.
 
 RetroWork uses your own `ssh`, with its settings and keys. Each window has a connection of
 its own, also when your terminals share one. What `ssh` or Git there want to know, such as
@@ -681,6 +683,8 @@ commands on your computer.
   the keys of your SSH agent while the window is open.
 - The container stops when you close the window, and so do the others of its Compose
   file. They go on if the file has `"shutdownAction": "none"`.
+- The usual images for Rust have no GDB. To debug there, install it in the Dockerfile, or
+  with `"postCreateCommand": "sudo apt-get update && sudo apt-get install -y gdb"`.
 - When the file has changed, click the container's name in the status bar and choose **Build
   the Container Again…**.
 
@@ -1019,9 +1023,8 @@ Linux defaults to GDB through the Rust toolchain's pretty-printer wrapper.
 To use CodeLLDB, set `debug-adapter = "codelldb"` in
 `[rust]` in the user settings. Set `debug-executable` there when the
 adapter is outside PATH. CodeLLDB 1.12.1's stdio entry point is supported by
-configuration. The real-session tests use GDB 18.1. This workflow supports
-one local session at a time. Remote launch and an interactive program
-terminal are outside this workflow.
+configuration. There is one debug session at a time. The program runs beside the files of
+the project, without an interactive terminal.
 
 On Linux with GDB selected, choose **Debug > Attach to Process**. Type part of
 a process name or PID to filter the list for your account. Select a row
