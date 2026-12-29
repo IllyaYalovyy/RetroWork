@@ -63,9 +63,11 @@ fn apart(test: &str) -> Option<Containers> {
     for folder in [&programs, &folder.path().join("user")] {
         fs::create_dir(folder).unwrap();
     }
+    // It takes long to begin to listen, as it can after a start of the computer.
     let podman = format!(
-        "HOME='{0}/user' exec {1} --root '{0}/store' --runroot /run/containers \
-         --cgroup-manager=cgroupfs --events-backend=none \"$@\"",
+        "[ \"$1\" != events ] || sleep 1\n\
+         HOME='{0}/user' exec {1} --root '{0}/store' --runroot /run/containers \
+         --cgroup-manager=cgroupfs --events-backend=file \"$@\"",
         folder.path().display(),
         found("podman").display(),
     );
@@ -273,9 +275,10 @@ fn a_project_opens_in_the_container_that_it_describes() {
     let quoted = |words: &[String]| shlex::try_join(words.iter().map(String::as_str)).unwrap();
     let description = folder.join("app/.devcontainer.json");
     fs::write(&description, "{}").unwrap();
-    // Stands for the program that reads the description.
+    // Stands for the program that reads the description, and waits for the container as it does.
     let program = format!(
-        "echo \"$*\" >> '{0}/asked'\n\
+        "podman=$3\n\
+         echo \"$*\" | sed \"s:$podman:${{podman##*/}}:\" >> '{0}/asked'\n\
          podman ps --all --format '{{{{.State}}}}' > '{0}/states'\n\
          echo '[2026-12-28T17:25:03.141Z] Making a container' >&2\n\
          if [ -e '{0}/fails' ]; then\n\
@@ -286,7 +289,10 @@ fn a_project_opens_in_the_container_that_it_describes() {
          for mount; do :; done\n\
          podman container exists app || podman create \"$mount\" {1} > /dev/null\n\
          podman container exists beside || podman create {2} > /dev/null\n\
+         \"$podman\" events --format json --filter event=start > '{0}/events' &\n\
          podman start app beside > /dev/null\n\
+         until grep -q '\"Name\":\"app\"' '{0}/events'; do sleep 0.1; done\n\
+         kill $!\n\
          id=$(podman container inspect --format '{{{{.Id}}}}' app)\n\
          echo \"{{\\\"outcome\\\":\\\"success\\\",\\\"containerId\\\":\\\"$id\\\"}}\"",
         folder.display(),

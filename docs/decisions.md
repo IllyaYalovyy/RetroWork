@@ -2137,6 +2137,12 @@ the container.
 **Why no question before a container is made.** Its description can run commands on the
 user's computer, as a build script does. As with a build, the user has asked for it.
 
+**Why `devcontainer` gets a `podman` of ours.** It starts `podman events`, then the
+container, and waits until the first one tells of the second. When Podman has to read the
+journal of the system from the disk first, it begins to listen too late, and the program
+waits for ever. A script of a few lines makes Podman tell what has happened since it was
+called.
+
 **Why a container has the data of a linked worktree at the same path.** Git names their
 folder with an absolute path. The program `devcontainer` has an option for this, but only
 for relative paths, which Git writes only on request. In the container, the worktrees of

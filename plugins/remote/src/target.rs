@@ -28,7 +28,7 @@ pub(crate) const PROJECT: &str = "devcontainer:";
 /// Most bytes that an engine may print about containers.
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 /// How long an engine may take to tell something, and to start a container.
-const TELL_LIMIT: Duration = Duration::from_secs(20);
+pub(crate) const TELL_LIMIT: Duration = Duration::from_secs(20);
 const START_LIMIT: Duration = Duration::from_secs(60);
 
 /// The labels in which tools for development containers keep what programs need there, and

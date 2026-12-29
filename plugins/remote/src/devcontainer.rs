@@ -11,7 +11,7 @@ use std::{
 };
 
 use retrowork_host::{
-    files::Files,
+    files::{Files, TemporaryFolder},
     place::Place,
     programs,
     reach::{Unreached, Way},
@@ -20,7 +20,7 @@ use retrowork_host::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::target::{DESCRIPTION, Engine, LOCAL_FOLDER};
+use crate::target::{DESCRIPTION, Engine, LOCAL_FOLDER, TELL_LIMIT};
 
 const PROGRAM: &str = "devcontainer";
 /// Where its installer puts it in the home folder.
@@ -30,6 +30,18 @@ const MISSING: &str = "The program `devcontainer` makes the containers of projec
 
 const FOLDER: &str = ".devcontainer";
 const FILE: &str = "devcontainer.json";
+
+/// Stands for Podman under the name that it has here. The program waits until `events` tells
+/// of the start of the container. Podman can need so long to begin to listen that it would
+/// miss it, so it also tells what has happened since it was called.
+const LISTENING_PODMAN: &str = r#"#!/bin/sh
+if [ "$1" = events ]; then
+    now=$(date +%s)
+    shift
+    set -- events --since "$now" "$@"
+fi
+exec "${0##*/}" "$@"
+"#;
 
 /// How long Git may take to tell or keep something.
 const GIT_LIMIT: Duration = Duration::from_secs(10);
@@ -155,12 +167,13 @@ pub(crate) fn up(
     let description = description(place.files(), named).map_err(Unreached::Unfit)?;
     let program = program(place).ok_or_else(|| Unreached::Unfit(MISSING.into()))?;
     let engine = engine(place, over).map_err(Unreached::Unfit)?;
+    let podman = listening_podman(place, engine, over);
     let folder = project_of(&description);
     let text = |path: &Path| path.display().to_string();
     let mut spec = ProcessSpec::new(text(&program), folder).args([
         "up",
         "--docker-path",
-        engine,
+        podman.as_ref().map_or(engine, |(path, _)| path),
         "--workspace-folder",
         &text(folder),
         "--config",
@@ -206,6 +219,28 @@ pub(crate) fn up(
     };
     let problem = (end.outcome != "success").then(|| end.problem());
     Ok((made, problem))
+}
+
+/// Returns its path and the folder that it is in. Nothing if the engine is Docker, or if the
+/// system starts no programs there.
+fn listening_podman(
+    place: &Place,
+    engine: &str,
+    over: &Cancellation,
+) -> Option<(String, TemporaryFolder)> {
+    let files = place.files();
+    let folder = TemporaryFolder::new(files, &env::temp_dir(), "retrowork-podman-").ok()?;
+    let path = folder.path().join(engine);
+    files.write(&path, LISTENING_PODMAN.as_bytes()).ok()?;
+    files.set_mode(&path, 0o700).ok()?;
+    let program = path.display().to_string();
+    let engine = Engine {
+        place,
+        program: &program,
+        over,
+    };
+    let said = engine.run(&["--version"], TELL_LIMIT).ok()?;
+    said.starts_with("podman").then_some((program, folder))
 }
 
 /// The word that gives the container of a linked worktree the data of Git too. They are in
