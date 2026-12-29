@@ -147,7 +147,10 @@ pub(crate) fn port_there(address: &Url) -> Option<u16> {
 /// The same address at another port of this computer.
 fn at_port(address: &Url, port: u16) -> Option<Url> {
     let mut address = address.clone();
-    address.set_host(Some("localhost")).ok()?;
+    // A server can tell `app.localhost` from others, and browsers find it here as well.
+    if !matches!(address.host(), Some(Host::Domain(_))) {
+        address.set_host(Some("localhost")).ok()?;
+    }
     address.set_port(Some(port)).ok()?;
     Some(address)
 }
@@ -382,8 +385,12 @@ mod tests {
         ] {
             assert_eq!(port(address), expected, "{address}");
         }
-        let address = Url::parse("http://0.0.0.0:3000/a?b#c").unwrap();
-        let there = at_port(&address, 4000).unwrap();
-        assert_eq!(there.as_str(), "http://localhost:4000/a?b#c");
+        for (address, expected) in [
+            ("http://0.0.0.0:3000/a?b#c", "http://localhost:4000/a?b#c"),
+            ("http://app.localhost:1/", "http://app.localhost:4000/"),
+        ] {
+            let there = at_port(&Url::parse(address).unwrap(), 4000).unwrap();
+            assert_eq!(there.as_str(), expected);
+        }
     }
 }
