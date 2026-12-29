@@ -585,6 +585,8 @@ fn opening_a_directory_shows_its_units_and_targets() {
         )
         .unwrap();
     assert!(workspace(&platform).is_discovering());
+    let name = directory.path().file_name().unwrap().display();
+    assert_eq!(tree(&platform).empty_hint, format!("Opening {name}…"));
     settle(&mut platform, "the project is open", |platform| {
         workspace(platform).project().is_some() && !workspace(platform).is_discovering()
     });

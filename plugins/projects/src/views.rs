@@ -192,10 +192,7 @@ impl ViewProvider for TreeView {
             follows,
             busy,
             moves_files: true,
-            empty_hint: state
-                .open_error
-                .clone()
-                .unwrap_or_else(|| "Use File > Open Folder to start.".into()),
+            empty_hint: state.hint(shell),
             ..TreeModel::default()
         })
     }
@@ -205,6 +202,24 @@ impl ViewProvider for TreeView {
         // Selecting another project's item makes that project active.
         self.workspace.follow_project_settings(cx);
         handled
+    }
+}
+
+impl State {
+    /// What a tree without a project says.
+    fn hint(&self, shell: &Shell) -> String {
+        let computer = shell.computer();
+        match (&self.open_error, &self.pending, &computer.name) {
+            (Some(error), ..) => error.clone(),
+            (None, Some(opening), _) => {
+                format!("Opening {}…", discovery::folder_name(&opening.directory))
+            }
+            // Only that computer can say which folder is to be opened.
+            (None, None, Some(name)) if computer.folder.is_none() => {
+                format!("Waiting for {name}…")
+            }
+            (None, None, _) => "Use File > Open Folder to start.".into(),
+        }
     }
 }
 

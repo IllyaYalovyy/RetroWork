@@ -15,9 +15,9 @@ use retrowork_editor::EditorModule;
 use retrowork_host::{errands::Errands, reach::Way, work::Works};
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandId, Confirmation, DesktopRequest, Module,
-    ModuleManifest, NameRequest, Platform, StatusLabel,
+    ModuleManifest, NameRequest, Platform, StatusLabel, ViewContent, ViewId,
 };
-use retrowork_projects::{COMMAND_OPEN, ProjectWorkspace, ProjectsModule};
+use retrowork_projects::{COMMAND_OPEN, ProjectWorkspace, ProjectsModule, VIEW_FILES};
 use retrowork_remote::{ComingHelpers, Elsewhere, RemoteModule, Target};
 use semver::Version;
 use serde_json::json;
@@ -235,12 +235,18 @@ fn is_connected(platform: &Platform) -> bool {
 #[test]
 fn a_window_works_on_the_other_computer_and_goes_on_after_a_break() {
     let mut window = Window::new("");
+    let hint = |platform: &Platform| match platform.view_content(&ViewId::literal(VIEW_FILES)) {
+        Some(ViewContent::Tree(files)) => files.empty_hint,
+        _ => panic!("a tree of files"),
+    };
+    assert_eq!(hint(&window.platform), "Waiting for the other one…");
     window.settle("it connects", is_connected);
     let home = window.computer.home();
     // The home folder there is another one than here.
     window.settle("the computer is known", |platform| {
         platform.shell().computer().home.is_some()
     });
+    assert_eq!(hint(&window.platform), "Use File > Open Folder to start.");
     assert_eq!(
         window.platform.shell().computer().home.as_deref(),
         Some(&*home)

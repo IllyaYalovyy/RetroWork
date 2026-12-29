@@ -31,10 +31,7 @@ pub(super) struct DiscoveryFailure {
 
 impl DiscoveryFailure {
     pub(super) fn name(&self) -> String {
-        self.directory.file_name().map_or_else(
-            || self.directory.display().to_string(),
-            |name| name.to_string_lossy().into_owned(),
-        )
+        discovery::folder_name(&self.directory)
     }
 
     fn reason(&self) -> &str {

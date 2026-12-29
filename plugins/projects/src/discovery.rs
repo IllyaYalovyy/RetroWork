@@ -33,6 +33,14 @@ pub(super) struct Discovery {
     step: Step,
 }
 
+/// What a folder is called, or its path if it has no name.
+pub(super) fn folder_name(folder: &Path) -> String {
+    folder.file_name().map_or_else(
+        || folder.display().to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    )
+}
+
 /// What opening a folder waits for. Dropping it ends that.
 enum Step {
     /// Looks at the folder.
