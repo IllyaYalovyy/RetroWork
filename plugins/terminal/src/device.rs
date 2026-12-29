@@ -3,6 +3,8 @@
 
 use std::{
     collections::{BTreeMap, VecDeque},
+    env,
+    ffi::OsString,
     io::{self, ErrorKind, PipeReader, Read as _, Write as _},
     path::Path,
     sync::{Arc, Mutex, PoisonError},
@@ -175,7 +177,12 @@ impl Drop for Device {
 }
 
 impl Device {
-    fn start(run: RunInTerminal) -> io::Result<Self> {
+    fn start(mut run: RunInTerminal) -> io::Result<Self> {
+        let characters = characters(|name| match run.environment.get(name) {
+            Some(value) => Some(value.into()),
+            None => env::var_os(name),
+        });
+        run.environment.extend(characters);
         let options = tty::Options {
             shell: Some(tty::Shell::new(run.program, run.args)),
             working_directory: Some(run.folder.into()),
@@ -375,5 +382,34 @@ impl Orders<'_> {
         };
         // Fails only once the device is gone.
         let _ = tcsetwinsize(self.device.pty.file(), size);
+    }
+}
+
+/// The variable that says that the terminal shows any character, if `variable` has nothing
+/// about a language, as in most containers. Without it, programs take a character outside of
+/// English for several ones and write long lines over themselves.
+fn characters(variable: impl Fn(&str) -> Option<OsString>) -> Option<(String, String)> {
+    let is_said = ["LC_ALL", "LC_CTYPE", "LANG"]
+        .into_iter()
+        .any(|name| variable(name).is_some_and(|value| !value.is_empty()));
+    (!is_said).then(|| ("LC_CTYPE".into(), "C.UTF-8".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_language_is_left_as_it_is_and_none_means_any_character() {
+        let expected = Some(("LC_CTYPE".to_owned(), "C.UTF-8".to_owned()));
+        assert_eq!(characters(|_| None), expected);
+        for name in ["LC_ALL", "LC_CTYPE", "LANG"] {
+            let with = |value: &'static str| {
+                characters(move |asked| (asked == name).then(|| value.into()))
+            };
+            assert_eq!(with(""), expected);
+            assert_eq!(with("C"), None);
+            assert_eq!(with("de_DE.UTF-8"), None);
+        }
     }
 }

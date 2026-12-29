@@ -268,7 +268,9 @@ files do not have, because it is too large or nothing is kept.
 `plugins/terminal` runs shells, and `plugins/terminal-view` draws them. The program and
 its pseudoterminal are beside the files, in the work `RunInTerminal`. It sends what the
 program writes in blocks, and who is at work there when that changes: the name of the
-program in front and the folder of the shell. The screen is in the window. A `Screen`
+program in front and the folder of the shell. If no variable there names a language, as in
+most containers, the work sets `LC_CTYPE` so that programs know that the terminal shows
+any character. The screen is in the window. A `Screen`
 keeps the grid of cells with the terminal library, which takes in the blocks on the
 thread where they arrive; the view takes a `Picture` of the visible rows when it draws.
 The window hears of new text once until the next picture, so a program that writes a lot
