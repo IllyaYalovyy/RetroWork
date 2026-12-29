@@ -6,8 +6,11 @@ use std::{
     fs,
     path::Path,
     rc::Rc,
+    sync::Arc,
     time::{Duration, Instant},
 };
+
+use retrowork_host::files::Guarded;
 
 use retrowork_editor::{
     COMMAND_COPY, COMMAND_CUT, COMMAND_DELETE_LINE, COMMAND_DUPLICATE_LINE, COMMAND_FIND,
@@ -2156,6 +2159,66 @@ fn a_session_with_many_files_comes_back_whole() {
     let last = platform.shell().documents()[expected.len() - 1].id;
     assert_eq!(session_of(&platform, last).cursor(), TextPoint::new(2, 4));
     assert_eq!(tab_resources(&platform), expected);
+}
+
+#[test]
+fn a_file_that_comes_late_holds_nothing_up() {
+    let directory = sources();
+    let state = directory.path().join("state");
+    let main = directory.path().join("main.src").canonicalize().unwrap();
+    let tool = directory.path().join("tool.src").canonicalize().unwrap();
+    let files = Guarded::disk();
+    let platform = || {
+        let builder = Platform::builder().files(Arc::new(files.clone()));
+        builder
+            .module(EditorModule)
+            .state_file(state.join("state.json"))
+            .build()
+    };
+    let hold = || {
+        let main = main.clone();
+        files.pause(move |_, path| path == main)
+    };
+    let loads = |platform: &Platform, id| source_model(platform, id).message == "Loading source…";
+
+    // Its tab is there at once, and another file is opened and saved meanwhile.
+    let held = hold();
+    let mut first = platform();
+    (first.shell_mut()).open_document(
+        DocumentKind::literal(DOCUMENT_SOURCE),
+        main.to_str().unwrap(),
+    );
+    first.flush_requests().unwrap();
+    let late = first.shell().active_document().unwrap().id;
+    let other = open_source(&mut first, &tool);
+    replace_text(&mut first, other, "typed meanwhile\n");
+    execute(&mut first, retrowork_editor::COMMAND_SAVE).unwrap();
+    settle(&mut first, "the other file is saved", |_| {
+        fs::read_to_string(&tool).unwrap() == "typed meanwhile\n"
+    });
+    held.wait(Duration::from_secs(20));
+    assert!(loads(&first, late));
+    drop(held);
+    settle(&mut first, "the late file is there", |platform| {
+        source_model(platform, late).editing.is_some()
+    });
+    end_session(first);
+
+    // A session comes back with all its tabs while one file is awaited.
+    let held = hold();
+    let mut second = platform();
+    let expected = [&main, &tool].map(|path| path.to_str().unwrap());
+    assert_eq!(tab_resources(&second), expected);
+    let [late, other] = [0, 1].map(|index| second.shell().documents()[index].id);
+    settle(&mut second, "the other file is there", |platform| {
+        source_model(platform, other).editing.is_some()
+    });
+    held.wait(Duration::from_secs(20));
+    assert!(loads(&second, late));
+    drop(held);
+    settle(&mut second, "the late file is there, too", |platform| {
+        source_model(platform, late).editing.is_some()
+    });
 }
 
 #[test]
