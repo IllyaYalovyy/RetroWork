@@ -23,7 +23,7 @@ use serde_json::json;
 use super::{
     computer::Computer,
     until,
-    window::{Window, label},
+    window::{Window, label, status},
 };
 
 /// Has the folder of a test that runs apart.
@@ -182,6 +182,11 @@ fn copy_libraries(program: &Path, root: &Path) {
     }
 }
 
+fn run(words: &[&str]) {
+    let ended = Command::new(words[0]).args(&words[1..]).output().unwrap();
+    assert!(ended.status.success(), "{ended:?}");
+}
+
 const HELPER: &str = env!("CARGO_BIN_EXE_retrowork-helper");
 
 fn window(name: &str, computer: Computer) -> Window {
@@ -246,13 +251,26 @@ fn a_project_opens_in_the_container_that_it_describes() {
     else {
         return;
     };
+    let folder = &containers.folder.canonicalize().unwrap();
+    // The project is a linked worktree, so Git has its data in another folder.
+    let [main, app] = ["main", "app"].map(|name| folder.join(name).display().to_string());
+    let author = [
+        "-c",
+        "user.name=A Tester",
+        "-c",
+        "user.email=tester@example.org",
+    ];
+    let commit = ["commit", "--allow-empty", "--message=Begin"];
+    run(&["git", "init", &main]);
+    run(&[&["git", "-C", &main][..], &author, &commit].concat());
+    run(&["git", "-C", &main, "worktree", "add", "-b", "topic", &app]);
+
     let metadata = r#"{"remoteUser":"dev","forwardPorts":[41234,"db:5432"]}"#;
     let words = containers.prepare(Path::new(HELPER), metadata);
     // A database, for example, that the same file for Compose describes.
     let beside = words.iter().filter(|word| !word.contains("devcontainer."));
     let beside: Vec<_> = beside.map(|word| word.replace("=app", "=beside")).collect();
     let quoted = |words: &[String]| shlex::try_join(words.iter().map(String::as_str)).unwrap();
-    let folder = &containers.folder;
     let description = folder.join("app/.devcontainer.json");
     fs::write(&description, "{}").unwrap();
     // Stands for the program that reads the description.
@@ -265,14 +283,15 @@ fn a_project_opens_in_the_container_that_it_describes() {
              echo '{{\"outcome\":\"error\",\"message\":\"no space\",\"description\":\"It failed.\"}}'\n\
              exit 1\n\
          fi\n\
-         podman container exists app || podman {1} > /dev/null\n\
-         podman container exists beside || podman {2} > /dev/null\n\
+         for mount; do :; done\n\
+         podman container exists app || podman create \"$mount\" {1} > /dev/null\n\
+         podman container exists beside || podman create {2} > /dev/null\n\
          podman start app beside > /dev/null\n\
          id=$(podman container inspect --format '{{{{.Id}}}}' app)\n\
          echo \"{{\\\"outcome\\\":\\\"success\\\",\\\"containerId\\\":\\\"$id\\\"}}\"",
         folder.display(),
-        quoted(&words),
-        quoted(&beside),
+        quoted(&words[1..]),
+        quoted(&beside[1..]),
     );
     write_script(&folder.join("bin/devcontainer"), &program);
     fs::write(folder.join("fails"), "").unwrap();
@@ -295,37 +314,25 @@ fn a_project_opens_in_the_container_that_it_describes() {
     assert!(lines.iter().all(|line| !line.text.contains("CLI.js")));
     let asked = fs::read_to_string(folder.join("asked")).unwrap();
     let expected = format!(
-        "up --docker-path podman --workspace-folder {} --config {}\n",
-        folder.join("app").display(),
+        "up --docker-path podman --workspace-folder {app} --config {} \
+         --mount=type=bind,source={main}/.git,target={main}/.git\n",
         description.display()
     );
     assert_eq!(asked, expected);
 
     let key = folder.join("key").display().to_string();
     let agent = folder.join("agent").display().to_string();
-    for words in [
-        &[
-            "ssh-keygen",
-            "-q",
-            "-t",
-            "ed25519",
-            "-N",
-            "",
-            "-C",
-            "a test key",
-            "-f",
-            &key,
-        ][..],
-        &["ssh-agent", "-a", &agent],
-        &["ssh-add", "-q", &key],
-    ] {
-        let ended = Command::new(words[0]).args(&words[1..]).output().unwrap();
-        assert!(ended.status.success(), "{ended:?}");
-    }
+    let make = ["ssh-keygen", "-t", "ed25519", "-N", "", "-C", "a test key"];
+    run(&[&make[..], &["-f", &key]].concat());
+    run(&["ssh-agent", "-a", &agent]);
+    run(&["ssh-add", "-q", &key]);
     fs::remove_file(folder.join("fails")).unwrap();
     let question = window.platform.shell_mut().take_confirmation().unwrap();
     window.platform.answer_confirmation(&question, true);
     window.settle("the project opens", has_opened);
+    window.settle("Git knows the worktree there", |platform| {
+        status(platform, "status.git").is_some_and(|label| label.text == "Git: topic")
+    });
     window.settle("its ports are here", |platform| {
         let lines = platform.shell().output().lines();
         let told = |port: &str| {

@@ -255,7 +255,9 @@ goes to the Output. Such a container is there for one window and stops with it, 
 with the others of its Compose project, unless its description says otherwise. The window
 does not wait for that. A process with the name of the project among its words stops them,
 and the next window of the project waits until that process has ended. The path is made
-canonical first, so a project has one window whichever way leads to it.
+canonical first, so a project has one window whichever way leads to it. The container of a
+linked worktree also gets the folder with the data of Git, at the path that the worktree
+names.
 
 A window begins again by becoming a new process with the same state
 (`Shell::request_restart`). Files on the command line of the first one are not opened once

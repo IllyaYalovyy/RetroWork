@@ -43,13 +43,17 @@ const MAX_PROBLEM: usize = 300;
 /// The files that describe a container for the project at `root`. When it is a part of a
 /// repository, they can be in a folder above it.
 pub(crate) fn descriptions(files: &Files, root: &Path) -> Vec<PathBuf> {
-    let repository = (root.ancestors()).find(|folder| files.exists(&folder.join(".git")));
-    let last = repository.unwrap_or(root);
+    let last = repository(files, root).unwrap_or(root);
     (root.ancestors())
         .take_while(|folder| folder.starts_with(last))
         .map(|folder| in_folder(files, folder))
         .find(|found| !found.is_empty())
         .unwrap_or_default()
+}
+
+/// The folder of the repository that a folder is in.
+fn repository<'a>(files: &Files, folder: &'a Path) -> Option<&'a Path> {
+    (folder.ancestors()).find(|folder| files.exists(&folder.join(".git")))
 }
 
 /// Those directly for this folder, of which a user chooses one.
@@ -153,7 +157,7 @@ pub(crate) fn up(
     let engine = engine(place, over).map_err(Unreached::Unfit)?;
     let folder = project_of(&description);
     let text = |path: &Path| path.display().to_string();
-    let spec = ProcessSpec::new(text(&program), folder).args([
+    let mut spec = ProcessSpec::new(text(&program), folder).args([
         "up",
         "--docker-path",
         engine,
@@ -162,6 +166,7 @@ pub(crate) fn up(
         "--config",
         &text(&description),
     ]);
+    spec.args.extend(mount_for_git(place.files(), folder));
     let mut end = None;
     let mut lines = Vec::new();
     let mut in_trace = false;
@@ -201,6 +206,26 @@ pub(crate) fn up(
     };
     let problem = (end.outcome != "success").then(|| end.problem());
     Ok((made, problem))
+}
+
+/// The word that gives the container of a linked worktree the data of Git too. They are in
+/// its repository, two levels above the folder that the file `.git` names.
+fn mount_for_git(files: &Files, project: &Path) -> Option<String> {
+    let root = repository(files, project)?;
+    let named = files.read_to_string(&root.join(".git")).ok()?;
+    let named = Path::new(named.strip_prefix("gitdir: ")?.trim_end());
+    let folder = root.join(named);
+    let folder = folder.ancestors().nth(2)?;
+    if !files.is_dir(folder) {
+        return None;
+    }
+    if named.is_relative() {
+        return Some("--mount-git-worktree-common-dir".into());
+    }
+    // Git looks for them at the same path there.
+    let folder = folder.display().to_string();
+    let can_be_told = !folder.contains(',');
+    can_be_told.then(|| format!("--mount=type=bind,source={folder},target={folder}"))
 }
 
 /// Whether the program tells where in its own code it has failed. Behind all of these
@@ -254,8 +279,9 @@ fn delete(place: &Place, named: &Path) -> Result<(), String> {
 }
 
 /// Tells Git in a container who the user is, if nobody did. The project can seem to belong
-/// to somebody else there, which Git refuses. The arguments are the name and the address of
-/// the user, and the repository if Git accepts it on the user's own computer.
+/// to somebody else there, which Git refuses. Worktrees of the user's own computer seem to
+/// be gone there, and Git would clean up after them some day. The arguments are the name
+/// and the address of the user, and the repository if Git accepts it on that computer.
 const INTRODUCE: &str = r#"
 export LC_ALL=C
 [ -z "$1" ] || git config --get user.name || git config --global user.name "$1"
@@ -263,6 +289,8 @@ export LC_ALL=C
 [ -z "$3" ] || git rev-parse --git-dir 2>&1 |
 sed -n "s/.*dubious ownership.* at '\(.*\)'.*/\1/p" |
 while read -r folder; do git config --global --add safe.directory "$folder"; done
+[ ! -d "$(git rev-parse --git-common-dir)/worktrees" ] || git config --get gc.worktreePruneExpire ||
+git config --global gc.worktreePruneExpire never
 "#;
 
 /// Makes Git ready for the user in the container that was made for `named`.
@@ -361,6 +389,39 @@ mod tests {
     }
 
     #[test]
+    fn a_container_for_a_worktree_gets_the_data_of_git_too() {
+        let files = files(&[
+            "/main/.git/worktrees/one/HEAD",
+            "/a,b/.git/worktrees/three/HEAD",
+            "/none/file",
+        ]);
+        let mount = "--mount=type=bind,source=/main/.git,target=/main/.git";
+        for (folder, data, expected) in [
+            ("/one", "/main/.git/worktrees/one", Some(mount)),
+            (
+                "/two",
+                "../main/.git/worktrees/two",
+                Some("--mount-git-worktree-common-dir"),
+            ),
+            // The program that makes the container does not take such a path.
+            ("/three", "/a,b/.git/worktrees/three", None),
+            ("/four", "/gone/.git/worktrees/four", None),
+        ] {
+            let crates = Path::new(folder).join("crates/app");
+            files.create_dir_all(&crates).unwrap();
+            let named = format!("gitdir: {data}\n");
+            let file = Path::new(folder).join(".git");
+            files.write(&file, named.as_bytes()).unwrap();
+            for project in [Path::new(folder), &crates] {
+                assert_eq!(mount_for_git(&files, project).as_deref(), expected);
+            }
+        }
+        for project in ["/main", "/none"] {
+            assert_eq!(mount_for_git(&files, Path::new(project)), None);
+        }
+    }
+
+    #[test]
     fn a_description_belongs_to_the_folder_around_it() {
         for (named, project) in [
             ("/work/app/.devcontainer/devcontainer.json", "/work/app"),
@@ -428,6 +489,14 @@ mod tests {
         // What it knows there stays.
         let address = git_there(&["config", "user.email"]).unwrap();
         assert_eq!(address, "other@example.org");
+
+        // The container does not have the folders of the other worktrees.
+        let expires = || git_there(&["config", "gc.worktreePruneExpire"]);
+        assert!(expires().is_err());
+        git_there(&["commit", "--allow-empty", "-m", "Begin"]).unwrap();
+        git_there(&["worktree", "add", "../other"]).unwrap();
+        introduce_user(&engine, &way, &here);
+        assert_eq!(expires().unwrap(), "never");
     }
 
     #[test]

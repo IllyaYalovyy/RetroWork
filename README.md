@@ -680,7 +680,8 @@ commands on your computer.
 
 - Ports in `forwardPorts` are forwarded. Output says which number each one has here.
 - Git there gets your name and e-mail address if it has none, and programs there can use
-  the keys of your SSH agent while the window is open.
+  the keys of your SSH agent while the window is open. For a linked worktree, the container
+  also gets the `.git` folder of its repository.
 - The container stops when you close the window, and so do the others of its Compose
   file. They go on if the file has `"shutdownAction": "none"`.
 - The usual images for Rust have no GDB. To debug there, install it in the Dockerfile, or

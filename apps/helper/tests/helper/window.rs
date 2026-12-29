@@ -24,6 +24,9 @@ use serde_json::json;
 
 use super::*;
 
+/// The entry of the status bar about the other computer.
+const COMPUTER: &str = "status.computer";
+
 /// A window of the application and the computer that has its projects.
 pub struct Window {
     pub computer: Computer,
@@ -117,7 +120,7 @@ impl Window {
 
     /// What a test that waits in vain tells.
     fn says(&self) -> String {
-        let label = find_label(&self.platform).map(|label| (label.text, label.detail));
+        let label = status(&self.platform, COMPUTER).map(|label| (label.text, label.detail));
         format!("{}, {label:?}", self.platform.shell().status())
     }
 
@@ -219,13 +222,14 @@ fn remote(name: &str, target: Target, computer: &Computer) -> RemoteModule {
 }
 
 pub fn label(platform: &Platform) -> StatusLabel {
-    find_label(platform).expect("the status bar names the other computer")
+    status(platform, COMPUTER).expect("the status bar names the other computer")
 }
 
-fn find_label(platform: &Platform) -> Option<StatusLabel> {
+/// What an entry of the status bar says.
+pub fn status(platform: &Platform, entry: &str) -> Option<StatusLabel> {
     let shell = platform.shell();
     let mut entries = platform.contributions().status_entries(shell);
-    entries.find_map(|(id, label, _)| (id == Some("status.computer")).then_some(label))
+    entries.find_map(|(id, label, _)| (id == Some(entry)).then_some(label))
 }
 
 fn is_connected(platform: &Platform) -> bool {

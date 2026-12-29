@@ -2137,6 +2137,11 @@ the container.
 **Why no question before a container is made.** Its description can run commands on the
 user's computer, as a build script does. As with a build, the user has asked for it.
 
+**Why a container has the data of a linked worktree at the same path.** Git names their
+folder with an absolute path. The program `devcontainer` has an option for this, but only
+for relative paths, which Git writes only on request. In the container, the worktrees of
+the user's computer seem to be gone, so Git is told not to clean up after them.
+
 **Libraries.** `yamux` carries many streams over one connection, each with its own
 limit on what is under way, and needs no runtime. `rmp-serde` writes the messages: it
 keeps the names of fields, as JSON does, and stores bytes as bytes. `postcard` and
