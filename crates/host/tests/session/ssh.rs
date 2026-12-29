@@ -3,6 +3,7 @@
 //! `ssh` starts an `sshd` for each connection, so nothing listens at a port.
 
 use std::{
+    net::{Ipv4Addr, TcpListener},
     path::Path,
     process::Command,
     sync::mpsc::{self, Receiver},
@@ -19,6 +20,8 @@ use super::*;
 struct Server {
     computer: Computer,
     questions: Questions,
+    /// Has a port that `ssh` is told to forward, as a terminal of the user could.
+    _taken: TcpListener,
 }
 
 impl Server {
@@ -48,8 +51,12 @@ impl Server {
         fs::write(computer.folder.path().join("server"), server).unwrap();
         let program = ["/usr/sbin/sshd", "/usr/bin/sshd"].map(Path::new);
         let program = (program.into_iter().find(|program| program.exists())).expect("sshd");
+        let taken = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = taken.local_addr().unwrap();
         let client = format!(
             "Host computer\n\
+             LocalForward {address} localhost:1\n\
+             ExitOnForwardFailure yes\n\
              ProxyCommand {} -i -f {folder}/server -E {folder}/log\n\
              IdentityFile {folder}/user\n\
              IdentitiesOnly yes\n\
@@ -75,6 +82,7 @@ impl Server {
             Self {
                 computer,
                 questions,
+                _taken: taken,
             },
             asked,
         )

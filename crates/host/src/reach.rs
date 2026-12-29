@@ -58,6 +58,8 @@ impl Way {
             // A shared connection would end with this window for others too, or hang here
             // for as long as it hangs there.
             "-oControlPath=none",
+            // A terminal of the user can have the ports already that their settings forward.
+            "-oExitOnForwardFailure=no",
             // Sees within seconds that the network is gone.
             "-oServerAliveInterval=5",
             "-oServerAliveCountMax=3",
