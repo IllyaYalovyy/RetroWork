@@ -398,6 +398,55 @@ fn dropping_the_handle_kills_a_running_tool() {
 }
 
 #[test]
+fn what_a_tool_wrote_before_it_ended_arrives_however_long_its_reader_is_held_up() {
+    /// More than may wait for the consumer, and less than fits into the pipe besides.
+    const LINES: usize = 8_000;
+    let directory = tempfile::tempdir().unwrap();
+    let ended = directory.path().join("ended");
+    let script = format!("seq {LINES}; echo $? > {}", ended.display());
+    let (_handle, events) = run(&shell(&script, directory.path()));
+    let mut held = Vec::new();
+    while held.len() < MAX_PENDING_BATCHES {
+        match events.recv_timeout(Duration::from_secs(10)).unwrap() {
+            TaskEvent::Output(batch) => held.push(batch),
+            TaskEvent::Finished { .. } => panic!("the consumer was not behind"),
+        }
+    }
+    wait_until("the tool ends", Duration::from_secs(10), || ended.exists());
+    std::thread::sleep(EXIT_GRACE + Duration::from_millis(500));
+    let mut lines: Vec<_> = held
+        .into_iter()
+        .flat_map(|batch| texts(&batch.lines, Stream::Stdout))
+        .collect();
+    let (rest, outcome, _) = collect(&events);
+    assert_eq!(outcome, TaskOutcome::Exited(0));
+    lines.extend(texts(&rest, Stream::Stdout));
+    assert_eq!(lines.len(), LINES);
+    assert_eq!(lines.last().unwrap(), &LINES.to_string());
+}
+
+#[test]
+fn a_leftover_process_that_never_stops_writing_ends_with_the_task() {
+    let directory = tempfile::tempdir().unwrap();
+    let pid_file = directory.path().join("leftover.pid");
+    let script = format!("yes & echo $! > {}; echo done", pid_file.display());
+    let (_handle, events) = run(&shell(&script, directory.path()));
+    let leftover = Process::from_file(&pid_file);
+    // The consumer is always behind, so the time does not end it.
+    let outcome = loop {
+        match events.recv_timeout(Duration::from_secs(20)).unwrap() {
+            TaskEvent::Output(batch) => {
+                std::thread::sleep(Duration::from_millis(5));
+                drop(batch);
+            }
+            TaskEvent::Finished { outcome, .. } => break outcome,
+        }
+    };
+    assert_eq!(outcome, TaskOutcome::Exited(0));
+    leftover.wait_gone("the leftover is killed", Duration::from_secs(2));
+}
+
+#[test]
 fn a_leftover_process_holding_the_pipes_is_killed_after_the_exit_grace() {
     let directory = tempfile::tempdir().unwrap();
     let pid_file = directory.path().join("leftover.pid");

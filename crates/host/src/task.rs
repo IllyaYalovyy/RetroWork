@@ -32,7 +32,9 @@
 //! - **The task always finishes.** Exactly one [`TaskEvent::Finished`] is
 //!   delivered, after all output. If the leader exits but a process in the
 //!   group keeps the output pipes open, that process is killed
-//!   [`EXIT_GRACE`] after the exit.
+//!   [`EXIT_GRACE`] after the exit. Only time in which the runner waits for
+//!   lines counts, so a consumer that is behind for long still gets all that
+//!   the leader has written.
 //! - **No signal reaches another program.** The leader is not reaped until
 //!   its group has been killed, so its process id, which is the group id,
 //!   cannot be given to another process while signals may still be sent.
@@ -93,6 +95,10 @@ pub const BATCH_INTERVAL: Duration = Duration::from_millis(30);
 pub const CANCEL_GRACE: Duration = Duration::from_secs(2);
 /// How long output is still collected after the tool itself has exited.
 pub const EXIT_GRACE: Duration = Duration::from_secs(2);
+/// Most lines that are collected after the tool itself has exited. It cannot have written
+/// so many that were not read yet, because each of its pipes has room for 64 KiB. More come
+/// from a process that it left running.
+const MOST_LATE_LINES: usize = 200_000;
 
 /// A tool invocation: what to run, where, and with which environment.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1001,14 +1007,16 @@ pub fn spawn_with_stdout_limit(
             let pending = Arc::new(Pending::default());
             let mut batch = Vec::new();
             let mut oldest: Option<Instant> = None;
-            loop {
-                let past_grace = runner_shared
-                    .exit()
-                    .is_some_and(|exit| exit.at.elapsed() >= EXIT_GRACE);
-                if past_grace {
-                    break;
+            // How long this has waited for lines since the exit, and how often.
+            let (mut waited, mut late) = (Duration::ZERO, 0);
+            while waited < EXIT_GRACE && late <= MOST_LATE_LINES {
+                let asked = runner_shared.exit().map(|_| Instant::now());
+                let line = incoming.recv_timeout(BATCH_INTERVAL);
+                if let Some(asked) = asked {
+                    waited += asked.elapsed().min(BATCH_INTERVAL);
+                    late += 1;
                 }
-                match incoming.recv_timeout(BATCH_INTERVAL) {
+                match line {
                     Ok(line) => {
                         oldest.get_or_insert_with(Instant::now);
                         batch.push(line);

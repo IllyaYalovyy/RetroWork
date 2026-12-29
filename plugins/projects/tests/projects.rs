@@ -7,6 +7,7 @@ use retrowork_host::{
     work::Works,
 };
 use std::{
+    collections::VecDeque,
     ffi::OsStr,
     fs, io,
     os::unix::ffi::OsStrExt as _,
@@ -16,7 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use retrowork_host::task::{Captured, OutputLine, ProcessSpec};
+use retrowork_host::task::{Captured, EXIT_GRACE, OutputLine, ProcessSpec};
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandError, CommandId, Dependency, DesktopRequest,
     DocumentKind, FieldInput, FieldValue, FormModel, MenuContext, Module, ModuleManifest,
@@ -33,17 +34,18 @@ use retrowork_projects::{
     COMMAND_RUN, COMMAND_SELECT_BUILD, COMMAND_SELECT_RUN, COMMAND_STOP, COMMAND_TEST,
     CompilerInputs, Diagnostic, DiagnosticDetails, Fix, FixPart, Interpretation, Language,
     Location, Project, ProjectProvider, ProjectRegistry, ProjectWorkspace, ProjectsModule, Request,
-    Scope, SettingField, SettingKind, Severity, Target, TargetKind, TestEvent, TestOutcome, Tools,
-    Unit, VIEW_CONFIGURATIONS, VIEW_OUTPUT, VIEW_PROBLEMS, VIEW_TESTS, VIEW_TREE,
-    VerificationOutcome, share_language, share_provider,
+    Scope, SettingField, SettingKind, Severity, SourceRunnable, Target, TargetKind, TestEvent,
+    TestOutcome, Tools, Unit, VIEW_CONFIGURATIONS, VIEW_OUTPUT, VIEW_PROBLEMS, VIEW_TESTS,
+    VIEW_TREE, VerificationOutcome, share_language, share_provider,
 };
 use semver::Version;
 
 /// A directory is a project when it has `fake.project`. Each line of that
 /// file names a target as `<kind> <name>`. Actions run `<action>.sh` with the
 /// scope as its argument. Output lines `E <file>:<line> <message>` and
-/// `W …` are diagnostics; `PASS <test>`, `FAIL <test> <file>:<line>`,
-/// `failures:` and `OUT <test>` are test events. It cannot select single tests. An
+/// `W …` are diagnostics; `RUNS <count>`, `PASS <test>`, `FAIL <test> <file>:<line>`,
+/// `failures:` and `OUT <test>` are test events. It cannot select single tests, but those
+/// that `list.sh` prints as `<test>: test`, which are arguments after the scope. An
 /// argument `program=<path>` replaces the shell that runs the scripts. Build
 /// configurations hold a `speed`, one of those `/bin/echo` lists; `slow` is
 /// given to the script as an argument after the scope.
@@ -236,10 +238,28 @@ impl ProjectProvider for FakeProvider {
                     .filter(|argument| !argument.starts_with("program=")),
             ))
     }
+    fn plan_test_module(&self, spec: &ProcessSpec) -> Result<ProcessSpec, String> {
+        let mut listing = spec.clone();
+        listing.args = vec!["list.sh".into()];
+        Ok(listing)
+    }
+    fn listed_test<'a>(&self, line: &'a OutputLine) -> Option<&'a str> {
+        line.text.strip_suffix(": test")
+    }
+    fn plan_exact_test_batches(
+        &self,
+        spec: &ProcessSpec,
+        tests: &[String],
+    ) -> Result<VecDeque<Vec<String>>, String> {
+        let batches = tests.chunks(5_000);
+        let chosen = |names: &[String]| [&spec.args[..], names].concat();
+        Ok(batches.map(chosen).collect())
+    }
     fn interpret(&self, _: &Files, project: &Project, line: &OutputLine) -> Vec<Interpretation> {
         assert_ne!(line.text, "NONSENSE", "nobody can read this");
         let mut items = vec![Interpretation::Line(TextLine::output(line, Tone::Normal))];
         let test = match line.text.split_once(' ') {
+            Some(("RUNS", count)) => Some(TestEvent::Planned(count.parse().unwrap())),
             Some(("PASS", name)) => Some(TestEvent::Finished {
                 name: name.into(),
                 outcome: TestOutcome::Passed,
@@ -338,6 +358,18 @@ impl Module for FakeModule {
             let rule = cx.string_arg("rule")?;
             cx.shell.set_status(format!("asked for {rule}"));
             Ok(())
+        })?;
+        cx.command(command("test.test-module"), "Test a module", {
+            let workspace = workspace.clone();
+            move |cx| {
+                let root = PathBuf::from(cx.string_arg("directory")?);
+                let scope = Scope::Target {
+                    unit: "core".into(),
+                    target: "bin:tool".into(),
+                };
+                let module = SourceRunnable::TestModule("tests".into());
+                workspace.launch_source(&root, &ActionId::TEST, scope, module, Vec::new(), cx)
+            }
         })?;
         cx.command(command("test.import-created"), "Import generated files", {
             let workspace = workspace.clone();
@@ -3242,6 +3274,68 @@ fn test_results_list_each_test_and_reruns_keep_the_run_scope() {
         error.to_string().contains("Fake cannot run single tests"),
         "{error}"
     );
+}
+
+#[test]
+fn every_test_of_a_long_list_runs_although_the_window_was_busy() {
+    /// More than wait for the window, and few enough that the list ends without it.
+    const TESTS: usize = 9_000;
+    let directory = project("echo ok\n");
+    let root = directory.path().canonicalize().unwrap();
+    let write = |name: &str, text: String| fs::write(root.join(name), text).unwrap();
+    write(
+        "list.sh",
+        format!("seq -f 'tests::case_%g: test' {TESTS}; touch listed\n"),
+    );
+    // Only the last one fails.
+    let last = format!("*_{TESTS}) echo \"FAIL $test main.src:3\"; status=1;;");
+    let others = "*) echo \"PASS $test\";;";
+    write(
+        "test.sh",
+        format!("shift; for test; do case $test in {last} {others} esac; done; exit $status\n"),
+    );
+    let mut platform = platform();
+    open(&mut platform, &root);
+    let argument = serde_json::json!({ "directory": root });
+    let run = command("test.test-module");
+    platform.execute(&run, Some(&argument)).unwrap();
+    settle(&mut platform, "the tests are listed", |platform| {
+        let events = platform.shell().trace().since(0);
+        (events.iter()).any(|event| event.kind == "task.listing-tests")
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !root.join("listed").exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(EXIT_GRACE + Duration::from_millis(500));
+    finish(&mut platform);
+    let results = results(&platform);
+    let expected = format!(": 1 failed, {} passed [failed]", TESTS - 1);
+    assert!(results[0].ends_with(&expected), "{}", results[0]);
+}
+
+#[test]
+fn a_run_that_a_test_has_ended_is_not_passed() {
+    let directory = project("echo ok\n");
+    let test = |script: &str| fs::write(directory.path().join("test.sh"), script).unwrap();
+    test("echo RUNS 3; echo PASS first; exit 0\n");
+    let mut platform = platform();
+    open(&mut platform, directory.path());
+    execute(&mut platform, COMMAND_TEST).unwrap();
+    finish(&mut platform);
+    assert_eq!(
+        results(&platform)[..2],
+        [
+            "Test demo: 1 passed · 2 without a result [no result]",
+            "tests: 1 passed · 3 announced, 1 finished [no result]"
+        ]
+    );
+    let header = header(&platform);
+    assert!(header.starts_with("Test demo: incomplete"), "{header}");
+    let status = platform.shell().status();
+    assert!(status.starts_with("Test demo: incomplete"), "{status}");
+    let warning = "The tool reports success, but not every test that was to run has a result.";
+    assert_eq!(lines(&platform).last().unwrap(), warning);
 }
 
 #[test]

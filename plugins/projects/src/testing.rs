@@ -73,6 +73,10 @@ struct Suite {
     debug_scope: Option<Scope>,
     planned: Option<usize>,
     reported: Option<TestCounts>,
+    /// Whether a run of its harness has announced tests and not told its end.
+    awaits_end: bool,
+    /// Whether an earlier run of its harness never did.
+    lacks_end: bool,
     tests: Vec<TestCase>,
     /// Position of each test in `tests`, by name.
     index: HashMap<String, usize>,
@@ -94,6 +98,8 @@ impl Suite {
             scope,
             planned: None,
             reported: None,
+            awaits_end: false,
+            lacks_end: false,
             tests: Vec::new(),
             index: HashMap::new(),
             sections: false,
@@ -102,8 +108,15 @@ impl Suite {
         }
     }
 
+    /// Notes how many tests a run of the suite announces.
+    fn plan(&mut self, count: usize) {
+        *self.planned.get_or_insert(0) += count;
+        self.awaits_end = true;
+    }
+
     /// Notes what the suite says about itself at the end of a run of its tests.
     fn report(&mut self, counts: TestCounts, time: Option<Duration>) {
+        self.awaits_end = false;
         self.reported = Some(sum(self.reported.unwrap_or_default(), counts));
         self.time = self
             .time
@@ -132,6 +145,22 @@ impl Suite {
             }
         }
         (counts, running)
+    }
+
+    /// How many tests it has announced, if a run of its harness did not get to its end.
+    /// That is a success for the tool when a test has ended the program with one.
+    fn announced(&self) -> Option<usize> {
+        self.planned.filter(|_| self.awaits_end || self.lacks_end)
+    }
+
+    /// How many announced tests have no result because their run was cut off.
+    fn cut_off(&self) -> usize {
+        (self.announced()).map_or(0, |announced| announced.saturating_sub(self.finished()))
+    }
+
+    /// How many of its tests have a result.
+    fn finished(&self) -> usize {
+        self.tests.len() - self.counts().1
     }
 
     /// The tests in the order of their rows: what needs a look first, then the
@@ -166,9 +195,14 @@ impl Suite {
     /// Empty when they match what the suite reported.
     fn note(&self) -> String {
         let (counts, running) = self.counts();
-        let recognized = counts.passed + counts.failed + counts.ignored;
+        let recognized = self.finished();
         if self.planned.is_none() && self.reported.is_none() && self.tests.is_empty() {
             return "output not recognized as test results".into();
+        }
+        if let Some(announced) = self.announced()
+            && announced != recognized
+        {
+            return format!("{announced} announced, {recognized} finished");
         }
         if let Some(reported) = self.reported
             && reported != counts
@@ -176,12 +210,9 @@ impl Suite {
             let reported = counts_text(reported);
             return format!("the suite reported {reported}; {recognized} recognized");
         }
-        match self.planned {
-            Some(planned) if self.reported.is_none() && planned != recognized => {
-                format!("{planned} announced, {recognized} finished")
-            }
-            _ if running > 0 => format!("{running} without a result"),
-            _ => String::new(),
+        match running {
+            0 => String::new(),
+            _ => format!("{running} without a result"),
         }
     }
 }
@@ -534,6 +565,7 @@ impl TestRun {
                     && (&last.name, &last.detail, &last.scope) == (&name, &detail, &scope)
                 {
                     last.sections = false;
+                    last.lacks_end |= std::mem::take(&mut last.awaits_end);
                     return;
                 }
                 let mut suite = Suite::new(name, detail, scope);
@@ -557,7 +589,7 @@ impl TestRun {
                     _ => {}
                 }
             }
-            TestEvent::Planned(count) => *self.suite().planned.get_or_insert(0) += count,
+            TestEvent::Planned(count) => self.suite().plan(count),
             TestEvent::Started(name) => {
                 self.test(&name);
             }
@@ -622,10 +654,15 @@ impl TestRun {
         self.ended.as_ref().map(|(outcome, _)| outcome)
     }
 
+    /// How many tests ended in which way, and how many have no result.
     fn totals(&self) -> (TestCounts, usize) {
-        self.suites.iter().map(Suite::counts).fold(
+        let suites = self.suites.iter().map(|suite| {
+            let (counts, running) = suite.counts();
+            (counts, running.max(suite.cut_off()))
+        });
+        suites.fold(
             (TestCounts::default(), 0),
-            |(all, running), (counts, more)| (sum(all, counts), running + more),
+            |(all, missing), (counts, more)| (sum(all, counts), missing + more),
         )
     }
 
@@ -789,8 +826,14 @@ impl TestRun {
         }
     }
 
+    /// Whether tests that were to run have no result, although the tool may report success.
+    /// Only a run that has ended can tell.
+    pub(super) fn is_incomplete(&self) -> bool {
+        self.missing_source_result() || self.suites.iter().any(|suite| suite.cut_off() > 0)
+    }
+
     /// Whether a source test has no finished result in its requested target.
-    pub(super) fn missing_source_result(&self) -> bool {
+    fn missing_source_result(&self) -> bool {
         let name = match &self.launch.source {
             Some(SourceRunnable::Item(name) | SourceRunnable::Test(name, _)) => name,
             _ => return false,
@@ -805,7 +848,7 @@ impl TestRun {
     fn state(&self) -> RunState {
         match self.outcome() {
             None => RunState::Running,
-            Some(TaskOutcome::Exited(0)) if self.missing_source_result() => RunState::Unfinished,
+            Some(TaskOutcome::Exited(0)) if self.is_incomplete() => RunState::Unfinished,
             Some(TaskOutcome::Exited(0)) => RunState::Passed,
             Some(TaskOutcome::Cancelled) => RunState::Unfinished,
             Some(TaskOutcome::Exited(_) | TaskOutcome::Signalled(_)) => RunState::Failed,
@@ -872,7 +915,7 @@ impl TestRun {
             RunState::Failed
         } else if !self.is_suite_over(index) {
             RunState::Running
-        } else if !is_success && !suite.note().is_empty() {
+        } else if suite.cut_off() > 0 || !is_success && !suite.note().is_empty() {
             RunState::Unfinished
         } else if counts.passed == 0 && counts.ignored > 0 {
             RunState::Ignored
@@ -1861,6 +1904,56 @@ mod tests {
     }
 
     #[test]
+    fn a_run_that_ends_before_its_last_test_is_not_passed() {
+        let all = |passed| TestCounts {
+            passed,
+            ..TestCounts::default()
+        };
+        let source = Some(SourceRunnable::TestModule("tests".into()));
+        let launch = Launch {
+            source,
+            ..Launch::of(Scope::Project)
+        };
+        // The tests of one suite run in two parts. A test ends the program with success.
+        let run = |ends: [bool; 2]| {
+            let mut run = TestRun::new(1, "Test app".into(), launch.clone());
+            for (names, has_end) in [["a", "b"], ["c", "d"]].into_iter().zip(ends) {
+                event(&mut run, suite("app"));
+                event(&mut run, TestEvent::Planned(2));
+                event(&mut run, finished(names[0], TestOutcome::Passed));
+                if has_end {
+                    event(&mut run, finished(names[1], TestOutcome::Passed));
+                    event(&mut run, TestEvent::Summary(all(2), None));
+                }
+            }
+            finish(&mut run, TaskOutcome::Exited(0));
+            run
+        };
+        for ends in [[true, false], [false, true]] {
+            let run = run(ends);
+            assert!(run.is_incomplete());
+            assert_eq!(
+                rows(&run)[..2],
+                [
+                    "no result Test app: 3 passed · 1 without a result · 2.5 s",
+                    "no result app: 3 passed · 4 announced, 3 finished"
+                ]
+            );
+        }
+        let mut run = run([true, true]);
+        assert!(!run.is_incomplete());
+
+        // A test that writes such a line itself does not hide the end.
+        event(&mut run, suite("app"));
+        event(&mut run, TestEvent::Planned(1));
+        event(&mut run, TestEvent::Planned(7));
+        event(&mut run, finished("e", TestOutcome::Passed));
+        event(&mut run, TestEvent::Summary(all(1), None));
+        assert!(!run.is_incomplete());
+        assert_eq!(rows(&run)[0], "passed Test app: 5 passed · 2.5 s");
+    }
+
+    #[test]
     fn unrecognized_and_incomplete_output_is_reported_as_such() {
         let mut run = run();
         event(&mut run, suite("custom harness"));
@@ -1901,7 +1994,7 @@ mod tests {
         let stopped = rows(&run);
         assert_eq!(
             stopped[0],
-            "no result Test app: stopped · 2 passed · 1 without a result · 2.5 s"
+            "no result Test app: stopped · 2 passed · 2 without a result · 2.5 s"
         );
         assert_eq!(stopped[5], "  no result y: ");
         assert_eq!(run.shown(), None, "no test failed");

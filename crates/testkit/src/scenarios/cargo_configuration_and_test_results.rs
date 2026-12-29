@@ -369,7 +369,7 @@ pub fn configure_cargo_and_inspect_tests(ui: &mut Ui<'_>) -> Outcome {
     expect_label(
         ui,
         TEST_RUN,
-        "Test slow: stopped \u{b7} 1 passed [no result]",
+        "Test slow: stopped \u{b7} 1 passed \u{b7} 1 without a result [no result]",
     )?;
     test_item(
         ui,

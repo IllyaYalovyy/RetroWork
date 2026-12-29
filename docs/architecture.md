@@ -2632,7 +2632,10 @@ seconds later if the task has not finished, also when the leader has already
 exited and only descendants remain; a dropped handle of an unfinished task
 kills the group at once. If the leader exits while a descendant keeps the
 pipes open, the descendant is killed two seconds after the exit, so a task
-always ends with exactly one `Finished` event. The leader is reaped only
+always ends with exactly one `Finished` event. Only the time in which the
+runner waits for output counts: when the UI or the connection to another
+computer is held up for longer, all that the tool wrote before its exit still
+arrives. The leader is reaped only
 after its group has been killed, so the group id cannot be reused by an
 unrelated process while signals may still be sent. If starting fails part
 way, for example when a thread cannot be created, the group is killed and

@@ -2481,7 +2481,7 @@ fn stopping_a_test_run_keeps_finished_results_and_says_what_is_missing() {
     assert_eq!(
         results(&platform),
         [
-            "Test test waits: stopped \u{b7} 1 passed [no result]",
+            "Test test waits: stopped \u{b7} 1 passed \u{b7} 1 without a result [no result]",
             "waits: slow \u{b7} tests/waits.rs \u{b7} 1 passed \u{b7} 2 announced, 1 finished [no result]",
             "finishes_quickly [passed]",
         ]

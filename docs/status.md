@@ -1275,7 +1275,9 @@ brings the default back.
   message, and the first of them is selected when the run ends. The text
   beside the list is what the selected test printed, with links to the places
   that it names, or everything that the tools printed. Output and tests are
-  bounded (the last 1,000 lines per test, 20,000 tests).
+  bounded (the last 1,000 lines per test, 20,000 tests). A run whose harness
+  did not get to its end has no result and is `incomplete` in the status bar,
+  also when the tool reports success because a test ended the program with one.
 - **Opening a test.** Enter and a double click open the place in the project
   where a test panicked. For any other test the Rust module follows the
   modules in its name from the main file of the suite's target to the

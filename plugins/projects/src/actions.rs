@@ -1277,11 +1277,11 @@ impl ProjectWorkspace {
                 run.set_error(reason.clone());
             }
             run.finish(outcome.clone(), duration);
-            incomplete_test = outcome.succeeded() && run.missing_source_result();
+            incomplete_test = outcome.succeeded() && run.is_incomplete();
         }
         if incomplete_test {
             session.output.push(TextLine::new(
-                "Cargo exited successfully without reporting a result for the selected test.",
+                "The tool reports success, but not every test that was to run has a result.",
                 Tone::Warning,
             ));
         }
