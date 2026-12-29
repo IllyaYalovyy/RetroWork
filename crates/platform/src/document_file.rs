@@ -386,16 +386,20 @@ pub struct Properties {
 /// Writes attributes one after the other, as JSON takes no names that are bytes.
 mod pairs {
     use serde::{Deserialize, Deserializer, Serializer};
+    use serde_bytes::{ByteBuf, Bytes};
 
     use super::Attributes;
 
     pub fn serialize<S: Serializer>(attributes: &Attributes, to: S) -> Result<S::Ok, S::Error> {
-        to.collect_seq(attributes)
+        to.collect_seq(
+            (attributes.iter()).map(|(name, value)| (Bytes::new(name), Bytes::new(value))),
+        )
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<Attributes, D::Error> {
-        let pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::deserialize(from)?;
-        Ok(pairs.into_iter().collect())
+        let pairs: Vec<(ByteBuf, ByteBuf)> = Vec::deserialize(from)?;
+        let bytes = |(name, value): (ByteBuf, ByteBuf)| (name.into_vec(), value.into_vec());
+        Ok(pairs.into_iter().map(bytes).collect())
     }
 }
 

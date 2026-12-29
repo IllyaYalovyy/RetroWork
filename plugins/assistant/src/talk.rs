@@ -59,7 +59,11 @@ pub(crate) enum Said {
     /// What the model does.
     Heard(Heard),
     /// The model uses a tool on the files of the project, and waits for what that says.
-    Uses { tool: String, arguments: Value },
+    Uses {
+        tool: String,
+        #[serde(with = "retrowork_host::json")]
+        arguments: Value,
+    },
 }
 
 impl Work for AskModel {

@@ -23,6 +23,7 @@ pub(crate) struct Model {
     pub(super) project: Project,
     pub(super) paths: ProjectPaths,
     /// What the provider learned about the tools.
+    #[serde(with = "retrowork_host::json")]
     pub(super) facts: Value,
 }
 
@@ -52,6 +53,7 @@ pub(crate) struct ReadProject {
     /// The project as it was read before.
     pub(crate) project: Arc<Project>,
     /// What was known about its tools.
+    #[serde(with = "retrowork_host::json")]
     pub(crate) facts: Value,
     /// Whether to ask the build tool, or only to look at the folders.
     pub(crate) discovers: bool,
@@ -67,6 +69,7 @@ pub(crate) struct ProjectRead {
     /// `None` if the build tool was not asked.
     pub(crate) model: Result<Option<Model>, String>,
     /// What is known about the tools, if only that could be read.
+    #[serde(with = "retrowork_host::json")]
     pub(crate) facts: Option<Value>,
     pub(crate) tree: Tree,
 }

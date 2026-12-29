@@ -38,7 +38,7 @@ pub struct RunAdapter(pub ProcessSpec);
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Order {
     /// A request of the protocol.
-    Ask(Box<requests::Request>),
+    Ask(#[serde(with = "retrowork_host::json")] Box<requests::Request>),
     /// The end, at once.
     Kill,
 }
@@ -56,7 +56,7 @@ pub enum Said {
     },
     /// A message of the protocol. The frames of a stack name their source only if it is a
     /// file there.
-    Message(Box<Sendable>),
+    Message(#[serde(with = "retrowork_host::json")] Box<Sendable>),
 }
 
 impl Work for RunAdapter {

@@ -100,6 +100,7 @@ pub(crate) struct NewProject {
     pub(crate) project: Project,
     pub(crate) paths: ProjectPaths,
     /// What the provider learned about the tools.
+    #[serde(with = "retrowork_host::json")]
     pub(crate) facts: Value,
     /// The text of its configuration, if there is one.
     pub(crate) configuration: Option<String>,

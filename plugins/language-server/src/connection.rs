@@ -56,7 +56,7 @@ pub(crate) const STOP_GRACE: Duration = Duration::from_secs(2);
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) enum Outgoing {
     Batch(Vec<Outgoing>),
-    Message(Message),
+    Message(#[serde(with = "retrowork_host::json")] Message),
     Open {
         uri: Uri,
         language: String,
@@ -153,11 +153,11 @@ impl Outgoing {
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) enum Event {
     /// The server answered a request.
-    Response(Response),
+    Response(#[serde(with = "retrowork_host::json")] Response),
     /// The server asked to show a warning or an error to the user.
     Message { error: bool, text: String },
     /// The server published the diagnostics of a document.
-    Diagnostics(PublishDiagnosticsParams),
+    Diagnostics(#[serde(with = "retrowork_host::json")] PublishDiagnosticsParams),
     /// A work-done progress update from the server.
     Progress(ProgressParams),
     /// Rust analysis health and background work state.
@@ -213,6 +213,7 @@ pub(crate) enum Refused {
 pub(crate) struct RunServer {
     spec: ProcessSpec,
     /// The first message, which gets the id of the process that runs the server.
+    #[serde(with = "retrowork_host::json")]
     initialize: lsp_server::Request,
 }
 
@@ -669,6 +670,10 @@ fn describe_outcome(outcome: &TaskOutcome) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use retrowork_host::{Route, work::Works};
+
     use super::*;
 
     #[test]
@@ -769,16 +774,59 @@ mod tests {
         assert!(read_message(&mut input).unwrap().is_none());
     }
 
+    /// A reply whose result has `depth` lists in each other.
+    fn nested_frame(depth: usize, id: i32) -> Vec<u8> {
+        let text = serde_json::json!(r#"\"["#.repeat(256));
+        frame(&format!(
+            r#"{{"jsonrpc":"2.0","result":{}{text}{},"id":{id}}}"#,
+            "[".repeat(depth),
+            "]".repeat(depth),
+        ))
+    }
+
+    #[test]
+    fn the_deepest_reply_reaches_the_window_and_a_deeper_one_fails_alone() {
+        let folder = tempfile::tempdir().unwrap();
+        let replies = folder.path().join("replies");
+        let mut bytes = nested_frame(MAX_LSP_JSON_DEPTH - 1, 0);
+        bytes.extend(nested_frame(MAX_LSP_JSON_DEPTH, 1));
+        bytes.extend(frame(r#"{"jsonrpc":"2.0","id":2,"result":"ok"}"#));
+        std::fs::write(&replies, bytes).unwrap();
+
+        let mut works = Works::default();
+        works.add::<RunServer>();
+        let place = Place::this_computer(works);
+        let helper = retrowork_host::Connection::loopback(place.clone(), Duration::ZERO);
+        for route in [Route::Here(place), Route::Helper(helper.unwrap())] {
+            // It says all replies at once and ends.
+            let server = RunServer {
+                spec: ProcessSpec::new("cat", folder.path()).args([replies.to_str().unwrap()]),
+                initialize: lsp_server::Request::new(0.into(), "initialize".into(), ()),
+            };
+            let (tell, told) = unbounded();
+            let sink = move |news| tell.send(news).is_ok();
+            let _running = route.start(server, Arc::new(sink)).unwrap();
+            let mut answered = Vec::new();
+            loop {
+                match told.recv_timeout(Duration::from_secs(20)).unwrap() {
+                    Told::Event(Event::Response(reply)) => {
+                        answered.push((reply.id, reply.response_result.is_ok()));
+                    }
+                    Told::Event(_) => {}
+                    Told::Ended(Ended::Exited { reason, .. }) => {
+                        assert_eq!(reason, "exited with status 0");
+                        break;
+                    }
+                    Told::Ended(ended) => panic!("{ended:?}"),
+                }
+            }
+            let expected = [(0.into(), true), (1.into(), false), (2.into(), true)];
+            assert_eq!(answered, expected);
+        }
+    }
+
     #[test]
     fn an_overdeep_reply_fails_its_request_without_losing_the_next_frame() {
-        let nested_frame = |depth: usize, id| {
-            let text = serde_json::json!(r#"\"["#.repeat(256));
-            frame(&format!(
-                r#"{{"jsonrpc":"2.0","result":{}{text}{},"id":{id}}}"#,
-                "[".repeat(depth),
-                "]".repeat(depth),
-            ))
-        };
         let mut bytes = nested_frame(MAX_LSP_JSON_DEPTH - 1, 0);
         bytes.extend(nested_frame(MAX_LSP_JSON_DEPTH, 1));
         bytes.extend(frame(r#"{"jsonrpc":"2.0","id":2,"result":"ok"}"#));

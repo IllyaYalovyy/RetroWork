@@ -78,6 +78,7 @@ pub struct ShellPlace {
     /// The folder. Without one it is the home folder of the user.
     pub folder: Option<RawPath>,
     /// The project, and what is known about its tools.
+    #[serde(with = "retrowork_host::json")]
     project: Option<(Arc<Project>, serde_json::Value)>,
 }
 

@@ -109,6 +109,7 @@ pub(crate) struct UseTool {
     /// The name of the tool.
     pub(crate) name: String,
     /// What the model tells it.
+    #[serde(with = "retrowork_host::json")]
     pub(crate) arguments: Value,
 }
 

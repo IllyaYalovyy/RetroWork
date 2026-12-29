@@ -19,7 +19,7 @@ use serde::{
 /// The path of something that was found on a disk, where names need not be text.
 ///
 /// A `PathBuf` can only be a part of a message when it is UTF-8. This path always can:
-/// it travels as text if it is UTF-8, and otherwise as its bytes.
+/// it travels as its bytes. In JSON it is text if it is UTF-8.
 #[derive(Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RawPath(PathBuf);
 
@@ -82,8 +82,8 @@ impl Serialize for RawPath {
 /// Writes a path as a [`RawPath`] is written.
 pub fn serialize<S: Serializer>(path: &Path, to: S) -> Result<S::Ok, S::Error> {
     match path.to_str() {
-        Some(text) => to.serialize_str(text),
-        None => to.serialize_bytes(path.as_os_str().as_encoded_bytes()),
+        Some(text) if to.is_human_readable() => to.serialize_str(text),
+        _ => to.serialize_bytes(path.as_os_str().as_encoded_bytes()),
     }
 }
 
@@ -112,6 +112,10 @@ impl<'de> Deserialize<'de> for RawPath {
             }
         }
 
-        from.deserialize_any(Read)
+        if from.is_human_readable() {
+            from.deserialize_any(Read)
+        } else {
+            from.deserialize_bytes(Read)
+        }
     }
 }

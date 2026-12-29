@@ -190,6 +190,7 @@ pub struct Invoke {
     /// The command.
     pub command: CommandId,
     /// What the command works on.
+    #[serde(with = "retrowork_host::json")]
     pub context: Value,
 }
 

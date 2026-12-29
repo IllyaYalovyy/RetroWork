@@ -36,6 +36,7 @@ pub struct FindCoveringTests {
     /// The build configuration.
     pub build: Option<BuildConfiguration>,
     /// What the provider knows about the tools.
+    #[serde(with = "retrowork_host::json")]
     pub facts: serde_json::Value,
     /// What the provider planned to run the tests with coverage, with the
     /// environment of the build configuration.

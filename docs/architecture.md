@@ -102,7 +102,7 @@ the window only sees messages.
 - A **`Route`** leads to a place: directly to one in this program, or through a
   `Connection` to a helper program, which runs the same works. A connection is any
   pair of byte streams. Each work has a stream of its own on it (yamux), so a slow
-  one holds up no other, and its messages are MessagePack.
+  one holds up no other, and its messages are CBOR.
 - A **`Host`** is what modules get in the window: `ServiceAccess::host` for the
   project and `ServiceAccess::own_host` for the files of the user, such as the
   settings. `Host::ask` and `Host::start` return at once and call back on the

@@ -1763,16 +1763,15 @@ only a macro declares are not listed.
 
 ## Deeply nested document symbols
 
-Hierarchical symbol replies can exceed the default serde_json recursion limit.
-The LSP transport retains its
-256-container limit for recursive JSON decoding. For deeper document-symbol
-replies, serde_json borrows the raw result and validates its syntax. The
-transport walks array boundaries once, and serde_json decodes shallow symbol
-records with parent indices. The framed byte limit bounds the work and the
-number of owned records. The shared symbol decoder uses those indices to
-supply depths for Outline and navigation. An overdeep reply outside that symbol
-format fails its own request and leaves the connection open. This uses the
-existing serde_json dependency and requires no extra decoder library.
+Hierarchical symbol replies can exceed the default serde_json recursion limit. The LSP
+transport retains its 256-container limit for recursive JSON decoding, and what it
+accepts reaches the window without another limit. For deeper document-symbol replies,
+serde_json borrows the raw result and validates its syntax. The transport walks array
+boundaries once, and serde_json decodes shallow symbol records with parent indices. The
+framed byte limit bounds the work and the number of owned records. The shared symbol
+decoder uses those indices to supply depths for Outline and navigation. An overdeep
+reply outside that symbol format fails its own request and leaves the connection open.
+This uses the existing serde_json dependency and requires no extra decoder library.
 
 ## Macro expansion
 
@@ -2196,11 +2195,18 @@ for relative paths, which Git writes only on request. In the container, the work
 the user's computer seem to be gone, so Git is told not to clean up after them.
 
 **Libraries.** `yamux` carries many streams over one connection, each with its own
-limit on what is under way, and needs no runtime. `rmp-serde` writes the messages: it
-keeps the names of fields, as JSON does, and stores bytes as bytes. `postcard` and
-`bincode` cannot read values whose form is only known in the message, such as JSON
-values and options with defaults. `remoc`, `tarpc` and `irpc` bring calls and streams
-of their own, but need Tokio, which nothing else in the application uses.
+limit on what is under way, and needs no runtime. `cbor4ii` writes the messages: it keeps
+the names of fields, as JSON does, and reads what a type asks for. `rmp-serde` looks at
+each value to find out what it is, with a copy of that code for each type that is read.
+With `cbor4ii`, and without a copy of the code around it for each work, the compiler
+generates 31 % less for `retrowork-projects` (3.75 instead of 5.45 million lines of LLVM
+IR), and lists of 80,000 paths are written and read at least as fast. `cbor4ii` writes
+the `null` of a JSON value as an empty list, so JSON values travel as text, and bytes have
+to be marked with `serde_bytes`. `ciborium` keeps `null`, but takes twice as long to read.
+`minicbor-serde` has the same trouble with `null`, and a license that `scripts/about.toml`
+does not accept. `postcard` and `bincode` cannot read values whose form is only known in
+the message, such as types that leave out fields. `remoc`, `tarpc` and `irpc` bring calls
+and streams of their own, but need Tokio, which nothing else in the application uses.
 `async-channel`, `async-executor`, `async-io` and `futures-lite` serve the connection;
 GPUI brings them along. `proptest` compares the two file systems with random
 sequences of operations in the tests. `sha2` names a helper after its content, so that a

@@ -10,6 +10,7 @@ pub mod codes;
 mod connection;
 pub mod errands;
 pub mod files;
+pub mod json;
 pub mod line;
 #[cfg(feature = "test-support")]
 mod loopback;

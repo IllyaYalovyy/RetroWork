@@ -17,12 +17,13 @@ use std::{
     thread,
 };
 
-use crossbeam_channel::{Receiver, TrySendError, bounded};
+use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
     lock,
     place::Place,
+    running::RunningWork,
     wire::{self, Arrived, Kind},
 };
 
@@ -33,7 +34,8 @@ pub(crate) const MAX_WAITING_REQUESTS: usize = 4096;
 /// Data that can travel between a window and the place of its files.
 ///
 /// It must not have an option directly inside another one, because `Some(None)`
-/// arrives as `None`.
+/// arrives as `None`. JSON values in it need [`json`](crate::json), and bytes should
+/// say `#[serde(with = "serde_bytes")]`, or they travel as a list of numbers.
 pub trait Message: Serialize + DeserializeOwned + Send + 'static {}
 
 impl<T: Serialize + DeserializeOwned + Send + 'static> Message for T {}
@@ -359,16 +361,18 @@ pub(crate) fn start<W: Work>(
         W::NAME
     );
     let events = Arc::clone(&sink);
-    begin(
+    let requests = begin::<W>(
         place,
-        || travel(work),
-        travel,
-        move |event| Ok(events(Told::Event(travel(event)?))),
-        move |answer: Result<W::Answer, Lost>| {
+        Box::new(|| travel(work)),
+        Box::new(move |event| Ok(events(Told::Event(travel(event)?)))),
+        Box::new(move |answer| {
             let answer = answer.and_then(travel);
             sink(Told::Ended(answer.unwrap_or_else(W::lost)));
-        },
-    )
+        }),
+    )?;
+    let over = requests.over.clone();
+    let send = move |request| requests.send(travel(request));
+    Ok(Handle::new(send, over))
 }
 
 /// Starts a work for a window at the other end of a connection.
@@ -378,15 +382,14 @@ fn start_encoded<W: Work>(
     messages: async_channel::Sender<Vec<u8>>,
 ) -> Result<Handle<Arrived>, Lost> {
     let events = messages.clone();
-    begin(
+    let requests = begin::<W>(
         place,
-        move || work.decode::<W>(),
-        |request: Arrived| request.decode(),
-        move |event| {
+        Box::new(move || work.decode()),
+        Box::new(move |event| {
             let event = wire::encode(Kind::Event, &event)?;
             Ok(events.send_blocking(event).is_ok())
-        },
-        move |answer| {
+        }),
+        Box::new(move |answer| {
             let end = answer
                 .and_then(|answer| wire::encode(Kind::Answer, &answer))
                 .or_else(|lost| wire::encode(Kind::Lost, &lost));
@@ -394,64 +397,93 @@ fn start_encoded<W: Work>(
                 // Nobody waits for it any more when this fails.
                 let _ = messages.send_blocking(end);
             }
-        },
-    )
+        }),
+    )?;
+    let over = requests.over.clone();
+    let send = move |request: Arrived| requests.send(request.decode());
+    Ok(Handle::new(send, over))
 }
 
-/// Starts a work on a thread of its own. The closures say how the work and its
-/// requests arrive, and how its events and its answer leave.
-fn begin<W: Work, R: 'static>(
-    place: &Place,
-    work: impl FnOnce() -> Result<W, Lost> + Send + 'static,
-    arrive: impl Fn(R) -> Result<W::Request, Lost> + Send + Sync + 'static,
-    tell: impl Fn(W::Event) -> Result<bool, Lost> + Send + Sync + 'static,
-    end: impl FnOnce(Result<W::Answer, Lost>) + Send + 'static,
-) -> Result<Handle<R>, Lost> {
-    let (sender, requests) = bounded(MAX_WAITING_REQUESTS);
-    let sender = Arc::new(Mutex::new(Some(sender)));
-    // Without a sender the work gets no more requests, which wakes it.
-    let over = Cancellation::waking({
-        let sender = Arc::clone(&sender);
-        move || drop(lock(&sender).take())
-    });
-    let handle = {
-        let over = over.clone();
-        let failing = over.clone();
-        let send = move |request| {
-            let Some(sender) = lock(&sender).clone() else {
-                return false;
-            };
-            let lost = match arrive(request).map(|request| sender.try_send(request)) {
-                Ok(Ok(())) => return true,
-                Ok(Err(TrySendError::Disconnected(_))) => return false,
-                Ok(Err(TrySendError::Full(_))) => Lost::Crashed("a work hangs".into()),
-                Err(lost) => lost,
-            };
-            failing.fail(lost);
-            false
+/// Hands requests to a work.
+struct Requests<R> {
+    /// `None` when the work is over.
+    sender: Arc<Mutex<Option<Sender<R>>>>,
+    over: Cancellation,
+}
+
+impl<R: Send + 'static> Requests<R> {
+    fn new() -> (Self, Receiver<R>) {
+        let (sender, requests) = bounded(MAX_WAITING_REQUESTS);
+        let sender = Arc::new(Mutex::new(Some(sender)));
+        // Without a sender the work gets no more requests, which wakes it.
+        let over = Cancellation::waking({
+            let sender = Arc::clone(&sender);
+            move || drop(lock(&sender).take())
+        });
+        (Self { sender, over }, requests)
+    }
+
+    /// Returns false when the work has ended, hangs, or cannot get the request.
+    fn send(&self, request: Result<R, Lost>) -> bool {
+        let Some(sender) = lock(&self.sender).clone() else {
+            return false;
         };
-        Handle::new(send, over)
-    };
-    let place = place.clone();
+        let lost = match request.map(|request| sender.try_send(request)) {
+            Ok(Ok(())) => return true,
+            Ok(Err(TrySendError::Disconnected(_))) => return false,
+            Ok(Err(TrySendError::Full(_))) => Lost::Crashed("a work hangs".into()),
+            Err(lost) => lost,
+        };
+        self.over.fail(lost);
+        false
+    }
+}
+
+/// Brings an event of a work to the window. Fails when the event cannot travel.
+type Tell<E> = Box<dyn Fn(E) -> Result<bool, Lost> + Send + Sync>;
+
+/// Starts a work on a thread of its own. The closures say how the work arrives, and
+/// how its events and its answer leave. They are boxed because this function would
+/// otherwise be compiled twice for each work.
+fn begin<W: Work>(
+    place: &Place,
+    work: Box<dyn FnOnce() -> Result<W, Lost> + Send>,
+    tell: Tell<W::Event>,
+    end: Box<dyn FnOnce(Result<W::Answer, Lost>) + Send>,
+) -> Result<Requests<W::Request>, Lost> {
+    let (sender, requests) = Requests::new();
+    let over = sender.over.clone();
     let running = place.note_running(over.clone());
+    let place = place.clone();
+    let run = move || end(work().and_then(|work| run(work, &place, requests, over, tell)));
+    spawn(W::NAME, running, Box::new(run))?;
+    Ok(sender)
+}
+
+/// Does something for a work on a thread of its own. The work counts as running until
+/// that ends.
+pub(crate) fn spawn(
+    name: &str,
+    running: RunningWork,
+    run: Box<dyn FnOnce() + Send>,
+) -> Result<(), Lost> {
     thread::Builder::new()
-        .name(W::NAME.into())
+        .name(name.into())
         .spawn(move || {
             let _running = running;
-            end(work().and_then(|work| run(work, &place, requests, over, tell)));
+            run();
         })
-        .map_err(|error| Lost::NotStarted(error.to_string()))?;
-    Ok(handle)
+        .map(drop)
+        .map_err(|error| Lost::NotStarted(error.to_string()))
 }
 
-/// Runs a work on this thread. `tell` brings an event to the window, and fails when
-/// the event cannot travel.
+/// Runs a work on this thread.
 fn run<W: Work>(
     work: W,
     place: &Place,
     requests: Receiver<W::Request>,
     over: Cancellation,
-    tell: impl Fn(W::Event) -> Result<bool, Lost> + Send + Sync + 'static,
+    tell: Tell<W::Event>,
 ) -> Result<W::Answer, Lost> {
     let teller = {
         let over = over.clone();
@@ -481,9 +513,12 @@ fn run<W: Work>(
     if let Some(lost) = lock(&link.over.0.failure).take() {
         return Err(lost);
     }
-    answer.map_err(|panic| {
-        let reason = (panic.downcast_ref::<String>().cloned())
-            .or_else(|| panic.downcast_ref::<&str>().map(|text| (*text).to_owned()));
-        Lost::Crashed(reason.unwrap_or_else(|| "an unknown error".to_owned()))
-    })
+    answer.map_err(crashed)
+}
+
+/// Says why a work broke off.
+fn crashed(panic: Box<dyn Any + Send>) -> Lost {
+    let reason = (panic.downcast_ref::<String>().cloned())
+        .or_else(|| panic.downcast_ref::<&str>().map(|text| (*text).to_owned()));
+    Lost::Crashed(reason.unwrap_or_else(|| "an unknown error".to_owned()))
 }

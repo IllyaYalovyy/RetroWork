@@ -33,6 +33,7 @@ const NO_TOOL: &str = "The project has no build tool";
 pub(crate) struct TestSetup {
     pub(crate) project: Arc<Project>,
     build: Option<BuildConfiguration>,
+    #[serde(with = "retrowork_host::json")]
     facts: Value,
 }
 

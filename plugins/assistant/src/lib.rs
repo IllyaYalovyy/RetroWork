@@ -121,6 +121,7 @@ pub struct Topic {
     /// What the model is to do.
     pub instructions: String,
     /// The JSON schema of the answer.
+    #[serde(with = "retrowork_host::json")]
     pub schema: Value,
     /// The folder of a project whose files the model may read, except hidden ones that the
     /// user did not open to it. Without one it sees nothing but the question.
@@ -131,6 +132,7 @@ pub struct Topic {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Answer {
     /// The answer in the form of the topic's schema.
+    #[serde(with = "retrowork_host::json")]
     pub value: Value,
     /// Its price in US dollars at the public rates, if the model tells it. With
     /// a subscription nothing is charged.

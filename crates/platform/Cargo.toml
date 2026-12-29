@@ -36,6 +36,7 @@ ropey = { workspace = true }
 rustix = { workspace = true }
 semver = { workspace = true }
 serde = { workspace = true }
+serde_bytes = { workspace = true }
 serde_json = { workspace = true }
 # Shell quoting of displayed command lines.
 shlex = { workspace = true }

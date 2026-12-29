@@ -26,8 +26,8 @@ use crate::{
     lock,
     place::Place,
     running::Running,
-    wire::{self, Kind},
-    work::{Cancellation, Handle, Lost, MAX_WAITING_REQUESTS, Sink, Told, Work},
+    wire::{self, Arrived, Kind},
+    work::{Cancellation, Handle, Lost, MAX_WAITING_REQUESTS, Sink, Told, Work, spawn},
 };
 
 /// Works that can run at the same time.
@@ -35,6 +35,10 @@ const MAX_STREAMS: usize = 4096;
 
 /// How long to wait for the reason after a stream has ended without an answer.
 const REASON_LIMIT: Duration = Duration::from_secs(1);
+
+/// Makes the message of a request. That can take long, so the window leaves it to the
+/// thread of the work.
+type Request = Box<dyn FnOnce() -> Result<Vec<u8>, Lost> + Send>;
 
 /// A helper program at the other end of a connection. The connection ends with
 /// its last clone and its last work.
@@ -88,7 +92,7 @@ impl Connection {
     ///
     /// Fails only when this program can start no more threads.
     pub fn start<W: Work>(&self, work: W, sink: Sink<W>) -> Result<Handle<W::Request>, Lost> {
-        let (sender, requests) = async_channel::bounded(MAX_WAITING_REQUESTS);
+        let (sender, requests) = async_channel::bounded::<Request>(MAX_WAITING_REQUESTS);
         let over = Cancellation::waking({
             let sender = sender.clone();
             move || {
@@ -96,19 +100,29 @@ impl Connection {
             }
         });
         let handle = Handle::new(
-            move |request| sender.try_send(request).is_ok(),
+            move |request| {
+                let encode = move || wire::encode(Kind::Asked, &request);
+                sender.try_send(Box::new(encode)).is_ok()
+            },
             over.clone(),
         );
         let connection = self.clone();
         let running = self.running.note(over.clone());
-        thread::Builder::new()
-            .name(W::NAME.into())
-            .spawn(move || {
-                let _running = running;
-                let answer = block_on(connection.follow(&work, requests, &over, &sink));
-                sink(Told::Ended(answer.unwrap_or_else(W::lost)));
-            })
-            .map_err(|error| Lost::NotStarted(error.to_string()))?;
+        let follow = move || {
+            let hear = |event: Arrived| {
+                let event = event.decode()?;
+                // Taken as well when nobody listens, as the work waits otherwise.
+                if !over.is_cancelled() || W::unheard(Told::Event(&event)).is_some() {
+                    sink(Told::Event(event));
+                }
+                Ok(())
+            };
+            let answer = wire::encode(Kind::Asked, &work)
+                .and_then(|work| block_on(connection.follow(W::NAME, &work, requests, &hear)))
+                .and_then(|answer| answer.decode());
+            sink(Told::Ended(answer.unwrap_or_else(W::lost)));
+        };
+        spawn(W::NAME, running, Box::new(follow))?;
         Ok(handle)
     }
 
@@ -125,16 +139,16 @@ impl Connection {
     }
 
     /// Starts a work at the helper, and carries requests to it and events from it
-    /// until it answers. The sink may hold up this future, but no other.
-    async fn follow<W: Work>(
+    /// until it answers. `hear` may hold up this future, but no other.
+    async fn follow(
         &self,
-        work: &W,
-        requests: async_channel::Receiver<W::Request>,
-        over: &Cancellation,
-        sink: &Sink<W>,
-    ) -> Result<W::Answer, Lost> {
-        let mut start = wire::encode(Kind::Asked, &W::NAME)?;
-        start.extend(wire::encode(Kind::Asked, work)?);
+        name: &str,
+        work: &[u8],
+        requests: async_channel::Receiver<Request>,
+        hear: &dyn Fn(Arrived) -> Result<(), Lost>,
+    ) -> Result<Arrived, Lost> {
+        let mut start = wire::encode(Kind::Asked, &name)?;
+        start.extend(work);
         let (input, mut output) = split(self.open().await?);
         let send = async {
             let mut message = start;
@@ -142,7 +156,7 @@ impl Connection {
             while wire::write(&mut output, &message).await.is_ok()
                 && let Ok(request) = requests.recv().await
             {
-                message = wire::encode(Kind::Asked, &request)?;
+                message = request()?;
             }
             // Ends the work at the helper, which answers after that.
             let _ = output.close().await;
@@ -152,14 +166,8 @@ impl Connection {
             let mut input = BufReader::new(input);
             while let Ok(Some(message)) = wire::read(&mut input).await {
                 match message.kind {
-                    Kind::Event => {
-                        let event = message.decode()?;
-                        // Taken as well when nobody listens, as the work waits otherwise.
-                        if !over.is_cancelled() || W::unheard(Told::Event(&event)).is_some() {
-                            sink(Told::Event(event));
-                        }
-                    }
-                    Kind::Answer => return message.decode(),
+                    Kind::Event => hear(message)?,
+                    Kind::Answer => return Ok(message),
                     Kind::Lost | Kind::Asked => return Err(message.decode()?),
                 }
             }

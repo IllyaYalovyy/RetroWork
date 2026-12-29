@@ -3,12 +3,12 @@
 //! Both are always the same version of RetroWork, so nothing here has to be
 //! understood by an older or a newer one.
 
-use std::io;
+use std::{convert::Infallible, io};
 
+use cbor4ii::{core::enc, serde::Serializer};
 use futures_lite::{
     AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, future::yield_now,
 };
-use rmp_serde::config::BytesMode;
 use serde::{Serialize, de::DeserializeOwned};
 
 use crate::work::Lost;
@@ -44,16 +44,28 @@ impl Arrived {
     }
 }
 
-/// Makes a message: its length, its kind, and the value as MessagePack. The value
-/// has the names of its fields, as some types leave out fields or can only be read
-/// by looking at the names.
+/// A message that is being written. The buffer of the library asks for memory in a way
+/// that makes long lists slower.
+struct Message(Vec<u8>);
+
+impl enc::Write for Message {
+    type Error = Infallible;
+
+    fn push(&mut self, bytes: &[u8]) -> Result<(), Infallible> {
+        self.0.extend_from_slice(bytes);
+        Ok(())
+    }
+}
+
+/// Makes a message: its length, its kind, and the value as CBOR. The value has the
+/// names of its fields, as some types leave out fields or can only be read by looking
+/// at the names.
 pub(crate) fn encode<T: Serialize>(kind: Kind, value: &T) -> Result<Vec<u8>, Lost> {
     let mut message = vec![0; LENGTH_BYTES];
     message.push(kind as u8);
-    let mut serializer = rmp_serde::Serializer::new(&mut message)
-        .with_struct_map()
-        .with_bytes(BytesMode::ForceIterables);
+    let mut serializer = Serializer::new(Message(message));
     (value.serialize(&mut serializer)).map_err(|error| Lost::Unreadable(error.to_string()))?;
+    let Message(mut message) = serializer.into_inner();
     let length = u32::try_from(message.len() - LENGTH_BYTES)
         .ok()
         .filter(|length| *length <= MAX_MESSAGE_BYTES)
@@ -63,7 +75,7 @@ pub(crate) fn encode<T: Serialize>(kind: Kind, value: &T) -> Result<Vec<u8>, Los
 }
 
 fn decode<T: DeserializeOwned>(value: &[u8]) -> Result<T, Lost> {
-    rmp_serde::from_slice(value).map_err(|error| Lost::Unreadable(error.to_string()))
+    cbor4ii::serde::from_slice(value).map_err(|error| Lost::Unreadable(error.to_string()))
 }
 
 /// Gives the value that arrives when this one is sent.
@@ -121,12 +133,16 @@ mod tests {
         io::Cursor,
     };
     use serde::Deserialize;
+    use serde_json::json;
 
     use super::*;
 
     #[derive(Debug, PartialEq, Serialize, Deserialize)]
     struct Sent {
+        #[serde(with = "serde_bytes")]
         bytes: Vec<u8>,
+        #[serde(with = "crate::json")]
+        json: serde_json::Value,
         #[serde(skip_serializing_if = "Option::is_none", default)]
         missing: Option<String>,
         text: String,
@@ -136,6 +152,7 @@ mod tests {
     fn messages_arrive_as_they_were_sent_and_bytes_take_a_byte_each() {
         let sent = |text: &str| Sent {
             bytes: vec![255; 10_000],
+            json: json!({"none": null, "list": [null, -1, 0.5, [], {}]}),
             missing: None,
             text: text.to_owned(),
         };

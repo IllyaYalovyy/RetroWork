@@ -45,6 +45,7 @@ pub struct BuildConfiguration {
     pub environment: BTreeMap<String, String>,
     /// Provider-owned settings by key, such as Cargo's `profile`, as the
     /// shared file holds them.
+    #[serde(with = "retrowork_host::json")]
     pub settings: Map<String, Value>,
 }
 
