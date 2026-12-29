@@ -93,10 +93,11 @@ Each percentage is the sum of covered lines divided by the sum of measured
 lines in that scope. A scope at exactly 90% meets its floor. The gate tests
 both independent failures and the exact boundary with controlled inputs.
 
-Cargo-llvm-cov runs the twenty packages' unit and integration tests once. The
-Cargo tests run real `cargo` on fixture copies with coverage instrumentation
-disabled for fixture builds. The workbench, demo and test kit are outside both
-line-coverage scopes and have separate UI and control checks.
+Cargo-llvm-cov runs the twenty packages' unit and integration tests once. When a
+test kills a program that is just writing its counts, these are left out, which can
+only lower the percentages. The Cargo tests run real `cargo` on fixture copies with
+coverage instrumentation disabled for fixture builds. The workbench, demo and test kit
+are outside both line-coverage scopes and have separate UI and control checks.
 
 `target/coverage/summary.txt` records both percentages, line counts, package
 lists and the per-file report. `target/coverage/lcov.info` records individual

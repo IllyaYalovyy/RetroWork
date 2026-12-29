@@ -35,11 +35,13 @@ packages=()
 for name in "${covered[@]}"; do
     packages+=(-p "$name")
 done
-readonly excluded='plugins/language-server/fake-server/'
+# A test can kill a program that is just writing its profile. What is left out for that
+# reason can only make the coverage lower.
+readonly options=(--locked "${packages[@]}" --failure-mode all
+    --ignore-filename-regex 'plugins/language-server/fake-server/')
 
 mkdir -p target/coverage
-cargo llvm-cov --locked "${packages[@]}" --ignore-filename-regex "$excluded" \
-    --lcov --output-path target/coverage/lcov.info
+cargo llvm-cov "${options[@]}" --lcov --output-path target/coverage/lcov.info
 
 (
     status=0
@@ -87,6 +89,6 @@ cargo llvm-cov --locked "${packages[@]}" --ignore-filename-regex "$excluded" \
         }
     ' target/coverage/lcov.info || status=$?
     printf '\n'
-    cargo llvm-cov report --locked "${packages[@]}" --ignore-filename-regex "$excluded"
+    cargo llvm-cov report "${options[@]}"
     exit "$status"
 ) | tee target/coverage/summary.txt
