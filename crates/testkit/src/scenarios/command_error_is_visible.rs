@@ -5,6 +5,7 @@ use super::*;
 pub(super) const SCENARIO: HeadlessScenario = HeadlessScenario {
     name: "command-error-is-visible",
     proves: "a failing command reports in the status bar and the Output, and a control used too early only says why",
+    crates: &["retrowork-logs", "retrowork-log-stats"],
     start: HeadlessStart::Samples,
     steps: command_error_is_visible,
 };

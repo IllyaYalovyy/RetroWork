@@ -7601,7 +7601,7 @@ dependencies = [
 
 [[package]]
 name = "retrowork-demo"
-version = "0.8.10"
+version = "0.8.11"
 dependencies = [
  "gpui-kit",
  "retrowork-assistant",
@@ -7990,7 +7990,7 @@ dependencies = [
 
 [[package]]
 name = "retrowork-testkit"
-version = "0.8.10"
+version = "0.8.11"
 dependencies = [
  "futures",
  "gpui-kit",

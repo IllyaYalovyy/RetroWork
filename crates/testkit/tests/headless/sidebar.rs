@@ -1,56 +1,11 @@
 //! The project trees and the list of changes: looking through files, working
 //! with them, and choosing what a commit contains.
 
-use super::{tabs::middle, *};
+use super::*;
 use retrowork_testkit::scenarios::git_fixture;
 
-const FILE: &str = "view.projects.files.node.p1/files/file:";
 const FILES: &str = "view.projects.files.action.projects";
 const CHANGES: &str = "view.git.changes";
-
-pub(super) fn row(file: &str) -> String {
-    format!("{FILE}{file}")
-}
-
-/// Commits a few files in `root`, changes some, and opens the folder.
-pub(super) fn project_window(cx: &mut TestAppContext, root: &Path) -> Headless {
-    fs::create_dir(root.join("sub")).unwrap();
-    for name in ["a.txt", "b.txt", "sub/c.txt"] {
-        fs::write(root.join(name), format!("text of {name}\n")).unwrap();
-    }
-    for args in [
-        &["init", "-b", "main"][..],
-        &["config", "user.name", "Fixture"],
-        &["config", "user.email", "fixture@example.invalid"],
-        &["config", "commit.gpgsign", "false"],
-        &["add", "."],
-        &["commit", "-m", "Base"],
-    ] {
-        git_fixture(root, args).unwrap();
-    }
-    for name in ["a.txt", "b.txt"] {
-        fs::write(root.join(name), format!("new text of {name}\n")).unwrap();
-    }
-    // Places that neither the files nor the changes show.
-    let history = Some(root.join(".git/history"));
-    let mut platform = Platform::builder()
-        .user_settings(root.join(".git/retrowork.toml"))
-        .module(retrowork_workbench::views::WorkbenchModule)
-        .module(retrowork_editor::EditorModule)
-        .module(retrowork_projects::ProjectsModule::default())
-        .module(retrowork_local_history::LocalHistoryModule::with_folder(
-            history,
-        ))
-        // It has another use for F2, which must not get in the way.
-        .module(retrowork_language_server::LanguageServerModule)
-        .build();
-    let open = CommandId::literal(retrowork_projects::COMMAND_OPEN);
-    let args = serde_json::json!({ "directory": root });
-    platform.execute(&open, Some(&args)).unwrap();
-    let mut driver = Headless::launch_sized(cx, platform, (1400, 900));
-    driver.files = Some(root.to_owned());
-    driver
-}
 
 /// The row of a changed file.
 fn changed(root: &Path, file: &str) -> String {

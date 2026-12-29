@@ -416,6 +416,7 @@ pub(super) fn measure(
         input: setup.input,
         sockets: setup.sockets.clone(),
         fixtures,
+        named_packages: None,
     };
     let directory = artifacts.join("rust-editor");
     let settings = directory.join(USER_SETTINGS);

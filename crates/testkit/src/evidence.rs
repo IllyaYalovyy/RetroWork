@@ -114,9 +114,7 @@ pub fn collect(e2e: &Path, coverage: &Path, changed: &[String]) -> Result<Select
                 continue;
             }
         };
-        let declared_in = |path: &String| {
-            scenarios::native_declared_in(path).is_some_and(|other| other.name == scenario.name)
-        };
+        let declared_in = |path: &String| scenarios::declared_in(path) == Some(scenario.name);
         if changed.iter().any(declared_in) {
             let last = scenario.checkpoints.last().copied();
             selection.under_review.push(scenario.name);

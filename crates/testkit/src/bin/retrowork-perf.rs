@@ -235,6 +235,7 @@ fn run(budgets_path: &Path, artifacts: &Path, samples: &Path) -> Outcome<bool> {
         input: InputBackend::XTest,
         sockets: sockets.clone(),
         fixtures: artifacts.join("projects"),
+        named_packages: None,
     };
 
     let mut metrics: BTreeMap<String, Samples> = BTreeMap::new();

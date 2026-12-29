@@ -5,6 +5,12 @@ use super::*;
 pub(super) const SCENARIO: NativeScenario = NativeScenario {
     name: "debug-rust",
     proves: "starts a saved Cargo binary, inspects threads, stack and variables, edits watches and breakpoint rules, evaluates expressions, and controls execution through XTEST",
+    crates: &[
+        "retrowork-cargo",
+        "retrowork-editor",
+        "retrowork-projects",
+        "retrowork-rust",
+    ],
     run: NativeRun::DebugProject(debug_rust),
     checkpoints: &[
         "debug-threads",

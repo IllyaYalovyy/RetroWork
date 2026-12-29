@@ -8,7 +8,9 @@
 //!
 //! Every headless scenario of the registry has a test here, named after its
 //! module; the native ones run only in `retrowork-e2e`. The modules hold the
-//! headless tests of their own, by feature.
+//! headless tests of their own, by feature. `HEADLESS_TESTS` in the registry says
+//! which packages each of them checks. A module uses nothing of another one, so a
+//! change to it can break only its own tests; what several need is in `window`.
 
 use std::{
     fs,
@@ -58,7 +60,6 @@ mod terminal;
 mod views;
 mod window;
 
-use editing::open_test_source;
 use window::*;
 
 /// Defines one test for each headless scenario of the registry.

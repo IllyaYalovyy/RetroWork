@@ -5,6 +5,13 @@ use super::*;
 pub(super) const SCENARIO: HeadlessScenario = HeadlessScenario {
     name: "editor-groups",
     proves: "a tab's context menu, the Window menu and their shortcuts split the editor area right and down; files open in the group with the focus from Files and Problems; a click or a shortcut moves the focus, and typing, Go to Line, Find, Files and diagnostics follow it; one unsaved file shown twice shares its text, save state and undo, while each view keeps its caret and scrolling, and the other view stays usable when one closes; the divider and Grow and Shrink Group resize the groups; Close Group, closing a group's last tab and Reset Layout leave one group with every document open",
+    crates: &[
+        "retrowork-cargo",
+        "retrowork-editor",
+        "retrowork-language-server",
+        "retrowork-projects",
+        "retrowork-rust",
+    ],
     start: HeadlessStart::EditorGroups,
     steps: editor_groups,
 };
@@ -14,7 +21,6 @@ const FIRST: &str = "doc";
 const SECOND: &str = "doc2";
 const MAIN: &str = "src/main.rs";
 const NOTES: &str = "src/notes.rs";
-const TAB_MENU: &str = "context.tab";
 const FILES: &str = "view.projects.files.node.";
 /// rust-analyzer's error for `area(2.5)` in `main.rs`, and its place.
 const ERROR: &str = "expected u32, found f64";
@@ -91,32 +97,6 @@ fn expect_caret_at(ui: &mut Ui<'_>, group: &str, caret: &Rect) -> Outcome {
             })
         },
     )
-    .map(drop)
-}
-
-/// Right-clicks `tab` and chooses `item` of its context menu, which runs
-/// `command`.
-fn choose_for_tab(ui: &mut Ui<'_>, tab: &str, item: &str, command: &str) -> Outcome {
-    ui.right_click(tab)?;
-    choose_context(ui, TAB_MENU, item, command)
-}
-
-/// Waits until the second group is beside the first, to its right when
-/// `right`, or else below it.
-fn expect_axis(ui: &mut Ui<'_>, right: bool) -> Outcome {
-    let what = if right { "on the right" } else { "below" };
-    ui.wait_for(&format!("the second group {what}"), |snapshot| {
-        let (Some(first), Some(second)) = (snapshot.find("doc.group"), snapshot.find("doc2.group"))
-        else {
-            return false;
-        };
-        let (first, second) = (first.bounds, second.bounds);
-        if right {
-            (second.x - (first.x + first.width)).abs() <= 2. && (second.y - first.y).abs() <= 1.
-        } else {
-            (second.y - (first.y + first.height)).abs() <= 2. && (second.x - first.x).abs() <= 1.
-        }
-    })
     .map(drop)
 }
 
@@ -395,45 +375,4 @@ fn arrange_groups_in_the_window(ui: &mut Ui<'_>) -> Outcome {
     tab(ui, FIRST, NOTES)?;
     tab(ui, FIRST, MAIN)?;
     ui.checkpoint("one-group-again")
-}
-
-/// The id of the tab of the API log in the second group.
-fn second_api_tab() -> String {
-    format!("{SECOND}{}", &TAB_API[FIRST.len()..])
-}
-
-/// Shows the API log below the authentication log, makes the lower group
-/// larger from the Window menu and gives the upper group the focus with the
-/// authentication log in front.
-pub fn arrange_groups(ui: &mut Ui<'_>) -> Outcome {
-    choose_for_tab(ui, TAB_API, "split-down", "view.split-down")?;
-    ui.expect_selected(&second_api_tab(), true)?;
-    expect_axis(ui, false)?;
-    choose(ui, "window", "grow-group")?;
-    ui.click(TAB_AUTH)?;
-    ui.expect_selected(TAB_AUTH, true)?;
-    ui.expect_selected("doc.group", true)?;
-    expect_group_shares(ui)
-}
-
-/// Checks the groups [`arrange_groups`] left behind.
-pub fn expect_arranged_groups(ui: &mut Ui<'_>) -> Outcome {
-    ui.expect_selected(&second_api_tab(), true)?;
-    ui.expect_selected("doc.group", true)?;
-    ui.expect_selected("doc2.group", false)?;
-    expect_axis(ui, false)?;
-    expect_group_shares(ui)
-}
-
-/// Waits until the upper group takes 40% of the document area.
-fn expect_group_shares(ui: &mut Ui<'_>) -> Outcome {
-    ui.wait_for("the upper group to take 40% of the area", |snapshot| {
-        let (Some(first), Some(second)) = (snapshot.find("doc.group"), snapshot.find("doc2.group"))
-        else {
-            return false;
-        };
-        let (first, second) = (first.bounds.height, second.bounds.height);
-        (first - 0.4 * (first + second)).abs() <= 1.5
-    })
-    .map(drop)
 }

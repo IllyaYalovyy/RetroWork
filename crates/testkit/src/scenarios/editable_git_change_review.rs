@@ -2,12 +2,16 @@
 
 use std::{fs, os::unix::fs::PermissionsExt as _, path::Path};
 
-use super::{NativeRun, NativeScenario};
-use crate::driver::{FileChange, Outcome, Ui};
+use super::{NativeRun, NativeScenario, git_fixture};
+use crate::{
+    driver::{FileChange, Outcome, Ui},
+    e2e::io,
+};
 
 pub(super) const SCENARIO: NativeScenario = NativeScenario {
     name: "editable-git-change-review",
     proves: "edits, stages and undoes changes in the review of a worktree, follows them in the Changes view and the ordinary editor, and commits",
+    crates: &["retrowork-editor", "retrowork-projects"],
     run: NativeRun::GitProject(git_changes),
     checkpoints: &[
         "changes-checklist",
@@ -385,34 +389,6 @@ fn expect_label(ui: &mut Ui<'_>, id: &str, label: &str) -> Outcome {
         frame.find(id).is_some_and(|node| node.label == label)
     })?;
     Ok(())
-}
-
-fn io<T>(result: std::io::Result<T>, what: &str) -> Outcome<T> {
-    result.map_err(|error| format!("{what}: {error}"))
-}
-
-/// Runs Git against a private fixture with host Git configuration disabled.
-pub fn git_fixture(root: &Path, args: &[&str]) -> Outcome<String> {
-    let output = io(
-        std::process::Command::new("git")
-            .current_dir(root)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_INDEX_FILE")
-            .args(args)
-            .output(),
-        "run Git for a private fixture",
-    )?;
-    if output.status.success() {
-        String::from_utf8(output.stdout).map_err(|error| error.to_string())
-    } else {
-        Err(format!(
-            "git {args:?}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        ))
-    }
 }
 
 /// Builds a Git fixture in the scenario's private directory.

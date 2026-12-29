@@ -9,6 +9,13 @@ use crate::e2e::{App, io, save_state};
 pub(super) const SCENARIO: NativeScenario = NativeScenario {
     name: "session-restore-across-restart",
     proves: "after File > Exit the next start reopens the plain Cargo workspace and the configured project, the source tabs in their order, the active tab, each cursor, the active project and its selected target, and a comment is still at its line; a deleted project and a deleted file are skipped and named in Output; File > Recent Projects reopens a closed project and removes a deleted one; --no-restore starts with an empty window and keeps the recent projects; a later start opens its file in the window that is open; no project configuration is written",
+    crates: &[
+        "retrowork-cargo",
+        "retrowork-comments",
+        "retrowork-comments-view",
+        "retrowork-editor",
+        "retrowork-projects",
+    ],
     run: NativeRun::Restarts(restart_three_times),
     checkpoints: &[
         "before-exit",

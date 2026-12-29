@@ -31,14 +31,16 @@ another.
 
 User workflows are written once in `crates/testkit/src/scenarios/` against
 the `Ui` driver interface. Each scenario is one value, `SCENARIO`, in a module
-named after it: its name, what it proves, what its application starts with,
-its steps and, for a native scenario, the checkpoints a passing run must
+named after it: its name, what it proves, the packages it checks, what its
+application starts with, its steps and, for a native scenario, the checkpoints a passing run must
 record. `scenario_modules!` in `crates/testkit/src/scenarios.rs` lists the
 modules by tier; the native list, the headless tests and the scenarios whose
 evidence is required are all derived from it, and the build fails when a
 module is not named after its scenario or a native scenario declares no
 checkpoint. Helpers that several scenarios share live in the other modules of
-that folder. A scenario can only send raw input (click a
+that folder, and those of the headless suite in its `window` module. A scenario or a
+headless module uses nothing from the module of another one: the
+[quick check](quality.md#the-quick-check) runs only what changed itself. A scenario can only send raw input (click a
 position, press a chord, type text) and observe the window (element snapshot,
 trace). It cannot call commands or handlers, so it passes only if input
 travels the real route. The native driver sends the motion and button events
@@ -496,8 +498,8 @@ the coverage summary. With `--into`, which the gate passes when
   review, named after the scenario. A native scenario is under review when its
   module in `crates/testkit/src/scenarios/` changed since main: in commits
   after the branch left main, in uncommitted edits or as a new file.
-  `scripts/check.sh` lists those files, the same way it decides whether
-  packaging changed, and passes them as `--changed`. Changes to the shared
+  `scripts/check.sh` lists those files, as it does to choose the tests that
+  run first, and passes them as `--changed`. Changes to the shared
   helper modules put no scenario under review. Evidence of other scenarios is
   still checked but stays in `target/e2e`. When no scenario module changed, or
   the gate cannot find where the branch left main, only the report and the
@@ -548,12 +550,14 @@ cargo test -p retrowork-testkit --test headless filter_by_keyboard
 RUST_GDB=/path/to/gdb cargo test -p retrowork-rust --test rust gdb_   # the debugger with another GDB
 ```
 
-The gate runs the native suite in four concurrent workers. `scripts/check.sh`
+The gate runs the native suite in up to four concurrent workers. `scripts/check.sh`
 starts a private Xvfb for each worker and passes its display in
 `RETROWORK_E2E_DISPLAY`. Each worker runs `--shard INDEX/COUNT`, with indices
 starting at one, and writes its own artifact directory. The gate waits for all
 workers, merges their reports and records the native stage duration in
-`target/check.log`. Packaging, when required, uses one of the displays after
+`target/check.log`. The scenarios that the change can break run in a first round, with
+`--only` for each of them, and the others in a second one after the coverage step. The
+merged report has both rounds. Packaging, when required, uses one of the displays after
 the workers finish. The application renders with Mesa's software Vulkan driver. Run
 directly, the native suite needs a Wayland session with Xwayland, or
 `RETROWORK_E2E_DISPLAY` naming an X display with XTEST, plus a Vulkan driver.
@@ -577,7 +581,11 @@ function names only.
    operations. Assert on what the user would see: element text, selection,
    focus, Output lines, and the trace for cause and order. A new module named
    after its scenario holds `SCENARIO`, a `HeadlessScenario` or a
-   `NativeScenario`, and the steps only it uses.
+   `NativeScenario`, and the steps only it uses. Its `crates` are the packages it
+   uses, so that a change to one of them runs it. A new module of the headless suite
+   needs an entry in `HEADLESS_TESTS` for that. A step that uses an element or a command
+   of a package that is not named there fails. What the ids of a new plugin begin with
+   belongs in `PROVIDED` in the registry.
 3. Declare the module in `crates/testkit/src/scenarios.rs` and add its name to
    the `headless` list of `scenario_modules!`, or to the `native` list only
    when it is the one scenario of an everyday Rust workflow. The headless test

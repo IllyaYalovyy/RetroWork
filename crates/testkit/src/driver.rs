@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 use retrowork_platform::TraceEvent;
 use retrowork_workbench::semantics::{Rect, UiNode, UiSnapshot};
 
+use crate::scenarios::providers;
+
 /// Success, or a message that says what was expected and what was seen.
 pub type Outcome<T = ()> = Result<T, String>;
 
@@ -97,6 +99,12 @@ pub trait UiDriver {
         Err("files of the application are unavailable in this driver".into())
     }
 
+    /// The packages that the running test names in the registry. [`Ui`] refuses to use
+    /// anything of another one, because a change to that would not run the test.
+    fn named_packages(&self) -> Option<&'static [&'static str]> {
+        None
+    }
+
     /// Lets the application make progress before the next observation.
     fn pause(&mut self);
 
@@ -178,6 +186,23 @@ impl<'a> Ui<'a> {
         result
     }
 
+    /// Fails when `id` belongs to a package that the running test does not name.
+    fn check_named(&self, id: &str) -> Outcome {
+        let Some(named) = self.driver.named_packages() else {
+            return Ok(());
+        };
+        match providers(id)
+            .iter()
+            .find(|package| !named.contains(package))
+        {
+            Some(package) => Err(format!(
+                "this test uses `{id}` of {package}, which its `crates` in the registry do not \
+                 name, so the quick check would leave the test out after a change to it"
+            )),
+            None => Ok(()),
+        }
+    }
+
     fn patience(&self) -> Duration {
         self.patience.map_or_else(
             || self.driver.patience(),
@@ -223,6 +248,7 @@ impl<'a> Ui<'a> {
 
     /// Waits until `id` is drawn and not clipped, and returns it.
     pub fn visible(&mut self, id: &str) -> Outcome<UiNode> {
+        self.check_named(id)?;
         let snapshot = self.wait_for(&format!("`{id}` to be visible"), |snapshot| {
             snapshot.find(id).is_some_and(|node| node.visible.is_some())
         })?;
@@ -337,6 +363,7 @@ impl<'a> Ui<'a> {
 
     /// Waits until element `id` shows exactly `expected`.
     pub fn expect_text(&mut self, id: &str, expected: &str) -> Outcome {
+        self.check_named(id)?;
         self.wait_for(&format!("`{id}` to read {expected:?}"), |snapshot| {
             snapshot.text(id) == Some(expected)
         })
@@ -345,6 +372,7 @@ impl<'a> Ui<'a> {
 
     /// Waits until element `id` shows text containing `part`.
     pub fn expect_text_contains(&mut self, id: &str, part: &str) -> Outcome {
+        self.check_named(id)?;
         self.wait_for(&format!("`{id}` to contain {part:?}"), |snapshot| {
             snapshot.text(id).is_some_and(|text| text.contains(part))
         })
@@ -354,6 +382,7 @@ impl<'a> Ui<'a> {
     /// Points at element `id` and waits until its tooltip, element
     /// `<id>.tooltip`, is drawn whole and contains `part`.
     pub fn expect_tooltip(&mut self, id: &str, part: &str) -> Outcome {
+        self.check_named(id)?;
         let tooltip = format!("{id}.tooltip");
         let deadline = Instant::now() + self.patience();
         let mut aimed = None;
@@ -396,6 +425,7 @@ impl<'a> Ui<'a> {
 
     /// Waits until element `id` is drawn with the given selection state.
     pub fn expect_selected(&mut self, id: &str, selected: bool) -> Outcome {
+        self.check_named(id)?;
         self.wait_for(&format!("`{id}` selected = {selected}"), |snapshot| {
             snapshot
                 .find(id)
@@ -406,6 +436,7 @@ impl<'a> Ui<'a> {
 
     /// Waits until element `id` has keyboard focus.
     pub fn expect_focused(&mut self, id: &str) -> Outcome {
+        self.check_named(id)?;
         self.wait_for(&format!("`{id}` to have keyboard focus"), |snapshot| {
             snapshot.find(id).is_some_and(|node| node.focused)
         })
@@ -416,6 +447,7 @@ impl<'a> Ui<'a> {
     /// (or high, if `high`), give or take a pixel and a half, and returns
     /// its bounds then.
     pub fn expect_extent(&mut self, id: &str, high: bool, expected: f32) -> Outcome<Rect> {
+        self.check_named(id)?;
         let extent = |node: &UiNode| {
             if high {
                 node.bounds.height
@@ -440,6 +472,7 @@ impl<'a> Ui<'a> {
 
     /// Waits until element `id` is drawn.
     pub fn expect_present(&mut self, id: &str) -> Outcome {
+        self.check_named(id)?;
         self.wait_for(&format!("`{id}` to be present"), |snapshot| {
             snapshot.find(id).is_some()
         })
@@ -448,6 +481,7 @@ impl<'a> Ui<'a> {
 
     /// Waits until element `id` is no longer drawn.
     pub fn expect_absent(&mut self, id: &str) -> Outcome {
+        self.check_named(id)?;
         self.wait_for(&format!("`{id}` to be absent"), |snapshot| {
             snapshot.find(id).is_none()
         })
@@ -456,6 +490,7 @@ impl<'a> Ui<'a> {
 
     /// Waits until exactly `count` elements have an id starting with `prefix`.
     pub fn expect_count(&mut self, prefix: &str, count: usize) -> Outcome<UiSnapshot> {
+        self.check_named(prefix)?;
         self.wait_for(&format!("{count} elements `{prefix}*`"), |snapshot| {
             snapshot.with_prefix(prefix).len() == count
         })
@@ -532,7 +567,11 @@ impl<'a> Ui<'a> {
         loop {
             let events = self.driver.trace_since(mark)?;
             match missing_trace_event(&events, expected) {
-                None => return Ok(()),
+                None => {
+                    return (events.iter())
+                        .filter(|event| event.kind == "command.executed")
+                        .try_for_each(|event| self.check_named(&event.detail));
+                }
                 Some(missing) if Instant::now() >= deadline => {
                     let seen: Vec<String> = events
                         .iter()

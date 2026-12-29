@@ -3,16 +3,7 @@
 
 use retrowork_workbench::semantics::Role;
 
-use super::{
-    sidebar::{project_window, row},
-    *,
-};
-
-/// The middle of the element `id`.
-pub(super) fn middle(ui: &mut Ui<'_>, id: &str) -> (f32, f32) {
-    let bounds = ui.visible(id).unwrap().bounds;
-    (bounds.x + bounds.width / 2., bounds.y + bounds.height / 2.)
-}
+use super::*;
 
 /// Drags the tab `id` to the position `to`.
 fn carry(ui: &mut Ui<'_>, id: &str, to: (f32, f32)) {

@@ -36,8 +36,9 @@ Options:
   --input <xtest|injected>   How input is delivered [default: xtest]
                              xtest:    X server events (operating-system input)
                              injected: events handed to the window in-process
-  --only <SCENARIO>          Run one scenario, such as installed-application
-  --shard <INDEX/COUNT>      Run part of the native suite (1-based, e.g. 2/4)
+  --only <SCENARIO>          Run this scenario, such as installed-application;
+                             repeat it to run several
+  --shard <INDEX/COUNT>      Run part of the chosen scenarios (1-based, e.g. 2/4)
                              Use a separate display and artifacts directory per shard
   --artifacts <DIR>          Where evidence is written [default: target/e2e]
   --packages <DIR>           Packages the application loads [default: ./packages]
@@ -52,7 +53,8 @@ Environment:
 
 struct Args {
     input: InputBackend,
-    only: Option<String>,
+    /// The chosen scenarios; none for the whole suite.
+    only: Vec<String>,
     shard: Option<Shard>,
     list: bool,
     artifacts: Option<PathBuf>,
@@ -136,7 +138,7 @@ fn main() -> ExitCode {
 fn parse_args() -> Result<Option<Args>, String> {
     let mut args = Args {
         input: InputBackend::XTest,
-        only: None,
+        only: Vec::new(),
         shard: None,
         list: false,
         artifacts: None,
@@ -159,7 +161,7 @@ fn parse_args() -> Result<Option<Args>, String> {
                     other => return Err(format!("unknown input backend `{other}`")),
                 }
             }
-            "--only" => args.only = Some(value("--only")?),
+            "--only" => args.only.push(value("--only")?),
             "--shard" => args.shard = Some(Shard::parse(&value("--shard")?)?),
             "--artifacts" => args.artifacts = Some(value("--artifacts")?.into()),
             "--packages" => args.packages = value("--packages")?.into(),
@@ -167,12 +169,8 @@ fn parse_args() -> Result<Option<Args>, String> {
             other => return Err(format!("unknown argument `{other}`")),
         }
     }
-    if args.only.is_some() && args.shard.is_some() {
-        return Err("--only and --shard cannot be used together".into());
-    }
-    if let Some(only) = &args.only
-        && scenarios::native(only).is_none()
-    {
+    let unknown = |only: &&String| scenarios::native(only).is_none();
+    if let Some(only) = args.only.iter().find(unknown) {
         return Err(format!("no scenario `{only}`; see --list"));
     }
     if selected_scenarios(&args).next().is_none() {
@@ -181,7 +179,7 @@ fn parse_args() -> Result<Option<Args>, String> {
     Ok(Some(args))
 }
 
-/// The native scenarios of this run in registry order: the one named by
+/// The native scenarios of this run in registry order: those named by
 /// `--only`, or all but the installed application, which runs on its own and
 /// appears only in a listing of the whole suite. A shard keeps the scenarios
 /// whose position in that order falls to it.
@@ -190,10 +188,11 @@ fn selected_scenarios(args: &Args) -> impl Iterator<Item = &'static NativeScenar
         .iter()
         .copied()
         .filter(|scenario| {
-            args.only.as_deref().map_or(
-                !scenario.is_installed() || (args.list && args.shard.is_none()),
-                |only| only == scenario.name,
-            )
+            if args.only.is_empty() {
+                !scenario.is_installed() || (args.list && args.shard.is_none())
+            } else {
+                args.only.iter().any(|only| only == scenario.name)
+            }
         })
         .enumerate()
         .filter(|(position, _)| {
@@ -258,6 +257,7 @@ fn run(args: Args) -> Outcome<bool> {
         input: args.input,
         sockets: sockets.clone(),
         fixtures,
+        named_packages: None,
     };
     println!(
         "retrowork-e2e: {} on {} X display {}, input: {}",
@@ -344,6 +344,11 @@ fn run_scenario(
     scenario: &NativeScenario,
 ) -> ScenarioReport {
     let started = Instant::now();
+    // The installed application runs for other reasons than the packages it uses.
+    let setup = &Setup {
+        named_packages: (!scenario.is_installed()).then_some(scenario.crates),
+        ..setup.clone()
+    };
     let directory = artifacts.join(scenario.name);
     let mut evidence = Vec::new();
     let outcome = match scenario.run {

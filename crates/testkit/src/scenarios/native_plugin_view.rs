@@ -5,6 +5,7 @@ use super::*;
 pub(super) const SCENARIO: HeadlessScenario = HeadlessScenario {
     name: "native-plugin-view",
     proves: "a typed plugin renderer handles pointer, Enter and Space through one control",
+    crates: &["retrowork-logs"],
     start: HeadlessStart::Samples,
     steps: native_plugin_view,
 };

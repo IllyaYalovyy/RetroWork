@@ -25,7 +25,7 @@ build)
     need "rustfmt" "rustup component add rustfmt" cargo fmt --version
     need "clippy" "rustup component add clippy" cargo clippy --version
     need "rust-analyzer for the Rust language server tests" "rustup component add rust-analyzer" rust-analyzer --version
-    need "cargo-nextest for the tests under coverage" "cargo install cargo-nextest --locked" cargo nextest --version
+    need "cargo-nextest, which runs tests" "cargo install cargo-nextest --locked" cargo nextest --version
     need "Rust targets for the helpers on other computers" \
         "rustup target add aarch64-unknown-linux-musl x86_64-unknown-linux-musl" \
         sh -c 'cd "$(rustc --print sysroot)/lib/rustlib" && [ -d aarch64-unknown-linux-musl/lib ] && [ -d x86_64-unknown-linux-musl/lib ]'

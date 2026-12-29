@@ -5,6 +5,13 @@ use super::*;
 pub(super) const SCENARIO: NativeScenario = NativeScenario {
     name: "rust-analyzer-diagnostics-and-navigation",
     proves: "rust-analyzer errors are underlined and listed in Problems, and definitions, references and symbols open the right file and place by keyboard, menu and pointer; Alt+Left and Alt+Right return from a definition and a listed result; a listed result follows an edit above it, and Next Result goes on to the next; Problems chosen for the right dock by keyboard shows each message and opens its place",
+    crates: &[
+        "retrowork-cargo",
+        "retrowork-editor",
+        "retrowork-language-server",
+        "retrowork-projects",
+        "retrowork-rust",
+    ],
     run: NativeRun::Fresh(rust_analyzer_diagnostics_and_navigation),
     checkpoints: &[
         "diagnostic-underlined",

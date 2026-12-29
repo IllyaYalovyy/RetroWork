@@ -55,6 +55,25 @@ Every task waits for `scripts/check.sh`, so what it builds and runs again counts
   A debugger cannot show variables in a dependency; who needs that takes the setting
   for that dependency out for a while.
 
+- **The quick check chooses by package, with names that the UI tests carry.** Cargo knows
+  which packages depend on a changed one, but the UI tests all link the whole application,
+  so each names the packages it uses. The driver of the UI tests checks the names while a
+  test runs: the ids of elements and commands begin with a name of their plugin, and a test
+  that uses one of a package it does not name fails. A list that only people keep had left
+  out tests that use a single pane of a plugin. Packages that a test uses without such an id
+  come from a run with coverage. `determinator` and the `rdeps` filter of cargo-nextest know only about
+  dependencies, so they would run all UI tests for each change.
+- **cargo-nextest runs the headless UI tests as well.** Its filters choose tests by module
+  and exact name, and can say "all others", so that no test runs twice.
+- **The quick check always builds the test kit together with the packages it tests.** For
+  another choice of packages Cargo turns on other features of the dependencies and builds
+  many of them again, which takes about 100 s.
+- **The quick check runs its steps one after the other.** More tests at a time do not make
+  it faster: the tests of the Rust plugin took 93 s with 14 at a time and 100 s with 8, and
+  two of them then failed on their time limits.
+- **The quick check runs its tests without coverage.** That way it shares the build of the
+  UI tests. The full gate builds the tests of the measured packages once more for coverage.
+
 ## Tests of a line
 
 - **cargo-llvm-cov builds, and LLVM's tools read the coverage of each test.** Both are

@@ -1,7 +1,7 @@
 //! Comments on lines of code: writing, reading, settling and finding them.
 
 use super::*;
-use retrowork_platform::{DocumentKind, test_support::write_script};
+use retrowork_platform::DocumentKind;
 use retrowork_testkit::scenarios::git_fixture;
 
 fn id(rest: &str) -> String {
@@ -208,14 +208,6 @@ fn comments_are_managed_with_the_pointer(cx: &mut TestAppContext) {
     ui.expect_absent(&id("row.1")).unwrap();
 }
 
-/// Has `script` answer in the place of Claude, as the settings in `folder` say.
-pub(super) fn answer_with(folder: &Path, script: &str) {
-    let program = folder.join("claude");
-    write_script(&program, script);
-    let settings = format!("[assistant]\nprovider = \"claude\"\nclaude-program = {program:?}\n");
-    fs::write(folder.join("settings.toml"), settings).unwrap();
-}
-
 /// The assistant answers beside the code while the user goes on in the editor.
 #[gpui::test]
 fn a_question_in_a_comment_is_answered_there(cx: &mut TestAppContext) {
@@ -388,7 +380,7 @@ fn the_assistant_reviews_code_that_the_user_chooses(cx: &mut TestAppContext) {
     let mut ui = Ui::new(&mut driver);
     let entry = |row: usize| format!("view.comments.review-code.row.{row}");
     ui.click("dock.left.tab.projects.files").unwrap();
-    ui.right_click(&super::sidebar::row("src")).unwrap();
+    ui.right_click(&row("src")).unwrap();
     ui.click("context.tree.projects.files.review-code").unwrap();
     let src = "2 files, about $0.06";
     ui.expect_text(&entry(0), src).unwrap();

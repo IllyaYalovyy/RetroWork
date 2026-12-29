@@ -6,6 +6,7 @@ use super::*;
 pub(super) const SCENARIO: NativeScenario = NativeScenario {
     name: "installed-application",
     proves: "launches outside the checkout, browses the nested modules of a crate, opens and closes About, and runs the bundled and separately installed process example commands",
+    crates: &["retrowork-plugin-sample"],
     run: NativeRun::Installed {
         bundled,
         external: installed_application,

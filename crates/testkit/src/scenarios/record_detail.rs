@@ -5,6 +5,7 @@ use super::*;
 pub(super) const SCENARIO: HeadlessScenario = HeadlessScenario {
     name: "record-detail",
     proves: "selecting a table row shows the record in the bottom dock",
+    crates: &["retrowork-logs"],
     start: HeadlessStart::Samples,
     steps: record_detail,
 };

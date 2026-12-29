@@ -1,8 +1,11 @@
 //! The headless driver: the workbench in a window of GPUI's test platform,
-//! with input delivered as platform events.
+//! with input delivered as platform events, and the windows, files and ids that
+//! several modules of the suite use.
 
 use super::*;
 use futures::FutureExt as _;
+use retrowork_platform::test_support::write_script;
+use retrowork_testkit::scenarios::git_fixture;
 
 /// How long GPUI waits under a resting pointer before it shows a tooltip.
 const TOOLTIP_DELAY: Duration = Duration::from_millis(500);
@@ -339,6 +342,10 @@ impl UiDriver for Headless {
         fs::read_to_string(folder.join(path)).map_err(|error| error.to_string())
     }
 
+    fn named_packages(&self) -> Option<&'static [&'static str]> {
+        scenarios::named_by_headless(std::thread::current().name()?)
+    }
+
     fn pause(&mut self) {
         self.cx.run_until_parked();
     }
@@ -391,4 +398,86 @@ pub(crate) fn demo_platform(packages: &Path, state_dir: Option<&Path>) -> Platfo
         assert!(module.is_active(), "{:?}", module.state);
     }
     platform
+}
+
+/// Opens the source before the test launches the window.
+pub(crate) fn open_test_source(mut platform: Platform, path: &Path) -> Platform {
+    platform.shell_mut().open_document(
+        retrowork_platform::DocumentKind::literal(retrowork_editor::DOCUMENT_SOURCE),
+        path.to_str().unwrap(),
+    );
+    platform.flush_requests().unwrap();
+    platform
+}
+
+/// Runs Git commands in `root`.
+pub(crate) fn git(root: &Path, commands: &[&[&str]]) {
+    let identity = [
+        "-c",
+        "user.name=RetroWork",
+        "-c",
+        "user.email=test@example.invalid",
+    ];
+    for args in commands {
+        git_fixture(root, &[&identity, *args].concat()).unwrap();
+    }
+}
+
+/// The id of the row of `file` in the Files tree of the first project.
+pub(crate) fn row(file: &str) -> String {
+    format!("view.projects.files.node.p1/files/file:{file}")
+}
+
+/// Commits a few files in `root`, changes some, and opens the folder.
+pub(crate) fn project_window(cx: &mut TestAppContext, root: &Path) -> Headless {
+    fs::create_dir(root.join("sub")).unwrap();
+    for name in ["a.txt", "b.txt", "sub/c.txt"] {
+        fs::write(root.join(name), format!("text of {name}\n")).unwrap();
+    }
+    for args in [
+        &["init", "-b", "main"][..],
+        &["config", "user.name", "Fixture"],
+        &["config", "user.email", "fixture@example.invalid"],
+        &["config", "commit.gpgsign", "false"],
+        &["add", "."],
+        &["commit", "-m", "Base"],
+    ] {
+        git_fixture(root, args).unwrap();
+    }
+    for name in ["a.txt", "b.txt"] {
+        fs::write(root.join(name), format!("new text of {name}\n")).unwrap();
+    }
+    // Places that neither the files nor the changes show.
+    let history = Some(root.join(".git/history"));
+    let mut platform = Platform::builder()
+        .user_settings(root.join(".git/retrowork.toml"))
+        .module(retrowork_workbench::views::WorkbenchModule)
+        .module(retrowork_editor::EditorModule)
+        .module(retrowork_projects::ProjectsModule::default())
+        .module(retrowork_local_history::LocalHistoryModule::with_folder(
+            history,
+        ))
+        // It has another use for F2, which must not get in the way.
+        .module(retrowork_language_server::LanguageServerModule)
+        .build();
+    let open = CommandId::literal(retrowork_projects::COMMAND_OPEN);
+    let args = serde_json::json!({ "directory": root });
+    platform.execute(&open, Some(&args)).unwrap();
+    let mut driver = Headless::launch_sized(cx, platform, (1400, 900));
+    driver.files = Some(root.to_owned());
+    driver
+}
+
+/// The middle of the element `id`.
+pub(crate) fn middle(ui: &mut Ui<'_>, id: &str) -> (f32, f32) {
+    let bounds = ui.visible(id).unwrap().bounds;
+    (bounds.x + bounds.width / 2., bounds.y + bounds.height / 2.)
+}
+
+/// Has `script` answer in the place of Claude, as the settings in `folder` say.
+pub(crate) fn answer_with(folder: &Path, script: &str) {
+    let program = folder.join("claude");
+    write_script(&program, script);
+    let settings = format!("[assistant]\nprovider = \"claude\"\nclaude-program = {program:?}\n");
+    fs::write(folder.join("settings.toml"), settings).unwrap();
 }

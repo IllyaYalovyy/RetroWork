@@ -2,14 +2,15 @@
 //! driver interface.
 //!
 //! Each scenario is one value, `SCENARIO`, in a module of its own that is
-//! named after the scenario and also holds its steps. The value names what
-//! the application starts with, the steps and, for a native run, the
-//! checkpoints the run must record. [`scenario_modules!`](crate::scenario_modules)
+//! named after the scenario and also holds its steps. The value names the
+//! packages it checks, what the application starts with, the steps and, for a
+//! native run, the checkpoints the run must record. [`scenario_modules!`](crate::scenario_modules)
 //! lists these modules by tier: [`HEADLESS`], [`NATIVE`] and the tests of the
 //! headless suite are expanded from it. A headless scenario runs against
 //! GPUI's test platform, a native one against the real executable with X11
 //! input; none runs in both. The other modules hold steps that several
-//! scenarios and tests share.
+//! scenarios and tests share. No scenario or test uses the steps in the module of
+//! another scenario, so a change to that module can break only its own.
 //!
 //! Each scenario starts from a freshly started application. It has no saved
 //! state unless its start provides one.
@@ -64,11 +65,9 @@ pub use palette::*;
 pub use projects::*;
 pub use rust::*;
 
-pub use editable_git_change_review::{git_fixture, seed_git};
-pub use editor_groups::{arrange_groups, expect_arranged_groups};
+pub use editable_git_change_review::seed_git;
 pub use external_terminal::seed_terminal;
 pub use projects_on_another_computer::{end_computer, seed_computer};
-pub use settings_precedence_and_live_reload::choose_theme;
 
 /// Passes the scenario modules, by tier, to the macro `$then` as
 /// `headless: a, b; native: c, d;`. Native scenarios are listed in the order
@@ -161,6 +160,14 @@ const fn names_module(module: &str, name: &str) -> bool {
     true
 }
 
+/// The packages that every scenario goes through, so none of them names these.
+pub const IN_EVERY_SCENARIO: &[&str] = &[
+    "retrowork-demo",
+    "retrowork-host",
+    "retrowork-platform",
+    "retrowork-workbench",
+];
+
 /// Steps a scenario performs in one running application, checking what its
 /// window shows.
 pub type Steps = fn(&mut Ui<'_>) -> Outcome;
@@ -172,6 +179,10 @@ pub struct HeadlessScenario {
     pub name: &'static str,
     /// What the scenario proves.
     pub proves: &'static str,
+    /// The packages that the scenario uses, besides
+    /// [`IN_EVERY_SCENARIO`]. The quick check runs the scenario when one of them
+    /// changed.
+    pub crates: &'static [&'static str],
     /// What the application starts with.
     pub start: HeadlessStart,
     /// The workflow.
@@ -202,6 +213,10 @@ pub struct NativeScenario {
     pub name: &'static str,
     /// What the scenario proves.
     pub proves: &'static str,
+    /// The packages that the scenario uses, besides
+    /// [`IN_EVERY_SCENARIO`]. The quick check runs the scenario when one of them
+    /// changed.
+    pub crates: &'static [&'static str],
     /// How the runner starts the application and performs the workflow.
     pub run: NativeRun,
     /// The checkpoints a passing run must record, which reviewers inspect,
@@ -244,6 +259,190 @@ impl NativeScenario {
     }
 }
 
+/// Tests of the headless suite that are no scenarios: one module of its folder.
+pub struct HeadlessTests {
+    /// The name of the module, and of its file without the ending.
+    pub module: &'static str,
+    /// The packages that the tests use, as in a scenario.
+    pub crates: &'static [&'static str],
+}
+
+/// The modules of the headless suite that hold tests of their own. One that is
+/// missing here runs for every change.
+pub const HEADLESS_TESTS: &[HeadlessTests] = &[
+    HeadlessTests {
+        module: "comments",
+        crates: &[
+            "retrowork-assistant",
+            "retrowork-comments",
+            "retrowork-comments-view",
+            "retrowork-editor",
+            "retrowork-projects",
+            "retrowork-suggestions",
+        ],
+    },
+    HeadlessTests {
+        module: "editing",
+        crates: &["retrowork-editor"],
+    },
+    HeadlessTests {
+        module: "forms",
+        crates: &["retrowork-cargo", "retrowork-projects"],
+    },
+    HeadlessTests {
+        module: "language",
+        crates: &[
+            "retrowork-assistant",
+            "retrowork-cargo",
+            "retrowork-editor",
+            "retrowork-language-server",
+            "retrowork-line-tests",
+            "retrowork-projects",
+            "retrowork-rust",
+            "retrowork-suggestions",
+            "retrowork-test-writer",
+        ],
+    },
+    HeadlessTests {
+        module: "menus",
+        crates: &["retrowork-editor", "retrowork-logs", "retrowork-projects"],
+    },
+    HeadlessTests {
+        module: "output",
+        crates: &["retrowork-editor"],
+    },
+    HeadlessTests {
+        module: "palette",
+        crates: &["retrowork-editor", "retrowork-logs"],
+    },
+    HeadlessTests {
+        module: "problems",
+        crates: &["retrowork-editor", "retrowork-projects"],
+    },
+    HeadlessTests {
+        module: "recovery",
+        crates: &[
+            "retrowork-editor",
+            "retrowork-language-server",
+            "retrowork-logs",
+            "retrowork-log-stats",
+            "retrowork-projects",
+        ],
+    },
+    HeadlessTests {
+        module: "review",
+        crates: &["retrowork-editor", "retrowork-projects"],
+    },
+    HeadlessTests {
+        module: "search",
+        crates: &[
+            "retrowork-editor",
+            "retrowork-file-finder",
+            "retrowork-ninja",
+            "retrowork-projects",
+        ],
+    },
+    HeadlessTests {
+        module: "sidebar",
+        crates: &[
+            "retrowork-editor",
+            "retrowork-language-server",
+            "retrowork-local-history",
+            "retrowork-projects",
+        ],
+    },
+    HeadlessTests {
+        module: "status",
+        crates: &["retrowork-editor", "retrowork-log-stats"],
+    },
+    HeadlessTests {
+        module: "tabs",
+        crates: &[
+            "retrowork-editor",
+            "retrowork-language-server",
+            "retrowork-projects",
+        ],
+    },
+    HeadlessTests {
+        module: "terminal",
+        crates: &[
+            "retrowork-editor",
+            "retrowork-projects",
+            "retrowork-terminal",
+            "retrowork-terminal-view",
+        ],
+    },
+    HeadlessTests {
+        module: "views",
+        crates: &["retrowork-editor", "retrowork-logs"],
+    },
+];
+
+/// What the ids of views, documents, commands and settings begin with, and the packages that
+/// provide them. The longest beginning counts.
+const PROVIDED: &[(&str, &[&str])] = &[
+    ("assistant", &["retrowork-assistant"]),
+    ("cargo", &["retrowork-cargo"]),
+    (
+        "comments",
+        &["retrowork-comments", "retrowork-comments-view"],
+    ),
+    ("devcontainer", &["retrowork-remote"]),
+    ("editor", &["retrowork-editor"]),
+    ("file-finder", &["retrowork-file-finder"]),
+    ("finder", &["retrowork-file-finder"]),
+    ("git", &["retrowork-projects"]),
+    ("language-server", &["retrowork-language-server"]),
+    ("line-tests", &["retrowork-line-tests"]),
+    ("local-history", &["retrowork-local-history"]),
+    ("logs", &["retrowork-logs"]),
+    ("logstats", &["retrowork-log-stats"]),
+    ("projects", &["retrowork-projects"]),
+    ("projects.reload", &["retrowork-editor"]),
+    ("projects.save", &["retrowork-editor"]),
+    ("projects.save-all", &["retrowork-editor"]),
+    ("projects.save-as", &["retrowork-editor"]),
+    ("projects.source", &["retrowork-editor"]),
+    ("remote", &["retrowork-remote"]),
+    ("rust", &["retrowork-rust"]),
+    ("suggestions", &["retrowork-suggestions"]),
+    (
+        "terminal",
+        &["retrowork-terminal", "retrowork-terminal-view"],
+    ),
+    ("test-writer", &["retrowork-test-writer"]),
+];
+
+/// The packages that provide what `id` names: a command, or an element of the window whose
+/// id has that of a view, a document or a setting in it.
+pub fn providers(id: &str) -> &'static [&'static str] {
+    // What follows is data, such as the name of a file.
+    let id = id.split(".node.").next().unwrap_or(id);
+    let id = id.split([':', '/', ' ']).next().unwrap_or(id);
+    let begins = |rest: &str, provided: &str| {
+        (rest.strip_prefix(provided)).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+    };
+    let mut rest = Some(id);
+    while let Some(part) = rest {
+        let found = (PROVIDED.iter())
+            .filter(|(provided, _)| begins(part, provided))
+            .max_by_key(|(provided, _)| provided.len());
+        if let Some((_, packages)) = found {
+            return packages;
+        }
+        rest = part.split_once('.').map(|(_, rest)| rest);
+    }
+    &[]
+}
+
+/// The packages that the headless test `test` names, as a scenario or by its module.
+pub fn named_by_headless(test: &str) -> Option<&'static [&'static str]> {
+    let (module, _) = test.split_once("::").unwrap_or((test, ""));
+    let scenario = (HEADLESS.iter()).find(|scenario| names_module(module, scenario.name));
+    let tests = HEADLESS_TESTS.iter().find(|tests| tests.module == module);
+    (scenario.map(|scenario| scenario.crates)).or_else(|| tests.map(|tests| tests.crates))
+}
+
 /// The headless scenario named `name`.
 pub fn headless(name: &str) -> Option<&'static HeadlessScenario> {
     HEADLESS
@@ -260,17 +459,18 @@ pub fn native(name: &str) -> Option<&'static NativeScenario> {
         .find(|scenario| scenario.name == name)
 }
 
-/// The native scenario declared in the file at `path`, relative to the
+/// The name of the scenario declared in the file at `path`, relative to the
 /// workspace: its module file, or a file in its module's folder.
-pub fn native_declared_in(path: &str) -> Option<&'static NativeScenario> {
+pub fn declared_in(path: &str) -> Option<&'static str> {
     let folder = file!().strip_suffix(".rs")?;
     let inside = Path::new(path).strip_prefix(folder).ok()?;
     let module = inside.components().next()?.as_os_str().to_str()?;
     let module = module.strip_suffix(".rs").unwrap_or(module);
-    NATIVE
-        .iter()
-        .copied()
-        .find(|scenario| names_module(module, scenario.name))
+    let headless = HEADLESS.iter().map(|scenario| scenario.name);
+    let native = NATIVE.iter().map(|scenario| scenario.name);
+    headless
+        .chain(native)
+        .find(|name| names_module(module, name))
 }
 
 /// Element id of `auth.log` in the Sources tree.
@@ -342,4 +542,21 @@ fn choose(ui: &mut Ui<'_>, menu: &str, item: &str) -> Outcome {
     ui.click(&format!("menu.{menu}"))?;
     ui.click(&format!("menu.{menu}.{item}"))?;
     ui.expect_absent(&format!("menu.{menu}.{item}"))
+}
+
+/// Choose the theme through View, checking that the menu handled the click.
+pub fn choose_theme(ui: &mut Ui<'_>, id: &str) -> Outcome {
+    ui.click("menu.view")?;
+    ui.click("menu.view.theme")?;
+    let mark = ui.trace_mark()?;
+    ui.click(&format!("menu.view.theme.{id}"))?;
+    ui.expect_absent("menu.view.theme")?;
+    ui.expect_trace(
+        mark,
+        &[
+            ("ui.mouse_down", ""),
+            ("ui.activate", "menu.view.theme"),
+            ("command.executed", "workbench.choose-theme"),
+        ],
+    )
 }

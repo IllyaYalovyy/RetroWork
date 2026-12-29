@@ -5,6 +5,7 @@ use super::*;
 pub(super) const SCENARIO: HeadlessScenario = HeadlessScenario {
     name: "toolbar-and-shortcut-run-plugin-command",
     proves: "a command contributed by a bundled plugin changes the Output from toolbar and keyboard",
+    crates: &["retrowork-logs", "retrowork-log-stats"],
     start: HeadlessStart::Samples,
     steps: toolbar_and_shortcut_run_plugin_command,
 };

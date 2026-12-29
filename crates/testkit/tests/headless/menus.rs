@@ -1,9 +1,6 @@
 //! The menu bar with the keyboard and the pointer.
 
-use super::{
-    sidebar::{project_window, row},
-    *,
-};
+use super::*;
 
 #[gpui::test]
 fn the_menu_bar_works_from_the_keyboard(cx: &mut TestAppContext) {

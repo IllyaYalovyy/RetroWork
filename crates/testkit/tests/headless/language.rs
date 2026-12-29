@@ -289,7 +289,7 @@ fn written_tests_have_run_before_they_are_listed(cx: &mut TestAppContext) {
             test("a_text", "A text is refused", "double(\"2\");"),
         ] },
     });
-    comments::answer_with(
+    answer_with(
         folder.path(),
         &format!("read -r question\necho '{answer}'\n"),
     );
@@ -413,13 +413,13 @@ fn the_missing_fields_of_a_value_are_added_with_a_key(cx: &mut TestAppContext) {
     ui.press("end").unwrap();
     ui.press_repeatedly("left", 2).unwrap();
     ui.press("ctrl-alt-i").unwrap();
-    // The language server reads the project first.
+    // The language server can name the fields while it still reads the project. It
+    // has their documentation only afterwards.
     ui.allowing(Duration::from_secs(120), |ui| {
-        ui.expect_text_contains(FIRST, "customer")
+        ui.expect_text_contains(FIRST, "customer")?;
+        ui.expect_text_contains("view.suggestions.list.text", "Who pays.")
     })
     .unwrap();
-    ui.expect_text_contains("view.suggestions.list.text", "Who pays.")
-        .unwrap();
     ui.expect_text_contains("doc.source", "Order {}").unwrap();
 
     ui.press("ctrl-alt-i").unwrap();
@@ -492,7 +492,7 @@ fn a_change_made_by_hand_is_repeated_elsewhere(cx: &mut TestAppContext) {
     let folder = tempfile::tempdir().unwrap();
     let workspace = copy_rust_workspace(&folder.path().canonicalize().unwrap());
     let base = [&["init"][..], &["add", "."], &["commit", "-m", "Base"]];
-    review::git(&workspace, &base);
+    git(&workspace, &base);
     let (platform, _) = open_rust_main(&workspace, rust_modules());
     let mut driver = Headless::launch(cx, platform);
     let mut ui = Ui::new(&mut driver);

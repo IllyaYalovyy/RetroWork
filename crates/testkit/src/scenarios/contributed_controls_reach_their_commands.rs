@@ -5,6 +5,7 @@ use super::*;
 pub(super) const SCENARIO: HeadlessScenario = HeadlessScenario {
     name: "contributed-controls-reach-their-commands",
     proves: "the remaining menu items, toolbar buttons, shortcuts and dock tabs do what they say",
+    crates: &["retrowork-logs", "retrowork-log-stats"],
     start: HeadlessStart::Samples,
     steps: contributed_controls_reach_their_commands,
 };

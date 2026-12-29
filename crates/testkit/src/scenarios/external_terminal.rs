@@ -8,6 +8,7 @@ use super::*;
 pub(super) const SCENARIO: HeadlessScenario = HeadlessScenario {
     name: "external-terminal",
     proves: "opens shells from the Project menu, palette and both tree contexts in the correct directory",
+    crates: &["retrowork-projects"],
     start: HeadlessStart::TerminalProject,
     steps: external_terminal,
 };

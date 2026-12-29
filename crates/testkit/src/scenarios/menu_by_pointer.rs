@@ -5,6 +5,7 @@ use super::*;
 pub(super) const SCENARIO: HeadlessScenario = HeadlessScenario {
     name: "menu-by-pointer",
     proves: "menus open, run their command, close on Escape, and occlude what is under them",
+    crates: &["retrowork-logs"],
     start: HeadlessStart::Samples,
     steps: menu_by_pointer,
 };

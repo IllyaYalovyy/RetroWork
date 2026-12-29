@@ -2,6 +2,7 @@
 //! the recovery of unsaved drafts.
 
 use super::*;
+use crate::e2e::io;
 
 /// Element id of the Projects tab in the left dock.
 pub const PROJECTS_TAB: &str = "dock.left.tab.projects.tree";
@@ -318,3 +319,27 @@ pub const BUILD_SELECTOR: &str = "toolbar.projects.build-configuration";
 
 /// Element id of the Run Configuration selector on the toolbar.
 pub const RUN_SELECTOR: &str = "toolbar.projects.run-configuration";
+
+/// Runs Git against a private fixture with host Git configuration disabled.
+pub fn git_fixture(root: &Path, args: &[&str]) -> Outcome<String> {
+    let output = io(
+        std::process::Command::new("git")
+            .current_dir(root)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .args(args)
+            .output(),
+        "run Git for a private fixture",
+    )?;
+    if output.status.success() {
+        String::from_utf8(output.stdout).map_err(|error| error.to_string())
+    } else {
+        Err(format!(
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ))
+    }
+}

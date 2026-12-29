@@ -393,6 +393,7 @@ fn launch<'a>(
         input: setup.input,
         sockets: setup.sockets.clone(),
         fixtures: setup.fixtures.clone(),
+        named_packages: setup.named_packages,
     };
     let tag = if external { "external" } else { "bundled" };
     App::launch_configured(

@@ -5,6 +5,7 @@ use super::{FileChange, HeadlessScenario, HeadlessStart, Outcome, Ui, selected_d
 pub(super) const SCENARIO: HeadlessScenario = HeadlessScenario {
     name: "keyboard-shortcuts",
     proves: "opens and searches Keyboard Shortcuts, edits the keymap, verifies contextual dispatch, warnings and menu hints, and retries after an unreadable replacement",
+    crates: &["retrowork-editor"],
     start: HeadlessStart::Settings,
     steps: run,
 };

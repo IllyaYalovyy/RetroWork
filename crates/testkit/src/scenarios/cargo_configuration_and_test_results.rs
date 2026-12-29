@@ -5,6 +5,7 @@ use super::*;
 pub(super) const SCENARIO: NativeScenario = NativeScenario {
     name: "cargo-configuration-and-test-results",
     proves: "Test Results lists each test with its state, shows what the failed one printed beside the list and opens the place of its failure; reruns by menu and keyboard keep the tested package; a feature added to Release in the configurations dialog and chosen in the Run menu makes Test pass; a run configuration created, renamed, duplicated and deleted in the dialog passes arguments and a machine-local environment value to Run with Debug pinned; the Run menu and the toolbar selectors switch run and build configurations; Stop keeps finished results and names what is missing",
+    crates: &["retrowork-cargo", "retrowork-editor", "retrowork-projects"],
     run: NativeRun::Fresh(cargo_configuration_and_test_results),
     checkpoints: &[
         "configurations",

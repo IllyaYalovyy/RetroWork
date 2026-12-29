@@ -14,20 +14,89 @@ its step with an installation hint.
 | Lints | `cargo clippy --workspace --all-targets -- -D warnings` | any warning |
 | Helper for 64-bit ARM | `cargo check -p retrowork-helper --target aarch64-unknown-linux-musl` | it does not compile |
 | API documentation | `cargo doc --workspace --no-deps` with `scripts/rustdoc-check.sh` as rustdoc, which writes no pages | broken intra-doc links or other rustdoc warnings |
-| Tests | `cargo test --workspace` | any unit, contract, process-plugin, headless GPUI or source-rule test fails. The headless GPUI tests reach the files and programs of their projects through a connection |
+| Choice | `retrowork-choose` | nothing can tell which tests the change can break. The UI tests that it can break run right after this, all others at their usual place |
+| Tests | `cargo test`, `cargo nextest run` | any unit, contract, process-plugin, headless GPUI or source-rule test fails. The headless GPUI tests reach the files and programs of their projects through a connection |
 | UI prerequisites | `scripts/check.sh`, `scripts/prereqs.sh ui` | Xvfb is missing or does not start, or no Vulkan driver |
-| Native E2E | Four parallel `retrowork-e2e --shard INDEX/4` workers on separate Xvfb displays, then `retrowork-e2e --only installed-application` when the install script, application crate or Cargo manifests changed | a worker or scenario fails |
+| Native E2E | Up to four parallel `retrowork-e2e --shard INDEX/COUNT` workers on separate Xvfb displays, first with the chosen scenarios and later with the others, then `retrowork-e2e --only installed-application` when the install script, an application crate, the sample plugin, that scenario or a Cargo manifest changed | a worker or scenario fails |
 | Line coverage | `scripts/test-coverage.sh` and `scripts/coverage.sh` | A test or a gate control fails, cargo-llvm-cov or cargo-nextest is missing, or aggregate line coverage is below 90% in either measured scope |
 | Performance (manual, suspended) | `retrowork-perf` (release) | a metric is over budget, unmeasured or unbudgeted, or the slow-plugin control is not rejected |
 
-`bash scripts/check.sh --fast` stops after the tests; it is not a substitute for the full
-gate. Both keep their whole output in `target/check.log` and
-`target/check-fast.log`, and exit with the gate's status.
+The full gate keeps its whole output in `target/check.log` and the quick check in
+`target/check-fast.log`. Both exit with the status of the check.
 
 Full and fast runs share `target/`, so each takes the lock `target/check.lock`
 before writing anything there. A second run in the same checkout waits up to 10
 seconds, then fails. The lock is released when the run and every process it
 started have exited.
+
+## The quick check
+
+`bash scripts/check.sh --fast` answers for one change, before a review. It runs all static
+checks and then only the tests that the change can break. It stops at the first failure and
+goes from what is closest to the change to what is farthest:
+
+1. the source rules and the tests of the packages that changed;
+2. the headless and then the native UI tests that check these packages;
+3. the tests of the packages that depend on them, directly or through others;
+4. the installed application, when something changed that goes into the installation.
+
+It does not measure coverage, so it is no substitute for the full gate.
+
+`retrowork-choose` makes the choice from the files that differ from main: commits of the
+branch, edits and new files. A manifest in which only a version changed does not count.
+
+| What changed | What runs |
+|---|---|
+| a package | its tests, those of all packages that depend on it, and the UI tests that name it |
+| only the tests of a plugin | these tests |
+| platform, host, workbench or the application | in addition all UI tests, since all go through them |
+| a package that no UI test names | in addition all UI tests |
+| a UI scenario, or a module of the headless suite | that scenario or module |
+| another file of the test kit | all UI tests |
+| documentation, performance budgets | the source rules |
+| anything else, such as a fixture, a script or a dependency; or nothing at all | everything |
+
+Each scenario names the packages it uses in the registry, and `HEADLESS_TESTS` there does
+it for the other headless tests. A UI test that uses a view, a document, a setting or a
+command of a package that it does not name fails and says which name is missing, so the quick
+check cannot leave it out unnoticed. What a package does without any of these, such as an
+answer of the assistant, has to be named by hand. A module of the headless suite that is
+missing there runs for each change to a package. A name that no package has fails the check.
+
+The log says what was chosen and why. The pictures and reports of the chosen native
+scenarios are in `target/e2e`, as after the full gate; the last line says so. When the check
+takes more than five minutes, the log names the packages that depend on the changed ones.
+
+Times on the gate host on 2026-12-29, after a change of one line and with everything else
+built. For the first six the columns give when the tests of the changed package, the headless
+and the native UI tests were through, counted from the start:
+
+| Changed | Its tests | Headless | Native | All |
+|---|---|---|---|---|
+| `rust`, with 4 packages that depend on it | 192 s | 250 s | 291 s | **358 s** |
+| `language-server`, with 5 | 117 s | 186 s | 213 s | **388 s** |
+| `cargo`, with 5 | 113 s | 173 s | 241 s | **411 s** |
+| `projects`, with 16 | 165 s | 262 s | 363 s | **612 s** |
+| `editor`, with 17 | 131 s | 253 s | 355 s | **646 s** |
+| `platform`, with 22 | 210 s | 340 s | 441 s | **754 s** |
+| `external-sample` | | | | **864 s** |
+| `assistant` | | | | 217 s |
+| `comments` | | | | 207 s |
+| `suggestions` | | | | 195 s |
+| `comments-view` | | | | 173 s |
+| `file-finder`, `line-tests` | | | | 166 s |
+| `test-writer` | | | | 159 s |
+| `logs` | | | | 156 s |
+| `terminal` | | | | 153 s |
+| `terminal-view` | | | | 143 s |
+| `remote` | | | | 137 s |
+| `local-history`, `ninja` | | | | 130 s |
+| `log-stats` | | | | 126 s |
+
+The times in bold are above the aim of five minutes. The check is not cut short for them,
+since it would then leave out tests that the change can break. The time of `external-sample`
+is the optimized build of the application, because only the installed application uses it.
+The host and the workbench were not timed; like the platform, they run all UI tests.
 
 ## Size of `target/`
 
@@ -49,6 +118,8 @@ keeps it bounded in three ways:
   used are never deleted, so the next gate does not recompile them; a deleted
   incremental cache only slows the next compile of that crate. Fast runs and
   failed gates never sweep, because they do not use every configuration.
+  Test programs that only the quick check uses are deleted as well; it builds those that it
+  needs again.
 
 After a passing full gate `target/` holds at most 100 GiB (more only if the
 units of one gate alone are larger). The gate prints the retained size in its

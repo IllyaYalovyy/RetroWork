@@ -2,10 +2,10 @@
 # The RetroWork quality gate. `bash scripts/check.sh` runs this.
 #
 #   scripts/check.sh          full gate
-#   scripts/check.sh --fast   static checks and tests that need no window
+#   scripts/check.sh --fast   static checks, and the tests that the change can break
 #
-# Every step must pass. Nothing is skipped: if a tool or a display is
-# missing, the step fails and says what to install.
+# Every step must pass. If a tool or a display is missing, the step fails and
+# says what to install. What the quick check leaves out is in its log.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -99,30 +99,39 @@ print(runner)
 '
 }
 
-native_workers() {
-    local runner=$1 directory="$PWD/target/e2e"
-    local count=${#xvfb_displays[@]} index pid status started shard
-    local -a pids=() statuses=()
-    rm -rf -- "$directory"
+# Runs the given native scenarios on the displays and adds their results to
+# target/e2e. Later rounds keep the results of earlier ones.
+native_round() {
+    local directory="$PWD/target/e2e" begun=$SECONDS
+    local count=${#xvfb_displays[@]} index worker started name
+    local -a chosen=() pids=() reports=() earlier=()
+    for name; do
+        chosen+=(--only "$name")
+    done
+    (( count <= $# )) || count=$#
     mkdir -p "$directory"
+    shopt -s nullglob
+    earlier=("$directory"/worker-*.list)
+    shopt -u nullglob
     started=$(date +%s%3N)
     for ((index = 0; index < count; index++)); do
-        shard="$((index + 1))/$count"
-        echo "Native worker $shard on display ${xvfb_displays[index]}:"
-        "$runner" --list --shard "$shard"
-        RETROWORK_E2E_DISPLAY="${xvfb_displays[index]}" "$runner" --input xtest --shard "$shard" \
-            --artifacts "$directory/worker-$((index + 1))" &
+        worker="$directory/worker-$((${#earlier[@]} + index + 1))"
+        echo "Native ${worker##*/} on display ${xvfb_displays[index]}:"
+        "$runner" --list "${chosen[@]}" --shard "$((index + 1))/$count" | tee "$worker.list"
+        RETROWORK_E2E_DISPLAY="${xvfb_displays[index]}" "$runner" --input xtest "${chosen[@]}" \
+            --shard "$((index + 1))/$count" --artifacts "$worker" &
         pids+=("$!")
+        reports+=("$worker.status")
     done
     # Wait for every worker, even if one fails, so its peers leave their reports.
-    for pid in "${pids[@]}"; do
-        status=0
-        wait "$pid" || status=$?
-        statuses+=("$status")
+    for ((index = 0; index < count; index++)); do
+        local status=0
+        wait "${pids[index]}" || status=$?
+        echo "$status" >"${reports[index]}"
     done
     local merge_status=0
-    python3 scripts/merge-e2e.py "$runner" "$directory" "$started" "${statuses[@]}" || merge_status=$?
-    printf 'Native stage duration: %d s\n' "$((SECONDS - native_started))"
+    python3 scripts/merge-e2e.py "$runner" "$directory" "$started" || merge_status=$?
+    printf 'Native stage duration: %d s\n' "$((SECONDS - begun))"
     return "$merge_status"
 }
 
@@ -161,34 +170,95 @@ main_base() {
     git merge-base HEAD main
 }
 
-# Lists the new files under the given paths that Git does not track yet.
-new_files() {
-    git ls-files --others --exclude-standard -- "$@"
-}
-
-# Lists the files under the given paths that changed since main; fails when
-# the base is unknown.
-changed_since_main() {
-    local base
-    base=$(main_base) || return
-    git diff --name-only "$base" -- "$@" && new_files "$@"
-}
-
-# Succeeds when the scripts for that, an application crate or a Cargo manifest
-# changed since main. Lines that only set a version do not count, so raising
-# the version does not package; a changed dependency still shows in other
-# lines. Fixture projects are not packaged. When the base is unknown, it
-# succeeds.
-packaging_changed() {
-    local -a paths=(scripts/install.sh scripts/build-helpers.sh apps ':(glob)**/Cargo.toml'
-        ':(glob)**/Cargo.lock' ':(exclude)fixtures')
-    local base diff
-    base=$(main_base) || return 0
-    [[ -z $(new_files "${paths[@]}") ]] || return 0
-    diff=$(git diff --unified=0 --text "$base" -- "${paths[@]}") || return 0
+# Succeeds when the given manifest or lock file differs from the commit only in
+# lines that set a version. Every task raises the version, which breaks nothing.
+only_version_changed() {
+    local diff
+    git cat-file -e "$1:$2" 2>/dev/null && [[ -f $2 ]] || return
+    diff=$(git diff --unified=0 --text "$1" -- "$2") || return
     awk '/^(\+\+\+|---) / { next }
         /^[-+]/ && !/^[-+]version = "[^"]*"$/ { changed = 1 }
-        END { exit !changed }' <<<"$diff"
+        END { exit changed }' <<<"$diff"
+}
+
+# Lists the files that differ from main, also those that Git does not track yet
+# and both names of a moved file; fails when the base is unknown.
+changed_since_main() {
+    local base files file
+    base=$(main_base) || return
+    files=$(git -c core.quotepath=off diff --name-only --no-renames "$base" &&
+        git -c core.quotepath=off ls-files --others --exclude-standard) || return
+    while read -r file; do
+        case "$file" in
+            '') ;;
+            Cargo.toml | Cargo.lock | */Cargo.toml | */Cargo.lock)
+                only_version_changed "$base" "$file" || printf '%s\n' "$file"
+                ;;
+            *) printf '%s\n' "$file" ;;
+        esac
+    done <<<"$files"
+}
+
+# Finds out what changed since main and which tests that can break:
+# `changed_packages`, `dependent_packages`, `headless_filter`, `native_chosen` and
+# `package_installed`, which is empty when the installed application is not checked.
+choose_tests() {
+    local listing choice kind value
+    changed_files=()
+    if listing=$(changed_since_main); then
+        [[ -z $listing ]] || mapfile -t changed_files <<<"$listing"
+        choice=$("$tools/retrowork-choose" "${changed_files[@]}") || return
+    else
+        choice=$("$tools/retrowork-choose" --unknown) || return
+    fi
+    changed_packages=() dependent_packages=() native_chosen=() package_installed=
+    while read -r kind value; do
+        case "$kind" in
+            changed) changed_packages+=("$value") ;;
+            dependent) dependent_packages+=("$value") ;;
+            headless) headless_filter=$value ;;
+            native)
+                if [[ $value = installed-application ]]; then
+                    package_installed=yes
+                else
+                    native_chosen+=("$value")
+                fi
+                ;;
+        esac
+    done <<<"$choice"
+}
+
+# Runs the tests of the given packages that a filter of cargo-nextest leaves.
+# The test kit is always among what is built: with other choices of packages Cargo
+# would build many libraries again with other features.
+package_tests() {
+    local filter=$1 name
+    local -a selected=(-p retrowork-testkit)
+    shift
+    for name; do
+        selected+=(-p "$name")
+    done
+    cargo nextest run --locked "${selected[@]}" -E "$filter"
+    cargo test --doc --locked --quiet "${selected[@]}"
+}
+
+# Runs the tests of the headless GPUI suite that a filter leaves. The window
+# reaches its projects as if they were on another computer.
+headless_tests() {
+    RETROWORK_TEST_HELPER=0 cargo nextest run --locked -p retrowork-testkit --test headless \
+        --no-tests=pass -E "$1"
+}
+
+start_displays() {
+    if ! command -v Xvfb >/dev/null; then
+        echo "Xvfb is missing. Fedora: dnf install xorg-x11-server-Xvfb | Debian: apt install xvfb" >&2
+        exit 1
+    fi
+    for ((worker = 0; worker < 4; worker++)); do
+        start_xvfb
+    done
+    export RETROWORK_E2E_DISPLAY="${xvfb_displays[0]}"
+    bash scripts/prereqs.sh ui
 }
 
 step "Free disk space and stale build output (at least 100 GiB free after pruning)"
@@ -213,10 +283,44 @@ step "API documentation (rustdoc, warnings are errors)"
 RUSTDOC="$PWD/scripts/rustdoc-check.sh" RUSTDOCFLAGS="-D warnings" \
     cargo doc --workspace --no-deps --locked --quiet
 
-step "Unit, integration and source-rule tests (the headless GPUI suite runs after coverage)"
-if [[ "$mode" = fast ]]; then
-    cargo test --workspace --locked
+step "Choice of the tests that the change can break"
+runner=$(build_native_runner)
+echo "Native runner: $runner"
+tools=${runner%/*}
+choose_tests
+# Pictures of an earlier run must not pass for those of this one.
+rm -rf -- target/e2e
+
+if [ "$mode" = fast ]; then
+    step "Source rules and the tests of the changed packages"
+    bash scripts/test-install-licenses.sh
+    package_tests 'not binary_id(retrowork-testkit::headless)' "${changed_packages[@]}"
+fi
+
+step "Headless GPUI UI tests that the change can break"
+headless_tests "$headless_filter"
+
+if [ "$mode" = full ] || (( ${#native_chosen[@]} )) || [[ -n $package_installed ]]; then
+    step "Headless X servers and prerequisites for native UI tests"
+    start_displays
+fi
+
+step "Native end-to-end tests that the change can break: real executable, real window, XTEST input"
+if (( ${#native_chosen[@]} )); then
+    native_round "${native_chosen[@]}"
 else
+    echo "None."
+fi
+
+if [ "$mode" = fast ]; then
+    step "Tests of the packages that depend on the changed ones"
+    if (( ${#dependent_packages[@]} )); then
+        package_tests 'not package(retrowork-testkit)' "${dependent_packages[@]}"
+    else
+        echo "None."
+    fi
+else
+    step "Unit, integration and source-rule tests that coverage does not run"
     # llvm-cov exercises the covered packages below. Stable rustdoc runs their doctests here.
     exclude=()
     covered=()
@@ -225,65 +329,64 @@ else
         exclude+=(--exclude "$name")
         covered+=(-p "$name")
     done
-    # The headless UI suite is slow, so it runs after coverage, with the other UI tiers.
     cargo test --workspace --locked "${exclude[@]}" --exclude retrowork-testkit
     cargo test --locked -p retrowork-testkit --lib --bins --test source_rules
     cargo test --doc --locked "${covered[@]}" -p retrowork-testkit
+
+    step "License policy for private path dependencies"
+    bash scripts/test-install-licenses.sh
+
+    step "Line coverage (at least 90% across host, helper, platform, editor, projects, assistant, suggestions, test-writer, line-tests, comments, local-history, file-finder, remote, cargo, ninja, language-server, rust, terminal, logs and log-stats, and at least 90% across host, platform, projects, cargo, logs and log-stats)"
+    bash scripts/test-coverage.sh
+    bash scripts/coverage.sh
+
+    step "All other headless GPUI UI tests"
+    headless_tests "not ($headless_filter)"
+
+    step "All other native end-to-end tests"
+    native_rest=()
+    while read -r name _; do
+        [[ $name = installed-application || " ${native_chosen[*]} " = *" $name "* ]] ||
+            native_rest+=("$name")
+    done < <("$runner" --list)
+    if (( ${#native_rest[@]} )); then
+        native_round "${native_rest[@]}"
+    else
+        echo "None."
+    fi
 fi
-
-if [ "$mode" = fast ]; then
-    printf '\ncheck (fast): passed. Native UI and coverage gates were NOT run; performance is suspended; use `bash scripts/check.sh`.\n'
-    exit 0
-fi
-
-step "License policy for private path dependencies"
-bash scripts/test-install-licenses.sh
-
-step "Line coverage (at least 90% across host, helper, platform, editor, projects, assistant, suggestions, test-writer, line-tests, comments, local-history, file-finder, remote, cargo, ninja, language-server, rust, terminal, logs and log-stats, and at least 90% across host, platform, projects, cargo, logs and log-stats)"
-bash scripts/test-coverage.sh
-bash scripts/coverage.sh
-
-step "Headless GPUI UI tests (the window reaches its projects as if they were on another computer)"
-RETROWORK_TEST_HELPER=0 cargo test --locked -p retrowork-testkit --test headless
-
-step "Headless X servers for UI tests"
-if ! command -v Xvfb >/dev/null; then
-    echo "Xvfb is missing. Fedora: dnf install xorg-x11-server-Xvfb | Debian: apt install xvfb" >&2
-    exit 1
-fi
-for ((worker = 0; worker < 4; worker++)); do
-    start_xvfb
-done
-export RETROWORK_E2E_DISPLAY="${xvfb_displays[0]}"
-
-step "UI test prerequisites"
-bash scripts/prereqs.sh ui
-
-step "Native end-to-end tests: real executable, real window, XTEST input"
-native_started=$SECONDS
-runner=$(build_native_runner)
-echo "Native runner: $runner"
-native_workers "$runner"
 
 step "Packaging: install the release build and run it, when the install script, application crate or Cargo manifests changed"
-if packaging_changed; then
+if [[ -n $package_installed ]]; then
     focused_native installed-application installed-application plugin-output
 else
     echo "Packaging inputs are unchanged since main; the installed application is not checked."
 fi
 
+if [ "$mode" = fast ]; then
+    if (( SECONDS >= 300 )); then
+        printf '\nThis took more than five minutes. The changed packages have %d others that depend on them: %s\n' \
+            "${#dependent_packages[@]}" "${dependent_packages[*]:-none}"
+    fi
+    pictures="No native scenario was chosen, so there are no pictures"
+    if (( ${#native_chosen[@]} )); then
+        pictures="Pictures and reports of the ${#native_chosen[@]} chosen native scenarios: target/e2e"
+    fi
+    if [[ -n $package_installed ]]; then
+        pictures+="; of installed-application: target/e2e-installed-application"
+    fi
+    printf '\ncheck (fast): passed in %d s. Coverage and the tests that the change cannot break were NOT run; `bash scripts/check.sh` runs them. %s\n' \
+        "$SECONDS" "$pictures"
+    exit 0
+fi
+
 step "Evidence: required files present; those of changed scenario modules copied to \$KTASK_ARTIFACT_DIR when set, within budget"
 # A native scenario is under review when its module changed since main.
 evidence_args=(--e2e target/e2e --coverage target/coverage/summary.txt)
-if scenario_listing=$(changed_since_main crates/testkit/src/scenarios); then
-    mapfile -t scenario_files <<<"$scenario_listing"
-    for file in "${scenario_files[@]}"; do
-        [[ -z $file ]] || evidence_args+=(--changed "$file")
-    done
-else
-    echo "Cannot find where this branch left main, so no scenario is under review."
-fi
-cargo run --locked -q -p retrowork-testkit --bin retrowork-evidence -- "${evidence_args[@]}" \
+for file in "${changed_files[@]}"; do
+    evidence_args+=(--changed "$file")
+done
+"$tools/retrowork-evidence" "${evidence_args[@]}" \
     ${KTASK_ARTIFACT_DIR:+--into "$KTASK_ARTIFACT_DIR"}
 
 printf '\nPerformance tests disabled until exclusive host access is available.\n'

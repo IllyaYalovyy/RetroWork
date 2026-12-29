@@ -5,6 +5,11 @@ use super::*;
 pub(super) const SCENARIO: NativeScenario = NativeScenario {
     name: "settings-precedence-and-live-reload",
     proves: "File > Settings… and its shortcut show every setting with a control, and the keyboard is in the field that finds them; a changed value is written into the user's settings file and applies at once, a refused one stays in its field with the reason, and Reset takes a value out of the file again; a value from the project's file comes first, is only shown and limits Find File; a file with mistakes is not applied and each mistake is named while the last valid value stays; the active project's file follows project switches",
+    crates: &[
+        "retrowork-editor",
+        "retrowork-file-finder",
+        "retrowork-projects",
+    ],
     run: NativeRun::Fresh(settings_precedence_and_live_reload),
     checkpoints: &[
         "settings-listed",
@@ -48,23 +53,6 @@ fn find_setting(ui: &mut Ui<'_>, words: &str) -> Outcome {
     ui.expect_focused(SEARCH)?;
     ui.type_text(words)?;
     ui.expect_text(SEARCH, words)
-}
-
-/// Choose the theme through View, checking that the menu handled the click.
-pub fn choose_theme(ui: &mut Ui<'_>, id: &str) -> Outcome {
-    ui.click("menu.view")?;
-    ui.click("menu.view.theme")?;
-    let mark = ui.trace_mark()?;
-    ui.click(&format!("menu.view.theme.{id}"))?;
-    ui.expect_absent("menu.view.theme")?;
-    ui.expect_trace(
-        mark,
-        &[
-            ("ui.mouse_down", ""),
-            ("ui.activate", "menu.view.theme"),
-            ("command.executed", "workbench.choose-theme"),
-        ],
-    )
 }
 
 fn settings_precedence_and_live_reload(ui: &mut Ui<'_>) -> Outcome {

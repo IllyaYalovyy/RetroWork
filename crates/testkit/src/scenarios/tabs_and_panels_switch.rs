@@ -5,6 +5,7 @@ use super::*;
 pub(super) const SCENARIO: HeadlessScenario = HeadlessScenario {
     name: "tabs-and-panels-switch",
     proves: "document tabs, bottom panels, tab close and tree folders respond to clicks",
+    crates: &["retrowork-logs", "retrowork-log-stats"],
     start: HeadlessStart::Samples,
     steps: tabs_and_panels_switch,
 };

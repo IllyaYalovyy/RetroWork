@@ -967,16 +967,6 @@ fn platform_with_source(path: &Path) -> Platform {
     open_test_source(platform, path)
 }
 
-/// Opens the source before the test launches the window.
-pub(crate) fn open_test_source(mut platform: Platform, path: &Path) -> Platform {
-    platform.shell_mut().open_document(
-        retrowork_platform::DocumentKind::literal(retrowork_editor::DOCUMENT_SOURCE),
-        path.to_str().unwrap(),
-    );
-    platform.flush_requests().unwrap();
-    platform
-}
-
 #[gpui::test]
 fn find_and_replace_search_the_source_by_keyboard_and_pointer(cx: &mut TestAppContext) {
     let directory = tempfile::tempdir().unwrap();

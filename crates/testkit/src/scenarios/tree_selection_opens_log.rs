@@ -5,6 +5,7 @@ use super::*;
 pub(super) const SCENARIO: HeadlessScenario = HeadlessScenario {
     name: "tree-selection-opens-log",
     proves: "clicking a tree node changes the centre content",
+    crates: &["retrowork-logs"],
     start: HeadlessStart::Samples,
     steps: tree_selection_opens_log,
 };

@@ -13,6 +13,14 @@ use crate::e2e::{Setup, copy_dir, io};
 pub(super) const SCENARIO: NativeScenario = NativeScenario {
     name: "projects-on-another-computer",
     proves: "a window started with --on brings its helper to another computer; a folder is chosen there from a list and opens as a project; a source is edited and saved there, a terminal runs there and a file is deleted for good, as there is no trash; without a connection the window says so and the user goes on, and what they saved meanwhile is written when the computer is back",
+    crates: &[
+        "retrowork-editor",
+        "retrowork-helper",
+        "retrowork-projects",
+        "retrowork-remote",
+        "retrowork-terminal",
+        "retrowork-terminal-view",
+    ],
     run: NativeRun::OtherComputer(work_there),
     checkpoints: &[
         "folder-there",

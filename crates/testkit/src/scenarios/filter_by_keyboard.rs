@@ -5,6 +5,7 @@ use super::*;
 pub(super) const SCENARIO: HeadlessScenario = HeadlessScenario {
     name: "filter-by-keyboard",
     proves: "a shortcut moves focus to the filter and typed text filters the records",
+    crates: &["retrowork-logs", "retrowork-log-stats"],
     start: HeadlessStart::Samples,
     steps: filter_by_keyboard,
 };

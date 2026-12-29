@@ -6,6 +6,11 @@ use super::*;
 pub(super) const SCENARIO: NativeScenario = NativeScenario {
     name: "project-text-search",
     proves: "Find in Projects lists the matches of what is typed, also in unsaved text and in all open projects, shows each place without leaving the list, and Back leads to where the search began",
+    crates: &[
+        "retrowork-editor",
+        "retrowork-file-finder",
+        "retrowork-projects",
+    ],
     run: NativeRun::Fresh(project_text_search),
     checkpoints: &[
         "first-match",

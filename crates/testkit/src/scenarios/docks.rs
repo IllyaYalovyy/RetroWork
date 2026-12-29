@@ -147,3 +147,70 @@ pub fn expect_arranged_docks(ui: &mut Ui<'_>) -> Outcome {
     )?;
     ui.expect_selected(PROJECTS_TAB, true)
 }
+
+/// Shows the API log below the authentication log, makes the lower group
+/// larger from the Window menu and gives the upper group the focus with the
+/// authentication log in front.
+pub fn arrange_groups(ui: &mut Ui<'_>) -> Outcome {
+    choose_for_tab(ui, TAB_API, "split-down", "view.split-down")?;
+    ui.expect_selected(&second_api_tab(), true)?;
+    expect_axis(ui, false)?;
+    choose(ui, "window", "grow-group")?;
+    ui.click(TAB_AUTH)?;
+    ui.expect_selected(TAB_AUTH, true)?;
+    ui.expect_selected("doc.group", true)?;
+    expect_group_shares(ui)
+}
+
+/// Checks the groups [`arrange_groups`] left behind.
+pub fn expect_arranged_groups(ui: &mut Ui<'_>) -> Outcome {
+    ui.expect_selected(&second_api_tab(), true)?;
+    ui.expect_selected("doc.group", true)?;
+    ui.expect_selected("doc2.group", false)?;
+    expect_axis(ui, false)?;
+    expect_group_shares(ui)
+}
+
+/// Right-clicks `tab` and chooses `item` of its context menu, which runs
+/// `command`.
+pub(super) fn choose_for_tab(ui: &mut Ui<'_>, tab: &str, item: &str, command: &str) -> Outcome {
+    ui.right_click(tab)?;
+    choose_context(ui, "context.tab", item, command)
+}
+
+/// Waits until the second group is beside the first, to its right when
+/// `right`, or else below it.
+pub(super) fn expect_axis(ui: &mut Ui<'_>, right: bool) -> Outcome {
+    let what = if right { "on the right" } else { "below" };
+    ui.wait_for(&format!("the second group {what}"), |snapshot| {
+        let (Some(first), Some(second)) = (snapshot.find("doc.group"), snapshot.find("doc2.group"))
+        else {
+            return false;
+        };
+        let (first, second) = (first.bounds, second.bounds);
+        if right {
+            (second.x - (first.x + first.width)).abs() <= 2. && (second.y - first.y).abs() <= 1.
+        } else {
+            (second.y - (first.y + first.height)).abs() <= 2. && (second.x - first.x).abs() <= 1.
+        }
+    })
+    .map(drop)
+}
+
+/// The id of the tab of the API log in the second group.
+fn second_api_tab() -> String {
+    format!("doc2{}", &TAB_API["doc".len()..])
+}
+
+/// Waits until the upper group takes 40% of the document area.
+fn expect_group_shares(ui: &mut Ui<'_>) -> Outcome {
+    ui.wait_for("the upper group to take 40% of the area", |snapshot| {
+        let (Some(first), Some(second)) = (snapshot.find("doc.group"), snapshot.find("doc2.group"))
+        else {
+            return false;
+        };
+        let (first, second) = (first.bounds.height, second.bounds.height);
+        (first - 0.4 * (first + second)).abs() <= 1.5
+    })
+    .map(drop)
+}

@@ -544,6 +544,8 @@ pub struct Setup {
     /// `fixtures/<name>`, so scenarios can open them by relative path and
     /// build them without touching the originals.
     pub fixtures: PathBuf,
+    /// The packages that the scenario names in the registry, if it is one.
+    pub named_packages: Option<&'static [&'static str]>,
 }
 
 /// What the steps of a scenario that starts the application more than once
@@ -690,6 +692,7 @@ pub struct App<'a> {
     size: (u16, u16),
     scale: f32,
     input: InputBackend,
+    named_packages: Option<&'static [&'static str]>,
     /// Control explicitly held for a pointer interaction.
     control_held: bool,
     /// Directory for this instance's evidence.
@@ -871,6 +874,7 @@ impl<'a> App<'a> {
             size,
             scale: snapshot.scale,
             input: setup.input,
+            named_packages: setup.named_packages,
             control_held: false,
             evidence: evidence.to_owned(),
             screenshots: Vec::new(),
@@ -1840,6 +1844,10 @@ impl UiDriver for App<'_> {
                 Ok(())
             }
         }
+    }
+
+    fn named_packages(&self) -> Option<&'static [&'static str]> {
+        self.named_packages
     }
 
     fn pause(&mut self) {

@@ -5,6 +5,7 @@ use super::*;
 pub(super) const SCENARIO: HeadlessScenario = HeadlessScenario {
     name: "declarative-package-contributions",
     proves: "menu items and shortcuts from a data-only package drive a module's command",
+    crates: &["retrowork-logs"],
     start: HeadlessStart::Samples,
     steps: declarative_package_contributions,
 };

@@ -1901,7 +1901,7 @@ has no single default set.
 | Command | What it runs |
 |---|---|
 | `bash scripts/check.sh` | The full gate: all checks below except suspended performance tests. Fails if any step fails or cannot run. |
-| `bash scripts/check.sh --fast` | Formatting, Clippy, rustdoc, all `cargo test` suites. No window needed. |
+| `bash scripts/check.sh --fast` | Formatting, Clippy and rustdoc for everything, then only the tests and UI scenarios that the changes since main can break. The log says what was chosen and why. See [the quick check](docs/quality.md#the-quick-check). |
 | `cargo test --workspace` | Unit, integration, headless GPUI and source-rule tests. |
 | `cargo run -p retrowork-testkit --bin retrowork-e2e` | Real windows driven by XTEST: one scenario for each everyday Rust workflow. Add `-- --only installed-application` for the installed release application, which needs `cargo-about`. |
 | `cargo run --release -p retrowork-testkit --bin retrowork-perf` | Manual exclusive-host run; suspended from the default gate. Budgets remain in `perf/budgets.toml`. |

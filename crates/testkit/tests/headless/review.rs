@@ -24,19 +24,6 @@ fn id(rest: &str) -> String {
     format!("{FILE}{rest}")
 }
 
-/// Runs Git commands in `root`.
-pub(super) fn git(root: &Path, commands: &[&[&str]]) {
-    let identity = [
-        "-c",
-        "user.name=RetroWork",
-        "-c",
-        "user.email=test@example.invalid",
-    ];
-    for args in commands {
-        git_fixture(root, &[&identity, *args].concat()).unwrap();
-    }
-}
-
 /// Commits files in `root`, changes them, and opens their review. With a
 /// `branch` the changes are committed there.
 fn review_window(cx: &mut TestAppContext, root: &Path, branch: Option<&str>) -> Headless {
