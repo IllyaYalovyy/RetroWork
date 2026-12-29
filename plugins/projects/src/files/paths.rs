@@ -7,6 +7,7 @@ use std::{
 
 use retrowork_host::{
     RawPath,
+    files::{Files, Kind},
     place::Place,
     task::{self, ProcessSpec},
     work::{Lost, Question},
@@ -160,17 +161,40 @@ impl Question for Delete {
         }
         let files = place.files();
         // A link is deleted and not what it leads to.
-        let is_folder = (files.symlink_metadata(&self.path)).map(|found| found.is_dir());
-        let deleted = is_folder.and_then(|is_folder| match is_folder {
-            true => files.remove_dir_all(&self.path),
-            false => files.remove_file(&self.path),
-        });
-        deleted.map_err(|error| error.to_string())
+        let is_folder = (files.symlink_metadata(&self.path)).is_ok_and(|found| found.is_dir());
+        if !is_folder {
+            let deleted = files.remove_file(&self.path);
+            return deleted.map_err(|error| error.to_string());
+        }
+        let (all, _) = files_in(files, &self.path);
+        files.remove_dir_all(&self.path).map_err(|error| {
+            let (left, first) = files_in(files, &self.path);
+            // It is where the deletion has ended.
+            let place = first.map_or(String::new(), |path| format!(" at {}", path.display()));
+            format!(
+                "{error}{place}. {} of its {all} files are deleted",
+                all - left.min(all)
+            )
+        })
     }
 
     fn lost(lost: Lost) -> Self::Answer {
         Err(lost.into())
     }
+}
+
+/// How many files are in `folder` and below it, and the first one in the order in which
+/// they are deleted.
+fn files_in(files: &Files, folder: &Path) -> (usize, Option<PathBuf>) {
+    let entries = files.read_dir(folder).into_iter().flatten().flatten();
+    entries.fold((0, None), |(count, first), entry| {
+        let path = folder.join(entry.name);
+        let (more, inner) = match entry.kind {
+            Kind::Folder => files_in(files, &path),
+            _ => (1, Some(path)),
+        };
+        (count + more, first.or(inner))
+    })
 }
 
 /// How to move something to the trash. An address can have any name, also one that is no text.
@@ -192,10 +216,10 @@ fn move_to_trash(place: &Place, spec: &ProcessSpec) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::BTreeSet, ffi::OsStr, fs, os::unix::ffi::OsStrExt as _, sync::Arc};
+    use std::{collections::BTreeSet, ffi::OsStr, fs, io, os::unix::ffi::OsStrExt as _, sync::Arc};
 
     use retrowork_host::{
-        files::{FileSystem as _, Memory},
+        files::{Access, FileSystem as _, Guarded, Memory},
         work::Works,
     };
 
@@ -391,5 +415,33 @@ mod tests {
         assert_eq!(delete("/work/b.rs"), Ok(()));
         assert!(files.read_dir(Path::new("/work")).unwrap().next().is_none());
         assert!(delete("/work/b.rs").is_err());
+    }
+
+    #[test]
+    fn a_folder_that_is_deleted_half_way_tells_where_that_ended() {
+        let whole = computer(&[
+            "/work/deep/",
+            "/work/a.rs",
+            "/work/deep/b.rs",
+            "/work/deep/kept.rs",
+            "/work/z.rs",
+        ]);
+        let guarded = Guarded::new(whole.files().clone(), |access, path| {
+            match access == Access::Change && path.ends_with("kept.rs") {
+                true => Err(io::ErrorKind::PermissionDenied.into()),
+                false => Ok(()),
+            }
+        });
+        let place = Place::without_programs(Arc::new(guarded), Works::default());
+        let path = PathBuf::from("/work").into();
+        let delete = Delete {
+            path,
+            for_good: true,
+        };
+        assert_eq!(
+            delete.answer(&place),
+            Err("permission denied at /work/deep/kept.rs. 2 of its 4 files are deleted".into())
+        );
+        assert!(whole.files().exists(Path::new("/work/z.rs")));
     }
 }

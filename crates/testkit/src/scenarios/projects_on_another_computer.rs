@@ -12,11 +12,12 @@ use crate::e2e::{Setup, copy_dir, io};
 
 pub(super) const SCENARIO: NativeScenario = NativeScenario {
     name: "projects-on-another-computer",
-    proves: "a window started with --on brings its helper to another computer; a folder is chosen there from a list and opens as a project; a source is edited and saved there and a terminal runs there; without a connection the window says so and the user goes on, and what they saved meanwhile is written when the computer is back",
+    proves: "a window started with --on brings its helper to another computer; a folder is chosen there from a list and opens as a project; a source is edited and saved there, a terminal runs there and a file is deleted for good, as there is no trash; without a connection the window says so and the user goes on, and what they saved meanwhile is written when the computer is back",
     run: NativeRun::OtherComputer(work_there),
     checkpoints: &[
         "folder-there",
         "edited-there",
+        "deleted-there",
         "no-connection",
         "back-again",
     ],
@@ -44,6 +45,12 @@ exec env RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_HOME="${CARGO_HOME:-$
     HOME="$computer/home" TMPDIR="$COMPUTER_TMPDIR" SHELL=/bin/sh sh -c "$command"
 "#;
 
+/// The tool for the trash on that computer, where a disk has none.
+const TRASH: &str = r#"#!/bin/sh
+echo "gio: $3: Trashing on system internal mounts is not supported" >&2
+exit 1
+"#;
+
 /// Creates another computer in `directory`, with the fixture `workspace` in its home
 /// folder. Returns the application that finds a helper for it beside itself, and what
 /// has to be added to the command that starts it.
@@ -52,7 +59,7 @@ pub fn seed_computer(
     setup: &Setup,
 ) -> Outcome<(PathBuf, impl FnOnce(&mut Command))> {
     let computer = directory.join("computer");
-    let (app, ssh) = (computer.join("app"), computer.join("bin/ssh"));
+    let app = computer.join("app");
     for folder in ["app/helpers", "bin"] {
         io(
             fs::create_dir_all(computer.join(folder)),
@@ -63,11 +70,14 @@ pub fn seed_computer(
         &setup.fixtures.join("workspace"),
         &computer.join("home/workspace"),
     )?;
-    io(fs::write(&ssh, SSH), "write the way to the computer")?;
-    io(
-        fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700)),
-        "make the way to the computer executable",
-    )?;
+    for (tool, script) in [("ssh", SSH), ("gio", TRASH)] {
+        let tool = computer.join("bin").join(tool);
+        io(fs::write(&tool, script), "write a tool of the computer")?;
+        io(
+            fs::set_permissions(&tool, fs::Permissions::from_mode(0o700)),
+            "make a tool of the computer executable",
+        )?;
+    }
     let program = app.join("retrowork");
     io(
         fs::hard_link(&setup.demo, &program),
@@ -137,6 +147,28 @@ fn work_there(ui: &mut Ui<'_>) -> Outcome {
         text.ends_with("/computer/home/workspace\n")
     })?;
     ui.checkpoint("edited-there")?;
+
+    browse_files(ui, "app")?;
+    ui.click(&file_node("app/build.rs"))?;
+    ui.press("delete")?;
+    ui.expect_text_contains("dialog.delete-file.message", "to the trash")?;
+    ui.press("enter")?;
+    let question = "dialog.delete-for-good.message";
+    ui.expect_text_contains(question, "This deletes the file for good.")?;
+    ui.checkpoint("deleted-there")?;
+    // Enter does nothing that cannot be undone.
+    ui.press("enter")?;
+    ui.expect_absent(question)?;
+    ui.visible(&file_node("app/build.rs"))?;
+    ui.press("delete")?;
+    ui.expect_present("dialog.delete-file.message")?;
+    ui.press("enter")?;
+    ui.expect_present(question)?;
+    ui.click("dialog.delete-for-good.confirm")?;
+    ui.expect_absent(&file_node("app/build.rs"))?;
+    if ui.read_file("computer/home/workspace/app/build.rs").is_ok() {
+        return Err("the file is still there".into());
+    }
 
     ui.change_file("computer/away", FileChange::Write(""))?;
     let connected = ui.read_file("computer/connected")?;
