@@ -16,7 +16,7 @@ use std::{
 use retrowork_host::streams::pass_on;
 use serde_json::{Value, json};
 
-use crate::files::TOOLS;
+use crate::{VERSION, files::TOOLS};
 
 /// The first argument of a program that passes messages on. The path of the socket follows.
 const SERVE: &str = "--serve-project-files";
@@ -139,7 +139,7 @@ fn result(use_tool: &Tools<'_>, request: &Value) -> Option<Value> {
         "initialize" => json!({
             "protocolVersion": parameters["protocolVersion"],
             "capabilities": { "tools": {} },
-            "serverInfo": { "name": "retrowork", "version": env!("CARGO_PKG_VERSION") },
+            "serverInfo": { "name": "retrowork", "version": VERSION.to_string() },
         }),
         "ping" => json!({}),
         "tools/list" => {

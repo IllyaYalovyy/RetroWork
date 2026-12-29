@@ -44,6 +44,8 @@ pub use serve::serve_files;
 
 /// Module id.
 pub const MODULE_ID: &str = "retrowork.assistant";
+/// What the module tells about its version, also to the program of a model.
+const VERSION: Version = Version::new(0, 1, 0);
 
 /// Names who answers.
 const PROVIDER: &str = "assistant.provider";
@@ -293,7 +295,7 @@ pub struct AssistantModule;
 
 impl Module for AssistantModule {
     fn manifest(&self) -> ModuleManifest {
-        ModuleManifest::bundled(MODULE_ID, "Assistant", Version::new(0, 1, 0))
+        ModuleManifest::bundled(MODULE_ID, "Assistant", VERSION)
     }
 
     fn works(&self, works: &mut Works) {

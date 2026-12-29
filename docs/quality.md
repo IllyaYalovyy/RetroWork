@@ -9,7 +9,7 @@ its step with an installation hint.
 | Step | Command | Fails when |
 |---|---|---|
 | Disk space | `scripts/prune-target.sh` | fewer than 100 GiB are free after stale build output is removed |
-| Build prerequisites | `scripts/prereqs.sh build` | a compiler, a Rust target for the helpers, OpenSSH, Podman, Ninja, `pkg-config` module, rustfmt or Clippy is missing |
+| Build prerequisites | `scripts/prereqs.sh build` | a compiler, a Rust target for the helpers, OpenSSH, Podman, Ninja, `pkg-config` module, rustfmt, Clippy or cargo-nextest is missing |
 | Formatting | `cargo fmt --all -- --check` | any file is not formatted |
 | Lints | `cargo clippy --workspace --all-targets -- -D warnings` | any warning |
 | Helper for 64-bit ARM | `cargo check -p retrowork-helper --target aarch64-unknown-linux-musl` | it does not compile |
@@ -17,7 +17,7 @@ its step with an installation hint.
 | Tests | `cargo test --workspace` | any unit, contract, process-plugin, headless GPUI or source-rule test fails. The headless GPUI tests reach the files and programs of their projects through a connection |
 | UI prerequisites | `scripts/check.sh`, `scripts/prereqs.sh ui` | Xvfb is missing or does not start, or no Vulkan driver |
 | Native E2E | Four parallel `retrowork-e2e --shard INDEX/4` workers on separate Xvfb displays, then `retrowork-e2e --only installed-application` when the install script, application crate or Cargo manifests changed | a worker or scenario fails |
-| Line coverage | `scripts/test-coverage.sh` and `scripts/coverage.sh` | A gate control fails, cargo-llvm-cov is missing, or aggregate line coverage is below 90% in either measured scope |
+| Line coverage | `scripts/test-coverage.sh` and `scripts/coverage.sh` | A test or a gate control fails, cargo-llvm-cov or cargo-nextest is missing, or aggregate line coverage is below 90% in either measured scope |
 | Performance (manual, suspended) | `retrowork-perf` (release) | a metric is over budget, unmeasured or unbudgeted, or the slow-plugin control is not rejected |
 
 `bash scripts/check.sh --fast` stops after the tests; it is not a substitute for the full
@@ -31,8 +31,7 @@ started have exited.
 
 ## Size of `target/`
 
-Cargo never removes build output of old configurations, and every version
-bump adds new ones, so `target/` once grew to 1.1 TB. `scripts/prune-target.sh`
+Cargo never removes build output of old configurations, so `target/` once grew to 1.1 TB. `scripts/prune-target.sh`
 keeps it bounded in three ways:
 
 - The first step of the gate deletes Cargo unit folders, incremental caches
@@ -41,8 +40,9 @@ keeps it bounded in three ways:
   100 GiB are free on the disk.
 - A full gate then marks the start of its run. The disk is mounted with
   `relatime`, which records a read only when the access time is not later than
-  the change time, so the script first resets each unit's fingerprint access
-  time to its own value to make the next read visible.
+  the change time, so the script first sets the permissions of each unit's
+  fingerprint to what they are, which counts as a change, to make the next
+  read visible.
 - At the end of a passing full gate, when `target/` is above **100 GiB**, the
   script deletes the units the run did not read, then the least recently
   written incremental caches until `target/` is below the limit. Units the gate
@@ -93,7 +93,11 @@ Each percentage is the sum of covered lines divided by the sum of measured
 lines in that scope. A scope at exactly 90% meets its floor. The gate tests
 both independent failures and the exact boundary with controlled inputs.
 
-Cargo-llvm-cov runs the twenty packages' unit and integration tests once. When a
+Cargo-llvm-cov builds the twenty packages' unit and integration tests and
+`cargo-nextest` runs each of them once, in a process of its own and as many at a time as
+there are processors. The build in `target/llvm-cov-target` is kept between runs, so only
+what changed is built again. The report reads every program in that folder, so the script
+first deletes the ones that Cargo did not name in this run: they are of older sources. When a
 test kills a program that is just writing its counts, these are left out, which can
 only lower the percentages. The Cargo tests run real `cargo` on fixture copies with
 coverage instrumentation disabled for fixture builds. The workbench, demo and test kit

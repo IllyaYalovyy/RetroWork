@@ -10,8 +10,12 @@ cd "$fixture"
 # Supply controlled counts in the same format as the project's LCOV export.
 cargo() {
     case "$1 $2" in
-        'llvm-cov --version'|'llvm-cov report') return 0 ;;
-        'llvm-cov --locked') ;;
+        'llvm-cov --version'|'nextest --version'|'llvm-cov clean') return 0 ;;
+        'llvm-cov nextest')
+            printf '{"reason":"compiler-artifact","executable":"%s"}\n' "$PWD/scripts/coverage.sh"
+            return 0
+            ;;
+        'llvm-cov report') [[ " $* " == *' --lcov '* ]] || return 0 ;;
         *) return 2 ;;
     esac
     local package

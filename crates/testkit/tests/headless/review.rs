@@ -1093,10 +1093,10 @@ fn a_commit_from_the_history_is_reviewed(cx: &mut TestAppContext) {
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path().canonicalize().unwrap();
     let mut driver = review_window(cx, &root, Some("topic"));
-    fs::write(root.join("other.txt"), "one\nII\n").unwrap();
-    git(&root, &[&["commit", "-a", "-m", "Numbers"]]);
     let mut ui = Ui::new(&mut driver);
     ui.expect_text("doc.review.base", "main").unwrap();
+    fs::write(root.join("other.txt"), "one\nII\n").unwrap();
+    git(&root, &[&["commit", "-a", "-m", "Numbers"]]);
 
     // The list has the keyboard. Enter goes on in the review.
     ui.press("ctrl-alt-y").unwrap();

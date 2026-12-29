@@ -678,6 +678,14 @@ fn commands_act_on_the_cursor_the_editor_shows(cx: &mut TestAppContext) {
     assert_eq!(session.cursor(), retrowork_platform::TextPoint::new(2, 5));
 }
 
+/// Waits until the settings file holds `text`. It is written in the background.
+fn expect_setting(ui: &mut Ui<'_>, text: &str) {
+    ui.expect_file_with("settings.toml", &format!("with {text:?}"), |settings| {
+        settings.contains(text)
+    })
+    .unwrap();
+}
+
 /// Opens each of `files` as a source document in a platform that has the
 /// editor and the workbench's settings, reading user settings from `settings`.
 fn editing_platform(settings: &Path, files: &[&Path]) -> Platform {
@@ -844,6 +852,7 @@ fn desktop_themes_apply_from_view_and_keep_the_open_editor(cx: &mut TestAppConte
     let file = directory.path().join("main.rs");
     fs::write(&file, "fn main() {}").unwrap();
     let mut driver = Headless::launch(cx, editing_platform(&settings, &[&file]));
+    driver.files = Some(directory.path().to_owned());
     let mut ui = Ui::new(&mut driver);
     ui.click("doc.source").unwrap();
     ui.press("ctrl-end").unwrap();
@@ -872,8 +881,7 @@ fn desktop_themes_apply_from_view_and_keep_the_open_editor(cx: &mut TestAppConte
     ] {
         let id = name.to_lowercase().replace(' ', "-");
         scenarios::choose_theme(&mut ui, &id).unwrap();
-        let saved = fs::read_to_string(&settings).unwrap();
-        assert!(saved.contains(&format!("theme = \"{name}\"")), "{saved}");
+        expect_setting(&mut ui, &format!("theme = \"{name}\""));
         ui.expect_text("doc.source", "fn main() {} // draft")
             .unwrap();
         cx.read(|cx| {
@@ -917,6 +925,7 @@ fn the_window_is_zoomed_as_a_whole(cx: &mut TestAppContext) {
     let file = directory.path().join("main.rs");
     fs::write(&file, "fn main() {}\n").unwrap();
     let mut driver = Headless::launch(cx, editing_platform(&settings, &[&file]));
+    driver.files = Some(directory.path().to_owned());
     let mut ui = Ui::new(&mut driver);
     ui.click("doc.source").unwrap();
     let heights = |ui: &mut Ui<'_>| {
@@ -937,8 +946,7 @@ fn the_window_is_zoomed_as_a_whole(cx: &mut TestAppContext) {
             "{normal} became {zoomed}"
         );
     }
-    let written = fs::read_to_string(&settings).unwrap();
-    assert!(written.contains("scale = 150"), "{written}");
+    expect_setting(&mut ui, "scale = 150");
 
     ui.click("menu.view").unwrap();
     ui.click("menu.view.zoom").unwrap();
@@ -1194,6 +1202,7 @@ fn text_is_zoomed_folded_and_typed_in_several_places(cx: &mut TestAppContext) {
     let text = "count\nmain() {\n    all=\"$count $count\"\n    discount\n}\n";
     fs::write(&path, format!("{text}# {}\n# end\n", "long ".repeat(100))).unwrap();
     let mut driver = Headless::launch(cx, editing_platform(&settings, &[&path]));
+    driver.files = Some(directory.path().to_owned());
     let mut ui = Ui::new(&mut driver);
     ui.click("doc.source").unwrap();
     ui.press("ctrl-home").unwrap();
@@ -1239,8 +1248,7 @@ fn text_is_zoomed_folded_and_typed_in_several_places(cx: &mut TestAppContext) {
     ui.press("alt-z").unwrap();
     ui.press("down").unwrap();
     ui.expect_text("doc.source", "# end").unwrap();
-    let written = fs::read_to_string(&settings).unwrap();
-    assert!(written.contains("soft-wrap = false"), "{written}");
+    expect_setting(&mut ui, "soft-wrap = false");
 }
 
 /// Offers names at the caret of the active document.

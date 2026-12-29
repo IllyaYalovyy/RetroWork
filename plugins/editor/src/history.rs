@@ -92,15 +92,16 @@ impl History {
 
     /// Where the user is: the cursor of the active source document, or of the
     /// last one while something else is in front. Before that document has loaded
-    /// it is the place that a step went to there, or `None`.
+    /// and shown its cursor it is the place that a step went to there, or `None`.
     fn current(&self, shell: &Shell) -> Option<Location> {
         let document = (shell.active_document())
             .filter(|document| document.kind.as_str() == DOCUMENT_SOURCE)
             .or_else(|| shell.document(self.last_source.get()?))?;
-        if document.provider.loaded() != Some(Ok(())) {
+        let is_loaded = document.provider.loaded() == Some(Ok(()));
+        let Some(point) = shell.cursor(document.id).filter(|_| is_loaded) else {
             let place = self.went_to.borrow().clone();
             return place.filter(|place| place.resource == document.resource);
-        }
+        };
         let host = if shell.active_document().map(|active| active.id) == Some(document.id) {
             host_of(shell, document.id)
         } else {
@@ -108,7 +109,7 @@ impl History {
         };
         Some(Location {
             resource: document.resource.clone(),
-            point: shell.cursor(document.id)?,
+            point,
             host,
         })
     }

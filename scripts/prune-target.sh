@@ -45,17 +45,33 @@ if [[ ${1:-} = --report ]]; then
     exit 0
 fi
 
+# Unit folders are <profile>/build/<package>/<hash> and incremental caches are
+# <profile>/incremental/<cache>, also below the folder of a target. There are
+# thousands of them, so each list comes from one walk.
+build_folders=(target/*/build target/*/*/build)
+incremental_folders=(target/*/incremental target/*/*/incremental)
+
 # Each unit has one dep-* fingerprint file that Cargo reads whenever it reuses
 # the unit.
 unit_marks() {
     find target -path '*/build/*/*/fingerprint/dep-*' -type f "$@"
 }
 
+# Prints the folders at a depth of a folder that hold nothing which meets the
+# conditions.
+entries_without() {
+    local folder=$1 depth=$2
+    shift 2
+    comm -23 <(find "$folder" -mindepth "$depth" -maxdepth "$depth" -type d -printf '%P\n' | sort) \
+        <(find "$folder" -mindepth "$depth" "$@" -printf '%P\n' | cut -d/ -f "1-$depth" | sort -u) |
+        sed "s|^|$folder/|"
+}
+
 if [[ ${1:-} = --arm ]]; then
     # relatime records a read only when the access time is not later than the
-    # change time, and setting a time to its own value changes the change time.
+    # change time, and setting the permissions changes that, also to the same ones.
     touch "$stamp"
-    unit_marks -exec touch -a -r {} {} \;
+    unit_marks -exec chmod u+r {} +
     exit 0
 fi
 
@@ -74,8 +90,10 @@ if [[ ${1:-} = --sweep ]]; then
         # A removed cache only slows the next compile of that one crate.
         while (( total_kib > limit_kib )) && read -r _ cache; do
             remove "$cache"
-        done < <(for cache in target/*/incremental/* target/*/*/incremental/*; do
-            printf '%s %s\n' "$(find "$cache" -type f -printf '%T@\n' | sort -n | tail -1)" "$cache"
+        done < <(for folder in "${incremental_folders[@]}"; do
+            find "$folder" -mindepth 2 -type f -printf '%T@ %P\n' | cut -d/ -f1 |
+                awk -v folder="$folder" '$1 > last[$2] { last[$2] = $1 }
+                    END { for (cache in last) printf "%s %s/%s\n", last[cache], folder, cache }'
         done | sort -n)
     fi
     report
@@ -83,19 +101,16 @@ if [[ ${1:-} = --sweep ]]; then
     exit 0
 fi
 
-# Unit folders are target/<profile>/build/<package>/<hash> and
-# target/<other>/<profile>/build/<package>/<hash>.
-shopt -s nullglob
-for unit in target/*/build/*/* target/*/*/build/*/*; do
-    [[ -d $unit/fingerprint ]] || continue
-    if [[ -z $(find "$unit/fingerprint" -type f \( -atime "-$keep_days" -o -mtime "-$keep_days" \) -print -quit) ]]; then
-        rm -rf -- "$unit"
-    fi
+for folder in "${build_folders[@]}"; do
+    while read -r unit; do
+        [[ ! -d $unit/fingerprint ]] || rm -rf -- "$unit"
+    done < <(entries_without "$folder" 2 -path '*/fingerprint/*' -type f \
+        \( -atime "-$keep_days" -o -mtime "-$keep_days" \))
 done
-for cache in target/*/incremental/* target/*/*/incremental/*; do
-    if [[ -z $(find "$cache" -mtime "-$keep_days" -print -quit) ]]; then
+for folder in "${incremental_folders[@]}"; do
+    while read -r cache; do
         rm -rf -- "$cache"
-    fi
+    done < <(entries_without "$folder" 1 -mtime "-$keep_days")
 done
 for run in target/e2e target/e2e-* target/perf target/perf-* target/mvp-fixture target/tmp target/check-native-*; do
     if [[ -d $run && -z $(find "$run" -mtime "-$keep_days" -print -quit) ]]; then

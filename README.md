@@ -96,7 +96,8 @@ Checked on Fedora 45, x86_64, in a COSMIC Wayland session (see
 - For Test with Coverage and the development coverage gate, install
   `cargo-llvm-cov` 0.9 with `cargo install cargo-llvm-cov --locked --version '^0.9'`
   and add `llvm-tools-preview` with `rustup component add llvm-tools-preview`
-  for the Rust toolchain that runs the tests.
+  for the Rust toolchain that runs the tests. The gate also needs `cargo-nextest`:
+  `cargo install cargo-nextest --locked`.
 
 `bash scripts/prereqs.sh build` reports exactly what is missing and installs nothing.
 

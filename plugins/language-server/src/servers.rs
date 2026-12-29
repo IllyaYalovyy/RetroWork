@@ -3436,7 +3436,7 @@ fn initialize_params(root: &Path, root_uri: Uri, options: Value) -> InitializePa
         },
         client_info: Some(ClientInfo {
             name: "RetroWork".into(),
-            version: Some(env!("CARGO_PKG_VERSION").into()),
+            version: None,
         }),
         ..InitializeParams::default()
     }

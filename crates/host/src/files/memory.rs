@@ -725,18 +725,36 @@ impl State {
         )
     }
 
+    /// The nodes on the way to a path without links, each with the rest of the path.
+    fn nodes_along<'a>(&self, path: &'a Path) -> Vec<(u64, &'a Path)> {
+        let mut left = path.components();
+        left.next();
+        let mut found = vec![(ROOT, left.as_path())];
+        let mut node = ROOT;
+        while let Some(name) = left.next()
+            && let Contents::Folder(entries) = &self.node(node).contents
+            && let Some(next) = entries.get(name.as_os_str())
+        {
+            node = *next;
+            found.push((node, left.as_path()));
+        }
+        found
+    }
+
     /// The events of a change at `path` for the watchers that follow it.
     fn tell(&self, kind: EventKind, path: &Path) -> Deliveries {
         let mut deliveries = Deliveries::default();
+        if self.watches.is_empty() {
+            return deliveries;
+        }
+        let along = self.nodes_along(path);
         for watches in self.watches.values() {
             for (given, (node, depth)) in &watches.paths {
-                let reported = self.paths_of(*node).into_iter().find_map(|base| {
-                    let below = path.strip_prefix(base).ok()?;
-                    let is_near = below.components().count() <= 1;
-                    (is_near || *depth == RecursiveMode::Recursive).then(|| given.join(below))
-                });
-                if let Some(path) = reported {
-                    let event = Event::new(kind).add_path(path);
+                let Some((_, below)) = along.iter().find(|(passed, _)| passed == node) else {
+                    continue;
+                };
+                if below.components().count() <= 1 || *depth == RecursiveMode::Recursive {
+                    let event = Event::new(kind).add_path(given.join(below));
                     (deliveries.0).push((Arc::clone(&watches.handler), event));
                 }
             }

@@ -33,7 +33,9 @@ members = [
 exclude = ["fixtures"]
 
 [workspace.package]
-version = "0.8.9"
+# The version of the application. Only the crates that show it take it from here. The
+# others keep 0.0.0: Cargo builds a crate and all that use it again when its version changes.
+version = "0.8.10"
 edition = "2024"
 # The version in rust-toolchain.toml, for those who build without rustup.
 rust-version = "1.100"
@@ -159,6 +161,25 @@ debug = false
 # A helper has many megabytes, whose checksum takes seconds without this.
 [profile.dev.package.sha2]
 opt-level = 3
+
+# The UI tests spend most of their time here: in the elements of the toolkit, their layout
+# and their collections. They take less than half of the time with this. The other
+# dependencies would take many minutes to build for little.
+[profile.dev.package]
+# Each program would hold a gigabyte of it, which every link copies. Backtraces still name
+# the functions of the dependencies.
+"*" = { debug = false }
+gpui-base = { opt-level = 1 }
+gpui-component = { opt-level = 1 }
+gpui-pre = { opt-level = 1 }
+gpui-pre-sum-tree = { opt-level = 1 }
+hashbrown = { opt-level = 1 }
+ropey = { opt-level = 1 }
+slotmap = { opt-level = 1 }
+smallvec = { opt-level = 1 }
+str_indices = { opt-level = 1 }
+taffy = { opt-level = 1 }
+tree-sitter = { opt-level = 1 }
 
 # The helper is copied to other computers. Our own code there mostly asks others, so it is
 # small, which also takes less time to build. What goes through many files is fast.

@@ -27,6 +27,34 @@ crate answers the same question, but it needs `guppy` with a package graph of
 its own, and a second graph of the older commit. A walk over the known
 dependencies is enough to leave out the packages that cannot run a change.
 
+## Speed of the full check
+
+Every task waits for `scripts/check.sh`, so what it builds and runs again counts.
+
+- **Only the crates that show the version of the application have it.** These are
+  `retrowork-demo` and `retrowork-testkit`. The others keep 0.0.0. Every change raises
+  the version, and Cargo builds a crate and all that use it again when its version
+  changes, so one version for all built the whole workspace again for each change.
+- **The build with coverage is kept.** cargo-llvm-cov deletes it before each run, because
+  its report reads every program it finds, also those of older sources. The script
+  deletes just these: Cargo names the current ones.
+- **`cargo-nextest` 0.9 runs the tests under coverage.** Cargo runs one test program after
+  the other, so most of the processors wait for the longest test of each. cargo-nextest
+  runs the tests of all programs side by side and cargo-llvm-cov supports it. Several
+  `cargo test` at a time would each need their own choice of packages, and with it
+  another build. It is a development tool only; its license is MIT or Apache-2.0.
+- **The toolkit is optimized a little in development builds.** The headless UI tests spend
+  their time in its elements and layout. With `opt-level = 1` for it and its collections
+  they take 126 s instead of 287 s, and an empty build folder is filled in 9 minutes. With
+  that for all dependencies they take 104 s, but the build takes 23 minutes, for each
+  of the configurations that the check builds.
+- **Dependencies have no debug information in development builds**, as in the release
+  build. Each program held up to a gigabyte of it, which every link copied. After a
+  change to Projects the test programs of the application are built in 43 s instead of 120 s.
+  Our own crates keep theirs, and backtraces still name the functions of the dependencies.
+  A debugger cannot show variables in a dependency; who needs that takes the setting
+  for that dependency out for a while.
+
 ## Tests of a line
 
 - **cargo-llvm-cov builds, and LLVM's tools read the coverage of each test.** Both are

@@ -164,6 +164,18 @@ fn open_rust_main(workspace: &Path, builder: PlatformBuilder) -> (Platform, Stri
     (platform, main)
 }
 
+/// Waits until Cargo has read the project. Before that a file belongs to none, so
+/// it takes no breakpoint and none of its tests can run.
+fn wait_for_project(ui: &mut Ui<'_>) {
+    ui.allowing(Duration::from_secs(60), |ui| {
+        ui.wait_for("the project", |window| {
+            (window.find("toolbar.projects.test"))
+                .is_some_and(|test| test.disabled_reason.is_none())
+        })
+    })
+    .unwrap();
+}
+
 fn rust_modules() -> PlatformBuilder {
     Platform::builder()
         .module(retrowork_editor::EditorModule)
@@ -233,6 +245,7 @@ fn a_breakpoint_is_changed_from_its_mark(cx: &mut TestAppContext) {
     platform.execute(&open, Some(&project)).unwrap();
     let mut driver = Headless::launch(cx, platform);
     let mut ui = Ui::new(&mut driver);
+    wait_for_project(&mut ui);
     let mark = "doc.gutter.2";
     ui.click(mark).unwrap();
     ui.expect_text_contains(mark, "Breakpoint").unwrap();
@@ -289,13 +302,7 @@ fn written_tests_have_run_before_they_are_listed(cx: &mut TestAppContext) {
     (platform.execute(&open, Some(&serde_json::json!({ "directory": workspace })))).unwrap();
     let mut driver = Headless::launch(cx, platform);
     let mut ui = Ui::new(&mut driver);
-    ui.allowing(Duration::from_secs(60), |ui| {
-        ui.wait_for("the project", |window| {
-            (window.find("toolbar.projects.test"))
-                .is_some_and(|test| test.disabled_reason.is_none())
-        })
-    })
-    .unwrap();
+    wait_for_project(&mut ui);
     ui.click("doc.source").unwrap();
     ui.press("ctrl-home").unwrap();
     ui.press_repeatedly("down", 2).unwrap();
@@ -350,13 +357,7 @@ fn a_pane_lists_the_tests_that_run_the_line_at_the_caret(cx: &mut TestAppContext
     (platform.execute(&open, Some(&serde_json::json!({ "directory": package })))).unwrap();
     let mut driver = Headless::launch(cx, platform);
     let mut ui = Ui::new(&mut driver);
-    ui.allowing(Duration::from_secs(60), |ui| {
-        ui.wait_for("the project", |window| {
-            (window.find("toolbar.projects.test"))
-                .is_some_and(|test| test.disabled_reason.is_none())
-        })
-    })
-    .unwrap();
+    wait_for_project(&mut ui);
     ui.click("doc.source").unwrap();
     ui.press("ctrl-home").unwrap();
     ui.press("down").unwrap();

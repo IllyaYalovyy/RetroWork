@@ -31,17 +31,62 @@ if ! cargo llvm-cov --version >/dev/null 2>&1; then
     exit 1
 fi
 
+if ! cargo nextest --version >/dev/null 2>&1; then
+    echo "MISSING: cargo-nextest, which runs the tests of the line-coverage gate" >&2
+    echo "         cargo install cargo-nextest --locked" >&2
+    exit 1
+fi
+
 packages=()
 for name in "${covered[@]}"; do
     packages+=(-p "$name")
 done
 # A test can kill a program that is just writing its profile. What is left out for that
 # reason can only make the coverage lower.
-readonly options=(--locked "${packages[@]}" --failure-mode all
+readonly report=(--locked "${packages[@]}" --failure-mode all
     --ignore-filename-regex 'plugins/language-server/fake-server/')
 
+# The report reads every program that is in the build folder. The ones that Cargo did not
+# name in this run are of older sources and would count as well, so they are deleted. What
+# is up to date stays, so only what changed is built again.
+delete_old_programs() {
+    python3 -c '
+import json
+import os
+import shutil
+import sys
+from pathlib import Path
+
+current = set()
+for line in open(sys.argv[1]):
+    message = json.loads(line)
+    if message.get("reason") == "compiler-artifact" and message.get("executable"):
+        file = os.stat(message["executable"])
+        current.add((file.st_dev, file.st_ino))
+if not current:
+    sys.exit("Cargo named no programs, so nobody can tell which ones are old.")
+folder = Path("target/llvm-cov-target/debug")
+for program in [*folder.glob("retrowork-*"), *folder.glob("build/retrowork-*/*/out/*")]:
+    file = program.stat()
+    if program.name.startswith("build_script") or program.is_dir() or not file.st_mode & 0o111:
+        continue
+    if (file.st_dev, file.st_ino) in current:
+        continue
+    if program.parent == folder:
+        program.unlink()
+    else:
+        shutil.rmtree(program.parent.parent)
+' "$1"
+}
+
 mkdir -p target/coverage
-cargo llvm-cov "${options[@]}" --lcov --output-path target/coverage/lcov.info
+cargo llvm-cov clean --profraw-only
+# All tests share the processors, whichever program they are in. Without a report
+# cargo-llvm-cov keeps what was built before.
+cargo llvm-cov nextest --no-report --locked "${packages[@]}" --no-fail-fast \
+    --cargo-message-format json-render-diagnostics >target/coverage/build.json
+delete_old_programs target/coverage/build.json
+cargo llvm-cov report "${report[@]}" --lcov --output-path target/coverage/lcov.info
 
 (
     status=0
@@ -89,6 +134,6 @@ cargo llvm-cov "${options[@]}" --lcov --output-path target/coverage/lcov.info
         }
     ' target/coverage/lcov.info || status=$?
     printf '\n'
-    cargo llvm-cov report "${options[@]}"
+    cargo llvm-cov report "${report[@]}"
     exit "$status"
 ) | tee target/coverage/summary.txt
