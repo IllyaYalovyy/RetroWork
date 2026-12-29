@@ -164,9 +164,8 @@ impl Engine<'_> {
         agent: Option<&Path>,
         begins: bool,
     ) -> Result<Entrance, Unreached> {
-        let mut container = self.find(&made.id, begins, || {})?;
+        let mut container = self.find(&made.id, made.folder.as_deref(), begins, || {})?;
         container.user = made.user.clone().or(container.user);
-        container.folder = made.folder.clone().or(container.folder);
         if let Some(agent) = agent.filter(|_| !container.has_agent) {
             let agent = agent.display().to_string();
             container.variables.insert(AGENT.into(), agent);
@@ -183,7 +182,7 @@ impl Engine<'_> {
         begins: bool,
         starts: impl FnOnce(),
     ) -> Result<Entrance, Unreached> {
-        let container = self.find(name, begins, starts)?;
+        let container = self.find(name, None, begins, starts)?;
         Ok(self.entrance(name, container))
     }
 
@@ -202,10 +201,12 @@ impl Engine<'_> {
         }
     }
 
-    /// Asks about a container that runs, or that is started for this.
+    /// Asks about a container that runs, or that is started for this. The project is in
+    /// `folder` there, if that is known.
     fn find(
         &self,
         name: &str,
+        folder: Option<&Path>,
         begins: bool,
         starts: impl FnOnce(),
     ) -> Result<Container, Unreached> {
@@ -219,7 +220,7 @@ impl Engine<'_> {
                 (false, false) => Unreached::Away(reason),
             }
         })?;
-        let container = Container::read(&described, |name| env::var(name).ok());
+        let container = Container::read(&described, folder, |name| env::var(name).ok());
         let container = container.ok_or_else(|| {
             let program = self.program;
             Unreached::Unfit(format!("{program} does not describe the container {name}"))
@@ -266,8 +267,13 @@ struct Container {
 }
 
 impl Container {
-    /// Reads what `inspect` prints. `here` gives the variables of this program.
-    fn read(text: &str, here: impl Fn(&str) -> Option<String>) -> Option<Self> {
+    /// Reads what `inspect` prints. Without a `folder`, it can say itself where the project
+    /// is. `here` gives the variables of this program.
+    fn read(
+        text: &str,
+        folder: Option<&Path>,
+        here: impl Fn(&str) -> Option<String>,
+    ) -> Option<Self> {
         let described: Value = serde_json::from_str(text).ok()?;
         let container = described.get(0)?;
         let is = |state: &str| container["State"][state].as_bool();
@@ -297,13 +303,20 @@ impl Container {
             Value::String(port) => There::read(port),
             port => There::read(&port.to_string()),
         });
+        let folder_here = label(LOCAL_FOLDER).map(Path::new);
+        let folder =
+            (folder.map(Path::to_owned)).or_else(|| mounted(folder_here?, &container["Mounts"]));
+        let known = |name: &str| {
+            named_folder(name, folder_here, folder.as_deref())
+                .or_else(|| named_variable(name, &here, there))
+        };
         let mut variables = BTreeMap::new();
         for (name, value) in (parts.iter())
             .filter_map(|part| part["remoteEnv"].as_object())
             .flatten()
         {
             match value.as_str() {
-                Some(value) => variables.insert(name.clone(), fill(value, &here, there)),
+                Some(value) => variables.insert(name.clone(), fill(value, known)),
                 None => variables.remove(name),
             };
         }
@@ -311,8 +324,7 @@ impl Container {
             id: container["Id"].as_str().unwrap_or_default().to_owned(),
             state,
             user: last("remoteUser").map(Into::into),
-            folder: label(LOCAL_FOLDER)
-                .and_then(|folder| mounted(Path::new(folder), &container["Mounts"])),
+            folder,
             has_agent: variables.contains_key(AGENT) || there(AGENT).is_some(),
             variables,
             ports: ports.collect::<BTreeSet<_>>().into_iter().collect(),
@@ -348,26 +360,50 @@ fn mounted(folder: &Path, mounts: &Value) -> Option<PathBuf> {
     nearest.map(|(_, there)| there)
 }
 
-/// Puts variables into a text that names them as `${localEnv:NAME}` or
-/// `${containerEnv:NAME:what else}`. Other names stay as they are.
-fn fill(
-    text: &str,
+/// The folder of the project that a description means with `name`. It has one path `here`
+/// and one `there` in the container.
+fn named_folder(name: &str, here: Option<&Path>, there: Option<&Path>) -> Option<String> {
+    let path = |path: &Path| path.display().to_string();
+    let last = |path: &Path| Some(path.file_name()?.display().to_string());
+    match name {
+        "localWorkspaceFolder" => here.map(path),
+        "localWorkspaceFolderBasename" => here.and_then(last),
+        "containerWorkspaceFolder" => there.map(path),
+        "containerWorkspaceFolderBasename" => there.and_then(last),
+        _ => None,
+    }
+}
+
+/// The variable that a description means with a `name` such as `localEnv:HOME`. In
+/// `containerEnv:EDITOR:vi`, the end counts if there is none.
+fn named_variable(
+    name: &str,
     here: impl Fn(&str) -> Option<String>,
     there: impl Fn(&str) -> Option<String>,
-) -> String {
+) -> Option<String> {
+    let (kind, name) = name.split_once(':')?;
+    let (name, or) = name.split_once(':').unwrap_or((name, ""));
+    let value = match kind {
+        "localEnv" | "env" => here(name),
+        "containerEnv" => there(name),
+        _ => return None,
+    };
+    Some(value.unwrap_or_else(|| or.to_owned()))
+}
+
+/// Puts what is `known` into a text that has names for it, such as `${containerEnv:PATH}`.
+/// Other names stay as they are.
+fn fill(text: &str, known: impl Fn(&str) -> Option<String>) -> String {
     let mut filled = String::new();
     let mut rest = text;
     while let Some((before, from)) = rest.split_once("${") {
         filled += before;
-        let Some((named, after)) = from.split_once('}') else {
+        let Some((name, after)) = from.split_once('}') else {
             return filled + "${" + from;
         };
-        let (kind, name) = named.split_once(':').unwrap_or((named, ""));
-        let (name, or) = name.split_once(':').unwrap_or((name, ""));
-        match kind {
-            "localEnv" => filled += here(name).as_deref().unwrap_or(or),
-            "containerEnv" => filled += there(name).as_deref().unwrap_or(or),
-            _ => filled.extend(["${", named, "}"]),
+        match known(name) {
+            Some(value) => filled += &value,
+            None => filled.extend(["${", name, "}"]),
         }
         rest = after;
     }
@@ -421,6 +457,10 @@ mod tests {
 
     /// Reads a container with these labels that has the folders of `/work` here in `/w`.
     fn container(labels: Value) -> Container {
+        container_with(labels, None)
+    }
+
+    fn container_with(labels: Value, folder: Option<&Path>) -> Container {
         let described = json!([{
             "State": { "Status": "running", "Running": true, "Paused": false },
             "Config": { "User": "", "Env": ["PATH=/usr/bin:/bin", "HOME=/root"], "Labels": labels },
@@ -431,7 +471,7 @@ mod tests {
             ],
         }]);
         let here = |name: &str| (name == "EDITOR").then(|| "vi".to_owned());
-        Container::read(&described.to_string(), here).unwrap()
+        Container::read(&described.to_string(), folder, here).unwrap()
     }
 
     #[test]
@@ -444,7 +484,7 @@ mod tests {
                 "GONE": null,
                 "PATH": "${containerEnv:PATH}:/opt/tools/bin",
                 "EDITOR": "${localEnv:EDITOR} ${localEnv:MISSING:-R} ${containerEnv:MISSING}",
-                "WHERE": "${containerWorkspaceFolder}/a ${unfinished",
+                "WHERE": "${containerWorkspaceFolder}/a ${other} ${unfinished",
             } },
         ]);
         let labels = json!({ METADATA: metadata.to_string(), LOCAL_FOLDER: "/work/app" });
@@ -464,10 +504,24 @@ mod tests {
                 "-e",
                 "TOOLS=/opt/tools",
                 "-e",
-                "WHERE=${containerWorkspaceFolder}/a ${unfinished",
+                "WHERE=/w/app/a ${other} ${unfinished",
                 "tools",
             ]
         );
+        // The program that made it knows best where the project is.
+        let names = "${localWorkspaceFolder} ${localWorkspaceFolderBasename} \
+                     ${containerWorkspaceFolder} ${containerWorkspaceFolderBasename}";
+        let metadata = json!({ "remoteEnv": { "NAMES": names } }).to_string();
+        let labels = json!({ METADATA: metadata, LOCAL_FOLDER: "/work/app" });
+        let made = container_with(labels.clone(), Some(Path::new("/src/main")));
+        assert_eq!(made.variables["NAMES"], "/work/app app /src/main main");
+        assert_eq!(made.folder.as_deref(), Some(Path::new("/src/main")));
+        assert_eq!(
+            container(labels).variables["NAMES"],
+            "/work/app app /w/app app"
+        );
+        let labels = json!({ METADATA: metadata });
+        assert_eq!(container(labels).variables["NAMES"], names);
         let metadata = json!([
             { "forwardPorts": [8080, "db:5432"], "shutdownAction": "none" },
             { "forwardPorts": [3000, 8080, "no port"], "remoteUser": 7 },
@@ -497,7 +551,7 @@ mod tests {
             assert_eq!(container(labels).words("tools"), ["exec", "-i", "tools"]);
         }
         for text in ["", "[]", "{}", "[{}]"] {
-            assert_eq!(Container::read(text, |_| None), None, "{text}");
+            assert_eq!(Container::read(text, None, |_| None), None, "{text}");
         }
     }
 
@@ -512,7 +566,7 @@ mod tests {
         ] {
             let described = json!([{ "State": state }]).to_string();
             assert_eq!(
-                Container::read(&described, |_| None).unwrap().state,
+                Container::read(&described, None, |_| None).unwrap().state,
                 expected
             );
         }
