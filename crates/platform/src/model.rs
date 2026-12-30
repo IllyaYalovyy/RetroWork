@@ -343,6 +343,11 @@ impl TreeNode {
 pub enum Followed {
     /// The caret of the active source.
     Caret(TextPoint),
+    /// The caret of the active source, at this count of
+    /// [`DocumentSession::cursor_moves`](crate::document_session::DocumentSession::cursor_moves).
+    /// Typing can select another node without such a move. That one comes into view only
+    /// if the one before was in view.
+    MovedCaret(u64),
     /// The active document, at this count of [`Shell::document_activations`].
     Document(u64),
     /// Nothing in the editor: only another selected node is brought into view.
@@ -358,7 +363,8 @@ pub struct TreeModel {
     pub selected: Option<String>,
     /// What the selected node follows, in a tree that follows the editor. The
     /// node is scrolled into view whenever this or the selection changes, and
-    /// when the editor returns from a place without a node.
+    /// when the editor returns from a place without a node. See
+    /// [`Followed::MovedCaret`] for a tree that keeps still while the user types.
     pub follows: Option<Followed>,
     /// Whether nodes may be missing that are still being read, while the user
     /// looks for one.

@@ -2594,16 +2594,24 @@ the same disabled reason. Capability registration is static.
 
 Outline is a tree contributed by Language Servers in the lower pane of the left
 dock. While visible, it requests `textDocument/documentSymbol` after a short debounce and shares
-the document-symbol decoder with Document Symbols. The plugin keeps one request
-or result, keyed by document, path, text revision and server analysis epoch.
-Changing that key or hiding the view withdraws the previous request. Replies
-and row selections are checked against the current key. A row uses the
-server's selection range for the editor jump. Highlighting reads the caret
-in the negotiated position encoding and uses the deepest enclosing symbol
-range. Refresh requests never move focus. The tree shows up to 1,000
+the document-symbol decoder with Document Symbols. The plugin keeps one question,
+keyed by document, path, text revision and server analysis epoch. Changing that key
+or hiding the view withdraws it, and a reply is checked against the current key.
+The symbols of the last answer are kept apart from the question. They stay on screen
+while the text is newer or the server is at work, until the next answer for the same
+document comes. The document session moves their places along with each edit
+(`DocumentSession::follow_places`), so a row leads to where the server's selection range
+is now, and the highlight is the deepest symbol range around the caret. The names of
+both answers are compared, and a symbol that is in both, or that took the place of
+another, keeps the id of its row. The tree therefore keeps its position. It scrolls to
+the highlight when the user moves the caret, but not when typing does
+(`Followed::MovedCaret`). The workbench sees the input, so it tells the two apart and
+counts the moves by the user in the session (`DocumentSession::cursor_moves`). A move
+counts when the text is the same as before and the last input was not a key that writes:
+typing a closing bracket that is there already moves only the caret. Refresh requests never move focus. The tree shows up to 1,000
 symbols and keeps all branches expanded. Legacy flat replies stay flat.
-An unserved document or a server without document symbol support shows an
-empty state with the reason.
+A document without known symbols, an unserved one or a server without document symbol
+support shows an empty state with the reason.
 
 Go to Symbol is a `Chooser` over the window (`navigation/symbol_search.rs`).
 Each nonblank text uses `workspace/symbol` on the server of the source in front, or

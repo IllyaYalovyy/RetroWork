@@ -1,25 +1,30 @@
 //! A live document-symbol tree for the active source editor.
 
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, Ref, RefCell},
     cmp::Reverse,
-    rc::Rc,
+    path::{Path, PathBuf},
+    rc::{Rc, Weak},
     time::{Duration, Instant},
 };
 
-use lsp_types::{Position, SymbolKind};
+use lsp_types::SymbolKind;
 use retrowork_platform::{
     ActivationContext, ActivationError, Choice, CommandContext, CommandDefinition, CommandError,
-    CommandId, DocumentObserver, Followed, MenuId, NameKind, RowKind, Setting, SettingDefinition,
-    Settings, Shell, TreeModel, TreeNode, ViewContent, ViewEvent, ViewId, ViewLocation,
-    ViewProvider, core::MENU_VIEW,
+    CommandId, DocumentId, DocumentObserver, Followed, MenuId, NameKind, RowKind, Setting,
+    SettingDefinition, Settings, Shell, TextPoint, TreeModel, TreeNode, ViewContent, ViewEvent,
+    ViewId, ViewLocation, ViewProvider,
+    core::MENU_VIEW,
+    document_session::{DocumentSession, FollowedPlaces},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
+use similar::{Algorithm, capture_diff_slices};
 
 use crate::{
     LanguageServers, RequestError, RequestHandle, text,
     window::{
+        navigation::active_session,
         source::Source,
         symbols::{self, Symbol},
     },
@@ -73,10 +78,13 @@ pub(crate) fn contribute(
     );
     let order = Rc::new(cx.setting(order.one_of(orders))?);
     contribute_order(cx, order.clone())?;
-    let outline = Rc::new(Outline {
+    let outline = Rc::new_cyclic(|this| Outline {
+        this: this.clone(),
         servers,
-        next: Cell::new(0),
-        active: Rc::default(),
+        next: Cell::default(),
+        next_row: Cell::default(),
+        active: RefCell::default(),
+        known: RefCell::default(),
         order,
     });
     cx.observe_documents(outline.clone());
@@ -150,21 +158,39 @@ fn contribute_order(
 enum Phase {
     Debounce(Instant),
     Waiting(RequestHandle),
-    Ready(Vec<Symbol>),
+    Done,
     Unavailable(String),
 }
 
+/// The question about the text as it is now.
 struct Active {
     source: Source,
-    /// Identifies the rows even across a tab round trip to identical text.
+    /// Tells apart questions about the same text.
     serial: u64,
     phase: Phase,
 }
 
+/// The symbols that the server named last. They are shown until it names those of a
+/// newer text.
+struct Known {
+    document: DocumentId,
+    path: PathBuf,
+    symbols: Vec<Symbol>,
+    /// The row of each symbol. One that is in the next answer too keeps its row.
+    rows: Vec<u64>,
+    /// Where each symbol begins and ends in the text as it is now.
+    ranges: FollowedPlaces,
+    /// Where its name is.
+    names: FollowedPlaces,
+}
+
 struct Outline {
+    this: Weak<Self>,
     servers: Rc<LanguageServers>,
     next: Cell<u64>,
-    active: Rc<RefCell<Option<Active>>>,
+    next_row: Cell<u64>,
+    active: RefCell<Option<Active>>,
+    known: RefCell<Option<Known>>,
     order: Rc<Setting<Order>>,
 }
 
@@ -202,8 +228,7 @@ impl DocumentObserver for Outline {
             return;
         }
 
-        let slot = Rc::downgrade(&self.active);
-        let servers = Rc::downgrade(&self.servers);
+        let this = self.this.clone();
         let serial = active.serial;
         let request = self.servers.probe(
             shell,
@@ -211,37 +236,9 @@ impl DocumentObserver for Outline {
             symbols::METHOD,
             symbols::params,
             move |result, cx| {
-                let (Some(slot), Some(servers)) = (slot.upgrade(), servers.upgrade()) else {
-                    return;
-                };
-                let mut slot = slot.borrow_mut();
-                let Some(active) = slot.as_mut().filter(|active| active.serial == serial) else {
-                    return;
-                };
-                let now = Source::active(&servers, cx.shell, symbols::METHOD, PURPOSE);
-                if !cx.shell.is_view_shown(VIEW)
-                    || !now.is_ok_and(|(source, _)| source == active.source)
-                {
-                    return;
+                if let Some(this) = this.upgrade() {
+                    this.take_answer(serial, result, cx.shell);
                 }
-                active.phase = match result {
-                    Ok(value) => match symbols::decode(value, &active.source.path) {
-                        Ok(mut symbols) => {
-                            symbols.retain(|symbol| symbol.path == active.source.path);
-                            Phase::Ready(symbols)
-                        }
-                        Err(_) => {
-                            Phase::Unavailable("The server sent invalid document symbols".into())
-                        }
-                    },
-                    // A server that just started may answer the next time.
-                    Err(
-                        RequestError::Outdated
-                        | RequestError::Loading(_)
-                        | RequestError::TimedOut(_),
-                    ) => Phase::Debounce(Instant::now() + REFRESH_DELAY),
-                    Err(error) => Phase::Unavailable(error.to_string()),
-                };
             },
         );
         active.phase = match request {
@@ -256,27 +253,132 @@ impl DocumentObserver for Outline {
     }
 }
 
-impl Active {
-    fn row_id(&self, index: usize) -> String {
-        format!("{}.{}", self.serial, index)
+impl Outline {
+    /// Takes the answer to the question `serial`, unless the text or the server is
+    /// another one by now.
+    fn take_answer(&self, serial: u64, result: Result<Value, RequestError>, shell: &Shell) {
+        let mut slot = self.active.borrow_mut();
+        let Some(active) = slot.as_mut().filter(|active| active.serial == serial) else {
+            return;
+        };
+        let now = Source::active(&self.servers, shell, symbols::METHOD, PURPOSE);
+        let Ok((source, session)) = now else { return };
+        if !shell.is_view_shown(VIEW) || source != active.source {
+            return;
+        }
+        active.phase = match result {
+            Ok(value) => match symbols::decode(value, &source.path) {
+                Ok(mut symbols) => {
+                    symbols.retain(|symbol| symbol.path == source.path);
+                    self.learn(&source, &session, symbols);
+                    Phase::Done
+                }
+                Err(_) => Phase::Unavailable("The server sent invalid document symbols".into()),
+            },
+            // A server that just started may answer the next time.
+            Err(RequestError::Outdated | RequestError::Loading(_) | RequestError::TimedOut(_)) => {
+                Phase::Debounce(Instant::now() + REFRESH_DELAY)
+            }
+            Err(error) => Phase::Unavailable(error.to_string()),
+        };
+    }
+
+    /// Shows `symbols` from now on, which are those of the text of `session`.
+    fn learn(&self, source: &Source, session: &DocumentSession, symbols: Vec<Symbol>) {
+        let (text, encoding) = (session.text(), self.servers.encoding(source.document));
+        let places = |range: fn(&Symbol) -> lsp_types::Range| {
+            let point = |position| text::point(Some(&text), position, encoding);
+            let places = (symbols.iter().map(range))
+                .map(|range| point(range.start)..point(range.end))
+                .collect();
+            session.follow_places(places)
+        };
+        let ranges = places(|symbol| symbol.range);
+        let names = places(|symbol| symbol.selection);
+        let mut known = self.known.borrow_mut();
+        let before = (known.as_ref()).filter(|known| known.is_of(source.document, &source.path));
+        let rows = self.rows(before, &symbols);
+        *known = Some(Known {
+            document: source.document,
+            path: source.path.clone(),
+            symbols,
+            rows,
+            ranges,
+            names,
+        });
+    }
+
+    /// The rows for `symbols`: those from `before` for the symbols that stayed, also
+    /// under another name, and new ones for the others.
+    fn rows(&self, before: Option<&Known>, symbols: &[Symbol]) -> Vec<u64> {
+        let mut rows = vec![None; symbols.len()];
+        if let Some(before) = before {
+            let names = |symbols: &[Symbol]| -> Vec<String> {
+                symbols.iter().map(|symbol| symbol.name.clone()).collect()
+            };
+            let (old, new) = (names(&before.symbols), names(symbols));
+            for step in capture_diff_slices(Algorithm::Myers, &old, &new) {
+                for (old, new) in step.old_range().zip(step.new_range()) {
+                    rows[new] = Some(before.rows[old]);
+                }
+            }
+        }
+        let new_row = || {
+            let row = self.next_row.get();
+            self.next_row.set(row + 1);
+            row
+        };
+        (rows.into_iter())
+            .map(|row| row.unwrap_or_else(new_row))
+            .collect()
+    }
+
+    /// What is known about the source in front, which may be about an older text. A
+    /// server that starts or loads will tell more; without one there is nothing.
+    fn known(&self, shell: &Shell) -> Option<(Ref<'_, Known>, DocumentSession)> {
+        let (document, session) = active_session(shell).ok()?;
+        match self.servers.analysis_epoch(document, symbols::METHOD) {
+            Ok(_) | Err(RequestError::Loading(_)) => {}
+            Err(_) => return None,
+        }
+        let known = Ref::filter_map(self.known.borrow(), |known| {
+            (known.as_ref()).filter(|known| known.is_of(document, &session.path()))
+        });
+        Some((known.ok()?, session))
+    }
+
+    /// Why nothing is shown.
+    fn hint(&self, shell: &Shell) -> String {
+        let source = match Source::active(&self.servers, shell, symbols::METHOD, PURPOSE) {
+            Ok((source, _)) => source,
+            Err(reason) => return reason,
+        };
+        match self.active.borrow().as_ref() {
+            Some(Active {
+                source: asked,
+                phase: Phase::Unavailable(reason),
+                ..
+            }) if *asked == source => reason.clone(),
+            _ => LOADING.into(),
+        }
+    }
+}
+
+impl Known {
+    fn is_of(&self, document: DocumentId, path: &Path) -> bool {
+        self.document == document && self.path == path
     }
 
     /// Builds the tree. Symbol branches stay open so their rows can navigate
     /// to the parent item as well as to its children.
-    fn nodes(
-        &self,
-        symbols: &[Symbol],
-        depth: usize,
-        index: &mut usize,
-        order: Order,
-    ) -> Vec<TreeNode> {
+    fn nodes(&self, depth: usize, index: &mut usize, order: Order) -> Vec<TreeNode> {
         let mut nodes = Vec::new();
-        while let Some(symbol) = symbols.get(*index).filter(|symbol| symbol.depth == depth) {
-            let id = self.row_id(*index);
+        while let Some(symbol) = (self.symbols.get(*index)).filter(|symbol| symbol.depth == depth) {
+            let id = self.rows[*index].to_string();
             *index += 1;
             let kind = name_kind(symbol.kind);
             let node = TreeNode {
-                children: self.nodes(symbols, depth + 1, index, order),
+                children: self.nodes(depth + 1, index, order),
                 expanded: true,
                 detail: symbol.detail.clone().filter(|detail| !detail.is_empty()),
                 ..TreeNode::leaf(id, &*symbol.name)
@@ -290,6 +392,15 @@ impl Active {
             });
         }
         nodes.into_iter().map(|(_, node)| node).collect()
+    }
+
+    /// The deepest symbol around the caret. The place where a symbol ends is not in it.
+    fn containing(&self, caret: TextPoint) -> Option<usize> {
+        let ranges = self.ranges.now();
+        (self.symbols.iter().zip(ranges.iter()).enumerate())
+            .filter(|(_, (_, range))| range.contains(&caret))
+            .max_by_key(|(_, (symbol, range))| (symbol.depth, range.start, Reverse(range.end)))
+            .map(|(index, _)| index)
     }
 }
 
@@ -313,17 +424,6 @@ pub(crate) fn name_kind(kind: SymbolKind) -> NameKind {
     }
 }
 
-/// Chooses the deepest reported range containing the caret. LSP ranges end
-/// immediately before their end position.
-fn containing(symbols: &[Symbol], caret: Position) -> Option<usize> {
-    symbols
-        .iter()
-        .enumerate()
-        .filter(|(_, symbol)| symbol.range.start <= caret && caret < symbol.range.end)
-        .max_by_key(|(_, symbol)| (symbol.depth, symbol.range.start, Reverse(symbol.range.end)))
-        .map(|(index, _)| index)
-}
-
 fn tree(empty_hint: impl Into<String>) -> ViewContent {
     ViewContent::Tree(TreeModel {
         empty_hint: empty_hint.into(),
@@ -333,65 +433,33 @@ fn tree(empty_hint: impl Into<String>) -> ViewContent {
 
 impl ViewProvider for Outline {
     fn content(&self, shell: &Shell) -> ViewContent {
-        let source = Source::active(&self.servers, shell, symbols::METHOD, PURPOSE);
-        let (source, session) = match source {
-            Ok(target) => target,
-            Err(message) => return tree(message),
+        let Some((known, session)) = self.known(shell) else {
+            return tree(self.hint(shell));
         };
-        let slot = self.active.borrow();
-        let Some(active) = slot.as_ref().filter(|active| active.source == source) else {
-            return tree(LOADING);
-        };
-        match &active.phase {
-            Phase::Ready(symbols) => {
-                let cursor = session.cursor();
-                let encoding = self.servers.encoding(source.document);
-                let caret = text::position(&session.text(), cursor, encoding);
-                ViewContent::Tree(TreeModel {
-                    roots: active.nodes(symbols, 0, &mut 0, self.order.get()),
-                    selected: containing(symbols, caret).map(|index| active.row_id(index)),
-                    follows: Some(Followed::Caret(cursor)),
-                    empty_hint: "No document symbols".into(),
-                    ..TreeModel::default()
-                })
-            }
-            Phase::Unavailable(message) => tree(message),
-            _ => tree(LOADING),
-        }
+        ViewContent::Tree(TreeModel {
+            roots: known.nodes(0, &mut 0, self.order.get()),
+            selected: (known.containing(session.cursor()))
+                .map(|index| known.rows[index].to_string()),
+            follows: Some(Followed::MovedCaret(session.cursor_moves())),
+            empty_hint: "No document symbols".into(),
+            ..TreeModel::default()
+        })
     }
 
     fn handle(&self, event: ViewEvent, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
         let (ViewEvent::TreeSelect(id) | ViewEvent::TreeActivate(id)) = event else {
             return Ok(());
         };
-        let source = Source::active(&self.servers, cx.shell, symbols::METHOD, PURPOSE);
-        let Ok((source, session)) = source else {
+        let Some((known, _)) = self.known(cx.shell) else {
             return Ok(());
         };
-        let slot = self.active.borrow();
-        let Some(active) = slot.as_ref().filter(|active| active.source == source) else {
-            return Ok(());
-        };
-        let Phase::Ready(symbols) = &active.phase else {
-            return Ok(());
-        };
-        let Some(index) = id
-            .split_once('.')
-            .and_then(|(_, index)| index.parse::<usize>().ok())
-            .filter(|&index| active.row_id(index) == id)
-        else {
-            return Ok(());
-        };
-        if let Some(symbol) = symbols.get(index) {
-            let point = text::point(
-                Some(&session.text()),
-                symbol.selection.start,
-                self.servers.encoding(source.document),
-            );
+        let index = known.rows.iter().position(|row| row.to_string() == id);
+        if let Some(index) = index {
+            let point = known.names.now()[index].start;
             cx.shell
                 .trace_mut()
-                .record("outline.revealed", &symbol.name);
-            retrowork_editor::open_source(cx.shell, &source.path, point);
+                .record("outline.revealed", &known.symbols[index].name);
+            retrowork_editor::open_source(cx.shell, &known.path, point);
         }
         Ok(())
     }

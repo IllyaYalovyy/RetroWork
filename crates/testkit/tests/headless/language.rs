@@ -1,6 +1,8 @@
 //! Language servers and Rust: a server that cannot start, project trees,
 //! completion and workspace edits.
 
+use std::time::Instant;
+
 use retrowork_host::work::Works;
 use retrowork_language_server::{ServerRoots, share_roots};
 
@@ -580,4 +582,180 @@ fn a_preview_of_changes_has_the_keyboard(cx: &mut TestAppContext) {
         fs::read_to_string(&path).unwrap(),
         original.replace("greeting", "salutation")
     );
+}
+
+/// The rows of Outline that are in view, each with its text and its place.
+fn outline_rows(ui: &mut Ui<'_>) -> Vec<(String, String, f32)> {
+    let snapshot = ui.wait_for("the window", |_| true).unwrap();
+    let rows = snapshot.with_prefix("view.language-server.outline.node.");
+    (rows.into_iter())
+        .filter(|row| row.visible.is_some())
+        .map(|row| (row.id.clone(), row.label.clone(), row.bounds.y))
+        .collect()
+}
+
+/// Waits until Outline lists the function `name`.
+fn wait_for_symbol(driver: &mut Headless, name: &str) {
+    let view = ViewId::literal("language-server.outline");
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        let content =
+            (driver.cx).read(|cx| driver.workbench.read(cx).platform().view_content(&view));
+        let Some(ViewContent::Tree(tree)) = content else {
+            panic!("expected the tree");
+        };
+        if tree.roots.iter().any(|node| node.label == name) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{name} is not in Outline");
+        Ui::new(driver).wait_for("a frame", |_| true).unwrap();
+    }
+}
+
+/// Opens a file that starts with `first` and has the functions `work_0` to `work_79`.
+fn many_functions(cx: &mut TestAppContext, folder: &Path, first: &str) -> Headless {
+    let workspace = copy_rust_workspace(&folder.canonicalize().unwrap());
+    let functions = (0..80).map(|number| format!("fn work_{number}() {{\n    \n}}\n"));
+    let functions = functions.collect::<Vec<_>>().join("\n");
+    let code = format!("{first}{functions}\nfn main() {{}}\n");
+    fs::write(workspace.join("app/src/main.rs"), code).unwrap();
+    let (platform, _) = open_rust_main(&workspace, rust_modules());
+    let mut driver = Headless::launch(cx, platform);
+    wait_for_symbol(&mut driver, "work_79");
+    driver
+}
+
+#[gpui::test]
+fn outline_stands_still_while_the_user_types(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let mut driver = many_functions(cx, folder.path(), "");
+    let mut ui = Ui::new(&mut driver);
+    ui.click("doc.source").unwrap();
+    ui.press("ctrl-home").unwrap();
+    ui.press("down").unwrap();
+    ui.press("end").unwrap();
+    let list = ui.visible("dock.left-lower").unwrap().bounds;
+    ui.scroll_at(list.center(), -20).unwrap();
+    ui.scroll_at(list.center(), 10).unwrap();
+    let before = outline_rows(&mut ui);
+    assert!(before.len() > 3, "{before:?}");
+    assert!(before.iter().all(|(_, text, _)| !text.contains("work_0")));
+    for key in [
+        "l",
+        "e",
+        "t",
+        "tab",
+        "x",
+        "enter",
+        "backspace",
+        "enter",
+        "delete",
+    ] {
+        ui.press(key).unwrap();
+        assert_eq!(outline_rows(&mut ui), before, "after {key}");
+    }
+    // The answer has another function above the rows in view.
+    ui.press("ctrl-home").unwrap();
+    ui.scroll_at(list.center(), 10).unwrap();
+    let before = outline_rows(&mut ui);
+    ui.type_text("fn new() {}").unwrap();
+    ui.press("enter").unwrap();
+    assert_eq!(outline_rows(&mut ui), before);
+    wait_for_symbol(&mut driver, "new");
+    let mut ui = Ui::new(&mut driver);
+    assert_eq!(outline_rows(&mut ui), before);
+
+    // A row leads to its function, and a moved caret brings the row into view.
+    let (row, name, _) = before[1].clone();
+    ui.double_click(&row).unwrap();
+    ui.press("end").unwrap();
+    ui.type_text(" // here").unwrap();
+    let line = format!("fn {name}() {{ // here");
+    ui.expect_text_contains("doc.source", &line).unwrap();
+    ui.press("ctrl-home").unwrap();
+    ui.press("right").unwrap();
+    ui.wait_for("the row of the new function", |window| {
+        (window
+            .with_prefix("view.language-server.outline.node.")
+            .iter())
+        .any(|row| row.selected && row.visible.is_some())
+    })
+    .unwrap();
+}
+
+#[gpui::test]
+fn outline_goes_where_the_user_moves_the_caret_but_not_where_typing_does(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let first = "fn callee_of_two(first: u32, second: u32) {}\n\n// Work.\n";
+    let mut driver = many_functions(cx, folder.path(), first);
+    // The modules hear of a caret that rests.
+    let rests = |driver: &mut Headless| {
+        (driver.cx.executor()).advance_clock(Duration::from_millis(500));
+        outline_rows(&mut Ui::new(driver))
+    };
+    let source = |driver: &Headless| {
+        driver.cx.read(|cx| {
+            let shell = driver.workbench.read(cx).platform().shell();
+            let session = shell.active_document().unwrap().provider.session().unwrap();
+            (session.text().to_string(), session.cursor())
+        })
+    };
+    let mut ui = Ui::new(&mut driver);
+    ui.click("doc.source").unwrap();
+    ui.press("ctrl-home").unwrap();
+    ui.press_repeatedly("down", 4).unwrap();
+    ui.press("end").unwrap();
+    rests(&mut driver);
+    let mut ui = Ui::new(&mut driver);
+    let list = ui.visible("dock.left-lower").unwrap().bounds;
+    ui.scroll_at(list.center(), 10).unwrap();
+    let before = rests(&mut driver);
+    assert!(before.iter().all(|(_, name, _)| name != "work_0"));
+
+    // The editor has put the closing bracket and quote there. Typing them moves only
+    // the caret.
+    for key in ["d", "r", "o", "p", "(", "\"", "x", "\"", ")", ";"] {
+        Ui::new(&mut driver).type_text(key).unwrap();
+        assert_eq!(rests(&mut driver), before, "after {key}");
+    }
+    assert!(source(&driver).0.contains("    drop(\"x\");\n"));
+
+    // So does Tab, which goes to the next argument of a completed call.
+    let mut ui = Ui::new(&mut driver);
+    ui.type_text("callee_of").unwrap();
+    ui.press("ctrl-space").unwrap();
+    ui.allowing(Duration::from_secs(20), |ui| {
+        ui.expect_text("status.message", "1 completion for `callee_of`")
+    })
+    .unwrap();
+    ui.press("enter").unwrap();
+    ui.expect_text_contains("doc.source", "callee_of_two(first, second)")
+        .unwrap();
+    assert_eq!(rests(&mut driver), before);
+    let (text, caret) = source(&driver);
+    Ui::new(&mut driver).press("tab").unwrap();
+    assert_eq!(rests(&mut driver), before);
+    let (same, next) = source(&driver);
+    assert!(same == text && next != caret);
+
+    // A tool changes the text below the caret, which stays. The next move counts.
+    let mut ui = Ui::new(&mut driver);
+    ui.press("end").unwrap();
+    ui.type_text(";").unwrap();
+    ui.press("ctrl-home").unwrap();
+    ui.press_repeatedly("down", 2).unwrap();
+    rests(&mut driver);
+    let mut ui = Ui::new(&mut driver);
+    ui.press("alt-shift-f").unwrap();
+    ui.allowing(Duration::from_secs(20), |ui| {
+        ui.expect_text("status.message", "Formatting complete")
+    })
+    .unwrap();
+    assert!(source(&driver).0.contains("fn work_1() {}\n"));
+    rests(&mut driver);
+    let mut ui = Ui::new(&mut driver);
+    ui.scroll_at(list.center(), 10).unwrap();
+    assert!((rests(&mut driver).iter()).all(|(_, name, _)| name != "work_0"));
+    Ui::new(&mut driver).press("down").unwrap();
+    assert!((rests(&mut driver).iter()).any(|(_, name, _)| name == "work_0"));
 }

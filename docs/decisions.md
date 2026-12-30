@@ -1722,6 +1722,10 @@ The docked tree already renders indentation and selection. Its symbol
 branches stay expanded so users can jump from a parent row with the same
 interaction as a child row.
 
+`similar`, which the platform and Comments use already, finds the symbols that two
+answers have in common by their names. A symbol keeps its row when others come above it,
+and also when only its own name changes.
+
 ## Formatted text in views
 
 Documentation from language servers is Markdown. gpui-component's `TextView`

@@ -758,6 +758,8 @@ to closed files, but the marks of such a file are right when it is opened.
   symbols each jump to their declaration, and the innermost symbol containing
   the caret is highlighted and scrolled into view when the caret moves, also
   when it returns from a line without a symbol.
+  Typing does not scroll it away from where the user looks. The rows stay until the
+  symbols of the newer text are known, and lead to where their symbols are by then.
   Background refresh leaves focus alone and
   discards replies for old text or tabs. The list is capped at 1,000 symbols,
   requires a language server with document symbol support and uses the

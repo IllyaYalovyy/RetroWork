@@ -348,6 +348,7 @@ impl Render for Workbench {
                         window.on_mouse_event(move |event: &MouseDownEvent, phase, _, cx| {
                             if phase == DispatchPhase::Capture {
                                 let _ = this.update(cx, |this, _| {
+                                    this.types = false;
                                     this.tree_keeps_keyboard = false;
                                     this.platform.shell_mut().trace_mut().record(
                                         "ui.mouse_down",

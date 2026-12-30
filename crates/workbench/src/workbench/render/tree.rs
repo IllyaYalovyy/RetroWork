@@ -1307,7 +1307,8 @@ impl Workbench {
     /// Prepares the tree named `prefix` for drawing `rows`. In a tree that
     /// follows the editor, a change of the selection or of what it follows brings
     /// the selected node into view, and so does showing the tree again after other
-    /// views. Having no selected node is a place to move from.
+    /// views. Having no selected node is a place to move from. A selection that only
+    /// typing changed does not take the user away from where they scrolled to.
     fn follow_editor(
         &mut self,
         prefix: &str,
@@ -1328,7 +1329,14 @@ impl Workbench {
         let followed = follows.map(|follows| (selected.cloned(), follows));
         let selected = selected.filter(|_| follows.is_some());
         let row = selected.and_then(|node| tree.row_of(node));
-        if tree.followed != followed {
+        let only_typed = matches!(
+            (&tree.followed, &followed),
+            (Some((_, before)), Some((_, now)))
+                if before == now && matches!(now, Followed::MovedCaret(_))
+        );
+        let moved = tree.followed != followed;
+        tree.followed = followed;
+        if moved && (row_shown || !only_typed) {
             let clicked = tree.clicked.take();
             if let Some(selected) = selected
                 // Moving a row the user just clicked would put another row
@@ -1338,7 +1346,6 @@ impl Workbench {
             {
                 tree.want(selected.clone());
             }
-            tree.followed = followed;
         } else if let Some(selected) = selected
             && row_shown
             && tree.row != row

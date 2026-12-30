@@ -276,6 +276,8 @@ pub struct Workbench {
     native_focus: HashMap<String, FocusHandle>,
     /// The pane whose clicked tab waits for it to take the keyboard.
     entered_pane: Option<crate::views::EnteredPane>,
+    /// Whether the last key or click was a key that writes in a source editor.
+    types: bool,
     /// Whether what the last input in a tree shows leaves the keyboard there.
     tree_keeps_keyboard: bool,
     edit_preview: Option<edit_preview::EditPreview>,
@@ -387,6 +389,7 @@ impl Workbench {
                         .shell_mut()
                         .trace_mut()
                         .record("ui.key_down", chord_text(&event.keystroke));
+                    this.types = this.types_with(&event.keystroke, window, cx);
                     this.menu_key(&event.keystroke);
                     this.source_choice_key(&event.keystroke, window, cx);
                     this.palette_key(&event.keystroke, window, cx);
@@ -517,6 +520,7 @@ impl Workbench {
             reviews: HashMap::new(),
             native_focus: HashMap::new(),
             entered_pane: None,
+            types: false,
             tree_keeps_keyboard: false,
             edit_preview: None,
             appearance,

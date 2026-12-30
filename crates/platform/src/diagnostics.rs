@@ -140,7 +140,7 @@ impl Diagnostics {
 }
 
 /// How a text changed.
-enum Change<'a> {
+pub(crate) enum Change<'a> {
     Edit(Edit),
     /// Several lines at once, as when they are formatted or moved. The lines
     /// are compared.
@@ -148,7 +148,7 @@ enum Change<'a> {
 }
 
 /// Text at one place that was replaced by other text.
-struct Edit {
+pub(crate) struct Edit {
     start: TextPoint,
     old_end: TextPoint,
     new_end: TextPoint,
@@ -158,7 +158,9 @@ struct Edit {
 }
 
 impl<'a> Change<'a> {
-    fn new(old: &'a Rope, new: &'a Rope, edit: Option<(Range<usize>, usize)>) -> Self {
+    /// Tells how `old` became `new`: by an edit that replaced these bytes, with the end
+    /// of their replacement, or in a way that nobody knows.
+    pub(crate) fn new(old: &'a Rope, new: &'a Rope, edit: Option<(Range<usize>, usize)>) -> Self {
         let edit = edit.and_then(|(before, end)| Splice::from_edit(old, new, before, end));
         let Some(Splice { before, after }) = edit else {
             let (before, after) = changed_lines(old, new);
@@ -185,7 +187,7 @@ impl<'a> Change<'a> {
 
     /// Moves `start` and `end` to where the text between them is now. Returns
     /// whether that text was edited.
-    fn moves(&self, start: &mut TextPoint, end: &mut TextPoint) -> bool {
+    pub(crate) fn moves(&self, start: &mut TextPoint, end: &mut TextPoint) -> bool {
         let ((new_start, new_end), edited) = match self {
             Self::Edit(edit) => (
                 (edit.moved(*start, true), edit.moved(*end, false)),

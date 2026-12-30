@@ -1415,7 +1415,9 @@ fn outline_rows_say_what_they_are_and_can_be_sorted() {
 }
 
 #[test]
-fn outline_discards_late_answers_and_rows_and_retries_interrupted_analysis() {
+fn outline_keeps_its_rows_until_the_answer_for_the_newest_text() {
+    use retrowork_platform::document_session::SourceEdit;
+
     const METHOD: &str = "textDocument/documentSymbol";
     let project = Project::new();
     fs::write(project.file("main.fake"), "mod first { fn child() {} }").unwrap();
@@ -1461,7 +1463,9 @@ fn outline_discards_late_answers_and_rows_and_retries_interrupted_analysis() {
     let first = wait_request(&mut platform, 1);
     edit(&mut platform, document, "mod newer { fn child() {} }");
     reply(&mut platform, &first, symbols("first"));
-    assert!(outline(&platform).roots.is_empty());
+    let tree = outline(&platform);
+    assert!(tree.roots.is_empty(), "an answer for an older text");
+    assert_eq!(tree.empty_hint, "Updating document symbols…");
     assert_eq!(
         project.received_of("$/cancelRequest")[0]["params"]["id"],
         first
@@ -1506,27 +1510,63 @@ fn outline_discards_late_answers_and_rows_and_retries_interrupted_analysis() {
         .unwrap();
     assert_eq!(revealed(&platform, document), Some(TextPoint::new(1, 16)));
 
+    // The rows stay while the text is newer, and lead to where their symbols are now.
     edit(&mut platform, document, "mod later { fn child() {} }");
+    let above = SourceEdit {
+        old_range: 0..0,
+        new_end: 8,
+        text: "// one\n\nmod later { fn child() {} }".into(),
+    };
+    platform.source_edits(document, &[above]).unwrap();
+    assert_eq!(outline(&platform).roots, tree.roots);
+    (platform.view_event(&target, ViewEvent::TreeSelect(child.clone()))).unwrap();
+    assert_eq!(revealed(&platform, document), Some(TextPoint::new(3, 16)));
+    session.set_cursor(TextPoint::new(3, 20));
+    assert_eq!(outline(&platform).selected.as_deref(), Some(child.as_str()));
+    edit(&mut platform, document, "mod later { fn child() {} }");
+    session.set_cursor(TextPoint::new(1, 20));
+
     let switched_away = wait_request(&mut platform, 4);
     open(&mut platform, &project.file("notes.txt"));
     reply(&mut platform, &switched_away, symbols("later"));
     let tree = outline(&platform);
     assert!(tree.roots.is_empty());
     assert_eq!(tree.empty_hint, "No language server");
+    (platform.view_event(&target, ViewEvent::TreeSelect(parent.clone()))).unwrap();
+    assert_eq!(revealed(&platform, document), Some(TextPoint::new(3, 16)));
 
     platform.activate_document(document);
-    let switched_back = wait_request(&mut platform, 5);
-    reply(&mut platform, &switched_back, symbols("later"));
+    assert_eq!(outline(&platform).roots[0].label, "newer");
+    wait_request(&mut platform, 5);
+
+    // They stay while the server is at work, too.
+    let work = json!({ "kind": "begin", "title": "Checking" });
+    server_control(&mut platform, document, "fake/progress", work);
+    assert!(servers(&platform).analysis_epoch(document, METHOD).is_err());
+    assert_eq!(outline(&platform).roots[0].label, "newer");
+    let done = json!({ "kind": "end" });
+    server_control(&mut platform, document, "fake/progress", done);
+    assert_eq!(outline(&platform).roots[0].label, "newer");
+    let last = wait_request(&mut platform, 6);
+
+    // Another name and another function leave the rows of the others as they are.
+    let mut answer = symbols("later");
+    let children = answer[0]["children"].as_array_mut().unwrap();
+    let mut first = children[0].clone();
+    first["name"] = "first".into();
+    children.insert(0, first);
+    reply(&mut platform, &last, answer);
+    let tree = outline(&platform);
+    let rows = tree.visible();
+    let labels: Vec<_> = rows.iter().map(|(_, node)| node.label.as_str()).collect();
+    assert_eq!(labels, ["later", "first", "child"]);
+    assert_eq!((&rows[0].1.id, &rows[2].1.id), (&parent, &child));
+    assert!(![&parent, &child].contains(&&rows[1].1.id));
     platform
         .view_event(&target, ViewEvent::TreeSelect(parent))
         .unwrap();
-    assert_eq!(revealed(&platform, document), Some(TextPoint::new(1, 16)));
-    assert!(platform.shell_mut().take_focus_request().is_none());
-    let tree = outline(&platform);
-    platform
-        .view_event(&target, ViewEvent::TreeSelect(tree.roots[0].id.clone()))
-        .unwrap();
     assert_eq!(revealed(&platform, document), Some(TextPoint::new(1, 5)));
+    assert!(platform.shell_mut().take_focus_request().is_none());
 
     // Its command hides it, which stops the requests, and shows it again.
     execute(&mut platform, "language-server.show-outline");
@@ -1537,10 +1577,10 @@ fn outline_discards_late_answers_and_rows_and_retries_interrupted_analysis() {
         Instant::now() >= deadline
     });
     server_control(&mut platform, document, "fake/echo", Value::Null);
-    assert_eq!(project.received_of(METHOD).len(), 5);
+    assert_eq!(project.received_of(METHOD).len(), 6);
     execute(&mut platform, "language-server.show-outline");
     assert!(platform.shell().is_view_shown(view.as_str()));
-    wait_request(&mut platform, 6);
+    wait_request(&mut platform, 7);
 }
 
 #[test]

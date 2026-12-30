@@ -2,7 +2,7 @@
 
 use crate::{
     CommandError, DiagnosticDetails, Fix, ModuleId, PlacedGutterMark, Severity, TextPoint,
-    diagnostics::{self, Diagnostics},
+    diagnostics::{self, Change, Diagnostics},
     document_file::{
         Baseline, Destination, Digest, Disk, DocumentFile, FileIdentity, Replacement, SaveError,
         SaveFile,
@@ -12,7 +12,7 @@ use crate::{
 };
 use ropey::Rope;
 use std::{
-    cell::RefCell,
+    cell::{Ref, RefCell},
     collections::BTreeMap,
     ops::Range,
     path::PathBuf,
@@ -253,6 +253,7 @@ struct State {
     replacement_blanks: Vec<Blank>,
     baseline: u64,
     cursor: TextPoint,
+    cursor_moves: u64,
     selection: Option<Range<usize>>,
     diagnostics: Diagnostics,
     semantic_highlighting: Option<(u64, SemanticHighlighting)>,
@@ -260,6 +261,20 @@ struct State {
     folding_ranges: Option<(u64, Rc<[Range<usize>]>)>,
     gutter: GutterMarks,
     tints: BTreeMap<ModuleId, Tints>,
+    /// What each [`FollowedPlaces`] has. An edit forgets those that are gone.
+    followed: Vec<Rc<RefCell<Vec<Range<TextPoint>>>>>,
+}
+
+/// Places in the text of a document. Edits move them with the text that they are
+/// about, as long as this is kept.
+#[derive(Debug)]
+pub struct FollowedPlaces(Rc<RefCell<Vec<Range<TextPoint>>>>);
+
+impl FollowedPlaces {
+    /// Where the places are now, in the order in which they were given.
+    pub fn now(&self) -> Ref<'_, Vec<Range<TextPoint>>> {
+        self.0.borrow()
+    }
 }
 
 impl State {
@@ -269,14 +284,29 @@ impl State {
 
     fn install_text(&mut self, text: Rope, edit: Option<(Range<usize>, usize)>) {
         self.diagnostics.follow(&self.current, &text, edit.clone());
+        self.move_followed(&text, edit.clone());
         self.gutter.remap(&self.current, &text, edit);
         self.current = text;
     }
 
     fn reload_text(&mut self, text: Rope) {
         self.diagnostics.follow(&self.current, &text, None);
+        self.move_followed(&text, None);
         self.gutter.reload(&self.current, &text);
         self.current = text;
+    }
+
+    fn move_followed(&mut self, text: &Rope, edit: Option<(Range<usize>, usize)>) {
+        self.followed.retain(|places| Rc::strong_count(places) > 1);
+        if self.followed.is_empty() {
+            return;
+        }
+        let change = Change::new(&self.current, text, edit);
+        for places in &self.followed {
+            for place in places.borrow_mut().iter_mut() {
+                change.moves(&mut place.start, &mut place.end);
+            }
+        }
     }
 }
 
@@ -367,6 +397,7 @@ impl DocumentSession {
             replacement_blanks: Vec::new(),
             baseline: 0,
             cursor: TextPoint::default(),
+            cursor_moves: 0,
             selection: None,
             diagnostics: Diagnostics::default(),
             semantic_highlighting: None,
@@ -374,6 +405,7 @@ impl DocumentSession {
             occurrences: None,
             gutter: GutterMarks::default(),
             tints: BTreeMap::new(),
+            followed: Vec::new(),
         })))
     }
 
@@ -995,6 +1027,18 @@ impl DocumentSession {
         state.selection = None;
     }
 
+    /// How often the user moved the cursor, by a key, a click or a command that goes
+    /// somewhere. Typing and tools that change the text take the cursor along, which
+    /// does not count.
+    pub fn cursor_moves(&self) -> u64 {
+        self.0.borrow().cursor_moves
+    }
+
+    /// Counts a move of the cursor by the user.
+    pub fn count_cursor_move(&self) {
+        self.0.borrow_mut().cursor_moves += 1;
+    }
+
     /// Records the cursor and ordered UTF-8 byte range in the current text.
     /// A caret is an empty range at its byte offset.
     pub fn set_selection(&self, cursor: TextPoint, range: Range<usize>) {
@@ -1080,6 +1124,13 @@ impl DocumentSession {
     /// Sets the bytes that belong together in the text with this `revision`.
     pub fn set_folding_ranges(&self, revision: u64, ranges: Vec<Range<usize>>) {
         self.0.borrow_mut().folding_ranges = Some((revision, ranges.into()));
+    }
+
+    /// Has edits move `places`, which are in the text as it is now.
+    pub fn follow_places(&self, places: Vec<Range<TextPoint>>) -> FollowedPlaces {
+        let places = Rc::new(RefCell::new(places));
+        (self.0.borrow_mut().followed).push(Rc::clone(&places));
+        FollowedPlaces(places)
     }
 
     /// What the analysis of the edited text found.

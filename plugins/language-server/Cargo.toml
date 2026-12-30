@@ -13,6 +13,7 @@ default = ["window"]
 window = [
     "dep:nucleo",
     "dep:semver",
+    "dep:similar",
     "dep:url",
     "retrowork-editor/window",
     "retrowork-platform/window",
@@ -30,6 +31,7 @@ ropey = { workspace = true, features = ["metric_chars", "metric_utf16"] }
 semver = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value", "unbounded_depth"] }
+similar = { workspace = true, optional = true }
 thiserror = { workspace = true }
 url = { workspace = true, optional = true }
 

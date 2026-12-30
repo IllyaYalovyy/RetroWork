@@ -97,6 +97,8 @@ pub(super) struct SourceEditor {
     indentation: Option<Indentation>,
     /// The look that the editor was last given.
     look: Option<Look>,
+    /// The text and the selection when the caret was last reported.
+    reported: Option<(Rope, Range<usize>)>,
     /// How many session replacements the editor has shown.
     replacements: u64,
     /// The change of the theme after which the editor was coloured.
@@ -281,6 +283,7 @@ impl Workbench {
             entered_at: None,
             indentation: None,
             look: None,
+            reported: None,
             replacements: 0,
             theme: theme_changes(),
             diagnostics: None,
@@ -408,6 +411,7 @@ impl Workbench {
             if previous.as_ref() != Some(&current) {
                 let moved = previous.as_ref().is_none_or(|(at, ..)| *at != current.0);
                 previous = Some(current);
+                this.count_move(id, state);
                 report_selection(
                     &mut this.platform,
                     id,
@@ -437,6 +441,35 @@ impl Workbench {
                 cx.notify();
             }
         })
+    }
+
+    /// Whether `key` writes in the source editor that has the keyboard. That can move
+    /// the caret alone: over a closing bracket that is there already, and with Tab to
+    /// the next blank of a completion.
+    pub(super) fn types_with(&self, key: &Keystroke, window: &Window, cx: &App) -> bool {
+        let writes = (key.key_char.as_deref())
+            .is_some_and(|text| !text.is_empty() && !text.contains(char::is_control));
+        (writes || key.key == "tab")
+            && key.modifiers.is_subset_of(&gpui::Modifiers::shift())
+            && (self.source_editors.values())
+                .any(|editor| editor.input.read(cx).focus_handle(cx).is_focused(window))
+    }
+
+    /// Counts it as a move by the user when the caret of the document `id` is at
+    /// another place of the same text, unless a key that writes took it there.
+    fn count_move(&mut self, id: DocumentId, state: &EditorState) {
+        let Some(editor) = self.source_editors.get_mut(&id) else {
+            return;
+        };
+        let (text, selected) = (state.text(), state.selected_range());
+        let before = editor.reported.replace((text.clone(), selected.clone()));
+        if !self.types
+            && before.is_some_and(|(old, before)| before != selected && old == *text)
+            && let Some(session) = (self.platform.shell().document(id))
+                .and_then(|document| document.provider.analysis_session())
+        {
+            session.count_cursor_move();
+        }
     }
 
     /// Tells the modules about the caret when it has not moved for a moment.
@@ -676,6 +709,7 @@ impl Workbench {
             let state = input.read(cx);
             let position = text_point_at(state.text(), state.cursor());
             let moved = self.platform.shell().cursor(id) != Some(position);
+            self.count_move(id, state);
             report_selection(&mut self.platform, id, state, position);
             if moved {
                 self.follow_caret(window, cx);

@@ -1447,8 +1447,9 @@ the functions that it calls.
 **View > Outline** (`Ctrl+Alt+U`) hides or shows Outline, below Projects.
 It follows the active file and refreshes after unsaved edits while leaving
 keyboard focus in the editor. Click a symbol to jump to its name. The
-innermost symbol containing the caret is highlighted and kept in view. An icon
-tells what each symbol is, and its type or signature follows its name. The
+innermost symbol containing the caret is highlighted, and comes into view when
+you move the caret. While you type, the rows stay until the new ones are known.
+An icon tells what each symbol is, and its type or signature follows its name. The
 button beside the tab sorts the symbols as in the text, by name or by kind. The
 view shows up to 1,000 symbols and uses the hierarchy the language server supplies. A flat
 server response appears as a flat list. Files without a server that supports
