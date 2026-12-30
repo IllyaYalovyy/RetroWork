@@ -35,7 +35,7 @@ exclude = ["fixtures"]
 [workspace.package]
 # The version of the application. Only the crates that show it take it from here. The
 # others keep 0.0.0: Cargo builds a crate and all that use it again when its version changes.
-version = "0.11.0"
+version = "0.12.0"
 edition = "2024"
 # The version in rust-toolchain.toml, for those who build without rustup.
 rust-version = "1.100"

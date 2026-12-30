@@ -804,7 +804,8 @@ to closed files, but the marks of such a file are right when it is opened.
   tests with an icon for each state, failures first, and shows beside the list
   what the selected test printed. Enter opens the place of a failure, or the
   test. Rerun Tests (Shift+F6) and Rerun Failed Tests (Ctrl+Shift+F6) repeat
-  the run's project and options. Output that the harness did not report in a
+  the run's project and options. Rerun All and Rerun Failed, with the number of
+  failures, are buttons at the top of the pane. Output that the harness did not report in a
   recognized form is flagged, not guessed.
 - Run at Cursor and Test at Cursor use rust-analyzer runnables for the active
   Rust document in an open Cargo project. The innermost runnable supplies the
@@ -816,12 +817,12 @@ to closed files, but the marks of such a file are right when it is opened.
   Output and leaves the previous test run available for reruns. The icon beside a
   test in the editor runs or debugs it, and shows whether it passed when it ran last
   since the project was opened.
-- Rerun Last (Ctrl+F6) previews the original project, scope, configuration
-  and any test names explicitly selected in Test Results. It repeats the last
-  started Run or Test after confirmation, even from a
-  different active project. Its captured settings survive configuration
-  changes in the same app session. Closing the original project or removing
-  its target prevents replay.
+- Rerun Last (Ctrl+F6, and a button after Test on the toolbar) repeats the last
+  started Build, Run or Test at once, with its tests, even from a different active
+  project. The tooltip names the action, the project, the configuration and the
+  number of tests, once that is known. Its captured settings survive configuration
+  changes and a restart. It is unavailable while its project is closed or lacks
+  its target.
 - Ninja exercises the same project/task infrastructure, including provider-owned
   target IDs, targets without source paths, shared actions and a custom Clean
   action contributed without changing a central action enum.
@@ -1180,7 +1181,7 @@ brings the default back.
   several and its project, such as `Selection: bin app (app, workspace)`. Run
   is unavailable for a project whose default members have no binary. Build and
   Test always use the selected scope with the active build configuration.
-- **Toolbar.** Build and Run follow the selectors they use and wrap with
+- **Toolbar.** Build and Run stand before the selectors they use and wrap with
   them in a narrow window. Their tooltips and semantic values say what they
   would start, such as `Run Slow greeting: bin slow (slow, workspace) with Debug`,
   with the shortcut. A choice Run cannot start, such as a library, is marked

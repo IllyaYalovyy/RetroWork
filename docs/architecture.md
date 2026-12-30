@@ -973,7 +973,9 @@ A front end:
   view. A module adds
   buttons to the front view of a
   dock with `ActivationContext::view_action`; they stand beside its tabs, show
-  an icon and are disabled with the reason of their command. A tree whose model
+  an icon and are disabled with the reason of their command. After
+  `view_action_in_words` they show words, in a line of their own below the tabs,
+  which a narrow dock has no room for beside them. A tree whose model
   says what it follows, the
   caret or the active document, keeps its selected node in view as that
   changes and whenever the tree is shown again, and a table stacks
@@ -1334,15 +1336,15 @@ The same target and configuration apply throughout. A rerun of failed
 tests can select exact names across batches in that target and uses the
 same invocation bounds.
 
-Projects retains the last Run or Test that got as far as its tool in memory,
-including its project session ID, target scope, executable arguments,
-effective configuration, working directory and environment. The confirmation
-shows the project and configuration labels, the original scope, and any test
-names explicitly selected in Test Results. It reopens that project's results
-on approval, keeping the editor tab and configuration selections. Replay uses
-the captured settings and current project metadata. A launch that is cancelled or
-refused leaves the previous one available. A closed project, removed
-scope or invalid tool setting prevents replay. A program run at the cursor
+Projects retains the last Build, Run or Test that got as far as its tool,
+including the folder of its project, target scope, executable arguments, chosen
+tests, effective configuration, working directory and environment. The saved
+session keeps it over a restart. Rerun Last starts it without a question and shows
+that project's results, keeping the editor tab and configuration selections.
+Replay uses the captured settings and current project metadata. A launch that is
+cancelled or refused leaves the previous one available. A closed project, removed
+scope or invalid tool setting prevents replay. What was debugged last is kept
+apart, and only in memory. A program run at the cursor
 shows its output in Build Output, and the project keeps the previous test run
 for the two test-specific rerun commands.
 

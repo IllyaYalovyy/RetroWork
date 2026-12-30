@@ -105,11 +105,24 @@ impl Workbench {
         act: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> Stateful<Div> {
         let tip = tip.into();
+        (self.small_button(id.clone(), tip.clone(), cx, act))
+            .size(px(20.))
+            .child(Icon::new(icon).size(px(14.)))
+            .child(Probe::new(id, Role::Button, tip).element(&self.frame))
+    }
+
+    /// A small button without a face yet, with a tooltip.
+    fn small_button(
+        &self,
+        id: String,
+        tip: String,
+        cx: &Context<Self>,
+        act: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> Stateful<Div> {
         div()
             .id(eid(id.clone()))
             .relative()
             .flex_none()
-            .size(px(20.))
             .flex()
             .items_center()
             .justify_center()
@@ -127,13 +140,29 @@ impl Workbench {
                     cx.notify();
                 }
             }))
-            .tooltip(probed_tooltip(
-                tip.clone(),
-                format!("{id}.tooltip"),
-                &self.frame,
-            ))
-            .child(Icon::new(icon).size(px(14.)))
-            .child(Probe::new(id, Role::Button, tip).element(&self.frame))
+            .tooltip(probed_tooltip(tip, format!("{id}.tooltip"), &self.frame))
+    }
+
+    /// A small button that shows `words`, with a tooltip. It is disabled for `reason`.
+    pub(super) fn word_button(
+        &self,
+        id: String,
+        words: String,
+        tip: String,
+        reason: Option<String>,
+        cx: &Context<Self>,
+        act: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> Stateful<Div> {
+        (self.small_button(id.clone(), tip, cx, act))
+            .h(px(20.))
+            .px_1p5()
+            .whitespace_nowrap()
+            .child(words.clone())
+            .child(
+                Probe::new(id, Role::Button, words)
+                    .disabled_reason(reason)
+                    .element(&self.frame),
+            )
     }
 
     /// The row of tabs named `key`. Tabs keep their width; what does not fit

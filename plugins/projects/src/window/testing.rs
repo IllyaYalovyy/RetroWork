@@ -677,6 +677,27 @@ impl TestRun {
             .collect()
     }
 
+    /// How many tests failed.
+    pub(super) fn failed_count(&self) -> usize {
+        self.totals().0.failed
+    }
+
+    /// How many tests the run has, if it came to the end of all of them.
+    pub(super) fn count_of_all(&self) -> Option<usize> {
+        let is_complete =
+            matches!(self.launch.scope, Scope::Target { .. }) || self.has_run_every_suite();
+        let (counts, unfinished) = self.totals();
+        let count = counts.passed + counts.failed + counts.ignored + self.dropped_tests;
+        let has_ended = matches!(self.outcome(), Some(TaskOutcome::Exited(_)));
+        (has_ended && is_complete && unfinished == 0 && count > 0).then_some(count)
+    }
+
+    /// Whether a run that has ended left out no suite, which a successful exit or the
+    /// tool tells.
+    fn has_run_every_suite(&self) -> bool {
+        matches!(self.outcome(), Some(TaskOutcome::Exited(code)) if *code == 0 || self.all_ran)
+    }
+
     /// Positions of the tests the selected node stands for: one test, or
     /// every test of a suite. `None` for the run itself or no selection.
     fn selected_tests(&self) -> Option<Vec<(usize, usize)>> {
@@ -783,11 +804,7 @@ impl TestRun {
         {
             return Ok(Again::Tests(scope.clone(), tests));
         }
-        let is_complete = match self.outcome() {
-            Some(TaskOutcome::Exited(code)) => *code == 0 || self.all_ran,
-            _ => false,
-        };
-        if !is_complete {
+        if !self.has_run_every_suite() {
             return Err(format!(
                 "cannot rerun only the chosen tests: the run did not finish every suite, so {} could also run in a suite that reported nothing",
                 tests[0]

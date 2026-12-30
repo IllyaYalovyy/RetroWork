@@ -134,8 +134,10 @@ pub const COMMAND_SELECT_BUILD: &str = "projects.select-build-configuration";
 pub const COMMAND_SELECT_RUN: &str = "projects.select-run-configuration";
 /// Opens the build and run configurations dialog.
 pub const COMMAND_EDIT_CONFIGURATIONS: &str = "projects.edit-configurations";
-/// Repeats the last Run or Test launch after showing its saved context.
+/// Repeats the last build, run or test at once, with its configuration and tests.
 pub const COMMAND_RERUN_LAST: &str = "projects.rerun-last";
+/// Reruns the whole last test run.
+pub const COMMAND_RERUN_ALL: &str = "projects.rerun-all-tests";
 /// Reruns the tests selected in Test Results, or the whole last test run.
 pub const COMMAND_RERUN_TESTS: &str = "projects.rerun-tests";
 /// Reruns the failed tests of the last test run.
@@ -244,8 +246,9 @@ struct State {
     active: Session,
     follow: follow::Follow,
     search: Option<navigation::Search>,
-    last_launch: Option<Rc<actions::LastLaunch>>,
-    last_debug: Option<Rc<actions::LastLaunch>>,
+    /// The last Build, Run or Test that got as far as its tool.
+    last_launch: Option<actions::LastLaunch>,
+    last_debug: Option<actions::LastLaunch>,
     others: BTreeMap<u64, Session>,
     next_id: u64,
     next_generation: u64,
@@ -1291,83 +1294,7 @@ impl Module for ProjectsModule {
             )?;
             cx.key_binding(key, CommandId::literal(command), None)?;
         }
-        let rerun_last = CommandId::literal(COMMAND_RERUN_LAST);
-        let latest = workspace.clone();
-        cx.register_command(
-            CommandDefinition::new(rerun_last.clone(), "Rerun Last", move |cx| {
-                latest.confirm_rerun(cx)
-            })
-            .available_when(|_, services, _| {
-                services
-                    .get::<ProjectWorkspace>()
-                    .ok_or("project service unavailable")?
-                    .last_launch()
-                    .map(drop)
-            }),
-        )?;
-        cx.menu_item(
-            MenuId::literal(MENU_RUN),
-            "rerun-last",
-            "Rerun Last",
-            rerun_last.clone(),
-            None,
-            200,
-        )?;
-        cx.key_binding("ctrl-f6", rerun_last, None)?;
-        let reruns = [
-            (
-                COMMAND_RERUN_TESTS,
-                "Rerun Tests",
-                "rerun-tests",
-                "rotate-cw",
-                "shift-f6",
-                false,
-                201,
-            ),
-            (
-                COMMAND_RERUN_FAILED,
-                "Rerun Failed Tests",
-                "rerun-failed-tests",
-                "list-restart",
-                "ctrl-shift-f6",
-                true,
-                203,
-            ),
-        ];
-        for (command, title, item, icon, key, failed, order) in reruns {
-            let workspace = Rc::clone(&workspace);
-            cx.register_command(
-                CommandDefinition::new(CommandId::literal(command), title, move |cx| {
-                    workspace.rerun(failed, cx)
-                })
-                .available_when(move |_, services, _| {
-                    let workspace = services
-                        .get::<ProjectWorkspace>()
-                        .ok_or("project service unavailable")?;
-                    let launch = workspace.rerun_request(failed)?;
-                    workspace.available_on(&ActionId::TEST, &launch.scope)
-                }),
-            )?;
-            cx.menu_item(
-                MenuId::literal(MENU_RUN),
-                item,
-                title,
-                CommandId::literal(command),
-                None,
-                order,
-            )?;
-            let results = ViewId::literal(VIEW_TESTS);
-            cx.context_menu_item(
-                MenuContext::TreeNode(results.clone()),
-                item,
-                title,
-                CommandId::literal(command),
-                None,
-                order,
-            )?;
-            cx.view_action(results, icon, CommandId::literal(command), None, order)?;
-            cx.key_binding(key, CommandId::literal(command), None)?;
-        }
+        Self::contribute_reruns(cx, &workspace)?;
         cx.register_command(
             CommandDefinition::new(CommandId::literal(COMMAND_STOP), "Stop", {
                 let workspace = Rc::clone(&workspace);
@@ -1406,6 +1333,105 @@ impl Module for ProjectsModule {
 }
 
 impl ProjectsModule {
+    /// Rerun Last, and the commands that repeat tests of the last run.
+    fn contribute_reruns(
+        cx: &mut ActivationContext<'_>,
+        workspace: &Rc<ProjectWorkspace>,
+    ) -> Result<(), ActivationError> {
+        use actions::Rerun;
+        let menu = MenuId::literal(MENU_RUN);
+        let last = CommandId::literal(COMMAND_RERUN_LAST);
+        let latest = Rc::clone(workspace);
+        cx.register_command(
+            CommandDefinition::new(last.clone(), "Rerun Last", move |cx| latest.rerun_last(cx))
+                .available_when(|_, services, _| {
+                    services
+                        .get::<ProjectWorkspace>()
+                        .ok_or("project service unavailable")?
+                        .rerun_last_available()
+                })
+                .described_by(|_, services| {
+                    let workspace = services.get::<ProjectWorkspace>();
+                    workspace.map_or_else(
+                        || "Rerun Last".to_owned(),
+                        |workspace| workspace.describe_rerun_last(),
+                    )
+                }),
+        )?;
+        cx.command_keywords(&last, &["repeat", "again", "build", "test"])?;
+        cx.menu_item(
+            menu.clone(),
+            "rerun-last",
+            "Rerun Last",
+            last.clone(),
+            None,
+            200,
+        )?;
+        let button = "projects.rerun-last";
+        cx.toolbar_item(button, "Rerun Last", Some("repeat"), last.clone(), None, 65)?;
+        cx.toolbar_item_in(button, BUTTONS_BUILD)?;
+        cx.key_binding("ctrl-f6", last, None)?;
+
+        let results = ViewId::literal(VIEW_TESTS);
+        for (which, command, title) in [
+            (Rerun::Selected, COMMAND_RERUN_TESTS, "Rerun Tests"),
+            (Rerun::All, COMMAND_RERUN_ALL, "Rerun All Tests"),
+            (Rerun::Failed, COMMAND_RERUN_FAILED, "Rerun Failed Tests"),
+        ] {
+            let workspace = Rc::clone(workspace);
+            cx.register_command(
+                CommandDefinition::new(CommandId::literal(command), title, move |cx| {
+                    workspace.rerun(which, cx)
+                })
+                .available_when(move |_, services, _| {
+                    let workspace = services
+                        .get::<ProjectWorkspace>()
+                        .ok_or("project service unavailable")?;
+                    let launch = workspace.rerun_request(which)?;
+                    workspace.available_on(&ActionId::TEST, &launch.scope)
+                })
+                .described_by(move |_, services| {
+                    let workspace = services.get::<ProjectWorkspace>();
+                    workspace.map_or_else(
+                        || title.to_owned(),
+                        |workspace| workspace.describe_rerun(which),
+                    )
+                }),
+            )?;
+        }
+        for (item, title, command, key, order) in [
+            (
+                "rerun-tests",
+                "Rerun Tests",
+                COMMAND_RERUN_TESTS,
+                "shift-f6",
+                201,
+            ),
+            (
+                "rerun-failed-tests",
+                "Rerun Failed Tests",
+                COMMAND_RERUN_FAILED,
+                "ctrl-shift-f6",
+                203,
+            ),
+        ] {
+            let command = CommandId::literal(command);
+            cx.menu_item(menu.clone(), item, title, command.clone(), None, order)?;
+            let rows = MenuContext::TreeNode(results.clone());
+            cx.context_menu_item(rows, item, title, command.clone(), None, order)?;
+            cx.key_binding(key, command, None)?;
+        }
+        for (command, icon, order) in [
+            (COMMAND_RERUN_ALL, "rotate-cw", 0),
+            (COMMAND_RERUN_FAILED, "list-restart", 1),
+        ] {
+            let command = CommandId::literal(command);
+            cx.view_action(results.clone(), icon, command.clone(), None, order)?;
+            cx.view_action_in_words(&results, &command)?;
+        }
+        Ok(())
+    }
+
     /// The configurations dialog, the commands that choose the active
     /// configurations, and their toolbar selectors and Run menu items.
     fn contribute_configurations(

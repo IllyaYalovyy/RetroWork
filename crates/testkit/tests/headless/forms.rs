@@ -302,14 +302,128 @@ fn each_action_on_the_toolbar_stands_before_what_it_uses(cx: &mut TestAppContext
         "projects.run-configuration",
         "rust.debug",
         "projects.test",
+        "projects.rerun-last",
         "projects.stop",
     ]
     .map(|item| ui.visible(&format!("toolbar.{item}")).unwrap().bounds);
     let gaps: Vec<f32> = (places.windows(2))
         .map(|pair| pair[1].x - pair[0].x - pair[0].width)
         .collect();
-    let (within, between) = ([gaps[0], gaps[2]], [gaps[1], gaps[3], gaps[4], gaps[5]]);
+    let (within, between) = (
+        [gaps[0], gaps[2]],
+        [gaps[1], gaps[3], gaps[4], gaps[5], gaps[6]],
+    );
     let widest = within.into_iter().fold(0., f32::max);
     assert!(within.into_iter().all(|gap| gap >= 0.), "{gaps:?}");
     assert!(between.into_iter().all(|gap| gap > widest), "{gaps:?}");
+}
+
+#[gpui::test]
+fn one_click_repeats_the_chosen_tests_as_they_ran(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().join("trio");
+    fs::create_dir_all(root.join("src")).unwrap();
+    let manifest = "[package]\nname = \"trio\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+    fs::write(root.join("Cargo.toml"), manifest).unwrap();
+    let source = "#[test]\nfn good() {}\n\n#[test]\nfn one() {\n    panic!();\n}\n\n\
+                  #[test]\nfn two() {\n    panic!();\n}\n\n#[test]\nfn three() {\n    panic!();\n}\n";
+    fs::write(root.join("src/lib.rs"), source).unwrap();
+    let mut platform = build_platform(&Options {
+        settings: Some(folder.path().join("settings.toml")),
+        ..Options::default()
+    });
+    let open = CommandId::literal(retrowork_projects::COMMAND_OPEN);
+    let args = serde_json::json!({ "directory": root });
+    platform.execute(&open, Some(&args)).unwrap();
+    let mut driver = Headless::launch_sized(cx, platform, (1200, 780));
+    let mut ui = Ui::new(&mut driver);
+    let builds = "toolbar.projects.build-configuration";
+    let last = "toolbar.projects.rerun-last";
+    let run = "view.projects.tests.node.run";
+    let action = |name: &str| format!("view.projects.tests.action.projects.{name}");
+    let slowly = Duration::from_secs(60);
+    ui.allowing(slowly, |ui| ui.expect_text(builds, "Debug"))
+        .unwrap();
+    ui.expect_tooltip(
+        last,
+        "Rerun Last (Ctrl+F6)\nnothing was built, run or tested yet",
+    )
+    .unwrap();
+
+    let choose = |ui: &mut Ui<'_>, name: &str| {
+        ui.click(builds).unwrap();
+        ui.click(&format!("{builds}.{name}")).unwrap();
+        ui.expect_text(builds, name).unwrap();
+    };
+    let results = |ui: &mut Ui<'_>, label: &str| {
+        let shown = ui.allowing(slowly, |ui| {
+            ui.wait_for(label, |window| {
+                window.find(run).is_some_and(|row| row.label == label)
+            })
+        });
+        shown.unwrap();
+    };
+    choose(&mut ui, "Release");
+    ui.click("toolbar.projects.test").unwrap();
+    results(&mut ui, "Test trio: 3 failed, 1 passed [failed]");
+    // The pane says in words what can run again.
+    let words = |ui: &mut Ui<'_>, name: &str| {
+        let button = ui.visible(&action(name)).unwrap();
+        assert_eq!(button.visible, Some(button.bounds), "{name}");
+        button.label
+    };
+    assert_eq!(words(&mut ui, "rerun-all-tests"), "Rerun All");
+    assert_eq!(words(&mut ui, "rerun-failed-tests"), "Rerun Failed (3)");
+    ui.click(&action("rerun-failed-tests")).unwrap();
+    results(&mut ui, "Test lib trio: 3 failed [failed]");
+
+    choose(&mut ui, "Debug");
+    let described = "Rerun Last: Test lib trio (trio) with Release, 3 tests (Ctrl+F6)";
+    ui.expect_tooltip(last, described).unwrap();
+    let mark = ui.trace_mark().unwrap();
+    ui.click(last).unwrap();
+    ui.allowing(slowly, |ui| {
+        ui.expect_trace(
+            mark,
+            &[
+                ("ui.activate", last),
+                ("task.started", "--lib --release"),
+                ("task.finished", "Test lib trio: failed (exit code 101)"),
+            ],
+        )
+    })
+    .unwrap();
+    results(&mut ui, "Test lib trio: 3 failed [failed]");
+    ui.expect_trace_count(mark, "dialog.opened", "", 0).unwrap();
+
+    // The right dock is narrow, and still shows its buttons and those of the pane.
+    ui.click("menu.window").unwrap();
+    ui.click("menu.window.show-on-right").unwrap();
+    ui.click("menu.window.show-on-right.projects.tests")
+        .unwrap();
+    let whole = |window: &UiSnapshot, id: &str| {
+        (window.find(id)).is_some_and(|node| node.visible == Some(node.bounds))
+    };
+    let (all, failed) = (action("rerun-all-tests"), action("rerun-failed-tests"));
+    let hide = "dock.right.hide";
+    ui.wait_for("the buttons of the right dock", |window| {
+        ["dock.right.close", hide, &all, &failed]
+            .iter()
+            .all(|id| whole(window, id))
+    })
+    .unwrap();
+    assert_eq!(words(&mut ui, "rerun-failed-tests"), "Rerun Failed (3)");
+    ui.click(hide).unwrap();
+    ui.expect_absent("dock.right").unwrap();
+
+    // Without failures only all tests can run again.
+    fs::write(root.join("src/lib.rs"), "#[test]\nfn good() {}\n").unwrap();
+    ui.click("toolbar.projects.test").unwrap();
+    results(&mut ui, "Test trio: 1 passed [passed]");
+    let failed = ui.visible(&action("rerun-failed-tests")).unwrap();
+    assert_eq!(failed.label, "Rerun Failed");
+    assert_eq!(
+        failed.disabled_reason.as_deref(),
+        Some("no test failed in the last run")
+    );
 }

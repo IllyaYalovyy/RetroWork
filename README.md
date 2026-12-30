@@ -1322,8 +1322,9 @@ all passed stay closed, and those without tests are left out. All programs
 run, also after one of them failed. Type to find a test by its name. Rerun
 Tests (`Shift+F6`) repeats the selected test, program or the whole run, and
 Rerun Failed Tests (`Ctrl+Shift+F6`) the failures, in the same package and
-with the same arguments and run configuration. Both are buttons beside the
-pane's tabs, too, and each row has one.
+with the same arguments and run configuration. Each row has a button for
+Rerun Tests. At the top of the pane, **Rerun All** repeats the whole run and
+**Rerun Failed** the failures, with their number.
 
 The icon beside a test in the editor runs or debugs it. It also shows how the test
 ended when it ran last: with a check mark, or with a red cross after a failure.
@@ -1342,13 +1343,14 @@ bounded batches of exact matches. A module listing is bounded to 20,000 test
 names and 2 MiB of name text. Running a program leaves the previous test run
 available to Rerun Tests and Rerun Failed Tests.
 
-**Run > Rerun Last** (`Ctrl+F6`) shows the original project, scope and
-configuration before you confirm, including test names selected in Test
-Results. It repeats the last Run or Test started during this session,
-including cursor and Test Results actions, with
-its captured settings and arguments. You can leave a different document or
-project active. The original project must still be open and the target
-must still exist. Usual save prompts and Cargo validation still apply.
+**Run > Rerun Last** (`Ctrl+F6`), also a button after Test on the toolbar,
+repeats the last Build, Run or Test at once, including those from the cursor and
+from Test Results. It uses the same tests, arguments and configuration, even if
+another configuration or project is active by then. The tooltip of the button
+says what it would start, and the status bar what it started. The last action is
+kept over a restart. Its project must be open and its target must still exist.
+**Debug > Restart Debugging** repeats what you debugged last, but not after a
+restart.
 
 **Project > Project Health** shows each open Cargo workspace's Rust toolchain,
 compiler version and rustup's selection reason. Rustup can select a toolchain

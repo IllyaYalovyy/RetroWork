@@ -557,7 +557,7 @@ pub enum TestEvent {
 }
 
 /// Source scope resolved by a language adapter.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SourceRunnable {
     /// A program or a test function with its display label.
     Item(String),

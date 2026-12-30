@@ -523,7 +523,7 @@ fn a_program_of_the_project_runs_in_a_terminal() {
     let link = app.until("link", |_| first.links(&picture).pop());
     assert_eq!(link.target, place);
 
-    app.end(COMMAND_RERUN_LAST, true);
+    app.run(COMMAND_RERUN_LAST);
     let second = app.until("question", asks);
     assert_ne!(second, first);
     second.input(b"\r".into());

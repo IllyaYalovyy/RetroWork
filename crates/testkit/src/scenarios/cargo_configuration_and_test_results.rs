@@ -4,7 +4,7 @@ use super::*;
 
 pub(super) const SCENARIO: NativeScenario = NativeScenario {
     name: "cargo-configuration-and-test-results",
-    proves: "Test Results lists each test with its state, shows what the failed one printed beside the list and opens the place of its failure; reruns by menu and keyboard keep the tested package; a feature added to Release in the configurations dialog and chosen in the Run menu makes Test pass; a run configuration created, renamed, duplicated and deleted in the dialog passes arguments and a machine-local environment value to Run with Debug pinned; the Run menu and the toolbar selectors switch run and build configurations; Stop keeps finished results and names what is missing",
+    proves: "Test Results lists each test with its state, shows what the failed one printed beside the list and opens the place of its failure; reruns by menu and keyboard keep the tested package; a feature added to Release in the configurations dialog and chosen in the Run menu makes Test pass; Rerun Last on the toolbar repeats that in Release while Debug is active; a run configuration created, renamed, duplicated and deleted in the dialog passes arguments and a machine-local environment value to Run with Debug pinned; the Run menu and the toolbar selectors switch run and build configurations; Stop keeps finished results and names what is missing",
     crates: &["retrowork-cargo", "retrowork-editor", "retrowork-projects"],
     run: NativeRun::Fresh(cargo_configuration_and_test_results),
     checkpoints: &[
@@ -15,6 +15,7 @@ pub(super) const SCENARIO: NativeScenario = NativeScenario {
         "configured",
         "run-menu-choices",
         "configured-tests-passed",
+        "rerun-last",
         "argument-input",
         "run-configuration",
         "arguments-reached-program",
@@ -232,6 +233,22 @@ pub fn configure_cargo_and_inspect_tests(ui: &mut Ui<'_>) -> Outcome {
         ],
     )?;
     ui.checkpoint("configured-tests-passed")?;
+
+    // One click repeats them in Release, although Debug is active by then.
+    pick(ui, BUILD_SELECTOR, "Debug", "Debug")?;
+    let mark = ui.trace_mark()?;
+    ui.click("toolbar.projects.rerun-last")?;
+    ui.expect_trace(
+        mark,
+        &[
+            ("ui.activate", "toolbar.projects.rerun-last"),
+            ("task.started", "cargo test -p checks --release"),
+            ("task.finished", "Test checks: succeeded"),
+        ],
+    )?;
+    expect_label(ui, TEST_RUN, "Test checks: 2 passed [passed]")?;
+    ui.checkpoint("rerun-last")?;
+    pick(ui, BUILD_SELECTOR, "Release", "Release")?;
 
     // Rerun Tests by keyboard runs only the selected test.
     let passed = test_item(ui, "tests::answer_is_positive [passed]")?;

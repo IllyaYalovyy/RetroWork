@@ -3367,11 +3367,72 @@ fn a_tool_that_cannot_start_keeps_the_last_test_results() {
     // Rerun Last repeats the tests that ran.
     let mark = platform.shell().trace().last_seq();
     execute(&mut platform, COMMAND_RERUN_LAST).unwrap();
-    let rerun = platform.shell_mut().take_confirmation().unwrap();
-    platform.answer_confirmation(&rerun, true);
     finish(&mut platform);
     assert!(task_started_since(&platform, mark));
     assert_eq!(results(&platform), rows);
+}
+
+#[test]
+fn the_last_action_is_repeated_as_it_was_also_after_a_restart() {
+    let directory = project("echo \"built $1 $2\"\n");
+    fs::write(
+        directory.path().join("test.sh"),
+        "echo PASS good; echo PASS better\n",
+    )
+    .unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let last = command(COMMAND_RERUN_LAST);
+    let described = |platform: &Platform| platform.command_description(&last).unwrap();
+    let choose = |platform: &mut Platform, name: &str| {
+        let name = serde_json::json!({ "name": name });
+        (platform.execute(&command(COMMAND_SELECT_BUILD), Some(&name))).unwrap();
+    };
+    let mut platform = restarted(state.path(), false);
+    open(&mut platform, directory.path());
+    assert_eq!(described(&platform), "Rerun Last");
+    let refused = refusal(&mut platform, COMMAND_RERUN_LAST);
+    assert!(refused.contains("nothing was built, run or tested yet"));
+
+    // The number of tests is known once they have run.
+    execute(&mut platform, COMMAND_TEST).unwrap();
+    finish(&mut platform);
+    assert_eq!(
+        described(&platform),
+        "Rerun Last: Test demo with FAST, 2 tests"
+    );
+
+    // A build counts, too, and keeps the configuration that it had.
+    choose(&mut platform, "SLOW");
+    execute(&mut platform, COMMAND_BUILD).unwrap();
+    finish(&mut platform);
+    choose(&mut platform, "FAST");
+    let build = "Rerun Last: Build demo with SLOW";
+    assert_eq!(described(&platform), build);
+    let repeat = |platform: &mut Platform| {
+        let mark = platform.shell().trace().last_seq();
+        execute(platform, COMMAND_RERUN_LAST).unwrap();
+        settle(platform, "the status tells what runs", |platform| {
+            platform.shell().status() == "Build demo with SLOW: running\u{2026}"
+        });
+        assert!(platform.shell_mut().take_confirmation().is_none());
+        finish(platform);
+        assert!(task_started_since(platform, mark));
+        assert_eq!(lines(platform).last().unwrap(), "built project slow");
+    };
+    repeat(&mut platform);
+
+    close(platform);
+    let mut platform = restarted(state.path(), false);
+    assert_eq!(described(&platform), build);
+    repeat(&mut platform);
+
+    // It waits for its project to be open.
+    execute(&mut platform, COMMAND_CLOSE).unwrap();
+    assert_eq!(described(&platform), "Rerun Last");
+    let refused = refusal(&mut platform, COMMAND_RERUN_LAST);
+    assert!(refused.contains("is not open"), "{refused}");
+    open(&mut platform, directory.path());
+    repeat(&mut platform);
 }
 
 #[test]

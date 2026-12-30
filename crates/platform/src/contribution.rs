@@ -204,6 +204,9 @@ pub struct ViewAction {
     /// The file name, without extension, of an icon in the front end's icon
     /// catalog, such as `refresh-cw`.
     pub icon: String,
+    /// Whether the button shows words instead of the icon: what the command says it
+    /// would do now, or else its title. Such buttons have a line below the tabs.
+    pub in_words: bool,
     /// Command that runs when the button is pressed.
     pub command: CommandId,
     /// Arguments passed to the command; `None` runs it without any.

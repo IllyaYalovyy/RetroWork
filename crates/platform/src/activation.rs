@@ -605,11 +605,29 @@ impl<'a> ActivationContext<'a> {
         self.staged.view_actions.push(ViewAction {
             view,
             icon: icon.to_owned(),
+            in_words: false,
             command,
             args,
             order,
             owner: self.manifest.id.clone(),
         });
+        Ok(())
+    }
+
+    /// Makes the button for `command`, which this module added beside the tabs of
+    /// `view`, show words instead of its icon, below the tabs; see
+    /// [`ViewAction::in_words`].
+    pub fn view_action_in_words(
+        &mut self,
+        view: &ViewId,
+        command: &CommandId,
+    ) -> Result<(), ActivationError> {
+        let action = (self.staged.view_actions.iter_mut())
+            .find(|action| action.view == *view && action.command == *command)
+            .ok_or_else(|| {
+                ActivationError::new(format!("view `{view}` has no button for `{command}`"))
+            })?;
+        action.in_words = true;
         Ok(())
     }
 

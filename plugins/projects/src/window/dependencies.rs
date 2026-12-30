@@ -147,7 +147,7 @@ impl ProjectWorkspace {
                 .collect(),
             reads: manifests.map(|path| path.to_path_buf()).collect(),
         };
-        let requested = RequestedAction::manifest_action(current, action.definition)?;
+        let requested = RequestedAction::plain(current, action.definition)?;
         let spec = (action.plan)(unit, &session.configured.facts);
         Ok((requested, spec.map_err(CommandError::failed)?, find))
     }

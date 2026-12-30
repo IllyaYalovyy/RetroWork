@@ -245,7 +245,7 @@ impl actions::RequestedAction {
                 &self.project,
                 scope.clone(),
                 cargo_action(&self.project.provider, self.definition.id)?,
-                self.build.clone(),
+                self.settings.build.clone(),
                 false,
             ),
         })

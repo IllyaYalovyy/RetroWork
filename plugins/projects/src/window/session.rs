@@ -29,7 +29,7 @@ struct SavedProject {
 }
 
 /// What the Projects module keeps across restarts.
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 struct SavedSession {
     /// Open projects, in the order they were opened.
     #[serde(default)]
@@ -43,6 +43,9 @@ struct SavedSession {
     /// The folders of all whose projects the code may run.
     #[serde(default)]
     code_folders: Vec<PathBuf>,
+    /// What Rerun Last starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_launch: Option<actions::LastLaunch>,
 }
 
 /// Projects of the last session that are still being reopened.
@@ -59,7 +62,7 @@ pub(super) struct Restoring {
 
 impl SessionState for ProjectWorkspace {
     /// The open projects with their selections, including those still to be
-    /// reopened, the active project and the recent projects.
+    /// reopened, the active project, the recent projects and the last action.
     fn save(&self) -> serde_json::Value {
         let state = self.state.borrow();
         let mut sessions: Vec<_> = std::iter::once(&state.active)
@@ -96,11 +99,12 @@ impl SessionState for ProjectWorkspace {
             active,
             recent: state.recent.clone(),
             code_folders: state.code_folders.clone(),
+            last_launch: state.last_launch.clone(),
         })
         .unwrap_or_default()
     }
 
-    /// Keeps the recent projects and, when `reopen` is set, starts reopening
+    /// Keeps the recent projects and the last action and, when `reopen` is set, starts reopening
     /// the open projects. A value that cannot be read is treated as empty.
     fn restore(&self, saved: &serde_json::Value, reopen: bool, cx: &mut CommandContext<'_>) {
         let saved = SavedSession::deserialize(saved).unwrap_or_default();
@@ -113,6 +117,7 @@ impl SessionState for ProjectWorkspace {
         let mut state = self.state.borrow_mut();
         state.recent = recent;
         state.code_folders = saved.code_folders;
+        state.last_launch = saved.last_launch;
         if reopen && !saved.open.is_empty() {
             state.restoring = Some(Restoring {
                 queue: saved.open.into(),

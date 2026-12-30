@@ -1664,7 +1664,7 @@ keep each invocation within the harness argument limit. The existing task
 runner keeps cancellation and results under one action.
 The Projects module captures effective settings when a process starts so
 Rerun Last can preserve them across changes to the active project or
-configuration. This uses the existing toolchain and dependencies.
+configuration, and keeps them in the saved session. This uses the existing toolchain and dependencies.
 
 ## Everyday Rust workflow
 

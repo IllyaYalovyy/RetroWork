@@ -4,6 +4,7 @@ use std::time::Instant;
 
 use retrowork_host::{Stop, work::Told};
 use retrowork_platform::counted;
+use serde::{Deserialize, Serialize};
 
 use super::covering::Covering;
 use super::*;
@@ -90,18 +91,12 @@ impl ProjectWorkspace {
         } else {
             "Run"
         };
-        let target = Self::scope_label(&current.project, &launch.scope);
         let build = (launch.run.as_ref())
             .and_then(|run| run.build.as_deref())
             .or_else(|| configured.active_build().map(|build| build.name.as_str()));
-        let place = match &launch.run {
-            Some(run) if run.terminal && action == ActionId::RUN => " in the terminal",
-            _ => "",
-        };
-        match build {
-            Some(build) => format!("{title} {name}: {target} with {build}{place}"),
-            None => format!("{title} {name}: {target}{place}"),
-        }
+        let in_terminal =
+            action == ActionId::RUN && launch.run.as_ref().is_some_and(|run| run.terminal);
+        launch.describe_with(title, &current.project, build, in_terminal)
     }
 
     /// Explains why an action cannot run against the current selection.
@@ -316,88 +311,75 @@ impl ProjectWorkspace {
         })
     }
 
-    /// Returns the last admitted Run or Test if it can start again.
-    pub(super) fn last_launch(&self) -> Result<Rc<LastLaunch>, String> {
-        let last = self.state.borrow().last_launch.clone();
-        self.repeatable(last.ok_or("no run or test has started yet")?)
+    /// Explains why [`Self::rerun_last`] cannot start now.
+    pub(super) fn rerun_last_available(&self) -> Result<(), String> {
+        let state = self.state.borrow();
+        let last = state.last_launch.as_ref();
+        self.can_repeat(last.ok_or("nothing was built, run or tested yet")?)
     }
 
-    /// Checks that nothing runs and that the project of `last` is open.
-    fn repeatable(&self, last: Rc<LastLaunch>) -> Result<Rc<LastLaunch>, String> {
+    /// Builds, runs or tests again what was last, with the configuration and the tests
+    /// that it had.
+    pub(super) fn rerun_last(&self, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
+        self.rerun_last_available().map_err(CommandError::Failed)?;
+        let last = self.state.borrow().last_launch.clone();
+        self.repeat(last.expect("checked above"), None, cx)
+    }
+
+    /// What Rerun Last would start now, such as `Rerun Last: Test lib checks (checks,
+    /// workspace) with Release, 3 tests`.
+    pub(super) fn describe_rerun_last(&self) -> String {
+        let state = self.state.borrow();
+        let described = state.last_launch.as_ref().and_then(|last| {
+            let current = state.session_for_root(&last.root)?.current.as_ref()?;
+            let actions = current.provider.as_ref()?.actions();
+            let action = (actions.iter()).find(|action| action.id == last.action.as_str())?;
+            Some(last.describe(action.title, &current.project))
+        });
+        match described {
+            Some(described) => format!("Rerun Last: {described}"),
+            None => "Rerun Last".into(),
+        }
+    }
+
+    /// Checks that nothing runs and that the project of `last` is open and has what it
+    /// ran.
+    fn can_repeat(&self, last: &LastLaunch) -> Result<(), String> {
         self.idle()?;
         let state = self.state.borrow();
-        let session = state
-            .session(last.session)
-            .ok_or("the original project is no longer open")?;
-        Self::available_in(session, &last.action, &last.launch.scope)?;
-        drop(state);
-        Ok(last)
+        let session = state.session_for_root(&last.root).ok_or_else(|| {
+            let root = last.root.display();
+            format!("the project of the last action is not open: {root}")
+        })?;
+        Self::available_in(session, &last.action, &last.launch.scope)
     }
 
     /// Starts `last` again in its project, with the configuration that it had.
     fn repeat(
         &self,
-        last: &LastLaunch,
+        last: LastLaunch,
         debug: Option<DebugReady>,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
-        self.state.borrow_mut().activate(last.session)?;
-        let mut requested = last.requested.clone();
-        requested.frozen = true;
-        requested.debug = debug;
-        requested.project = (self.state.borrow().active.current.as_ref())
-            .map(|origin| origin.project.clone())
-            .ok_or_else(|| CommandError::failed("the original project is no longer open"))?;
-        self.save_before_launch(last.action.clone(), last.launch.clone(), requested, cx)
-    }
-
-    pub(super) fn confirm_rerun(&self, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
-        let last = self.last_launch().map_err(CommandError::failed)?;
-        let original = &last.requested;
-        let scope = last.launch.describe(&original.project);
-        let scope = match &last.launch.scope {
-            Scope::Target { unit, .. } => format!("{scope} (unit {unit})"),
-            _ => scope,
+        let not_open = || CommandError::failed("the project of the last action is not open");
+        let requested = {
+            let mut state = self.state.borrow_mut();
+            let id = (state.session_for_root(&last.root))
+                .ok_or_else(not_open)?
+                .id;
+            state.activate(id)?;
+            let current = state.active.current.as_ref().ok_or_else(not_open)?;
+            let provider = current.provider.as_ref().ok_or_else(not_open)?;
+            RequestedAction {
+                session: Some(id),
+                settings: last.settings,
+                frozen: true,
+                debug,
+                in_terminal: last.in_terminal,
+                ..RequestedAction::plain(current, declared(provider.as_ref(), &last.action)?)?
+            }
         };
-        let configuration = configuration_label(original.build.as_ref(), last.launch.run.as_ref())
-            .unwrap_or_else(|| "Default configuration".into());
-        let tests = last
-            .launch
-            .selected_tests
-            .as_ref()
-            .map_or_else(String::new, |selection| {
-                format!("\nTests: {}", selection.names.join(", "))
-            });
-        let detail = format!(
-            "{} {}\nProject: {} ({})\n{configuration}{tests}",
-            original.definition.title,
-            scope,
-            original.project.name,
-            original.project.root.display()
-        );
-        cx.confirm_action(
-            retrowork_platform::Question {
-                kind: "rerun-last",
-                title: "Rerun Last".into(),
-                detail,
-                agree: "Rerun",
-                enter: retrowork_platform::Answer::Agree,
-            },
-            move |cx| {
-                let workspace = cx
-                    .services
-                    .get::<ProjectWorkspace>()
-                    .ok_or_else(|| CommandError::failed("project service unavailable"))?;
-                let current = workspace.last_launch().map_err(CommandError::failed)?;
-                if !Rc::ptr_eq(&last, &current) {
-                    return Err(CommandError::failed(
-                        "The last action changed; request Rerun Last again",
-                    ));
-                }
-                workspace.repeat(&last, None, cx)
-            },
-        )
-        .map_err(CommandError::failed)
+        self.save_before_launch(last.action, last.launch, requested, cx)
     }
 
     /// Explains why `action` cannot run now on what changed below `root`.
@@ -693,14 +675,15 @@ impl ProjectWorkspace {
         self.build_debug(ActionId::DEBUG_TEST, launch, cx, ready)
     }
 
-    fn last_debug(&self) -> Result<Rc<LastLaunch>, String> {
-        let last = self.state.borrow().last_debug.clone();
-        self.repeatable(last.ok_or("nothing was debugged yet")?)
-    }
-
     /// Explains why [`Self::debug_again`] cannot start now.
     pub fn debug_again_available(&self) -> Result<(), String> {
-        self.last_debug().map(drop)
+        let state = self.state.borrow();
+        self.can_repeat(
+            state
+                .last_debug
+                .as_ref()
+                .ok_or("nothing was debugged yet")?,
+        )
     }
 
     /// Builds what was debugged last and delivers it like [`Self::debug`], with the
@@ -710,8 +693,9 @@ impl ProjectWorkspace {
         cx: &mut CommandContext<'_>,
         ready: impl Fn(DebugProgram, &mut CommandContext<'_>) + 'static,
     ) -> Result<(), CommandError> {
-        let last = self.last_debug().map_err(CommandError::failed)?;
-        self.repeat(&last, Some(debug_ready(ready)), cx)
+        self.debug_again_available().map_err(CommandError::Failed)?;
+        let last = self.state.borrow().last_debug.clone();
+        self.repeat(last.expect("checked above"), Some(debug_ready(ready)), cx)
     }
 
     fn build_debug(
@@ -783,17 +767,20 @@ impl ProjectWorkspace {
         self.launch(&action, launch, cx)
     }
 
-    /// What reruns the last test run of the active project: its failed
-    /// tests, the tests selected in Test Results, or all of it when nothing
-    /// is selected there. Chosen tests run in the narrowest scope that holds
+    /// What reruns the last test run of the active project: all of it, its
+    /// failed tests, or the tests selected in Test Results, which is all of it
+    /// when nothing is selected there. Chosen tests run in the narrowest scope that holds
     /// only them, with the arguments the run had before any such choice, so
     /// reruns of reruns do not pile up test names. A rerun keeps the run
     /// configuration of the run.
-    pub(super) fn rerun_request(&self, failed: bool) -> Result<Launch, String> {
+    pub(super) fn rerun_request(&self, which: Rerun) -> Result<Launch, String> {
         let state = self.state.borrow();
         let run = (state.active.tests.as_ref()).ok_or("no tests have run in this project yet")?;
         let launch = run.launch.clone();
-        let (scope, tests) = match run.rerun(failed)? {
+        if which == Rerun::All {
+            return Ok(launch);
+        }
+        let (scope, tests) = match run.rerun(which == Rerun::Failed)? {
             testing::Again::Run => return Ok(launch),
             testing::Again::Part(scope) => return Ok(Launch { scope, ..launch }),
             testing::Again::Tests(scope, tests) => (scope, tests),
@@ -825,11 +812,23 @@ impl ProjectWorkspace {
 
     pub(super) fn rerun(
         &self,
-        failed: bool,
+        which: Rerun,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
-        let launch = self.rerun_request(failed).map_err(CommandError::Failed)?;
+        let launch = self.rerun_request(which).map_err(CommandError::Failed)?;
         self.launch(&ActionId::TEST, launch, cx)
+    }
+
+    /// The words of the button for `which` tests, such as `Rerun Failed (2)`.
+    pub(super) fn describe_rerun(&self, which: Rerun) -> String {
+        let state = self.state.borrow();
+        let failed = (state.active.tests.as_ref()).map_or(0, testing::TestRun::failed_count);
+        match which {
+            Rerun::All => "Rerun All".into(),
+            Rerun::Selected => "Rerun Tests".into(),
+            Rerun::Failed if failed == 0 => "Rerun Failed".into(),
+            Rerun::Failed => format!("Rerun Failed ({failed})"),
+        }
     }
 
     /// Plans `action` for `launch` with the build configuration in effect
@@ -870,11 +869,7 @@ impl ProjectWorkspace {
             .provider
             .as_ref()
             .ok_or_else(|| CommandError::failed("this project has no build-tool provider"))?;
-        let definition = provider
-            .actions()
-            .iter()
-            .find(|definition| definition.id == action.as_str())
-            .ok_or_else(|| CommandError::failed("provider does not declare this action"))?;
+        let definition = declared(provider.as_ref(), action)?;
         let configured = &session.configured;
         let run = launch.run.as_ref();
         let build = match run.and_then(|run| run.build.as_deref()) {
@@ -891,19 +886,22 @@ impl ProjectWorkspace {
             provider: Arc::clone(provider),
             definition,
             stored_run: run.and_then(|run| configured.set.run(&run.name).cloned()),
-            build: build.map(|build| configured.effective_build(build)),
-            local: configured.local_names(
-                build.map(|build| build.name.as_str()),
-                run.map(|run| run.name.as_str()),
-            ),
+            settings: Settings {
+                build: build.map(|build| configured.effective_build(build)),
+                directory: run
+                    .and_then(|run| configured.working_directory(run, &current.project.root)),
+                environment: run
+                    .map(|run| configured.run_environment(run))
+                    .unwrap_or_default(),
+                local: configured.local_names(
+                    build.map(|build| build.name.as_str()),
+                    run.map(|run| run.name.as_str()),
+                ),
+            },
             frozen: false,
             debug: None,
             covering: None,
             in_terminal: *action == ActionId::RUN && run.is_some_and(|run| run.terminal),
-            directory: run.and_then(|run| configured.working_directory(run, &current.project.root)),
-            environment: run
-                .map(|run| configured.run_environment(run))
-                .unwrap_or_default(),
         })
     }
 
@@ -954,9 +952,7 @@ impl ProjectWorkspace {
             ..launch.clone()
         };
         let mut building = requested.clone();
-        building.definition = (requested.provider.actions().iter())
-            .find(|definition| definition.id == ActionId::BUILD.as_str())
-            .ok_or_else(|| CommandError::failed("this project has no Build action"))?;
+        building.definition = declared(requested.provider.as_ref(), &ActionId::BUILD)?;
         let mut planned = self.plan_or_record(&ActionId::BUILD, &build, &building)?;
         let folder = run.spec.cwd.clone();
         let place = (self.state.borrow().active).shell_place(Some(folder));
@@ -969,12 +965,7 @@ impl ProjectWorkspace {
             place,
             spec: run.spec,
         });
-        planned.repeats = Some(LastLaunch {
-            session: self.state.borrow().active.id,
-            action: ActionId::RUN,
-            launch: launch.clone(),
-            requested,
-        });
+        planned.repeats = Some(LastLaunch::of(&ActionId::RUN, launch, &requested));
         self.spawn_action(&ActionId::BUILD, &build, building, planned, cx)
     }
 
@@ -989,8 +980,13 @@ impl ProjectWorkspace {
         let RequestedAction {
             project,
             provider,
-            build,
-            directory,
+            settings:
+                Settings {
+                    build,
+                    directory,
+                    environment: run_environment,
+                    ..
+                },
             ..
         } = requested;
         if let Some(run) = &launch.run
@@ -1032,14 +1028,14 @@ impl ProjectWorkspace {
                 .as_ref()
                 .map(|build| build.environment.clone())
                 .unwrap_or_default();
-            environment.extend(requested.environment.clone());
+            environment.extend(run_environment.clone());
             environment
         });
         let provider_environment = std::mem::take(&mut spec.env);
         if let Some(build) = build {
             spec.env.clone_from(&build.environment);
         }
-        spec.env.extend(requested.environment.clone());
+        spec.env.extend(run_environment.clone());
         spec.env.extend(provider_environment);
         Ok(PreparedAction {
             spec,
@@ -1067,8 +1063,7 @@ impl ProjectWorkspace {
         let RequestedAction {
             project,
             definition,
-            build,
-            local,
+            settings: Settings { build, local, .. },
             ..
         } = &requested;
         let target = launch.describe(project);
@@ -1099,13 +1094,18 @@ impl ProjectWorkspace {
                 let program = debug_program(action, launch, &requested, environment);
                 (program, ready)
             });
-        let can_repeat = *action == ActionId::RUN || testing || action.is_debug();
-        let itself = can_repeat.then(|| LastLaunch {
-            session: session.id,
-            action: action.clone(),
-            launch: launch.clone(),
-            requested: requested.clone(),
-        });
+        let can_repeat =
+            [ActionId::BUILD, ActionId::RUN, ActionId::TEST].contains(action) || action.is_debug();
+        let repeats = prepared
+            .repeats
+            .or_else(|| can_repeat.then(|| LastLaunch::of(action, launch, &requested)));
+        let started = match &repeats {
+            Some(last) if requested.frozen => {
+                let title = declared(requested.provider.as_ref(), &last.action)?.title;
+                last.describe(title, project)
+            }
+            _ => format!("{title} {target}"),
+        };
         let beginning = Beginning {
             lines: lines
                 .map(|(text, tone)| TextLine::new(text, tone))
@@ -1114,8 +1114,8 @@ impl ProjectWorkspace {
                 testing::TestRun::new(generation, format!("{title} {target}"), launch.clone())
             }),
             event: (event, format!("{title} {}", tool.spec.command_line())),
-            status: format!("{title} {target}: {phase}…"),
-            repeats: prepared.repeats.or(itself),
+            status: format!("{started}: {phase}…"),
+            repeats,
         };
         session.task = Some(RunningTask {
             tool: start_tool(generation, tool, cx),
@@ -1153,7 +1153,7 @@ impl ProjectWorkspace {
                         true => &mut state.last_debug,
                         false => &mut state.last_launch,
                     };
-                    *kept = Some(Rc::new(last));
+                    *kept = Some(last);
                 }
             }
             Told::Event(ToolEvent::Printed { lines, progress }) => {
@@ -1256,12 +1256,14 @@ impl ProjectWorkspace {
             session.output.push(TextLine::new(reason, Tone::Error));
         }
         let mut incomplete_test = false;
+        let mut tests_ran = None;
         if let Some(run) = session.tests_of_task() {
             if let Some(reason) = &problem {
                 run.set_error(reason.clone());
             }
             run.finish(outcome.clone(), duration);
             incomplete_test = outcome.succeeded() && run.is_incomplete();
+            tests_ran = run.count_of_all();
         }
         if incomplete_test {
             session.output.push(TextLine::new(
@@ -1334,6 +1336,12 @@ impl ProjectWorkspace {
             session.id
         });
         session.last = Some(header);
+        // Nothing else was started since then.
+        if let Some(count) = tests_ran
+            && let Some(last) = &mut state.last_launch
+        {
+            last.tests.get_or_insert(count);
+        }
         drop(state);
         // Problems shows each error in full. It replaces the view that
         // the task brought up, not one the user turned to since.
@@ -1456,8 +1464,9 @@ fn tools(
     let RequestedAction {
         project,
         provider,
-        build,
-        directory,
+        settings: Settings {
+            build, directory, ..
+        },
         ..
     } = requested;
     let wanted = Wanted {
@@ -1540,7 +1549,7 @@ fn debug_program(
     environment: BTreeMap<String, String>,
 ) -> DebugProgram {
     let project = &requested.project;
-    let directory = requested.directory.as_deref().unwrap_or_else(|| {
+    let directory = requested.settings.directory.as_deref().unwrap_or_else(|| {
         let unit = match &launch.scope {
             Scope::Target { unit, .. } if *action == ActionId::DEBUG_TEST => project.unit(unit),
             _ => None,
@@ -1702,6 +1711,16 @@ impl Session {
     }
 }
 
+/// The build and run settings of a launch, with the values of this computer.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+pub(super) struct Settings {
+    pub(super) build: Option<BuildConfiguration>,
+    directory: Option<PathBuf>,
+    environment: BTreeMap<String, String>,
+    /// The variables whose values are not shown.
+    local: BTreeSet<String>,
+}
+
 /// The workspace and configuration captured before any save or refresh.
 #[derive(Clone)]
 pub(super) struct RequestedAction {
@@ -1711,10 +1730,8 @@ pub(super) struct RequestedAction {
     pub(super) definition: &'static ActionDefinition,
     /// The saved definition when preparing the launch, including arguments.
     stored_run: Option<RunConfiguration>,
-    pub(super) build: Option<BuildConfiguration>,
-    directory: Option<PathBuf>,
-    environment: BTreeMap<String, String>,
-    local: BTreeSet<String>,
+    pub(super) settings: Settings,
+    /// Whether the settings are those of an earlier launch, whatever is chosen now.
     pub(super) frozen: bool,
     debug: Option<DebugReady>,
     /// Asks which tests run which lines instead of measuring the coverage of all.
@@ -1724,8 +1741,8 @@ pub(super) struct RequestedAction {
 }
 
 impl RequestedAction {
-    /// Captures a provider action that does not use a build or run configuration.
-    pub(super) fn manifest_action(
+    /// A provider action that does not use a build or run configuration.
+    pub(super) fn plain(
         current: &ProjectSession,
         definition: &'static ActionDefinition,
     ) -> Result<Self, CommandError> {
@@ -1738,10 +1755,7 @@ impl RequestedAction {
                 .ok_or_else(|| CommandError::failed("Project provider unavailable"))?,
             definition,
             stored_run: None,
-            build: None,
-            directory: None,
-            environment: BTreeMap::new(),
-            local: BTreeSet::new(),
+            settings: Settings::default(),
             frozen: false,
             debug: None,
             covering: None,
@@ -1751,11 +1765,7 @@ impl RequestedAction {
 
     /// Reports whether the effective build or run settings changed while waiting.
     pub(super) fn same_configuration(&self, other: &Self) -> bool {
-        self.stored_run == other.stored_run
-            && self.build == other.build
-            && self.directory == other.directory
-            && self.environment == other.environment
-            && self.local == other.local
+        self.stored_run == other.stored_run && self.settings == other.settings
     }
 }
 
@@ -1796,12 +1806,62 @@ impl PreparedAction {
     }
 }
 
-/// An action that started, with all it takes to start it again.
+/// An action that started, with all it takes to start it again, also after a restart.
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct LastLaunch {
-    session: u64,
+    /// The folder of its project.
+    root: PathBuf,
     action: ActionId,
     launch: Launch,
-    requested: RequestedAction,
+    settings: Settings,
+    in_terminal: bool,
+    /// How many tests it runs, once that is known.
+    tests: Option<usize>,
+}
+
+impl LastLaunch {
+    fn of(action: &ActionId, launch: &Launch, requested: &RequestedAction) -> Self {
+        let chosen = launch.selected_tests.as_ref();
+        Self {
+            root: requested.project.root.clone(),
+            action: action.clone(),
+            launch: launch.clone(),
+            settings: requested.settings.clone(),
+            in_terminal: requested.in_terminal,
+            tests: chosen.map(|chosen| chosen.names.len()),
+        }
+    }
+
+    /// What it does in `project`, such as `Test lib checks (checks, workspace) with
+    /// Release, 3 tests`. The provider calls the action `title`.
+    fn describe(&self, title: &str, project: &Project) -> String {
+        let build = self.settings.build.as_ref();
+        let build = build.map(|build| build.name.as_str());
+        let what = (self.launch).describe_with(title, project, build, self.in_terminal);
+        match self.tests {
+            Some(count) => format!("{what}, {}", counted(count, "test")),
+            None => what,
+        }
+    }
+}
+
+/// Which tests of the last run to run again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Rerun {
+    All,
+    /// What is selected in Test Results.
+    Selected,
+    Failed,
+}
+
+/// What `provider` says about its action with this identifier.
+fn declared(
+    provider: &dyn ProjectProvider,
+    action: &ActionId,
+) -> Result<&'static ActionDefinition, CommandError> {
+    (provider.actions().iter())
+        .find(|definition| definition.id == action.as_str())
+        .ok_or_else(|| CommandError::failed("the build tool of this project lacks this action"))
 }
 
 fn configuration_label(
@@ -1820,7 +1880,7 @@ fn configuration_label(
 }
 
 /// What a launch runs: its scope, arguments and run configuration.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Launch {
     pub(crate) scope: Scope,
     /// Program arguments for Run, test harness arguments for Test.
@@ -1835,7 +1895,7 @@ pub(crate) struct Launch {
     pub(super) selected_tests: Option<SelectedTests>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(super) struct SelectedTests {
     names: Vec<String>,
     /// Each name runs exactly once within the resolved target.
@@ -1865,7 +1925,28 @@ impl Launch {
     }
 
     fn describe(&self, project: &Project) -> String {
-        let target = ProjectWorkspace::describe(project, &self.scope);
+        self.with_source(ProjectWorkspace::describe(project, &self.scope))
+    }
+
+    /// What the action called `title` does with it, such as `Run Slow greeting: bin
+    /// slow (slow, workspace) with Debug in the terminal`.
+    fn describe_with(
+        &self,
+        title: &str,
+        project: &Project,
+        build: Option<&str>,
+        in_terminal: bool,
+    ) -> String {
+        let run = self.run.as_ref();
+        let name = run.map_or_else(String::new, |run| format!("{}: ", run.name));
+        let target = self.with_source(ProjectWorkspace::scope_label(project, &self.scope));
+        let build = build.map_or_else(String::new, |build| format!(" with {build}"));
+        let place = if in_terminal { " in the terminal" } else { "" };
+        format!("{title} {name}{target}{build}{place}")
+    }
+
+    /// `target` with the item in the source that is run.
+    fn with_source(&self, target: String) -> String {
         match &self.source {
             Some(
                 SourceRunnable::Item(source)

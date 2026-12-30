@@ -87,7 +87,7 @@ test printed beside Test Results, opens the failure's place from there, reruns
 failed tests from the Run menu after another package was selected in Projects,
 opens the configurations dialog with Alt+Shift+F10 and adds a feature to
 Release, makes Release active from the Run menu, tests with the toolbar,
-reruns one selected test with Shift+F6, creates a run configuration with
+repeats that with Rerun Last on the toolbar while Debug is active, reruns one selected test with Shift+F6, creates a run configuration with
 arguments, a machine-local variable and a pinned build configuration, runs it
 with F6 and checks what the program received, renames, duplicates and deletes
 run configurations, switches run configurations from the Run menu and both

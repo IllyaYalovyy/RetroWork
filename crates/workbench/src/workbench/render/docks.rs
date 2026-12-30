@@ -197,8 +197,10 @@ impl Workbench {
                 self.dock_tab(location, id, &title, front, cx)
             })
             .collect();
-        let mut buttons =
-            (active.as_ref()).map_or_else(Vec::new, |view| self.view_actions(view, location, cx));
+        let [mut buttons, words] = [false, true].map(|in_words| match &active {
+            Some(view) => self.view_actions(view, in_words, location, cx),
+            None => Vec::new(),
+        });
         let more = match location {
             ViewLocation::Bottom => {
                 let toggle = COMMAND_TOGGLE_BOTTOM_DOCK;
@@ -261,6 +263,11 @@ impl Workbench {
                         cx,
                     )),
             )
+            // Words are too wide to stand beside the tabs of a narrow dock.
+            .when(!words.is_empty(), |dock| {
+                let line = Self::beside_tabs().flex_none().px_1().gap_1();
+                dock.child(line.children(words))
+            })
             .child(
                 div()
                     .relative()
@@ -465,15 +472,18 @@ impl Workbench {
         })
     }
 
-    /// The buttons of `view`, for the end of the row of tabs of its dock.
+    /// The buttons of `view` that show an icon, for the end of the row of tabs of its
+    /// dock, or those that show words, for the line below it.
     fn view_actions(
         &self,
         view: &ViewId,
+        in_words: bool,
         location: ViewLocation,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let contributions = self.platform.contributions();
         (contributions.view_actions(view).into_iter())
+            .filter(|action| action.in_words == in_words)
             .filter_map(|action| {
                 let (command, args) = (action.command.clone(), action.args.clone());
                 let mut tip = contributions.command(&command)?.title.clone();
@@ -491,14 +501,24 @@ impl Workbench {
                     tip.push_str(&format!(": {reason}"));
                 }
                 let control = action.control();
-                let icon = toolbar::icon_named(&action.icon)?;
                 let enabled = disabled.is_none();
                 let on = self.platform.command_checked(&command) == Some(true);
-                let button = self.icon_button(control, icon, tip, cx, move |this, window, cx| {
+                let words = in_words.then(|| {
+                    let title = || contributions.command(&command).map(|it| it.title.clone());
+                    (self.platform.command_description(&command)).or_else(title)
+                });
+                let run = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
                     if enabled {
                         this.execute(&command, args.as_ref(), window, cx);
                     }
-                });
+                };
+                let button = match words {
+                    Some(words) => self.word_button(control, words?, tip, disabled, cx, run),
+                    None => {
+                        let icon = toolbar::icon_named(&action.icon)?;
+                        self.icon_button(control, icon, tip, cx, run)
+                    }
+                };
                 let button = (button.when(!enabled, |button| button.opacity(0.4)))
                     .when(on, |button| {
                         button.bg(selection()).text_color(selection_text())

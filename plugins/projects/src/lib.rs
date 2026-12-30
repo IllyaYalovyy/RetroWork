@@ -30,7 +30,8 @@
 //! - **Test Results** (bottom dock): each test of the last test run with its
 //!   result, captured output and reported source location, and **Rerun
 //!   Tests** and **Rerun Failed Tests** (Run menu), which repeat that run's
-//!   project scope and options for the chosen tests;
+//!   project scope and options for the chosen tests. **Rerun Last** (Run menu,
+//!   toolbar) repeats the last build, run or test as it was;
 //! - context menus: **Open** (the selected file or target source), **Build**,
 //!   **Run**, **Test** and **Close Project** on nodes of the project trees, and
 //!   **Rerun Tests** and **Rerun Failed Tests** on Test Results nodes. The

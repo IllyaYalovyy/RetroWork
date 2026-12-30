@@ -4382,20 +4382,10 @@ mod other {
 
     let after_stop = platform.shell().trace().since(0).last().unwrap().seq;
     session.set_cursor(TextPoint::new(1, 5));
-    platform
-        .execute(
-            &CommandId::literal(retrowork_projects::COMMAND_RERUN_LAST),
-            None,
-        )
-        .unwrap();
-    let confirmation = platform.shell_mut().take_confirmation().unwrap();
-    assert!(
-        confirmation
-            .question()
-            .detail
-            .contains("lib sample · tests")
-    );
-    platform.answer_confirmation(&confirmation, true);
+    let last = CommandId::literal(retrowork_projects::COMMAND_RERUN_LAST);
+    let described = platform.command_description(&last).unwrap();
+    assert!(described.contains(" · tests with Debug"), "{described}");
+    platform.execute(&last, None).unwrap();
     wait_for_module_result(&mut platform, after_stop);
     let events = platform.shell().trace().since(after_stop);
     let launch = events
