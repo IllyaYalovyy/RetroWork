@@ -32,6 +32,7 @@ impl ViewProvider for Text {
     }
 
     fn handle(&self, event: ViewEvent, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
+        assert_ne!(event, ViewEvent::TreeActivate("panic".into()));
         let (ViewEvent::Native(event), Some(session)) = (event, &self.0) else {
             return Ok(());
         };

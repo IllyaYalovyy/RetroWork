@@ -342,3 +342,47 @@ fn recovered_text_without_its_file_is_offered_again_by_the_next_start(cx: &mut T
         driver.quit();
     }
 }
+
+#[gpui::test]
+fn unsaved_text_outlives_a_panic_of_the_editor(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("note.txt");
+    fs::write(&path, "saved\n").unwrap();
+    let options = Options {
+        state_dir: Some(folder.path().join("state")),
+        ..Options::default()
+    };
+    let platform = open_test_source(build_platform(&options), &path);
+    let mut driver = Headless::launch(cx, platform);
+    let mut ui = Ui::new(&mut driver);
+    ui.click("doc.source").unwrap();
+    ui.press("ctrl-home").unwrap();
+    ui.type_text("un").unwrap();
+    ui.expect_text("doc.source", "unsaved").unwrap();
+    driver.cx.read(|cx| {
+        let editor = retrowork_platform::ModuleId::literal(retrowork_editor::MODULE_ID);
+        let platform = driver.workbench.read(cx).platform();
+        let failed = platform.guard(&editor).call::<()>(|| panic!("a fault"));
+        assert_eq!(failed.unwrap_err().reason, "a fault");
+    });
+
+    let mut ui = Ui::new(&mut driver);
+    ui.expect_text_contains("doc.failure", "failed: a fault")
+        .unwrap();
+    // Nothing takes what is typed now.
+    ui.type_text("lost").unwrap();
+    ui.press("ctrl-s").unwrap();
+    ui.expect_text_contains("status.message", "failed: a fault")
+        .unwrap();
+    let mark = ui.trace_mark().unwrap();
+    ui.click("doc.restart").unwrap();
+    ui.expect_trace(mark, &[("workbench.quit", "finished")])
+        .unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "saved\n");
+    // The next start takes the text from there.
+    let state = fs::read_dir(options.state_dir.unwrap()).unwrap();
+    let kept = (state.flatten())
+        .filter_map(|entry| fs::read_to_string(entry.path()).ok())
+        .any(|kept| kept.contains("unsaved"));
+    assert!(kept);
+}

@@ -12,14 +12,20 @@
 //! Bundled crates are *not* installable community plugins and this crate does
 //! not pretend otherwise.
 
-use std::{cell::RefCell, fmt, path::PathBuf};
+use std::{
+    cell::{Cell, RefCell},
+    fmt,
+    path::PathBuf,
+    rc::Rc,
+    sync::Arc,
+};
 
 use retrowork_host::work::Works;
 use semver::{Version, VersionReq};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::{activation::ActivationContext, id::ModuleId};
+use crate::{activation::ActivationContext, guard::Guard, id::ModuleId};
 
 /// Version of the contract in this crate that packages declare compatibility with.
 ///
@@ -220,6 +226,8 @@ pub enum ModuleState {
     Active,
     /// The module does not run, for this reason.
     Rejected(RejectReason),
+    /// The module panicked while it ran, with this message. Nothing new is asked of it.
+    Failed(String),
 }
 
 /// What happened to one registered module. Rejected modules stay listed so the
@@ -233,25 +241,48 @@ pub struct ModuleReport {
 }
 
 impl ModuleReport {
-    /// Whether the module activated successfully.
+    /// Whether the module activated successfully and has not failed since.
     pub fn is_active(&self) -> bool {
         self.state == ModuleState::Active
     }
 }
 
 /// Service listing every registered module and what became of it.
-#[derive(Default)]
 pub struct ModuleDirectory {
-    reports: RefCell<Vec<ModuleReport>>,
+    reports: RefCell<Rc<Vec<ModuleReport>>>,
+    guard: Arc<Guard>,
+    /// How many failed modules the reports have.
+    failed: Cell<usize>,
 }
 
 impl ModuleDirectory {
+    /// Lists `reports`, and as failed the ones that fail under `guard`.
+    pub(crate) fn new(guard: Arc<Guard>) -> Self {
+        Self {
+            reports: RefCell::default(),
+            guard,
+            failed: Cell::default(),
+        }
+    }
+
     /// All modules in registration order, rejected ones included.
-    pub fn reports(&self) -> Vec<ModuleReport> {
-        self.reports.borrow().clone()
+    pub fn reports(&self) -> Rc<Vec<ModuleReport>> {
+        let mut reports = self.reports.borrow_mut();
+        let failed = self.guard.failed();
+        if self.failed.replace(failed.len()) != failed.len() {
+            for report in Rc::make_mut(&mut reports) {
+                if let Some(failure) = failed.get(&report.manifest.id)
+                    && report.is_active()
+                {
+                    report.state = ModuleState::Failed(failure.reason.clone());
+                }
+            }
+        }
+        Rc::clone(&reports)
     }
 
     pub(crate) fn set(&self, reports: Vec<ModuleReport>) {
-        *self.reports.borrow_mut() = reports;
+        self.reports.replace(Rc::new(reports));
+        self.failed.set(0);
     }
 }

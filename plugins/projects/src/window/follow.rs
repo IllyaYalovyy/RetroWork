@@ -280,7 +280,7 @@ impl ProjectWorkspace {
                 session.collapsed.contains(&target_node(&unit.id, target))
             });
         let row = open.iter().find_map(|(unit, target, key)| {
-            let tree = (trees.tree)(&project.root, key);
+            let tree = source_trees::tree_of(&trees, project, key);
             let (row, _) = tree.sources.iter().find(|(_, file)| *file == path)?;
             Some(format!("{}/{row}", source_trees::branch_id(unit, target)))
         });
@@ -288,7 +288,7 @@ impl ProjectWorkspace {
             return row.map(Place::Row);
         }
         let owns = |key| {
-            (trees.diagnostic_paths)(&project.root, key)
+            source_trees::diagnosed(&trees, project, key)
                 .iter()
                 .any(|file| file == path)
         };

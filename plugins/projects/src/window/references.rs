@@ -6,7 +6,9 @@ use std::{
     rc::Rc,
 };
 
-use retrowork_platform::{ActivationContext, ActivationError, CommandContext, CommandError};
+use retrowork_platform::{
+    ActivationContext, ActivationError, CommandContext, CommandError, Contributed,
+};
 
 use crate::ProjectWorkspace;
 
@@ -42,12 +44,16 @@ impl ProjectWorkspace {
 
     /// What changes the code that refers to the module with this source, or else what
     /// becomes of that code.
-    pub(crate) fn references(&self, source: Option<&Path>) -> Result<Rc<dyn References>, String> {
+    pub(crate) fn references(
+        &self,
+        source: Option<&Path>,
+    ) -> Result<Contributed<Rc<dyn References>>, String> {
         const STAY: &str = "References in code stay as they are";
         let mut stays = format!("{STAY}.");
         if let Some(source) = source {
             for references in self.references.values() {
-                match references.check(source) {
+                let checked = references.call(|it| it.check(source));
+                match checked.unwrap_or_else(|failure| Err(failure.to_string())) {
                     Ok(()) => return Ok(references),
                     Err(reason) => stays = format!("{STAY}: {reason}."),
                 }

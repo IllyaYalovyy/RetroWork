@@ -1077,7 +1077,8 @@ impl ProjectWorkspace {
         cx: &mut CommandContext<'_>,
     ) {
         for observer in self.cargo_save_observers.values() {
-            observer(Arc::clone(&project), revision, cx);
+            let project = Arc::clone(&project);
+            let _ = observer.call_with(cx, |observe, cx| observe(project, revision, cx));
         }
     }
 

@@ -6,7 +6,7 @@ use super::{
 };
 use crate::views::row_icon;
 use gpui::component::{Sizable as _, h_resizable, resizable_panel, v_resizable};
-use retrowork_platform::{MarkdownModel, MenuContext, TableColumn, TableRow};
+use retrowork_platform::{MarkdownModel, MenuContext, ModuleFailure, TableColumn, TableRow};
 
 /// The least width that a list and the text beside it have each. In a place
 /// with less room the text is below the list.
@@ -64,6 +64,10 @@ impl Workbench {
                         cx,
                     )
                 });
+                let drawn = match drawn.transpose() {
+                    Ok(drawn) => drawn,
+                    Err(failure) => return self.render_failure(&prefix, &failure, cx),
+                };
                 match (drawn, target) {
                     (Some(drawn), ViewTarget::View(view)) => self.with_menu(drawn, view, cx),
                     (Some(drawn), ViewTarget::Document(_)) => drawn,
@@ -133,7 +137,55 @@ impl Workbench {
             ViewContent::Text(model) => self.render_text(prefix, target, model, window, cx),
             ViewContent::Markdown(model) => self.render_markdown(prefix, target, model, window, cx),
             ViewContent::Properties(model) => self.render_properties(prefix, model),
+            ViewContent::Failed(failure) => self.render_failure(&prefix, &failure, cx),
         }
+    }
+
+    /// Stands in for what a failed module would show.
+    fn render_failure(
+        &self,
+        prefix: &str,
+        failure: &ModuleFailure,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        const ADVICE: &str = "Its commands and views are off until RetroWork restarts. \
+                              Everything else works on.";
+        let [told, restart] = ["failure", "restart"].map(|id| format!("{prefix}.{id}"));
+        let line = || div().relative().max_w_full().text_center();
+        let failure = failure.to_string();
+        let probe = Probe::new(told, Role::Text, failure.clone()).element(&self.frame);
+        let pressed = restart.clone();
+        let button = Button::new(eid(restart.clone()))
+            .label("Restart")
+            .small()
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.activated(&pressed);
+                // The window does not close while a dialog is open.
+                if this.dialog_view {
+                    this.close_dialog_view(window, cx);
+                }
+                this.execute(&CommandId::literal(COMMAND_RESTART), None, window, cx);
+            }));
+        let probed = Probe::new(restart, Role::Button, "Restart").element(&self.frame);
+        div()
+            .id(eid(format!("{prefix}.failed")))
+            .size_full()
+            .overflow_y_scroll()
+            .p_3()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_2()
+            .child(
+                Icon::new(IconName::CircleX)
+                    .size(px(18.))
+                    .flex_none()
+                    .text_color(theme::tone(Tone::Error)),
+            )
+            .child(line().child(failure).child(probe))
+            .child(line().text_color(text_muted()).child(ADVICE))
+            .child(div().relative().flex_none().child(button).child(probed))
+            .into_any_element()
     }
 
     /// A table with the text about its selected row beside it, or below it in

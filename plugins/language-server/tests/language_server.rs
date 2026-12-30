@@ -618,6 +618,46 @@ fn format_on_save_preserves_the_write_across_failure_timeout_and_retry() {
     assert_eq!(session.replacements(), 1);
 }
 
+#[test]
+fn files_are_saved_and_the_window_closes_after_this_module_has_failed() {
+    use retrowork_editor::COMMAND_SAVE;
+
+    let project = Project::new();
+    let file = project.file("main.fake");
+    let settings = project.file("settings.toml");
+    fs::write(&settings, "[editor]\nformat-on-save = true\n").unwrap();
+    let format = "textDocument/formatting";
+    let flags = answering(&project, &json!({ format: { "hold": true } }));
+    let flags: Vec<_> = flags.iter().map(String::as_str).collect();
+    let mut platform = Platform::builder()
+        .user_settings(settings)
+        .module(EditorModule)
+        .module(LanguageServerModule)
+        .module(project.adapter(FAKE, &flags, Duration::from_secs(8)))
+        .build();
+    let id = open_ready(&mut platform, &project);
+    let session = session(&platform, id).unwrap();
+    edit(&mut platform, id, "waits");
+    execute(&mut platform, COMMAND_SAVE);
+    assert!(session.status().saving);
+    let module = retrowork_platform::ModuleId::literal(retrowork_language_server::MODULE_ID);
+    let failed = platform.guard(&module).call::<()>(|| panic!("a fault"));
+    assert_eq!(failed.unwrap_err().reason, "a fault");
+
+    // The server never answers. The time limit still ends the wait.
+    settle(&mut platform, "saved", |_| !session.status().saving);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "waits");
+    assert_eq!(project.received_of(format).len(), 1);
+    // A failed module is not asked to format.
+    edit(&mut platform, id, "new");
+    execute(&mut platform, COMMAND_SAVE);
+    settle(&mut platform, "saved again", |_| !session.status().saving);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "new");
+    assert_eq!(project.received_of(format).len(), 1);
+    execute(&mut platform, retrowork_platform::core::COMMAND_EXIT);
+    assert!(platform.shell().quit_requested());
+}
+
 /// Runs a scripted control request and pumps through its acknowledgement.
 fn server_control(platform: &mut Platform, id: DocumentId, method: &'static str, params: Value) {
     let done = Rc::new(std::cell::Cell::new(false));

@@ -269,7 +269,7 @@ impl Fixture {
             .module(MadeModule)
             .module(LineTestsModule)
             .build();
-        for module in platform.modules() {
+        for module in platform.modules().iter() {
             assert!(module.is_active(), "{module:?}");
         }
         let open = json!({ "directory": root });

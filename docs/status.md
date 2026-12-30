@@ -874,6 +874,17 @@ to closed files, but the marks of such a file are right when it is opened.
   for an empty review list, and check but do not export a scenario outside
   the review list.
 
+### Modules that panic
+
+A panic in a module turns off that module and not the application. Its views, documents
+and commands say why, the status bar counts it (`1 failed`), and Output names the module
+with the message; Help > List Modules lists it as `FAILED`. **Restart** in such a view, or
+in the command palette, begins again with the same projects, files and unsaved texts.
+A fault counts for the module that wrote the code, also if another module called it, and
+working modules do not wait for a failed one. `crates/platform/tests/module_failures.rs`
+panics in each place where the platform calls a module. Headless tests do so with the sample
+of `--samples` and while a view paints or takes a click.
+
 ### Session restore
 
 - **Where it is kept.** The platform's state file in the state directory

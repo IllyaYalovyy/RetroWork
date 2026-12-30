@@ -115,19 +115,18 @@ fn tools() -> MenuId {
     MenuId::literal(MENU_TOOLS)
 }
 
-fn state<'a>(platform: &'a Platform, id: &str) -> &'a ModuleState {
-    &platform
-        .modules()
-        .iter()
+fn state(platform: &Platform, id: &str) -> ModuleState {
+    (platform.modules().iter())
         .find(|report| report.manifest.id.as_str() == id)
         .unwrap_or_else(|| panic!("module {id} is not registered"))
         .state
+        .clone()
 }
 
 fn rejection(platform: &Platform, id: &str) -> String {
     match state(platform, id) {
         ModuleState::Rejected(reason) => reason.to_string(),
-        ModuleState::Active => panic!("module {id} is active"),
+        state => panic!("module {id} is {state:?}"),
     }
 }
 
@@ -185,17 +184,17 @@ fn failed_activation_leaves_nothing_behind_and_takes_dependents_with_it() {
 
     assert_eq!(
         state(&platform, "broken"),
-        &ModuleState::Rejected(RejectReason::ActivationFailed(
+        ModuleState::Rejected(RejectReason::ActivationFailed(
             "license check failed".into()
         ))
     );
     assert_eq!(
         state(&platform, "uses-broken"),
-        &ModuleState::Rejected(RejectReason::DependencyUnavailable(ModuleId::literal(
+        ModuleState::Rejected(RejectReason::DependencyUnavailable(ModuleId::literal(
             "broken"
         )))
     );
-    assert_eq!(state(&platform, "independent"), &ModuleState::Active);
+    assert_eq!(state(&platform, "independent"), ModuleState::Active);
 
     let contributions = platform.contributions();
     assert!(contributions.command(&command("broken.run")).is_none());
@@ -253,8 +252,8 @@ fn contributions_may_only_refer_to_commands_of_declared_dependencies() {
         }))
         .build();
 
-    assert_eq!(state(&platform, "declared"), &ModuleState::Active);
-    assert_eq!(state(&platform, "uses-core"), &ModuleState::Active);
+    assert_eq!(state(&platform, "declared"), ModuleState::Active);
+    assert_eq!(state(&platform, "uses-core"), ModuleState::Active);
     assert!(rejection(&platform, "undeclared").contains("not a declared dependency"));
     assert!(rejection(&platform, "typo").contains("unknown command `owner.rnu`"));
     assert!(rejection(&platform, "no-such-menu").contains("unknown menu `nowhere`"));
@@ -281,7 +280,7 @@ fn a_menu_opens_from_a_row_of_a_registered_one() {
             cx.submenu(menu.clone(), "Lost", menu, 0)
         }))
         .build();
-    assert_eq!(state(&platform, "owner"), &ModuleState::Active);
+    assert_eq!(state(&platform, "owner"), ModuleState::Active);
     assert!(rejection(&platform, "lost").contains("unknown menu `lost`"));
     let submenus: Vec<_> = platform.contributions().submenus(&tools()).collect();
     assert_eq!(submenus.len(), 1);
@@ -417,8 +416,8 @@ fn context_menu_items_are_grouped_by_context_and_checked_like_menu_items() {
         }))
         .build();
 
-    assert_eq!(state(&platform, "owner"), &ModuleState::Active);
-    assert_eq!(state(&platform, "declared"), &ModuleState::Active);
+    assert_eq!(state(&platform, "owner"), ModuleState::Active);
+    assert_eq!(state(&platform, "declared"), ModuleState::Active);
     assert!(rejection(&platform, "undeclared").contains("view `owner.tree` of `owner`"));
     assert!(rejection(&platform, "no-such-view").contains("unknown view `nowhere`"));
     assert!(rejection(&platform, "typo").contains("unknown command `owner.rnu`"));
@@ -489,7 +488,7 @@ fn conflicting_ids_and_keys_reject_the_module_activated_later() {
             cx.key_binding("a", command("d-bad-key.run"), None)
         }))
         .build();
-    assert_eq!(state(&platform, "a-first"), &ModuleState::Active);
+    assert_eq!(state(&platform, "a-first"), ModuleState::Active);
     assert!(rejection(&platform, "b-second").contains("already registered by `a-first`"));
     assert!(
         rejection(&platform, "c-key").contains("`ctrl-shift-j` is already bound to `c-key.run`")
@@ -510,8 +509,8 @@ fn commands_can_share_a_chord() {
             cx.key_binding("ctrl-shift-l", command("second.run"), None)
         }))
         .build();
-    assert_eq!(state(&platform, "first"), &ModuleState::Active);
-    assert_eq!(state(&platform, "second"), &ModuleState::Active);
+    assert_eq!(state(&platform, "first"), ModuleState::Active);
+    assert_eq!(state(&platform, "second"), ModuleState::Active);
     let contributions = platform.contributions();
     let shared = |name: &'static str| {
         let others = contributions.shared_bindings(&command(name), None);
@@ -1551,11 +1550,11 @@ fn staged_service_registrations_follow_the_whole_activation_transaction() {
         undeclared.register(cx, "bad", "bad")
     }));
     let platform = builder.build();
-    assert_eq!(registry.values(), ["test.good"]);
-    assert_eq!(
-        registry.contributor("test.good"),
-        Some(ModuleId::literal("test.good"))
-    );
+    let [good] = &registry.values()[..] else {
+        panic!("one value is registered");
+    };
+    assert_eq!(good.clone().into_data(), "test.good");
+    assert_eq!(good.guard().owner().as_str(), "test.good");
     for id in [
         "test.failed",
         "test.invalid",

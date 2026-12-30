@@ -785,6 +785,9 @@ pub enum ViewContent {
     Review(Rc<crate::review::ReviewModel>),
     /// A list over the window that is narrowed by typing.
     Chooser(ChooserModel),
+    /// Nothing, as the module that has the view or document failed. The platform puts
+    /// this in place of the content.
+    Failed(crate::ModuleFailure),
 }
 
 impl ViewContent {

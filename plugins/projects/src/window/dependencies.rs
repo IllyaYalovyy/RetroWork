@@ -73,11 +73,16 @@ impl ProjectWorkspace {
         asked: impl FnOnce(Result<(), CommandError>, &mut CommandContext<'_>) + 'static,
         cx: &mut CommandContext<'_>,
     ) -> Result<Running<Never>, CommandError> {
+        let caller = Caller::now();
+        let planner = caller.clone();
         let action = DependencyAction {
             package: package.clone(),
             definition,
             lockfile: lockfile.to_owned(),
-            plan: Box::new(plan),
+            plan: Box::new(move |unit, facts| {
+                (planner.call(|| plan(unit, facts)))
+                    .unwrap_or_else(|failure| Err(failure.to_string()))
+            }),
         };
         let (requested, spec, find) = self.plan_dependency_action(&action)?;
         let typed = requested.provider.typed(&spec);
@@ -105,7 +110,7 @@ impl ProjectWorkspace {
             };
             let found = found.map_err(CommandError::failed);
             let shown = found.and_then(|files| confirm(files, cx));
-            asked(shown, cx);
+            let _ = caller.call_with(cx, |cx| asked(shown, cx));
         }))
     }
 

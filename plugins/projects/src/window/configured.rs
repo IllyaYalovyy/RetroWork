@@ -638,7 +638,7 @@ impl ProjectWorkspace {
         self.update_dependency_workspaces(cx);
         self.follow_project_settings(cx);
         for observer in self.observers.values() {
-            observer(cx);
+            let _ = observer.call_with(cx, |observe, cx| observe(cx));
         }
     }
 

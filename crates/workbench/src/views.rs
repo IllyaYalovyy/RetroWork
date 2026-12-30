@@ -18,9 +18,9 @@ use gpui::{
     rems,
 };
 use retrowork_platform::{
-    ActivationContext, ActivationError, CommandContext, Module, ModuleId, ModuleManifest, NameKind,
-    NativeModel, NativeValue, Registry, RowKind, RunState, SessionState, Severity, Tone, ViewEvent,
-    ViewTarget,
+    ActivationContext, ActivationError, CommandContext, Module, ModuleFailure, ModuleGuard,
+    ModuleId, ModuleManifest, NameKind, NativeModel, NativeValue, Registry, RowKind, RunState,
+    SessionState, Severity, Tone, ViewEvent, ViewTarget,
 };
 use serde_json::{Value, json};
 use std::{collections::HashMap, marker::PhantomData, rc::Rc};
@@ -190,6 +190,7 @@ impl EnteredPane {
 
 /// An event destination bound to one provider and one observed control.
 pub struct EventSink<E> {
+    guard: ModuleGuard,
     owner: WeakEntity<Workbench>,
     target: ViewTarget,
     control: String,
@@ -214,6 +215,20 @@ impl<E: Clone + std::fmt::Debug + PartialEq + 'static> EventSink<E> {
             })
             .is_ok()
     }
+
+    /// Sends what `event` gives, if anything. That is code of the view, so a panic in it
+    /// only turns off the module of the view.
+    pub fn send_from(
+        &self,
+        window: &mut Window,
+        cx: &mut App,
+        event: impl FnOnce(&App) -> Option<E>,
+    ) {
+        if let Ok(Some(event)) = self.guard.call(|| event(cx)) {
+            cx.stop_propagation();
+            self.send(event, window, cx);
+        }
+    }
 }
 
 /// Native rendering access without exposing the concrete workbench context.
@@ -234,6 +249,7 @@ struct ScopedView {
     target: ViewTarget,
     owner: WeakEntity<Workbench>,
     frame: SharedFrame,
+    guard: ModuleGuard,
 }
 /// Records controls of one view from callbacks that run after
 /// [`ViewRenderer::render`] returns, such as the item renderers a component
@@ -263,6 +279,13 @@ impl<E: Clone + std::fmt::Debug + PartialEq + 'static> ViewContext<'_, E> {
             frame: self.raw.frame.clone(),
         }
     }
+    /// Calls code of the module that draws this view. GPUI calls what it is handed after
+    /// [`ViewRenderer::render`] has returned, and a panic there ends the application. So
+    /// all code of the view in such a function goes through this. It has to be inside of
+    /// the function, because GPUI cannot draw on if a panic goes through it.
+    pub fn guard(&self) -> ModuleGuard {
+        self.raw.guard.clone()
+    }
     /// Whether the user clicked the tab of this view to work in it, so what takes
     /// its keys should take the keyboard. True once: ask only when the view has
     /// drawn that.
@@ -283,7 +306,8 @@ impl<E: Clone + std::fmt::Debug + PartialEq + 'static> ViewContext<'_, E> {
         map: F,
     ) -> impl Fn(&I, &mut Window, &mut App) + use<E, I, F> {
         let focus = self.focus_handle(id);
-        self.bind_listener(id, map, Some(focus))
+        let sink = self.bind_sink(id, Some(focus));
+        move |input, window, cx| sink.send_from(window, cx, |_| map(input))
     }
 
     /// Creates a callback for a component that already manages its own focus.
@@ -292,27 +316,23 @@ impl<E: Clone + std::fmt::Debug + PartialEq + 'static> ViewContext<'_, E> {
         id: &str,
         map: F,
     ) -> impl Fn(&I, &mut Window, &mut App) + use<E, I, F> {
-        self.bind_listener(id, map, None)
+        let sink = self.sink(id);
+        move |input, window, cx| sink.send_from(window, cx, |_| map(input))
     }
 
-    fn bind_listener<I: 'static, F: Fn(&I) -> Option<E> + 'static>(
-        &self,
-        id: &str,
-        map: F,
-        focus: Option<FocusHandle>,
-    ) -> impl Fn(&I, &mut Window, &mut App) + use<E, I, F> {
-        let sink = EventSink {
+    /// Where callbacks that need more than their input send events of the control `id`.
+    pub fn sink(&self, id: &str) -> EventSink<E> {
+        self.bind_sink(id, None)
+    }
+
+    fn bind_sink(&self, id: &str, focus: Option<FocusHandle>) -> EventSink<E> {
+        EventSink {
+            guard: self.guard(),
             owner: self.raw.owner.clone(),
             target: self.raw.target.clone(),
             control: format!("{}.{}", self.raw.prefix, id),
             focus,
             event: PhantomData,
-        };
-        move |input, window, cx| {
-            if let Some(event) = map(input) {
-                cx.stop_propagation();
-                sink.send(event, window, cx);
-            }
         }
     }
 }
@@ -324,6 +344,7 @@ pub trait ViewRenderer: 'static {
     /// Controls that must be observable whenever this view is drawn.
     fn controls(&self) -> &'static [&'static str];
     /// Draws native GPUI elements without changing the model or performing I/O.
+    /// Functions that it hands to GPUI call their code through [`ViewContext::guard`].
     fn render(
         &self,
         model: &Self::Model,
@@ -362,16 +383,12 @@ impl<T: ViewRenderer> ErasedRenderer for T {
         window: &mut Window,
         app: &mut App,
     ) -> AnyElement {
-        for id in self.controls() {
-            raw.frame
-                .borrow_mut()
-                .expected
-                .push(format!("{}.{}", raw.prefix, id));
-        }
+        let expected = (self.controls().iter()).map(|id| format!("{}.{id}", raw.prefix));
+        let (frame, expected) = (Rc::clone(&raw.frame), expected.collect::<Vec<_>>());
         let model = model
             .get::<T::Model>()
             .expect("registered model type matches its renderer");
-        ViewRenderer::render(
+        let drawn = ViewRenderer::render(
             self,
             model,
             &mut ViewContext {
@@ -382,7 +399,10 @@ impl<T: ViewRenderer> ErasedRenderer for T {
                 entered,
                 event: PhantomData,
             },
-        )
+        );
+        // Not before, as nothing is drawn after a panic.
+        frame.borrow_mut().expected.extend(expected);
+        drawn
     }
 }
 
@@ -417,6 +437,7 @@ impl ViewRenderers {
             .register(cx, std::any::type_name::<T::Model>(), Rc::new(renderer))
     }
 
+    /// Draws `model`, unless no renderer takes it or the module of the renderer has failed.
     pub(crate) fn render(
         &self,
         model: &NativeValue,
@@ -425,19 +446,21 @@ impl ViewRenderers {
         keyboard: Keyboard<'_>,
         window: &mut Window,
         cx: &mut Context<Workbench>,
-    ) -> Option<AnyElement> {
+    ) -> Option<Result<AnyElement, ModuleFailure>> {
         let renderer = self.renderers.get(model.type_name())?;
-        if renderer.model_type() != model.concrete_type() {
-            return None;
-        }
         let (prefix, target) = destination;
         let raw = ScopedView {
             prefix,
             target,
             owner: cx.weak_entity(),
             frame,
+            guard: renderer.guard().clone(),
         };
-        Some(renderer.render(model, raw, keyboard, window, cx))
+        let draw = |renderer: &Rc<dyn ErasedRenderer>| {
+            (renderer.model_type() == model.concrete_type())
+                .then(|| renderer.render(model, raw, keyboard, window, cx))
+        };
+        renderer.call(draw).transpose()
     }
 }
 

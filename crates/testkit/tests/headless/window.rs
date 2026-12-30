@@ -394,7 +394,7 @@ pub(crate) fn demo_platform(packages: &Path, state_dir: Option<&Path>) -> Platfo
         state_dir: state_dir.map(Path::to_owned),
         ..Options::default()
     });
-    for module in platform.modules() {
+    for module in platform.modules().iter() {
         assert!(module.is_active(), "{:?}", module.state);
     }
     platform

@@ -84,10 +84,10 @@ impl ViewRenderer for TerminalRenderer {
         model: &TerminalModel,
         context: &mut ViewContext<'_, TerminalEvent>,
     ) -> AnyElement {
-        let front = Rc::clone(&self.front);
+        let (front, guard) = (Rc::clone(&self.front), context.guard());
         self.keys.get_or_init(|| {
             (context.app).intercept_keystrokes(move |event, window, cx| {
-                pressed(&front, event, window, cx);
+                let _ = guard.call(|| pressed(&front, event, window, cx));
             })
         });
         let tabs = (model.tabs.len() > 1).then(|| tabs(&model.tabs, context));
@@ -119,9 +119,9 @@ impl TerminalRenderer {
             focus.focus(context.window, context.app);
         }
         if model.wishes.paste.take() {
-            let screen = screen.clone();
+            let (screen, guard) = (screen.clone(), context.guard());
             (context.window).defer(context.app, move |window, cx| {
-                paste(&screen, cx);
+                let _ = guard.call(|| paste(&screen, cx));
                 window.refresh();
             });
         }
@@ -136,12 +136,13 @@ impl TerminalRenderer {
             screen.clone(),
             self.pointer.clone(),
             has_keyboard,
-            context.observer(),
+            (context.observer(), context.guard()),
             Rc::new(follow),
         );
         let lines = Lines {
             pointer: self.pointer.clone(),
             screen: screen.clone(),
+            guard: context.guard(),
         };
         let mut area = div()
             .relative()
@@ -153,16 +154,17 @@ impl TerminalRenderer {
             .child(cells);
         for button in [MouseButton::Left, MouseButton::Middle, MouseButton::Right] {
             let (pointer, screen, focus) = (self.pointer.clone(), screen.clone(), focus.clone());
+            let guard = context.guard();
             area = area.on_mouse_down(button, move |event, window, cx| {
                 focus.focus(window, cx);
                 // The window would give the keyboard to the workbench.
                 window.prevent_default();
-                pointer.pressed(&screen, event, window, cx);
+                let _ = guard.call(|| pointer.pressed(&screen, event, window, cx));
             });
         }
-        let (pointer, screen) = (self.pointer.clone(), screen.clone());
+        let (pointer, screen, guard) = (self.pointer.clone(), screen.clone(), context.guard());
         area.on_scroll(move |event, window, cx| {
-            pointer.turned(&screen, event, window, cx);
+            let _ = guard.call(|| pointer.turned(&screen, event, window, cx));
         })
         .child(
             div()

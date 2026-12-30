@@ -2,7 +2,7 @@
 
 use std::{ffi::OsStr, path::Path, rc::Rc};
 
-use crate::{ActivationContext, ActivationError, ModuleId, Registry};
+use crate::{ActivationContext, ActivationError, Contributed, ModuleId, Registry};
 
 // The editor component shares configurations across these aliases and their
 // canonical names. Its public API does not expose the editing name resolver.
@@ -149,24 +149,29 @@ impl SourceLanguages {
 
     /// All languages, by name.
     pub fn all(&self) -> Vec<Rc<SourceLanguage>> {
-        let mut languages = self.0.values();
+        let languages = self.0.values().into_iter();
+        let mut languages: Vec<_> = languages.map(Contributed::into_data).collect();
         languages.sort_by_key(|language| language.name);
         languages.dedup_by_key(|language| language.name);
         languages
     }
 
+    fn find(&self, kind: &str, name: &str) -> Option<Rc<SourceLanguage>> {
+        let found = self.0.get(&format!("{kind}:{name}"))?;
+        Some(found.into_data())
+    }
+
     /// Returns the registered rules for a language name.
     pub fn get(&self, name: &str) -> Option<Rc<SourceLanguage>> {
-        self.0.get(&format!("source-language:{name}"))
+        self.find("source-language", name)
     }
 
     /// Returns the rules for a file by its name, its last extension, or its
     /// name without that extension.
     pub fn for_path(&self, path: &Path) -> Option<Rc<SourceLanguage>> {
-        let named = |name: Option<&OsStr>| self.0.get(&format!("source-file:{}", name?.to_str()?));
-        let extended = |extension: Option<&OsStr>| {
-            (self.0).get(&format!("source-extension:{}", extension?.to_str()?))
-        };
+        let named = |name: Option<&OsStr>| self.find("source-file", name?.to_str()?);
+        let extended =
+            |extension: Option<&OsStr>| self.find("source-extension", extension?.to_str()?);
         named(path.file_name())
             .or_else(|| extended(path.extension()))
             .or_else(|| named(path.file_stem()))
@@ -185,13 +190,14 @@ impl SourceLanguages {
             } else {
                 first
             };
-            self.0.get(&format!("source-interpreter:{program}"))
+            self.find("source-interpreter", &program)
         })
     }
 
     /// Identifies the module that registered the named language.
     pub fn contributor(&self, name: &str) -> Option<ModuleId> {
-        self.0.contributor(&format!("source-language:{name}"))
+        let language = self.0.get(&format!("source-language:{name}"))?;
+        Some(language.guard().owner().clone())
     }
 }
 
@@ -392,8 +398,8 @@ mod tests {
             ("test.b-conflict", "source-extension:scr"),
             ("test.undeclared", "not a declared dependency"),
         ] {
-            let report = platform
-                .modules()
+            let modules = platform.modules();
+            let report = modules
                 .iter()
                 .find(|item| item.manifest.id.as_str() == id)
                 .unwrap();

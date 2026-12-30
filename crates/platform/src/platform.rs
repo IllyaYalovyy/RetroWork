@@ -20,18 +20,20 @@ use serde_json::Value;
 
 use crate::{
     activation::ActivationContext,
-    command::{CommandContext, CommandError, CommandSpec},
+    command::{CommandContext, CommandError, CommandSpec, RegisteredCommand},
     computer::DescribeComputer,
     contribution::{Contributions, OpenRequest, ViewLocation},
     core::{CoreModule, VIEW_OUTPUT},
     document_file::{CreateFile, FindNewPath},
     groups::{EditorGroup, GroupId, SplitAxis},
+    guard::{ModuleFailure, caught, core_id},
     host::{Routes, Started, Unheard},
-    id::{CommandId, DocumentId, DocumentKind, ViewId},
+    id::{CommandId, DocumentId, DocumentKind, ModuleId, ViewId},
     layout::DockLayout,
     model::{ViewContent, ViewEvent},
     module::{
-        Module, ModuleDirectory, ModuleReport, ModuleState, PLATFORM_API_VERSION, RejectReason,
+        ActivationError, Module, ModuleDirectory, ModuleManifest, ModuleReport, ModuleState,
+        PLATFORM_API_VERSION, RejectReason,
     },
     own_log::{Watched, complain},
     path_list::PathList,
@@ -42,7 +44,7 @@ use crate::{
         RECOVERY_INTERVAL, RecoveredText, SessionFiles, SharedFiles, Snapshot, StoredDocument,
     },
     resolve::resolve,
-    services::Services,
+    services::{ServiceAccess, Services},
     settings::{Setting, Settings},
     shell::{DETACHED_RESOURCE_PREFIX, Document, NameRequest, PathRequest, Shell, ShellRequest},
     state::{
@@ -80,7 +82,8 @@ impl From<DocumentId> for ViewTarget {
 /// Collects modules and the state store, then builds a [`Platform`].
 #[derive(Default)]
 pub struct PlatformBuilder {
-    modules: Vec<Box<dyn Module>>,
+    /// Each with a name for the time before its manifest is known.
+    modules: Vec<(&'static str, Box<dyn Module>)>,
     state: Option<PathBuf>,
     recovery: Option<PathBuf>,
     user_settings: Option<PathBuf>,
@@ -110,14 +113,15 @@ impl PlatformBuilder {
 
     /// Registers a module. Order does not affect the result, except that the
     /// first of two modules with the same id wins.
-    pub fn module(mut self, module: impl Module + 'static) -> Self {
-        self.modules.push(Box::new(module));
+    pub fn module<M: Module + 'static>(mut self, module: M) -> Self {
+        let name = std::any::type_name::<M>();
+        self.modules.push((name, Box::new(module)));
         self
     }
 
     /// Registers a module that is already boxed.
     pub fn boxed_module(mut self, module: Box<dyn Module>) -> Self {
-        self.modules.push(module);
+        self.modules.push(("A module", module));
         self
     }
 
@@ -176,15 +180,20 @@ impl PlatformBuilder {
     pub fn build(self) -> Platform {
         let mut shell = Shell::default();
         let restore_documents = Rc::default();
-        let mut modules: Vec<Box<dyn Module>> = vec![Box::new(CoreModule {
+        let core = CoreModule {
             output: Rc::clone(shell.output()),
             restore_documents: Rc::clone(&restore_documents),
-        })];
+        };
+        let mut modules: Vec<(_, Box<dyn Module>)> = vec![("Core", Box::new(core))];
         modules.extend(self.modules);
         let mut works = Works::default();
         crate::works(&mut works);
-        for module in &modules {
-            module.works(&mut works);
+        // A module that panics here is not started.
+        let mut broken = BTreeMap::new();
+        for (index, (_, module)) in modules.iter().enumerate() {
+            if let Err(reason) = caught(|| module.works(&mut works)) {
+                broken.insert(index, reason);
+            }
         }
         let session_files = SharedFiles::default();
         if let Some(directory) = &self.recovery {
@@ -210,7 +219,18 @@ impl PlatformBuilder {
         };
         let own = Route::Here(place);
 
-        let manifests: Vec<_> = modules.iter().map(|module| module.manifest()).collect();
+        let manifests: Vec<_> = (modules.iter().enumerate())
+            .map(|(index, (name, module))| {
+                caught(|| module.manifest()).unwrap_or_else(|reason| {
+                    broken.insert(index, format!("{name}: {reason}"));
+                    let version = semver::Version::new(0, 0, 0);
+                    let mut unknown = ModuleManifest::bundled("unknown", name, version);
+                    let id = format!("unknown.module-{index}");
+                    unknown.id = ModuleId::new(&id).expect("a valid id");
+                    unknown
+                })
+            })
+            .collect();
         let resolution = resolve(&manifests, &PLATFORM_API_VERSION);
         let mut first_registration = BTreeMap::new();
         for (index, manifest) in manifests.iter().enumerate() {
@@ -221,20 +241,27 @@ impl PlatformBuilder {
             .into_iter()
             .map(|(index, reason)| (index, ModuleState::Rejected(reason)))
             .collect();
+        states.extend(broken.into_iter().map(|(index, reason)| {
+            let reason = RejectReason::ActivationFailed(reason);
+            (index, ModuleState::Rejected(reason))
+        }));
 
-        let directory = Rc::new(ModuleDirectory::default());
-        let mut services = Services::new(Started::new(Routes {
+        let started = Started::new(Routes {
             project,
             own,
             unheard: Unheard::default(),
-        }));
+        });
+        let mut services = Services::new(started);
+        let names = (manifests.iter()).map(|it| (it.id.clone(), it.name.clone()));
+        services.guard().name_modules(names.collect());
+        let directory = Rc::new(ModuleDirectory::new(Arc::clone(services.guard())));
         services.insert_erased(
-            crate::ModuleId::literal(crate::core::CORE_MODULE_ID),
+            core_id(),
             std::any::TypeId::of::<ModuleDirectory>(),
             Rc::clone(&directory) as Rc<dyn std::any::Any>,
         );
         let settings = Rc::new(Settings::new(self.user_settings));
-        let core = crate::ModuleId::literal(crate::core::CORE_MODULE_ID);
+        let core = core_id();
         services.insert_erased(
             core.clone(),
             std::any::TypeId::of::<Settings>(),
@@ -249,6 +276,9 @@ impl PlatformBuilder {
         let mut order = resolution.order;
         order.sort_by_key(|&index| index != 0);
         for index in order {
+            if states.contains_key(&index) {
+                continue;
+            }
             let manifest = &manifests[index];
             // A dependency can still fail during its own activation.
             let failed_dependency = manifest.dependencies.iter().find(|dependency| {
@@ -268,10 +298,10 @@ impl PlatformBuilder {
             }
 
             let mut cx = ActivationContext::new(manifest, &contributions, &services);
-            let outcome = modules[index]
-                .activate(&mut cx)
-                .and_then(|()| cx.validate());
-            match outcome {
+            let guard = cx.guard();
+            let outcome = guard.run(|| modules[index].1.activate(&mut cx));
+            let outcome = outcome.unwrap_or_else(|reason| Err(ActivationError(reason)));
+            match outcome.and_then(|()| cx.validate()) {
                 Ok(commits) => {
                     let ActivationContext {
                         staged,
@@ -291,16 +321,18 @@ impl PlatformBuilder {
                         services.manage(manifest.id.clone(), resource);
                     }
                     for commit in staged_registrations {
-                        services.manage(manifest.id.clone(), commit());
+                        if let Ok(resource) = guard.call(commit) {
+                            services.manage(manifest.id.clone(), resource);
+                        }
                     }
-                    for commit in commits {
-                        commit();
+                    for (point, commit) in commits {
+                        let _ = point.call(commit);
                     }
                     states.insert(index, ModuleState::Active);
                 }
                 Err(error) => {
                     for resource in cx.staged_resources.drain(..).rev() {
-                        resource.shutdown();
+                        let _ = caught(|| resource.shutdown());
                     }
                     states.insert(
                         index,
@@ -320,13 +352,13 @@ impl PlatformBuilder {
                     .expect("every module is accepted or rejected"),
             })
             .collect();
-        directory.set(reports.clone());
+        directory.set(reports);
         let access = services.access(Some(&core));
         settings.start(&files, &access.own_host(), access.host(), &mut shell);
         let restore_documents = restore_documents.take();
 
         let mut platform = Platform {
-            modules: reports,
+            modules: directory,
             contributions,
             services,
             shell,
@@ -463,7 +495,7 @@ pub struct RefusedDraft {
 /// A running application: active modules, their contributions and services,
 /// and the shell state a front end draws.
 pub struct Platform {
-    modules: Vec<ModuleReport>,
+    modules: Rc<ModuleDirectory>,
     contributions: Contributions,
     services: Services,
     shell: Shell,
@@ -495,9 +527,15 @@ impl Platform {
         PlatformBuilder::new()
     }
 
-    /// Every registered module, rejected ones included, core first.
-    pub fn modules(&self) -> &[ModuleReport] {
-        &self.modules
+    /// Every registered module, rejected and failed ones included, core first.
+    pub fn modules(&self) -> Rc<Vec<ModuleReport>> {
+        self.modules.reports()
+    }
+
+    /// Calls code of the module `owner`.
+    #[cfg(feature = "test-support")]
+    pub fn guard(&self, owner: &ModuleId) -> crate::ModuleGuard {
+        self.services.guard().of(owner)
     }
 
     /// What the active modules contributed.
@@ -542,7 +580,7 @@ impl Platform {
     }
 
     fn report_modules(&mut self) {
-        for report in &self.modules {
+        for report in self.modules.reports().iter() {
             match &report.state {
                 ModuleState::Active => self
                     .shell
@@ -558,6 +596,8 @@ impl Platform {
                         Tone::Warning,
                     );
                 }
+                // It tells of that itself.
+                ModuleState::Failed(_) => {}
             }
         }
     }
@@ -647,22 +687,26 @@ impl Platform {
         if self.shutting_down.get() {
             return Some("platform is shutting down".into());
         }
-        if self.contributions.command(command).is_none() {
+        let Some(known) = self.contributions.commands.get(command) else {
             return Some(format!("unknown command `{command}`"));
-        }
-        self.contributions
-            .commands
-            .get(command)
-            .and_then(|command| {
-                command.availability.as_ref().and_then(|check| {
-                    check(
-                        &self.shell,
-                        &self.services.access(Some(&command.spec.owner)),
-                        args,
-                    )
-                    .err()
-                })
-            })
+        };
+        let answer = self.ask_command(known, |services| match &known.availability {
+            Some(check) => check(&self.shell, services, args),
+            None => Ok(()),
+        });
+        answer
+            .unwrap_or_else(|failure| Err(failure.to_string()))
+            .err()
+    }
+
+    /// Calls code of `command` with the services of its module.
+    fn ask_command<T>(
+        &self,
+        command: &RegisteredCommand,
+        ask: impl FnOnce(&ServiceAccess<'_>) -> T,
+    ) -> Result<T, ModuleFailure> {
+        let services = self.services.access(Some(&command.spec.owner));
+        services.guard().call(|| ask(&services))
     }
 
     /// Whether a menu should omit `command` now. `is_refused` says whether its
@@ -672,10 +716,8 @@ impl Platform {
             return false;
         };
         let is_relevant = command.relevance.as_ref().is_none_or(|is_relevant| {
-            is_relevant(
-                &self.shell,
-                &self.services.access(Some(&command.spec.owner)),
-            )
+            self.ask_command(command, |services| is_relevant(&self.shell, services))
+                .unwrap_or(true)
         });
         !is_relevant || is_refused && command.hide_when_unavailable
     }
@@ -690,8 +732,10 @@ impl Platform {
     ) -> bool {
         let known = self.contributions.commands.get(command);
         let fits = known.is_none_or(|command| {
-            let services = self.services.access(Some(&command.spec.owner));
-            (command.fit.as_ref()).is_none_or(|fits| fits(&self.shell, &services, args))
+            (command.fit.as_ref()).is_none_or(|fits| {
+                self.ask_command(command, |services| fits(&self.shell, services, args))
+                    .unwrap_or(true)
+            })
         });
         !fits || self.command_hidden(command, is_refused)
     }
@@ -713,21 +757,20 @@ impl Platform {
     }
 
     /// What running `command` now would do, or `None` for a command that
-    /// does not describe itself.
+    /// does not describe itself or whose module failed.
     pub fn command_description(&self, command: &CommandId) -> Option<String> {
         let command = self.contributions.commands.get(command)?;
         let describe = command.description.as_ref()?;
-        Some(describe(
-            &self.shell,
-            &self.services.access(Some(&command.spec.owner)),
-        ))
+        self.ask_command(command, |services| describe(&self.shell, services))
+            .ok()
     }
 
     /// Whether what `command` switches on and off is on, or `None` for a
-    /// command that is not a switch.
+    /// command that is not a switch or whose module failed.
     pub fn command_checked(&self, command: &CommandId) -> Option<bool> {
         let command = self.contributions.commands.get(command)?;
-        command.checked.as_ref().map(|is_on| is_on(&self.shell))
+        let is_on = command.checked.as_ref()?;
+        self.ask_command(command, |_| is_on(&self.shell)).ok()
     }
 
     /// The values a choosing command can run with now, or `None` for a
@@ -735,10 +778,8 @@ impl Platform {
     pub fn command_choices(&self, command: &CommandId) -> Option<Vec<crate::command::Choice>> {
         let command = self.contributions.commands.get(command)?;
         let list = command.choices.as_ref()?;
-        Some(list(
-            &self.shell,
-            &self.services.access(Some(&command.spec.owner)),
-        ))
+        let choices = self.ask_command(command, |services| list(&self.shell, services));
+        Some(choices.unwrap_or_default())
     }
 
     fn run_handler(
@@ -755,11 +796,12 @@ impl Platform {
         if let Some(reason) = self.command_disabled_reason(command, args) {
             return Err(CommandError::failed(reason));
         }
-        handler(&mut CommandContext {
+        let mut cx = CommandContext {
             shell: &mut self.shell,
             services: self.services.access(Some(&owner)),
             args,
-        })
+        };
+        cx.services.guard().call(|| handler(&mut cx))?
     }
 
     fn report_failure(&mut self, what: &str, error: &CommandError) {
@@ -855,11 +897,14 @@ impl Platform {
                         );
                     }
                 }
-                ShellRequest::ConfirmedAction(owner, action) => action(&mut CommandContext {
-                    shell: &mut self.shell,
-                    services: self.services.access(owner.as_ref()),
-                    args: None,
-                })?,
+                ShellRequest::ConfirmedAction(owner, action) => {
+                    let mut cx = CommandContext {
+                        shell: &mut self.shell,
+                        services: self.services.access(owner.as_ref()),
+                        args: None,
+                    };
+                    cx.services.guard().call(|| action(&mut cx))??;
+                }
                 ShellRequest::DocumentEvent { document, event } => {
                     let Some(doc) = self.shell.document(document) else {
                         continue;
@@ -1149,14 +1194,13 @@ impl Platform {
         let mut errors = Vec::new();
         for (owner, handler) in &self.contributions.gutter_handlers {
             let pending = self.shell.requests.len();
-            if let Err(error) = handler(
-                click,
-                &mut CommandContext {
-                    shell: &mut self.shell,
-                    services: self.services.access(Some(owner)),
-                    args: None,
-                },
-            ) {
+            let mut cx = CommandContext {
+                shell: &mut self.shell,
+                services: self.services.access(Some(owner)),
+                args: None,
+            };
+            let called = cx.services.guard().call(|| handler(click, &mut cx));
+            if let Err(error) = called.unwrap_or_else(|failure| Err(failure.into())) {
                 self.shell.requests.truncate(pending);
                 errors.push(error);
             }
@@ -1413,11 +1457,12 @@ impl Platform {
                 Some(owner) => write!(line, "A result for {owner}"),
                 None => line.write_str("A result"),
             }));
-            (completion.apply)(&mut CommandContext {
+            let mut cx = CommandContext {
                 shell: &mut self.shell,
                 services: self.services.access(owner),
                 args: None,
-            });
+            };
+            cx.guarded(completion.apply);
             if let Err(error) = self.drain_requests() {
                 self.report_failure("Background task failed", &error);
             }

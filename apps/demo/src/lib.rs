@@ -18,6 +18,7 @@ mod language_sample;
     reason = "it writes from the first moment of the process to its last"
 )]
 pub mod own_log;
+mod panic_sample;
 
 use std::{
     ffi::OsString,
@@ -63,7 +64,7 @@ Options:
                               takes its name, or of a container that runs, as podman:NAME
                               or docker:NAME. Paths are those of that place then, relative
                               to your home folder there.
-  --samples                  Enable the optional log, native-view, gutter and language demonstrations
+  --samples                  Enable the optional log, native-view, gutter, language and panic demonstrations
   --packages <DIR>            Directory of packages to load
                               [default: $RETROWORK_PACKAGES, then installed samples with --samples]
   --state-dir <DIR>           Directory for persisted state, crash recovery and
@@ -306,7 +307,8 @@ pub fn build_platform_on(options: &Options, remote: RemoteModule) -> Platform {
             .module(LogStatsModule)
             .module(custom_view::CustomViewModule)
             .module(gutter_sample::GutterSample)
-            .module(language_sample::LanguageSample);
+            .module(language_sample::LanguageSample)
+            .module(panic_sample::PanicSample);
     }
     let mut problems = Vec::new();
     if let Some(directory) = &options.packages {
@@ -446,7 +448,7 @@ mod tests {
             "id = \"installed\"\nname = \"Installed\"\nversion = \"1.0.0\"\n\
              kind = \"declarative\"\nrequires-api = \"^0.1\"\n",
         );
-        for module in build_platform(&options).modules() {
+        for module in build_platform(&options).modules().iter() {
             let id = &module.manifest.id;
             manifest += &format!("[[dependency]]\nid = \"{id}\"\nversion = \"^0.1\"\n");
         }
@@ -454,7 +456,8 @@ mod tests {
         std::fs::create_dir(&folder).unwrap();
         std::fs::write(folder.join("package.toml"), manifest).unwrap();
         let platform = build_platform(&options);
-        let installed = (platform.modules().iter())
+        let modules = platform.modules();
+        let installed = (modules.iter())
             .find(|module| module.manifest.id.as_str() == "installed")
             .unwrap();
         assert!(installed.is_active(), "{:?}", installed.state);

@@ -31,11 +31,13 @@ use retrowork_comments::{
         Asked, Card, Code, Draft, FileCards, PaneEvent, PaneModel, Reviewed, Said, Scope, lines,
     },
 };
-use retrowork_platform::{ActivationContext, ActivationError, Dependency, Module, ModuleManifest};
+use retrowork_platform::{
+    ActivationContext, ActivationError, Dependency, Module, ModuleGuard, ModuleManifest,
+};
 use retrowork_workbench::{
     px,
     semantics::{Control, Role},
-    views::{Observer, ViewContext, ViewRenderer, ViewRenderers, formatted},
+    views::{EventSink, Observer, ViewContext, ViewRenderer, ViewRenderers, formatted},
 };
 use semver::Version;
 
@@ -84,7 +86,7 @@ impl Module for CommentsViewModule {
 }
 
 /// Passes on what the user asks for.
-type Ask = Arc<dyn Fn(PaneEvent, &mut Window, &mut App) + Send + Sync>;
+type Ask = Arc<EventSink<PaneEvent>>;
 
 #[derive(Default)]
 struct CommentsRenderer(RefCell<Option<Drawn>>);
@@ -170,7 +172,13 @@ impl Drawn {
     /// Takes over what the pane shows now. Cards that stay the same keep
     /// their place on the screen, unless the list is at its top. What comes
     /// above them is seen then.
-    fn update(&mut self, model: &PaneModel, ask: &Ask, window: &mut Window, cx: &mut App) {
+    fn update(
+        &mut self,
+        model: &PaneModel,
+        (ask, guard): (&Ask, &ModuleGuard),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
         if !Rc::ptr_eq(&self.files, &model.files) || self.scope != model.scope {
             self.files = Rc::clone(&model.files);
             self.scope = model.scope;
@@ -212,9 +220,11 @@ impl Drawn {
             self.focused = *serial;
             if let Some(field) = self.fields.get(id) {
                 *self.wanted.borrow_mut() = Some(Part::Field(id.clone()));
-                let input = field.input.clone();
+                let (input, guard) = (field.input.clone(), guard.clone());
                 window.defer(cx, move |window, cx| {
-                    input.update(cx, |input, cx| input.focus(window, cx));
+                    let _ = guard.call(|| {
+                        input.update(cx, |input, cx| input.focus(window, cx));
+                    });
                 });
             }
         }
@@ -277,23 +287,24 @@ impl Field {
         });
         let (ask, wanted, id) = (Arc::clone(ask), Rc::clone(wanted), card.id.clone());
         let events = window.subscribe(&input, cx, move |input, event, window, cx| {
-            let text = || input.read(cx).value().to_string();
-            let event = match event {
-                InputEvent::Change => {
-                    // The field may need more room now.
-                    *wanted.borrow_mut() = Some(Part::Field(id.clone()));
-                    PaneEvent::Typed(id.clone(), text())
-                }
-                InputEvent::PressEnter {
-                    secondary: true,
-                    shift: true,
-                } => PaneEvent::SubmitAndAsk(id.clone(), text()),
-                InputEvent::PressEnter {
-                    secondary: true, ..
-                } => PaneEvent::Submit(id.clone(), text()),
-                _ => return,
-            };
-            ask(event, window, cx);
+            ask.send_from(window, cx, |cx| {
+                let text = || input.read(cx).value().to_string();
+                Some(match event {
+                    InputEvent::Change => {
+                        // The field may need more room now.
+                        *wanted.borrow_mut() = Some(Part::Field(id.clone()));
+                        PaneEvent::Typed(id.clone(), text())
+                    }
+                    InputEvent::PressEnter {
+                        secondary: true,
+                        shift: true,
+                    } => PaneEvent::SubmitAndAsk(id.clone(), text()),
+                    InputEvent::PressEnter {
+                        secondary: true, ..
+                    } => PaneEvent::Submit(id.clone(), text()),
+                    _ => return None,
+                })
+            });
         });
         Self {
             purpose: purpose(draft),
@@ -311,11 +322,10 @@ impl ViewRenderer for CommentsRenderer {
     }
 
     fn render(&self, model: &PaneModel, context: &mut ViewContext<'_, PaneEvent>) -> AnyElement {
-        let send = context.component_listener("cards", |event: &PaneEvent| Some(event.clone()));
-        let ask: Ask = Arc::new(move |event, window, cx| send(&event, window, cx));
+        let (ask, guard) = (Arc::new(context.sink("cards")), context.guard());
         let mut drawn = self.0.borrow_mut();
         let drawn = drawn.get_or_insert_with(|| Drawn::new(context.app));
-        drawn.update(model, &ask, context.window, context.app);
+        drawn.update(model, (&ask, &guard), context.window, context.app);
         if context.take_keyboard() {
             drawn.enter(context.window, context.app);
         }
@@ -331,6 +341,7 @@ impl ViewRenderer for CommentsRenderer {
             assistant: model.assistant.clone(),
             observer: observer.clone(),
             ask,
+            guard: guard.clone(),
         };
         let theme = context.app.theme();
         let (muted, warning) = (theme.muted_foreground, theme.warning);
@@ -370,13 +381,14 @@ impl ViewRenderer for CommentsRenderer {
                 .child(observer.observe(Control::new("empty", Role::Text, model.hint.clone())))
         } else {
             let state = drawn.list.clone();
-            let go = approach(&drawn.wanted, &drawn.rows, &state);
+            let go = approach(&drawn.wanted, &drawn.rows, &state, guard);
             div()
                 .relative()
                 .size_full()
                 .child(
                     list(state.clone(), move |row, window, cx| {
-                        cards.row(row, window, cx)
+                        let drawn = cards.guard.call(|| cards.row(row, window, cx));
+                        drawn.unwrap_or_else(|_| gpui::Empty.into_any_element())
                     })
                     .size_full(),
                 )
@@ -403,23 +415,26 @@ fn approach(
     wanted: &Wanted,
     rows: &Rc<[Row]>,
     list: &ListState,
+    guard: ModuleGuard,
 ) -> impl Fn(Bounds<Pixels>, &mut Window, &mut App) + 'static {
     let (wanted, rows, list) = (Rc::clone(wanted), Rc::clone(rows), list.clone());
     move |view, window, cx| {
-        let mut wanted = wanted.borrow_mut();
-        // Without any room no card is drawn.
-        let Some(part) = wanted.as_ref().filter(|_| view.size.height > px(0.)) else {
-            return;
-        };
-        if let Some(item_ix) = rows.iter().position(|row| row.is(part.card())) {
-            list.scroll_to(ListOffset {
-                item_ix,
-                offset_in_item: px(0.),
-            });
-            window.defer(cx, |window, _| window.refresh());
-        } else {
-            *wanted = None;
-        }
+        let _ = guard.call(|| {
+            let mut wanted = wanted.borrow_mut();
+            // Without any room no card is drawn.
+            let Some(part) = wanted.as_ref().filter(|_| view.size.height > px(0.)) else {
+                return;
+            };
+            if let Some(item_ix) = rows.iter().position(|row| row.is(part.card())) {
+                list.scroll_to(ListOffset {
+                    item_ix,
+                    offset_in_item: px(0.),
+                });
+                window.defer(cx, |window, _| window.refresh());
+            } else {
+                *wanted = None;
+            }
+        });
     }
 }
 
@@ -444,6 +459,7 @@ struct Cards {
     assistant: Option<Rc<str>>,
     observer: Observer,
     ask: Ask,
+    guard: ModuleGuard,
 }
 
 impl Cards {
@@ -468,7 +484,9 @@ impl Cards {
             .label(label.clone())
             .tooltip("List resolved comments too")
             .checked(model.show_resolved)
-            .on_click(move |show, window, cx| ask(PaneEvent::ShowResolved(*show), window, cx));
+            .on_click(move |show, window, cx| {
+                ask.send_from(window, cx, |_| Some(PaneEvent::ShowResolved(*show)));
+            });
         let resolved = div()
             .relative()
             .child(resolved)
@@ -537,7 +555,7 @@ impl Cards {
         let ask = Arc::clone(&self.ask);
         let button = button
             .xsmall()
-            .on_click(move |_, window, cx| ask(event.clone(), window, cx));
+            .on_click(move |_, window, cx| ask.send_from(window, cx, |_| Some(event.clone())));
         (div().relative().flex_none())
             .child(button)
             .child(self.observer.observe(control))
@@ -605,6 +623,7 @@ impl Cards {
                 self.field(index, card, label, window, cx)
             });
         let (wanted, id) = (Rc::clone(&self.wanted), card.id.clone());
+        let guard = self.guard.clone();
         div()
             .relative()
             .max_w(px(WIDEST_CARD))
@@ -627,12 +646,14 @@ impl Cards {
             }))
             .children(reply)
             .on_prepaint(move |bounds, window, _| {
-                // The text field had its turn. If it is still wanted, there is
-                // none.
-                let part = (wanted.borrow_mut()).take_if(|part| *part.card() == id);
-                if let Some(Part::Card(_)) = part {
-                    show(bounds, false, window);
-                }
+                let _ = guard.call(|| {
+                    // The text field had its turn. If it is still wanted, there is
+                    // none.
+                    let part = (wanted.borrow_mut()).take_if(|part| *part.card() == id);
+                    if let Some(Part::Card(_)) = part {
+                        show(bounds, false, window);
+                    }
+                });
             })
     }
 
@@ -656,7 +677,7 @@ impl Cards {
             .items_center()
             .cursor_pointer()
             .on_click(move |_: &ClickEvent, window, cx| {
-                ask(PaneEvent::Open(thread.clone()), window, cx);
+                ask.send_from(window, cx, |_| Some(PaneEvent::Open(thread.clone())));
             })
             .child(
                 (div().flex_none().text_color(theme.link))
@@ -847,7 +868,7 @@ impl Cards {
             let view = TextView::markdown(view, keep_line_breaks(&said.text));
             let ask = Arc::clone(&self.ask);
             let follow = move |link, window: &mut Window, cx: &mut App| {
-                ask(PaneEvent::Follow(link), window, cx);
+                ask.send_from(window, cx, |_| Some(PaneEvent::Follow(link)));
             };
             div()
                 .relative()
@@ -886,8 +907,10 @@ impl Cards {
             .tooltip("Ctrl+Enter")
             .disabled(empty)
             .on_click(move |_, window, cx| {
-                let text = submitted.read(cx).value().to_string();
-                submit(PaneEvent::Submit(submit_thread.clone(), text), window, cx);
+                submit.send_from(window, cx, |cx| {
+                    let text = submitted.read(cx).value().to_string();
+                    Some(PaneEvent::Submit(submit_thread.clone(), text))
+                });
             });
         // The answer goes to the last remark, not to one that is changed.
         let is_new = (card.draft.as_ref()).is_some_and(|draft| draft.rewrites.is_none());
@@ -903,18 +926,19 @@ impl Cards {
             self.observed(button, control, event)
         });
         let (wanted, this) = (Rc::clone(&self.wanted), Part::Field(card.id.clone()));
+        let guard = self.guard.clone();
         let discard = Button::new(SharedString::from(id("discard")))
             .ghost()
             .label("Discard");
         div()
             .relative()
             .on_prepaint(move |bounds, window, _| {
-                if (wanted.borrow_mut())
-                    .take_if(|part| *part == this)
-                    .is_some()
-                {
-                    show(bounds, true, window);
-                }
+                let _ = guard.call(|| {
+                    let mut wanted = wanted.borrow_mut();
+                    if wanted.take_if(|part| *part == this).is_some() {
+                        show(bounds, true, window);
+                    }
+                });
             })
             .flex()
             .flex_col()
@@ -924,7 +948,7 @@ impl Cards {
                 div()
                     .relative()
                     .on_action(move |_: &Escape, window, cx| {
-                        ask(PaneEvent::Leave(thread.clone()), window, cx);
+                        ask.send_from(window, cx, |_| Some(PaneEvent::Leave(thread.clone())));
                     })
                     .child(Textarea::new(input).small())
                     .child(

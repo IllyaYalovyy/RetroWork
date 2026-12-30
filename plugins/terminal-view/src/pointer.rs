@@ -8,6 +8,7 @@ use gpui::{
     MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollEvent, Size, Window,
     component::scroll::ScrollbarHandle, point, px, size,
 };
+use retrowork_platform::ModuleGuard;
 use retrowork_terminal::{Picture, Place, Screen, Scroll, Selecting, TermMode};
 
 /// The numbers by which programs know the buttons.
@@ -153,17 +154,23 @@ impl Pointer {
     }
 
     /// Follows the mouse, also outside of the view while a button is held.
-    pub(crate) fn follow(&self, screen: &Screen, bounds: Bounds<Pixels>, window: &mut Window) {
-        let (pointer, moved) = (self.clone(), screen.clone());
+    pub(crate) fn follow(
+        &self,
+        screen: &Screen,
+        bounds: Bounds<Pixels>,
+        guard: &ModuleGuard,
+        window: &mut Window,
+    ) {
+        let (pointer, moved, guarded) = (self.clone(), screen.clone(), guard.clone());
         window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, _| {
             if phase == DispatchPhase::Bubble {
-                pointer.moved(&moved, event, bounds, window);
+                let _ = guarded.call(|| pointer.moved(&moved, event, bounds, window));
             }
         });
-        let (pointer, screen) = (self.clone(), screen.clone());
+        let (pointer, screen, guard) = (self.clone(), screen.clone(), guard.clone());
         window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
             if phase == DispatchPhase::Bubble {
-                pointer.released(&screen, event, cx);
+                let _ = guard.call(|| pointer.released(&screen, event, cx));
             }
         });
     }
@@ -259,29 +266,41 @@ impl Pointer {
 pub(crate) struct Lines {
     pub(crate) pointer: Pointer,
     pub(crate) screen: Screen,
+    pub(crate) guard: ModuleGuard,
+}
+
+impl Lines {
+    /// Asks for something that the scrollbar has to know. If the module has failed, that
+    /// is nothing.
+    fn ask<T: Default>(&self, ask: impl FnOnce(&Drawn) -> T) -> T {
+        let answer = self.guard.call(|| ask(&self.pointer.0.drawn.get()));
+        answer.unwrap_or_default()
+    }
 }
 
 impl ScrollbarHandle for Lines {
     fn viewport_bounds(&self) -> Bounds<Pixels> {
-        self.pointer.0.drawn.get().bounds
+        self.ask(|drawn| drawn.bounds)
     }
 
     fn offset(&self) -> Point<Pixels> {
-        let drawn = self.pointer.0.drawn.get();
-        point(px(0.), -drawn.cell.height * drawn.above as f32)
+        self.ask(|drawn| point(px(0.), -drawn.cell.height * drawn.above as f32))
     }
 
     fn set_offset(&self, offset: Point<Pixels>) {
-        let height = self.pointer.0.drawn.get().cell.height.max(px(1.));
-        self.screen
-            .scroll_to((-offset.y / height).round().max(0.) as usize);
+        self.ask(|drawn| {
+            let height = drawn.cell.height.max(px(1.));
+            let line = (-offset.y / height).round().max(0.) as usize;
+            self.screen.scroll_to(line);
+        });
     }
 
     fn content_size(&self) -> Size<Pixels> {
-        let drawn = self.pointer.0.drawn.get();
-        let lines = drawn.above + drawn.below;
-        // The rows may not fill the last pixels of the view.
-        let height = drawn.bounds.size.height + drawn.cell.height * lines as f32;
-        size(drawn.bounds.size.width, height)
+        self.ask(|drawn| {
+            let lines = drawn.above + drawn.below;
+            // The rows may not fill the last pixels of the view.
+            let height = drawn.bounds.size.height + drawn.cell.height * lines as f32;
+            size(drawn.bounds.size.width, height)
+        })
     }
 }

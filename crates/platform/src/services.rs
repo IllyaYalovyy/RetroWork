@@ -14,6 +14,7 @@ use std::{
 use crate::{
     ModuleId,
     command::CommandContext,
+    guard::{Guard, ModuleGuard, core_id},
     host::{Host, Started},
 };
 
@@ -30,6 +31,7 @@ pub struct Services {
     dependencies: HashMap<ModuleId, Vec<ModuleId>>,
     inbox: Inbox,
     started: Rc<Started>,
+    guard: Arc<Guard>,
 }
 
 impl Services {
@@ -37,7 +39,13 @@ impl Services {
     pub(crate) fn new(started: Started) -> Self {
         let mut services = Self::default();
         services.started = Rc::new(started);
+        services.guard = Arc::new(Guard::new(services.inbox.clone()));
         services
+    }
+
+    /// Calls the code of modules.
+    pub(crate) fn guard(&self) -> &Arc<Guard> {
+        &self.guard
     }
 
     /// The works of the window.
@@ -104,7 +112,10 @@ impl Services {
         resources
             .into_iter()
             .rev()
-            .filter_map(|(_, resource)| resource.begin_shutdown())
+            .filter_map(|(owner, resource)| {
+                let guard = self.guard.of(&owner);
+                (guard.ask(|| resource.begin_shutdown())).unwrap_or_default()
+            })
             .collect()
     }
 
@@ -161,6 +172,12 @@ impl ServiceAccess<'_> {
 
     pub(crate) fn started(&self) -> &Rc<Started> {
         &self.services.started
+    }
+
+    /// Calls code of this module, or of the core without one.
+    pub(crate) fn guard(&self) -> ModuleGuard {
+        let owner = self.owner.cloned().unwrap_or_else(core_id);
+        self.services.guard.of(&owner)
     }
 }
 

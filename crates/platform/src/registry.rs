@@ -1,18 +1,13 @@
 //! Module-owned registrations that are committed with activation and removed at shutdown.
 
-use crate::{ActivationContext, ActivationError, ModuleId, ModuleResource};
+use crate::{ActivationContext, ActivationError, Contributed, ModuleId, ModuleResource};
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
-/// A registered value and the module responsible for it.
-struct Entry<T> {
-    owner: ModuleId,
-    value: T,
-}
-
-/// A named registry owned by one module and extended by its dependents.
+/// A named registry owned by one module and extended by its dependents. What it gives out
+/// calls the code of a value for the module that registered it.
 pub struct Registry<T: Clone + 'static> {
     owner: ModuleId,
-    entries: Rc<RefCell<BTreeMap<String, Entry<T>>>>,
+    entries: Rc<RefCell<BTreeMap<String, Contributed<T>>>>,
 }
 impl<T: Clone + 'static> Registry<T> {
     /// Creates an empty registry owned by `owner`.
@@ -49,17 +44,11 @@ impl<T: Clone + 'static> Registry<T> {
             )));
         }
         let entries = Rc::clone(&self.entries);
-        let contributor = cx.module().clone();
+        let contributed = Contributed::new(cx.guard(), value);
         cx.stage_registration(self.owner.clone(), &keys.clone(), move || {
             let mut registered = entries.borrow_mut();
             for key in &keys {
-                registered.insert(
-                    key.clone(),
-                    Entry {
-                        owner: contributor.clone(),
-                        value: value.clone(),
-                    },
-                );
+                registered.insert(key.clone(), contributed.clone());
             }
             drop(registered);
             Rc::new(Registration { entries, keys })
@@ -67,34 +56,19 @@ impl<T: Clone + 'static> Registry<T> {
     }
 
     /// Looks up a value without exposing mutable registry state.
-    pub fn get(&self, key: &str) -> Option<T> {
-        self.entries
-            .borrow()
-            .get(key)
-            .map(|entry| entry.value.clone())
+    pub fn get(&self, key: &str) -> Option<Contributed<T>> {
+        self.entries.borrow().get(key).cloned()
     }
 
     /// Returns values in key order.
-    pub fn values(&self) -> Vec<T> {
-        self.entries
-            .borrow()
-            .values()
-            .map(|entry| entry.value.clone())
-            .collect()
-    }
-
-    /// Identifies the module that contributed a value.
-    pub fn contributor(&self, key: &str) -> Option<ModuleId> {
-        self.entries
-            .borrow()
-            .get(key)
-            .map(|entry| entry.owner.clone())
+    pub fn values(&self) -> Vec<Contributed<T>> {
+        self.entries.borrow().values().cloned().collect()
     }
 }
 
 /// Removes a committed registration while its registry is still alive.
 struct Registration<T> {
-    entries: Rc<RefCell<BTreeMap<String, Entry<T>>>>,
+    entries: Rc<RefCell<BTreeMap<String, Contributed<T>>>>,
     keys: Vec<String>,
 }
 impl<T> ModuleResource for Registration<T> {

@@ -158,7 +158,8 @@ impl ProjectWorkspace {
             return;
         };
         let source_severity = diagnostics.at(source, false);
-        let Some(trees) = self.source_trees.get(&project.provider) else {
+        let trees = self.source_trees.get(&project.provider);
+        let Some(trees) = trees.filter(|trees| trees.call(|_| ()).is_ok()) else {
             views::badge(row, source_severity);
             if project
                 .workspace
@@ -180,14 +181,14 @@ impl ProjectWorkspace {
             return;
         }
         let target_key = describe_target(project, unit, target, source);
-        let paths = (trees.diagnostic_paths)(&project.root, &target_key);
+        let paths = diagnosed(&trees, project, &target_key);
         let severity = source_severity
             .into_iter()
             .chain(paths.iter().filter_map(|path| diagnostics.at(path, false)))
             .min();
         views::badge(row, severity);
         if expanded {
-            let tree = (trees.tree)(&project.root, &target_key);
+            let tree = tree_of(&trees, project, &target_key);
             let branch = branch_id(unit, target);
             row.children = tree.rows.clone();
             for child in &mut row.children {
@@ -202,7 +203,7 @@ impl ProjectWorkspace {
         let (unit, target, source) = find_target(project, branch)?;
         if let Some(row) = row {
             let target = describe_target(project, unit, target, source);
-            if !contains(&(trees.tree)(&project.root, &target).rows, row) {
+            if !contains(&tree_of(&trees, project, &target).rows, row) {
                 return None;
             }
         }
@@ -224,7 +225,11 @@ impl ProjectWorkspace {
         } else {
             &tree.links
         };
-        links.get(row).cloned()
+        let open = links.get(row).cloned()?;
+        let trees = self.source_trees.get(&project.provider)?;
+        Some(Rc::new(move |shell| {
+            let _ = trees.call(|_| open(shell));
+        }))
     }
 
     pub(super) fn selected_source_tree_link(&self, declaration: bool) -> Option<SourceLink> {
@@ -261,7 +266,11 @@ impl ProjectWorkspace {
         };
         let mut moved = Vec::new();
         for (unit, target, file) in targets(project) {
-            let tree = (trees.tree)(&project.root, &describe_target(project, unit, target, file));
+            let tree = tree_of(
+                &trees,
+                project,
+                &describe_target(project, unit, target, file),
+            );
             let rows = tree.names.iter().filter(|(_, path)| *path == source);
             moved.extend(rows.filter_map(|(row, _)| {
                 let row = format!("{}/{row}", branch_id(unit, target));
@@ -284,8 +293,26 @@ impl ProjectWorkspace {
         let (branch, row) = branch_and_row(local)?;
         let (unit, target, source) = find_target(project, branch)?;
         let target = describe_target(project, unit, target, source);
-        Some(((trees.tree)(&project.root, &target), row?))
+        Some((tree_of(&trees, project, &target), row?))
     }
+}
+
+/// The module rows of a target. There are none if the module that has them fails.
+pub(super) fn tree_of(
+    trees: &Contributed<SourceTrees>,
+    project: &Project,
+    target: &SourceTreeTarget,
+) -> Rc<TargetSourceTree> {
+    (trees.call(|it| (it.tree)(&project.root, target))).unwrap_or_default()
+}
+
+/// The diagnosed source paths of a target. There are none if the module that has them fails.
+pub(super) fn diagnosed(
+    trees: &Contributed<SourceTrees>,
+    project: &Project,
+    target: &SourceTreeTarget,
+) -> Rc<[PathBuf]> {
+    (trees.call(|it| (it.diagnostic_paths)(&project.root, target))).unwrap_or_default()
 }
 
 pub(super) fn describe_target(

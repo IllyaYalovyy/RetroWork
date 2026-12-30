@@ -333,6 +333,58 @@ fn edited_sources_block_close_until_they_are_saved() {
     assert!(platform.shell().document(id).is_none());
 }
 
+/// Formats before a save, and panics there.
+struct BadFormatter;
+
+impl Module for BadFormatter {
+    fn manifest(&self) -> ModuleManifest {
+        ModuleManifest::bundled("test.formatter", "Formatter", semver::Version::new(1, 0, 0))
+            .depends_on(Dependency::literal(retrowork_editor::MODULE_ID, "^0.1"))
+    }
+
+    fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+        cx.require_service::<retrowork_editor::SaveFormatters>()?
+            .register(cx, "bad", Rc::new(Self))
+    }
+}
+
+impl retrowork_editor::SaveFormatter for BadFormatter {
+    fn enabled(&self, _: &Path) -> bool {
+        true
+    }
+
+    fn format(
+        &self,
+        _: DocumentId,
+        _: retrowork_editor::FormatReply,
+        _: &mut retrowork_platform::CommandContext<'_>,
+    ) {
+        panic!("no format")
+    }
+}
+
+#[test]
+fn a_formatter_that_panics_fails_alone_and_the_text_is_saved() {
+    let directory = sources();
+    let mut platform = Platform::builder()
+        .module(EditorModule)
+        .module(BadFormatter)
+        .build();
+    let file = directory.path().join("tool.src");
+    let id = open_source(&mut platform, &file);
+    replace_text(&mut platform, id, "edited");
+    execute(&mut platform, retrowork_editor::COMMAND_SAVE).unwrap();
+    let session = session_of(&platform, id);
+    settle(&mut platform, "saved", |_| !session.status().saving);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "edited");
+    let failure = "The module Formatter (test.formatter) failed: no format";
+    assert!(output_mentions(&platform, failure));
+    let modules = platform.modules();
+    let failed = modules.iter().filter(|module| !module.is_active());
+    let failed: Vec<_> = failed.map(|module| &*module.manifest.name).collect();
+    assert_eq!(failed, ["Formatter"]);
+}
+
 #[test]
 fn save_as_retargets_the_same_document_and_keeps_failures_at_the_old_path() {
     use retrowork_editor::{COMMAND_SAVE, COMMAND_SAVE_AS};

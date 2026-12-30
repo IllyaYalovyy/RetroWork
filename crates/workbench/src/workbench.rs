@@ -53,7 +53,7 @@ use retrowork_platform::{
     AddressCommand, CommandId, DesktopRequest, FocusTarget, Followed, InputModel, KeyChord, MenuId,
     Platform, PropertyModel, Setting, TableModel, TextModel, Tone, TreeModel, ViewAction,
     ViewContent, ViewEvent, ViewId, ViewLocation, ViewTarget,
-    core::COMMAND_EXIT,
+    core::{COMMAND_EXIT, COMMAND_RESTART},
     own_log::{Watched, complain},
 };
 use serde_json::Value;
@@ -906,7 +906,8 @@ impl Workbench {
             // A module can close its dialog at any time, for example when a
             // worker has finished.
             let shown = self.platform.shell().active_view(ViewLocation::Dialog);
-            if shown.is_none() {
+            // The message in the status bar tells why a list has nothing to show.
+            if shown.is_none() || self.chooser_failed() {
                 if self.chooser.is_some() {
                     self.close_chooser(window, cx);
                 } else if self.dialog_view {

@@ -71,6 +71,14 @@ impl Workbench {
         self.after_change(window, cx);
     }
 
+    /// Whether the module of the open list failed.
+    pub(super) fn chooser_failed(&self) -> bool {
+        (self.chooser.as_ref()).is_some_and(|chooser| {
+            let content = self.platform.view_content(&chooser.view);
+            matches!(content, Some(ViewContent::Failed(_)))
+        })
+    }
+
     /// What the module offers in the open list.
     fn chooser_model(&self) -> Option<ChooserModel> {
         match self.platform.view_content(&self.chooser.as_ref()?.view) {

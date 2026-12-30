@@ -540,7 +540,10 @@ impl ProjectWorkspace {
 
     /// Shows programs that run in a terminal with `start` from now on.
     pub fn show_programs(&self, start: impl Fn(TerminalProgram, &mut Shell) + 'static) {
-        *self.terminal.borrow_mut() = Some(Rc::new(start));
+        let terminals = Caller::now();
+        *self.terminal.borrow_mut() = Some(Rc::new(move |program, shell| {
+            let _ = terminals.call(|| start(program, shell));
+        }));
     }
 
     /// Explains why [`Self::run_in_terminal`] cannot start now.
@@ -708,7 +711,7 @@ impl ProjectWorkspace {
         ready: impl Fn(DebugProgram, &mut CommandContext<'_>) + 'static,
     ) -> Result<(), CommandError> {
         let last = self.last_debug().map_err(CommandError::failed)?;
-        self.repeat(&last, Some(Rc::new(ready)), cx)
+        self.repeat(&last, Some(debug_ready(ready)), cx)
     }
 
     fn build_debug(
@@ -721,7 +724,7 @@ impl ProjectWorkspace {
         self.available_on(&action, &launch.scope)
             .map_err(CommandError::failed)?;
         let mut requested = self.requested_action(&action, &launch)?;
-        requested.debug = Some(Rc::new(ready));
+        requested.debug = Some(debug_ready(ready));
         self.save_before_launch(action, launch, requested, cx)
     }
 
@@ -1519,6 +1522,14 @@ fn measured_scope(launch: &Launch, project: &Project, target: &str) -> String {
         Some(run) => format!("Run configuration {} · {scope}", run.name),
         None => scope,
     }
+}
+
+/// Calls `ready` for the module that debugs now.
+fn debug_ready(ready: impl Fn(DebugProgram, &mut CommandContext<'_>) + 'static) -> DebugReady {
+    let debugger = Caller::now();
+    Rc::new(move |program, cx| {
+        let _ = debugger.call_with(cx, |cx| ready(program, cx));
+    })
 }
 
 /// How a debugger runs the program of a launch, whose file the tool has yet to build.

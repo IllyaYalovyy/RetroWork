@@ -22,6 +22,7 @@ use crate::{
         StatusLabel, ToolbarGroup, ToolbarItem, ViewAction, ViewLocation, ViewSpec,
     },
     core::CORE_MODULE_ID,
+    guard::{Guarded, GuardedSession, ModuleGuard},
     host::Host,
     id::{CommandId, DocumentKind, MenuId, ModuleId, ViewId},
     model::ViewProvider,
@@ -672,7 +673,7 @@ impl<'a> ActivationContext<'a> {
                 order,
                 owner: self.manifest.id.clone(),
             },
-            provider,
+            Rc::new(self.guarded(provider)),
         ));
         Ok(())
     }
@@ -702,19 +703,17 @@ impl<'a> ActivationContext<'a> {
                 "document kind `{kind}` is already registered"
             )));
         }
-        self.staged
-            .document_factories
-            .insert(kind, (self.manifest.id.clone(), factory));
+        self.staged.document_factories.insert(
+            kind,
+            (self.manifest.id.clone(), Rc::new(self.guarded(factory))),
+        );
         Ok(())
     }
 
     /// Adds text after the other status labels. Return `None` to hide it.
     pub fn status_item(&mut self, text: impl Fn(&crate::Shell) -> Option<String> + 'static) {
-        self.staged.status_items.push(StatusItem {
-            id: None,
-            order: i32::MAX,
-            label: Rc::new(move |shell| text(shell).map(StatusLabel::new)),
-            action: None,
+        self.add_status_item(None, i32::MAX, None, move |shell| {
+            text(shell).map(StatusLabel::new)
         });
     }
 
@@ -744,12 +743,34 @@ impl<'a> ActivationContext<'a> {
         action: Option<StatusAction>,
         label: impl Fn(&crate::Shell) -> Option<StatusLabel> + 'static,
     ) {
+        self.add_status_item(Some(id), order, action, label);
+    }
+
+    /// The label of a module that failed is hidden.
+    fn add_status_item(
+        &mut self,
+        id: Option<&'static str>,
+        order: i32,
+        action: Option<StatusAction>,
+        label: impl Fn(&crate::Shell) -> Option<StatusLabel> + 'static,
+    ) {
+        let label = self.guarded(Rc::new(label));
         self.staged.status_items.push(StatusItem {
-            id: Some(id),
+            id,
             order,
-            label: Rc::new(label),
+            label: Rc::new(move |shell| label.call(|label| label(shell)).ok().flatten()),
             action,
         });
+    }
+
+    /// Has code that this module registers called under guard.
+    fn guarded<T: ?Sized>(&self, inner: Rc<T>) -> Guarded<T> {
+        Guarded::new(self.guard(), inner)
+    }
+
+    /// Calls code of this module. For callbacks that nothing else guards.
+    pub fn guard(&self) -> ModuleGuard {
+        self.services.guard().of(&self.manifest.id)
     }
 
     /// Calls `observer` after every turn of the platform, so it can follow
@@ -757,7 +778,7 @@ impl<'a> ActivationContext<'a> {
     pub fn observe_documents(&mut self, observer: Rc<dyn DocumentObserver>) {
         self.staged
             .document_observers
-            .push((self.manifest.id.clone(), observer));
+            .push((self.manifest.id.clone(), Rc::new(self.guarded(observer))));
     }
 
     /// Receives primary clicks in the source gutter, including on unmarked
@@ -790,9 +811,10 @@ impl<'a> ActivationContext<'a> {
                 "the module already keeps a session state",
             ));
         }
-        self.staged
-            .session_states
-            .insert(self.manifest.id.clone(), state);
+        self.staged.session_states.insert(
+            self.manifest.id.clone(),
+            Rc::new(GuardedSession::new(self.guarded(state))),
+        );
         Ok(())
     }
 
@@ -811,7 +833,7 @@ impl<'a> ActivationContext<'a> {
             .get::<Settings>()
             .expect("the platform registers the settings service");
         let (key, commit, handle) = settings
-            .prepare(&self.manifest.id, definition)
+            .prepare(&self.manifest.id, definition.guarded(&self.guard()))
             .map_err(ActivationError::new)?;
         self.stage_registration(
             ModuleId::literal(CORE_MODULE_ID),
@@ -834,9 +856,9 @@ impl<'a> ActivationContext<'a> {
     /// leaving a dead menu entry.
     ///
     /// Also offers this module's manifest extensions to their extension
-    /// points. Returns the actions that apply them; the caller runs those only
-    /// when everything was accepted.
-    pub(crate) fn validate(&self) -> Result<Vec<ExtensionCommit>, ActivationError> {
+    /// points. Returns the actions that apply them, for the modules with the points; the
+    /// caller runs those only when everything was accepted.
+    pub(crate) fn validate(&self) -> Result<Vec<(ModuleGuard, ExtensionCommit)>, ActivationError> {
         let allowed_owners: BTreeSet<&ModuleId> = self
             .manifest
             .dependencies
@@ -920,13 +942,18 @@ impl<'a> ActivationContext<'a> {
                     "extension point `{point}` belongs to `{owner}`, which is not a declared dependency"
                 )));
             }
-            let commit = handler(&ContributedExtension {
+            let contributed = ContributedExtension {
                 owner: &self.manifest.id,
                 base_dir: extension.base_dir.as_deref(),
                 data: &extension.data,
-            })
-            .map_err(|error| ActivationError::new(format!("extension to `{point}`: {error}")))?;
-            commits.push(commit);
+            };
+            let owner = self.services.guard().of(owner);
+            let commit = (owner.call(|| handler(&contributed)))
+                .unwrap_or_else(|failure| Err(ActivationError::new(failure.to_string())))
+                .map_err(|error| {
+                    ActivationError::new(format!("extension to `{point}`: {error}"))
+                })?;
+            commits.push((owner, commit));
         }
         Ok(commits)
     }

@@ -98,7 +98,7 @@ impl ProjectWorkspace {
         self.health
             .values()
             .iter()
-            .flat_map(|provider| provider(root))
+            .flat_map(|provider| provider.call(|issues| issues(root)).unwrap_or_default())
             .collect()
     }
 }

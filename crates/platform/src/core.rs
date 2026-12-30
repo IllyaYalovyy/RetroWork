@@ -49,6 +49,9 @@ pub const VIEW_OUTPUT: &str = "output";
 pub const COMMAND_PALETTE: &str = "workbench.command-palette";
 /// Asks the front end to quit (File > Exit, Ctrl+Q).
 pub const COMMAND_EXIT: &str = "workbench.exit";
+/// Asks the front end to quit and to begin again with the same documents and the
+/// unsaved texts of all of them.
+pub const COMMAND_RESTART: &str = "workbench.restart";
 /// Closes the active document (File > Close, Ctrl+W).
 pub const COMMAND_CLOSE_DOCUMENT: &str = "workbench.close-document";
 /// Brings the Output view forward (View > Output, Ctrl+4).
@@ -361,6 +364,10 @@ impl Module for CoreModule {
             1000,
         )?;
         cx.key_binding("ctrl-q", CommandId::literal(COMMAND_EXIT), None)?;
+        cx.command(CommandId::literal(COMMAND_RESTART), "Restart", |cx| {
+            cx.shell.request_restart();
+            Ok(())
+        })?;
 
         cx.register_command(
             CommandDefinition::new(
@@ -600,13 +607,14 @@ impl Module for CoreModule {
                 let output = cx.shell.output();
                 let reports = directory.reports();
                 output.append(format!("Modules ({}):", reports.len()), Tone::Info);
-                for report in &reports {
+                for report in reports.iter() {
                     let manifest = &report.manifest;
                     let (state, tone) = match &report.state {
                         ModuleState::Active => ("active".to_owned(), Tone::Normal),
                         ModuleState::Rejected(reason) => {
                             (format!("REJECTED: {reason}"), Tone::Warning)
                         }
+                        ModuleState::Failed(reason) => (format!("FAILED: {reason}"), Tone::Error),
                     };
                     output.append(
                         format!(

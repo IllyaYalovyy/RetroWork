@@ -664,7 +664,7 @@ impl ProjectWorkspace {
             .filter_map(|unit| unit.manifest.parent().map(Path::to_owned))
             .collect();
         for observer in self.refresh_observers.values() {
-            observer(&project.root, &members, cx);
+            let _ = observer.call_with(cx, |observe, cx| observe(&project.root, &members, cx));
         }
     }
 }

@@ -81,7 +81,7 @@ fn platform(directory: &Path) -> Platform {
             ],
         ))
         .build();
-    for module in platform.modules() {
+    for module in platform.modules().iter() {
         assert_eq!(module.state, ModuleState::Active, "{}", module.manifest.id);
     }
     platform

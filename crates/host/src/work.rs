@@ -513,12 +513,12 @@ fn run<W: Work>(
     if let Some(lost) = lock(&link.over.0.failure).take() {
         return Err(lost);
     }
-    answer.map_err(crashed)
+    answer.map_err(|panic| Lost::Crashed(panic_reason(panic)))
 }
 
-/// Says why a work broke off.
-fn crashed(panic: Box<dyn Any + Send>) -> Lost {
-    let reason = (panic.downcast_ref::<String>().cloned())
-        .or_else(|| panic.downcast_ref::<&str>().map(|text| (*text).to_owned()));
-    Lost::Crashed(reason.unwrap_or_else(|| "an unknown error".to_owned()))
+/// The message of a panic that was caught.
+pub fn panic_reason(panic: Box<dyn Any + Send>) -> String {
+    (panic.downcast_ref::<String>().cloned())
+        .or_else(|| panic.downcast_ref::<&str>().map(|text| (*text).to_owned()))
+        .unwrap_or_else(|| "an unknown error".to_owned())
 }

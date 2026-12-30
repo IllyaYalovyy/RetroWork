@@ -7,7 +7,7 @@ use std::{
     rc::Rc,
 };
 
-use retrowork_platform::{CommandContext, CommandError};
+use retrowork_platform::{Caller, CommandContext, CommandError};
 
 use crate::{
     FindCoveringTests, Location, Project, ProjectWorkspace, Scope,
@@ -89,9 +89,12 @@ impl ProjectWorkspace {
         if units.is_empty() {
             return Err(CommandError::failed("No other package uses this one"));
         }
+        let caller = Caller::now();
         let covering = Covering {
             file: file.to_owned(),
-            ready: Rc::new(ready),
+            ready: Rc::new(move |asked, cx| {
+                let _ = caller.call_with(cx, |cx| ready(asked, cx));
+            }),
         };
         self.launch_covering(&root, Scope::Units(units), covering, cx)
     }
@@ -134,11 +137,12 @@ impl ProjectWorkspace {
         let Some(find) = find_test(&project, scope, name, cx.shell) else {
             return Err(missing);
         };
-        let asked = cx.services.host().ask(find, |found, cx| {
+        let caller = Caller::now();
+        let asked = cx.services.host().ask(find, move |found, cx| {
             match found.and_then(|place| place.ok_or(missing)) {
                 Ok(place) => {
                     views::open_place(cx.shell, &place.file, place.point());
-                    opened(place);
+                    let _ = caller.call(|| opened(place));
                 }
                 Err(reason) => cx.shell.report_failure(reason),
             }

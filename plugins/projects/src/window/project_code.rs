@@ -32,6 +32,16 @@ pub trait RunsCode {
     fn switch_on(&self, root: &Path, cx: &mut CommandContext<'_>) -> Result<(), CommandError>;
 }
 
+/// What a module runs of `project`. One that failed runs nothing.
+fn runs(code: &Contributed<Rc<dyn RunsCode>>, project: &Project) -> &'static [&'static str] {
+    code.call(|it| it.runs(project)).unwrap_or_default()
+}
+
+/// What is off of a module for the project at `root`.
+fn off(code: &Contributed<Rc<dyn RunsCode>>, root: &Path) -> Vec<&'static str> {
+    code.call(|it| it.off(root)).unwrap_or_default()
+}
+
 /// `words` as a list in a sentence, such as `build scripts, macros and checks`.
 fn listed(words: &[&str]) -> String {
     match words {
@@ -89,8 +99,10 @@ impl ProjectWorkspace {
             .find_map(|session| {
                 let project = session.project()?;
                 let runs: Vec<_> = (self.code.values().iter())
-                    .filter(|code| !code.is_chosen(&project.root))
-                    .flat_map(|code| code.runs(project))
+                    .filter(|code| {
+                        !(code.call(|it| it.is_chosen(&project.root))).unwrap_or_default()
+                    })
+                    .flat_map(|code| runs(code, project))
                     .copied()
                     .collect();
                 let above = folder_above(&project.root)
@@ -152,8 +164,8 @@ impl ProjectWorkspace {
             return Vec::new();
         };
         (self.code.values().iter())
-            .filter(|code| !code.runs(&project).is_empty())
-            .flat_map(|code| code.off(&project.root))
+            .filter(|code| !runs(code, &project).is_empty())
+            .flat_map(|code| off(code, &project.root))
             .collect()
     }
 
@@ -168,8 +180,8 @@ impl ProjectWorkspace {
         };
         self.answer_code_question(session, ALLOW, cx);
         for code in self.code.values() {
-            if !code.runs(&project).is_empty() && !code.off(&project.root).is_empty() {
-                code.switch_on(&project.root, cx)?;
+            if !runs(&code, &project).is_empty() && !off(&code, &project.root).is_empty() {
+                code.call_with(cx, |it, cx| it.switch_on(&project.root, cx))??;
             }
         }
         Ok(())
@@ -188,7 +200,7 @@ impl ProjectWorkspace {
         let runs: Vec<_> = (self.project().iter())
             .flat_map(|project| {
                 let code = self.code.values().into_iter();
-                code.flat_map(|code| code.runs(project).iter().copied())
+                code.flat_map(|code| runs(&code, project).iter().copied())
             })
             .collect();
         label.detail = Some(format!(

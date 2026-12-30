@@ -908,3 +908,168 @@ fn a_click_on_the_tab_of_formatted_text_never_types_into_the_source(cx: &mut Tes
     ui.press("delete").unwrap();
     ui.expect_text("doc.save-state", "Saved").unwrap();
 }
+
+/// Where a renderer panics.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Fault {
+    Render,
+    Layout,
+    Paint,
+    Click,
+    Event,
+}
+
+/// Draws a view with a renderer that panics.
+#[derive(Clone, Copy)]
+struct BadRenderer(Fault);
+
+impl BadRenderer {
+    fn reach(self, place: Fault) {
+        assert!(self.0 != place, "no picture");
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct BadModel;
+
+impl retrowork_platform::NativeModel for BadModel {
+    type Event = ();
+}
+
+impl retrowork_platform::NativeProvider for BadRenderer {
+    type Model = BadModel;
+
+    fn model(&self, _: &Shell) -> BadModel {
+        BadModel
+    }
+
+    fn handle_native(&self, (): &(), _: &mut CommandContext<'_>) -> Result<(), CommandError> {
+        Ok(())
+    }
+}
+
+impl retrowork_workbench::views::ViewRenderer for BadRenderer {
+    type Model = BadModel;
+
+    fn controls(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    fn render(
+        &self,
+        _: &BadModel,
+        context: &mut retrowork_workbench::views::ViewContext<'_, ()>,
+    ) -> gpui::AnyElement {
+        use gpui::{
+            InteractiveElement as _, IntoElement as _, ParentElement as _,
+            StatefulInteractiveElement as _, Styled as _,
+        };
+        use retrowork_workbench::semantics::{Control, Role};
+
+        let bad = *self;
+        bad.reach(Fault::Render);
+        let (guard, painted) = (context.guard(), context.guard());
+        let picture = gpui::canvas(
+            move |_, _, _| drop(guard.call(|| bad.reach(Fault::Layout))),
+            move |_, (), _, _| drop(painted.call(|| bad.reach(Fault::Paint))),
+        );
+        let guard = context.guard();
+        let clicked = context.component_listener("picture", move |_: &gpui::ClickEvent| {
+            bad.reach(Fault::Event);
+            Some(())
+        });
+        gpui::div()
+            .id("picture")
+            .size_full()
+            .child(picture)
+            .child(context.observe(Control::new("picture", Role::Button, "Picture")))
+            .on_mouse_down(gpui::MouseButton::Left, move |_, _, _| {
+                let _ = guard.call(|| bad.reach(Fault::Click));
+            })
+            .on_click(clicked)
+            .into_any_element()
+    }
+}
+
+impl Module for BadRenderer {
+    fn manifest(&self) -> ModuleManifest {
+        ModuleManifest::bundled("test.bad", "Bad Renderer", semver::Version::new(1, 0, 0))
+            .depends_on(Dependency::literal("retrowork.workbench", "^0.1"))
+    }
+
+    fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+        cx.require_service::<retrowork_workbench::views::ViewRenderers>()?
+            .register(cx, *self)?;
+        let bottom = ViewLocation::Bottom;
+        cx.view(
+            ViewId::literal("test.bad"),
+            "Bad",
+            bottom,
+            -1,
+            Rc::new(*self),
+        )
+    }
+}
+
+#[gpui::test]
+fn a_view_says_that_its_module_panicked_and_the_rest_works_on(cx: &mut TestAppContext) {
+    let packages = sample_packages();
+    for (item, reason) in [
+        ("panic-in-command", "the sample command was asked to panic"),
+        ("panic-in-view", "the sample view was asked to panic"),
+    ] {
+        // The list of all panels fits into this height.
+        let platform = demo_platform(packages.path(), None);
+        let mut driver = Headless::launch_sized(cx, platform, (1200, 1200));
+        let mut ui = Ui::new(&mut driver);
+        ui.click("dock.bottom.more").unwrap();
+        ui.click("dock.bottom.more.sample.panic").unwrap();
+        ui.expect_present("view.sample.panic.line.0").unwrap();
+        ui.click("menu.tools").unwrap();
+        ui.click(&format!("menu.tools.{item}")).unwrap();
+        let failure = format!("The module Panic Sample (sample.panic) failed: {reason}");
+        ui.expect_text("view.sample.panic.failure", &failure)
+            .unwrap();
+        ui.expect_text("status.message", &failure).unwrap();
+        ui.expect_text("status.modules", "1 failed").unwrap();
+
+        // Its commands cannot run. Those of other modules can.
+        ui.click("menu.tools").unwrap();
+        let of_module = ui.visible("menu.tools.panic-in-view").unwrap();
+        assert_eq!(of_module.disabled_reason, Some(failure.clone()));
+        ui.press("escape").unwrap();
+        ui.click(SOURCE_AUTH).unwrap();
+        ui.press("enter").unwrap();
+        ui.expect_present(TAB_AUTH).unwrap();
+        ui.click("status.modules").unwrap();
+        ui.expect_output_contains(&format!("FAILED: {reason}"))
+            .unwrap();
+
+        ui.click("dock.bottom.tab.sample.panic").unwrap();
+        let mark = ui.trace_mark().unwrap();
+        ui.click("view.sample.panic.restart").unwrap();
+        ui.expect_trace(mark, &[("workbench.quit", "finished")])
+            .unwrap();
+    }
+}
+
+#[gpui::test]
+fn a_renderer_that_panics_leaves_the_window_working(cx: &mut TestAppContext) {
+    use Fault::{Click, Event, Layout, Paint, Render};
+    for fault in [Render, Layout, Paint, Click, Event] {
+        let platform = Platform::builder()
+            .module(retrowork_workbench::views::WorkbenchModule)
+            .module(BadRenderer(fault))
+            .build();
+        let mut driver = Headless::launch(cx, platform);
+        let mut ui = Ui::new(&mut driver);
+        ui.click("dock.bottom.tab.test.bad").unwrap();
+        if matches!(fault, Click | Event) {
+            ui.click("view.test.bad.picture").unwrap();
+        }
+        let failure = "The module Bad Renderer (test.bad) failed: no picture";
+        ui.expect_text("view.test.bad.failure", failure).unwrap();
+        ui.click("dock.bottom.tab.output").unwrap();
+        ui.expect_output_contains(failure).unwrap();
+    }
+}

@@ -421,7 +421,11 @@ impl ProjectWorkspace {
         let references = self.references(parts.first().map(|(source, _)| &**source));
         let alone = move |cx: &mut CommandContext<'_>| move_source(&item.path, &path, cx);
         match references {
-            Ok(references) => references.rename(parts, Box::new(alone), cx),
+            Ok(references) => {
+                let projects = Caller::now();
+                let alone = move |cx: &mut CommandContext<'_>| projects.call_with(cx, alone)?;
+                references.call_with(cx, |it, cx| it.rename(parts, Box::new(alone), cx))?
+            }
             Err(_) => alone(cx),
         }
     }

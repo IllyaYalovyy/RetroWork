@@ -309,9 +309,12 @@ fn deliver<W: Work>(id: u64, mut letter: Letter<W>, cx: &mut CommandContext<'_>)
     let Some(mut callback) = taken.and_then(|told| told.downcast::<Callback<W>>().ok()) else {
         return;
     };
-    if let Some(told) = letter.told.take() {
-        callback(told, cx);
-    }
+    // The table is in order also when the module panics.
+    cx.guarded(|cx| {
+        if let Some(told) = letter.told.take() {
+            callback(told, cx);
+        }
+    });
     if !has_ended && let Some(work) = started.works.borrow_mut().get_mut(&id) {
         work.told = Some(callback);
     }

@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use gpui::component::Sizable as _;
 use retrowork_platform::{
-    FocusTarget, LineBreak, MENU_LINE_BREAKS, MenuId, StatusAction, StatusLabel, StatusPart,
-    StatusProgress, Tone,
+    FocusTarget, LineBreak, MENU_LINE_BREAKS, MenuId, ModuleState, StatusAction, StatusLabel,
+    StatusPart, StatusProgress, Tone,
     core::{COMMAND_LIST_MODULES, COMMAND_SHOW_PANEL},
 };
 use serde_json::json;
@@ -202,20 +202,42 @@ impl Workbench {
             .collect()
     }
 
-    /// How many modules could not be loaded, if any. A click lists all of them
-    /// in Output.
+    /// How many modules failed or could not be loaded, if any. A click lists all of
+    /// them in Output.
     fn render_missing_modules(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         let modules = self.platform.modules();
-        let missing = modules.iter().filter(|module| !module.is_active()).count();
-        if missing == 0 {
+        let count = |is_so: fn(&ModuleState) -> bool| {
+            (modules.iter().filter(|module| is_so(&module.state))).count()
+        };
+        let missing = count(|state| matches!(state, ModuleState::Rejected(_)));
+        let failed = count(|state| matches!(state, ModuleState::Failed(_)));
+        let all = modules.len();
+        let (texts, details): (Vec<_>, Vec<_>) = [
+            (
+                failed,
+                "failed",
+                "failed and are off until RetroWork restarts",
+            ),
+            (missing, "not loaded", "could not be loaded"),
+        ]
+        .into_iter()
+        .filter(|(count, ..)| *count > 0)
+        .map(|(count, text, detail)| {
+            (
+                format!("{count} {text}"),
+                format!("{count} of {all} modules {detail}."),
+            )
+        })
+        .unzip();
+        if texts.is_empty() {
             return None;
         }
-        let mut label = StatusLabel::new(format!("{missing} not loaded"));
-        label.detail = Some(format!(
-            "{missing} of {} modules could not be loaded. Click to list them.",
-            modules.len()
-        ));
-        label.severity = Some(Severity::Warning);
+        let mut label = StatusLabel::new(texts.join(", "));
+        label.detail = Some(format!("{} Click to list them.", details.join(" ")));
+        label.severity = Some(match failed {
+            0 => Severity::Warning,
+            _ => Severity::Error,
+        });
         let list = StatusAction::Command(CommandId::literal(COMMAND_LIST_MODULES));
         Some(self.render_status_label("status.modules".to_owned(), label, Some(&list), cx))
     }

@@ -9,6 +9,7 @@ use gpui::{
     Styled as _, TextAlign, TextRun, UnderlineStyle, Window, canvas, component::ActiveTheme as _,
     div, fill, outline, point, size,
 };
+use retrowork_platform::ModuleGuard;
 use retrowork_terminal::{
     Color, Cursor, CursorShape, Flags, Look, NamedColor, Part, Picture, Screen, Target, TermMode,
     WindowSize,
@@ -143,53 +144,61 @@ pub(crate) fn grid(
     screen: Screen,
     pointer: Pointer,
     has_keyboard: bool,
-    observer: Observer,
+    (observer, guard): (Observer, ModuleGuard),
     follow: Follow,
 ) -> impl IntoElement {
-    let followed = (screen.clone(), pointer.clone());
+    let (followed, painted) = ((screen.clone(), pointer.clone()), guard.clone());
     canvas(
         move |bounds, window, cx| {
-            let letters = Letters::of(bounds.origin, window, cx);
-            let colors = Colors::of(cx.theme());
-            screen.set_colors(colors.plain());
-            screen.fit(letters.fit(bounds.size));
-            let picture = screen.picture();
-            pointer.drawn(&picture, bounds, letters.cell);
-            let gets_keys = has_keyboard && window.is_window_active();
-            let mut laid = lay_out(&picture, &letters, &colors, gets_keys, window, cx);
-            // A program that wants the mouse gets the clicks.
-            let links = if picture.mode.intersects(TermMode::MOUSE_MODE) {
-                Vec::new()
-            } else {
-                screen.links(&picture)
-            };
-            let text = picture.text().chars().take(MOST_TEXT).collect::<String>();
-            let seen = Control::new("screen", Role::TextField, "Terminal")
-                .value(text)
-                .focused(has_keyboard);
-            let seen = div()
-                .size_full()
-                .child(observer.observe(seen))
-                .into_any_element();
-            laid.control(seen, bounds, window, cx);
-            for (number, link) in links.iter().enumerate() {
-                for (index, (row, columns)) in link.cells.iter().enumerate() {
-                    let seen = (index == 0).then(|| {
-                        let control = format!("link.{number}");
-                        observer.observe(Control::new(control, Role::Button, &link.name))
-                    });
-                    let id = number * 100 + index;
-                    let button = link_button(id, &link.target, &screen, &follow, cx).children(seen);
-                    let bounds = letters.field(*row, columns.start, columns.len());
-                    laid.control(button.into_any_element(), bounds, window, cx);
+            let laid = guard.call(|| {
+                let letters = Letters::of(bounds.origin, window, cx);
+                let colors = Colors::of(cx.theme());
+                screen.set_colors(colors.plain());
+                screen.fit(letters.fit(bounds.size));
+                let picture = screen.picture();
+                pointer.drawn(&picture, bounds, letters.cell);
+                let gets_keys = has_keyboard && window.is_window_active();
+                let mut laid = lay_out(&picture, &letters, &colors, gets_keys, window, cx);
+                // A program that wants the mouse gets the clicks.
+                let links = if picture.mode.intersects(TermMode::MOUSE_MODE) {
+                    Vec::new()
+                } else {
+                    screen.links(&picture)
+                };
+                let text = picture.text().chars().take(MOST_TEXT).collect::<String>();
+                let seen = Control::new("screen", Role::TextField, "Terminal")
+                    .value(text)
+                    .focused(has_keyboard);
+                let seen = div()
+                    .size_full()
+                    .child(observer.observe(seen))
+                    .into_any_element();
+                laid.control(seen, bounds, window, cx);
+                for (number, link) in links.iter().enumerate() {
+                    for (index, (row, columns)) in link.cells.iter().enumerate() {
+                        let seen = (index == 0).then(|| {
+                            let control = format!("link.{number}");
+                            observer.observe(Control::new(control, Role::Button, &link.name))
+                        });
+                        let id = number * 100 + index;
+                        let button = link_button(id, &link.target, &screen, (&follow, &guard), cx)
+                            .children(seen);
+                        let bounds = letters.field(*row, columns.start, columns.len());
+                        laid.control(button.into_any_element(), bounds, window, cx);
+                    }
                 }
-            }
-            laid
+                laid
+            });
+            laid.ok()
         },
         move |bounds, laid, window, cx| {
             let (screen, pointer) = followed;
-            pointer.follow(&screen, bounds, window);
-            laid.paint(window, cx);
+            let _ = painted.call(|| {
+                pointer.follow(&screen, bounds, &painted, window);
+                if let Some(laid) = laid {
+                    laid.paint(window, cx);
+                }
+            });
         },
     )
     .size_full()
@@ -242,10 +251,11 @@ fn link_button(
     id: usize,
     target: &Target,
     screen: &Screen,
-    follow: &Follow,
+    (follow, guard): (&Follow, &ModuleGuard),
     cx: &App,
 ) -> Stateful<Div> {
-    let (target, screen, follow) = (target.clone(), screen.clone(), Rc::clone(follow));
+    let (target, screen) = (target.clone(), screen.clone());
+    let (follow, guard) = (Rc::clone(follow), guard.clone());
     div()
         .id(("terminal-link", id))
         .size_full()
@@ -255,7 +265,7 @@ fn link_button(
         .cursor(CursorStyle::PointingHand)
         .on_click(move |_, window, cx| {
             // The press may have selected something instead.
-            if screen.selected_text().is_none() {
+            if guard.call(|| screen.selected_text().is_none()) == Ok(true) {
                 follow(&target, window, cx);
             }
         })

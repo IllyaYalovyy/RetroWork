@@ -5,7 +5,8 @@
 //! answer is there. A document that was closed in the meantime does not hear of it.
 
 use crate::{
-    DOCUMENT_SOURCE, MAX_SOURCE_BYTES, SaveFormatters, SourceLanguage, SourceLanguages,
+    DOCUMENT_SOURCE, FormatResult, MAX_SOURCE_BYTES, SaveFormatters, SourceLanguage,
+    SourceLanguages,
     file_config::{FileConfig, is_config_file},
     window::{
         commands,
@@ -19,7 +20,7 @@ use crate::{
 };
 use retrowork_host::work::{Never, Told, Work};
 use retrowork_platform::{
-    CommandContext, CommandError, DesktopRequest, DocumentFactory, DocumentId, InputAction,
+    Caller, CommandContext, CommandError, DesktopRequest, DocumentFactory, DocumentId, InputAction,
     NativeValue, OpenRequest, OpenedDocument, Question, ResourceChange, Reveal, Shell, SourceModel,
     TextPoint, Tone, ViewContent, ViewEvent, ViewId, ViewProvider,
     core::VIEW_OUTPUT,
@@ -892,7 +893,7 @@ impl SourceDocument {
             let formatter = registry
                 .values()
                 .into_iter()
-                .find(|entry| entry.enabled(&path))?;
+                .find(|entry| entry.call(|it| it.enabled(&path)).unwrap_or_default())?;
             Some((tab.id, formatter))
         });
         let write = Write {
@@ -907,9 +908,10 @@ impl SourceDocument {
             return Ok(());
         };
         cx.shell.set_status("Formatting before saving…");
-        formatter.format(
-            document,
-            Box::new(move |result, cx| {
+        let editor = Caller::now();
+        // The formatter can fail without an answer. Then the text is saved as it is.
+        let finish = Rc::new(Cell::new(Some(
+            move |result: FormatResult, cx: &mut CommandContext<'_>| {
                 let formatted = result.and_then(|edit| {
                     if let Some((text, cursor)) = edit {
                         session.replace(revision, text.clone(), Some(cursor))?;
@@ -933,9 +935,20 @@ impl SourceDocument {
                     cx.shell.set_status(format!("Saving {shown}…"));
                 }
                 write.start(save, &host);
-            }),
-            cx,
-        );
+            },
+        )));
+        let waiting = Rc::clone(&finish);
+        let reply = move |result: FormatResult, cx: &mut CommandContext<'_>| {
+            if let Some(finish) = waiting.take() {
+                let _ = editor.call_with(cx, |cx| finish(result, cx));
+            }
+        };
+        let asked = formatter.call_with(cx, |it, cx| it.format(document, Box::new(reply), cx));
+        if let Err(failure) = asked
+            && let Some(finish) = finish.take()
+        {
+            finish(Err(failure.to_string()), cx);
+        }
         Ok(())
     }
 

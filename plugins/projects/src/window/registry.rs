@@ -1,6 +1,6 @@
 //! Build-tool registrations and their project commands.
 
-use super::*;
+use super::{guarded::GuardedProvider, *};
 use crate::{ActionId, ProjectProvider, STANDARD_ACTIONS};
 
 /// Service: providers registered by build-tool plugins.
@@ -106,10 +106,12 @@ impl ProjectRegistry {
                 }
             }
         }
-        self.providers.register(cx, provider.id(), provider)
+        let (id, provider) = (provider.id(), GuardedProvider::new(cx, provider));
+        self.providers.register(cx, id, Arc::new(provider))
     }
 
     pub(super) fn providers(&self) -> Vec<Arc<dyn ProjectProvider>> {
-        self.providers.values()
+        let providers = self.providers.values().into_iter();
+        providers.map(Contributed::into_data).collect()
     }
 }

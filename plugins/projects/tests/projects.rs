@@ -6323,3 +6323,106 @@ fn files_of_no_package_are_not_tried() {
         "The changes are in no package of the project"
     );
 }
+
+/// Gives Projects code that panics in one place.
+struct BadLanguage(&'static str);
+
+impl BadLanguage {
+    fn reach(&self, place: &str) {
+        assert_ne!(self.0, place, "a fault");
+    }
+}
+
+impl Module for BadLanguage {
+    fn manifest(&self) -> ModuleManifest {
+        ModuleManifest::bundled("test.bad", "Bad Language", Version::new(1, 0, 0))
+            .depends_on(Dependency::literal(retrowork_projects::MODULE_ID, "^0.1"))
+    }
+
+    fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+        let workspace: Rc<ProjectWorkspace> = cx.require_service()?;
+        let its = || Self(self.0);
+        let bad = its();
+        workspace.register_health(cx, move |_| {
+            bad.reach("health");
+            Vec::new()
+        })?;
+        let (bad, paths) = (its(), its());
+        let trees = retrowork_projects::SourceTrees {
+            tree: Rc::new(move |_, _| {
+                bad.reach("tree");
+                Rc::default()
+            }),
+            diagnostic_paths: Rc::new(move |_, _| {
+                paths.reach("paths");
+                Rc::default()
+            }),
+        };
+        workspace.register_source_trees(cx, "fake", trees)?;
+        let bad = its();
+        let observer = Rc::new(move |_: &mut retrowork_platform::CommandContext<'_>| {
+            bad.reach("configurations")
+        });
+        workspace.observe_configurations(cx, observer)?;
+        workspace.register_code(cx, Rc::new(its()))
+    }
+}
+
+impl retrowork_projects::RunsCode for BadLanguage {
+    fn runs(&self, _: &Project) -> &'static [&'static str] {
+        self.reach("code");
+        &[]
+    }
+
+    fn is_chosen(&self, _: &Path) -> bool {
+        false
+    }
+
+    fn off(&self, _: &Path) -> Vec<&'static str> {
+        Vec::new()
+    }
+
+    fn switch_on(
+        &self,
+        _: &Path,
+        _: &mut retrowork_platform::CommandContext<'_>,
+    ) -> Result<(), CommandError> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_language_that_panics_leaves_projects_working() {
+    for place in ["health", "tree", "paths", "configurations", "code"] {
+        let directory = project("echo built\n");
+        let mut platform = Platform::builder()
+            .module(retrowork_editor::EditorModule)
+            .module(ProjectsModule::default())
+            .module(FakeModule)
+            .module(BadLanguage(place))
+            .build();
+        open(&mut platform, directory.path());
+        let root = &tree(&platform).roots[0];
+        let target = |node: &retrowork_platform::TreeNode| {
+            node.id.contains("target:").then(|| node.id.clone())
+        };
+        fn find(
+            node: &retrowork_platform::TreeNode,
+            is: &impl Fn(&retrowork_platform::TreeNode) -> Option<String>,
+        ) -> Option<String> {
+            is(node).or_else(|| node.children.iter().find_map(|child| find(child, is)))
+        }
+        let target = find(root, &target).expect("a target is shown");
+        let toggle = ViewEvent::TreeToggle(target);
+        platform.view_event(&view(VIEW_TREE), toggle).unwrap();
+        assert!(!tree(&platform).roots.is_empty());
+        platform.execute(&command(COMMAND_BUILD), None).unwrap();
+        settle(&mut platform, "built", |platform| {
+            (output(platform).lines.iter()).any(|line| line.text == "built")
+        });
+        let modules = platform.modules();
+        let failed = modules.iter().filter(|module| !module.is_active());
+        let failed: Vec<_> = failed.map(|module| &*module.manifest.name).collect();
+        assert_eq!(failed, ["Bad Language"], "{place}");
+    }
+}

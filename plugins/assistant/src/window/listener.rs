@@ -8,7 +8,7 @@ use std::{
 
 use retrowork_host::work::Told;
 use retrowork_platform::{
-    CommandContext,
+    Caller, CommandContext,
     host::{Host, Running},
 };
 use serde_json::Value;
@@ -71,7 +71,7 @@ impl Listener {
     pub fn ask(
         &mut self,
         question: &str,
-        reply: impl FnMut(Heard, &mut CommandContext<'_>) + 'static,
+        mut reply: impl FnMut(Heard, &mut CommandContext<'_>) + 'static,
     ) -> Result<(), String> {
         if self.0.was_asked.replace(true) {
             return Err("This was asked already".into());
@@ -79,7 +79,10 @@ impl Listener {
         if !self.0.talk.send(Order::Ask(question.to_owned())) {
             return Err("The program has ended".into());
         }
-        *self.0.reply.borrow_mut() = Some(Box::new(reply));
+        let caller = Caller::now();
+        *self.0.reply.borrow_mut() = Some(Box::new(move |heard, cx| {
+            let _ = caller.call_with(cx, |cx| reply(heard, cx));
+        }));
         Ok(())
     }
 }

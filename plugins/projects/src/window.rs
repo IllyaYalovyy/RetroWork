@@ -11,6 +11,7 @@ mod discovery;
 mod files;
 mod follow;
 pub(crate) mod git;
+mod guarded;
 mod health;
 mod launch_save;
 mod module_tests;
@@ -58,11 +59,11 @@ use retrowork_host::{
     work::Works,
 };
 use retrowork_platform::{
-    ActivationContext, ActivationError, Choice, CommandContext, CommandDefinition, CommandError,
-    CommandId, Dependency, MenuContext, MenuId, Module, ModuleId, ModuleManifest, NamedFolder,
-    NamedFolders, RowKind, SessionState, Setting, SettingDefinition, Settings, Shell, TableColumn,
-    TableModel, TableRow, TextLine, TextLog, TextModel, TextPoint, Tone, TreeModel, TreeNode,
-    ViewContent, ViewEvent, ViewId, ViewLocation, ViewProvider,
+    ActivationContext, ActivationError, Caller, Choice, CommandContext, CommandDefinition,
+    CommandError, CommandId, Contributed, Dependency, MenuContext, MenuId, Module, ModuleId,
+    ModuleManifest, NamedFolder, NamedFolders, RowKind, SessionState, Setting, SettingDefinition,
+    Settings, Shell, TableColumn, TableModel, TableRow, TextLine, TextLog, TextModel, TextPoint,
+    Tone, TreeModel, TreeNode, ViewContent, ViewEvent, ViewId, ViewLocation, ViewProvider,
     config_files::ConfigFiles,
     core::{MENU_FILE, MENU_START},
     host::Running,

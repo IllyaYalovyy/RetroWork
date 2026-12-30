@@ -100,6 +100,8 @@ mod form;
 #[cfg(feature = "window")]
 pub mod groups;
 #[cfg(feature = "window")]
+mod guard;
+#[cfg(feature = "window")]
 mod gutter;
 #[cfg(feature = "window")]
 pub mod host;
@@ -175,6 +177,7 @@ pub use {
     },
     form::{BarModel, FieldInput, FieldValue, FormField, FormModel, FormSection},
     groups::{EditorGroup, EditorGroups, GroupId, SplitAxis},
+    guard::{Caller, Contributed, ModuleFailure, ModuleGuard},
     gutter::{GutterClick, GutterMark, GutterShape, PlacedGutterMark},
     layout::{DockLayout, DockState},
     line_edit::{

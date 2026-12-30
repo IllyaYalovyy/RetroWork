@@ -40,10 +40,10 @@ use retrowork_host::{
     work::Told,
 };
 use retrowork_platform::{
-    ActivationContext, ActivationError, Alarm, CommandContext, DiagnosticDetails, Document,
-    DocumentId, DocumentObserver, EditorText, Inbox, ModuleResource, OutputLog, Registry,
-    RelatedInformation, Severity, Shell, StatusLabel, StatusPart, StatusProgress, TextLine,
-    TextModel, Tone,
+    ActivationContext, ActivationError, Alarm, Caller, CommandContext, Contributed,
+    DiagnosticDetails, Document, DocumentId, DocumentObserver, EditorText, Inbox, ModuleResource,
+    OutputLog, Registry, RelatedInformation, Severity, Shell, StatusLabel, StatusPart,
+    StatusProgress, TextLine, TextModel, Tone,
     changes::TextChange,
     document_session::{Diagnostic, DocumentSession},
     host::{Host, Running},
@@ -52,7 +52,7 @@ use ropey::Rope;
 use serde_json::Value;
 
 use crate::{
-    ServerSpec,
+    ServerProcess, ServerSpec,
     connection::{AnalyzerHealth, AnalyzerStatus, Ended, Event, Outgoing, Refused, short_text},
     roots::FindFolders,
     text::{self, Encoding},
@@ -1039,6 +1039,16 @@ impl State {
     }
 }
 
+/// Has `reply` called for the module that asks now.
+fn for_caller(
+    reply: impl FnOnce(Result<Answered, RequestError>, &mut CommandContext<'_>) + 'static,
+) -> Reply {
+    let caller = Caller::now();
+    Box::new(move |result, cx| {
+        let _ = caller.call_with(cx, |cx| reply(result, cx));
+    })
+}
+
 type OpenProjectNames = Rc<dyn Fn() -> Vec<(PathBuf, String)>>;
 
 /// The language servers of the application, offered as a service.
@@ -1084,10 +1094,30 @@ impl LanguageServers {
     pub fn register(
         &self,
         cx: &mut ActivationContext<'_>,
-        spec: ServerSpec,
+        mut spec: ServerSpec,
     ) -> Result<(), ActivationError> {
+        // Servers run on when the adapter fails, so its functions are still asked.
+        let adapter = Caller::now();
+        let options = spec.initialization_options;
+        let asked = adapter.clone();
+        spec.initialization_options = Rc::new(move |root, process| {
+            (asked.call(|| options(root, process))).unwrap_or_default()
+        });
+        let guarded = |process: ServerProcess| -> ServerProcess {
+            let adapter = adapter.clone();
+            Rc::new(move |folder| {
+                (adapter.call(|| process(folder)))
+                    .unwrap_or_else(|failure| Some(Err(failure.to_string())))
+            })
+        };
+        spec.process = spec.process.map(guarded);
+        spec.workspace_command = spec.workspace_command.map(guarded);
         let name = spec.name.clone();
         self.specs.register(cx, &name, Rc::new(spec))
+    }
+
+    fn specs(&self) -> impl Iterator<Item = Rc<ServerSpec>> + use<> {
+        self.specs.values().into_iter().map(Contributed::into_data)
     }
 
     /// Registers project names and folders, with the active project first.
@@ -1107,7 +1137,7 @@ impl LanguageServers {
         self.project_names
             .values()
             .iter()
-            .flat_map(|names| names())
+            .flat_map(|names| names.call(|list| list()).unwrap_or_default())
             .collect()
     }
 
@@ -1618,7 +1648,7 @@ impl LanguageServers {
             params: params(TextDocumentIdentifier { uri }),
             background,
         };
-        server.ask(id, question, overlay, Box::new(reply), shell.output())
+        server.ask(id, question, overlay, for_caller(reply), shell.output())
     }
 
     /// The server that analyses `document`, once its folder is known.
@@ -1641,7 +1671,7 @@ impl LanguageServers {
     /// Starts the server named by `key`, which a file of an open project would start too.
     pub(crate) fn start(&self, key: &ServerKey, shell: &Shell) {
         let mut state = self.state.borrow_mut();
-        let spec = (self.specs.values().into_iter()).find(|spec| spec.name == key.name);
+        let spec = self.specs().find(|spec| spec.name == key.name);
         if let Some(spec) = spec
             && !state.closed
             && state.open_projects.contains(&key.root)
@@ -1684,7 +1714,7 @@ impl LanguageServers {
             params,
             background: false,
         };
-        state.servers[index].ask(id, question, None, Box::new(reply), shell.output())
+        state.servers[index].ask(id, question, None, for_caller(reply), shell.output())
     }
 
     /// Why a request about `document` would be refused now. Busy servers
@@ -1962,7 +1992,7 @@ impl LanguageServers {
         }
         let mut projects = Vec::new();
         for root in &state.open_projects {
-            for spec in self.specs.values() {
+            for spec in self.specs() {
                 // What lies beside the manifest belongs to the project. It need not be there.
                 files.push((spec.name.clone(), RawPath::from(root.join("file"))));
                 projects.push((root.clone(), spec.name.clone()));
@@ -2751,9 +2781,7 @@ impl LanguageServers {
 
     pub(crate) fn handles_extension(&self, path: &Path) -> Option<Rc<ServerSpec>> {
         let extension = path.extension()?.to_str()?;
-        self.specs
-            .values()
-            .into_iter()
+        self.specs()
             .find(|spec| spec.extensions.iter().any(|known| known == extension))
     }
 

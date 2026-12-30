@@ -46,6 +46,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use crate::{
     CommandContext,
     config_files::{ConfigFiles, Text, TextsAt},
+    guard::ModuleGuard,
     host::Host,
     id::ModuleId,
     services::ModuleResource,
@@ -149,6 +150,22 @@ impl<T> SettingDefinition<T> {
     /// the reason. The default must pass.
     pub fn check(mut self, check: impl Fn(&T) -> Result<(), String> + 'static) -> Self {
         self.check = Some(Box::new(check));
+        self
+    }
+
+    /// Has `guard` call the code in it. Without that code all values may do.
+    pub(crate) fn guarded(mut self, guard: &ModuleGuard) -> Self
+    where
+        T: 'static,
+    {
+        self.offers = self.offers.map(|list| -> Offers<T> {
+            let guard = guard.clone();
+            Box::new(move || guard.call(&list).unwrap_or_default())
+        });
+        self.check = self.check.map(|check| -> Check<T> {
+            let guard = guard.clone();
+            Box::new(move |value| guard.call(|| check(value)).unwrap_or(Ok(())))
+        });
         self
     }
 }

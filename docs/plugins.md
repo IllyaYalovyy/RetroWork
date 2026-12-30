@@ -386,7 +386,8 @@ event types are rejected and renderer lookup checks the concrete type.
 
 `ViewContext` exposes GPUI's window/app and view-scoped helpers, without the
 concrete workbench entity. Use `listener` to map pointer or keyboard input to
-a typed event; its destination is bound to the owning provider. Write sizes with
+a typed event; its destination is bound to the owning provider. Other functions for GPUI
+need the [guard](#panics) of the module. Write sizes with
 `retrowork_workbench::px`, so that they follow the zoom of the window. Use
 `focus_handle` for persistent control focus. Declare observable IDs with
 `ViewRenderer::controls` and attach `Control` through `observe`, including
@@ -467,7 +468,8 @@ retains the contributor and is removed on shutdown. Register cancellable
 workers or other disposable resources with `ActivationContext::manage`.
 `ModuleResource::shutdown` must be short and nonblocking. Resources are
 stopped in reverse activation order; failed activation disposes its staged
-resources. This is not panic rollback or hot unload.
+resources. Resources of a module that [panicked](#panics) stop with the application.
+This is not hot unload.
 
 Workers use an inbox producer. `try_post` returns rejected work immediately
 when full or closed. `post_blocking` waits for capacity on workers and always
@@ -481,6 +483,45 @@ An error that a command or a view event returns is told by the platform: in red 
 status bar and as an error in the Output, after the title of the command or the view.
 So write only the reason. For work that fails later, call `Shell::report_failure` with
 the whole message, or `Shell::set_failure` with the view that shows the details.
+
+### Panics
+
+The platform catches a panic in all code of a module that it calls: the manifest,
+`Module::works`, the activation, commands and what they answer about themselves, views,
+documents, observers, session states, status labels, settings, answers of works and native
+renderers. A module that panics before it is active is listed as rejected. Any other is off
+from then on, as its state can be half changed. Its views and documents show the message
+with a button to restart, its commands are refused with it, and Output and the status bar
+tell of it. What the module asked the shell for in that call is not done.
+
+Code that the platform does not call itself needs a guard, so that a panic counts for the
+module that wrote the code:
+
+- **Functions for GPUI.** GPUI calls what a renderer hands to it, such as a function that
+  paints or takes a click, after `render` has returned. `ViewContext::listener`,
+  `component_listener` and `EventSink::send_from` are guarded. In every other such function
+  call your code through `ViewContext::guard`. The guard has to be inside of the function: a
+  panic that goes through GPUI leaves its window unusable.
+- **Contributions.** A `Registry` hands out each value as `Contributed`. Call its code with
+  `call` or `call_with`, and go on without it if that is an error. `into_data` is for values
+  without code.
+- **Replies.** Keep `Caller::now()` with a callback that another module passes to you, and
+  call it through that.
+
+Three more things to know:
+
+- A failed module still gets the answers of its works, its time limits and the end of each
+  save, because other modules can wait for what it does then. If a contribution panics
+  before it keeps your callback, `call_with` gives the error and no reply comes.
+- A document is still asked for its session, so unsaved text stays in the recovery files
+  and comes back after the restart. The session state that is saved is the one from before
+  the panic. If `SessionState::restore` itself panics, the next start begins without it.
+- A service is called directly, so a panic in it counts for the module that called it. A
+  panic in the workbench, GPUI or the component library itself still ends the application.
+
+With `--samples`, **Tools > Panic in a Command** and **Tools > Panic in a View** show this
+with `apps/demo/src/panic_sample.rs`. **Window > Panel** opens its view. Restart between
+them, because the first one turns the module off.
 
 ## Settings
 

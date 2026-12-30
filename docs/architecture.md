@@ -850,7 +850,21 @@ through disposal. `ModuleResource` provides explicit, nonblocking shutdown
 in reverse activation order, including resources staged by rejected modules.
 Closing the platform rejects commands and input, closes the inbox, then stops
 resources. Source loading and project tasks participate in this lifecycle.
-This is trusted native code, not panic rollback, isolation or hot unload.
+This is trusted native code without isolation or hot unload.
+
+A `Guard` (`crates/platform/src/guard.rs`) calls the code of modules under
+`catch_unwind`. `ActivationContext` wraps each view provider, document factory, observer,
+session state and status label as it is registered, so all calls from the platform, the
+workbench and other modules are covered, also those that draw the window. Commands and
+completions are called through the same guard. A `ModuleGuard` is the guard of one module.
+It is part of each `Contributed` value of a `Registry`, and renderers use it in the functions
+that they hand to GPUI. The guard also knows which module runs now, which `Caller` keeps for
+a reply. So a panic counts for the module that wrote the code. The first panic marks it as
+`ModuleState::Failed` in the `ModuleDirectory` and queues the message for the user,
+because the platform can be in the middle of a frame. After that the guard answers for the
+module: `ViewContent::Failed`, an error or nothing. Only answers that the module waits for
+still reach it, or a module that waits for it in turn would wait forever. The core module is reported too, but it
+is still called, as nobody could read Output or leave without it.
 
 ### Command palette
 

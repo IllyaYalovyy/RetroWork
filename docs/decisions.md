@@ -211,6 +211,25 @@ workspace, so the report names their lines. Dependencies have none, which keeps 
 executable small. Link-time optimization stays off, because it would make every
 build on a user's computer longer.
 
+## Panics in modules
+
+The standard library's `catch_unwind` is enough, since the application unwinds in all its
+builds. Modules share memory, so nothing can restore the state of one that panicked. It
+stays off until a restart, which is quick and brings everything back. To run each module
+in a process of its own would protect more, but views and documents are drawn and edited
+through direct calls in each frame.
+
+A failed module still gets the answers it waits for. To drop them left others waiting: a
+file was never saved, because the language server module no longer took the formatted text.
+Its code can panic again then, which is caught as well.
+
+The functions that a renderer hands to GPUI are guarded one by one. One guard around all of
+GPUI would be less code, but GPUI keeps stacks for the window that it draws, and a panic
+that goes through it leaves them wrong.
+
+A failed editor hides its documents, too. To go on editing would be worse, because Save
+belongs to the module that failed. The text is safe in the recovery files.
+
 ## Rust release fixture
 
 Use Cargo's existing path dependencies, build script and `proc_macro` API
