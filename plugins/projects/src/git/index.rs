@@ -9,7 +9,7 @@ use std::{
 use gix::index::State;
 use retrowork_host::files::Files;
 
-pub(super) const MAX_INDEX_BYTES: u64 = 32 * 1024 * 1024;
+pub(crate) const MAX_INDEX_BYTES: u64 = 32 * 1024 * 1024;
 
 fn index_limit(reason: &'static str) -> gix::Error {
     gix::Error::from_error(gix::error::resource_exhaustion(
@@ -18,18 +18,18 @@ fn index_limit(reason: &'static str) -> gix::Error {
     ))
 }
 
-pub(super) fn invalid_index(reason: &'static str) -> gix::Error {
+pub(crate) fn invalid_index(reason: &'static str) -> gix::Error {
     gix::Error::from_error(io::Error::new(io::ErrorKind::InvalidData, reason))
 }
 
 /// The native worktree index, independent of gitoxide's private override.
-pub(super) fn native_path(repo: &gix::Repository) -> std::path::PathBuf {
+pub(crate) fn native_path(repo: &gix::Repository) -> std::path::PathBuf {
     repo.git_dir().join("index")
 }
 
 /// Reads one bounded snapshot from a single descriptor. The bytes inspected
 /// here are the same ones gix decodes, even if Git replaces the index meanwhile.
-pub(super) fn read(files: &Files, repo: &gix::Repository, stop: &AtomicBool) -> gix::Result<State> {
+pub(crate) fn read(files: &Files, repo: &gix::Repository, stop: &AtomicBool) -> gix::Result<State> {
     let kind = repo.object_hash();
     let file = match files.open(&native_path(repo)) {
         Ok(file) => file,

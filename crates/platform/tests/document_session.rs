@@ -2,11 +2,11 @@
 
 use retrowork_host::files::{Disk as RealFiles, Files};
 use retrowork_platform::{
-    Severity, TextPoint, Tone,
-    document_file::{Destination, Disk, DocumentFile, FileIdentity, file_identity},
+    DiagnosticDetails, Fix, FixPart, Severity, TextPoint, Tone,
+    document_file::{Destination, Disk, DocumentFile, FileIdentity, SaveError, file_identity},
     document_session::{
-        Diagnostic, DiagnosticDetails, DocumentSession, ExternalChange, Fix, FixPart, Observed,
-        PendingSave, RecoveryOutcome, SaveError, SourceEdit,
+        Diagnostic, DocumentSession, ExternalChange, Observed, PendingSave, RecoveryOutcome,
+        SourceEdit,
     },
     recovery::RecoveredText,
 };

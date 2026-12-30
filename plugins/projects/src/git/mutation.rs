@@ -31,30 +31,30 @@ use super::{
 };
 
 /// Shown when a file is no longer as the user saw it.
-pub(super) const STALE: &str = "The file changed in the meantime. Look at it again and retry.";
+pub(crate) const STALE: &str = "The file changed in the meantime. Look at it again and retry.";
 /// Shown when a side is to be taken of a file that has no conflict any more.
-pub(super) const RESOLVED: &str = "The file is resolved already. Unstage it to decide it again.";
+pub(crate) const RESOLVED: &str = "The file is resolved already. Unstage it to decide it again.";
 const MAX_ANSWER: usize = 4 * 1024 * 1024;
 
 /// A changed file and the side of the index that a write acts on.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Target {
-    pub(super) root: PathBuf,
+pub(crate) struct Target {
+    pub(crate) root: PathBuf,
     /// Relative to the root.
-    pub(super) path: RawPath,
+    pub(crate) path: RawPath,
     /// Whether the change is between the last commit and the index.
-    pub(super) staged: bool,
-    pub(super) kind: Kind,
-    pub(super) renamed_from: Option<RawPath>,
+    pub(crate) staged: bool,
+    pub(crate) kind: Kind,
+    pub(crate) renamed_from: Option<RawPath>,
 }
 
 impl Target {
-    pub(super) fn file(&self) -> PathBuf {
+    pub(crate) fn file(&self) -> PathBuf {
         self.root.join(&self.path)
     }
 
     /// The index entries it is about, two for a rename.
-    pub(super) fn paths(&self) -> Vec<RawPath> {
+    pub(crate) fn paths(&self) -> Vec<RawPath> {
         (std::iter::once(&self.path).chain(&self.renamed_from))
             .cloned()
             .collect()
@@ -67,7 +67,7 @@ fn argument(path: &Path) -> Result<&str, String> {
 }
 
 /// Targets the selected worktree while retaining the user's Git configuration.
-pub(super) fn git(root: &Path) -> ProcessSpec {
+pub(crate) fn git(root: &Path) -> ProcessSpec {
     let mut spec = ProcessSpec::new("git", root).args([
         "--no-pager",
         "--literal-pathspecs",
@@ -116,7 +116,7 @@ fn capture(place: &Place, spec: &ProcessSpec, limit: usize) -> Result<CapturedBy
     )
 }
 
-pub(super) fn checked(output: CapturedBytes) -> Result<Vec<u8>, String> {
+pub(crate) fn checked(output: CapturedBytes) -> Result<Vec<u8>, String> {
     if output.outcome.succeeded() {
         return Ok(output.stdout);
     }
@@ -152,14 +152,14 @@ pub(crate) enum News {
 
 /// Runs the programs of a write, for as long as they need. The window gets what they
 /// print.
-pub(super) struct Writer<'a> {
-    pub(super) place: &'a Place,
-    pub(super) link: &'a Link<Say, News>,
+pub(crate) struct Writer<'a> {
+    pub(crate) place: &'a Place,
+    pub(crate) link: &'a Link<Say, News>,
     questions: RefCell<Option<Questions>>,
 }
 
 impl<'a> Writer<'a> {
-    pub(super) fn new(place: &'a Place, link: &'a Link<Say, News>) -> Self {
+    pub(crate) fn new(place: &'a Place, link: &'a Link<Say, News>) -> Self {
         Self {
             place,
             link,
@@ -168,7 +168,7 @@ impl<'a> Writer<'a> {
     }
 
     /// Lets the programs ask the user.
-    pub(super) fn with_questions(self) -> Self {
+    pub(crate) fn with_questions(self) -> Self {
         if let Some(errands) = self.place.shared::<Errands>().next() {
             let teller = self.link.teller();
             let questions = Questions::listen(self.files(), errands, move |asked| {
@@ -184,7 +184,7 @@ impl<'a> Writer<'a> {
         self.place.files()
     }
 
-    pub(super) fn run(&self, mut spec: ProcessSpec, at_end: AtEnd) -> Result<TaskOutcome, String> {
+    pub(crate) fn run(&self, mut spec: ProcessSpec, at_end: AtEnd) -> Result<TaskOutcome, String> {
         spec.merge_output = true;
         // The output takes no input, so a question there would never end.
         spec.env.insert("GIT_TERMINAL_PROMPT".into(), "0".into());
@@ -236,7 +236,7 @@ impl<'a> Writer<'a> {
 
 /// How the index gets a new entry for a file.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) enum Write {
+pub(crate) enum Write {
     /// As `git add` does it, with the file on disk.
     Add,
     /// As `git reset` does it, with the last commit.
@@ -251,12 +251,12 @@ pub(super) enum Write {
 /// files has then, if it can be named.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct WriteIndex {
-    pub(super) root: PathBuf,
+    pub(crate) root: PathBuf,
     /// Relative to the root.
-    pub(super) paths: Vec<RawPath>,
-    pub(super) write: Write,
+    pub(crate) paths: Vec<RawPath>,
+    pub(crate) write: Write,
     /// The id of the entry that a text was made from.
-    pub(super) expected: Option<String>,
+    pub(crate) expected: Option<String>,
 }
 
 impl Work for WriteIndex {
@@ -306,7 +306,7 @@ fn unmade<T>(told: Told<&News, &Result<T, String>>) -> Option<String> {
 
 /// Which of the versions that Git has a file on disk gets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) enum Version {
+pub(crate) enum Version {
     /// What the index has, or with `staged` what the last commit has, in the index as
     /// well.
     Older { staged: bool },
@@ -319,18 +319,18 @@ pub(super) enum Version {
 /// Fails without a change when the file is no longer as it was `found`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct WriteFile {
-    pub(super) target: Target,
-    pub(super) version: Version,
-    pub(super) found: Found,
+    pub(crate) target: Target,
+    pub(crate) version: Version,
+    pub(crate) found: Found,
 }
 
 /// What a write did to a file on disk.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Written {
     /// The text that the file had before.
-    pub(super) lost: Option<Arc<str>>,
+    pub(crate) lost: Option<Arc<str>>,
     /// Whether the file is there now.
-    pub(super) is_there: bool,
+    pub(crate) is_there: bool,
 }
 
 impl Work for WriteFile {
@@ -403,7 +403,7 @@ type Entry = (String, String);
 /// A file at one moment: what Git has of it, and which state of it is on disk.
 /// A write that loses work goes ahead only while this is as the user saw it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Found {
+pub(crate) struct Found {
     committed: Option<Entry>,
     /// The staged version, and then those of a conflict: what both sides started
     /// from, ours and theirs.
@@ -412,7 +412,7 @@ pub(super) struct Found {
 }
 
 impl Found {
-    pub(super) fn read(place: &Place, target: &Target) -> Result<Self, String> {
+    pub(crate) fn read(place: &Place, target: &Target) -> Result<Self, String> {
         let committed = || -> gix::Result<Option<Entry>> {
             let repo = gix::open(&target.root)?;
             let tree = repo.find_tree(repo.head_tree_id_or_empty()?.detach())?;
@@ -430,17 +430,17 @@ impl Found {
     }
 
     /// Whether there is a file on disk.
-    pub(super) fn is_on_disk(&self) -> bool {
+    pub(crate) fn is_on_disk(&self) -> bool {
         self.disk.is_some()
     }
 
     /// Which file is on disk, if it is a regular one.
-    pub(super) fn identity(&self) -> Option<Identity> {
+    pub(crate) fn identity(&self) -> Option<Identity> {
         (self.disk.filter(Metadata::is_file)).map(|disk| disk.identity)
     }
 
     /// Whether the file has a conflict that is not decided.
-    pub(super) fn is_unmerged(&self) -> bool {
+    pub(crate) fn is_unmerged(&self) -> bool {
         self.index[1..].iter().any(Option::is_some)
     }
 
@@ -455,18 +455,18 @@ impl Found {
     }
 
     /// Whether that side has the file.
-    pub(super) fn side_has_file(&self, theirs: bool) -> Result<bool, String> {
+    pub(crate) fn side_has_file(&self, theirs: bool) -> Result<bool, String> {
         self.side(theirs).map(|side| side.is_some())
     }
 
     /// Whether something is staged that the last commit does not have.
-    pub(super) fn has_staged_work(&self) -> bool {
+    pub(crate) fn has_staged_work(&self) -> bool {
         self.index[0].is_some() && self.index[0] != self.committed
     }
 
     /// Whether the file goes back to a version that Git has when its changes are
     /// discarded: to the last commit if `staged` says so, or else to the index.
-    pub(super) fn has_older(&self, staged: bool) -> bool {
+    pub(crate) fn has_older(&self, staged: bool) -> bool {
         let older = if staged {
             &self.committed
         } else {
@@ -486,15 +486,15 @@ impl Found {
 
 /// Looks at a file that a write is to change. Fails for a directory.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct FindInGit(pub(super) Target);
+pub(crate) struct FindInGit(pub(crate) Target);
 
 /// A file with a part that Git could not merge.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Seen {
-    pub(super) found: Found,
+    pub(crate) found: Found,
     /// Whether nobody loses work when the file changes, because it is gone or still one
     /// of the versions that a merge had of it. Always so without a conflict.
-    pub(super) is_as_merged: bool,
+    pub(crate) is_as_merged: bool,
 }
 
 impl Question for FindInGit {
@@ -679,7 +679,7 @@ fn write_out(
 /// The versions that the index has of the files that Git could not merge, and those
 /// that it remembers of the ones that the user decided since. One reading gives both,
 /// so that a file is among them while it is being decided.
-pub(super) fn versions(
+pub(crate) fn versions(
     place: &Place,
     root: &Path,
 ) -> Result<[BTreeMap<RawPath, Versions>; 2], String> {
@@ -787,7 +787,7 @@ fn reject_directory(files: &Files, file: &Path) -> Result<(), String> {
 }
 
 /// Keeps input for a program until it is dropped.
-pub(super) fn input_file(files: &Files, bytes: &[u8]) -> Result<TemporaryFile, String> {
+pub(crate) fn input_file(files: &Files, bytes: &[u8]) -> Result<TemporaryFile, String> {
     let made = TemporaryFile::new(files, &std::env::temp_dir(), "retrowork-");
     let mut input = made.map_err(|error| error.to_string())?;
     (input.file_mut().write_all(bytes)).map_err(|error| error.to_string())?;

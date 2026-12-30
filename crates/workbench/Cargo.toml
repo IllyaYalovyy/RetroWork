@@ -24,7 +24,7 @@ gpui = { workspace = true, features = [
     "tree-sitter-yaml",
 ] }
 similar = "=2.7.0"
-retrowork-platform = { workspace = true }
+retrowork-platform = { workspace = true, features = ["window"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 toml = { workspace = true }

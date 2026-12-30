@@ -428,10 +428,7 @@ pub struct Request<'a> {
     pub facts: &'a serde_json::Value,
 }
 
-pub use retrowork_platform::{
-    Severity,
-    document_session::{DiagnosticDetails, Fix, FixPart, RelatedInformation},
-};
+pub use retrowork_platform::{DiagnosticDetails, Fix, FixPart, RelatedInformation, Severity};
 
 /// A place in a source file; line and column count from 1.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -937,10 +934,30 @@ pub trait ProjectProvider: Send + Sync {
     }
 }
 
+/// An open project as other modules see it: where it is and what it generates.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenProject {
+    /// Display name of the project.
+    pub name: String,
+    /// Canonical project directory.
+    pub root: PathBuf,
+    /// Paths relative to `root` that the project declares as generated.
+    pub generated: Vec<PathBuf>,
+    /// Nested directories belonging to dependencies outside the workspace.
+    pub dependencies: Vec<PathBuf>,
+}
+
+impl OpenProject {
+    /// Whether a path relative to the project is at or under a generated root.
+    pub fn is_generated(&self, relative: &Path) -> bool {
+        crate::navigation::under_generated_root(&self.generated, relative)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::covering::{TestsOf, units_with_tests};
+    use crate::window::covering::{TestsOf, units_with_tests};
 
     #[test]
     fn identities_are_unambiguous_and_actions_are_extensible() {

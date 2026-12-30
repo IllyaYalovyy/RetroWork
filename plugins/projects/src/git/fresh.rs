@@ -9,7 +9,7 @@ use super::{comparison::Differing, review::Snapshot};
 
 /// A snapshot without the files that the one before it had as well.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Fresh {
+pub(crate) struct Fresh {
     /// Its lists have only the files that are new.
     rest: Snapshot,
     /// Where each file of the three lists comes from: this place in the list before, or
@@ -19,7 +19,7 @@ pub(super) struct Fresh {
 
 impl Fresh {
     /// Leaves out the files that `last` has, which the other side was told before.
-    pub(super) fn new(mut next: Snapshot, last: Option<&Snapshot>) -> Self {
+    pub(crate) fn new(mut next: Snapshot, last: Option<&Snapshot>) -> Self {
         let nothing = Snapshot::default();
         let last = last.unwrap_or(&nothing);
         let order = [
@@ -32,7 +32,7 @@ impl Fresh {
     }
 
     /// The whole snapshot. `last` must be the one before it, or else there is none.
-    pub(super) fn complete(self, last: Option<&Snapshot>) -> Option<Snapshot> {
+    pub(crate) fn complete(self, last: Option<&Snapshot>) -> Option<Snapshot> {
         let nothing = Snapshot::default();
         let last = last.unwrap_or(&nothing);
         let Self { mut rest, order } = self;

@@ -43,7 +43,7 @@ const MAX_WALKED: usize = 1_000;
 
 /// An older commit to compare the files with.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub(super) enum Since {
+pub(crate) enum Since {
     /// The last commit that is also in the branch with this full name.
     Branch(String),
     Commit(ObjectId),
@@ -53,7 +53,7 @@ pub(super) enum Since {
 
 impl Since {
     /// Names it in the events of a review.
-    pub(super) fn id(&self) -> String {
+    pub(crate) fn id(&self) -> String {
         match self {
             Self::Branch(name) => format!("branch:{name}"),
             Self::Commit(id) => format!("commit:{id}"),
@@ -62,7 +62,7 @@ impl Since {
     }
 
     /// The one with this [`id`](Self::id).
-    pub(super) fn from_id(id: &str) -> Option<Self> {
+    pub(crate) fn from_id(id: &str) -> Option<Self> {
         let commit = |id: &str| ObjectId::from_hex(id.as_bytes()).ok();
         match id.split_once(':')? {
             ("branch", name) => Some(Self::Branch(name.to_owned())),
@@ -73,7 +73,7 @@ impl Since {
     }
 
     /// A name for it that needs no repository.
-    pub(super) fn label(&self) -> String {
+    pub(crate) fn label(&self) -> String {
         match self {
             Self::Branch(name) => short(name).to_owned(),
             Self::Commit(id) | Self::Only(id) => id.to_hex_with_len(7).to_string(),
@@ -97,7 +97,7 @@ impl Since {
 }
 
 /// The name of a branch without the folder that all of its kind are in.
-pub(super) fn short(name: &str) -> &str {
+pub(crate) fn short(name: &str) -> &str {
     ["refs/heads/", "refs/remotes/"]
         .iter()
         .find_map(|folder| name.strip_prefix(folder))
@@ -105,20 +105,20 @@ pub(super) fn short(name: &str) -> &str {
 }
 
 /// The last commit of the branch with this full name.
-pub(super) fn tip(repo: &gix::Repository, name: &str) -> Option<ObjectId> {
+pub(crate) fn tip(repo: &gix::Repository, name: &str) -> Option<ObjectId> {
     let mut reference = repo.try_find_reference(name).ok()??;
     Some(reference.peel_to_id().ok()?.detach())
 }
 
 /// The full name of the remote branch that a local one follows.
-pub(super) fn followed(repo: &gix::Repository, name: &str) -> Option<String> {
+pub(crate) fn followed(repo: &gix::Repository, name: &str) -> Option<String> {
     let name = FullName::try_from(name).ok()?;
     let followed = repo.branch_remote_tracking_ref_name(name.as_ref(), Direction::Fetch)?;
     Some(followed.ok()?.as_bstr().to_string())
 }
 
 /// The full name of the branch that the others leave and return to.
-pub(super) fn main_branch(repo: &gix::Repository) -> Option<String> {
+pub(crate) fn main_branch(repo: &gix::Repository) -> Option<String> {
     let remote = (repo.try_find_reference("refs/remotes/origin/HEAD").ok()).flatten();
     let named = remote.and_then(|head| match head.target() {
         TargetRef::Symbolic(name) => {
@@ -134,7 +134,7 @@ pub(super) fn main_branch(repo: &gix::Repository) -> Option<String> {
 
 /// What the user knows `commit` by when the branch with the full name `branch` is
 /// put onto it: another branch that ends there, or else the start of its id.
-pub(super) fn name_of(repo: &gix::Repository, commit: ObjectId, branch: &str) -> String {
+pub(crate) fn name_of(repo: &gix::Repository, commit: ObjectId, branch: &str) -> String {
     let main = main_branch(repo);
     let followed = [Some(branch), main.as_deref()].map(|name| followed(repo, name?));
     (main.iter().chain(followed.iter().flatten()))
@@ -159,14 +159,14 @@ fn usual(repo: &gix::Repository) -> Vec<Since> {
 
 /// What tells a commit from others.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Title {
-    pub(super) id: String,
-    pub(super) day: String,
-    pub(super) subject: String,
+pub(crate) struct Title {
+    pub(crate) id: String,
+    pub(crate) day: String,
+    pub(crate) subject: String,
 }
 
 impl Title {
-    pub(super) fn of(commit: &gix::Commit<'_>) -> gix::Result<Self> {
+    pub(crate) fn of(commit: &gix::Commit<'_>) -> gix::Result<Self> {
         Ok(Self {
             id: commit.short_id()?.to_string(),
             day: commit.time()?.format_or_unix(SHORT),
@@ -175,20 +175,20 @@ impl Title {
     }
 
     /// Says that a comparison starts there.
-    pub(super) fn since(&self) -> String {
+    pub(crate) fn since(&self) -> String {
         format!("Since {} of {}: {}", self.id, self.day, self.subject)
     }
 }
 
 /// An older commit that a review offers to compare with.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Choice {
-    pub(super) since: Since,
-    pub(super) label: String,
+pub(crate) struct Choice {
+    pub(crate) since: Since,
+    pub(crate) label: String,
     /// Which commit it is now, or why there is none.
-    pub(super) detail: String,
+    pub(crate) detail: String,
     /// Whether the present branch has commits that this branch has not.
-    pub(super) ahead: bool,
+    pub(crate) ahead: bool,
     commit: Option<ObjectId>,
     subject: String,
 }
@@ -228,26 +228,26 @@ impl Choice {
 
 /// The files of a worktree that changed since an older commit.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Difference {
-    pub(super) files: Vec<Arc<Differing>>,
+pub(crate) struct Difference {
+    pub(crate) files: Vec<Arc<Differing>>,
     /// Which files are missing from the list.
-    pub(super) note: Option<String>,
+    pub(crate) note: Option<String>,
 }
 
 /// A file of a comparison, without what the user reviewed of it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Differing {
+pub(crate) struct Differing {
     /// The file with all changes. None of them is checked.
-    pub(super) file: Arc<ReviewFile>,
+    pub(crate) file: Arc<ReviewFile>,
     /// The text that the file is compared with, and the one on disk. For a
     /// file that cannot be shown they only tell one content from another.
     #[serde(with = "retrowork_host::once")]
-    pub(super) base: Text,
+    pub(crate) base: Text,
     #[serde(with = "retrowork_host::once")]
-    pub(super) working: Text,
+    pub(crate) working: Text,
     /// What changed that no lines show: the name of the file, whether it can be
     /// executed, or contents that cannot be shown.
-    pub(super) facts: BTreeSet<String>,
+    pub(crate) facts: BTreeSet<String>,
 }
 
 /// What a file is read from, and how it is compared. Files from equal sources are
@@ -435,7 +435,7 @@ type Paths = BTreeMap<PathBuf, Option<PathBuf>>;
 /// Compares one worktree with older commits again and again. Only what changed
 /// since the last time is read again.
 #[derive(Default)]
-pub(super) struct Comparer {
+pub(crate) struct Comparer {
     choices: BTreeMap<Since, (Vec<ObjectId>, Choice)>,
     /// The commits of the branch between two others.
     own: Option<([ObjectId; 2], Vec<ObjectId>)>,
@@ -447,7 +447,7 @@ pub(super) struct Comparer {
 impl Comparer {
     /// The commits to offer in the worktree of `repo`, with the one that is
     /// `chosen`, and all commits that only its branch has, the first one first.
-    pub(super) fn choices(
+    pub(crate) fn choices(
         &mut self,
         repo: &gix::Repository,
         chosen: Option<&Since>,
@@ -522,7 +522,7 @@ impl Comparer {
 
     /// Reads the files of `worktree` that changed `since` a commit, and those
     /// that stay listed.
-    pub(super) fn read(
+    pub(crate) fn read(
         &mut self,
         worktree: &Worktree<'_>,
         texts: &mut LazyTexts<'_>,
@@ -710,11 +710,13 @@ mod tests {
     use std::{fs, ops::Range};
 
     use super::*;
-    use crate::git::{
-        marks::Marks,
-        repository::tests::{carry_out, disk, git, init, snapshot},
-        review::{Reader, Snapshot, Wanted},
-        reviewed::{Compared, Comparison},
+    use crate::{
+        git::{
+            repository::tests::{carry_out, disk, git, init, snapshot},
+            review::{Reader, Snapshot, Wanted},
+            reviewed::Compared,
+        },
+        window::git::{marks::Marks, reviewed::Comparison},
     };
 
     /// A repository on a branch, and what a review reads of it.

@@ -12,12 +12,11 @@ use std::{
 use ropey::{LineType, Rope, RopeSlice};
 use similar::{Algorithm, DiffOp};
 
-use crate::{CommandContext, CommandError, DocumentId, ModuleId, Tone};
+use crate::{
+    CommandContext, CommandError, DocumentId, ModuleId, Tone,
+    text::{MAX_GUTTER_MARKS, MAX_GUTTER_SNAPSHOT_MARKS},
+};
 
-/// The maximum number of marks, including hidden marks, in one editing session.
-pub const MAX_GUTTER_MARKS: usize = 256;
-/// Maximum revision-bound marks per plugin in a document.
-pub const MAX_GUTTER_SNAPSHOT_MARKS: usize = 100_000;
 const MAX_KIND_BYTES: usize = 64;
 const MAX_DESCRIPTION_BYTES: usize = 256;
 const MAX_DIFF_LINES: usize = 32_768;

@@ -5,7 +5,6 @@
 //! folder in it, and a file there keeps the marks of one reviewed file.
 
 use std::{
-    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     error::Error,
     io,
@@ -22,18 +21,16 @@ use retrowork_host::{
 use retrowork_platform::{
     StateStore,
     changes::{Reviewed, Staged, without_older},
-    host::Running,
-    review::ReviewFile,
 };
 use serde::{Deserialize, Serialize};
 
 use super::review::Text;
-use crate::{configurations::digest, navigation};
+use crate::configurations::digest;
 
 const SCHEMA: u32 = 1;
 /// The mark with this id is of no file. It keeps what the branch was compared
 /// with last.
-const BASE: &str = "base";
+pub(crate) const BASE: &str = "base";
 /// The largest file that is read. It has two texts of a review.
 const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 /// The most that is read of a file in which Git notes a name.
@@ -42,21 +39,21 @@ const MAX_NAME_BYTES: u64 = 64 * 1024;
 /// What the user reviewed in a file: the file without the changes that they
 /// marked, and with them.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Mark {
+pub(crate) struct Mark {
     #[serde(with = "retrowork_host::once")]
-    pub(super) old: Text,
+    pub(crate) old: Text,
     #[serde(with = "retrowork_host::once")]
-    pub(super) new: Text,
+    pub(crate) new: Text,
     /// What they saw that no lines show, such as another name of the file. A
     /// comparison says what there is of it.
-    pub(super) facts: BTreeSet<String>,
+    pub(crate) facts: BTreeSet<String>,
 }
 
 impl Mark {
     /// `base` with those of its changes to `working` that are marked, and how
     /// many of them are. What is left between the result and `working` is to
     /// be reviewed.
-    pub(super) fn apply(&self, base: &Text, working: &Text) -> (Text, Staged) {
+    pub(crate) fn apply(&self, base: &Text, working: &Text) -> (Text, Staged) {
         if self.old == *base && self.new == *working {
             return (working.clone(), Staged::Yes);
         }
@@ -79,7 +76,7 @@ impl Mark {
     /// The mark once `new` is `base` with those of its changes to `working` that
     /// are marked. Marks that only show in another comparison stay, unless equal
     /// lines leave open which ones they are.
-    pub(super) fn next(&self, base: &Text, working: &Text, new: Text) -> Self {
+    pub(crate) fn next(&self, base: &Text, working: &Text, new: Text) -> Self {
         let old = match (&self.new, base) {
             (Some(seen), Some(base)) => {
                 let old = self.old.as_deref().unwrap_or_default();
@@ -99,11 +96,11 @@ impl Mark {
 
 /// A branch whose files the user reviews.
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub(super) struct Branch {
+pub(crate) struct Branch {
     /// The folder of Git that all worktrees of the repository share.
-    repository: RawPath,
+    pub(crate) repository: RawPath,
     /// The full name of the branch. A worktree without a branch has its own.
-    name: String,
+    pub(crate) name: String,
 }
 
 /// Names the marks of a worktree that is on no branch.
@@ -114,7 +111,7 @@ fn detached(worktree: &str) -> String {
 impl Branch {
     /// The branch that the worktree of `repo` is on. While a branch is being
     /// rebased, the worktree still counts as being on it.
-    pub(super) fn of(files: &Files, repo: &gix::Repository) -> gix::Result<Self> {
+    pub(crate) fn of(files: &Files, repo: &gix::Repository) -> gix::Result<Self> {
         let git = repo.git_dir();
         let rebased = || {
             ["rebase-merge", "rebase-apply"].iter().find_map(|state| {
@@ -152,7 +149,7 @@ impl Branch {
 /// Finds the names of all branches that a repository can have marks for, from the root
 /// of one of its worktrees. There is no answer if some cannot be read.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct FindBranches(pub(super) PathBuf);
+pub(crate) struct FindBranches(pub(crate) PathBuf);
 
 impl FindBranches {
     fn names(&self, files: &Files) -> Result<BTreeSet<String>, Box<dyn Error>> {
@@ -182,120 +179,14 @@ impl Question for FindBranches {
     }
 }
 
-/// The marks in the files of a branch, by the ids of the files.
-type InFiles = BTreeMap<String, Arc<Mark>>;
-
-/// The marks of the branches that were reviewed since the start. They are read from
-/// disk when they are first needed, and each change is written there.
-#[derive(Default)]
-pub(super) struct Marks {
-    /// The marks of each branch, `None` while they are read.
-    branches: RefCell<BTreeMap<Branch, Option<InFiles>>>,
-    /// Without it the marks are lost at the end.
-    keeper: RefCell<Option<Running<Keep>>>,
-}
-
-impl Marks {
-    /// Lets the marks be read and written by `keeper`, a [`KeepMarks`].
-    pub(super) fn keep(&self, keeper: Running<Keep>) {
-        self.keeper.replace(Some(keeper));
-    }
-
-    /// Whether the marks of `branch` are known. If they are not, they are read, and
-    /// [`take`](Self::take) learns them. Returns `None` if that begins now.
-    pub(super) fn know(&self, branch: &Branch) -> Option<bool> {
-        if let Some(marks) = self.branches.borrow().get(branch) {
-            return Some(marks.is_some());
-        }
-        let is_read = self.send(Keep::Read(branch.clone()));
-        let marks = (!is_read).then(InFiles::new);
-        self.branches.borrow_mut().insert(branch.clone(), marks);
-        (!is_read).then_some(true)
-    }
-
-    /// Takes the marks that were read of a branch.
-    pub(super) fn take(&self, branch: Branch, marks: InFiles) {
-        (self.branches.borrow_mut().entry(branch).or_default()).get_or_insert(marks);
-    }
-
-    /// Goes on without the marks that are still to be read, and writes no others.
-    pub(super) fn give_up(&self) {
-        self.keeper.replace(None);
-        for marks in self.branches.borrow_mut().values_mut() {
-            marks.get_or_insert_default();
-        }
-    }
-
-    /// Removes the marks of all branches of the repository of `branch` that are not
-    /// among `names`.
-    pub(super) fn forget_others(&self, branch: &Branch, names: BTreeSet<String>) {
-        self.send(Keep::Forget {
-            repository: branch.repository.clone(),
-            except: names,
-        });
-    }
-
-    fn send(&self, keep: Keep) -> bool {
-        (self.keeper.borrow().as_ref()).is_some_and(|keeper| keeper.send(keep))
-    }
-
-    /// The marks in the file with this id.
-    fn of(&self, branch: &Branch, file: &str) -> Option<Arc<Mark>> {
-        let branches = self.branches.borrow();
-        branches.get(branch)?.as_ref()?.get(file).cloned()
-    }
-
-    /// The marks in `file`, which can be from before it was renamed.
-    pub(super) fn in_file(&self, branch: &Branch, file: &ReviewFile) -> Option<Arc<Mark>> {
-        let before = || {
-            let old = Path::new(file.old_path.as_ref()?);
-            self.of(branch, &navigation::file_id(old))
-        };
-        self.of(branch, &file.id).or_else(before)
-    }
-
-    /// Replaces the marks in the file with this id.
-    pub(super) fn set(&self, branch: &Branch, file: &str, mark: Option<Mark>) {
-        let mark = mark.map(Arc::new);
-        {
-            let mut branches = self.branches.borrow_mut();
-            let marks = branches.entry(branch.clone()).or_default();
-            let marks = marks.get_or_insert_default();
-            match &mark {
-                Some(mark) => drop(marks.insert(file.to_owned(), Arc::clone(mark))),
-                None => drop(marks.remove(file)),
-            }
-        }
-        self.send(Keep::Write {
-            branch: branch.clone(),
-            file: file.to_owned(),
-            mark,
-        });
-    }
-
-    /// The name of what the files of `branch` were compared with last.
-    pub(super) fn base(&self, branch: &Branch) -> Text {
-        self.of(branch, BASE)?.old.clone()
-    }
-
-    /// Remembers what the files of `branch` are compared with.
-    pub(super) fn set_base(&self, branch: &Branch, base: String) {
-        let mark = Mark {
-            old: Some(base.into()),
-            ..Mark::default()
-        };
-        self.set(branch, BASE, Some(mark));
-    }
-}
-
 /// Keeps marks in a folder of the user's own computer until nobody sends requests any
 /// more. The requests that were sent before are still done then.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct KeepMarks(pub(super) PathBuf);
+pub(crate) struct KeepMarks(pub(crate) PathBuf);
 
 /// What is to be done with the marks on disk.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) enum Keep {
+pub(crate) enum Keep {
     /// Reads those of a branch.
     Read(Branch),
     /// Writes those in the file with this id, or removes them.
@@ -313,7 +204,7 @@ pub(super) enum Keep {
 
 /// What became of the requests.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) enum Kept {
+pub(crate) enum Kept {
     /// The marks of a branch. What cannot be read is to be reviewed again.
     Read(Branch, InFiles),
     /// Some marks could not be written.
@@ -369,7 +260,7 @@ impl Work for KeepMarks {
 }
 
 /// Tells the user that marks are lost.
-pub(super) fn unkept(reason: &str) -> String {
+pub(crate) fn unkept(reason: &str) -> String {
     format!("Cannot store what was reviewed: {reason}")
 }
 
@@ -441,6 +332,9 @@ fn read(files: &Files, path: &Path) -> Option<(String, Arc<Mark>)> {
     };
     (stored.schema == SCHEMA).then(|| (stored.file, Arc::new(mark)))
 }
+
+/// The marks in the files of a branch, by the ids of the files.
+pub(crate) type InFiles = BTreeMap<String, Arc<Mark>>;
 
 #[cfg(test)]
 mod tests {

@@ -13,16 +13,16 @@ const MAX_COMMITS: usize = 1_000;
 
 /// A remote branch that a local one follows.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Followed {
+pub(crate) struct Followed {
     /// Its full name here, such as `refs/remotes/origin/main`.
-    pub(super) name: String,
+    pub(crate) name: String,
     /// Its full name in the remote repository, such as `refs/heads/main`.
-    pub(super) there: String,
+    pub(crate) there: String,
 }
 
 impl Followed {
     /// The one of the branch with the full name `branch`, with its last commit.
-    pub(super) fn read(repo: &gix::Repository, branch: &FullNameRef) -> Option<(Self, ObjectId)> {
+    pub(crate) fn read(repo: &gix::Repository, branch: &FullNameRef) -> Option<(Self, ObjectId)> {
         let there = repo.branch_remote_ref_name(branch, Direction::Fetch)?;
         let there = there.ok()?.as_bstr().to_string();
         let name = followed(repo, &branch.as_bstr().to_string())?;
@@ -31,26 +31,26 @@ impl Followed {
     }
 
     /// What the user calls it, such as `origin/main`.
-    pub(super) fn label(&self) -> &str {
+    pub(crate) fn label(&self) -> &str {
         short(&self.name)
     }
 }
 
 /// What Push and Pull of the branch that is checked out are about.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Upstream {
+pub(crate) struct Upstream {
     /// `None` for a branch that is only here. Push makes a remote one then.
-    pub(super) follows: Option<Followed>,
+    pub(crate) follows: Option<Followed>,
     /// The last commit here, and the one that it is compared with: that of the remote
     /// branch, or else of the main one there.
-    pub(super) ends: (ObjectId, Option<ObjectId>),
-    pub(super) apart: Apart,
+    pub(crate) ends: (ObjectId, Option<ObjectId>),
+    pub(crate) apart: Apart,
 }
 
 impl Upstream {
     /// Compares the branch that is checked out in `repo`, or says why there is
     /// nothing to compare. While no branch has moved, that is what is `known` already.
-    pub(super) fn read(
+    pub(crate) fn read(
         repo: &gix::Repository,
         known: Option<&Self>,
     ) -> gix::Result<Result<Self, &'static str>> {
@@ -94,20 +94,20 @@ impl Upstream {
     }
 
     /// What the user calls the remote branch.
-    pub(super) fn label(&self) -> &str {
+    pub(crate) fn label(&self) -> &str {
         (self.follows.as_ref()).map_or("a new remote branch", Followed::label)
     }
 }
 
 /// What only one of two ends of a history has.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Apart {
+pub(crate) struct Apart {
     /// How many commits only this end has.
-    pub(super) here: usize,
+    pub(crate) here: usize,
     /// How many only the other end has.
-    pub(super) there: usize,
+    pub(crate) there: usize,
     /// Those of them that this end does not have in another form either.
-    pub(super) new: Vec<Title>,
+    pub(crate) new: Vec<Title>,
 }
 
 impl Apart {
@@ -116,7 +116,7 @@ impl Apart {
     /// A commit that was rebased or amended has another id, but still the same author
     /// and time of writing. And if any commit here has exactly the files of the
     /// other end, nothing of it is missing, however the commits are cut.
-    pub(super) fn read(
+    pub(crate) fn read(
         repo: &gix::Repository,
         here: ObjectId,
         there: Option<ObjectId>,
@@ -172,7 +172,7 @@ fn origin(commit: &gix::Commit<'_>) -> gix::Result<(String, String)> {
 }
 
 /// Says how many commits there are.
-pub(super) fn commits(count: usize) -> String {
+pub(crate) fn commits(count: usize) -> String {
     match number(count) {
         one if one == "1" => "1 commit".to_owned(),
         number => format!("{number} commits"),
@@ -180,7 +180,7 @@ pub(super) fn commits(count: usize) -> String {
 }
 
 /// The number of commits, as far as they were counted.
-pub(super) fn number(count: usize) -> String {
+pub(crate) fn number(count: usize) -> String {
     let more = if count < MAX_COMMITS { "" } else { "+" };
     format!("{count}{more}")
 }

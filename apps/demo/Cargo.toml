@@ -18,27 +18,27 @@ semver = { workspace = true }
 gpui = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
-retrowork-assistant = { workspace = true }
-retrowork-cargo = { workspace = true }
-retrowork-comments = { workspace = true }
+retrowork-assistant = { workspace = true, features = ["window"] }
+retrowork-cargo = { workspace = true, features = ["window"] }
+retrowork-comments = { workspace = true, features = ["window"] }
 retrowork-comments-view = { workspace = true }
-retrowork-editor = { workspace = true }
-retrowork-file-finder = { workspace = true }
+retrowork-editor = { workspace = true, features = ["window"] }
+retrowork-file-finder = { workspace = true, features = ["window"] }
 retrowork-host = { workspace = true }
-retrowork-language-server = { workspace = true }
+retrowork-language-server = { workspace = true, features = ["window"] }
 retrowork-line-tests = { workspace = true }
-retrowork-local-history = { workspace = true }
-retrowork-ninja = { workspace = true }
+retrowork-local-history = { workspace = true, features = ["window"] }
+retrowork-ninja = { workspace = true, features = ["window"] }
 retrowork-log-stats = { workspace = true }
-retrowork-logs = { workspace = true }
-retrowork-platform = { workspace = true }
-retrowork-projects = { workspace = true }
-retrowork-remote = { workspace = true }
-retrowork-rust = { workspace = true }
-retrowork-suggestions = { workspace = true }
-retrowork-terminal = { workspace = true }
+retrowork-logs = { workspace = true, features = ["window"] }
+retrowork-platform = { workspace = true, features = ["window"] }
+retrowork-projects = { workspace = true, features = ["window"] }
+retrowork-remote = { workspace = true, features = ["window"] }
+retrowork-rust = { workspace = true, features = ["window"] }
+retrowork-suggestions = { workspace = true, features = ["window"] }
+retrowork-terminal = { workspace = true, features = ["window"] }
 retrowork-terminal-view = { workspace = true }
-retrowork-test-writer = { workspace = true }
+retrowork-test-writer = { workspace = true, features = ["window"] }
 retrowork-workbench = { workspace = true }
 sha2 = { workspace = true }
 

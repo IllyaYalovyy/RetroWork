@@ -41,7 +41,7 @@ const POLL_INTERVAL: Duration = Duration::from_secs(5);
 /// Events that may wait. When there are more, everything counts as changed.
 const MAX_EVENTS: usize = 1024;
 /// The most folders that are watched.
-pub(super) const MAX_FOLDERS: usize = 1024;
+pub(crate) const MAX_FOLDERS: usize = 1024;
 /// The most entries that are looked at to find them.
 const MAX_ENTRIES: usize = 32_768;
 
@@ -178,7 +178,7 @@ impl WatchPaths {
     /// The folders of the project and of its inputs, each before those in it, and at
     /// most `limit`. `visit` is called with each one before it is read, and returns
     /// whether it is taken care of. The second value tells whether all are.
-    pub(super) fn folders(
+    pub(crate) fn folders(
         &self,
         files: &Files,
         limit: usize,

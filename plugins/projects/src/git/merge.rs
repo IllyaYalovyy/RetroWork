@@ -20,7 +20,7 @@ const MAX_NOTE: u64 = 64 * 1024;
 
 /// An operation of Git that waits for the user.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) enum InProgress {
+pub(crate) enum InProgress {
     Merge,
     Rebase,
     CherryPick,
@@ -43,7 +43,7 @@ impl InProgress {
     }
 
     /// Its name, which is also the command of Git that goes on with it.
-    pub(super) fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Merge => "merge",
             Self::Rebase => "rebase",
@@ -53,65 +53,65 @@ impl InProgress {
     }
 
     /// Whether Git has a message for the commit that ends it.
-    pub(super) fn has_message(self) -> bool {
+    pub(crate) fn has_message(self) -> bool {
         self != Self::Rebase
     }
 }
 
 /// The content of a file as Git stores it, and whether it is a regular file.
-pub(super) type Version = (ObjectId, bool);
+pub(crate) type Version = (ObjectId, bool);
 
 /// What both sides of a merge started from, what the side has that is checked out,
 /// and what the other one has. Each is `None` if there was no such file.
-pub(super) type Versions = [Option<Version>; 3];
+pub(crate) type Versions = [Option<Version>; 3];
 
 /// A file that Git could not merge.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Unmerged {
-    pub(super) versions: Versions,
+pub(crate) struct Unmerged {
+    pub(crate) versions: Versions,
     /// Whether the user told Git what the file should be. Not all of it is told
     /// if the file on disk changed since.
-    pub(super) resolved: Staged,
+    pub(crate) resolved: Staged,
     /// Whether one side is to be taken as a whole, because the other one has no
     /// such file or because the file cannot be read as text.
-    pub(super) is_whole: bool,
+    pub(crate) is_whole: bool,
     /// The lines of each conflict that is left in the file on disk.
-    pub(super) conflicts: Vec<Range<usize>>,
+    pub(crate) conflicts: Vec<Range<usize>>,
 }
 
 impl Unmerged {
     /// Which of the two sides have the file.
-    pub(super) fn has_file(&self) -> [bool; 2] {
+    pub(crate) fn has_file(&self) -> [bool; 2] {
         [1, 2].map(|side| self.versions[side].is_some())
     }
 }
 
 /// What Git left to the user in a worktree.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Merge {
+pub(crate) struct Merge {
     /// The operation that waits for them. There is none after a stash that did not
     /// fit, for example.
-    pub(super) operation: Option<InProgress>,
+    pub(crate) operation: Option<InProgress>,
     /// What goes on, such as `Merging topic into main`.
-    pub(super) title: String,
+    pub(crate) title: String,
     /// What the user knows the two sides by. The first one is checked out.
-    pub(super) sides: [String; 2],
+    pub(crate) sides: [String; 2],
     /// The branch that a rebase works on. It is not checked out until that ends.
-    pub(super) branch: Option<String>,
+    pub(crate) branch: Option<String>,
     /// The first line of the message that Git has for the commit.
-    pub(super) message: Option<String>,
+    pub(crate) message: Option<String>,
     /// The files that Git could not merge, also those that are resolved by now.
-    pub(super) files: BTreeMap<RawPath, Unmerged>,
+    pub(crate) files: BTreeMap<RawPath, Unmerged>,
 }
 
 impl Merge {
     /// The files that are not resolved yet.
-    pub(super) fn unresolved(&self) -> impl Iterator<Item = (&RawPath, &Unmerged)> {
+    pub(crate) fn unresolved(&self) -> impl Iterator<Item = (&RawPath, &Unmerged)> {
         (self.files.iter()).filter(|(_, file)| file.resolved != Staged::Yes)
     }
 
     /// Says in a word or two what goes on.
-    pub(super) fn label(&self) -> &'static str {
+    pub(crate) fn label(&self) -> &'static str {
         match self.operation {
             Some(InProgress::Merge) => "Merging",
             Some(InProgress::Rebase) => "Rebasing",
@@ -123,20 +123,20 @@ impl Merge {
 
     /// Whether only going on makes the commit that waits for the files. A commit by
     /// hand would lose who wrote it, and amending would change the one before.
-    pub(super) fn makes_commit(&self) -> bool {
+    pub(crate) fn makes_commit(&self) -> bool {
         self.operation == Some(InProgress::Rebase) && !self.files.is_empty()
     }
 }
 
 /// What the user knows the branch by that is checked out in a worktree.
-pub(super) fn branch_name<'a>(status: &'a Status, merge: Option<&'a Merge>) -> &'a str {
+pub(crate) fn branch_name<'a>(status: &'a Status, merge: Option<&'a Merge>) -> &'a str {
     let rebased = merge.and_then(|merge| merge.branch.as_deref());
     rebased.unwrap_or(&status.branch)
 }
 
 /// Reads what waits for the user in the worktree of `repo`, which has the `status`
 /// that was read before.
-pub(super) fn read(
+pub(crate) fn read(
     place: &Place,
     repo: &gix::Repository,
     status: Option<&Status>,

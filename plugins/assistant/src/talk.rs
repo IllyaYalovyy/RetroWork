@@ -17,7 +17,10 @@ use retrowork_host::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{Answer, Heard, Topic, claude, codex, server, server::Server};
+use crate::{
+    Answer, Heard, Topic, claude, codex,
+    server::{self, Server},
+};
 
 /// How long a program may take to say why it stopped.
 pub(crate) const LAST_WORDS: Duration = Duration::from_millis(500);

@@ -14,11 +14,11 @@ use super::{repository::Baseline, without::undone};
 use crate::languages::language;
 
 /// Why there is no change to take a rule from.
-pub(super) const NO_CHANGE: &str = "Put the caret in changed lines first";
+pub(crate) const NO_CHANGE: &str = "Put the caret in changed lines first";
 
 /// What a text was changed from.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) enum Before {
+pub(crate) enum Before {
     /// The older text that a review shows.
     Text(Arc<str>),
     /// What Git has of the file.
@@ -27,12 +27,12 @@ pub(super) enum Before {
 
 /// Finds the rule that does elsewhere what was changed in a line of `file`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct FindRule {
-    pub(super) file: RawPath,
-    pub(super) text: EditorText,
-    pub(super) before: Before,
+pub(crate) struct FindRule {
+    pub(crate) file: RawPath,
+    pub(crate) text: EditorText,
+    pub(crate) before: Before,
     /// Counted from zero.
-    pub(super) line: usize,
+    pub(crate) line: usize,
 }
 
 impl Question for FindRule {

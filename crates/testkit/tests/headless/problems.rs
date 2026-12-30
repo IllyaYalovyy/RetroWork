@@ -3,8 +3,7 @@
 
 use super::*;
 use retrowork_platform::{
-    Severity, TextLine, TextPoint,
-    document_session::{Diagnostic, DiagnosticDetails},
+    DiagnosticDetails, Severity, TextLine, TextPoint, document_session::Diagnostic,
 };
 
 const FIRST: &str = "view.projects.problems.row.0";

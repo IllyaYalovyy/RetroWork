@@ -7,19 +7,35 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+default = ["window"]
+# What a window needs. The helper only has the works.
+window = [
+    "dep:fastrand",
+    "dep:glob",
+    "dep:retrowork-platform",
+    "dep:retrowork-projects",
+    "dep:semver",
+    "dep:serde_json",
+    "dep:shlex",
+    "dep:url",
+    "retrowork-platform/window",
+    "retrowork-projects/window",
+]
+
 [dependencies]
 crossbeam-channel = { workspace = true }
-fastrand = { workspace = true }
-glob = { workspace = true }
+fastrand = { workspace = true, optional = true }
+glob = { workspace = true, optional = true }
 retrowork-host = { workspace = true }
-retrowork-platform = { workspace = true }
-retrowork-projects = { workspace = true }
-semver = { workspace = true }
+retrowork-platform = { workspace = true, optional = true }
+retrowork-projects = { workspace = true, optional = true }
+semver = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_bytes = { workspace = true }
-serde_json = { workspace = true }
-shlex = { workspace = true }
-url = { workspace = true }
+serde_json = { workspace = true, optional = true }
+shlex = { workspace = true, optional = true }
+url = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

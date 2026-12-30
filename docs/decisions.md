@@ -2161,6 +2161,27 @@ own computer. All containers of that computer have the same type, and so have mo
 computers that a user reaches from there. Another one takes as long to build as the
 first, so it only comes with `--all-helpers`.
 
+**Why the modules have a feature `window`.** The helper used to compile all views and
+commands with the works, only for the linker to throw them away. Without them, and with
+the settings below, a clean build on the gate host takes 3:39 instead of 6:26 minutes, and
+the helper has 16.8 instead of 20.3 MB. A second crate for the works of each module would
+do the same, but there would be some fifteen more crates, and what a module shares between
+its two sides would have to be public. A work that uses something of a window does not
+compile without the feature, and the gate runs Clippy on the helper in that form. Some
+types that both sides share have methods that only the window calls. There the crate allows
+code that nobody uses when it is built without the feature, because a new method for a
+view must not break the helper. With the feature the compiler still finds such code.
+
+**Why the works pass on the messages of a debug adapter as JSON.** Only the window looks
+into them. When the works read them as the types of the crate `dap`, that alone was 40 %
+of the code that the compiler generated for the platform.
+
+**Why the helper is compiled in few pieces.** Cargo splits each crate of a release build
+into 16 pieces to use more cores. Each piece has its own copy of generic code, so the
+platform took 88 seconds of processor time instead of 24. The helper has almost 300
+crates, which keep the cores busy without that. Only Projects, which is finished last,
+has four pieces.
+
 **Why the user's own `ssh`.** It knows the user's keys, agent, jump hosts and settings. A
 library would know a part of them and would have to be kept safe by us. Only the limit for
 an attempt is ours. `ConnectTimeout` also counts the time in which the user types a password

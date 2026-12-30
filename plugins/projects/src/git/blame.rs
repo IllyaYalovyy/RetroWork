@@ -28,11 +28,11 @@ use super::{
 /// Finds the commit that last changed a line of a file.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct FindOrigin {
-    pub(super) path: RawPath,
+    pub(crate) path: RawPath,
     /// The file as it is in the editor, saved or not.
-    pub(super) text: EditorText,
+    pub(crate) text: EditorText,
     /// Counted from one.
-    pub(super) line: usize,
+    pub(crate) line: usize,
 }
 
 /// Lets one line be looked up at a time. Going back through a long history takes a
@@ -81,18 +81,18 @@ pub(crate) enum Origin {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Authored {
     /// The full id in hexadecimal digits.
-    pub(super) id: String,
+    pub(crate) id: String,
     /// The author's name, as the repository's mailmap corrects it.
-    pub(super) author: String,
-    pub(super) time: Time,
+    pub(crate) author: String,
+    pub(crate) time: Time,
     /// The first paragraph of the message.
-    pub(super) summary: String,
-    pub(super) body: String,
+    pub(crate) summary: String,
+    pub(crate) body: String,
 }
 
 impl Authored {
     /// Reads who made a commit and why, with the names from `mailmap`.
-    pub(super) fn of(
+    pub(crate) fn of(
         commit: &gix::Commit<'_>,
         mailmap: &gix::mailmap::Snapshot,
     ) -> gix::Result<Self> {

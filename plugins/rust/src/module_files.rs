@@ -1,31 +1,7 @@
-//! Knows the files of a module, and renames them together with the code that names it.
+//! The files of a module.
 
-use std::{
-    path::{Path, PathBuf},
-    rc::Rc,
-};
-
+use crate::{Path, PathBuf};
 use retrowork_host::files::Files;
-use retrowork_language_server::Assist;
-use retrowork_platform::{CommandContext, CommandError};
-use retrowork_projects::{References, RenameAlone};
-
-pub(crate) struct ModuleFiles(pub(crate) Rc<Assist>);
-
-impl References for ModuleFiles {
-    fn check(&self, source: &Path) -> Result<(), String> {
-        self.0.can_rename_file(source)
-    }
-
-    fn rename(
-        &self,
-        parts: Vec<(PathBuf, PathBuf)>,
-        alone: RenameAlone,
-        cx: &mut CommandContext<'_>,
-    ) -> Result<(), CommandError> {
-        self.0.rename_files(parts, alone, cx)
-    }
-}
 
 /// What a module consists of, with the paths that this gets when its file or
 /// folder `path` gets the path `destination`: its own source, if that is not

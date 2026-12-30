@@ -48,9 +48,9 @@ use crate::{
     config_files::{ConfigFiles, Text, TextsAt},
     host::Host,
     id::ModuleId,
-    model::Tone,
     services::ModuleResource,
     shell::Shell,
+    text::Tone,
 };
 
 /// Where a project keeps its settings, relative to the project folder.

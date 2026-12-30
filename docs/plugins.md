@@ -201,7 +201,7 @@ that it ends in `.json`. RetroWork shows the change at once.
 
 Support for a build tool is a bundled module that depends on
 `retrowork.projects` and registers a `ProjectProvider` with the
-`ProjectRegistry` service during activation. In `Module::works` it shares the same
+`ProjectRegistry` service during activation. In its function `works` it shares the same
 provider with `share_provider`, for what runs beside the files. Cargo and Ninja are
 working examples. Providers describe discovery invocations, parse captured output,
 declare actions, check availability, plan invocations and interpret output.
@@ -265,7 +265,7 @@ is. A row of a source tree can be renamed if `TargetSourceTree::names` has its f
 or folder.
 
 A language module adds a `Language` for its file extension with `share_language` in
-`Module::works`. Its `test_place` finds the declaration of a test by its full name, from
+its function `works`. Its `test_place` finds the declaration of a test by its full name, from
 the main file of a target, so that Test Results can open a test whose place the harness
 does not name.
 
@@ -395,8 +395,10 @@ increment in a key-down listener.
 
 A module never reads a file or starts a program on the thread of the window. It writes a
 `Work` or a `Question` (`retrowork_host::work`), a small serializable value whose `run`
-or `answer` gets the `Place` with the files, and names it in `Module::works`. In the
-window it asks with `cx.services.host()`, or `own_host()` for files that belong to the
+or `answer` gets the `Place` with the files, and names it in the function `works` of its
+crate, which `Module::works` calls. The helper calls it too, and is built without the
+feature `window` of the crate: a work must not use anything from `src/window`. In the
+window the module asks with `cx.services.host()`, or `own_host()` for files that belong to the
 user and not to the project:
 
 ```rust

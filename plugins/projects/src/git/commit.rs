@@ -19,11 +19,11 @@ use super::mutation::{News, Say, Writer, checked, git, input_file};
 /// Commits what is staged.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct MakeCommit {
-    pub(super) root: PathBuf,
+    pub(crate) root: PathBuf,
     /// Git has one of its own when this is empty, such as that of a merge.
-    pub(super) message: String,
+    pub(crate) message: String,
     /// Whether the commit takes the place of the last one.
-    pub(super) amend: bool,
+    pub(crate) amend: bool,
 }
 
 impl Work for MakeCommit {
@@ -74,7 +74,7 @@ pub(crate) struct LastCommit {
     id: String,
     /// The one before it, unless it is the first.
     before: Option<String>,
-    pub(super) message: String,
+    pub(crate) message: String,
 }
 
 impl LastCommit {
@@ -99,14 +99,14 @@ impl LastCommit {
         })
     }
 
-    pub(super) fn subject(&self) -> &str {
+    pub(crate) fn subject(&self) -> &str {
         self.message.lines().next().unwrap_or("No message")
     }
 }
 
 /// Reads the last commit in the worktree at this root, which is to be taken back.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct ReadLastCommit(pub(super) PathBuf);
+pub(crate) struct ReadLastCommit(pub(crate) PathBuf);
 
 impl Question for ReadLastCommit {
     const NAME: &'static str = "read the last commit";
@@ -125,8 +125,8 @@ impl Question for ReadLastCommit {
 /// `last` is not its last one any more.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct UndoCommit {
-    pub(super) root: PathBuf,
-    pub(super) last: LastCommit,
+    pub(crate) root: PathBuf,
+    pub(crate) last: LastCommit,
 }
 
 impl Question for UndoCommit {

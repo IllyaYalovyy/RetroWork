@@ -9,8 +9,8 @@ publish.workspace = true
 
 [dependencies]
 gpui = { workspace = true }
-retrowork-platform = { workspace = true }
-retrowork-terminal = { workspace = true }
+retrowork-platform = { workspace = true, features = ["window"] }
+retrowork-terminal = { workspace = true, features = ["window"] }
 retrowork-workbench = { workspace = true }
 semver = { workspace = true }
 

@@ -6,16 +6,16 @@ use retrowork_host::{place::Place, work::Works};
 
 use crate::{
     FindCoveringTests, Project, ProjectProvider,
-    actions::{RunTool, ShowDocumentation},
     configurations::{KeepLocal, ReadLocal},
     dependencies::FindManifests,
     discovery::OpenFolder,
     files::{Delete, FindDestination, FindModule, MakeFolder},
     git,
     languages::FindTest,
-    launch_save::CheckLinks,
+    links::CheckLinks,
     navigation::{ReadFolder, ReadFolders},
-    refresh::{FindBoundaries, ReadProject, WatchProject},
+    refresh::{boundaries::FindBoundaries, read::ReadProject, watch::WatchProject},
+    run::{RunTool, ShowDocumentation},
     terminal::{FindTerminalCommand, OpenTerminal},
 };
 

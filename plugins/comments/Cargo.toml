@@ -7,24 +7,39 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+default = ["window"]
+# What a window needs. The helper only has the works.
+window = [
+    "dep:nucleo",
+    "dep:retrowork-assistant",
+    "dep:retrowork-projects",
+    "dep:semver",
+    "dep:url",
+    "retrowork-assistant/window",
+    "retrowork-editor/window",
+    "retrowork-platform/window",
+    "retrowork-projects/window",
+]
+
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["serde", "std"] }
 crossbeam-channel = { workspace = true }
-gix-discover = "0.57"
+gix-discover = { version = "0.57", features = ["sha1", "sha256"] }
 notify = { workspace = true }
-nucleo = { workspace = true }
-retrowork-assistant = { workspace = true }
+nucleo = { workspace = true, optional = true }
+retrowork-assistant = { workspace = true, optional = true }
 retrowork-editor = { workspace = true }
 retrowork-host = { workspace = true }
 retrowork-platform = { workspace = true }
-retrowork-projects = { workspace = true }
+retrowork-projects = { workspace = true, optional = true }
 ropey = { workspace = true }
-semver = { workspace = true }
+semver = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 similar = { workspace = true }
-url = { workspace = true }
+url = { workspace = true, optional = true }
 uuid = { version = "1", features = ["v7"] }
 
 [dev-dependencies]

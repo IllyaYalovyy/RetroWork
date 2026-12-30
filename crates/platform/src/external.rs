@@ -49,34 +49,23 @@
 //! - The plugin's stderr is discarded.
 
 use std::{
-    cell::{Cell, RefCell},
-    collections::{HashMap, VecDeque},
+    collections::VecDeque,
     io::{self, BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
-    rc::Rc,
     thread,
     time::{Duration, Instant},
 };
 
 use crossbeam_channel::{Receiver, Sender, TryRecvError, TrySendError, bounded, never, select};
 use retrowork_host::{
-    files::Files,
     place::Place,
     task::{Process, ProcessSpec},
-    work::{Link, Lost, Told, Work},
+    work::{Link, Lost, Work},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 
-use crate::{
-    activation::ActivationContext,
-    command::{CommandContext, CommandDefinition},
-    core::VIEW_OUTPUT,
-    host::{Host, Running},
-    id::{CommandId, DocumentKind, ModuleId, ViewId},
-    model::Tone,
-    module::ActivationError,
-};
+use crate::id::{CommandId, ModuleId};
 
 /// Version of the wire protocol described in the module documentation.
 pub const PROTOCOL_VERSION: u32 = 0;
@@ -92,6 +81,12 @@ pub const MAX_EXPORTED_ROWS: usize = 5000;
 pub const MAX_QUEUED_REQUESTS: usize = 4;
 /// Plugin messages buffered before the plugin blocks on its stdout.
 pub const READ_BUFFER_MESSAGES: usize = 8;
+
+#[cfg(feature = "window")]
+mod plugin;
+
+#[cfg(feature = "window")]
+pub(crate) use plugin::{ProcessHost, RequiredDocument, find_program, register_command};
 
 const UNASKED: &str = "the plugin sent output that was not a reply to a request";
 
@@ -493,70 +488,6 @@ fn parse_message(line: &str) -> Result<PluginMessage, PluginError> {
     })
 }
 
-type Done = Box<dyn FnOnce(Result<Vec<Effect>, PluginError>, &mut CommandContext<'_>)>;
-
-/// Starts a plugin's process when a command first needs it, and hands each reply
-/// to the command that asked.
-pub(crate) struct ProcessHost {
-    host: Host,
-    process: PluginProcess,
-    running: RefCell<Option<Running<Invoke>>>,
-    asked: RefCell<HashMap<u64, Done>>,
-    next_request: Cell<u64>,
-}
-
-impl ProcessHost {
-    pub(crate) fn new(host: Host, process: PluginProcess) -> Self {
-        Self {
-            host,
-            process,
-            running: RefCell::default(),
-            asked: RefCell::default(),
-            next_request: Cell::new(1),
-        }
-    }
-
-    /// Sends a request. `done` is called later, unless the application exits before.
-    fn submit(self: &Rc<Self>, command: CommandId, context: Value, done: Done) {
-        let request = self.next_request.replace(self.next_request.get() + 1);
-        self.asked.borrow_mut().insert(request, done);
-        let mut running = self.running.borrow_mut();
-        let process = running.get_or_insert_with(|| {
-            let host = Rc::downgrade(self);
-            self.host.start(self.process.clone(), move |told, cx| {
-                if let Some(host) = host.upgrade() {
-                    host.told(told, cx);
-                }
-            })
-        });
-        process.send(Invoke {
-            request,
-            command,
-            context,
-        });
-    }
-
-    fn told(&self, told: Told<Reply, Option<Lost>>, cx: &mut CommandContext<'_>) {
-        match told {
-            Told::Event(Reply { request, result }) => {
-                let done = self.asked.borrow_mut().remove(&request);
-                if let Some(done) = done {
-                    done(result, cx);
-                }
-            }
-            Told::Ended(lost) => {
-                self.running.take();
-                let error = lost.map_or(PluginError::ShutDown, |lost| {
-                    PluginError::Reported(lost.to_string())
-                });
-                for (_, done) in self.asked.take() {
-                    done(Err(error.clone()), cx);
-                }
-            }
-        }
-    }
-}
-
 /// Reads one line of at most [`MAX_MESSAGE_BYTES`]. `Ok(None)` is end of input.
 fn read_message(reader: &mut impl BufRead) -> io::Result<Option<String>> {
     let mut line = Vec::new();
@@ -612,109 +543,6 @@ fn truncate(text: &str, max_bytes: usize) -> String {
         end -= 1;
     }
     format!("{}…", &text[..end])
-}
-
-/// Finds the executable a process package names.
-pub(crate) fn find_program(
-    files: &Files,
-    package_dir: &Path,
-    command: &str,
-) -> Result<PathBuf, String> {
-    let direct = Path::new(command);
-    if direct.is_absolute() {
-        return files
-            .is_file(direct)
-            .then(|| direct.to_owned())
-            .ok_or_else(|| format!("executable `{command}` does not exist"));
-    }
-    let in_package = package_dir.join(command);
-    if files.is_file(&in_package) {
-        return Ok(in_package);
-    }
-    let beside_host = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|parent| parent.join(command)));
-    match beside_host {
-        Some(path) if files.is_file(&path) => Ok(path),
-        _ => Err(format!(
-            "executable `{command}` was not found in {} or next to the application",
-            package_dir.display()
-        )),
-    }
-}
-
-/// An optional active document kind required by a process command.
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct RequiredDocument {
-    kind: DocumentKind,
-    reason: String,
-}
-
-/// Registers `command` so that invoking it asks the plugin behind `host`.
-pub(crate) fn register_command(
-    cx: &mut ActivationContext<'_>,
-    host: &Rc<ProcessHost>,
-    command: &CommandId,
-    title: &str,
-    required: Option<RequiredDocument>,
-) -> Result<(), ActivationError> {
-    let host = Rc::clone(host);
-    let plugin = cx.module().clone();
-    let id = command.clone();
-    let title = title.to_owned();
-    let mut definition = CommandDefinition::new(command.clone(), title.clone(), move |cx| {
-        let document = cx.shell.active_document().map(|document| {
-            json!({
-                "kind": document.kind.as_str(),
-                "resource": document.resource,
-                "title": document.title,
-                "data": document.provider.export(MAX_EXPORTED_ROWS),
-            })
-        });
-        cx.shell.set_status(format!("Running {title}…"));
-        cx.shell
-            .trace_mut()
-            .record("plugin.invoked", format!("{plugin} {id}"));
-        let (plugin, title) = (plugin.clone(), title.clone());
-        let done = move |result, cx: &mut CommandContext<'_>| match result {
-            Ok(effects) => {
-                for effect in effects {
-                    match effect {
-                        Effect::Output { lines } => {
-                            for line in lines {
-                                cx.shell.output().append(line, Tone::Normal);
-                            }
-                            cx.shell.show_view(ViewId::literal(VIEW_OUTPUT));
-                        }
-                        Effect::Status { text } => cx.shell.set_status(text),
-                    }
-                }
-                (cx.shell.trace_mut()).record("plugin.completed", plugin.as_str());
-            }
-            Err(error) => {
-                let message = format!("{title} failed (plugin `{plugin}`): {error}");
-                cx.shell.trace_mut().record("plugin.failed", &message);
-                cx.shell.show_view(ViewId::literal(VIEW_OUTPUT));
-                cx.shell.report_failure(message);
-            }
-        };
-        host.submit(id.clone(), json!({ "document": document }), Box::new(done));
-        Ok(())
-    });
-    if let Some(required) = required {
-        definition = definition.available_when(move |shell, _, _| {
-            if shell
-                .active_document()
-                .is_some_and(|doc| doc.kind == required.kind)
-            {
-                Ok(())
-            } else {
-                Err(required.reason.clone())
-            }
-        });
-    }
-    cx.register_command(definition)
 }
 
 #[cfg(test)]

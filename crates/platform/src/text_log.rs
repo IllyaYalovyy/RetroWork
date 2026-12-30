@@ -13,7 +13,7 @@ use retrowork_host::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::model::Tone;
+use crate::text::Tone;
 
 /// A line of text that a view shows.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]

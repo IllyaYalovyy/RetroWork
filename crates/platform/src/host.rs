@@ -19,11 +19,10 @@ use std::{
 use crossbeam_channel::{Receiver, bounded};
 use retrowork_host::{
     Route,
-    place::Place,
-    work::{Handle, Link, Lost, Message, Never, Sink, Told, Work},
+    work::{Handle, Lost, Message, Never, Sink, Told, Work},
 };
-use serde::{Deserialize, Serialize};
 
+pub use crate::rest::Rest;
 use crate::{CommandContext, services::Inbox};
 
 /// Most messages of a work that wait for the window. The work waits with more.
@@ -235,24 +234,6 @@ impl Host {
             posted.is_ok()
         })
     }
-}
-
-/// Lets some time pass. Asked on the computer of the user, it is a timer.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct Rest(pub Duration);
-
-impl Work for Rest {
-    const NAME: &'static str = "rest";
-    type Request = Never;
-    type Event = Never;
-    type Answer = ();
-
-    fn run(self, _: &Place, link: &Link<Never, Never>) {
-        // The channel closes when nobody waits any more.
-        let _ = link.requests().recv_timeout(self.0);
-    }
-
-    fn lost(_: Lost) {}
 }
 
 /// Counts as a message that waits for the window until it is dropped.

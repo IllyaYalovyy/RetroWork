@@ -1,15 +1,16 @@
 //! Editable snapshots with one outstanding save and an independently tracked baseline.
 
 use crate::{
-    CommandError, ModuleId, PlacedGutterMark, Severity, TextLine, TextPoint,
+    CommandError, DiagnosticDetails, Fix, ModuleId, PlacedGutterMark, Severity, TextPoint,
     diagnostics::{self, Diagnostics},
-    document_file::{Baseline, Destination, Digest, Disk, DocumentFile, FileIdentity, Replacement},
+    document_file::{
+        Baseline, Destination, Digest, Disk, DocumentFile, FileIdentity, Replacement, SaveError,
+        SaveFile,
+    },
     gutter::GutterMarks,
-    recovery::RecoveredText,
+    recovery::{RecoveredText, Unsaved},
 };
-use retrowork_host::{RawPath, files::Files};
 use ropey::Rope;
-use serde::{Deserialize, Serialize};
 use std::{
     cell::RefCell,
     collections::BTreeMap,
@@ -186,58 +187,6 @@ pub struct Diagnostic {
     pub details: Arc<DiagnosticDetails>,
 }
 
-/// What a tool reported about a problem besides its message. Shared, so
-/// that copying a list of problems does not copy their reports.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct DiagnosticDetails {
-    /// The tool's name for this kind of problem, such as `E0308`.
-    pub code: Option<String>,
-    /// Address of a page that explains the code.
-    pub link: Option<String>,
-    /// The tool's own explanation of the code, as Markdown.
-    pub explanation: Option<String>,
-    /// The whole report as the tool printed it.
-    pub rendered: Vec<TextLine>,
-    /// Labelled places, notes, help and suggestions, in the tool's order.
-    pub related: Vec<RelatedInformation>,
-    /// Changes of the file with the problem that the tool suggests.
-    /// [`DocumentSession::fixes`] has them for the text as it is now.
-    pub fixes: Vec<Fix>,
-}
-
-/// A change of a file that a tool suggests for a problem in it.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct Fix {
-    /// What it does, in the words of the tool.
-    pub title: String,
-    /// What to replace, in the order of the text and without overlap.
-    pub parts: Vec<FixPart>,
-}
-
-/// Text that a [`Fix`] replaces.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct FixPart {
-    /// Where the old text starts.
-    pub start: TextPoint,
-    /// Where the old text ends; not part of it.
-    pub end: TextPoint,
-    /// The lines that the old text is in, as the tool read them.
-    pub lines: Vec<String>,
-    /// The new text.
-    pub text: String,
-}
-
-/// One remark of a [`DiagnosticDetails`], possibly about another place.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct RelatedInformation {
-    /// The kind of remark, such as `note` or `help`; empty for a label of a place.
-    pub kind: String,
-    /// What the remark says.
-    pub message: String,
-    /// The file and the point that the remark is about.
-    pub place: Option<(RawPath, TextPoint)>,
-}
-
 /// Lines that a plugin sets apart with a light background.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LineTint {
@@ -330,23 +279,6 @@ impl State {
     }
 }
 
-/// Unsaved edits and the saved text they started from.
-#[derive(Clone, Debug)]
-pub struct Unsaved {
-    /// Changes whenever the edited text changes.
-    pub revision: u64,
-    /// Changes whenever the saved text changes.
-    pub baseline: u64,
-    /// The edited text.
-    pub text: Rope,
-    /// The saved text the edits are measured against.
-    pub saved: Rope,
-    /// The digest of the saved text recovered edits started from, when the
-    /// file no longer has that text. Storing it keeps the conflict across
-    /// another interruption.
-    pub stale_baseline: Option<String>,
-}
-
 /// What [`DocumentSession::recover`] did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RecoveryOutcome {
@@ -357,66 +289,6 @@ pub enum RecoveryOutcome {
     Stale,
     /// The file already contains the recovered text; nothing changed.
     AlreadySaved,
-}
-
-/// Why a document could not be saved.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SaveError {
-    /// The reason for display.
-    pub message: String,
-    /// The required path that leads to another file by now, when that is the reason.
-    pub changed_alias: Option<PathBuf>,
-}
-
-impl From<String> for SaveError {
-    fn from(message: String) -> Self {
-        Self {
-            message,
-            changed_alias: None,
-        }
-    }
-}
-
-/// Writes the text of a document. This is the part of a save that runs beside the
-/// files.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct SaveFile {
-    file: Baseline,
-    destination: Option<Destination>,
-    aliases: Vec<PathBuf>,
-    text: String,
-}
-
-impl SaveFile {
-    /// Writes the text and describes the file that has it now. The result is for
-    /// [`PendingSave::finish`].
-    pub fn write(self, files: &Files) -> Result<Baseline, SaveError> {
-        let Self {
-            mut file,
-            destination,
-            aliases,
-            text,
-        } = self;
-        let is_elsewhere = |alias: &PathBuf| {
-            !(files.canonicalize(alias)).is_ok_and(|target| target == file.path())
-        };
-        if let Some(alias) = aliases.into_iter().find(is_elsewhere) {
-            return Err(SaveError {
-                message: format!(
-                    "{} no longer points to this file. Reopen the workspace path and retry",
-                    alias.display()
-                ),
-                changed_alias: Some(alias),
-            });
-        }
-        match &destination {
-            Some(Destination::New(path)) => file.save_as(files, path, &text),
-            Some(Destination::Existing(target)) => file.overwrite(files, target, &text),
-            None => file.save(files, &text),
-        }
-        .map_err(|error| SaveError::from(error.to_string()))?;
-        Ok(file)
-    }
 }
 
 /// A save that has not finished. Meanwhile the document takes edits, but no other

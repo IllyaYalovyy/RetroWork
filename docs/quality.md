@@ -12,7 +12,7 @@ its step with an installation hint.
 | Build prerequisites | `scripts/prereqs.sh build` | a compiler, a Rust target for the helpers, OpenSSH, Podman, Ninja, `pkg-config` module, rustfmt, Clippy or cargo-nextest is missing |
 | Formatting | `cargo fmt --all -- --check` | any file is not formatted |
 | Lints | `cargo clippy --workspace --all-targets -- -D warnings` | any warning |
-| Helper for 64-bit ARM | `cargo check -p retrowork-helper --target aarch64-unknown-linux-musl` | it does not compile |
+| Helper as it is installed | `cargo clippy -p retrowork-helper --target aarch64-unknown-linux-musl -- -D warnings` | it does not compile, for example because a work uses something that only a window has, or Clippy warns |
 | API documentation | `cargo doc --workspace --no-deps` with `scripts/rustdoc-check.sh` as rustdoc, which writes no pages | broken intra-doc links or other rustdoc warnings |
 | Choice | `retrowork-choose` | nothing can tell which tests the change can break. The UI tests that it can break run right after this, all others at their usual place |
 | Tests | `cargo test`, `cargo nextest run` | any unit, contract, process-plugin, headless GPUI or source-rule test fails. The headless GPUI tests reach the files and programs of their projects through a connection |

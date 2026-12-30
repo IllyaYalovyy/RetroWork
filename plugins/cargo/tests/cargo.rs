@@ -3169,6 +3169,7 @@ fn smoke() {
         assert!(source.status().dirty);
         assert_eq!(source.text().to_string(), edited);
 
+        wait_for_lock_file(&mut platform);
         let later_edit = format!("{edited}\n# later edit\n");
         source.edit(later_edit.as_str().into());
         let mark = platform.shell().trace().last_seq();
@@ -3409,6 +3410,7 @@ fn build_stages_an_invalid_path_dependency_after_saving_the_referring_manifest()
         corrected
     );
 
+    wait_for_lock_file(&mut platform);
     let local_edit = format!("{corrected}\n# keep this edit unsaved\n");
     local_tab.edit(local_edit.as_str().into());
     alpha_tab.edit(original.as_str().into());
@@ -3436,6 +3438,20 @@ fn build_stages_an_invalid_path_dependency_after_saving_the_referring_manifest()
     );
     assert!(local_tab.status().dirty);
     assert_eq!(local_tab.text().to_string(), local_edit);
+}
+
+/// Waits until Projects has read the lock file that the first run of Cargo wrote. A project
+/// that changes while a launch waits for an answer stops the launch.
+fn wait_for_lock_file(platform: &mut Platform) {
+    settle(
+        platform,
+        "Projects knows the lock file",
+        Duration::from_secs(10),
+        |platform| {
+            let project = workspace(platform).project().unwrap();
+            project.workspace.as_ref().unwrap().warning.is_none()
+        },
+    );
 }
 
 fn wait_for_build(platform: &mut Platform, mark: u64) {

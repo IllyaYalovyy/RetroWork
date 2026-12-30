@@ -10,11 +10,11 @@ publish.workspace = true
 [dependencies]
 retrowork-host = { workspace = true }
 image = { workspace = true }
-retrowork-cargo = { workspace = true }
+retrowork-cargo = { workspace = true, features = ["window"] }
 retrowork-demo = { workspace = true }
-retrowork-logs = { workspace = true }
-retrowork-platform = { workspace = true }
-retrowork-projects = { workspace = true }
+retrowork-logs = { workspace = true, features = ["window"] }
+retrowork-platform = { workspace = true, features = ["window"] }
+retrowork-projects = { workspace = true, features = ["window"] }
 retrowork-workbench = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -29,19 +29,19 @@ retrowork-platform = { workspace = true, features = ["test-support"] }
 # Enables GPUI's headless test platform for the tests in `tests/` only; the
 # end-to-end runner and the demo executable are built without it.
 gpui = { workspace = true, features = ["test-support"] }
-retrowork-assistant = { workspace = true }
-retrowork-comments = { workspace = true }
-retrowork-editor = { workspace = true }
-retrowork-file-finder = { workspace = true }
-retrowork-language-server = { workspace = true }
+retrowork-assistant = { workspace = true, features = ["window"] }
+retrowork-comments = { workspace = true, features = ["window"] }
+retrowork-editor = { workspace = true, features = ["window"] }
+retrowork-file-finder = { workspace = true, features = ["window"] }
+retrowork-language-server = { workspace = true, features = ["window"] }
 retrowork-line-tests = { workspace = true }
-retrowork-local-history = { workspace = true }
+retrowork-local-history = { workspace = true, features = ["window"] }
 retrowork-log-stats = { workspace = true }
-retrowork-rust = { workspace = true }
-retrowork-suggestions = { workspace = true }
-retrowork-terminal = { workspace = true }
+retrowork-rust = { workspace = true, features = ["window"] }
+retrowork-suggestions = { workspace = true, features = ["window"] }
+retrowork-terminal = { workspace = true, features = ["window"] }
 retrowork-terminal-view = { workspace = true }
-retrowork-test-writer = { workspace = true }
+retrowork-test-writer = { workspace = true, features = ["window"] }
 semver = { workspace = true }
 
 [lints]

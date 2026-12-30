@@ -22,10 +22,8 @@ use ec4rs::{
     property::{EndOfLine, FinalNewline, IndentSize, IndentStyle, TabWidth, TrimTrailingWs},
 };
 use retrowork_host::files::Files;
-use retrowork_platform::{Indentation, IndentationOrigin, LineBreak};
+use retrowork_platform::{IndentationOrigin, LineBreak};
 use serde::{Deserialize, Serialize};
-
-use crate::line_ends::{LineEnds, Trimmed};
 
 /// Largest `.editorconfig`, `rustfmt.toml` or `.rustfmt.toml` that is read,
 /// in bytes. A larger file is ignored.
@@ -34,25 +32,16 @@ const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 /// Widest level accepted from a file; wider values are shortened to it.
 pub(crate) const MAX_WIDTH: usize = 16;
 
-/// Names of the files whose change can change what is decided for other files.
-pub(crate) fn is_config_file(path: &Path) -> bool {
-    path.file_name().is_some_and(|name| {
-        [".editorconfig", "rustfmt.toml", ".rustfmt.toml"]
-            .iter()
-            .any(|config| name == *config)
-    })
-}
-
 /// What the configuration files of one source file decide. A part they leave
 /// open is `None` and comes from the settings.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct FileConfig {
-    width: Option<usize>,
-    tabs: Option<bool>,
-    origin: Option<IndentationOrigin>,
-    trims_lines: Option<bool>,
-    final_break: Option<bool>,
-    line_break: Option<LineBreak>,
+    pub(crate) width: Option<usize>,
+    pub(crate) tabs: Option<bool>,
+    pub(crate) origin: Option<IndentationOrigin>,
+    pub(crate) trims_lines: Option<bool>,
+    pub(crate) final_break: Option<bool>,
+    pub(crate) line_break: Option<LineBreak>,
     /// Why a configuration file was ignored, one line each.
     pub(crate) problems: Vec<String>,
 }
@@ -88,18 +77,6 @@ impl FileConfig {
             found.read_rustfmt(files, path);
         }
         found
-    }
-
-    /// Completes what the files leave open with the convention of a language.
-    pub(crate) fn or_convention(mut self, convention: Option<(usize, bool)>) -> Self {
-        if let Some((width, tabs)) = convention
-            && (self.width.is_none() || self.tabs.is_none())
-        {
-            self.width = self.width.or(Some(width));
-            self.tabs = self.tabs.or(Some(tabs));
-            self.origin = self.origin.or(Some(IndentationOrigin::Language));
-        }
-        self
     }
 
     /// Takes over the parts a file sets, replacing those of lower precedence.
@@ -148,25 +125,6 @@ impl FileConfig {
             }
         }
         None
-    }
-
-    /// The ends of the lines for these files and the editor settings.
-    pub(crate) fn line_ends(&self, settings: LineEnds) -> LineEnds {
-        let trimmed = |trims| if trims { Trimmed::All } else { Trimmed::None };
-        LineEnds {
-            trimmed: self.trims_lines.map_or(settings.trimmed, trimmed),
-            final_break: self.final_break.unwrap_or(settings.final_break),
-            line_break: self.line_break.or(settings.line_break),
-        }
-    }
-
-    /// The indentation for these files and the editor settings.
-    pub(crate) fn apply(&self, width: usize, tabs: bool) -> Indentation {
-        Indentation {
-            width: self.width.unwrap_or(width),
-            tabs: self.tabs.unwrap_or(tabs),
-            origin: self.origin.unwrap_or_default(),
-        }
     }
 }
 
@@ -232,9 +190,21 @@ fn editorconfig_properties(files: &Files, path: &Path, problems: &mut Vec<String
     properties
 }
 
+/// Names of the files whose change can change what is decided for other files.
+#[cfg(feature = "window")]
+pub(crate) fn is_config_file(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| {
+        [".editorconfig", "rustfmt.toml", ".rustfmt.toml"]
+            .iter()
+            .any(|config| name == *config)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::window::line_ends::{LineEnds, Trimmed};
+    use retrowork_platform::Indentation;
     use std::{fs, sync::Arc};
 
     fn read(path: &Path) -> FileConfig {

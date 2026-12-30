@@ -34,21 +34,21 @@ const DEBOUNCE: Duration = Duration::from_millis(120);
 
 /// What Git has of the open projects.
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Repositories {
+pub(crate) struct Repositories {
     /// The worktree of each project that was read.
-    pub(super) projects: BTreeMap<PathBuf, Result<Option<PathBuf>, String>>,
-    pub(super) worktrees: BTreeMap<PathBuf, Result<Status, String>>,
+    pub(crate) projects: BTreeMap<PathBuf, Result<Option<PathBuf>, String>>,
+    pub(crate) worktrees: BTreeMap<PathBuf, Result<Status, String>>,
     /// What Git left to the user in each worktree.
-    pub(super) merges: BTreeMap<PathBuf, Result<Option<Arc<Merge>>, String>>,
+    pub(crate) merges: BTreeMap<PathBuf, Result<Option<Arc<Merge>>, String>>,
     /// How the branch of each worktree differs from the remote one, or why it cannot
     /// be pushed.
-    pub(super) upstreams: BTreeMap<PathBuf, Result<Arc<Upstream>, String>>,
+    pub(crate) upstreams: BTreeMap<PathBuf, Result<Arc<Upstream>, String>>,
 }
 
 impl Repositories {
     /// Reads the worktrees of `projects`, with the remote side of their branches as well
     /// if there is what was read `before`.
-    pub(super) fn read<'p>(
+    pub(crate) fn read<'p>(
         place: &Place,
         projects: impl IntoIterator<Item = &'p PathBuf>,
         before: Option<&Self>,
@@ -99,25 +99,25 @@ impl Repositories {
     }
 
     /// Returns no identities when the scan could not rule out more aliases.
-    pub(super) fn linked_files(&self, root: &Path) -> Option<Arc<[Identity]>> {
+    pub(crate) fn linked_files(&self, root: &Path) -> Option<Arc<[Identity]>> {
         let status = self.worktrees.get(root)?.as_ref().ok()?;
         (!status.limited).then(|| status.linked_files.clone())
     }
 
-    pub(super) fn merge(&self, root: &Path) -> Option<&Arc<Merge>> {
+    pub(crate) fn merge(&self, root: &Path) -> Option<&Arc<Merge>> {
         self.merges.get(root)?.as_ref().ok()?.as_ref()
     }
 
-    pub(super) fn upstream(&self, root: &Path) -> Option<&Arc<Upstream>> {
+    pub(crate) fn upstream(&self, root: &Path) -> Option<&Arc<Upstream>> {
         self.upstreams.get(root)?.as_ref().ok()
     }
 
     /// The commit that is checked out in the worktree at `root`.
-    pub(super) fn checked_out(&self, root: &Path) -> Option<gix::ObjectId> {
+    pub(crate) fn checked_out(&self, root: &Path) -> Option<gix::ObjectId> {
         self.worktrees.get(root)?.as_ref().ok()?.commit
     }
 
-    pub(super) fn status_for_project(&self, project: &Path) -> Option<Result<&Status, &str>> {
+    pub(crate) fn status_for_project(&self, project: &Path) -> Option<Result<&Status, &str>> {
         match self.projects.get(project)? {
             Ok(Some(root)) => self
                 .worktrees
@@ -128,7 +128,7 @@ impl Repositories {
         }
     }
 
-    pub(super) fn worktree_for_project(&self, project: &Path) -> Option<(&Path, &Status)> {
+    pub(crate) fn worktree_for_project(&self, project: &Path) -> Option<(&Path, &Status)> {
         let root = self.projects.get(project)?.as_ref().ok()?.as_ref()?;
         let status = self.worktrees.get(root)?.as_ref().ok()?;
         Some((root, status))
@@ -137,38 +137,38 @@ impl Repositories {
 
 /// What the window shows of Git.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Interest {
+pub(crate) struct Interest {
     /// The roots of the open projects.
-    pub(super) projects: Vec<PathBuf>,
+    pub(crate) projects: Vec<PathBuf>,
     /// The file in front, whose lines get marks.
-    pub(super) source: Option<RawPath>,
+    pub(crate) source: Option<RawPath>,
     /// The worktrees under review.
-    pub(super) reviews: BTreeMap<PathBuf, Wanted>,
+    pub(crate) reviews: BTreeMap<PathBuf, Wanted>,
 }
 
 /// Asks for all that is new.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(super) struct Look {
+pub(crate) struct Look {
     /// Counts the requests.
-    pub(super) number: u64,
+    pub(crate) number: u64,
     /// What to follow from now on.
-    pub(super) interest: Interest,
+    pub(crate) interest: Interest,
     /// Whether the window has changed files or an index. Then everything is read now,
     /// and [`What::Looked`] tells the end of that.
-    pub(super) again: bool,
+    pub(crate) again: bool,
 }
 
 /// Something that Git says now.
 #[derive(Debug, Serialize, Deserialize)]
-pub(super) struct News {
+pub(crate) struct News {
     /// The number of the last request that came before it was read.
-    pub(super) seen: u64,
-    pub(super) what: What,
+    pub(crate) seen: u64,
+    pub(crate) what: What,
 }
 
 /// Each is told when it is new or another one than before.
 #[derive(Debug, Serialize, Deserialize)]
-pub(super) enum What {
+pub(crate) enum What {
     /// What the lines of the file in front are compared with, or why that cannot be read.
     Source(RawPath, Result<Option<Baseline>, String>),
     /// The worktrees of the open projects.
@@ -182,7 +182,7 @@ pub(super) enum What {
 
 /// Watches Git until the window lets go of it.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-pub(super) struct WatchGit;
+pub(crate) struct WatchGit;
 
 impl Work for WatchGit {
     const NAME: &'static str = "watch Git";

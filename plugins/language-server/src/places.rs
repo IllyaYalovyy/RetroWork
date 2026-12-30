@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use lsp_types::Range;
-use retrowork_editor::{MAX_SOURCE_BYTES, found::FoundLine};
+use retrowork_editor::{FoundLine, MAX_SOURCE_BYTES};
 use retrowork_host::{
     RawPath,
     place::Place,

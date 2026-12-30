@@ -18,23 +18,20 @@ use crate::{
     core::VIEW_OUTPUT,
     document_file::FileIdentity,
     groups::{EditorGroups, GroupId, SplitAxis},
-    id::{CommandId, DocumentKind, ModuleId, ViewId},
+    id::{CommandId, DocumentId, DocumentKind, ModuleId, ViewId},
     layout::DockLayout,
     line_edit::LineCommand,
-    model::{FileCount, SourceChoices, TextPoint, Tone, ViewEvent, ViewProvider},
+    model::{FileCount, SourceChoices, ViewEvent, ViewProvider},
     profiles::{Arrangement, Profiles},
     recovery::FinishedEdit,
     review::ReviewCommand,
     state::WindowSize,
     tabs::ClosedDocuments,
+    text::{TextPoint, Tone},
     text_log::{TextLine, TextLog},
 };
 
 pub(crate) const DETACHED_RESOURCE_PREFIX: &str = "retrowork:detached:";
-
-/// Identity of one open document. Closing it never makes its ID refer to another tab.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct DocumentId(pub(crate) u64);
 
 /// The wording of a question that requires explicit consent.
 #[derive(Clone, Debug, PartialEq, Eq)]

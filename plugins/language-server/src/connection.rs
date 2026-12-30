@@ -4,7 +4,6 @@
 //! [`Event`]s. All that touches the pipes is done where the server runs.
 
 use std::{
-    cell::Cell,
     collections::HashMap,
     io::{self, BufRead, BufReader, BufWriter},
     iter,
@@ -29,13 +28,9 @@ use lsp_types::{
 use retrowork_host::{
     place::Place,
     task::{Process, ProcessSpec, STDERR_TAIL_LINES, TaskOutcome},
-    work::{Link, Lost, Never, Told, Work},
+    work::{Link, Lost, Never, Work},
 };
-use retrowork_platform::{
-    CommandContext, EditorText,
-    changes::TextChange,
-    host::{Host, Running},
-};
+use retrowork_platform::{EditorText, changes::TextChange};
 use ropey::Rope;
 use serde::{Deserialize, Serialize};
 
@@ -44,7 +39,7 @@ use serde::{Deserialize, Serialize};
 pub(crate) const QUEUE_CAPACITY: usize = 64;
 /// The window hears of messages that were written when there are so many. Hearing of each
 /// one would wake it as often as the user types.
-const WRITTEN: usize = QUEUE_CAPACITY / 4;
+pub(crate) const WRITTEN: usize = QUEUE_CAPACITY / 4;
 
 /// How long a stopping server may take to exit before its process group is
 /// killed.
@@ -211,10 +206,10 @@ pub(crate) enum Refused {
 /// later at the latest.
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct RunServer {
-    spec: ProcessSpec,
+    pub(crate) spec: ProcessSpec,
     /// The first message, which gets the id of the process that runs the server.
     #[serde(with = "retrowork_host::json")]
-    initialize: lsp_server::Request,
+    pub(crate) initialize: lsp_server::Request,
 }
 
 /// What the window sends to a server.
@@ -299,55 +294,6 @@ impl Work for RunServer {
             reason: lost.into(),
             stderr: Vec::new(),
         }
-    }
-}
-
-/// The window's end of a server.
-///
-/// Dropping it stops the server like [`Self::stop`], but nobody hears any more what became
-/// of it.
-pub(crate) struct Connection {
-    running: Running<Order>,
-    /// How many messages the server may not have read yet.
-    unread: Cell<usize>,
-}
-
-impl Connection {
-    /// Starts `spec` with `initialize` as its first message. `told` hears what the server
-    /// says, and at the end what became of it.
-    pub(crate) fn start(
-        host: &Host,
-        spec: ProcessSpec,
-        initialize: lsp_server::Request,
-        told: impl FnMut(Told<Event, Ended>, &mut CommandContext<'_>) + 'static,
-    ) -> Self {
-        Self {
-            running: host.start(RunServer { spec, initialize }, told),
-            unread: Cell::new(0),
-        }
-    }
-
-    /// Sends `message` without waiting. When it is refused because the queue is full,
-    /// [`Event::Written`] follows once the server has caught up.
-    pub(crate) fn send(&self, message: Outgoing) -> Result<(), Refused> {
-        if self.unread.get() == QUEUE_CAPACITY {
-            return Err(Refused::Full);
-        }
-        if !self.running.send(Order::Send(message)) {
-            return Err(Refused::Closed);
-        }
-        self.unread.set(self.unread.get() + 1);
-        Ok(())
-    }
-
-    /// Takes note of [`Event::Written`]: there is room for as many messages again.
-    pub(crate) fn note_written(&self) {
-        self.unread.set(self.unread.get().saturating_sub(WRITTEN));
-    }
-
-    /// Asks the server to end and returns at once. Its end is still told.
-    pub(crate) fn stop(&self) {
-        self.running.send(Order::Stop);
     }
 }
 
@@ -673,6 +619,8 @@ mod tests {
     use std::sync::Arc;
 
     use retrowork_host::{Route, work::Works};
+
+    use retrowork_host::work::Told;
 
     use super::*;
 

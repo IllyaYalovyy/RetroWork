@@ -53,18 +53,18 @@ const BATCH: Duration = Duration::from_millis(100);
 
 /// What a history is about.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(super) struct Subject {
+pub(crate) struct Subject {
     /// The root of the worktree.
-    pub(super) root: PathBuf,
+    pub(crate) root: PathBuf,
     /// The only file or folder to tell about, from the root on.
-    pub(super) path: Option<RawPath>,
+    pub(crate) path: Option<RawPath>,
     /// The only rows of the file to tell about, and the text that has them.
-    pub(super) rows: Option<(Range<usize>, EditorText)>,
+    pub(crate) rows: Option<(Range<usize>, EditorText)>,
 }
 
 impl Subject {
     /// Everything in the worktree at `root`.
-    pub(super) fn whole(root: PathBuf) -> Self {
+    pub(crate) fn whole(root: PathBuf) -> Self {
         Self {
             root,
             path: None,
@@ -75,20 +75,20 @@ impl Subject {
 
 /// A file or a folder in a commit, or only some rows of a file.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub(super) struct Part {
-    pub(super) path: RawPath,
+pub(crate) struct Part {
+    pub(crate) path: RawPath,
     /// The first of the rows and the one after the last.
-    pub(super) rows: Option<(usize, usize)>,
+    pub(crate) rows: Option<(usize, usize)>,
 }
 
 /// A commit of a history.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Entry {
-    pub(super) commit: Authored,
+pub(crate) struct Entry {
+    pub(crate) commit: Authored,
     /// Where it has what the history is about.
-    pub(super) part: Option<Part>,
+    pub(crate) part: Option<Part>,
     /// Whether it joins several commits.
-    pub(super) is_merge: bool,
+    pub(crate) is_merge: bool,
 }
 
 impl Entry {
@@ -107,19 +107,19 @@ impl Entry {
 
 /// The branches and tags of a repository, and what is checked out.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Names {
+pub(crate) struct Names {
     /// The commit that is checked out.
-    pub(super) head: Option<ObjectId>,
+    pub(crate) head: Option<ObjectId>,
     /// The full name of the branch that is checked out, if there is one.
-    pub(super) branch: Option<String>,
+    pub(crate) branch: Option<String>,
     /// The full names of all branches, first the local ones.
-    pub(super) branches: Vec<String>,
+    pub(crate) branches: Vec<String>,
     /// The short names of branches and tags by the id of their commit.
     names: BTreeMap<String, Vec<String>>,
 }
 
 impl Names {
-    pub(super) fn read(repo: &gix::Repository) -> gix::Result<Self> {
+    pub(crate) fn read(repo: &gix::Repository) -> gix::Result<Self> {
         let mut names: BTreeMap<_, Vec<_>> = BTreeMap::new();
         let mut branches = Vec::new();
         for reference in repo.references()?.all()?.take(MAX_NAMES) {
@@ -153,17 +153,17 @@ impl Names {
     }
 
     /// The full names of the branches that are not checked out.
-    pub(super) fn others(&self) -> impl Iterator<Item = &String> + Clone {
+    pub(crate) fn others(&self) -> impl Iterator<Item = &String> + Clone {
         (self.branches.iter()).filter(|name| self.branch.as_ref() != Some(*name))
     }
 
     /// `branch`, unless it is gone or checked out.
-    pub(super) fn other<'a>(&self, branch: Option<&'a str>) -> Option<&'a str> {
+    pub(crate) fn other<'a>(&self, branch: Option<&'a str>) -> Option<&'a str> {
         branch.filter(|name| self.others().any(|other| other == name))
     }
 
     /// The names of the commit `id`.
-    pub(super) fn of(&self, id: &str) -> &[String] {
+    pub(crate) fn of(&self, id: &str) -> &[String] {
         self.names.get(id).map_or(&[], Vec::as_slice)
     }
 }
@@ -171,25 +171,25 @@ impl Names {
 /// Lists the commits of a history.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct ListCommits {
-    pub(super) subject: Subject,
+    pub(crate) subject: Subject,
     /// The full name of the branch, unless it is about what is checked out.
-    pub(super) branch: Option<String>,
+    pub(crate) branch: Option<String>,
     /// What the commits must have in their message, their author or their id, in lower
     /// case.
-    pub(super) words: Vec<String>,
-    pub(super) limit: usize,
+    pub(crate) words: Vec<String>,
+    pub(crate) limit: usize,
     /// The list that the window has is up to date as long as these are the names.
-    pub(super) known: Option<Names>,
+    pub(crate) known: Option<Names>,
 }
 
 /// Commits that were found.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Found {
     /// Come with the first commits, which take the place of those before.
-    pub(super) names: Option<Names>,
-    pub(super) commits: Vec<Entry>,
+    pub(crate) names: Option<Names>,
+    pub(crate) commits: Vec<Entry>,
     /// Whether the history goes on after the last one.
-    pub(super) is_cut: bool,
+    pub(crate) is_cut: bool,
 }
 
 impl ListCommits {
@@ -264,10 +264,10 @@ impl Work for ListCommits {
 /// file.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct ReadCommit {
-    pub(super) root: PathBuf,
+    pub(crate) root: PathBuf,
     /// The id in hexadecimal digits.
-    pub(super) id: String,
-    pub(super) part: Option<Part>,
+    pub(crate) id: String,
+    pub(crate) part: Option<Part>,
 }
 
 impl Question for ReadCommit {
@@ -493,23 +493,23 @@ fn renamed_from(
 /// What a commit changed.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Changes {
-    pub(super) files: Vec<Changed>,
+    pub(crate) files: Vec<Changed>,
     /// How many more files it changed than are listed.
-    pub(super) others: usize,
+    pub(crate) others: usize,
     /// The changed lines of the file that the history is about, with some lines
     /// around them.
-    pub(super) lines: String,
+    pub(crate) lines: String,
 }
 
 /// A file that a commit changed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Changed {
-    pub(super) kind: Kind,
-    pub(super) path: RawPath,
+pub(crate) struct Changed {
+    pub(crate) kind: Kind,
+    pub(crate) path: RawPath,
     /// The path that it had before, if that was another one.
-    pub(super) from: Option<RawPath>,
+    pub(crate) from: Option<RawPath>,
     /// The numbers of added and removed lines, unless it is no text or too large.
-    pub(super) counts: Option<(u32, u32)>,
+    pub(crate) counts: Option<(u32, u32)>,
 }
 
 /// Reads what the commit `id` changed. Of a merge, that is what it brought into

@@ -24,21 +24,21 @@ const MAX_TAGS: usize = 10_000;
 
 /// A branch here, or what is known here about one of a remote repository.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Branch {
+pub(crate) struct Branch {
     /// Its full name.
-    pub(super) reference: String,
-    pub(super) name: String,
+    pub(crate) reference: String,
+    pub(crate) name: String,
     /// The name that a branch here has if it follows this remote one.
-    pub(super) here: Option<String>,
-    pub(super) is_checked_out: bool,
+    pub(crate) here: Option<String>,
+    pub(crate) is_checked_out: bool,
     /// Whether a tag has the same name.
-    pub(super) is_tag: bool,
+    pub(crate) is_tag: bool,
     /// The subject of its last commit, and when that was made.
-    pub(super) last: Option<(String, i64)>,
+    pub(crate) last: Option<(String, i64)>,
 }
 
 impl Branch {
-    pub(super) fn is_remote(&self) -> bool {
+    pub(crate) fn is_remote(&self) -> bool {
         self.reference.starts_with("refs/remotes/")
     }
 }
@@ -47,7 +47,7 @@ impl Branch {
 /// that were checked out before, the last one of them first, then the others here and the
 /// remote ones, each with the latest work first. The one that is checked out comes last.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct ListBranches(pub(super) PathBuf);
+pub(crate) struct ListBranches(pub(crate) PathBuf);
 
 impl Question for ListBranches {
     const NAME: &'static str = "list branches";
@@ -132,9 +132,9 @@ fn branches(root: &Path) -> Result<Vec<Branch>, String> {
 /// Finds out whether the repository with a worktree at `root` has a branch here with this
 /// name. The answer is no if it cannot be read.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct FindBranch {
-    pub(super) root: PathBuf,
-    pub(super) name: String,
+pub(crate) struct FindBranch {
+    pub(crate) root: PathBuf,
+    pub(crate) name: String,
 }
 
 impl Question for FindBranch {
@@ -157,17 +157,17 @@ impl Question for FindBranch {
 
 /// Something to compare the files with.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Revision {
-    pub(super) since: Since,
+pub(crate) struct Revision {
+    pub(crate) since: Since,
     /// The name of a branch or a tag, or the subject of a commit.
-    pub(super) name: String,
-    pub(super) detail: String,
+    pub(crate) name: String,
+    pub(crate) detail: String,
 }
 
 /// Lists the latest commits, the branches and the tags of the repository that has a
 /// worktree at this root.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct ListRevisions(pub(super) PathBuf);
+pub(crate) struct ListRevisions(pub(crate) PathBuf);
 
 impl Question for ListRevisions {
     const NAME: &'static str = "list commits, branches and tags";
@@ -230,9 +230,9 @@ fn commits_and_tags(root: &Path) -> gix::Result<(Vec<Revision>, Vec<Revision>)> 
 /// Finds the commit that the user names in any way that Git knows, in the repository that
 /// has a worktree at `root`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct FindRevision {
-    pub(super) root: PathBuf,
-    pub(super) name: String,
+pub(crate) struct FindRevision {
+    pub(crate) root: PathBuf,
+    pub(crate) name: String,
 }
 
 impl Question for FindRevision {

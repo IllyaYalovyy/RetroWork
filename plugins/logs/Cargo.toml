@@ -7,12 +7,17 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+default = ["window"]
+# What a window needs. The helper only has the works.
+window = ["dep:semver", "dep:serde_json", "retrowork-platform/window"]
+
 [dependencies]
 retrowork-host = { workspace = true }
 retrowork-platform = { workspace = true }
-semver = { workspace = true }
+semver = { workspace = true, optional = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, optional = true }
 
 [dev-dependencies]
 retrowork-platform = { workspace = true, features = ["test-support"] }

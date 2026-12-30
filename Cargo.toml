@@ -35,7 +35,7 @@ exclude = ["fixtures"]
 [workspace.package]
 # The version of the application. Only the crates that show it take it from here. The
 # others keep 0.0.0: Cargo builds a crate and all that use it again when its version changes.
-version = "0.8.12"
+version = "0.8.13"
 edition = "2024"
 # The version in rust-toolchain.toml, for those who build without rustup.
 rust-version = "1.100"
@@ -43,28 +43,30 @@ license = "Apache-2.0"
 publish = false
 
 [workspace.dependencies]
-retrowork-assistant = { path = "plugins/assistant" }
-retrowork-cargo = { path = "plugins/cargo" }
-retrowork-comments = { path = "plugins/comments" }
+# What only a window needs of these is behind their feature `window`, which the helper
+# leaves off. Who needs a window asks for that feature.
+retrowork-assistant = { path = "plugins/assistant", default-features = false }
+retrowork-cargo = { path = "plugins/cargo", default-features = false }
+retrowork-comments = { path = "plugins/comments", default-features = false }
 retrowork-comments-view = { path = "plugins/comments-view" }
 retrowork-demo = { path = "apps/demo" }
-retrowork-editor = { path = "plugins/editor" }
-retrowork-file-finder = { path = "plugins/file-finder" }
+retrowork-editor = { path = "plugins/editor", default-features = false }
+retrowork-file-finder = { path = "plugins/file-finder", default-features = false }
 retrowork-host = { path = "crates/host" }
-retrowork-language-server = { path = "plugins/language-server" }
+retrowork-language-server = { path = "plugins/language-server", default-features = false }
 retrowork-line-tests = { path = "plugins/line-tests" }
-retrowork-local-history = { path = "plugins/local-history" }
+retrowork-local-history = { path = "plugins/local-history", default-features = false }
 retrowork-log-stats = { path = "plugins/log-stats" }
-retrowork-logs = { path = "plugins/logs" }
-retrowork-ninja = { path = "plugins/ninja" }
-retrowork-platform = { path = "crates/platform" }
-retrowork-projects = { path = "plugins/projects" }
-retrowork-remote = { path = "plugins/remote" }
-retrowork-rust = { path = "plugins/rust" }
-retrowork-suggestions = { path = "plugins/suggestions" }
-retrowork-terminal = { path = "plugins/terminal" }
+retrowork-logs = { path = "plugins/logs", default-features = false }
+retrowork-ninja = { path = "plugins/ninja", default-features = false }
+retrowork-platform = { path = "crates/platform", default-features = false }
+retrowork-projects = { path = "plugins/projects", default-features = false }
+retrowork-remote = { path = "plugins/remote", default-features = false }
+retrowork-rust = { path = "plugins/rust", default-features = false }
+retrowork-suggestions = { path = "plugins/suggestions", default-features = false }
+retrowork-terminal = { path = "plugins/terminal", default-features = false }
 retrowork-terminal-view = { path = "plugins/terminal-view" }
-retrowork-test-writer = { path = "plugins/test-writer" }
+retrowork-test-writer = { path = "plugins/test-writer", default-features = false }
 retrowork-workbench = { path = "crates/workbench" }
 
 # The terminal of Alacritty without its window: a shell on a pseudoterminal and
@@ -181,14 +183,21 @@ str_indices = { opt-level = 1 }
 taffy = { opt-level = 1 }
 tree-sitter = { opt-level = 1 }
 
-# The helper is copied to other computers. Our own code there mostly asks others, so it is
-# small, which also takes less time to build. What goes through many files is fast.
+# The helper is copied to other computers. Our own code there mostly asks others, and some
+# libraries only read small files, so they are small, which also takes less time to build.
+# What goes through many files is fast. A crate in one piece takes much less processor time
+# than one in many, and there are enough crates to keep all cores busy, except at the end,
+# when only Projects is left.
 [profile.helper]
 inherits = "release"
+codegen-units = 1
 debug = false
 strip = true
 
 [profile.helper.package]
+cargo_metadata = { opt-level = "s" }
+jiff = { opt-level = "s" }
+toml_edit = { opt-level = "s" }
 retrowork-assistant = { opt-level = "s" }
 retrowork-cargo = { opt-level = "s" }
 retrowork-comments = { opt-level = "s" }
@@ -198,7 +207,7 @@ retrowork-local-history = { opt-level = "s" }
 retrowork-logs = { opt-level = "s" }
 retrowork-ninja = { opt-level = "s" }
 retrowork-platform = { opt-level = "s" }
-retrowork-projects = { opt-level = "s" }
+retrowork-projects = { codegen-units = 4, opt-level = "s" }
 retrowork-remote = { opt-level = "s" }
 retrowork-rust = { opt-level = "s" }
 retrowork-suggestions = { opt-level = "s" }

@@ -6,9 +6,9 @@ use std::{cell::OnceCell, ops::Range, ptr, rc::Rc};
 use ropey::{Rope, RopeSlice};
 
 use crate::{
-    TextPoint,
+    DiagnosticDetails, Fix, TextPoint,
     changes::shared_ends,
-    document_session::{Diagnostic, DiagnosticDetails, Fix},
+    document_session::Diagnostic,
     gutter::{Alignment, LINE_ENDING, Splice, changed_lines, line_start, line_text, row_at},
 };
 

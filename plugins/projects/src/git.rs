@@ -1,32 +1,29 @@
 //! Git state and actions for project worktrees and source files.
 
-mod blame;
-mod commit;
-mod comparison;
-mod fresh;
-mod history;
-mod index;
-mod lines;
-mod marks;
-mod merge;
-mod mutation;
-mod refs;
-mod repository;
-mod review;
-mod reviewed;
-mod rule;
-mod sync;
-mod upstream;
-mod watch;
-mod without;
-mod workbench;
+pub(crate) mod blame;
+pub(crate) mod commit;
+pub(crate) mod comparison;
+pub(crate) mod fresh;
+pub(crate) mod history;
+pub(crate) mod index;
+pub(crate) mod lines;
+pub(crate) mod marks;
+pub(crate) mod merge;
+pub(crate) mod mutation;
+pub(crate) mod refs;
+pub(crate) mod repository;
+pub(crate) mod review;
+pub(crate) mod reviewed;
+pub(crate) mod rule;
+pub(crate) mod sync;
+pub(crate) mod upstream;
+pub(crate) mod watch;
+pub(crate) mod without;
 
 use retrowork_host::work::Works;
 
-pub(super) use workbench::{DELETED, Git, deleted_file, deleted_project};
-
 /// Adds all that a place has to know for Git.
-pub(super) fn add_to(works: &mut Works) {
+pub(crate) fn add_to(works: &mut Works) {
     works
         .add::<watch::WatchGit>()
         .add::<lines::CompareLines>()

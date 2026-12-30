@@ -10,10 +10,9 @@ use retrowork_host::{
     place::Place,
     work::{Lost, Question, Works},
 };
-use retrowork_platform::host::Host;
 use serde::{Deserialize, Serialize};
 
-use crate::{Location, ProjectWorkspace};
+use crate::Location;
 
 /// Reads the sources in a language.
 #[derive(Clone, Copy)]
@@ -47,14 +46,15 @@ pub type ReadSource<'a> = &'a dyn Fn(&Path) -> Option<String>;
 #[derive(Clone, Copy)]
 struct Shared(&'static str, Language);
 
-/// Adds the language of the sources with this file extension. For a module to call in
-/// [`Module::works`](retrowork_platform::Module::works).
+/// Adds the language of the sources with this file extension. For a module to call where it
+/// adds its works.
 pub fn share_language(works: &mut Works, extension: &'static str, language: Language) {
     works.share(Shared(extension, language));
 }
 
 /// All languages, by the extension of their files.
-pub(crate) fn languages(host: &Host) -> BTreeMap<&'static str, Language> {
+#[cfg(feature = "window")]
+pub(crate) fn languages(host: &retrowork_platform::host::Host) -> BTreeMap<&'static str, Language> {
     let shared = host.shared::<Shared>().into_iter();
     shared
         .map(|Shared(extension, language)| (extension, language))
@@ -109,13 +109,6 @@ impl Question for FindTest {
 
     fn lost(lost: Lost) -> Self::Answer {
         Err(lost.into())
-    }
-}
-
-impl ProjectWorkspace {
-    /// The language of the source `file`, if a module knows it.
-    pub(crate) fn language(&self, file: &Path) -> Option<Language> {
-        self.languages.get(file.extension()?.to_str()?).copied()
     }
 }
 

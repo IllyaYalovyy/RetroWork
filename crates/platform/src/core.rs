@@ -11,7 +11,7 @@ use crate::{
     contribution::{MenuContext, StatusAction, StatusLabel, ViewLocation, ViewSpec},
     groups::{EditorGroup, SplitAxis},
     id::{CommandId, MenuId, ViewId},
-    model::{Severity, TextModel, Tone, ViewContent, ViewProvider},
+    model::{TextModel, ViewContent, ViewProvider},
     module::{
         ActivationError, Module, ModuleDirectory, ModuleManifest, ModuleState, PLATFORM_API_VERSION,
     },
@@ -20,6 +20,7 @@ use crate::{
     review::ReviewCommand,
     settings::{Setting, SettingDefinition},
     shell::{FocusTarget, OutputLog, Shell},
+    text::{Severity, Tone},
     words::counted,
 };
 

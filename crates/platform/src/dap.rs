@@ -2,7 +2,6 @@
 //! project.
 
 use std::{
-    cell::Cell,
     collections::BTreeMap,
     io::{self, BufReader, BufWriter, Read, Write},
     sync::OnceLock,
@@ -14,17 +13,20 @@ use crossbeam_channel::{Receiver, bounded, select};
 use retrowork_host::{
     place::Place,
     task::{Process, ProcessSpec, TaskOutcome},
-    work::{Link, Lost, Never, Told, Work},
+    work::{Link, Lost, Never, Work},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 
-use crate::{
-    CommandContext, framing,
-    host::{Host, Running},
-};
+use crate::framing;
 
+#[cfg(feature = "window")]
+mod client;
+
+#[cfg(feature = "window")]
 pub use ::dap::{base_message::Sendable, events, requests, responses, types};
+#[cfg(feature = "window")]
+pub use client::{Client, message, request};
 
 /// How long an adapter may still take to end when the window has let go of it.
 const GRACE: Duration = Duration::from_secs(2);
@@ -37,8 +39,8 @@ pub struct RunAdapter(pub ProcessSpec);
 /// What an adapter gets from the window.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Order {
-    /// A request of the protocol.
-    Ask(#[serde(with = "retrowork_host::json")] Box<requests::Request>),
+    /// A request of the protocol, as `request` makes it.
+    Ask(#[serde(with = "retrowork_host::json")] Value),
     /// The end, at once.
     Kill,
 }
@@ -54,9 +56,9 @@ pub enum Said {
         /// only those that it is told.
         environment: BTreeMap<String, String>,
     },
-    /// A message of the protocol. The frames of a stack name their source only if it is a
-    /// file there.
-    Message(#[serde(with = "retrowork_host::json")] Box<Sendable>),
+    /// A message of the protocol, which `message` reads. The frames of a stack name their
+    /// source only if it is a file there.
+    Message(#[serde(with = "retrowork_host::json")] Value),
 }
 
 impl Work for RunAdapter {
@@ -142,7 +144,7 @@ fn write_requests(
             recv(closed) -> _ => return Ok(()),
         };
         match order {
-            Ok(Order::Ask(request)) => write_request(&mut input, &request)?,
+            Ok(Order::Ask(request)) => framing::write(&mut input, &request)?,
             Ok(Order::Kill) => break,
             Err(_) => {
                 process.wait(GRACE);
@@ -154,38 +156,6 @@ fn write_requests(
     Ok(())
 }
 
-fn write_request(input: &mut impl Write, request: &requests::Request) -> io::Result<()> {
-    // The type of the library has the number and the command, but not the word that tells
-    // requests from other messages.
-    let mut message = serde_json::to_value(request)?;
-    message["type"] = json!("request");
-    name_as_the_protocol(&mut message);
-    // What is missing is not named. GDB 16 refuses a request with `null` as its arguments.
-    if let Some(arguments) = message["arguments"].as_object_mut() {
-        arguments.retain(|_, value| !value.is_null());
-    } else if let Some(message) = message.as_object_mut() {
-        message.remove("arguments");
-    }
-    framing::write(input, &message)
-}
-
-/// Gives the rules of line breakpoints in `request` the names of the protocol,
-/// which the library's type does not have. An adapter leaves out unknown ones.
-fn name_as_the_protocol(request: &mut Value) {
-    let breakpoints = request.pointer_mut("/arguments/breakpoints");
-    let breakpoints = breakpoints.and_then(Value::as_array_mut).into_iter();
-    for breakpoint in breakpoints.flatten().filter_map(Value::as_object_mut) {
-        for (name, known) in [
-            ("hit_condition", "hitCondition"),
-            ("log_message", "logMessage"),
-        ] {
-            if let Some(value) = breakpoint.remove(name) {
-                breakpoint.insert(known.into(), value);
-            }
-        }
-    }
-}
-
 /// Tells the messages of an adapter until its output ends. `is_source` says whether a
 /// path is that of a file.
 fn read_messages(
@@ -193,72 +163,22 @@ fn read_messages(
     is_source: impl Fn(&str) -> bool,
     link: &Link<Order, Said>,
 ) -> io::Result<()> {
-    while let Some(mut value) = framing::read::<Value>(&mut output)? {
-        // The launch method is optional metadata. Keep the process
-        // identity when an adapter sends an extension value here.
-        if value.get("event").and_then(Value::as_str) == Some("process")
-            && let Some(body) = value["body"].as_object_mut()
-            && body.get("startMethod").is_some_and(|method| {
-                serde_json::from_value::<types::ProcessEventStartMethod>(method.clone()).is_err()
-            })
+    while let Some(mut message) = framing::read::<Value>(&mut output)? {
+        // A program can name the sources of the computer that built it.
+        if message["type"] == "response"
+            && message["command"] == "stackTrace"
+            && let Some(frames) = message.pointer_mut("/body/stackFrames")
         {
-            body.remove("startMethod");
-        }
-        // An adapter may send events outside this library's version.
-        if let Ok(message) = serde_json::from_value::<::dap::base_message::BaseMessage>(value) {
-            let mut message = message.message;
-            // A program can name the sources of the computer that built it.
-            if let Sendable::Response(response) = &mut message
-                && let Some(responses::ResponseBody::StackTrace(stack)) = &mut response.body
-            {
-                let sources =
-                    (stack.stack_frames.iter_mut()).filter_map(|frame| frame.source.as_mut());
-                for source in sources {
-                    source.path = source.path.take().filter(|path| is_source(path));
+            let frames = frames.as_array_mut().into_iter().flatten();
+            let sources = frames.filter_map(|frame| frame.get_mut("source")?.as_object_mut());
+            for source in sources {
+                let path = source.get("path").and_then(Value::as_str);
+                if path.is_some_and(|path| !is_source(path)) {
+                    source.remove("path");
                 }
             }
-            link.tell(Said::Message(Box::new(message)));
         }
+        link.tell(Said::Message(message));
     }
     Ok(())
-}
-
-/// The window's connection to an adapter. Dropping it ends the adapter, which gets a
-/// moment to do what it was asked last.
-pub struct Client {
-    running: Running<Order>,
-    next: Cell<i64>,
-}
-
-impl Client {
-    /// Starts an adapter. `told` is called with all that it says, last with the reason why
-    /// the connection closed or why it could not be started.
-    pub fn start(
-        host: &Host,
-        spec: ProcessSpec,
-        told: impl FnMut(Told<Said, Result<String, String>>, &mut CommandContext<'_>) + 'static,
-    ) -> Self {
-        Self {
-            running: host.start(RunAdapter(spec), told),
-            next: Cell::new(1),
-        }
-    }
-
-    /// Sends a request and returns the number that its response has. An adapter that has
-    /// just ended gives no response, but the reason for its end is told after this.
-    pub fn request(&self, command: requests::Command) -> Result<i64, String> {
-        let seq = self.next.get();
-        let request = requests::Request { seq, command };
-        let is_sent = self.running.send(Order::Ask(Box::new(request)));
-        if !is_sent && !self.running.is_running() {
-            return Err("cannot send debugger request: the connection is closed".into());
-        }
-        self.next.set(seq + 1);
-        Ok(seq)
-    }
-
-    /// Ends the adapter at once. The connection closes when it is cleaned up.
-    pub fn stop(&self) {
-        self.running.send(Order::Kill);
-    }
 }

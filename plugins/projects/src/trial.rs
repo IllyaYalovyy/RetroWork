@@ -18,23 +18,22 @@ use serde_json::Value;
 
 use crate::{
     ActionId, BuildConfiguration, Diagnostic, FindCoveringTests, Interpretation, Project,
-    ProjectProvider, ProjectWorkspace, Request, Scope, Session, TestEvent, TestOutcome, actions,
-    works,
+    ProjectProvider, Request, Scope, TestEvent, TestOutcome, works,
 };
 
 /// The most that is kept of what one test wrote, in bytes.
 const MAX_OUTPUT: usize = 1 << 20;
 
-const NO_TOOL: &str = "The project has no build tool";
+pub(crate) const NO_TOOL: &str = "The project has no build tool";
 
 /// What it takes to run tests of a project: its build tool and the build
 /// configuration that is chosen.
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct TestSetup {
     pub(crate) project: Arc<Project>,
-    build: Option<BuildConfiguration>,
+    pub(crate) build: Option<BuildConfiguration>,
     #[serde(with = "retrowork_host::json")]
-    facts: Value,
+    pub(crate) facts: Value,
 }
 
 /// How certain tests of a project are run.
@@ -46,38 +45,7 @@ pub struct TestPlan {
     pub project: Arc<Project>,
 }
 
-impl ProjectWorkspace {
-    /// How to run the tests of `file` with a name that contains one of `names`.
-    pub fn test_plan(&self, file: &Path, names: &[String]) -> Result<TestPlan, String> {
-        let state = self.state.borrow();
-        let session = state.session_with(file);
-        let (setup, provider) = TestSetup::of(session.ok_or("The file is in no open project")?)?;
-        let unit = setup.project.unit_of(file);
-        let scope = unit.ok_or("The file is in no package")?.scope_of(file);
-        setup.plan(&*provider, &scope, names)
-    }
-
-    /// Runs tests of the project that the user works on in the folder `root`.
-    pub(crate) fn test_setup(&self, root: &Path) -> Result<TestSetup, String> {
-        let state = self.state.borrow();
-        TestSetup::of(state.session_near(root).ok_or(actions::NOT_OPEN)?).map(|(setup, _)| setup)
-    }
-}
-
 impl TestSetup {
-    /// Runs tests of the project in `session` with its build tool.
-    pub(crate) fn of(session: &Session) -> Result<(Self, Arc<dyn ProjectProvider>), String> {
-        let open = session.current.as_ref().ok_or("No project is open")?;
-        let configured = &session.configured;
-        let build = configured.active_build();
-        let setup = Self {
-            project: Arc::clone(&open.project),
-            build: build.map(|build| configured.effective_build(build)),
-            facts: configured.facts.clone(),
-        };
-        Ok((setup, open.provider.clone().ok_or(NO_TOOL)?))
-    }
-
     /// Runs all tests that can run the code in `files`.
     pub(crate) fn plan_for_changes(
         self,
@@ -85,13 +53,13 @@ impl TestSetup {
         files: &[PathBuf],
     ) -> Result<TestPlan, String> {
         let provider = works::provider_of(place, &self.project)?.ok_or(NO_TOOL)?;
-        let scope = actions::scope_for_changes(&self.project, Some(&**provider), files)?;
+        let scope = scope_for_changes(&self.project, Some(&**provider), files)?;
         self.plan(&**provider, &scope, &[])
     }
 
     /// Runs the tests in `scope` with a name that contains one of `names`, or
     /// all of them.
-    fn plan(
+    pub(crate) fn plan(
         self,
         provider: &dyn ProjectProvider,
         scope: &Scope,
@@ -306,5 +274,28 @@ impl<M: Fn(&OutputLine) -> Vec<Interpretation>> Reader<M> {
             TestEvent::Panicked { .. } => {}
             _ => self.writer = None,
         }
+    }
+}
+
+/// The units whose tests can run the code in `files`. These are all of them for a
+/// file that the whole project is built with, such as the lock file.
+pub(crate) fn scope_for_changes(
+    project: &Project,
+    provider: Option<&dyn ProjectProvider>,
+    files: &[PathBuf],
+) -> Result<Scope, String> {
+    let mut shared = provider.into_iter().flat_map(|provider| {
+        let manifest = provider.workspace_manifest(&project.root);
+        (manifest.into_iter()).chain(provider.discovery_inputs(project))
+    });
+    let units: Vec<_> = if shared.any(|input| files.contains(&input)) {
+        project.units.iter().map(|unit| unit.id.clone()).collect()
+    } else {
+        project.units_that_run(files).into_iter().collect()
+    };
+    match units.as_slice() {
+        [] => Err("The changes are in no package of the project".into()),
+        [unit] => Ok(Scope::Unit(unit.clone())),
+        _ => Ok(Scope::Units(units)),
     }
 }

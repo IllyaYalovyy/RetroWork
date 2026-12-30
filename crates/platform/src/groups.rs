@@ -11,7 +11,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::shell::DocumentId;
+use crate::id::DocumentId;
 
 /// The smallest share of the document area that either group keeps.
 pub const MIN_SHARE: f32 = 0.15;

@@ -2,14 +2,14 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
-    path::{Path, PathBuf},
+    path::PathBuf,
 };
 
 use retrowork_host::RawPath;
 use ropey::Rope;
 use serde::{Deserialize, Serialize};
 
-use crate::{DocumentId, Shell, changes::TextChange};
+use crate::{DocumentId, changes::TextChange};
 
 /// Tells whether a text in an editor is still the same.
 pub type Revision = (DocumentId, u64);
@@ -19,7 +19,11 @@ pub type Revision = (DocumentId, u64);
 pub type UnsavedTexts = HashMap<PathBuf, (Revision, Rope)>;
 
 /// The unsaved sources whose paths pass the test.
-pub fn unsaved_texts(shell: &Shell, is_wanted: impl Fn(&Path) -> bool) -> UnsavedTexts {
+#[cfg(feature = "window")]
+pub fn unsaved_texts(
+    shell: &crate::Shell,
+    is_wanted: impl Fn(&std::path::Path) -> bool,
+) -> UnsavedTexts {
     (shell.documents().iter())
         .filter_map(|document| {
             let file = document.backing_file().filter(|file| is_wanted(file))?;

@@ -10,60 +10,18 @@ use std::{
     rc::Rc,
 };
 
-use retrowork_host::{
-    files::Kind,
-    place::Place,
-    work::{Lost, Question},
-};
-use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::{
     ChooserModel, ChooserRow, CommandContext, CommandError, FocusTarget, PathRequest, RowKind,
-    Shell, Typed, ViewContent, ViewEvent, ViewId, ViewProvider, host::Running,
+    Shell, Typed, ViewContent, ViewEvent, ViewId, ViewProvider,
+    host::Running,
+    list_folder::{ListFolder, Listed},
     palette::matching_names,
 };
 
 /// The list, while the user chooses.
 pub(crate) const VIEW_PATHS: &str = "workbench.paths";
-
-/// Tells what a folder has.
-#[derive(Debug, Serialize, Deserialize)]
-pub(crate) struct ListFolder(PathBuf);
-
-/// A name in a folder. One that is no text cannot be chosen.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Listed {
-    name: String,
-    is_folder: bool,
-}
-
-impl Question for ListFolder {
-    const NAME: &'static str = "list a folder to choose from";
-    type Answer = Result<Vec<Listed>, String>;
-
-    fn answer(self, place: &Place) -> Self::Answer {
-        let files = place.files();
-        let entries = files.read_dir(&self.0).map_err(|error| error.to_string())?;
-        let mut listed: Vec<_> = (entries.flatten())
-            .filter_map(|entry| {
-                let name = entry.name.into_string().ok()?;
-                let is_folder = match entry.kind {
-                    Kind::Folder => true,
-                    Kind::Link => files.is_dir(&self.0.join(&name)),
-                    _ => false,
-                };
-                Some(Listed { name, is_folder })
-            })
-            .collect();
-        listed.sort_by_cached_key(|listed| (!listed.is_folder, listed.name.to_lowercase()));
-        Ok(listed)
-    }
-
-    fn lost(lost: Lost) -> Self::Answer {
-        Err(lost.into())
-    }
-}
 
 /// What a row does.
 #[derive(Clone, Debug, PartialEq, Eq)]

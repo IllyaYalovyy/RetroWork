@@ -1300,7 +1300,7 @@ brings the default back.
   reason. Stop keeps finished results; a test run whose tool cannot start
   keeps the previous results.
 - **Tests.** Unit tests in `plugins/cargo/src/test_output.rs`,
-  `plugins/projects/src/testing.rs` and the Cargo provider; Projects contract
+  `plugins/projects/src/window/testing.rs` and the Cargo provider; Projects contract
   tests with a scripted provider; real-Cargo tests in
   `plugins/cargo/tests/cargo.rs`; and the native XTEST scenario
   `cargo-configuration-and-test-results`, whose checkpoints are

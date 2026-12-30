@@ -38,7 +38,7 @@ use crate::navigation;
 
 const MAX_LINES: usize = 20_000;
 /// The files that one review lists.
-pub(super) const MAX_FILES: usize = 500;
+pub(crate) const MAX_FILES: usize = 500;
 /// The texts that one review holds.
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 /// Why a file has no text once a review holds that much.
@@ -48,42 +48,42 @@ const TOO_LONG: &str = "The file is larger than 1 MiB";
 
 /// What an open review shows of a worktree.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Wanted {
+pub(crate) struct Wanted {
     /// The files that stay listed although Git may call them unchanged.
-    pub(super) keep: BTreeSet<RawPath>,
+    pub(crate) keep: BTreeSet<RawPath>,
     /// An older commit to offer beside the usual ones.
-    pub(super) chosen: Option<Since>,
+    pub(crate) chosen: Option<Since>,
     /// The older commit that the files are compared with, if they are.
-    pub(super) since: Option<Since>,
+    pub(crate) since: Option<Since>,
     /// Which changes count.
-    pub(super) whitespace: Whitespace,
+    pub(crate) whitespace: Whitespace,
 }
 
 /// The changed files of a worktree at one moment, compared with each base.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Snapshot {
+pub(crate) struct Snapshot {
     /// The branch that the worktree is on.
-    pub(super) branch: Branch,
+    pub(crate) branch: Branch,
     /// The files that differ from the last commit, or whose staged text does.
-    pub(super) commit: Vec<Arc<ReviewFile>>,
+    pub(crate) commit: Vec<Arc<ReviewFile>>,
     /// The files that differ from the index.
-    pub(super) index: Vec<Arc<ReviewFile>>,
+    pub(crate) index: Vec<Arc<ReviewFile>>,
     /// The id of each file's index entry, by the id of the file.
-    pub(super) entries: BTreeMap<String, Option<String>>,
+    pub(crate) entries: BTreeMap<String, Option<String>>,
     /// Which files are missing from the lists.
-    pub(super) note: Option<String>,
+    pub(crate) note: Option<String>,
     /// The files that were to stay listed.
-    pub(super) kept: BTreeSet<RawPath>,
+    pub(crate) kept: BTreeSet<RawPath>,
     /// Which commit is the last one, unless there is none yet.
-    pub(super) head: Option<String>,
+    pub(crate) head: Option<String>,
     /// The older commits that the files can be compared with.
-    pub(super) choices: Vec<Choice>,
+    pub(crate) choices: Vec<Choice>,
     /// The commits that only the present branch has, the first one first.
-    pub(super) commits: Vec<ObjectId>,
+    pub(crate) commits: Vec<ObjectId>,
     /// What changed since the older commit that was asked for.
-    pub(super) since: Option<(Since, Result<Difference, String>)>,
+    pub(crate) since: Option<(Since, Result<Difference, String>)>,
     /// What Git left to the user there.
-    pub(super) merge: Option<Arc<Merge>>,
+    pub(crate) merge: Option<Arc<Merge>>,
 }
 
 /// What a file's texts are read from, and how they are compared. Files from equal
@@ -104,41 +104,41 @@ struct Source {
 }
 
 /// Whether the user may execute the file.
-pub(super) fn is_executable(file: &Metadata) -> bool {
+pub(crate) fn is_executable(file: &Metadata) -> bool {
     file.mode & 0o100 != 0
 }
 
 /// A worktree at one moment.
-pub(super) struct Worktree<'a> {
-    pub(super) files: &'a Files,
-    pub(super) root: &'a Path,
-    pub(super) repo: &'a gix::Repository,
-    pub(super) index: &'a gix::index::State,
-    pub(super) status: &'a Status,
-    pub(super) merge: Option<&'a Arc<Merge>>,
+pub(crate) struct Worktree<'a> {
+    pub(crate) files: &'a Files,
+    pub(crate) root: &'a Path,
+    pub(crate) repo: &'a gix::Repository,
+    pub(crate) index: &'a gix::index::State,
+    pub(crate) status: &'a Status,
+    pub(crate) merge: Option<&'a Arc<Merge>>,
     /// The files that stay listed although Git may call them unchanged.
-    pub(super) keep: &'a BTreeSet<RawPath>,
+    pub(crate) keep: &'a BTreeSet<RawPath>,
     /// Which changes count.
-    pub(super) whitespace: Whitespace,
+    pub(crate) whitespace: Whitespace,
 }
 
 impl Worktree<'_> {
     /// The files that a commit could contain. There is one more than a review
     /// lists when there are too many.
-    pub(super) fn changed_files(&self) -> impl Iterator<Item = (&Path, &FileStatus)> {
+    pub(crate) fn changed_files(&self) -> impl Iterator<Item = (&Path, &FileStatus)> {
         (self.status.files.iter())
             .filter(|(_, file)| file.staged.is_some() || file.change().is_some())
             .map(|(path, file)| (&**path, file))
             .take(MAX_FILES + 1)
     }
 
-    pub(super) fn entry(&self, path: &Path) -> Option<&gix::index::Entry> {
+    pub(crate) fn entry(&self, path: &Path) -> Option<&gix::index::Entry> {
         let path = BStr::new(path.as_os_str().as_bytes());
         (self.index).entry_by_path_and_stage(path, Stage::Unconflicted)
     }
 
     /// Which files are missing from `files`, which should be `count`.
-    pub(super) fn note<'f>(
+    pub(crate) fn note<'f>(
         &self,
         count: usize,
         mut files: impl Iterator<Item = &'f Arc<ReviewFile>>,
@@ -156,11 +156,11 @@ impl Worktree<'_> {
 
 /// Counts the bytes of the texts that a review holds.
 #[derive(Default)]
-pub(super) struct Budget(usize);
+pub(crate) struct Budget(usize);
 
 impl Budget {
     /// Fails when there are too many to read another text.
-    pub(super) fn check(&self) -> Result<(), String> {
+    pub(crate) fn check(&self) -> Result<(), String> {
         if self.0 < MAX_BYTES {
             Ok(())
         } else {
@@ -168,17 +168,17 @@ impl Budget {
         }
     }
 
-    pub(super) fn spend(&mut self, texts: &[&Text]) {
+    pub(crate) fn spend(&mut self, texts: &[&Text]) {
         let length = |text: &&Text| text.as_ref().map_or(0, |text| text.len());
         self.0 += texts.iter().map(length).sum::<usize>();
     }
 }
 
 /// A text of a file, or `None` when there is no file.
-pub(super) type Text = Option<Arc<str>>;
+pub(crate) type Text = Option<Arc<str>>;
 
 /// The changes between two texts. A missing one counts as empty.
-pub(super) fn changes(whitespace: Whitespace, old: &Text, new: &Text) -> Arc<[LineChange]> {
+pub(crate) fn changes(whitespace: Whitespace, old: &Text, new: &Text) -> Arc<[LineChange]> {
     let [old, new] = [old, new].map(|text| text.as_deref().unwrap_or_default());
     whitespace.line_changes(old, new).into()
 }
@@ -193,7 +193,7 @@ struct Known {
 /// Reads the changed files of one worktree again and again. Only the texts of
 /// files that changed since the last time are read again.
 #[derive(Default)]
-pub(super) struct Reader {
+pub(crate) struct Reader {
     known: BTreeMap<PathBuf, Known>,
     comparer: Comparer,
 }
@@ -201,7 +201,7 @@ pub(super) struct Reader {
 impl Reader {
     /// Reads the files that `status` lists, those that Git could not `merge`, and
     /// those to keep that it tracks. A file whose text cannot be shown says why.
-    pub(super) fn read(
+    pub(crate) fn read(
         &mut self,
         files: &Files,
         root: &Path,
@@ -469,7 +469,7 @@ fn merged_file(
 }
 
 /// The reader of texts, which is made once there is something to read.
-pub(super) struct LazyTexts<'a> {
+pub(crate) struct LazyTexts<'a> {
     files: &'a Files,
     repo: &'a gix::Repository,
     plain: &'a gix::Repository,
@@ -478,7 +478,7 @@ pub(super) struct LazyTexts<'a> {
 }
 
 impl<'a> LazyTexts<'a> {
-    pub(super) fn get(&mut self) -> gix::Result<&mut Texts<'a>> {
+    pub(crate) fn get(&mut self) -> gix::Result<&mut Texts<'a>> {
         match self.texts {
             Some(ref mut texts) => Ok(texts),
             None => {
@@ -491,7 +491,7 @@ impl<'a> LazyTexts<'a> {
 
 /// Reads texts as Git would check them out, so that they compare with files
 /// on disk. No external filter runs.
-pub(super) struct Texts<'a> {
+pub(crate) struct Texts<'a> {
     files: &'a Files,
     repo: &'a gix::Repository,
     attributes: gix::AttributeStack<'a>,
@@ -586,13 +586,13 @@ impl<'a> Texts<'a> {
     }
 
     /// The text that the file at `path` has on disk.
-    pub(super) fn working(&self, root: &Path, path: &Path) -> Result<Text, String> {
+    pub(crate) fn working(&self, root: &Path, path: &Path) -> Result<Text, String> {
         working_text(self.files, &root.join(path))
     }
 
     /// Checks that the file at `path` can be shown as text. `regular` tells
     /// whether Git stores it as a regular file.
-    pub(super) fn check(&mut self, root: &Path, path: &Path, regular: bool) -> Result<(), String> {
+    pub(crate) fn check(&mut self, root: &Path, path: &Path, regular: bool) -> Result<(), String> {
         let on_disk = self.files.symlink_metadata(&root.join(path)).ok();
         if !regular || on_disk.is_some_and(|found| !found.is_file()) {
             return Err("Not a regular file, such as a link or a submodule".into());
@@ -610,7 +610,7 @@ impl<'a> Texts<'a> {
         Ok(())
     }
 
-    pub(super) fn blob(&mut self, id: ObjectId, path: &Path) -> Result<Arc<str>, String> {
+    pub(crate) fn blob(&mut self, id: ObjectId, path: &Path) -> Result<Arc<str>, String> {
         let bytes = self.blob_bytes(id, path);
         text(bytes.map_err(|error| error.to_string())?)
     }
@@ -636,7 +636,7 @@ impl<'a> Texts<'a> {
 }
 
 /// The text of the file at `path`, or `None` when it is gone.
-pub(super) fn working_text(files: &Files, path: &Path) -> Result<Text, String> {
+pub(crate) fn working_text(files: &Files, path: &Path) -> Result<Text, String> {
     match files.read_up_to(path, MAX_TEXT_BYTES as u64) {
         Ok(bytes) => text(bytes).map(Some),
         Err(error) => match error.kind() {

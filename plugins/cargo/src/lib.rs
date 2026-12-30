@@ -19,21 +19,22 @@
 
 mod coverage;
 mod covering;
-mod creation;
-mod dependencies;
 mod metadata;
 mod settings;
 mod test_output;
 mod toolchain;
+#[cfg(feature = "window")]
+mod window;
 mod works;
 mod workspace_manifests;
 pub use settings::CargoSettings;
 pub use toolchain::{Toolchain, without_install};
+#[cfg(feature = "window")]
+pub use window::CargoModule;
 
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
-    rc::Rc,
     sync::Arc,
     time::Duration,
 };
@@ -47,16 +48,12 @@ use retrowork_host::{
     },
     work::{Cancellation, Works},
 };
-use retrowork_platform::{
-    ActivationContext, ActivationError, CommandId, Dependency, MenuId, Module, ModuleManifest,
-    TextLine, TextPoint, Tone, document_file::identity,
-};
+use retrowork_platform::{TextLine, TextPoint, Tone, document_file::identity};
 use retrowork_projects::{
     ActionId, BuildConfiguration, DependencyFiles, Diagnostic, DiagnosticDetails, Fix, FixPart,
-    Interpretation, Location, MENU_CARGO, Project, ProjectProvider, ProjectRegistry,
-    RelatedInformation, Request, Scope, SettingField, Severity, Target, TargetKind, Tools,
+    Interpretation, Location, Project, ProjectProvider, RelatedInformation, Request, Scope,
+    SettingField, Severity, Target, TargetKind, Tools,
 };
-use semver::Version;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -1549,40 +1546,9 @@ fn cache_roots(files: &Files, home: &Path) -> [PathBuf; 2] {
     ["registry/src", "git/checkouts"].map(|name| identity(files, &home.join(name)))
 }
 
-/// Registers [`CargoProvider`] with the Projects module.
-#[derive(Default)]
-pub struct CargoModule;
-
-impl Module for CargoModule {
-    fn manifest(&self) -> ModuleManifest {
-        ModuleManifest::bundled(MODULE_ID, "Cargo", Version::new(0, 1, 0))
-            .depends_on(Dependency::literal(retrowork_projects::MODULE_ID, "^0.1"))
-    }
-
-    fn works(&self, works: &mut Works) {
-        works::add_to(works);
-    }
-
-    fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
-        let registry: Rc<ProjectRegistry> = cx.require_service()?;
-        registry.register(cx, Arc::new(CargoProvider))?;
-        cx.menu_item(
-            MenuId::literal(MENU_CARGO),
-            "check",
-            "Check Now",
-            CommandId::literal("projects.action.cargo.check"),
-            None,
-            0,
-        )?;
-        creation::contribute(cx)?;
-        dependencies::contribute(cx)?;
-        (cx.host())
-            .ask(works::FindCaches, |caches, cx| {
-                cx.shell.protect_source_roots(caches);
-            })
-            .detach();
-        Ok(())
-    }
+/// Adds what this module does beside the files.
+pub fn works(works: &mut Works) {
+    works::add_to(works);
 }
 
 #[cfg(test)]

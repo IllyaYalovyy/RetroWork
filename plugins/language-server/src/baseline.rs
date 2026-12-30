@@ -5,10 +5,8 @@
 //! kept beside the files, and the window gets only those that an edit is about.
 
 use std::{
-    cell::RefCell,
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
-    rc::Rc,
 };
 
 use retrowork_editor::MAX_SOURCE_BYTES;
@@ -16,17 +14,15 @@ use retrowork_host::{
     RawPath,
     files::{Files, Kind, walk::Walk},
     place::Place,
-    work::{Link, Lost, Told, Work},
+    work::{Link, Lost, Work},
 };
 use retrowork_platform::{
-    CommandContext, Shell,
     document_file::{Digest, DocumentFile, FileIdentity},
-    host::{Host, Running},
-    workspace_edit::{Captured, EditError as Unedited, Target},
+    workspace_edit::{Captured, EditError as Unedited},
 };
 use serde::{Deserialize, Serialize};
 
-use crate::edits::{EditError, MAX_PATHS, MAX_PREVIEW_BYTES, invalid};
+use crate::edit_error::{EditError, MAX_PATHS, MAX_PREVIEW_BYTES, invalid};
 
 const MAX_ENTRIES: usize = 25_000;
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
@@ -36,7 +32,7 @@ const MAX_BYTES: u64 = 64 * 1024 * 1024;
 /// The first thing it tells is empty and means that the files are noted. Then there is one
 /// for each question.
 #[derive(Debug, Serialize, Deserialize)]
-pub(crate) struct KeepBaseline(RawPath);
+pub(crate) struct KeepBaseline(pub(crate) RawPath);
 
 /// The files that an edit is about, as far as they are not open or go away.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,17 +45,17 @@ pub(crate) struct Concerned {
 /// How the files are that an edit is about.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub(crate) struct Looked {
-    root: RawPath,
-    files: BTreeMap<RawPath, Found>,
+    pub(crate) root: RawPath,
+    pub(crate) files: BTreeMap<RawPath, Found>,
     /// What is in the folders that get another path, by the present path.
     pub(crate) folders: BTreeMap<RawPath, Vec<Moved>>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-struct Found {
-    captured: Captured,
+pub(crate) struct Found {
+    pub(crate) captured: Captured,
     /// Whether it is as it was when the files were noted.
-    is_unchanged: bool,
+    pub(crate) is_unchanged: bool,
 }
 
 /// A folder that gets another path, or something in it.
@@ -89,35 +85,6 @@ impl Work for KeepBaseline {
 
     fn lost(lost: Lost) -> Self::Answer {
         Err(lost.into())
-    }
-}
-
-impl Looked {
-    /// The file at `path`, or that there is none, as it was before the server was asked.
-    pub(crate) fn closed(&self, shell: &Shell, path: &Path) -> Result<Target, EditError> {
-        let target = self.target(shell, path)?;
-        if self.is_unchanged(path) && target.open().is_none() {
-            Ok(target)
-        } else {
-            Err(EditError::Changed(path.display().to_string()))
-        }
-    }
-
-    /// What is at `path`, also if a document has it open.
-    pub(crate) fn target(&self, shell: &Shell, path: &Path) -> Result<Target, EditError> {
-        let found =
-            (self.files.get(path)).ok_or_else(|| EditError::Changed(path.display().to_string()))?;
-        Ok(Target::new(shell, found.captured.clone())?)
-    }
-
-    pub(crate) fn is_unchanged(&self, path: &Path) -> bool {
-        (self.files.get(path)).is_some_and(|found| found.is_unchanged)
-    }
-
-    /// The path as it is named in the workspace.
-    pub(crate) fn name(&self, path: &Path) -> String {
-        let within = path.strip_prefix(&self.root).unwrap_or(path);
-        within.display().to_string()
     }
 }
 
@@ -262,63 +229,6 @@ fn moved(files: &Files, from: &Path, to: &Path) -> Result<Vec<Moved>, EditError>
         }
     }
     Ok(moved)
-}
-
-/// Called with how the files are, or why that is not known.
-type Wait = Box<dyn FnOnce(Result<Looked, String>, &mut CommandContext<'_>)>;
-
-/// A [`KeepBaseline`] for the edits of one request.
-pub(crate) struct Baseline {
-    keeping: Running<Concerned>,
-    /// Who waits for the next answers, in their order. Some may have gone away.
-    waits: Rc<RefCell<VecDeque<Option<Wait>>>>,
-}
-
-impl Baseline {
-    /// Notes how the files in `folder` are, and calls `noted` then.
-    pub(crate) fn note(
-        host: &Host,
-        folder: PathBuf,
-        noted: impl FnOnce(Result<Looked, String>, &mut CommandContext<'_>) + 'static,
-    ) -> Self {
-        let noted: Wait = Box::new(noted);
-        let waits = Rc::new(RefCell::new(VecDeque::from([Some(noted)])));
-        let waiting = Rc::clone(&waits);
-        let keeping = host.start(KeepBaseline(folder.into()), move |told, cx| {
-            let looked = match told {
-                Told::Event(looked) => looked,
-                Told::Ended(Ok(())) => return,
-                Told::Ended(Err(reason)) => Err(reason),
-            };
-            let wait = waiting.borrow_mut().pop_front().flatten();
-            if let Some(wait) = wait {
-                wait(looked, cx);
-            }
-        });
-        Self { keeping, waits }
-    }
-
-    /// Finds out how the files are now, and gives that to `looked`.
-    pub(crate) fn look(
-        &self,
-        concerned: Concerned,
-        cx: &mut CommandContext<'_>,
-        looked: impl FnOnce(Result<Looked, String>, &mut CommandContext<'_>) + 'static,
-    ) {
-        if self.keeping.send(concerned) {
-            self.waits.borrow_mut().push_back(Some(Box::new(looked)));
-        } else {
-            looked(Err("the files cannot be read any more".into()), cx);
-        }
-    }
-
-    /// Nobody waits for an answer any more.
-    pub(crate) fn forget(&self) {
-        let gone: Vec<_> = (self.waits.borrow_mut().iter_mut())
-            .map(Option::take)
-            .collect();
-        drop(gone);
-    }
 }
 
 #[cfg(test)]

@@ -21,9 +21,11 @@ use sha2::Sha256;
 use crate::words::size;
 
 mod new_file;
+mod save;
 mod view;
 
 pub use new_file::{CreateFile, EnsureFile, FindNewPath};
+pub use save::{SaveError, SaveFile};
 pub use view::FileView;
 
 /// A file operation that could not complete. Failed saves retain the loaded baseline.
@@ -662,6 +664,7 @@ impl Baseline {
     }
 
     /// Whether metadata still matches the file published by a write-only Save As.
+    #[cfg(feature = "window")]
     pub(crate) fn matches_write_only_version(&self, metadata: &Metadata) -> bool {
         (self.write_only_version).is_some_and(|saved| saved == *metadata)
     }

@@ -23,7 +23,7 @@ const COLLISION: &str = "This Git operation would also change another index path
 /// Runs Git on a private copy while holding the real index lock. Only the
 /// entries of `paths` may change. Failure drops the lock and leaves the
 /// original index.
-pub(super) fn edit(
+pub(crate) fn edit(
     writer: &Writer<'_>,
     root: &Path,
     paths: &[RawPath],
@@ -225,7 +225,7 @@ fn entries(place: &Place, spec: &ProcessSpec) -> Result<Vec<u8>, String> {
 }
 
 /// The records of a listing, each with the path it is about.
-pub(super) fn records(bytes: &[u8]) -> impl Iterator<Item = (&[u8], &Path)> {
+pub(crate) fn records(bytes: &[u8]) -> impl Iterator<Item = (&[u8], &Path)> {
     bytes.split(|byte| *byte == 0).filter_map(|record| {
         let end = record.iter().position(|byte| *byte == b'\t')?;
         Some((record, Path::new(OsStr::from_bytes(&record[end + 1..]))))

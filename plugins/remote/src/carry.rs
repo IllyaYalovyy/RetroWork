@@ -5,6 +5,7 @@
 
 use std::{
     collections::BTreeMap,
+    fmt,
     io::{self, ErrorKind, Read as _, Write as _},
     net::{Shutdown, TcpStream},
     os::{
@@ -28,7 +29,49 @@ use retrowork_host::{
 use serde::{Deserialize, Serialize};
 use serde_bytes::ByteBuf;
 
-use crate::ports::There;
+pub(crate) const LOCALHOST: &str = "localhost";
+
+/// A port that can be reached from there.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub(crate) struct There {
+    /// The computer that has it, as it is known there.
+    pub(crate) host: String,
+    pub(crate) port: u16,
+}
+
+impl There {
+    /// A port of the other computer itself.
+    pub fn own(port: u16) -> Self {
+        let host = LOCALHOST.into();
+        Self { host, port }
+    }
+
+    /// What a program there connects with.
+    pub fn address(&self) -> (&str, u16) {
+        (&self.host, self.port)
+    }
+
+    /// Reads `8080`, or `db:5432` for a computer that the other one knows.
+    pub fn read(text: &str) -> Option<Self> {
+        let text = text.trim();
+        let (host, port) = text.rsplit_once(':').unwrap_or((LOCALHOST, text));
+        let port = port.parse().ok().filter(|port| *port > 0)?;
+        let is_name = !host.is_empty() && !host.contains(char::is_whitespace);
+        is_name.then(|| Self {
+            host: host.into(),
+            port,
+        })
+    }
+}
+
+impl fmt::Display for There {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &*self.host {
+            LOCALHOST => write!(formatter, "{}", self.port),
+            host => write!(formatter, "{host}:{}", self.port),
+        }
+    }
+}
 
 /// Most bytes of a connection that travel in one message, and most messages that the
 /// program at the other end has not taken yet.

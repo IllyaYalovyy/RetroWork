@@ -17,9 +17,9 @@ use retrowork_host::{
     work::{Handle, Told, Works},
 };
 use retrowork_platform::dap::{
-    Order, RunAdapter, Said, Sendable,
+    self, Order, RunAdapter, Said, Sendable,
     events::Event,
-    requests::{Command, InitializeArguments, Request, StackTraceArguments},
+    requests::{Command, InitializeArguments, StackTraceArguments},
     responses::ResponseBody,
 };
 
@@ -81,8 +81,8 @@ impl Adapter {
     }
 
     fn ask(&self, seq: i64, command: Command) {
-        let request = Order::Ask(Box::new(Request { seq, command }));
-        assert!(self.handle.send(request));
+        let request = dap::request(seq, command).unwrap();
+        assert!(self.handle.send(Order::Ask(request)));
     }
 
     fn initialize(&self) {
@@ -93,10 +93,17 @@ impl Adapter {
         self.ask(1, Command::Initialize(arguments));
     }
 
+    /// The next message that the window knows.
     fn message(&self) -> Sendable {
-        match self.said.recv_timeout(Duration::from_secs(5)).unwrap() {
-            Told::Event(Said::Message(message)) => *message,
-            other => panic!("{other:?} is no message"),
+        loop {
+            match self.said.recv_timeout(Duration::from_secs(5)).unwrap() {
+                Told::Event(Said::Message(message)) => {
+                    if let Some(message) = dap::message(message) {
+                        return message;
+                    }
+                }
+                other => panic!("{other:?} is no message"),
+            }
         }
     }
 

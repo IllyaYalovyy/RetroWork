@@ -8,7 +8,8 @@ use std::{
 
 use crate::{
     CommandContext,
-    host::{Host, Rest, Running},
+    host::{Host, Running},
+    rest::Rest,
 };
 
 /// Rings once for all that is due up to a time.

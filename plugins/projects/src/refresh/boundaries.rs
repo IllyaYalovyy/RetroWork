@@ -50,7 +50,7 @@ pub(crate) fn cargo_package_boundaries(
 
 /// Looks at these folders.
 #[derive(Debug, Serialize, Deserialize)]
-pub(crate) struct FindBoundaries(pub(super) BTreeSet<PathBuf>);
+pub(crate) struct FindBoundaries(pub(crate) BTreeSet<PathBuf>);
 
 impl Question for FindBoundaries {
     const NAME: &'static str = "find Cargo packages";

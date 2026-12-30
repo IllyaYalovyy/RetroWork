@@ -2,19 +2,23 @@
 
 #![cfg_attr(not(test), deny(clippy::disallowed_methods, clippy::disallowed_types))]
 
+#[cfg(feature = "window")]
+mod window;
+
 use retrowork_host::{
     files::Files,
     task::{Captured, OutputLine, ProcessSpec, TaskOutcome},
     work::Works,
 };
-use retrowork_platform::{
-    ActivationContext, ActivationError, Dependency, Module, ModuleManifest, TextLine, Tone,
-};
+use retrowork_platform::{TextLine, Tone};
 use retrowork_projects::{
-    ActionDefinition, ActionId, Interpretation, Project, ProjectProvider, ProjectRegistry, Request,
-    Scope, Target, TargetKind, Unit, share_provider,
+    ActionDefinition, ActionId, Interpretation, Project, ProjectProvider, Request, Scope, Target,
+    TargetKind, Unit, share_provider,
 };
 use std::{path::Path, sync::Arc};
+
+#[cfg(feature = "window")]
+pub use window::NinjaModule;
 
 /// Reads Ninja's own target listing and delegates actions to Ninja.
 pub struct NinjaProvider;
@@ -159,18 +163,7 @@ impl ProjectProvider for NinjaProvider {
     }
 }
 
-/// Registers Ninja and its custom Clean action with the project platform.
-pub struct NinjaModule;
-impl Module for NinjaModule {
-    fn manifest(&self) -> ModuleManifest {
-        ModuleManifest::bundled("retrowork.ninja", "Ninja", semver::Version::new(0, 1, 0))
-            .depends_on(Dependency::literal(retrowork_projects::MODULE_ID, "^0.1"))
-    }
-    fn works(&self, works: &mut Works) {
-        share_provider(works, Arc::new(NinjaProvider));
-    }
-    fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
-        cx.require_service::<ProjectRegistry>()?
-            .register(cx, Arc::new(NinjaProvider))
-    }
+/// Adds what this module does beside the files.
+pub fn works(works: &mut Works) {
+    share_provider(works, Arc::new(NinjaProvider));
 }

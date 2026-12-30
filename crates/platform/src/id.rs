@@ -214,3 +214,7 @@ mod tests {
         assert_eq!(serde_json::to_string(&ok).unwrap(), "\"logs.sources\"");
     }
 }
+
+/// Identity of one open document. Closing it never makes its ID refer to another tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct DocumentId(pub(crate) u64);

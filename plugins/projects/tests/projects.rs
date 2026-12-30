@@ -33,10 +33,10 @@ use retrowork_projects::{
     COMMAND_OPEN, COMMAND_OPEN_ITEM, COMMAND_RERUN_FAILED, COMMAND_RERUN_LAST, COMMAND_RERUN_TESTS,
     COMMAND_RUN, COMMAND_SELECT_BUILD, COMMAND_SELECT_RUN, COMMAND_STOP, COMMAND_TEST,
     CompilerInputs, Diagnostic, DiagnosticDetails, Fix, FixPart, Interpretation, Language,
-    Location, Project, ProjectProvider, ProjectRegistry, ProjectWorkspace, ProjectsModule, Request,
-    Scope, SettingField, SettingKind, Severity, SourceRunnable, Target, TargetKind, TestEvent,
-    TestOutcome, Tools, Unit, VIEW_CONFIGURATIONS, VIEW_OUTPUT, VIEW_PROBLEMS, VIEW_TESTS,
-    VIEW_TREE, VerificationOutcome, share_language, share_provider,
+    Location, Project, ProjectProvider, ProjectRegistry, ProjectWorkspace, ProjectsModule,
+    RelatedInformation, Request, Scope, SettingField, SettingKind, Severity, SourceRunnable,
+    Target, TargetKind, TestEvent, TestOutcome, Tools, Unit, VIEW_CONFIGURATIONS, VIEW_OUTPUT,
+    VIEW_PROBLEMS, VIEW_TESTS, VIEW_TREE, VerificationOutcome, share_language, share_provider,
 };
 use semver::Version;
 
@@ -1032,12 +1032,12 @@ fn the_chosen_problem_stays_in_full_view_through_refreshes() {
         severity,
         message: message.into(),
         source: "checker".into(),
-        details: Arc::new(document_session::DiagnosticDetails {
+        details: Arc::new(DiagnosticDetails {
             code: Some("E1".into()),
             link: Some("https://example.invalid/E1".into()),
             explanation: Some("E1 means it does not compile.".into()),
             rendered: TextLine::styled(&format!("{message}\n  | third")),
-            related: vec![document_session::RelatedInformation {
+            related: vec![RelatedInformation {
                 kind: "note".into(),
                 message: "declared here".into(),
                 place: Some((second.path().join("main.src").into(), TextPoint::new(1, 1))),

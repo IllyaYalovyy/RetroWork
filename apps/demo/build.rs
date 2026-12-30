@@ -1,6 +1,6 @@
 //! Records the compiler and Cargo build configuration in the executable.
 
-use std::{env, process::Command};
+use std::process::Command;
 
 include!("../helper/sources.rs");
 

@@ -4,42 +4,27 @@
 
 use std::path::Path;
 
-use retrowork_assistant::AssistantModule;
-use retrowork_cargo::CargoModule;
-use retrowork_comments::CommentsModule;
-use retrowork_editor::EditorModule;
-use retrowork_file_finder::FileFinderModule;
 use retrowork_host::work::Works;
-use retrowork_language_server::LanguageServerModule;
-use retrowork_local_history::LocalHistoryModule;
-use retrowork_logs::LogsModule;
-use retrowork_ninja::NinjaModule;
-use retrowork_platform::{Module, workspace_edit::EditJournals};
-use retrowork_projects::ProjectsModule;
-use retrowork_rust::RustModule;
-use retrowork_suggestions::SuggestionsModule;
-use retrowork_terminal::TerminalModule;
-use retrowork_test_writer::TestWriterModule;
+use retrowork_platform::workspace_edit::EditJournals;
 
 /// The works of all modules. What has to outlast the helper is kept in the folder `state`.
 pub fn works(state: &Path) -> Works {
     let mut works = Works::default();
     retrowork_platform::works(&mut works);
-    // These are no `dyn Module`, which would bring along what a module does in a window.
-    AssistantModule.works(&mut works);
-    CargoModule.works(&mut works);
-    CommentsModule::with_folder(None).works(&mut works);
-    EditorModule.works(&mut works);
-    FileFinderModule.works(&mut works);
-    LanguageServerModule.works(&mut works);
-    LocalHistoryModule::with_folder(None).works(&mut works);
-    LogsModule.works(&mut works);
-    NinjaModule.works(&mut works);
-    ProjectsModule::with_local_state(Some(state.join("projects"))).works(&mut works);
-    RustModule.works(&mut works);
-    SuggestionsModule.works(&mut works);
-    TerminalModule.works(&mut works);
-    TestWriterModule.works(&mut works);
+    retrowork_assistant::works(&mut works);
+    retrowork_cargo::works(&mut works);
+    retrowork_comments::works(&mut works);
+    retrowork_editor::works(&mut works);
+    retrowork_file_finder::works(&mut works);
+    retrowork_language_server::works(&mut works);
+    retrowork_local_history::works(&mut works);
+    retrowork_logs::works(&mut works);
+    retrowork_ninja::works(&mut works);
+    retrowork_projects::works(Some(&state.join("projects")), &mut works);
+    retrowork_rust::works(&mut works);
+    retrowork_suggestions::works(&mut works);
+    retrowork_terminal::works(&mut works);
+    retrowork_test_writer::works(&mut works);
     retrowork_remote::works_there(&mut works);
     works.share(EditJournals::in_folder(state));
     works

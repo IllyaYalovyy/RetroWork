@@ -50,21 +50,21 @@ const LIST_LIMIT: Duration = Duration::from_secs(60);
 /// A changed file.
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct Changed {
-    pub(super) file: PathBuf,
-    pub(super) base: Arc<str>,
-    pub(super) text: Arc<str>,
-    pub(super) whitespace: Whitespace,
+    pub(crate) file: PathBuf,
+    pub(crate) base: Arc<str>,
+    pub(crate) text: Arc<str>,
+    pub(crate) whitespace: Whitespace,
 }
 
 /// Runs the tests without each change that a test could notice.
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct TryChanges {
     /// The folder that the trial covers.
-    pub(super) root: PathBuf,
-    pub(super) setup: TestSetup,
-    pub(super) files: Vec<Changed>,
+    pub(crate) root: PathBuf,
+    pub(crate) setup: TestSetup,
+    pub(crate) files: Vec<Changed>,
     /// All texts that are not on disk yet, by file.
-    pub(super) unsaved: Vec<(PathBuf, String)>,
+    pub(crate) unsaved: Vec<(PathBuf, String)>,
 }
 
 /// What is told while the changes are tried.
@@ -241,7 +241,7 @@ impl File {
 }
 
 /// `text` without `changes`, or `None` if these are none.
-pub(super) fn undone(base: &str, text: &str, changes: &[LineChange]) -> Option<String> {
+pub(crate) fn undone(base: &str, text: &str, changes: &[LineChange]) -> Option<String> {
     let (range, old) = undo_changes(base, text, changes)?;
     Some([&text[..range.start], &old, &text[range.end..]].concat())
 }

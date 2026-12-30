@@ -27,9 +27,9 @@ use crate::{
     document_file::{CreateFile, FindNewPath},
     groups::{EditorGroup, GroupId, SplitAxis},
     host::{Routes, Started, Unheard},
-    id::{CommandId, DocumentKind, ViewId},
+    id::{CommandId, DocumentId, DocumentKind, ViewId},
     layout::DockLayout,
-    model::{Tone, ViewContent, ViewEvent},
+    model::{ViewContent, ViewEvent},
     module::{
         Module, ModuleDirectory, ModuleReport, ModuleState, PLATFORM_API_VERSION, RejectReason,
     },
@@ -44,14 +44,12 @@ use crate::{
     resolve::resolve,
     services::Services,
     settings::{Setting, Settings},
-    shell::{
-        DETACHED_RESOURCE_PREFIX, Document, DocumentId, NameRequest, PathRequest, Shell,
-        ShellRequest,
-    },
+    shell::{DETACHED_RESOURCE_PREFIX, Document, NameRequest, PathRequest, Shell, ShellRequest},
     state::{
         LoadOutcome, PersistedDocument, PersistedSplit, PersistedState, STATE_SCHEMA_VERSION,
         StateStore,
     },
+    text::Tone,
     workspace_edit::{EditJournals, ForgetEdit, RecoveredEdits},
 };
 

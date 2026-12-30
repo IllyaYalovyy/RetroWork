@@ -26,17 +26,17 @@ pub(crate) struct CompareLines;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Edited {
     /// Tells it from the texts before it.
-    pub(super) number: u64,
-    pub(super) text: EditorText,
-    pub(super) baseline: Arc<Baseline>,
+    pub(crate) number: u64,
+    pub(crate) text: EditorText,
+    pub(crate) baseline: Arc<Baseline>,
 }
 
 /// The lines of a text that differ.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ChangedLines {
     /// The number of the text.
-    pub(super) number: u64,
-    pub(super) lines: Vec<(usize, Kind)>,
+    pub(crate) number: u64,
+    pub(crate) lines: Vec<(usize, Kind)>,
 }
 
 impl Work for CompareLines {

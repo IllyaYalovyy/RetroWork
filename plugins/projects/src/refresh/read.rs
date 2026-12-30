@@ -20,11 +20,11 @@ use crate::{
 /// What a build tool tells about a project.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Model {
-    pub(super) project: Project,
-    pub(super) paths: ProjectPaths,
+    pub(crate) project: Project,
+    pub(crate) paths: ProjectPaths,
     /// What the provider learned about the tools.
     #[serde(with = "retrowork_host::json")]
-    pub(super) facts: Value,
+    pub(crate) facts: Value,
 }
 
 impl Model {

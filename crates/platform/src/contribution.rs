@@ -7,11 +7,12 @@ use serde_json::Value;
 use crate::{
     activation::ExtensionPointHandler,
     command::{CommandContext, CommandError, CommandSpec, RegisteredCommand},
-    id::{CommandId, DocumentKind, MenuId, ModuleId, ViewId},
-    model::{Severity, Tone, ViewProvider},
+    id::{CommandId, DocumentId, DocumentKind, MenuId, ModuleId, ViewId},
+    model::ViewProvider,
     palette::SEPARATOR,
     profiles::ProfileSpec,
-    shell::{DocumentId, Shell},
+    shell::Shell,
+    text::{Severity, Tone},
 };
 
 /// Where a menu opens.

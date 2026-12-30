@@ -13,19 +13,8 @@ use serde::{Deserialize, Serialize};
 pub const CONFIG_PATH: &str = ".retrowork/project.toml";
 pub(crate) const MISSING_CONFIGURATION: &str =
     "this folder has no RetroWork configuration; use File > Open Folder";
-/// The configuration of a project that is open was removed.
-pub(crate) const LOST_CONFIGURATION: &str = "the project's RetroWork configuration is gone; restore it, or close the project and use File > Open Folder";
 const MAX_BYTES: u64 = 64 * 1024;
 const TOO_LARGE: &str = "project configuration is too large";
-
-/// Tells the user which open project has a configuration that cannot be used, why, and
-/// what helps.
-pub(crate) fn unusable(root: &Path, reason: &str) -> String {
-    format!(
-        "Cannot use the configuration of {}:\n{reason}\nFix or restore the file. It counts as soon as it is right.",
-        root.display()
-    )
-}
 
 /// A logical category shared by project providers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

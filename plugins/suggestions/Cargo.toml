@@ -7,25 +7,46 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+default = ["window"]
+# What a window needs. The helper only has the works.
+window = [
+    "dep:lsp-types",
+    "dep:retrowork-assistant",
+    "dep:retrowork-comments",
+    "dep:retrowork-editor",
+    "dep:retrowork-language-server",
+    "dep:ropey",
+    "dep:semver",
+    "dep:serde_json",
+    "retrowork-assistant/window",
+    "retrowork-comments/window",
+    "retrowork-editor/window",
+    "retrowork-language-server/window",
+    "retrowork-platform/window",
+    "retrowork-projects/window",
+    "retrowork-rust/window",
+]
+
 [dependencies]
 heck = "0.5"
-lsp-types = { workspace = true }
+lsp-types = { workspace = true, optional = true }
 ra_ap_syntax = { workspace = true }
-retrowork-assistant = { workspace = true }
-retrowork-comments = { workspace = true }
-retrowork-editor = { workspace = true }
+retrowork-assistant = { workspace = true, optional = true }
+retrowork-comments = { workspace = true, optional = true }
+retrowork-editor = { workspace = true, optional = true }
 retrowork-host = { workspace = true }
-retrowork-language-server = { workspace = true }
+retrowork-language-server = { workspace = true, optional = true }
 retrowork-platform = { workspace = true }
 retrowork-projects = { workspace = true }
 retrowork-rust = { workspace = true }
-ropey = { workspace = true }
-semver = { workspace = true }
+ropey = { workspace = true, optional = true }
+semver = { workspace = true, optional = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, optional = true }
 
 [dev-dependencies]
-retrowork-cargo = { workspace = true }
+retrowork-cargo = { workspace = true, features = ["window"] }
 retrowork-platform = { workspace = true, features = ["test-support"] }
 tempfile = { workspace = true }
 

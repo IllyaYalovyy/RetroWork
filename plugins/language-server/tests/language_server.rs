@@ -32,19 +32,17 @@ use retrowork_language_server::{
     VIEW_DOCUMENTATION, VIEW_LOCATIONS, VIEW_SERVERS, VIEW_SYMBOLS, VIEW_TYPES, WorkspaceRoot,
     share_roots,
 };
-use retrowork_platform::workspace_edit::PreviewDecision;
 use retrowork_platform::{
     ActivationContext, ActivationError, ChooserModel, CommandContext, CommandError, CommandId,
-    Dependency, DesktopRequest, DocumentFactory, DocumentId, DocumentKind, FocusTarget, MenuId,
-    Module, ModuleManifest, NameKind, OpenRequest, OpenedDocument, PathRequest, Platform, RowKind,
-    Severity, Shell, SourceChoiceEvent, StatusProgress, TableModel, TextPoint, TreeModel, TreeNode,
-    ViewContent, ViewEvent, ViewId, ViewLocation, ViewProvider, ViewTarget, counted,
-    document_session::{
-        Diagnostic, DiagnosticDetails, DocumentSession, Fix, FixPart, RelatedInformation,
-        SourceEdit, SourceEvent,
-    },
+    Dependency, DesktopRequest, DiagnosticDetails, DocumentFactory, DocumentId, DocumentKind, Fix,
+    FixPart, FocusTarget, MenuId, Module, ModuleManifest, NameKind, OpenRequest, OpenedDocument,
+    PathRequest, Platform, RelatedInformation, RowKind, Severity, Shell, SourceChoiceEvent,
+    StatusProgress, TableModel, TextPoint, TreeModel, TreeNode, ViewContent, ViewEvent, ViewId,
+    ViewLocation, ViewProvider, ViewTarget, counted,
+    document_session::{Diagnostic, DocumentSession, SourceEdit, SourceEvent},
     here,
     review::{FileLine, ReviewEvent, ReviewUse, ReviewUses},
+    workspace_edit::PreviewDecision,
 };
 use semver::Version;
 use serde_json::{Value, json};

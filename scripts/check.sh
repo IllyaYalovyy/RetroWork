@@ -276,8 +276,10 @@ cargo fmt --all -- --check
 step "Lints (Clippy, warnings are errors)"
 cargo clippy --workspace --all-targets --locked -- -D warnings
 
-step "The helper for 64-bit ARM (types only; nothing here can run it)"
-cargo check --locked -p retrowork-helper --target aarch64-unknown-linux-musl
+# On its own, the helper has only the works of the modules, as it is installed. Together
+# with the application, they are built with what only a window needs.
+step "The helper as it is installed (Clippy for 64-bit ARM; nothing here can run it)"
+cargo clippy --locked -p retrowork-helper --target aarch64-unknown-linux-musl -- -D warnings
 
 step "API documentation (rustdoc, warnings are errors)"
 RUSTDOC="$PWD/scripts/rustdoc-check.sh" RUSTDOCFLAGS="-D warnings" \

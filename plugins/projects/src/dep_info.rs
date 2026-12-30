@@ -19,8 +19,8 @@ const MAX_TOTAL_BYTES: u64 = 8 * 1024 * 1024;
 /// Inputs discovered from a run and whether its lists covered every artifact.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct CompilerInputs {
-    pub(super) paths: Arc<BTreeSet<PathBuf>>,
-    pub(super) complete: bool,
+    pub(crate) paths: Arc<BTreeSet<PathBuf>>,
+    pub(crate) complete: bool,
 }
 
 /// Dependency files named by the tool. Reading them waits until the run has finished.

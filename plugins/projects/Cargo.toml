@@ -7,6 +7,19 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+default = ["window"]
+# What a window needs. The helper only has the works.
+window = [
+    "dep:chrono",
+    "dep:retrowork-editor",
+    "dep:semver",
+    "dep:shlex",
+    "dep:toml_edit",
+    "retrowork-editor/window",
+    "retrowork-platform/window",
+]
+
 # Does the errands of the works that tests start.
 [[bin]]
 name = "retrowork-projects-errands"
@@ -16,21 +29,21 @@ doc = false
 
 [dependencies]
 retrowork-host = { workspace = true }
-chrono = { version = "0.4", default-features = false, features = ["std"] }
+chrono = { version = "0.4", default-features = false, features = ["std"], optional = true }
 crossbeam-channel = { workspace = true }
 gix = { version = "0.90", default-features = false, features = ["blame", "mailmap", "serde", "sha1", "sha256", "status"] }
 notify = { workspace = true }
 ropey = { workspace = true }
-retrowork-editor = { workspace = true }
+retrowork-editor = { workspace = true, optional = true }
 retrowork-platform = { workspace = true }
-semver = { workspace = true }
+semver = { workspace = true, optional = true }
 serde_json = { workspace = true }
 
 serde = { workspace = true }
 sha2 = { workspace = true }
-shlex = { workspace = true }
+shlex = { workspace = true, optional = true }
 toml = { workspace = true }
-toml_edit = { workspace = true }
+toml_edit = { workspace = true, optional = true }
 url = { workspace = true }
 
 [dev-dependencies]

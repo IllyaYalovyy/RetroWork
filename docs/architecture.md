@@ -96,9 +96,9 @@ the window only sees messages.
   and `Place::without_programs` take any other `FileSystem`.
 - A **`Work`** is a value that a window sends to a place, where `Work::run` gets
   the place, answers once and may tell events and take requests before that. A
-  `Question` is a work that only answers. A module names its works in
-  `Module::works`, so that a program without the module's window side knows them
-  too.
+  `Question` is a work that only answers. The crate of a module names them in its
+  function `works`, so that a program without the module's window side knows them
+  too. `Module::works` calls it.
 - A **`Route`** leads to a place: directly to one in this program, or through a
   `Connection` to a helper program, which runs the same works. A connection is any
   pair of byte streams. Each work has a stream of its own on it (yamux), so a slow
@@ -176,6 +176,13 @@ are, when that is not the computer of the window. It has the works of all module
 window can ask for beside its projects, and no user interface. Both programs are made of
 the same sources, and tell each other of which ones (`RETROWORK_SOURCES`); a helper of
 other sources is refused, because the messages could differ.
+
+The helper is built without what only a window needs. The platform and each module with
+works have a feature `window` for that, which is on by default. Without it a crate has its
+works and what they use; `Module`, `Shell` and all views need it, and so do the libraries
+that only they use. A module keeps its window side in `src/window.rs` and `src/window/`,
+the platform in single modules. Files of modules behind the feature do not count for
+`RETROWORK_SOURCES`, so a change to a view neither builds the helper again nor copies it.
 
 `retrowork_host::reach` brings it there. All that it needs is a way to run a shell there,
 such as `ssh` or `podman exec`. The shell looks for the helper of this version in the cache
@@ -1022,7 +1029,7 @@ a tree follows its extension. With several projects a line at the left edge of t
 active project row remains visible when another row is selected.
 
 Projects, Files and Changes highlight the active document's row. `Follow`
-(`plugins/projects/src/follow.rs`) keeps that highlight apart from the user's
+(`plugins/projects/src/window/follow.rs`) keeps that highlight apart from the user's
 selection, which alone decides the active project, the build scope and the
 worktree that Commit uses, and which alone is saved. Selecting a row shows the
 user's selection until a document is activated or another navigation view
@@ -1619,7 +1626,7 @@ itself. A jump whose place is not known yet, such as a definition in a closed
 file, uses `open_source_file`, which records the departure without moving, and
 then `reveal_source`, which moves without recording.
 
-The editor module owns the history (`plugins/editor/src/history.rs`). As a
+The editor module owns the history (`plugins/editor/src/window/history.rs`). As a
 `DocumentObserver` it remembers the last source document that was active, which
 is the place a jump leaves even when a file search is in front. The front end
 reports each source's cursor with `Shell::set_cursor`. A jump to another file,
@@ -1679,7 +1686,7 @@ caret stays at its text and what is on the screen stays in its place.
 ### Lists of found lines
 
 Find References and Find in Projects list the same thing: files with the lines in
-which something was found. `plugins/editor/src/found.rs` has that list for every
+which something was found. `plugins/editor/src/window/found.rs` has that list for every
 module. A module gets a `FoundList` from the service `FoundLists`, fills it with
 `FoundFile`s and shows its `rows()` in a tree of its own. The list answers the
 events of the rows.
@@ -1702,7 +1709,7 @@ read.
 
 ### Text search in projects
 
-`plugins/file-finder/src/project_search.rs` contributes the Search view: a tree
+`plugins/file-finder/src/window/project_search.rs` contributes the Search view: a tree
 with a bar and a `FoundList`. Every change of the bar starts a search. This happens
 beside the files, in the work `SearchTexts`. It is told the options, the projects and
 which documents are open, with those texts that it does not have yet. It waits until
@@ -2096,7 +2103,8 @@ language-independent client. Adapter modules depend on it and register a
 extensions, program and arguments, initialization options, `ServerRoots`,
 a start timeout and an install hint. The roots are two functions, which run beside
 the files: one finds the candidate folder of a file, and an optional one finds the
-workspace of a candidate. A module shares them with `share_roots` in `Module::works`.
+workspace of a candidate. The crate of a module shares them with
+`share_roots` in its function `works`.
 `plugins/rust` supplies the nearest `Cargo.toml` as the candidate, and
 Cargo's offline lookup finds its workspace (`ResolveWorkspace`), one candidate
 at a time. The results are cached while their documents are open. A

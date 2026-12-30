@@ -10,7 +10,6 @@
 
 use std::{ops::Range, path::PathBuf, rc::Rc, sync::Arc};
 
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
@@ -20,101 +19,9 @@ use crate::{
     form::{BarModel, FieldInput, FormModel},
     id::CommandId,
     shell::Shell,
+    text::{CodeMark, Indentation, Severity, TextPoint, Tone},
     text_log::{TextLine, TextLog},
 };
-
-/// Semantic emphasis. The workbench maps tones to theme colours.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum Tone {
-    #[default]
-    /// Ordinary text.
-    Normal,
-    /// De-emphasised text.
-    Muted,
-    /// Informational text.
-    Info,
-    /// Something that is new or went well.
-    Success,
-    /// Text that needs attention.
-    Warning,
-    /// Text that reports a failure.
-    Error,
-}
-
-impl Tone {
-    /// The tone's name, for reports and element values.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Tone::Normal => "normal",
-            Tone::Muted => "muted",
-            Tone::Info => "info",
-            Tone::Success => "success",
-            Tone::Warning => "warning",
-            Tone::Error => "error",
-        }
-    }
-}
-
-/// How serious a diagnostic is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub enum Severity {
-    /// A failure that usually blocks the build or run.
-    Error,
-    /// A problem that does not block.
-    Warning,
-    /// Extra information attached to another diagnostic.
-    Note,
-}
-
-impl Severity {
-    /// Name shown in the Problems view.
-    pub fn label(self) -> &'static str {
-        match self {
-            Severity::Error => "error",
-            Severity::Warning => "warning",
-            Severity::Note => "note",
-        }
-    }
-
-    /// The tone views show the diagnostic in.
-    pub fn tone(self) -> Tone {
-        match self {
-            Severity::Error => Tone::Error,
-            Severity::Warning => Tone::Warning,
-            Severity::Note => Tone::Muted,
-        }
-    }
-}
-
-/// A place in a text. The line and the column count from 1; the column
-/// counts characters, not bytes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct TextPoint {
-    /// Line number, starting at 1.
-    pub line: usize,
-    /// Column in characters, starting at 1.
-    pub column: usize,
-}
-
-impl TextPoint {
-    /// The point at one-based `line` and `column`.
-    pub fn new(line: usize, column: usize) -> Self {
-        Self { line, column }
-    }
-}
-
-impl Default for TextPoint {
-    /// The start of the text.
-    fn default() -> Self {
-        Self::new(1, 1)
-    }
-}
-
-impl std::fmt::Display for TextPoint {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}:{}", self.line, self.column)
-    }
-}
 
 /// A request to move a source document's cursor to `point`. `serial` grows
 /// with every request, so asking for the same place twice moves the cursor
@@ -315,15 +222,6 @@ pub struct CodeLine {
     /// Whether the marked parts are not in the file, but tell more about it. Such a
     /// line is shown whole, on several rows if need be.
     pub is_annotated: bool,
-}
-
-/// A part of a line of code that stands out.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CodeMark {
-    /// Its bytes in the text of the row.
-    pub range: Range<usize>,
-    /// The text that is to take its place, which is shown behind it.
-    pub replacement: Option<String>,
 }
 
 /// A node of a [`TreeModel`].
@@ -704,66 +602,6 @@ pub struct SourceModel {
     pub language: Option<&'static str>,
     /// The font and indentation the editor uses.
     pub style: SourceStyle,
-}
-
-/// Where the indentation of a source document comes from.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum IndentationOrigin {
-    /// The editor settings.
-    #[default]
-    Settings,
-    /// The convention for files of the document's language.
-    Language,
-    /// An `.editorconfig` file that applies to the document.
-    EditorConfig,
-    /// The `rustfmt.toml` or `.rustfmt.toml` file of the document's package.
-    Rustfmt,
-}
-
-impl IndentationOrigin {
-    /// The file or setting that decided, e.g. `.editorconfig`.
-    pub fn label(self) -> &'static str {
-        match self {
-            IndentationOrigin::Settings => "settings",
-            IndentationOrigin::Language => "language",
-            IndentationOrigin::EditorConfig => ".editorconfig",
-            IndentationOrigin::Rustfmt => "rustfmt.toml",
-        }
-    }
-}
-
-/// What one Tab key press and one level of automatic indent insert.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Indentation {
-    /// Columns per level; also how wide a tab character is drawn.
-    pub width: usize,
-    /// Insert a tab character instead of `width` spaces.
-    pub tabs: bool,
-    /// Where the indentation setting came from.
-    pub origin: IndentationOrigin,
-}
-
-impl Default for Indentation {
-    fn default() -> Self {
-        Self {
-            width: 4,
-            tabs: false,
-            origin: IndentationOrigin::Settings,
-        }
-    }
-}
-
-impl std::fmt::Display for Indentation {
-    /// Text for a status line, e.g. `Spaces: 4 (rustfmt.toml)`.
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let kind = if self.tabs { "Tabs" } else { "Spaces" };
-        write!(
-            formatter,
-            "{kind}: {} ({})",
-            self.width,
-            self.origin.label()
-        )
-    }
 }
 
 /// How the editor draws one source document, and what its keys add.
@@ -1211,6 +1049,7 @@ pub trait ViewProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::IndentationOrigin;
 
     fn leaf(id: &str) -> TreeNode {
         TreeNode::leaf(id, id)

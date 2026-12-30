@@ -43,7 +43,7 @@ use retrowork_host::{
     files::{Files, Identity},
     work::Cancellation,
 };
-use retrowork_platform::{RowMark, Tone, changes::Staged};
+use retrowork_platform::changes::Staged;
 use serde::{Deserialize, Serialize};
 
 use super::index::{MAX_INDEX_BYTES, invalid_index, read as read_index};
@@ -57,11 +57,11 @@ const MAX_HEAD_DEPTH: usize = 128;
 const MAX_HEAD_PATH_BYTES: usize = 32 * 1024 * 1024;
 const MAX_ENTRIES: usize = 10_000;
 const RENAME_LIMIT: usize = 16;
-pub(super) const MAX_TEXT_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_TEXT_BYTES: usize = 1024 * 1024;
 
 /// Status on either side of the index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) enum Kind {
+pub(crate) enum Kind {
     Added,
     Modified,
     Deleted,
@@ -72,7 +72,7 @@ pub(super) enum Kind {
 }
 
 impl Kind {
-    pub(super) fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Added => "Added",
             Self::Modified => "Modified",
@@ -85,7 +85,10 @@ impl Kind {
     }
 
     /// The state as the row of a file shows it.
-    pub(super) fn mark(self) -> RowMark {
+    #[cfg(feature = "window")]
+    pub(crate) fn mark(self) -> retrowork_platform::RowMark {
+        use retrowork_platform::{RowMark, Tone};
+
         let (sign, tone) = match self {
             Self::Added => ("A", Tone::Success),
             Self::Untracked => ("U", Tone::Success),
@@ -105,15 +108,15 @@ impl Kind {
 
 /// One path can have both staged and unstaged changes.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct FileStatus {
-    pub(super) staged: Option<Kind>,
-    pub(super) unstaged: Option<Kind>,
-    pub(super) renamed_from: Option<RawPath>,
+pub(crate) struct FileStatus {
+    pub(crate) staged: Option<Kind>,
+    pub(crate) unstaged: Option<Kind>,
+    pub(crate) renamed_from: Option<RawPath>,
 }
 
 impl FileStatus {
     /// What the user sees happened to the file since the last commit.
-    pub(super) fn kind(&self) -> Option<Kind> {
+    pub(crate) fn kind(&self) -> Option<Kind> {
         match (self.staged, self.unstaged) {
             (_, Some(Kind::Conflicted)) => Some(Kind::Conflicted),
             (Some(kind @ (Kind::Added | Kind::Renamed)), Some(Kind::Modified)) => Some(kind),
@@ -124,12 +127,12 @@ impl FileStatus {
     }
 
     /// The kind of a file that a commit could contain.
-    pub(super) fn change(&self) -> Option<Kind> {
+    pub(crate) fn change(&self) -> Option<Kind> {
         self.kind().filter(|kind| *kind != Kind::Ignored)
     }
 
     /// How much of the change is in the index.
-    pub(super) fn in_index(&self) -> Staged {
+    pub(crate) fn in_index(&self) -> Staged {
         match (self.staged, self.unstaged) {
             (None, _) => Staged::No,
             (Some(_), Some(_)) => Staged::Partly,
@@ -140,19 +143,19 @@ impl FileStatus {
 
 /// Read-only snapshot of one worktree, keyed by repository-relative paths.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Status {
-    pub(super) branch: String,
+pub(crate) struct Status {
+    pub(crate) branch: String,
     /// The commit that is checked out, once there is one.
-    pub(super) commit: Option<gix::ObjectId>,
-    pub(super) files: BTreeMap<RawPath, FileStatus>,
-    pub(super) limited: bool,
-    pub(super) skipped_filters: usize,
+    pub(crate) commit: Option<gix::ObjectId>,
+    pub(crate) files: BTreeMap<RawPath, FileStatus>,
+    pub(crate) limited: bool,
+    pub(crate) skipped_filters: usize,
     /// The files that have another name as well.
-    pub(super) linked_files: Arc<[Identity]>,
+    pub(crate) linked_files: Arc<[Identity]>,
 }
 
 /// Finds the nearest worktree, including a linked worktree's per-worktree index.
-pub(super) fn discover(files: &Files, directory: &Path) -> gix::Result<Option<gix::Repository>> {
+pub(crate) fn discover(files: &Files, directory: &Path) -> gix::Result<Option<gix::Repository>> {
     let options = gix::discover::upwards::Options {
         match_ceiling_dir_or_error: false,
         ..Default::default()
@@ -185,7 +188,7 @@ pub(super) fn discover(files: &Files, directory: &Path) -> gix::Result<Option<gi
 }
 
 /// Takes every configured driver of `section` out of this handle.
-pub(super) fn remove_drivers(repo: &mut gix::Repository, section: &str) -> gix::Result<()> {
+pub(crate) fn remove_drivers(repo: &mut gix::Repository, section: &str) -> gix::Result<()> {
     let mut config = repo.config_snapshot_mut();
     let filters = config
         .sections_and_ids_by_name(section)
@@ -203,7 +206,7 @@ pub(super) fn remove_drivers(repo: &mut gix::Repository, section: &str) -> gix::
 /// Reads the repository without refreshing or writing the index.
 /// A fresh handle is used on each poll so checkout and index replacement are visible.
 /// Once it is `over`, the files are left out.
-pub(super) fn status(
+pub(crate) fn status(
     files: &Files,
     repo: &gix::Repository,
     over: &Cancellation,
@@ -437,7 +440,7 @@ impl HeadBudget {
 }
 
 /// The filters that run a program when a file is added.
-pub(super) fn external_clean_drivers(repo: &gix::Repository) -> gix::Result<BTreeSet<BString>> {
+pub(crate) fn external_clean_drivers(repo: &gix::Repository) -> gix::Result<BTreeSet<BString>> {
     Ok(gix::filter::Pipeline::options(repo)?
         .drivers
         .into_iter()
@@ -447,7 +450,7 @@ pub(super) fn external_clean_drivers(repo: &gix::Repository) -> gix::Result<BTre
 }
 
 /// The one of `drivers` that the attributes choose, if any.
-pub(super) fn external_filter<'a>(
+pub(crate) fn external_filter<'a>(
     attrs: &gix::attrs::search::Outcome,
     drivers: &'a BTreeSet<BString>,
 ) -> Option<&'a BStr> {
@@ -592,12 +595,12 @@ impl SubmoduleStatus for SubmoduleHeads<'_> {
     }
 }
 
-pub(super) fn path_from_git(path: &BStr) -> PathBuf {
+pub(crate) fn path_from_git(path: &BStr) -> PathBuf {
     PathBuf::from(OsStr::from_bytes(path.as_ref()))
 }
 
 /// Reports whether Git attributes classify the path as binary.
-pub(super) fn binary_attribute(
+pub(crate) fn binary_attribute(
     repo: &gix::Repository,
     matches: &gix::attrs::search::Outcome,
 ) -> bool {
@@ -617,7 +620,7 @@ pub(super) fn binary_attribute(
 
 /// An omitted index entry cannot be distinguished from an untracked path below
 /// a sparse directory without expanding that directory.
-pub(super) fn sparse_parent(index: &gix::index::State, relative: &Path) -> bool {
+pub(crate) fn sparse_parent(index: &gix::index::State, relative: &Path) -> bool {
     index.is_sparse()
         && relative.ancestors().skip(1).any(|directory| {
             let mut key = directory.as_os_str().as_bytes().to_vec();
@@ -637,8 +640,8 @@ pub(super) fn sparse_parent(index: &gix::index::State, relative: &Path) -> bool 
 /// The staged text of a file, and what Git takes out of the file before it stores it.
 /// With both the lines that differ can be found where the text is edited.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Baseline {
-    pub(super) text: Arc<str>,
+pub(crate) struct Baseline {
+    pub(crate) text: Arc<str>,
     /// Whether the lines lose the carriage return at their end.
     drops_returns: bool,
     /// Whether `$Id$` loses what Git wrote into it.
@@ -669,7 +672,7 @@ impl Baseline {
     }
 
     /// `text` as Git would store it, with the same lines.
-    pub(super) fn stored<'a>(&self, text: &'a str) -> Cow<'a, str> {
+    pub(crate) fn stored<'a>(&self, text: &'a str) -> Cow<'a, str> {
         let mut stored = Cow::Borrowed(text);
         if self.drops_returns && text.contains('\r') {
             stored = text.replace("\r\n", "\n").into();
@@ -686,7 +689,7 @@ impl Baseline {
 
     /// The lines of `text` that are not in the index as they are, `limit` at most.
     /// A text that is not worth comparing has none.
-    pub(super) fn marks(&self, text: &str, limit: usize) -> Vec<(usize, Kind)> {
+    pub(crate) fn marks(&self, text: &str, limit: usize) -> Vec<(usize, Kind)> {
         if text.contains('\0') || text.len() > MAX_TEXT_BYTES {
             return Vec::new();
         }
@@ -698,7 +701,7 @@ impl Baseline {
 /// The baseline of the file at `path`, by the built-in attributes. There is none for
 /// conflict stages, binary blobs and files that are too large or that Git ignores.
 /// Fails when an external filter decides what Git stores.
-pub(super) fn baseline(files: &Files, path: &Path) -> gix::Result<Option<Baseline>> {
+pub(crate) fn baseline(files: &Files, path: &Path) -> gix::Result<Option<Baseline>> {
     let Some(mut repo) = discover(files, path.parent().unwrap_or(path))? else {
         return Ok(None);
     };
@@ -752,7 +755,7 @@ pub(super) fn baseline(files: &Files, path: &Path) -> gix::Result<Option<Baselin
 /// `text`, that of the file at `relative`, as Git would store it. It has one
 /// byte more than the limit when it is larger. Fails when that takes an
 /// external filter.
-pub(super) fn stored_text(
+pub(crate) fn stored_text(
     repo: &mut gix::Repository,
     index: &gix::index::State,
     relative: &Path,
@@ -812,7 +815,7 @@ fn line_changes(before: &str, after: &str, lines: usize, limit: usize) -> Vec<(u
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use std::{
         fs,
         process::{Command, Output},
@@ -827,29 +830,29 @@ pub(super) mod tests {
     use super::*;
 
     /// The files of this computer, where the repositories of the tests are.
-    pub(in crate::git) fn disk() -> Files {
+    pub(crate) fn disk() -> Files {
         Arc::new(retrowork_host::files::Disk)
     }
 
     /// A place on this computer with the works of this crate.
-    pub(in crate::git) fn place() -> Place {
+    pub(crate) fn place() -> Place {
         let mut works = Works::default();
         crate::works::add_to(&mut works);
         Place::this_computer(works)
     }
 
     /// Gets what a work tells, last its answer.
-    pub(in crate::git) type News<W> = Receiver<Told<<W as Work>::Event, <W as Work>::Answer>>;
+    pub(crate) type News<W> = Receiver<Told<<W as Work>::Event, <W as Work>::Answer>>;
 
     /// Begins a work, which goes on until the handle is dropped.
-    pub(in crate::git) fn begin<W: Work>(place: &Place, work: W) -> (Handle<W::Request>, News<W>) {
+    pub(crate) fn begin<W: Work>(place: &Place, work: W) -> (Handle<W::Request>, News<W>) {
         let (send, told) = unbounded();
         let handle = place.start(work, Arc::new(move |news| send.send(news).is_ok()));
         (handle.unwrap(), told)
     }
 
     /// The answer of a work that needs no requests.
-    pub(in crate::git) fn carry_out<W: Work>(work: W) -> W::Answer {
+    pub(crate) fn carry_out<W: Work>(work: W) -> W::Answer {
         let place = place();
         let (_handle, told) = begin(&place, work);
         let answer = told.iter().find_map(|news| match news {
@@ -859,11 +862,11 @@ pub(super) mod tests {
         answer.expect("each work ends with an answer")
     }
 
-    pub(in crate::git) fn discover(directory: &Path) -> gix::Result<Option<gix::Repository>> {
+    pub(crate) fn discover(directory: &Path) -> gix::Result<Option<gix::Repository>> {
         super::discover(&disk(), directory)
     }
 
-    pub(in crate::git) fn status(repo: &gix::Repository) -> gix::Result<Status> {
+    pub(crate) fn status(repo: &gix::Repository) -> gix::Result<Status> {
         super::status(&disk(), repo, &Cancellation::default())
     }
 
@@ -890,7 +893,7 @@ pub(super) mod tests {
     }
 
     /// What Git prints for a command.
-    pub(in crate::git) fn printed(root: &Path, args: &[&str]) -> Vec<u8> {
+    pub(crate) fn printed(root: &Path, args: &[&str]) -> Vec<u8> {
         let output = run(root, args);
         assert!(
             output.status.success(),
@@ -900,20 +903,20 @@ pub(super) mod tests {
         output.stdout
     }
 
-    pub(in crate::git) fn git(root: &Path, args: &[&str]) {
+    pub(crate) fn git(root: &Path, args: &[&str]) {
         printed(root, args);
     }
 
     /// Runs a command that Git ends early because of conflicts.
-    pub(in crate::git) fn stopped_git(root: &Path, args: &[&str]) {
+    pub(crate) fn stopped_git(root: &Path, args: &[&str]) {
         assert_eq!(run(root, args).status.code(), Some(1), "{args:?}");
     }
 
-    pub(in crate::git) fn init(root: &Path) {
+    pub(crate) fn init(root: &Path) {
         git(root, &["init", "-b", "main"]);
     }
 
-    pub(in crate::git) fn snapshot(root: &Path) -> Status {
+    pub(crate) fn snapshot(root: &Path) -> Status {
         status(&discover(root).unwrap().unwrap()).unwrap()
     }
 

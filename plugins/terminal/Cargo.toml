@@ -7,18 +7,32 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+default = ["window"]
+# What a window needs. The helper only has the works.
+window = [
+    "dep:retrowork-editor",
+    "dep:retrowork-platform",
+    "dep:retrowork-projects",
+    "dep:semver",
+    "dep:serde_json",
+    "retrowork-editor/window",
+    "retrowork-platform/window",
+    "retrowork-projects/window",
+]
+
 [dependencies]
 alacritty_terminal = { workspace = true }
 crossbeam-channel = { workspace = true }
-retrowork-editor = { workspace = true }
+retrowork-editor = { workspace = true, optional = true }
 retrowork-host = { workspace = true }
-retrowork-platform = { workspace = true }
-retrowork-projects = { workspace = true }
+retrowork-platform = { workspace = true, optional = true }
+retrowork-projects = { workspace = true, optional = true }
 rustix = { workspace = true, features = ["event", "termios"] }
-semver = { workspace = true }
+semver = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_bytes = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, optional = true }
 
 [dev-dependencies]
 retrowork-platform = { workspace = true, features = ["test-support"] }

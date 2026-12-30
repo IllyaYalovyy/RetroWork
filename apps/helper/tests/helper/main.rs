@@ -4,6 +4,8 @@
 #[allow(dead_code, reason = "the tests of the host crate use the rest")]
 mod computer;
 mod container;
+#[allow(dead_code, reason = "the build script uses the rest")]
+mod sources;
 mod window;
 
 use std::{collections::BTreeSet, fs};

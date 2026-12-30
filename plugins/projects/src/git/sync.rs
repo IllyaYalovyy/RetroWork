@@ -25,12 +25,12 @@ use super::{
 /// Does a task of Git in the worktree at `root`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct DoTask {
-    pub(super) root: PathBuf,
-    pub(super) task: Task,
+    pub(crate) root: PathBuf,
+    pub(crate) task: Task,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(super) enum Task {
+pub(crate) enum Task {
     /// Runs Git once.
     Run {
         args: Vec<String>,
@@ -47,13 +47,13 @@ pub(super) enum Task {
 /// How a task ended.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct TaskEnd {
-    pub(super) outcome: TaskOutcome,
+    pub(crate) outcome: TaskOutcome,
     /// How many files it left with conflicts.
-    pub(super) conflicts: usize,
+    pub(crate) conflicts: usize,
     /// Whether the branch had all of it already.
-    pub(super) is_unchanged: bool,
+    pub(crate) is_unchanged: bool,
     /// What a pull leaves to be joined.
-    pub(super) fork: Option<Fork>,
+    pub(crate) fork: Option<Fork>,
 }
 
 impl From<TaskOutcome> for TaskEnd {
@@ -69,14 +69,14 @@ impl From<TaskOutcome> for TaskEnd {
 
 /// The two sides of a pull that both have commits of their own.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Fork {
+pub(crate) struct Fork {
     /// The remote side as Git knows it, and as the user does.
-    pub(super) with: String,
-    pub(super) label: String,
-    pub(super) apart: Apart,
+    pub(crate) with: String,
+    pub(crate) label: String,
+    pub(crate) apart: Apart,
     /// Whether the settings of Git put the own commits on top of the others, or merge
     /// them, if they say so.
-    pub(super) rebases: Option<bool>,
+    pub(crate) rebases: Option<bool>,
 }
 
 impl Work for DoTask {

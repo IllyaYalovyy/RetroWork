@@ -1,0 +1,1993 @@
+//! Project action planning, task ownership and output.
+
+use std::time::Instant;
+
+use retrowork_host::{Stop, work::Told};
+use retrowork_platform::counted;
+
+use super::covering::Covering;
+use super::*;
+use crate::{
+    ActionDefinition, ActionId, BuildConfiguration, CompilerInputs, Diagnostic, Interpretation,
+    Project, ProjectProvider, Request, RunConfiguration, Scope, SourceRunnable, Target, TargetKind,
+    VerificationOutcome,
+    run::{Found, RunTool, ShowDocumentation, ToolEnd, ToolEvent, Wanted},
+    trial::scope_for_changes,
+    window::{module_tests::BatchRun, terminal::TerminalProgram},
+};
+
+/// How many units a label names before it only counts them.
+const MAX_NAMES: usize = 3;
+pub(super) const NOT_OPEN: &str = "Open the project of these changes first";
+
+impl ProjectWorkspace {
+    pub(super) fn describe(project: &Project, scope: &Scope) -> String {
+        match scope {
+            Scope::Project => project.name.clone(),
+            Scope::Units(units) if units.len() > MAX_NAMES => counted(units.len(), "package"),
+            Scope::Unit(_) | Scope::Units(_) => {
+                let names = scope.units().iter().map(|id| {
+                    let unit = project.unit(id);
+                    unit.map_or(id.as_str(), |unit| unit.name.as_str())
+                });
+                names.collect::<Vec<_>>().join(", ")
+            }
+            Scope::Target { unit, target } => project
+                .unit(unit)
+                .and_then(|unit| unit.targets.iter().find(|item| &item.id == target))
+                .map_or_else(|| target.clone(), Target::label),
+        }
+    }
+
+    /// `scope` with its project, such as `bin app (workspace)`, and with its
+    /// package when the project has several, such as `test checks (alpha,
+    /// test-names)`; the project's name alone for the whole project.
+    pub(super) fn scope_label(project: &Project, scope: &Scope) -> String {
+        let name = Self::describe(project, scope);
+        match scope {
+            Scope::Project => name,
+            Scope::Target { unit, .. } if project.units.len() > 1 => {
+                let package = Self::describe(project, &Scope::Unit(unit.clone()));
+                format!("{name} ({package}, {})", project.name)
+            }
+            _ => format!("{name} ({})", project.name),
+        }
+    }
+
+    /// What `title`, Build or Test, on the selection would start now, such as
+    /// `Build bin app (app, workspace) with Debug`.
+    pub(super) fn describe_selection_action(&self, title: &str) -> String {
+        let state = self.state.borrow();
+        let session = &state.active;
+        let Some(current) = &session.current else {
+            return title.to_owned();
+        };
+        let target = Self::scope_label(&current.project, &session.scope);
+        match session.configured.active_build() {
+            Some(build) => format!("{title} {target} with {}", build.name),
+            None => format!("{title} {target}"),
+        }
+    }
+
+    /// What Run would start now: the active run configuration and its target,
+    /// such as `Run Slow greeting: bin slow (slow, workspace) with Debug`, or the
+    /// selection.
+    pub(super) fn describe_run(&self) -> String {
+        let state = self.state.borrow();
+        let session = &state.active;
+        let configured = &session.configured;
+        let Some(name) = configured.local.active_run.as_deref() else {
+            return self.describe_selection_action("Run");
+        };
+        let launch = (configured.set.run(name))
+            .ok_or_else(String::new)
+            .and_then(|run| Self::configured_launch(session, run));
+        let (Some(current), Ok((action, launch))) = (&session.current, launch) else {
+            return format!("Run {name}");
+        };
+        let title = if action == ActionId::TEST {
+            "Test"
+        } else {
+            "Run"
+        };
+        let target = Self::scope_label(&current.project, &launch.scope);
+        let build = (launch.run.as_ref())
+            .and_then(|run| run.build.as_deref())
+            .or_else(|| configured.active_build().map(|build| build.name.as_str()));
+        let place = match &launch.run {
+            Some(run) if run.terminal && action == ActionId::RUN => " in the terminal",
+            _ => "",
+        };
+        match build {
+            Some(build) => format!("{title} {name}: {target} with {build}{place}"),
+            None => format!("{title} {name}: {target}{place}"),
+        }
+    }
+
+    /// Explains why an action cannot run against the current selection.
+    pub(super) fn action_available(&self, action: &ActionId) -> Result<(), String> {
+        let scope = self.state.borrow().active.scope.clone();
+        self.available_on(action, &scope)
+    }
+
+    /// Explains why `action` cannot run on `scope` of the active project.
+    pub(super) fn available_on(&self, action: &ActionId, scope: &Scope) -> Result<(), String> {
+        self.idle()?;
+        Self::available_in(&self.state.borrow().active, action, scope)
+    }
+
+    pub(super) fn idle(&self) -> Result<(), String> {
+        if self.preparing.borrow().is_some() {
+            return Err("an action is waiting for files to save; stop it first".into());
+        }
+        if self.is_running() {
+            return Err("a task is already running; stop it first".into());
+        }
+        if self.state.borrow().pending.is_some() {
+            return Err("the project is still being opened".into());
+        }
+        Ok(())
+    }
+
+    fn available_in(session: &Session, action: &ActionId, scope: &Scope) -> Result<(), String> {
+        Self::supported_in(session, action, scope)
+    }
+
+    /// Explains why `action` cannot run on `scope` of the session's project
+    /// as the project is, whatever else is going on.
+    pub(super) fn supported_in(
+        session: &Session,
+        action: &ActionId,
+        scope: &Scope,
+    ) -> Result<(), String> {
+        let current = session
+            .current
+            .as_ref()
+            .ok_or("no project is open; use File > Open Folder")?;
+        let provider = current
+            .provider
+            .as_ref()
+            .ok_or("this project has no build-tool provider")?;
+        if !provider
+            .actions()
+            .iter()
+            .any(|definition| definition.id == action.as_str())
+        {
+            return Err("the current provider does not support this action".into());
+        }
+        if !current.project.contains_scope(scope) {
+            return Err("the requested project item no longer exists".into());
+        }
+        provider.availability(&current.project, action, scope)
+    }
+
+    /// Checks an explicit source runnable against the open project that owns it.
+    pub fn source_action_available(
+        &self,
+        root: &Path,
+        action: &ActionId,
+        scope: &Scope,
+    ) -> Result<(), String> {
+        self.source_session(root, action, scope).map(drop)
+    }
+
+    fn source_session(&self, root: &Path, action: &ActionId, scope: &Scope) -> Result<u64, String> {
+        self.idle()?;
+        let state = self.state.borrow();
+        let session = std::iter::once(&state.active)
+            .chain(state.others.values())
+            .find(|session| {
+                session
+                    .current
+                    .as_ref()
+                    .is_some_and(|current| current.project.root == root)
+            })
+            .ok_or("open the runnable's Cargo project first")?;
+        Self::available_in(session, action, scope)?;
+        Ok(session.id)
+    }
+
+    /// Starts a source runnable through the project's regular save and task pipeline.
+    /// Its explicit scope and executable arguments take precedence over tree selection.
+    pub fn launch_source(
+        &self,
+        root: &Path,
+        action: &ActionId,
+        scope: Scope,
+        source: SourceRunnable,
+        arguments: Vec<String>,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<(), CommandError> {
+        if matches!(source, SourceRunnable::TestModule(_))
+            && (*action != ActionId::TEST || !matches!(scope, Scope::Target { .. }))
+        {
+            return Err(CommandError::failed(
+                "a test module requires one test target",
+            ));
+        }
+        let id = self
+            .source_session(root, action, &scope)
+            .map_err(CommandError::failed)?;
+        self.state.borrow_mut().activate(id)?;
+        let mut base = arguments.clone();
+        if matches!(source, SourceRunnable::TestModule(_)) {
+            base.push("--exact".into());
+        }
+        self.launch(
+            action,
+            Launch {
+                scope,
+                base,
+                arguments,
+                run: None,
+                source: Some(source),
+                selected_tests: None,
+            },
+            cx,
+        )
+    }
+
+    /// Checks that the active run configuration can launch the pointed test.
+    pub fn source_test_available(
+        &self,
+        root: &Path,
+        action: &ActionId,
+        scope: Scope,
+        arguments: Vec<String>,
+    ) -> Result<(), String> {
+        let id = self.source_session(root, action, &scope)?;
+        self.source_test_request(id, scope, arguments, None)
+            .map(drop)
+    }
+
+    /// Runs or debugs one exact source test, which needs these Cargo `features`,
+    /// using the active run configuration of its owning project when it names the
+    /// same Cargo target.
+    pub fn launch_source_test(
+        &self,
+        root: &Path,
+        scope: Scope,
+        arguments: Vec<String>,
+        features: Vec<String>,
+        cx: &mut CommandContext<'_>,
+        debugger: Option<impl Fn(DebugProgram, &mut CommandContext<'_>) + 'static>,
+    ) -> Result<(), CommandError> {
+        let action = if debugger.is_some() {
+            ActionId::DEBUG_TEST
+        } else {
+            ActionId::TEST
+        };
+        let id = self
+            .source_session(root, &action, &scope)
+            .map_err(CommandError::failed)?;
+        self.state.borrow_mut().activate(id)?;
+        let launch = self
+            .source_test_request(id, scope, arguments, Some(features))
+            .map_err(CommandError::failed)?;
+        if let Some(ready) = debugger {
+            self.build_debug(action, launch, cx, ready)
+        } else {
+            self.launch(&action, launch, cx)
+        }
+    }
+
+    fn source_test_request(
+        &self,
+        id: u64,
+        scope: Scope,
+        mut arguments: Vec<String>,
+        features: Option<Vec<String>>,
+    ) -> Result<Launch, String> {
+        let state = self.state.borrow();
+        let session = state.session(id).ok_or("the runnable's project closed")?;
+        let current = session
+            .current
+            .as_ref()
+            .ok_or("the runnable's project closed")?;
+        let provider = current.provider.as_ref().ok_or("no build-tool provider")?;
+        let name = arguments
+            .first()
+            .ok_or("the runnable has no test name")?
+            .clone();
+        let run = session.configured.local.active_run.as_deref().map(|configured| {
+            let run = session.configured.set.run(configured)
+                .ok_or_else(|| format!("run configuration `{configured}` is missing"))?;
+            session.configured.set.check_run(run, &current.project)?;
+            if !matches!(&scope, Scope::Target { unit, target } if *unit == run.unit && *target == run.target) {
+                return Err("Run configuration selects a different Cargo target".to_owned());
+            }
+            Ok(run.clone())
+        }).transpose()?;
+        if let Some(run) = &run {
+            arguments = provider
+                .source_test_arguments(&run.arguments, &scope, &arguments)
+                .map_err(|reason| format!("run configuration `{}`: {reason}", run.name))?;
+        }
+        Ok(Launch {
+            scope,
+            base: arguments.clone(),
+            arguments,
+            run,
+            source: Some(match features {
+                Some(features) => SourceRunnable::Test(name, features),
+                None => SourceRunnable::Item(name),
+            }),
+            selected_tests: None,
+        })
+    }
+
+    /// Returns the last admitted Run or Test if it can start again.
+    pub(super) fn last_launch(&self) -> Result<Rc<LastLaunch>, String> {
+        let last = self.state.borrow().last_launch.clone();
+        self.repeatable(last.ok_or("no run or test has started yet")?)
+    }
+
+    /// Checks that nothing runs and that the project of `last` is open.
+    fn repeatable(&self, last: Rc<LastLaunch>) -> Result<Rc<LastLaunch>, String> {
+        self.idle()?;
+        let state = self.state.borrow();
+        let session = state
+            .session(last.session)
+            .ok_or("the original project is no longer open")?;
+        Self::available_in(session, &last.action, &last.launch.scope)?;
+        drop(state);
+        Ok(last)
+    }
+
+    /// Starts `last` again in its project, with the configuration that it had.
+    fn repeat(
+        &self,
+        last: &LastLaunch,
+        debug: Option<DebugReady>,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<(), CommandError> {
+        self.state.borrow_mut().activate(last.session)?;
+        let mut requested = last.requested.clone();
+        requested.frozen = true;
+        requested.debug = debug;
+        requested.project = (self.state.borrow().active.current.as_ref())
+            .map(|origin| origin.project.clone())
+            .ok_or_else(|| CommandError::failed("the original project is no longer open"))?;
+        self.save_before_launch(last.action.clone(), last.launch.clone(), requested, cx)
+    }
+
+    pub(super) fn confirm_rerun(&self, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
+        let last = self.last_launch().map_err(CommandError::failed)?;
+        let original = &last.requested;
+        let scope = last.launch.describe(&original.project);
+        let scope = match &last.launch.scope {
+            Scope::Target { unit, .. } => format!("{scope} (unit {unit})"),
+            _ => scope,
+        };
+        let configuration = configuration_label(original.build.as_ref(), last.launch.run.as_ref())
+            .unwrap_or_else(|| "Default configuration".into());
+        let tests = last
+            .launch
+            .selected_tests
+            .as_ref()
+            .map_or_else(String::new, |selection| {
+                format!("\nTests: {}", selection.names.join(", "))
+            });
+        let detail = format!(
+            "{} {}\nProject: {} ({})\n{configuration}{tests}",
+            original.definition.title,
+            scope,
+            original.project.name,
+            original.project.root.display()
+        );
+        cx.confirm_action(
+            retrowork_platform::Question {
+                kind: "rerun-last",
+                title: "Rerun Last".into(),
+                detail,
+                agree: "Rerun",
+                enter: retrowork_platform::Answer::Agree,
+            },
+            move |cx| {
+                let workspace = cx
+                    .services
+                    .get::<ProjectWorkspace>()
+                    .ok_or_else(|| CommandError::failed("project service unavailable"))?;
+                let current = workspace.last_launch().map_err(CommandError::failed)?;
+                if !Rc::ptr_eq(&last, &current) {
+                    return Err(CommandError::failed(
+                        "The last action changed; request Rerun Last again",
+                    ));
+                }
+                workspace.repeat(&last, None, cx)
+            },
+        )
+        .map_err(CommandError::failed)
+    }
+
+    /// Explains why `action` cannot run now on what changed below `root`.
+    pub(super) fn available_for_changes(
+        &self,
+        action: &ActionId,
+        root: &Path,
+    ) -> Result<(), String> {
+        self.idle()?;
+        let state = self.state.borrow();
+        let session = state.session_near(root).ok_or(NOT_OPEN)?;
+        Self::available_in(session, action, &Scope::Project)
+    }
+
+    /// Starts `action`, which runs tests, on the units whose tests can run the
+    /// code in `files`. These are the changed files below `root`.
+    pub(super) fn start_for_changes(
+        &self,
+        action: &ActionId,
+        root: &Path,
+        files: &[PathBuf],
+        cx: &mut CommandContext<'_>,
+    ) -> Result<(), CommandError> {
+        let id = self.state.borrow().session_near(root).map(|near| near.id);
+        let id = id.ok_or_else(|| CommandError::failed(NOT_OPEN))?;
+        self.state.borrow_mut().activate(id)?;
+        let scope = match &self.state.borrow().active.current {
+            Some(open) => scope_for_changes(&open.project, open.provider.as_deref(), files),
+            None => Err(NOT_OPEN.into()),
+        };
+        let scope = scope.map_err(CommandError::failed)?;
+        self.start_on_scope(action, scope, Vec::new(), cx)
+    }
+
+    /// Starts `action` on the selected scope. The command's `arguments`
+    /// argument, a list of strings, goes to the program or test harness.
+    pub(super) fn start(
+        &self,
+        action: &ActionId,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<(), CommandError> {
+        #[derive(serde::Deserialize, Default)]
+        #[serde(default, deny_unknown_fields)]
+        struct Arguments {
+            arguments: Vec<String>,
+        }
+        let Arguments { arguments } = match cx.args {
+            Some(args) => serde_json::from_value(args.clone())
+                .map_err(|error| CommandError::InvalidArguments(error.to_string()))?,
+            None => Arguments::default(),
+        };
+        let scope = self.state.borrow().active.scope.clone();
+        self.start_on_scope(action, scope, arguments, cx)
+    }
+
+    pub(super) fn start_on_scope(
+        &self,
+        action: &ActionId,
+        scope: Scope,
+        arguments: Vec<String>,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<(), CommandError> {
+        let launch = Launch {
+            scope,
+            base: arguments.clone(),
+            arguments,
+            run: None,
+            source: None,
+            selected_tests: None,
+        };
+        self.launch(action, launch, cx)
+    }
+
+    /// Runs a build on the saved scope using the configuration in effect now.
+    pub(super) fn build(
+        &self,
+        launch: Launch,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<(), CommandError> {
+        self.launch(&ActionId::BUILD, launch, cx)
+    }
+
+    /// The action and launch that Run starts: the active run configuration
+    /// of the active project, or Run on the selected scope without one.
+    fn run_request(&self, selected: bool) -> Result<(ActionId, Launch), String> {
+        let state = self.state.borrow();
+        let session = &state.active;
+        let Some(name) = session
+            .configured
+            .local
+            .active_run
+            .as_deref()
+            .filter(|_| !selected)
+        else {
+            return Ok((ActionId::RUN, Launch::of(session.scope.clone())));
+        };
+        let run = session.configured.set.run(name).ok_or_else(|| {
+            format!("Run configuration `{name}` is missing. Choose a run configuration.")
+        })?;
+        Self::configured_launch(session, run)
+    }
+
+    /// What the run configuration `run` starts: Test for a test target, Run
+    /// otherwise. Fails when the project no longer has its target.
+    pub(super) fn configured_launch(
+        session: &Session,
+        run: &RunConfiguration,
+    ) -> Result<(ActionId, Launch), String> {
+        let project = &(session.current.as_ref())
+            .ok_or("no project is open")?
+            .project;
+        let kind = (project.unit(&run.unit))
+            .and_then(|unit| unit.targets.iter().find(|target| target.id == run.target))
+            .map(|target| target.kind.clone())
+            .ok_or_else(|| run.missing_target(project).unwrap_or_default())?;
+        let action = if kind == TargetKind::Test {
+            ActionId::TEST
+        } else {
+            ActionId::RUN
+        };
+        let launch = Launch {
+            scope: Scope::Target {
+                unit: run.unit.clone(),
+                target: run.target.clone(),
+            },
+            arguments: run.arguments.clone(),
+            base: run.arguments.clone(),
+            run: Some(run.clone()),
+            source: None,
+            selected_tests: None,
+        };
+        Ok((action, launch))
+    }
+
+    /// Explains why Run cannot start now.
+    pub(super) fn run_available(&self, selected: bool) -> Result<(), String> {
+        let (action, launch) = self.run_request(selected)?;
+        self.available_on(&action, &launch.scope)
+    }
+
+    /// Shows programs that run in a terminal with `start` from now on.
+    pub fn show_programs(&self, start: impl Fn(TerminalProgram, &mut Shell) + 'static) {
+        *self.terminal.borrow_mut() = Some(Rc::new(start));
+    }
+
+    /// Explains why [`Self::run_in_terminal`] cannot start now.
+    pub fn run_in_terminal_available(&self) -> Result<(), String> {
+        let launch = self.terminal_request()?;
+        self.available_on(&ActionId::RUN, &launch.scope)
+    }
+
+    /// Runs what Run would start, but in a terminal, where the program can read
+    /// what the user types.
+    pub fn run_in_terminal(&self, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
+        let launch = self.terminal_request().map_err(CommandError::Failed)?;
+        self.available_on(&ActionId::RUN, &launch.scope)
+            .map_err(CommandError::Failed)?;
+        let mut requested = self.requested_action(&ActionId::RUN, &launch)?;
+        requested.in_terminal = true;
+        self.save_before_launch(ActionId::RUN, launch, requested, cx)
+    }
+
+    fn terminal_request(&self) -> Result<Launch, String> {
+        let (action, launch) = self.run_request(false)?;
+        if action != ActionId::RUN {
+            return Err("tests do not run in the terminal".into());
+        }
+        Ok(launch)
+    }
+
+    /// Runs the active run configuration, or the selected target without one.
+    pub(super) fn run(
+        &self,
+        selected: bool,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<(), CommandError> {
+        let (action, launch) = self.run_request(selected).map_err(CommandError::Failed)?;
+        self.launch(&action, launch, cx)
+    }
+
+    pub(super) fn coverage_available(&self) -> Result<(), String> {
+        let (_, launch) = self.run_request(false)?;
+        self.available_on(&ActionId::COVERAGE, &launch.scope)
+    }
+
+    pub(super) fn test_with_coverage(
+        &self,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<(), CommandError> {
+        let (action, mut launch) = self.run_request(false).map_err(CommandError::Failed)?;
+        // A binary or example configuration's arguments belong to its program.
+        if action != ActionId::TEST {
+            launch.arguments.clear();
+            launch.base.clear();
+        }
+        self.launch(&ActionId::COVERAGE, launch, cx)
+    }
+
+    fn debug_request(&self, selected: bool) -> Result<Launch, String> {
+        let (action, mut launch) = self.run_request(selected)?;
+        if action != ActionId::RUN {
+            return Err("select a binary or example to debug".into());
+        }
+        let project = self.project().ok_or("no project is open")?;
+        if !matches!(launch.scope, Scope::Target { .. }) {
+            let mut choices = project
+                .units
+                .iter()
+                .filter(|unit| {
+                    let chosen = launch.scope.units();
+                    chosen.is_empty() || chosen.contains(&unit.id)
+                })
+                .flat_map(|unit| unit.targets.iter().map(move |target| (unit, target)))
+                .filter(|(_, target)| target.kind == TargetKind::Binary);
+            let (unit, target) = choices
+                .next()
+                .ok_or("select a binary or example to debug")?;
+            if choices.next().is_some() {
+                return Err("select a binary or example to debug".into());
+            }
+            launch.scope = Scope::Target {
+                unit: unit.id.clone(),
+                target: target.id.clone(),
+            };
+        }
+        Ok(launch)
+    }
+
+    /// Explains why a debug build cannot start now.
+    pub fn debug_available(&self, selected: bool) -> Result<(), String> {
+        let launch = self.debug_request(selected)?;
+        self.available_on(&ActionId::DEBUG, &launch.scope)
+    }
+
+    /// Builds the Run selection after the shared workspace save checks.
+    /// Delivers the executable and its runtime settings only on build success.
+    pub fn debug(
+        &self,
+        selected: bool,
+        cx: &mut CommandContext<'_>,
+        ready: impl Fn(DebugProgram, &mut CommandContext<'_>) + 'static,
+    ) -> Result<(), CommandError> {
+        let launch = self.debug_request(selected).map_err(CommandError::failed)?;
+        self.build_debug(ActionId::DEBUG, launch, cx, ready)
+    }
+
+    /// Checks whether a test result identifies one buildable harness.
+    pub fn debug_test_available(&self) -> Result<(), String> {
+        let launch = self.debug_test_request()?;
+        self.available_on(&ActionId::DEBUG_TEST, &launch.scope)
+    }
+
+    fn debug_test_request(&self) -> Result<Launch, String> {
+        let state = self.state.borrow();
+        let run = state
+            .active
+            .tests
+            .as_ref()
+            .ok_or("run tests and select a result first")?;
+        let (scope, name) = run.debug_selection()?;
+        let mut launch = exact_debug_test(scope, name)?;
+        launch.run.clone_from(&run.launch.run);
+        Ok(launch)
+    }
+
+    /// Builds and debugs the single result selected in Test Results.
+    pub fn debug_test(
+        &self,
+        cx: &mut CommandContext<'_>,
+        ready: impl Fn(DebugProgram, &mut CommandContext<'_>) + 'static,
+    ) -> Result<(), CommandError> {
+        let launch = self.debug_test_request().map_err(CommandError::failed)?;
+        self.build_debug(ActionId::DEBUG_TEST, launch, cx, ready)
+    }
+
+    /// Builds one test identified by a language adapter at the cursor.
+    pub fn debug_source_test(
+        &self,
+        root: &Path,
+        scope: Scope,
+        name: String,
+        cx: &mut CommandContext<'_>,
+        ready: impl Fn(DebugProgram, &mut CommandContext<'_>) + 'static,
+    ) -> Result<(), CommandError> {
+        let id = self
+            .source_session(root, &ActionId::DEBUG_TEST, &scope)
+            .map_err(CommandError::failed)?;
+        let launch = exact_debug_test(scope, name).map_err(CommandError::failed)?;
+        self.state.borrow_mut().activate(id)?;
+        self.build_debug(ActionId::DEBUG_TEST, launch, cx, ready)
+    }
+
+    fn last_debug(&self) -> Result<Rc<LastLaunch>, String> {
+        let last = self.state.borrow().last_debug.clone();
+        self.repeatable(last.ok_or("nothing was debugged yet")?)
+    }
+
+    /// Explains why [`Self::debug_again`] cannot start now.
+    pub fn debug_again_available(&self) -> Result<(), String> {
+        self.last_debug().map(drop)
+    }
+
+    /// Builds what was debugged last and delivers it like [`Self::debug`], with the
+    /// configuration that it had.
+    pub fn debug_again(
+        &self,
+        cx: &mut CommandContext<'_>,
+        ready: impl Fn(DebugProgram, &mut CommandContext<'_>) + 'static,
+    ) -> Result<(), CommandError> {
+        let last = self.last_debug().map_err(CommandError::failed)?;
+        self.repeat(&last, Some(Rc::new(ready)), cx)
+    }
+
+    fn build_debug(
+        &self,
+        action: ActionId,
+        launch: Launch,
+        cx: &mut CommandContext<'_>,
+        ready: impl Fn(DebugProgram, &mut CommandContext<'_>) + 'static,
+    ) -> Result<(), CommandError> {
+        self.available_on(&action, &launch.scope)
+            .map_err(CommandError::failed)?;
+        let mut requested = self.requested_action(&action, &launch)?;
+        requested.debug = Some(Rc::new(ready));
+        self.save_before_launch(action, launch, requested, cx)
+    }
+
+    /// Saves the files of the project at `root` and then goes on with `covering`,
+    /// for the tests in `scope`.
+    pub(super) fn launch_covering(
+        &self,
+        root: &Path,
+        scope: Scope,
+        covering: Covering,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<(), CommandError> {
+        let action = ActionId::COVERAGE;
+        let id = (self.source_session(root, &action, &scope)).map_err(CommandError::Failed)?;
+        self.state.borrow_mut().activate(id)?;
+        (self.available_on(&action, &scope)).map_err(CommandError::Failed)?;
+        let launch = Launch::of(scope);
+        let mut requested = self.requested_action(&action, &launch)?;
+        requested.covering = Some(covering);
+        self.save_before_launch(action, launch, requested, cx)
+    }
+
+    /// Runs tests of the project at `root`, which are given with their targets.
+    pub fn run_target_tests(
+        &self,
+        root: &Path,
+        tests: &[(Scope, String)],
+        cx: &mut CommandContext<'_>,
+    ) -> Result<(), CommandError> {
+        let (target, _) =
+            (tests.first()).ok_or_else(|| CommandError::failed("There are no tests to run"))?;
+        let scope = if tests.iter().all(|(scope, _)| scope == target) {
+            target.clone()
+        } else {
+            let units = tests.iter().flat_map(|(scope, _)| scope.units());
+            let units: BTreeSet<_> = units.cloned().collect();
+            Scope::Units(units.into_iter().collect())
+        };
+        let names: BTreeSet<_> = tests.iter().map(|(_, name)| name.clone()).collect();
+        let names: Vec<_> = names.into_iter().collect();
+        let action = ActionId::TEST;
+        let id = (self.source_session(root, &action, &scope)).map_err(CommandError::Failed)?;
+        self.state.borrow_mut().activate(id)?;
+        let provider = (self.state.borrow().active.current.as_ref())
+            .and_then(|session| session.provider.clone())
+            .ok_or_else(|| CommandError::failed("this project has no build-tool provider"))?;
+        let arguments = provider.select_tests(&[], &scope, &names);
+        let launch = Launch {
+            arguments: arguments.map_err(CommandError::Failed)?,
+            selected_tests: Some(SelectedTests {
+                names,
+                batched: false,
+            }),
+            ..Launch::of(scope)
+        };
+        self.launch(&action, launch, cx)
+    }
+
+    /// What reruns the last test run of the active project: its failed
+    /// tests, the tests selected in Test Results, or all of it when nothing
+    /// is selected there. Chosen tests run in the narrowest scope that holds
+    /// only them, with the arguments the run had before any such choice, so
+    /// reruns of reruns do not pile up test names. A rerun keeps the run
+    /// configuration of the run.
+    pub(super) fn rerun_request(&self, failed: bool) -> Result<Launch, String> {
+        let state = self.state.borrow();
+        let run = (state.active.tests.as_ref()).ok_or("no tests have run in this project yet")?;
+        let launch = run.launch.clone();
+        let (scope, tests) = match run.rerun(failed)? {
+            testing::Again::Run => return Ok(launch),
+            testing::Again::Part(scope) => return Ok(Launch { scope, ..launch }),
+            testing::Again::Tests(scope, tests) => (scope, tests),
+        };
+        let provider = (state.active.current.as_ref())
+            .and_then(|session| session.provider.as_ref())
+            .ok_or("this project has no build-tool provider")?;
+        let batched = launch.batches_exact_tests();
+        let arguments = if batched {
+            launch.base.clone()
+        } else {
+            provider.select_tests(&launch.base, &scope, &tests)?
+        };
+        let source = launch.source.filter(|source| {
+            matches!(source, SourceRunnable::Test(name, _)
+                if tests.as_slice() == std::slice::from_ref(name) && scope == launch.scope)
+        });
+        Ok(Launch {
+            scope,
+            arguments,
+            source,
+            selected_tests: Some(SelectedTests {
+                names: tests,
+                batched,
+            }),
+            ..launch
+        })
+    }
+
+    pub(super) fn rerun(
+        &self,
+        failed: bool,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<(), CommandError> {
+        let launch = self.rerun_request(failed).map_err(CommandError::Failed)?;
+        self.launch(&ActionId::TEST, launch, cx)
+    }
+
+    /// Plans `action` for `launch` with the build configuration in effect
+    /// and starts it. Every action starts here, so all of them use the
+    /// active build configuration the same way.
+    fn launch(
+        &self,
+        action: &ActionId,
+        launch: Launch,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<(), CommandError> {
+        self.available_on(action, &launch.scope)
+            .map_err(CommandError::Failed)?;
+        let requested = self.requested_action(action, &launch)?;
+        self.save_before_launch(action.clone(), launch, requested, cx)
+    }
+
+    /// Keeps the failed request for Project Health without replacing task results.
+    fn record_build_failure(&self, action: &ActionId, launch: &Launch, reason: String) {
+        if *action == ActionId::BUILD {
+            self.state.borrow_mut().active.build_failure = Some((launch.clone(), reason));
+        }
+    }
+
+    /// Captures selections without requiring the current manifest to validate them.
+    pub(super) fn requested_action(
+        &self,
+        action: &ActionId,
+        launch: &Launch,
+    ) -> Result<RequestedAction, CommandError> {
+        let state = self.state.borrow();
+        let session = &state.active;
+        let current = session
+            .current
+            .as_ref()
+            .ok_or_else(|| CommandError::failed("no project is open"))?;
+        let provider = current
+            .provider
+            .as_ref()
+            .ok_or_else(|| CommandError::failed("this project has no build-tool provider"))?;
+        let definition = provider
+            .actions()
+            .iter()
+            .find(|definition| definition.id == action.as_str())
+            .ok_or_else(|| CommandError::failed("provider does not declare this action"))?;
+        let configured = &session.configured;
+        let run = launch.run.as_ref();
+        let build = match run.and_then(|run| run.build.as_deref()) {
+            Some(name) => Some(configured.set.build(name).ok_or_else(|| {
+                CommandError::failed(format!(
+                    "the build configuration `{name}` of this run no longer exists"
+                ))
+            })?),
+            None => configured.active_build(),
+        };
+        Ok(RequestedAction {
+            session: Some(session.id),
+            project: Arc::clone(&current.project),
+            provider: Arc::clone(provider),
+            definition,
+            stored_run: run.and_then(|run| configured.set.run(&run.name).cloned()),
+            build: build.map(|build| configured.effective_build(build)),
+            local: configured.local_names(
+                build.map(|build| build.name.as_str()),
+                run.map(|run| run.name.as_str()),
+            ),
+            frozen: false,
+            debug: None,
+            covering: None,
+            in_terminal: *action == ActionId::RUN && run.is_some_and(|run| run.terminal),
+            directory: run.and_then(|run| configured.working_directory(run, &current.project.root)),
+            environment: run
+                .map(|run| configured.run_environment(run))
+                .unwrap_or_default(),
+        })
+    }
+
+    /// Checks and starts the request against the current project and provider facts.
+    pub(super) fn start_requested(
+        &self,
+        action: &ActionId,
+        launch: &Launch,
+        requested: RequestedAction,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<(), CommandError> {
+        if requested.in_terminal {
+            return self.start_in_terminal(launch, requested, cx);
+        }
+        if let Some(covering) = &requested.covering {
+            return self.start_covering(&launch.scope, covering, cx);
+        }
+        let planned = self.plan_or_record(action, launch, &requested)?;
+        self.spawn_action(action, launch, requested, planned, cx)
+    }
+
+    /// Plans an action. Why it cannot run is recorded like a failed build.
+    fn plan_or_record(
+        &self,
+        action: &ActionId,
+        launch: &Launch,
+        requested: &RequestedAction,
+    ) -> Result<PreparedAction, CommandError> {
+        self.plan_action(action, launch, requested)
+            .inspect_err(|error| self.record_build_failure(action, launch, error.to_string()))
+    }
+
+    /// Builds what `launch` runs, which lists its problems, and then runs it in a
+    /// terminal.
+    fn start_in_terminal(
+        &self,
+        launch: &Launch,
+        requested: RequestedAction,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<(), CommandError> {
+        if self.terminal.borrow().is_none() {
+            return Err(CommandError::failed("this window has no terminal"));
+        }
+        let run = self.plan_or_record(&ActionId::RUN, launch, &requested)?;
+        let build = Launch {
+            arguments: Vec::new(),
+            base: Vec::new(),
+            ..launch.clone()
+        };
+        let mut building = requested.clone();
+        building.definition = (requested.provider.actions().iter())
+            .find(|definition| definition.id == ActionId::BUILD.as_str())
+            .ok_or_else(|| CommandError::failed("this project has no Build action"))?;
+        let mut planned = self.plan_or_record(&ActionId::BUILD, &build, &building)?;
+        let folder = run.spec.cwd.clone();
+        let place = (self.state.borrow().active).shell_place(Some(folder));
+        let name = launch.run.as_ref().map(|run| run.name.clone());
+        planned.program = Some(TerminalProgram {
+            title: name.unwrap_or_else(|| launch.describe(&requested.project)),
+            asked_at: Instant::now(),
+            takes_keyboard: true,
+            caret: terminal::caret(cx.shell),
+            place,
+            spec: run.spec,
+        });
+        planned.repeats = Some(LastLaunch {
+            session: self.state.borrow().active.id,
+            action: ActionId::RUN,
+            launch: launch.clone(),
+            requested,
+        });
+        self.spawn_action(&ActionId::BUILD, &build, building, planned, cx)
+    }
+
+    fn plan_action(
+        &self,
+        action: &ActionId,
+        launch: &Launch,
+        requested: &RequestedAction,
+    ) -> Result<PreparedAction, CommandError> {
+        let state = self.state.borrow();
+        let configured = &state.active.configured;
+        let RequestedAction {
+            project,
+            provider,
+            build,
+            directory,
+            ..
+        } = requested;
+        if let Some(run) = &launch.run
+            && !requested.frozen
+        {
+            configured
+                .set
+                .check_run(run, project)
+                .map_err(CommandError::failed)?;
+        }
+        if let Some(build) = build {
+            configured
+                .set
+                .check_build(build, project, Some(provider.as_ref()), &configured.facts)
+                .map_err(CommandError::failed)?;
+        }
+        let request = Request {
+            action,
+            scope: &launch.scope,
+            arguments: if action.is_debug() {
+                &[]
+            } else {
+                &launch.arguments
+            },
+            build: build.as_ref(),
+            working_directory: directory.as_deref(),
+            in_terminal: requested.in_terminal && *action == ActionId::RUN,
+            facts: &configured.facts,
+        };
+        let mut spec = match &launch.source {
+            Some(SourceRunnable::Test(_, features)) => {
+                provider.plan_source_test(project, &request, features)
+            }
+            _ => provider.plan(project, &request),
+        }
+        .map_err(CommandError::Failed)?;
+        let debug_environment = (action.is_debug()).then(|| {
+            let mut environment = build
+                .as_ref()
+                .map(|build| build.environment.clone())
+                .unwrap_or_default();
+            environment.extend(requested.environment.clone());
+            environment
+        });
+        let provider_environment = std::mem::take(&mut spec.env);
+        if let Some(build) = build {
+            spec.env.clone_from(&build.environment);
+        }
+        spec.env.extend(requested.environment.clone());
+        spec.env.extend(provider_environment);
+        Ok(PreparedAction {
+            spec,
+            warning: (configured.error.as_ref()).map(|error| error.message.clone()),
+            debug_environment,
+            program: None,
+            manifest_edit: None,
+            repeats: None,
+        })
+    }
+
+    /// Starts an admitted action after its editor revisions are on disk. The session
+    /// shows it once its tool runs, so one that cannot start leaves the last results in
+    /// place.
+    pub(super) fn spawn_action(
+        &self,
+        action: &ActionId,
+        launch: &Launch,
+        requested: RequestedAction,
+        prepared: PreparedAction,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<(), CommandError> {
+        let (tool, batches) = tools(action, launch, &requested, prepared.spec)?;
+        let is_listing = tool.wanted.tests_in.is_some();
+        let RequestedAction {
+            project,
+            definition,
+            build,
+            local,
+            ..
+        } = &requested;
+        let target = launch.describe(project);
+        let title = definition.title;
+        let testing = *action == ActionId::TEST;
+        let command = shown_command(&requested.provider.typed(&tool.spec), &project.root, local);
+        let warning = prepared.warning.map(|warning| (warning, Tone::Warning));
+        let configuration = configuration_label(build.as_ref(), launch.run.as_ref());
+        let lines = (warning.into_iter())
+            .chain(configuration.map(|configuration| (configuration, Tone::Muted)))
+            .chain([(format!("> {command}"), Tone::Muted)]);
+        let (event, phase) = match is_listing {
+            true => ("task.listing-tests", "listing tests"),
+            false => ("task.started", "running"),
+        };
+
+        let verification = self.begin_action_verification(&requested, &launch.scope);
+        let mut state = self.state.borrow_mut();
+        state.next_generation += 1;
+        let generation = state.next_generation;
+        let session = &mut state.active;
+        session.generation = generation;
+        session.measuring = (*action == ActionId::COVERAGE)
+            .then(|| coverage::Measuring::new(measured_scope(launch, project, &target)));
+        let debug = (prepared.debug_environment)
+            .zip(requested.debug.clone())
+            .map(|(environment, ready)| {
+                let program = debug_program(action, launch, &requested, environment);
+                (program, ready)
+            });
+        let can_repeat = *action == ActionId::RUN || testing || action.is_debug();
+        let itself = can_repeat.then(|| LastLaunch {
+            session: session.id,
+            action: action.clone(),
+            launch: launch.clone(),
+            requested: requested.clone(),
+        });
+        let beginning = Beginning {
+            lines: lines
+                .map(|(text, tone)| TextLine::new(text, tone))
+                .collect(),
+            tests: testing.then(|| {
+                testing::TestRun::new(generation, format!("{title} {target}"), launch.clone())
+            }),
+            event: (event, format!("{title} {}", tool.spec.command_line())),
+            status: format!("{title} {target}: {phase}…"),
+            repeats: prepared.repeats.or(itself),
+        };
+        session.task = Some(RunningTask {
+            tool: start_tool(generation, tool, cx),
+            beginning: Some(beginning),
+            since: Instant::now(),
+            action: definition,
+            build: (*action == ActionId::BUILD).then(|| launch.clone()),
+            verification,
+            batches,
+            debug,
+            program: prepared.program,
+            manifest_edit: prepared.manifest_edit,
+            stopped: false,
+            target,
+        });
+        Ok(())
+    }
+
+    /// Takes in what the tool of a task tells.
+    fn apply(
+        &self,
+        generation: u64,
+        told: Told<ToolEvent, Result<ToolEnd, String>>,
+        cx: &mut CommandContext<'_>,
+    ) {
+        let mut state = self.state.borrow_mut();
+        let Some((session, is_active)) = state.session_of_task(generation) else {
+            return;
+        };
+        match told {
+            Told::Event(ToolEvent::Started) => {
+                if let Some(last) = session.show_task(is_active, cx.shell) {
+                    let is_debug = last.action.is_debug();
+                    let kept = match is_debug {
+                        true => &mut state.last_debug,
+                        false => &mut state.last_launch,
+                    };
+                    *kept = Some(Rc::new(last));
+                }
+            }
+            Told::Event(ToolEvent::Printed { lines, progress }) => {
+                session.take_output(lines, progress);
+            }
+            Told::Ended(end) => {
+                drop(state);
+                self.end_task(generation, end, cx);
+            }
+        }
+    }
+
+    /// Ends a task with its tool, unless that was one of several batches of tests.
+    fn end_task(&self, generation: u64, end: Result<ToolEnd, String>, cx: &mut CommandContext<'_>) {
+        let mut state = self.state.borrow_mut();
+        let Some((session, is_active)) = state.session_of_task(generation) else {
+            return;
+        };
+        let Some(mut running) = session.task.take() else {
+            return;
+        };
+        let has_started = running.beginning.is_none();
+        let (mut outcome, mut duration, mut found, mut problem) = match end {
+            Ok(end) => (end.outcome, end.duration, end.found, None),
+            Err(reason) if !has_started => {
+                session.forget_task(running, &reason);
+                drop(state);
+                return launch_save::report_blocked(CommandError::Failed(reason), cx);
+            }
+            Err(reason) => (
+                TaskOutcome::Exited(1),
+                running.since.elapsed(),
+                Found::default(),
+                Some(reason),
+            ),
+        };
+        if let Some(mut batches) = running.batches.take() {
+            let is_first = found.tests.is_some();
+            let next = match problem.take() {
+                None => batches.advance(outcome, duration, found.tests.take()),
+                Some(reason) => Err(reason),
+            };
+            match next {
+                Ok(Some(tool)) => {
+                    session.show_batch(
+                        &running,
+                        &tool.spec,
+                        batches.provider(),
+                        is_first,
+                        cx.shell,
+                    );
+                    if is_active {
+                        let title = running.action.title;
+                        (cx.shell).set_status(format!("{title} {}: running…", running.target));
+                    }
+                    running.tool = start_tool(generation, tool, cx);
+                    running.batches = Some(batches);
+                    session.task = Some(running);
+                    return;
+                }
+                Ok(None) => (outcome, duration) = batches.result(),
+                Err(reason) => {
+                    (_, duration) = batches.result();
+                    outcome = TaskOutcome::Exited(1);
+                    problem = Some(reason);
+                }
+            }
+        }
+        if running.stopped && running.action.id == ActionId::COVERAGE.as_str() {
+            outcome = TaskOutcome::Cancelled;
+        }
+        if let Some(measuring) = session.measuring.take()
+            && outcome.succeeded()
+        {
+            let measured = (found.coverage.take())
+                .unwrap_or_else(|| Err("Coverage report was not delivered".into()));
+            match measured {
+                Ok(measured) => {
+                    let root = &session
+                        .current
+                        .as_ref()
+                        .expect("coverage has a project")
+                        .project
+                        .root;
+                    session.coverage = Some(measuring.complete(generation, measured, root));
+                    cx.shell
+                        .trace_mut()
+                        .record("coverage.published", &running.target);
+                    if is_active {
+                        cx.shell.show_view(ViewId::literal(coverage::VIEW));
+                    }
+                }
+                Err(reason) => {
+                    outcome = TaskOutcome::Exited(1);
+                    problem = Some(reason);
+                }
+            }
+        }
+        if let Some(reason) = &problem {
+            session.output.push(TextLine::new(reason, Tone::Error));
+        }
+        let mut incomplete_test = false;
+        if let Some(run) = session.tests_of_task() {
+            if let Some(reason) = &problem {
+                run.set_error(reason.clone());
+            }
+            run.finish(outcome.clone(), duration);
+            incomplete_test = outcome.succeeded() && run.is_incomplete();
+        }
+        if incomplete_test {
+            session.output.push(TextLine::new(
+                "The tool reports success, but not every test that was to run has a result.",
+                Tone::Warning,
+            ));
+        }
+        let verdict = running.verification.map(|token| {
+            let verdict = match running.stopped {
+                true => VerificationOutcome::Cancelled,
+                false => found.output.verdict(&outcome, session.has_source_errors()),
+            };
+            session.end_verification(token, &verdict, found.inputs);
+            verdict
+        });
+        let result = TaskResult {
+            action: running.action,
+            target: running.target,
+            outcome,
+            problem,
+            verification: verdict.or(incomplete_test.then_some(VerificationOutcome::Incomplete)),
+            duration,
+        };
+        let has_succeeded = result.outcome.succeeded() && !running.stopped;
+        let header = result.header(&session.problems);
+        let summary = header.text.clone();
+        if has_succeeded && let Some(index) = found.documentation {
+            session.output.push(TextLine::new(
+                "Open the index from Run > Open Generated Documentation.",
+                Tone::Info,
+            ));
+            session.documentation_index = Some(index);
+        }
+        if let Some(launch) = running.build
+            && result.outcome != TaskOutcome::Cancelled
+            && result.verification != Some(VerificationOutcome::Cancelled)
+        {
+            let succeeded = result.outcome.succeeded()
+                && result
+                    .verification
+                    .as_ref()
+                    .is_none_or(|verdict| matches!(verdict, VerificationOutcome::Passed));
+            session.build_failure = (!succeeded).then(|| {
+                let mut reason = summary.clone();
+                if let Some(error) = session
+                    .problems
+                    .iter()
+                    .find(|p| p.severity == Severity::Error)
+                {
+                    reason.push_str(" · ");
+                    reason.extend(error.message.chars().take(512));
+                }
+                (launch, reason)
+            });
+        }
+        cx.shell.trace_mut().record("task.finished", &summary);
+        match header.tone {
+            _ if !is_active => {}
+            Tone::Error => (cx.shell).set_failure(summary, ViewId::literal(VIEW_OUTPUT)),
+            _ => cx.shell.set_status(summary),
+        }
+        let has_errors = !result.outcome.succeeded()
+            && !running.stopped
+            && (session.problems.iter()).any(|problem| problem.severity == Severity::Error);
+        let debug = running.debug.filter(|_| has_succeeded);
+        let program = running.program.filter(|_| has_succeeded);
+        let reload = running.manifest_edit.map(|lease| {
+            drop(lease);
+            session.manifest_revision += 1;
+            session.id
+        });
+        session.last = Some(header);
+        drop(state);
+        // Problems shows each error in full. It replaces the view that
+        // the task brought up, not one the user turned to since.
+        let shows_task = [VIEW_OUTPUT, VIEW_TESTS]
+            .iter()
+            .any(|view| cx.shell.is_view_shown(view));
+        if is_active && has_errors && shows_task {
+            cx.shell.show_view(ViewId::literal(VIEW_PROBLEMS));
+        }
+        if let Some(id) = reload {
+            self.reload_project(Some(id)).ok();
+        }
+        if let Some(mut program) = program {
+            program.takes_keyboard = program.caret == terminal::caret(cx.shell);
+            let start = self.terminal.borrow().clone();
+            if let Some(start) = start {
+                start(program, cx.shell);
+            }
+        }
+        if let Some((mut program, ready)) = debug {
+            let mut built = found.programs.into_iter();
+            match (built.next(), built.next()) {
+                (Some(executable), None) => {
+                    program.executable = executable;
+                    ready(program, cx);
+                }
+                (first, _) => {
+                    let count = first.map_or("no executable", |_| "multiple executables");
+                    let reason = format!("Cargo reported {count} for the selected target");
+                    cx.shell.trace_mut().record("debug.failed", &reason);
+                    cx.shell.report_failure(reason);
+                }
+            }
+        }
+    }
+
+    /// Stops the running task, the discovery of a project or a launch that still
+    /// waits for files to be saved.
+    pub fn stop(&self, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
+        if let Some(pending) = self.preparing.borrow_mut().take() {
+            self.cancel_preparation(&pending);
+            cx.shell
+                .trace_mut()
+                .record("launch.cancelled", pending.preparation_stage());
+            cx.shell
+                .set_status("Launch cancelled. Writes already requested will finish.");
+            return Ok(());
+        }
+        if self.stop_discovery(cx) {
+            return Ok(());
+        }
+        let mut state = self.state.borrow_mut();
+        let State { active, others, .. } = &mut *state;
+        let running = active
+            .task
+            .as_mut()
+            .or_else(|| {
+                others
+                    .values_mut()
+                    .find_map(|session| session.task.as_mut())
+            })
+            .ok_or_else(|| CommandError::failed("nothing is running"))?;
+        if let Some(batches) = &mut running.batches {
+            batches.stopped = true;
+        }
+        running.stopped = true;
+        running.tool.send(Stop);
+        cx.shell
+            .trace_mut()
+            .record("task.cancel", running.action.title);
+        cx.shell.set_status(format!(
+            "Stopping {} {}…",
+            running.action.title, running.target
+        ));
+        Ok(())
+    }
+
+    /// Returns the index reported by the active project's last successful task.
+    pub(super) fn documentation_index(&self) -> Result<PathBuf, String> {
+        self.state
+            .borrow()
+            .active
+            .documentation_index
+            .clone()
+            .ok_or_else(|| "build documentation for this project first".into())
+    }
+
+    pub(super) fn open_documentation(
+        &self,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<(), CommandError> {
+        let index = self.documentation_index().map_err(CommandError::failed)?;
+        let show = ShowDocumentation(index.clone());
+        let shown = cx.services.host().ask(show, |found, cx| match found {
+            Ok(()) => (cx.shell).ask_desktop(retrowork_platform::DesktopRequest::Open(index)),
+            Err(reason) => cx.shell.report_failure(reason),
+        });
+        shown.detach();
+        Ok(())
+    }
+}
+
+/// Starts the tool of the task with this generation.
+fn start_tool(generation: u64, tool: RunTool, cx: &CommandContext<'_>) -> Running<Stop> {
+    cx.services.host().start(tool, move |told, cx| {
+        if let Some(workspace) = cx.services.get::<ProjectWorkspace>() {
+            workspace.apply(generation, told, cx);
+        }
+    })
+}
+
+/// The first tool that `launch` starts, which `spec` describes, and the batches of tests
+/// that follow it.
+fn tools(
+    action: &ActionId,
+    launch: &Launch,
+    requested: &RequestedAction,
+    spec: task::ProcessSpec,
+) -> Result<(RunTool, Option<BatchRun>), CommandError> {
+    let RequestedAction {
+        project,
+        provider,
+        build,
+        directory,
+        ..
+    } = requested;
+    let wanted = Wanted {
+        tests_in: None,
+        program: (action.is_debug()).then(|| (action.clone(), launch.scope.clone())),
+        documentation: (provider.produces_documentation(action)).then(|| launch.scope.clone()),
+        coverage: *action == ActionId::COVERAGE,
+        build: build.clone(),
+        verdict: verification::cargo_action(&project.provider, action.as_str()).is_some(),
+    };
+    let has_records = wanted.verdict
+        || wanted.program.is_some()
+        || wanted.documentation.is_some()
+        || *action == ActionId::TEST && provider.reports_test_executables();
+    let tool = RunTool {
+        spec,
+        stdout_limit: match has_records {
+            true => task::MAX_STDOUT_RECORD_BYTES,
+            false => task::MAX_LINE_BYTES,
+        },
+        project: Arc::clone(project),
+        needs: directory.as_ref().map(|directory| {
+            let reason = format!(
+                "run configuration `{}`: working directory {} does not exist",
+                launch.run.as_ref().map_or("", |run| run.name.as_str()),
+                directory.display()
+            );
+            (directory.clone(), reason)
+        }),
+        wanted,
+    };
+    if let Some(SourceRunnable::TestModule(path)) = &launch.source {
+        let spec = provider.plan_test_module(&tool.spec);
+        let mut listing = tool.clone();
+        listing.spec = spec.map_err(CommandError::failed)?;
+        listing.stdout_limit = task::MAX_LINE_BYTES;
+        listing.wanted.tests_in = Some(path.clone());
+        return Ok((listing, Some(BatchRun::new(Arc::clone(provider), tool))));
+    }
+    match &launch.selected_tests {
+        Some(selection) if selection.batched => {
+            let mut batches = BatchRun::new(Arc::clone(provider), tool);
+            (batches.queue(&selection.names)).map_err(CommandError::failed)?;
+            let first = batches
+                .next()
+                .ok_or_else(|| CommandError::failed("the selection lists no exact test batches"))?;
+            Ok((first, Some(batches)))
+        }
+        _ => Ok((tool, None)),
+    }
+}
+
+/// What a coverage run measures, for the summary of its report.
+fn measured_scope(launch: &Launch, project: &Project, target: &str) -> String {
+    let scope = match &launch.scope {
+        Scope::Project => format!("Workspace {}", project.name),
+        Scope::Unit(_) => format!("Package {target}"),
+        Scope::Units(_) => target.to_owned(),
+        Scope::Target { unit, .. } => format!("{unit} · {target}"),
+    };
+    match &launch.run {
+        Some(run) => format!("Run configuration {} · {scope}", run.name),
+        None => scope,
+    }
+}
+
+/// How a debugger runs the program of a launch, whose file the tool has yet to build.
+fn debug_program(
+    action: &ActionId,
+    launch: &Launch,
+    requested: &RequestedAction,
+    environment: BTreeMap<String, String>,
+) -> DebugProgram {
+    let project = &requested.project;
+    let directory = requested.directory.as_deref().unwrap_or_else(|| {
+        let unit = match &launch.scope {
+            Scope::Target { unit, .. } if *action == ActionId::DEBUG_TEST => project.unit(unit),
+            _ => None,
+        };
+        unit.and_then(|unit| unit.manifest.parent())
+            .unwrap_or(&project.root)
+    });
+    DebugProgram {
+        root: project.root.clone(),
+        executable: PathBuf::new(),
+        arguments: launch.arguments.clone(),
+        directory: directory.to_owned(),
+        environment,
+    }
+}
+
+/// What a session shows of a task from when its tool runs.
+pub(super) struct Beginning {
+    /// The first lines of the output.
+    lines: Vec<TextLine>,
+    /// The results of a test run, which has none yet.
+    tests: Option<testing::TestRun>,
+    /// What the trace gets: a kind and its detail.
+    event: (&'static str, String),
+    status: String,
+    repeats: Option<LastLaunch>,
+}
+
+impl State {
+    /// The session whose task has this generation, and whether it is the active one.
+    fn session_of_task(&mut self, generation: u64) -> Option<(&mut Session, bool)> {
+        let is_active = self.active.generation == generation;
+        let mut sessions = std::iter::once(&mut self.active).chain(self.others.values_mut());
+        let session = sessions.find(|session| session.generation == generation)?;
+        Some((session, is_active))
+    }
+}
+
+impl Session {
+    /// Shows a task whose tool runs now in the place of the one before. Returns what
+    /// can be started again from now on.
+    fn show_task(&mut self, is_active: bool, shell: &mut Shell) -> Option<LastLaunch> {
+        let beginning = self.task.as_mut()?.beginning.take()?;
+        let (event, detail) = beginning.event;
+        shell.trace_mut().record(event, detail);
+        if is_active {
+            shell.set_status(beginning.status);
+            shell.show_view(ViewId::literal(match &beginning.tests {
+                Some(_) => VIEW_TESTS,
+                None => VIEW_OUTPUT,
+            }));
+        }
+        self.output.clear();
+        self.output.extend(beginning.lines);
+        self.documentation_index = None;
+        self.problems.clear();
+        self.chosen_problem.start_again();
+        if let Some(mut run) = beginning.tests {
+            run.follow(self.tests.take());
+            self.tests = Some(run);
+        }
+        beginning.repeats
+    }
+
+    /// Shows the command of the next batch of tests.
+    fn show_batch(
+        &mut self,
+        running: &RunningTask,
+        spec: &task::ProcessSpec,
+        provider: &dyn ProjectProvider,
+        is_first: bool,
+        shell: &mut Shell,
+    ) {
+        let command = format!("> {}", provider.typed(spec).command_line());
+        self.output.push(TextLine::new(command, Tone::Muted));
+        let event = match is_first {
+            true => "task.started",
+            false => "task.test-batch",
+        };
+        let command = format!("{} {}", running.action.title, spec.command_line());
+        shell.trace_mut().record(event, command);
+    }
+
+    /// The results that belong to the current task, which are not those of a run
+    /// before it.
+    fn tests_of_task(&mut self) -> Option<&mut testing::TestRun> {
+        let generation = self.generation;
+        (self.tests.as_mut()).filter(|run| run.generation == generation)
+    }
+
+    /// Takes in what the tool of the task printed.
+    fn take_output(&mut self, lines: Vec<Vec<Interpretation>>, progress: Option<String>) {
+        let verification = self.task.as_ref().and_then(|task| task.verification);
+        if let Some((token, progress)) = verification.zip(progress) {
+            self.verification.progress(token, progress);
+        }
+        for line in lines {
+            if let Some(run) = self.tests_of_task() {
+                run.read(&line);
+            }
+            for item in line {
+                match item {
+                    Interpretation::Line(line) => self.output.push(line),
+                    Interpretation::Diagnostic(diagnostic) => {
+                        if let Some(token) = verification {
+                            self.verification.source_error(token, &diagnostic);
+                        }
+                        self.problems.push(diagnostic);
+                    }
+                    Interpretation::Test(_) => {}
+                }
+            }
+        }
+    }
+
+    /// Whether the tool found something wrong in a file.
+    fn has_source_errors(&self) -> bool {
+        (self.problems.iter())
+            .any(|problem| problem.severity == Severity::Error && problem.location.is_some())
+    }
+
+    /// Publishes what the task tells about the sources.
+    fn end_verification(
+        &mut self,
+        token: VerificationRun,
+        verdict: &VerificationOutcome,
+        inputs: CompilerInputs,
+    ) {
+        if *verdict == VerificationOutcome::Incomplete {
+            self.output.push(TextLine::new(
+                "Cargo did not report a complete result for this invocation.",
+                Tone::Warning,
+            ));
+        }
+        let explanation = match verdict {
+            VerificationOutcome::SourceErrors => {
+                Some(verification::Explanation::problems("Cargo", &self.problems))
+            }
+            VerificationOutcome::Passed
+            | VerificationOutcome::Incomplete
+            | VerificationOutcome::Cancelled => {
+                Some(verification::Explanation::Output(self.output.clone()))
+            }
+            _ => None,
+        };
+        (self.verification).finish(token, verdict.clone(), explanation, inputs);
+    }
+
+    /// Lets go of a task whose tool did not start.
+    fn forget_task(&mut self, running: RunningTask, reason: &str) {
+        self.measuring = None;
+        if let Some(launch) = running.build {
+            self.build_failure = Some((launch, reason.to_owned()));
+        }
+        if let Some(token) = running.verification {
+            let verdict = VerificationOutcome::LaunchFailed(reason.to_owned());
+            (self.verification).finish(token, verdict, None, CompilerInputs::default());
+        }
+    }
+}
+
+/// The workspace and configuration captured before any save or refresh.
+#[derive(Clone)]
+pub(super) struct RequestedAction {
+    pub(super) session: Option<u64>,
+    pub(super) project: Arc<Project>,
+    pub(super) provider: Arc<dyn ProjectProvider>,
+    pub(super) definition: &'static ActionDefinition,
+    /// The saved definition when preparing the launch, including arguments.
+    stored_run: Option<RunConfiguration>,
+    pub(super) build: Option<BuildConfiguration>,
+    directory: Option<PathBuf>,
+    environment: BTreeMap<String, String>,
+    local: BTreeSet<String>,
+    pub(super) frozen: bool,
+    debug: Option<DebugReady>,
+    /// Asks which tests run which lines instead of measuring the coverage of all.
+    covering: Option<Covering>,
+    /// Whether the program runs in a terminal after it is built.
+    in_terminal: bool,
+}
+
+impl RequestedAction {
+    /// Captures a provider action that does not use a build or run configuration.
+    pub(super) fn manifest_action(
+        current: &ProjectSession,
+        definition: &'static ActionDefinition,
+    ) -> Result<Self, CommandError> {
+        Ok(Self {
+            session: None,
+            project: current.project.clone(),
+            provider: current
+                .provider
+                .clone()
+                .ok_or_else(|| CommandError::failed("Project provider unavailable"))?,
+            definition,
+            stored_run: None,
+            build: None,
+            directory: None,
+            environment: BTreeMap::new(),
+            local: BTreeSet::new(),
+            frozen: false,
+            debug: None,
+            covering: None,
+            in_terminal: false,
+        })
+    }
+
+    /// Reports whether the effective build or run settings changed while waiting.
+    pub(super) fn same_configuration(&self, other: &Self) -> bool {
+        self.stored_run == other.stored_run
+            && self.build == other.build
+            && self.directory == other.directory
+            && self.environment == other.environment
+            && self.local == other.local
+    }
+}
+
+/// Supplies a single exact filter, including when the selected test is ignored.
+fn exact_debug_test(scope: Scope, name: String) -> Result<Launch, String> {
+    if name.is_empty() || name.starts_with('-') || name.len() > 8192 || name.contains('\0') {
+        return Err("the selected test has an invalid harness name".into());
+    }
+    Ok(Launch {
+        arguments: vec![name, "--exact".into(), "--include-ignored".into()],
+        ..Launch::of(scope)
+    })
+}
+
+/// The process and warning prepared for a launch.
+pub(super) struct PreparedAction {
+    spec: task::ProcessSpec,
+    warning: Option<String>,
+    debug_environment: Option<BTreeMap<String, String>>,
+    /// What runs in a terminal when the process of `spec` has succeeded.
+    program: Option<TerminalProgram>,
+    manifest_edit: Option<Arc<()>>,
+    /// What can be started again, if that is not the action itself.
+    repeats: Option<LastLaunch>,
+}
+
+impl PreparedAction {
+    /// Retains editor ownership until the manifest command finishes.
+    pub(super) fn manifest_edit(spec: task::ProcessSpec, lease: Arc<()>) -> Self {
+        Self {
+            spec,
+            warning: None,
+            debug_environment: None,
+            program: None,
+            manifest_edit: Some(lease),
+            repeats: None,
+        }
+    }
+}
+
+/// An action that started, with all it takes to start it again.
+pub(super) struct LastLaunch {
+    session: u64,
+    action: ActionId,
+    launch: Launch,
+    requested: RequestedAction,
+}
+
+fn configuration_label(
+    build: Option<&BuildConfiguration>,
+    run: Option<&RunConfiguration>,
+) -> Option<String> {
+    match (build, run) {
+        (Some(build), Some(run)) => Some(format!(
+            "Configuration: {} (run configuration {})",
+            build.name, run.name
+        )),
+        (Some(build), None) => Some(format!("Configuration: {}", build.name)),
+        (None, Some(run)) => Some(format!("Run configuration: {}", run.name)),
+        (None, None) => None,
+    }
+}
+
+/// What a launch runs: its scope, arguments and run configuration.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Launch {
+    pub(crate) scope: Scope,
+    /// Program arguments for Run, test harness arguments for Test.
+    pub(crate) arguments: Vec<String>,
+    /// The arguments before single tests were chosen for a rerun.
+    pub(crate) base: Vec<String>,
+    /// The run configuration it came from, if any.
+    pub(crate) run: Option<RunConfiguration>,
+    /// The runnable item named by the source adapter.
+    pub(crate) source: Option<SourceRunnable>,
+    /// Tests explicitly selected for a rerun, displayed separately from the target scope.
+    pub(super) selected_tests: Option<SelectedTests>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct SelectedTests {
+    names: Vec<String>,
+    /// Each name runs exactly once within the resolved target.
+    batched: bool,
+}
+
+impl Launch {
+    /// Runs `scope` without arguments and without a run configuration.
+    pub(crate) fn of(scope: Scope) -> Self {
+        Self {
+            scope,
+            arguments: Vec::new(),
+            base: Vec::new(),
+            run: None,
+            source: None,
+            selected_tests: None,
+        }
+    }
+
+    /// Whether the run invokes exact, disjoint batches in a single target.
+    pub(super) fn batches_exact_tests(&self) -> bool {
+        matches!(self.source, Some(SourceRunnable::TestModule(_)))
+            || self
+                .selected_tests
+                .as_ref()
+                .is_some_and(|selection| selection.batched)
+    }
+
+    fn describe(&self, project: &Project) -> String {
+        let target = ProjectWorkspace::describe(project, &self.scope);
+        match &self.source {
+            Some(
+                SourceRunnable::Item(source)
+                | SourceRunnable::Test(source, _)
+                | SourceRunnable::TestModule(source),
+            ) => {
+                format!("{target} · {source}")
+            }
+            None => target,
+        }
+    }
+}
+
+/// The command line of `spec` as Build Output shows it: the working
+/// directory when it is not the project root, the variables it sets, and
+/// the program with its arguments. Values of the variables named in
+/// `local` stay on this machine and are not shown.
+pub(super) fn shown_command(
+    spec: &task::ProcessSpec,
+    root: &Path,
+    local: &BTreeSet<String>,
+) -> String {
+    let mut parts = Vec::new();
+    if spec.cwd != root {
+        parts.push(format!(
+            "cd {} &&",
+            task::shell_word(&spec.cwd.to_string_lossy())
+        ));
+    }
+    for (name, value) in &spec.env {
+        if local.contains(name) {
+            parts.push(format!("{name}=<value on this machine>"));
+        } else {
+            parts.push(format!("{name}={}", task::shell_word(value)));
+        }
+    }
+    parts.push(spec.command_line());
+    parts.join(" ")
+}
+
+impl TaskResult {
+    pub(super) fn header(&self, problems: &[Diagnostic]) -> TextLine {
+        let tone = match &self.verification {
+            Some(VerificationOutcome::Passed) => Tone::Info,
+            Some(VerificationOutcome::Incomplete | VerificationOutcome::Cancelled) => Tone::Warning,
+            Some(_) => Tone::Error,
+            None => match self.outcome {
+                TaskOutcome::Exited(0) => Tone::Info,
+                TaskOutcome::Cancelled => Tone::Warning,
+                _ => Tone::Error,
+            },
+        };
+        TextLine::new(summary(self, problems), tone)
+    }
+}
+
+/// Describes how a task ended and includes its diagnostic counts.
+pub(super) fn summary(result: &TaskResult, problems: &[Diagnostic]) -> String {
+    let state = match (&result.verification, &result.outcome) {
+        (Some(VerificationOutcome::Incomplete), _) => "incomplete".to_owned(),
+        (Some(VerificationOutcome::Cancelled), _) | (_, TaskOutcome::Cancelled) => {
+            "cancelled".to_owned()
+        }
+        (Some(VerificationOutcome::SourceErrors), TaskOutcome::Exited(0)) => {
+            "failed (source errors)".to_owned()
+        }
+        (_, TaskOutcome::Exited(0)) => "succeeded".to_owned(),
+        _ if result.problem.is_some() => {
+            format!("failed ({})", result.problem.as_deref().unwrap_or_default())
+        }
+        (_, TaskOutcome::Exited(code)) => format!("failed (exit code {code})"),
+        (_, TaskOutcome::Signalled(signal)) => format!("failed (signal {signal})"),
+    };
+    let mut text = format!(
+        "{} {}: {state} after {:.1} s",
+        result.action.title,
+        result.target,
+        result.duration.as_secs_f64()
+    );
+    let count = |severity| {
+        problems
+            .iter()
+            .filter(|problem| problem.severity == severity)
+            .count()
+    };
+    let (errors, warnings) = (count(Severity::Error), count(Severity::Warning));
+    if errors + warnings > 0 {
+        text.push_str(&format!(
+            "; {}, {}",
+            counted(errors, "error"),
+            counted(warnings, "warning")
+        ));
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_shown_command_splits_back_and_hides_values_of_this_machine() {
+        let mut spec = task::ProcessSpec::new("cargo", "/work/my data")
+            .args(["run", "--", "$HOME", "it's", "*"]);
+        spec.env.insert("GREETING".into(), "two words".into());
+        spec.env.insert("TOKEN".into(), "secret".into());
+        let local = BTreeSet::from(["TOKEN".to_owned()]);
+        let shown = shown_command(&spec, Path::new("/work"), &local);
+        assert!(!shown.contains("secret"), "{shown}");
+        assert_eq!(
+            shlex::split(&shown).unwrap(),
+            [
+                "cd",
+                "/work/my data",
+                "&&",
+                "GREETING=two words",
+                "TOKEN=<value",
+                "on",
+                "this",
+                "machine>",
+                "cargo",
+                "run",
+                "--",
+                "$HOME",
+                "it's",
+                "*"
+            ]
+        );
+        // In the project root no directory is shown.
+        let spec = task::ProcessSpec::new("cargo", "/work").args(["build"]);
+        assert_eq!(
+            shown_command(&spec, Path::new("/work"), &local),
+            "cargo build"
+        );
+    }
+}

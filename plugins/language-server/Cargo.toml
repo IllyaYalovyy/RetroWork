@@ -7,24 +7,35 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+default = ["window"]
+# What a window needs. The helper only has the works.
+window = [
+    "dep:nucleo",
+    "dep:semver",
+    "dep:url",
+    "retrowork-editor/window",
+    "retrowork-platform/window",
+]
+
 [dependencies]
 retrowork-host = { workspace = true }
 crossbeam-channel = { workspace = true }
 lsp-server = { workspace = true }
 lsp-types = { workspace = true }
-nucleo = { workspace = true }
+nucleo = { workspace = true, optional = true }
 retrowork-editor = { workspace = true }
 retrowork-platform = { workspace = true }
 ropey = { workspace = true, features = ["metric_chars", "metric_utf16"] }
-semver = { workspace = true }
+semver = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value", "unbounded_depth"] }
 thiserror = { workspace = true }
-url = { workspace = true }
+url = { workspace = true, optional = true }
 
 [dev-dependencies]
 retrowork-platform = { workspace = true, features = ["test-support"] }
-retrowork-projects = { workspace = true }
+retrowork-projects = { workspace = true, features = ["window"] }
 tempfile = { workspace = true }
 
 # A scripted language server for this crate's tests. It is not part of the

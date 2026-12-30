@@ -10,11 +10,9 @@ use retrowork_host::{
     place::Place,
     work::{Lost, Question, Works},
 };
-use retrowork_platform::{
-    document_file::{
-        self, Baseline, Destination, Digest, Disk, DocumentFile, FileError, FileIdentity, FileView,
-    },
-    document_session::{SaveError, SaveFile},
+use retrowork_platform::document_file::{
+    self, Baseline, Destination, Digest, Disk, DocumentFile, FileError, FileIdentity, FileView,
+    SaveError, SaveFile,
 };
 use serde::{Deserialize, Serialize};
 

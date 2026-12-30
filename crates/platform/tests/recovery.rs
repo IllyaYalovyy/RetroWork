@@ -12,7 +12,8 @@ use std::{
 use retrowork_host::files::{Disk, Files};
 use retrowork_platform::{
     Platform, RecoveryOffer,
-    document_session::{ExternalChange, PendingSave, SaveError},
+    document_file::SaveError,
+    document_session::{ExternalChange, PendingSave},
 };
 use serde_json::{Value, json};
 use texts::{KIND, Texts, edit, flush, open, output, session};

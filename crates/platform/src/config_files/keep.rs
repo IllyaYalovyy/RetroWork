@@ -44,22 +44,6 @@ pub enum TextsAt {
     },
 }
 
-impl TextsAt {
-    /// Whether the text of the file at `path` is wanted.
-    pub(super) fn has(&self, path: &Path) -> bool {
-        match self {
-            Self::File(file) => file == path,
-            Self::Folder {
-                path: folder,
-                extension,
-            } => {
-                path.parent() == Some(folder)
-                    && path.extension().is_some_and(|it| it == extension.as_str())
-            }
-        }
-    }
-}
-
 /// Tells the texts of files as soon as they are others than before, and writes them.
 /// Goes on until the window ends it, and writes first what it was given until then.
 #[derive(Debug, Serialize, Deserialize)]

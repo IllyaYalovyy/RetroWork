@@ -4,7 +4,7 @@ use ra_ap_syntax::{
     AstNode, Edition, NodeOrToken, SourceFile, SyntaxKind, SyntaxNode, WalkEvent, ast,
 };
 
-use crate::{modules::reader::is_test_code, test_code::is_test};
+use crate::{reader::is_test_code, test_code::is_test};
 
 /// The code in `text` that its tests can check, word by word. Comments, imports,
 /// visibility and the tests are left out, and the layout makes no difference.

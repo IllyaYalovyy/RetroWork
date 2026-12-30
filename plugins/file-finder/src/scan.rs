@@ -7,7 +7,7 @@ use grep_matcher::{Captures, LineTerminator, Match, Matcher};
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkFinish, SinkMatch};
 use ignore::overrides::{Override, OverrideBuilder};
-use retrowork_editor::{MAX_SOURCE_BYTES, found::FoundLine};
+use retrowork_editor::{FoundLine, MAX_SOURCE_BYTES};
 use retrowork_host::{
     RawPath,
     files::{
