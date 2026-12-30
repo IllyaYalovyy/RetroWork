@@ -1,6 +1,8 @@
 //! Tabs that the pointer carries to another place, and the profiles that keep
 //! where they are.
 
+use std::time::Instant;
+
 use retrowork_workbench::semantics::Role;
 
 use super::*;
@@ -303,4 +305,66 @@ fn the_toolbar_takes_buttons_of_ones_own(cx: &mut TestAppContext) {
     assert_eq!((shown.label.as_str(), shown.selected), ("Docks", true));
     ui.click("context.toolbar.delete-group").unwrap();
     ui.expect_absent("toolbar.own.1.0").unwrap();
+}
+
+/// Waits until `detail` stands behind the name on the tab `id`.
+fn expect_detail(ui: &mut Ui<'_>, id: &str, detail: &str) {
+    let detail = (!detail.is_empty()).then_some(detail);
+    ui.wait_for(&format!("{detail:?} on the tab {id}"), |frame| {
+        (frame.find(id)).is_some_and(|tab| tab.value.as_deref() == detail)
+    })
+    .unwrap();
+}
+
+#[gpui::test]
+fn tabs_of_the_same_name_in_two_groups_name_their_projects(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().canonicalize().unwrap();
+    let mut platform = Platform::builder()
+        .user_settings(root.join("settings.toml"))
+        .module(retrowork_workbench::views::WorkbenchModule)
+        .module(retrowork_editor::EditorModule)
+        .module(retrowork_projects::ProjectsModule::default())
+        .build();
+    let mut opened = 0;
+    let files = ["astro", "shop"].map(|project| {
+        let source = root.join(project).join("src");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("lib.rs"), format!("// {project}\n")).unwrap();
+        let open = CommandId::literal(retrowork_projects::COMMAND_OPEN);
+        let args = serde_json::json!({ "directory": root.join(project) });
+        platform.execute(&open, Some(&args)).unwrap();
+        // One project is discovered at a time.
+        opened += 1;
+        let end = Instant::now() + Duration::from_secs(60);
+        while platform.shell().named_folders().folders.len() < opened {
+            assert!(Instant::now() < end, "{project} does not open");
+            platform.pump();
+            platform.wait(Duration::from_millis(10));
+        }
+        source.join("lib.rs").display().to_string()
+    });
+    let mut driver = Headless::launch_sized(cx, platform, (1400, 900));
+    let mut ui = Ui::new(&mut driver);
+    ui.click("view.projects.files.node.p1/files/file:src")
+        .unwrap();
+    ui.double_click("view.projects.files.node.p1/files/file:src/lib.rs")
+        .unwrap();
+    let [astro, shop] = files.map(|file| (format!("projects.source:{file}"), file));
+    let first = format!("doc.tab.{}", astro.0);
+    // Alone, the name is enough.
+    expect_detail(&mut ui, &first, "");
+
+    ui.click("view.projects.files.node.p2/files/file:src")
+        .unwrap();
+    ui.double_click("view.projects.files.node.p2/files/file:src/lib.rs")
+        .unwrap();
+    let group = ui.visible("doc.group").unwrap().bounds;
+    let right = (group.x + group.width - 40., group.y + 200.);
+    carry(&mut ui, &format!("doc.tab.{}", shop.0), right);
+    let second = format!("doc2.tab.{}", shop.0);
+    expect_detail(&mut ui, &first, "astro");
+    expect_detail(&mut ui, &second, "shop");
+    ui.expect_tooltip(&second, &format!("shop\n{}", shop.1))
+        .unwrap();
 }

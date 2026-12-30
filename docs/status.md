@@ -1206,8 +1206,9 @@ brings the default back.
   tooltips (the default), text below icons or text only; the choice is kept
   in the session, also when documents are not reopened. Buttons use icons
   of GPUI Kit's catalog; a package's toolbar item has none and shows its
-  title. Document tabs whose files have the same name show the fewest last
-  folders that tell them apart.
+  title. Document tabs of the window whose files have the same name show the
+  project if they are of different ones, and the fewest last folders that tell
+  apart what is left.
 - **Toolbar tests.** `plugins/projects/tests/projects.rs` checks the
   selector's labels, the reason a library cannot run and what Build, Run
   and Test say for the selection and for a run or test configuration; a unit test

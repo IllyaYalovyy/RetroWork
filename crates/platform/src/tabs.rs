@@ -1,7 +1,10 @@
 //! Going from tab to tab, keeping some, closing several at once and opening a
 //! closed one again.
 
-use std::{collections::VecDeque, ffi::OsStr, path::Path};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    path::{Component, Path, PathBuf},
+};
 
 use serde_json::{Value, json};
 
@@ -120,63 +123,140 @@ pub struct TabName {
     pub document: DocumentId,
     /// The title of the document, with a mark while it has unsaved edits.
     pub title: String,
-    /// What stands behind the title: the folders that tell its file apart from
-    /// another one of this title, and that the file is gone.
+    /// What stands behind the title: the project and the folders that tell its
+    /// file apart from another one of this title, and that the file is gone.
     pub detail: Option<String>,
 }
 
-/// For each tab, given its title and file, the fewest last folders of its file
-/// that no other tab of the same title shares, such as `app/src`. `None` for
-/// a tab whose title is unique or that has no file.
-fn distinguishing_folders(tabs: &[(&str, Option<&Path>)]) -> Vec<Option<String>> {
-    fn folders(path: Option<&Path>) -> Vec<&OsStr> {
-        (path.and_then(Path::parent))
-            .map(|folder| folder.iter().rev().collect())
-            .unwrap_or_default()
+/// A tab to be told apart from the others.
+struct Tab<'a> {
+    title: &'a str,
+    file: Option<&'a Path>,
+    /// The folder and the name of the project or library with the file.
+    project: Option<(&'a Path, &'a str)>,
+}
+
+/// What can stand behind the title of one tab.
+struct Label<'a> {
+    /// The name of the project, if files of other projects have this title.
+    project: Option<&'a str>,
+    /// The folders of the file, from the top.
+    folders: Vec<Component<'a>>,
+    /// How many of the last folders are shown.
+    shown: usize,
+    /// How many of the folders are in the project, or all if its name is not
+    /// shown. More than these are shown only if nothing else tells files apart.
+    within: usize,
+}
+
+impl<'a> Label<'a> {
+    /// The shortest label of `tab`, one of `tabs`.
+    fn shortest(tab: &Tab<'a>, tabs: &[Tab<'a>]) -> Self {
+        let others: Vec<_> = (tabs.iter())
+            .filter(|it| it.title == tab.title && it.file != tab.file)
+            .collect();
+        let root = |tab: &Tab<'a>| tab.project.map(|(root, _)| root);
+        let project = (tab.project).filter(|_| others.iter().any(|it| root(it) != root(tab)));
+        let folder = tab.file.and_then(Path::parent);
+        let folders: Vec<_> = folder.into_iter().flat_map(Path::components).collect();
+        let within = (project.and_then(|(root, _)| folder?.strip_prefix(root).ok()))
+            .map_or(folders.len(), |inside| inside.components().count());
+        // Without a project to name, a repeated title shows at least one folder.
+        let shown = usize::from(project.is_none() && !others.is_empty()).min(folders.len());
+        Self {
+            project: project.map(|(_, name)| name),
+            folders,
+            shown,
+            within,
+        }
     }
-    tabs.iter()
-        .enumerate()
-        .map(|(index, &(title, path))| {
-            let own = folders(Some(path?));
-            let others: Vec<_> = (tabs.iter().enumerate())
-                .filter(|&(other, &(name, _))| other != index && name == title)
-                .map(|(_, &(_, path))| folders(path))
-                .collect();
-            if others.is_empty() {
-                return None;
-            }
-            let depth = (1..=own.len()).find(|&depth| {
-                others
-                    .iter()
-                    .all(|other| other.get(..depth) != Some(&own[..depth]))
-            })?;
-            let shown: Vec<_> = own[..depth]
-                .iter()
-                .rev()
-                .map(|part| part.to_string_lossy())
-                .collect();
-            Some(shown.join("/"))
-        })
-        .collect()
+
+    /// The label as it is shown, such as `astro · app/src`.
+    fn text(&self) -> Option<String> {
+        let last: PathBuf = (self.folders[self.folders.len() - self.shown..].iter()).collect();
+        let folders = (self.shown > 0).then(|| last.to_string_lossy().into_owned());
+        let parts: Vec<_> = (self.project.map(str::to_owned).into_iter())
+            .chain(folders)
+            .collect();
+        (!parts.is_empty()).then(|| parts.join(" · "))
+    }
+}
+
+/// What stands behind the title of each tab, so that no two files of the same
+/// title read alike. `None` for a tab whose title no other file has.
+///
+/// Files of different projects show the name of their project. Labels that are
+/// still the same then take in one folder after another.
+fn distinctions(tabs: &[Tab<'_>]) -> Vec<Option<String>> {
+    let mut labels: Vec<_> = (tabs.iter())
+        .map(|tab| Label::shortest(tab, tabs))
+        .collect();
+    loop {
+        let texts: Vec<_> = labels.iter().map(Label::text).collect();
+        let longer: Vec<_> = (tabs.iter().enumerate())
+            .filter_map(|(index, tab)| {
+                let alike: Vec<_> = (tabs.iter().zip(&texts).zip(&labels))
+                    .filter(|((other, text), _)| {
+                        other.title == tab.title && other.file != tab.file && **text == texts[index]
+                    })
+                    .map(|(_, label)| label)
+                    .collect();
+                if alike.is_empty() {
+                    return None;
+                }
+                let own = &labels[index];
+                let inside = (alike.iter().chain([&own])).any(|it| it.shown < it.within);
+                let most = if inside {
+                    own.within
+                } else {
+                    own.folders.len()
+                };
+                (own.shown < most).then_some(index)
+            })
+            .collect();
+        if longer.is_empty() {
+            return texts;
+        }
+        for index in longer {
+            labels[index].shown += 1;
+        }
+    }
 }
 
 impl Shell {
-    /// How the tabs of `group` are named, in their order.
+    /// How the tabs of `group` are named, in their order. Tabs of the same title
+    /// are told apart from those of all groups of the window.
     pub fn tab_names(&self, group: &EditorGroup) -> Vec<TabName> {
-        let documents: Vec<_> = (group.tabs().iter())
+        let mut shown = HashSet::new();
+        let documents: Vec<_> = (self.editor_groups().groups().iter())
+            .flat_map(EditorGroup::tabs)
+            // A document may have a tab in both groups.
+            .filter(|id| shown.insert(**id))
             .filter_map(|id| self.document(*id))
             .collect();
-        let folders = distinguishing_folders(
+        let named = self.named_folders();
+        let details = distinctions(
             &(documents.iter())
-                .map(|document| (document.title.as_str(), document.backing_file()))
+                .map(|document| {
+                    let file = document.backing_file();
+                    let around = file.and_then(|file| named.around(file));
+                    Tab {
+                        title: &document.title,
+                        file,
+                        project: around.map(|(root, folder)| (root, folder.name.as_str())),
+                    }
+                })
                 .collect::<Vec<_>>(),
         );
-        (documents.into_iter().zip(folders))
-            .map(|(document, folder)| {
+        let mut details: HashMap<_, _> = (documents.iter().map(|it| it.id)).zip(details).collect();
+        (group.tabs().iter())
+            .filter_map(|id| self.document(*id))
+            .map(|document| {
                 let is_gone = (document.provider.session())
                     .is_some_and(|it| it.status().external == Some(ExternalChange::Removed));
                 let gone = is_gone.then(|| "deleted".to_owned());
-                let detail: Vec<_> = folder.into_iter().chain(gone).collect();
+                let told = details.remove(&document.id).flatten();
+                let detail: Vec<_> = told.into_iter().chain(gone).collect();
                 TabName {
                     document: document.id,
                     title: if document.provider.can_close().is_err() {
@@ -462,6 +542,8 @@ fn loose_tabs(shell: &Shell, kept: Option<DocumentId>) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsStr;
+
     use super::*;
 
     #[test]
@@ -480,27 +562,119 @@ mod tests {
         assert_eq!(paths, ["/z/c.rs", "/a/bc.rs"]);
     }
 
+    /// What stands behind the tabs of these files and projects. A tab is named
+    /// after its file; one without a folder has no file.
+    fn told(tabs: &[(&str, Option<(&str, &str)>)]) -> Vec<Option<String>> {
+        let tabs: Vec<_> = (tabs.iter())
+            .map(|&(file, project)| {
+                let path = Path::new(file);
+                Tab {
+                    title: path.file_name().and_then(OsStr::to_str).unwrap(),
+                    file: path.has_root().then_some(path),
+                    project: project.map(|(root, name)| (Path::new(root), name)),
+                }
+            })
+            .collect();
+        distinctions(&tabs)
+    }
+
+    fn shown(details: &[&str]) -> Vec<Option<String>> {
+        (details.iter())
+            .map(|detail| (!detail.is_empty()).then(|| (*detail).to_owned()))
+            .collect()
+    }
+
+    const ASTRO: Option<(&str, &str)> = Some(("/work/astro", "astro"));
+    const SHOP: Option<(&str, &str)> = Some(("/work/shop", "shop"));
+
     #[test]
     fn tabs_of_the_same_name_show_the_folders_that_differ() {
-        let alpha = Path::new("/work/alpha/src/main.rs");
-        let beta = Path::new("/work/beta/src/main.rs");
-        let tool = Path::new("/work/alpha/src/bin/main.rs");
         let tabs = [
-            ("main.rs", Some(alpha)),
-            ("lib.rs", Some(Path::new("/work/alpha/src/lib.rs"))),
-            ("main.rs", Some(beta)),
-            ("main.rs", Some(tool)),
+            ("/work/alpha/src/main.rs", None),
+            ("/work/alpha/src/lib.rs", None),
+            ("/work/beta/src/main.rs", None),
+            ("/work/alpha/src/bin/main.rs", None),
             ("Settings", None),
         ];
         assert_eq!(
-            distinguishing_folders(&tabs),
-            [
-                Some("alpha/src".to_owned()),
-                None,
-                Some("beta/src".to_owned()),
-                Some("bin".to_owned()),
-                None,
-            ]
+            told(&tabs),
+            shown(&["alpha/src", "", "beta/src", "bin", ""])
+        );
+        // The files of one project need no project.
+        let tabs = [
+            ("/work/astro/src/lib.rs", ASTRO),
+            ("/work/astro/tests/lib.rs", ASTRO),
+        ];
+        assert_eq!(told(&tabs), shown(&["src", "tests"]));
+    }
+
+    #[test]
+    fn tabs_of_different_projects_show_the_project() {
+        let tabs = [
+            ("/work/astro/src/lib.rs", ASTRO),
+            ("/work/shop/src/lib.rs", SHOP),
+            // Names that are not repeated stay alone.
+            ("/work/astro/Cargo.toml", ASTRO),
+            ("/work/shop/src/main.rs", SHOP),
+            ("/home/me/notes/todo.md", None),
+        ];
+        assert_eq!(told(&tabs), shown(&["astro", "shop", "", "", ""]));
+        let tabs = [
+            ("/work/astro/src/lib.rs", ASTRO),
+            ("/home/me/notes/lib.rs", None),
+        ];
+        assert_eq!(told(&tabs), shown(&["astro", "notes"]));
+    }
+
+    #[test]
+    fn files_of_one_project_stay_apart_beside_another_project() {
+        let tabs = [
+            ("/work/astro/README.md", ASTRO),
+            ("/work/astro/docs/README.md", ASTRO),
+            ("/work/astro/crates/core/docs/README.md", ASTRO),
+            ("/work/shop/README.md", SHOP),
+        ];
+        assert_eq!(
+            told(&tabs),
+            shown(&["astro", "astro · docs", "astro · core/docs", "shop"])
+        );
+    }
+
+    #[test]
+    fn a_folder_named_like_a_project_is_told_apart_from_it() {
+        let tabs = [
+            ("/work/astro/crates/core/Cargo.toml", ASTRO),
+            ("/home/me/backup/astro/Cargo.toml", None),
+        ];
+        assert_eq!(told(&tabs), shown(&["astro · core", "backup/astro"]));
+        // A file at the top of its project needs no more than the name.
+        let tabs = [
+            ("/work/astro/Cargo.toml", ASTRO),
+            ("/home/me/backup/astro/Cargo.toml", None),
+        ];
+        assert_eq!(told(&tabs), shown(&["astro", "backup/astro"]));
+    }
+
+    #[test]
+    fn projects_of_the_same_name_are_told_apart_by_folders() {
+        let tabs = [
+            (
+                "/cache/serde-1.0.1/src/lib.rs",
+                Some(("/cache/serde-1.0.1", "serde")),
+            ),
+            (
+                "/cache/serde-0.9.0/src/lib.rs",
+                Some(("/cache/serde-0.9.0", "serde")),
+            ),
+            ("/work/astro/src/lib.rs", ASTRO),
+        ];
+        assert_eq!(
+            told(&tabs),
+            shown(&[
+                "serde · serde-1.0.1/src",
+                "serde · serde-0.9.0/src",
+                "astro"
+            ])
         );
     }
 }

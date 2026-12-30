@@ -256,7 +256,7 @@ the headless driver advances its clock by the tooltip delay. Ids:
 | `view.<view>.header`, `view.<view>.text` | line above a text that does not scroll; formatted text, valued with its first 4000 characters as Markdown |
 | `view.<view>.report` | text of a tool about the chosen row, valued with the text |
 | `view.<view>.text.<part>` | such a text beside a tree, with the parts of a view of lines, such as `.line.<n>` |
-| `doc.tab.<kind>:<resource>`, `….close`, `….unpin` | document tab, valued with the folders that tell apart tabs of the same name, and the button that closes it or, on a pinned one, lets it go |
+| `doc.tab.<kind>:<resource>`, `….close`, `….unpin` | document tab, valued with the project and folders that tell apart tabs of the same name (its tooltip is `….tooltip`), and the button that closes it or, on a pinned one, lets it go |
 | `doc.tabs`, `….<kind>:<resource>` | button that lists the tabs of the group, and a tab in that list |
 | `tabs.used.<n>` | row of the list that appears while the user goes through the document tabs, the one used last first |
 | `doc.group`, `doc2.group`, `doc.divider` | first and second editor group, selected while it has the focus; the divider between them, recorded when a drag resizes them |

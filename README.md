@@ -220,7 +220,8 @@ then the code around the caret, such as an `impl` and a function in it. A click 
 folder shows it in Files. A click on a piece of code lists what stands beside it, such
 as the other functions of the same `impl`, and goes to the one you choose. **View >
 Source Text > Breadcrumbs** hides the line. The title of the window names the file and
-its project. The tooltip of a tab shows the whole path, and its menu copies it.
+its project. The tooltip of a tab shows the whole path below the name of its
+project, and its menu copies the path.
 
 The other files of a project have syntax colors too: TOML (also `Cargo.lock`),
 YAML, JSON, Markdown, HTML, XML, shell scripts, makefiles, Dockerfiles and
@@ -910,8 +911,9 @@ Configuration*, *Run Configuration* and *Test Configuration* selectors they use,
 their tooltips say what they would start, such as `Run bin app (app, workspace) with Debug (F6)`.
 View > Toolbar shows the buttons as icons with tooltips, the default, as icons
 with their titles below, or as titles alone; the choice is kept with the
-session. Tabs of files with the same name also show the folders that tell
-them apart, such as `alpha/src`. *Build Output* streams the tool's output with its state.
+session. Tabs of files with the same name, in either editor group, also show what
+tells them apart: the project, such as `lib.rs  astro`, when they are of different
+projects or libraries, else the folders, such as `alpha/src`. *Build Output* streams the tool's output with its state.
 A click on a place in a file or on a web address in it goes there;
 *Problems* lists errors first, then warnings and notes, and comes to the
 front when a build fails. Selecting a problem shows its line in a preview tab and

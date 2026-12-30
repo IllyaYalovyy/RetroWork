@@ -221,14 +221,13 @@ impl Workbench {
                 },
             )
         };
-        let file = (self.platform.shell().document(document))
-            .and_then(|document| Some(document.backing_file()?.display().to_string()))
-            .filter(|_| self.menu.is_none());
+        let file = self.file_tip(document).filter(|_| self.menu.is_none());
+        let tooltip = format!("{element_id}.tooltip");
         let element = self
             .tab(element_id, &title, detail, selected, emphasized)
             .when(preview, |tab| tab.italic())
             .when_some(file, |tab, file| {
-                tab.tooltip(probed_tooltip(file, "tab-path", &self.frame))
+                tab.tooltip(probed_tooltip(file, tooltip, &self.frame))
             });
         let carried = CarriedDocument { group, document };
         let element = Self::carried(element, carried, Carried::Document, &title, cx);
@@ -260,6 +259,18 @@ impl Workbench {
                 }),
             )
             .child(button)
+    }
+
+    /// What the tooltip of the tab of `document` says: the project of its file,
+    /// if it is in one, above the path.
+    fn file_tip(&self, document: DocumentId) -> Option<String> {
+        let shell = self.platform.shell();
+        let file = shell.document(document)?.backing_file()?;
+        let path = file.display();
+        Some(match shell.named_folders().around(file) {
+            Some((_, project)) => format!("{}\n{path}", project.name),
+            None => path.to_string(),
+        })
     }
 
     /// The button that closes a tab with `close`. The press does not bring the
