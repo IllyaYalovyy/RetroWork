@@ -17,6 +17,7 @@ mod module_tests;
 mod navigation;
 mod packages;
 mod problems;
+mod project_code;
 mod references;
 mod refresh;
 mod registry;
@@ -33,6 +34,7 @@ pub use covering::TestsOf;
 pub use dependencies::DependencyPackage;
 pub use files::{COMMAND_NEW_FILE, COMMAND_SELECT_OPENED};
 pub use health::ProjectIssue;
+pub use project_code::RunsCode;
 pub use references::{References, RenameAlone};
 pub use registry::ProjectRegistry;
 pub use session::MAX_RECENT_PROJECTS;
@@ -42,7 +44,7 @@ pub use verification::VerificationRun;
 use views::{OutputView, TreeView};
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     rc::Rc,
@@ -92,6 +94,9 @@ pub const BUTTONS_BUILD: &str = "build";
 pub const MENU_RUN: &str = "run";
 /// The menu that opens from the Cargo label in the status bar.
 pub const MENU_CARGO: &str = "cargo";
+/// The menu that opens from what is off in the status bar, for the settings of the modules
+/// that run code of projects.
+pub const MENU_CODE: &str = "project-code";
 /// The menu for everything about Git, which the branch in the status bar opens
 /// too.
 pub const MENU_GIT: &str = "git";
@@ -251,6 +256,9 @@ struct State {
     restoring: Option<session::Restoring>,
     /// Recently opened project directories, newest first.
     recent: Vec<PathBuf>,
+    /// The code of all projects in these folders may run, unless the user answered
+    /// otherwise for a project.
+    code_folders: Vec<PathBuf>,
 }
 impl State {
     fn session_for_root(&self, root: &Path) -> Option<&Session> {
@@ -386,6 +394,7 @@ pub struct ProjectWorkspace {
     source_trees: retrowork_platform::Registry<SourceTrees>,
     languages: BTreeMap<&'static str, Language>,
     references: retrowork_platform::Registry<Rc<dyn References>>,
+    code: retrowork_platform::Registry<Rc<dyn RunsCode>>,
     /// Finds out what the open question for a name still has to say.
     explaining: RefCell<Option<Running>>,
     coverage_editor: RefCell<coverage::Editor>,
@@ -438,6 +447,7 @@ impl ProjectWorkspace {
             source_trees: retrowork_platform::Registry::new(ModuleId::literal(MODULE_ID)),
             languages,
             references: retrowork_platform::Registry::new(ModuleId::literal(MODULE_ID)),
+            code: retrowork_platform::Registry::new(ModuleId::literal(MODULE_ID)),
             explaining: RefCell::default(),
             state: RefCell::new(State {
                 last_launch: None,
@@ -454,6 +464,7 @@ impl ProjectWorkspace {
                 discovery_failures: Vec::new(),
                 restoring: None,
                 recent: Vec::new(),
+                code_folders: Vec::new(),
             }),
             preparing: RefCell::default(),
             terminal_launches: Rc::default(),
@@ -943,6 +954,7 @@ impl Module for ProjectsModule {
                 workspace: workspace.clone(),
                 git: git.clone(),
                 files: view == VIEW_FILES,
+                asked: Cell::default(),
             };
             (view, Rc::new(tree))
         });
@@ -1049,6 +1061,7 @@ impl Module for ProjectsModule {
             1,
         )?;
         verification::contribute(cx, &workspace)?;
+        project_code::contribute(cx, &workspace)?;
         let closing = workspace.clone();
         cx.register_command(
             CommandDefinition::new(CommandId::literal(COMMAND_CLOSE), "Close Project", {

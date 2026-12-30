@@ -1515,14 +1515,21 @@ the server. Reuse Projects' atomic machine-local state and the workbench's
 tree dialog for consent. The policy uses the existing Serde and serde_json
 libraries. No new library, executable or toolchain component is required.
 
-Allocate a private artifact directory per checked project with the existing
-`tempfile` library. A fixed workspace path can collide with explicit Build
-settings. Reuse the directory across saves so Cargo can reuse its artifacts.
-The project releases it on disable or close, and the running check releases
-its ownership after reaping the process group. A background worker removes
-released directories so recursive deletion stays off the workbench thread.
-Normal Exit joins that worker through the existing background quit flow so
-the process stays alive until queued cleanup finishes.
+Projects asks for the permission, not the Rust plugin, so that another language needs no
+question of its own. The answer for one project is in the local state of that project.
+The folders whose projects are all allowed are in the saved session, which exists once
+for each computer or container: the same path in a container is another folder, so the
+user settings, which all of them share, would allow too much. The Rust settings are
+derived from the answer until the user changes them, which keeps earlier choices as they
+were. No library is needed for this.
+
+Let the checks keep what they build in `retrowork-check` in the target directory that
+Cargo reports for the workspace. Each project is checked when it opens, so a folder that
+lasts only as long as the window would compile all libraries again at every start. The
+folder is not the one of Build, because Cargo locks a build directory and a build would
+wait for a check. In the target directory it is where people expect build output:
+ignored by Git, and removed by `cargo clean`. rust-analyzer offers `target/rust-analyzer`
+for the same reasons. The cost is the disk space for a second set of metadata files.
 
 
 ## Workspace language edits

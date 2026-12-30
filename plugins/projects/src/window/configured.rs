@@ -236,7 +236,7 @@ impl ProjectWorkspace {
     }
 
     /// Saves what this computer keeps for a project in the file at `path`, if it has one.
-    fn keep_local(&self, path: Option<&Path>, local: &Local, shell: &mut Shell) {
+    pub(crate) fn keep_local(&self, path: Option<&Path>, local: &Local, shell: &mut Shell) {
         let Some(path) = path else { return };
         (self.kept_local.borrow_mut()).insert(path.to_owned(), local.clone());
         let save = SaveLocal {

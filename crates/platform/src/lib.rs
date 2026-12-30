@@ -184,10 +184,10 @@ pub use {
     markdown::markdown_text,
     model::{
         ChooserCommand, ChooserModel, ChooserRow, CloseError, CodeLine, FileCount, FilterModel,
-        Followed, InputAction, InputModel, MarkdownModel, NameKind, PropertyModel, Reveal,
-        RowAction, RowKind, RowMark, RunState, SourceChoice, SourceChoiceEvent, SourceChoices,
-        SourceModel, SourceStyle, TableColumn, TableModel, TableRow, TextModel, TreeModel,
-        TreeNode, Typed, ViewContent, ViewEvent, ViewProvider, nodes_to, typed_letters,
+        Followed, InputAction, InputModel, MarkdownModel, NameKind, PropertyModel, QuestionModel,
+        Reveal, RowAction, RowKind, RowMark, RunState, SourceChoice, SourceChoiceEvent,
+        SourceChoices, SourceModel, SourceStyle, TableColumn, TableModel, TableRow, TextModel,
+        TreeModel, TreeNode, Typed, ViewContent, ViewEvent, ViewProvider, nodes_to, typed_letters,
     },
     module::{
         ActivationError, Dependency, Extension, Module, ModuleDirectory, ModuleKind,

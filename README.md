@@ -1471,25 +1471,36 @@ a workspace opened only through files. Switching to a configuration with
 different analysis settings restarts the shared server, which
 gets the open files again with their unsaved text.
 
-**Run > Rust Project Settings** shows the active Cargo project's build-script,
-procedural-macro and check-on-save settings. They start off and are saved on
-this machine for that project. Enabling an option that runs code asks for
-confirmation. Procedural macros require build scripts. Turning build scripts
-off also turns procedural macros off. Analysis of disabled generated code
+The first time that a Cargo project opens on this computer, a line at the top of
+*Files* and *Projects* asks whether RetroWork may run its code to analyse it: build
+scripts, macros and checks. **Allow** switches all three on for this project and checks
+it at once. **Allow for All in** *folder* does the same for every project in the folder
+above it, now and later, except for those with an answer of their own. With **Not Now**
+they stay off. The question does not come back after an answer. As long as something is
+off, the status bar says what, such as `Macros and checks are off`. A click there offers
+**Allow Project to Run Its Code**.
+
+**Run > Rust Project Settings** shows and changes the same for the active Cargo
+project: build scripts, procedural macros and checks. What you choose there is saved on
+this machine for that project and counts more than the answer. Enabling an option that
+runs code asks for confirmation. Procedural macros require build scripts. Turning build
+scripts off also turns procedural macros off. Analysis of disabled generated code
 can be incomplete. Changing the project policy restarts its rust-analyzer
 with the open files and their unsaved edits.
 
-Check on save can run **cargo check** or **cargo clippy** after a successful
-save of a Rust source file or Cargo manifest in the workspace, including a
+A project whose checks are on is checked with **cargo check** or **cargo clippy** when
+it opens, also after a restart. If several projects are open, one is checked after the
+other, first the one of the file in front. Another check runs after a successful save of
+a Rust source file or Cargo manifest in the workspace, including a
 member outside the workspace root. Cargo can run
 scripts and macros during either check, independently of the analysis settings.
 The latest check result appears in *Problems*, where it replaces what the last
 build found, and is underlined in open editors. A newer save cancels the running
-check and replaces any pending request. Checks reuse private Cargo artifacts
-while enabled for an open project. Explicit Build uses its configured directories.
-RetroWork removes the private artifacts in the background after checks are
-disabled or the project closes. Normal Exit waits for artifact cleanup and
-gives session persistence up to ten minutes. Choosing Exit again skips the wait.
+check and replaces any pending request. Checks keep what they build in the folder
+`retrowork-check` in the target directory of the project. Therefore only the first check of
+a project compiles all its libraries, and Build and Run can go on beside a check.
+`cargo clean` removes that folder too. Normal Exit gives session persistence up to ten
+minutes. Choosing Exit again skips the wait.
 Problems reports an incomplete result if Cargo exceeds the record size or
 diagnostic count limit.
 

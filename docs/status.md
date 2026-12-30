@@ -332,8 +332,7 @@ to closed files, but the marks of such a file are right when it is opened.
   Discard; restored text returns to the same document, and text for files
   changed meanwhile is restored as a conflict that Save refuses. Each live
   instance owns its recovery file through an OS lock.
-- Normal Exit waits for background cleanup, including private Cargo check
-  artifacts, and gives session persistence up to ten minutes. Quitting
+- Normal Exit waits for background cleanup and gives session persistence up to ten minutes. Quitting
   again skips the wait and may leave the session or cleanup incomplete.
 - Starting again brings back the last session: open projects, open source
   files in tab order, the active tab, each file's cursor, the active project
@@ -437,7 +436,8 @@ to closed files, but the marks of such a file are right when it is opened.
   its × hides the dock.
 - The status bar has the branch, with the Git menu; the number of errors and
   warnings, which opens Problems; the state of the last Cargo check, with a
-  menu to check now, see the result and choose checks on save; and the Rust
+  menu to check, see the result and choose checks on save; what is off because the
+  project may not run its code, with a menu to switch it on; and the Rust
   analysis, an icon while there is nothing to say. The active project is named
   only while several are open. In the middle a message stays for eight
   seconds, or for up to a minute while it says that something is under way;
@@ -592,9 +592,13 @@ to closed files, but the marks of such a file are right when it is opened.
   mean the call is unresolved or unsupported. When expansion reports errors,
   a read-only plain-text tab shows the full rust-analyzer report, including
   any partial Rust and diagnostics.
+- Projects asks once for each project, in a line above its trees, whether its code may
+  run to analyse it. The answer counts for the project or for all in the folder above it,
+  is stored locally, and switches on build scripts, macros and checks. The status bar
+  names what is off and offers to switch it on.
 - **Run > Rust Project Settings** shows the active Cargo project's build-script,
-  procedural-macro and check-on-save policy. All start off, and permission to
-  run project code is confirmed and stored locally for the workspace. Macros
+  procedural-macro and check policy. A choice there is confirmed if it runs project
+  code, stored locally for the workspace, and counts more than the answer. Macros
   require build scripts. The dialog shows when generated code analysis is
   incomplete. Policy changes restart the workspace server with unsaved
   document text intact.
@@ -744,12 +748,12 @@ to closed files, but the marks of such a file are right when it is opened.
   actions use the server's advertised capabilities and give a disabled
   reason in menus and the palette. References and calls are listed as lines of
   code that follow later edits. A successful save in a Cargo workspace with
-  **cargo check** or **cargo clippy** enabled schedules a saved-source check.
+  **cargo check** or **cargo clippy** enabled schedules a saved-source check, and so does
+  opening the workspace, also with the last session.
   Its diagnostics replace the preceding check and the last build in Problems. A
   newer save cancels the running check and replaces the one pending request. Saves in discovered workspace members outside the root
-  also trigger checks. Successive checks reuse the project's private Cargo
-  artifacts until checks are disabled or the project closes. Artifact cleanup
-  runs in the background. Problems reports incomplete results when a record
+  also trigger checks. Checks keep what they build in the folder `retrowork-check` in the
+  target directory, also over a restart. Problems reports incomplete results when a record
   exceeds the size limit or Cargo exceeds the diagnostic count limit.
   Cargo can run scripts and macros during a check even when those are off for analysis.
   With check on save off, compiler-only diagnostics still appear after Build.

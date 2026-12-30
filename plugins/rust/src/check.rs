@@ -1,11 +1,11 @@
 //! Runs Cargo's checks of a project beside its files.
 
-use std::{path::Path, sync::Arc};
+use std::sync::Arc;
 
 use retrowork_cargo::{CheckTool, Toolchain, check_diagnostic, collect_dependency_files};
 use retrowork_host::{
-    RunEvent,
-    files::{Files, TemporaryFolder},
+    RunEvent, Stop,
+    files::Files,
     place::Place,
     run,
     task::{MAX_STDOUT_RECORD_BYTES, OutputLine, ProcessSpec, Stream, TaskOutcome},
@@ -20,24 +20,9 @@ use serde::{Deserialize, Serialize};
 
 const MAX_DIAGNOSTICS: usize = 1_000;
 
-/// Checks the sources of one project, each time it is told to.
-///
-/// Cargo keeps what it builds for that in a folder of its own, so that the next check is
-/// quick and an ordinary build can run beside it. The folder goes away with this work.
+/// Checks the sources of a project once.
 #[derive(Debug, Serialize, Deserialize)]
-pub(crate) struct CheckProject;
-
-#[derive(Debug, Serialize, Deserialize)]
-pub(crate) enum Order {
-    /// Begins a check. The one before must have ended.
-    Check(Box<Wanted>),
-    /// Asks Cargo to stop.
-    Stop,
-}
-
-/// What to check, and how.
-#[derive(Debug, Serialize, Deserialize)]
-pub(crate) struct Wanted {
+pub(crate) struct CheckProject {
     pub(crate) project: Arc<Project>,
     pub(crate) tool: CheckTool,
     pub(crate) toolchain: Option<Toolchain>,
@@ -54,8 +39,6 @@ pub(crate) enum Said {
         /// The first error in a source.
         error: Option<Diagnostic>,
     },
-    /// The check has ended. It fails when Cargo cannot start.
-    Checked(Result<Box<Checked>, String>),
 }
 
 /// What a check has found.
@@ -68,39 +51,14 @@ pub(crate) struct Checked {
 
 impl Work for CheckProject {
     const NAME: &'static str = "check a project";
-    type Request = Order;
+    type Request = Stop;
     type Event = Said;
-    /// Fails when Cargo's files have no folder.
-    type Answer = Result<(), String>;
+    /// Fails when Cargo cannot start.
+    type Answer = Result<Checked, String>;
 
-    fn run(self, place: &Place, link: &Link<Order, Said>) -> Self::Answer {
-        let temporary = std::env::temp_dir();
-        let folder = TemporaryFolder::new(place.files(), &temporary, "retrowork-save-check-")
-            .map_err(|error| format!("cannot create check artifact directory: {error}"))?;
-        for order in link.requests() {
-            // A check may have ended before it was told to stop.
-            if let Order::Check(wanted) = order {
-                let checked = wanted.check(place, folder.path(), link);
-                link.tell(Said::Checked(checked.map(Box::new)));
-            }
-        }
-        Ok(())
-    }
-
-    fn lost(lost: Lost) -> Self::Answer {
-        Err(lost.into())
-    }
-}
-
-impl Wanted {
-    fn check(
-        &self,
-        place: &Place,
-        folder: &Path,
-        link: &Link<Order, Said>,
-    ) -> Result<Checked, String> {
+    fn run(self, place: &Place, link: &Link<Stop, Said>) -> Self::Answer {
         let (toolchain, build) = (self.toolchain.as_ref(), self.build.as_ref());
-        let spec = (self.tool).plan(&self.project, toolchain, build, folder)?;
+        let spec = (self.tool).plan(&self.project, toolchain, build)?;
         link.tell(Said::Starts(Box::new(spec.clone())));
         let mut reader = Reader::new(place.files(), &self.project);
         let end = run(place, &spec, MAX_STDOUT_RECORD_BYTES, link, |event| {
@@ -111,6 +69,10 @@ impl Wanted {
             }
         })?;
         Ok(reader.finish(self.tool, &end.outcome))
+    }
+
+    fn lost(lost: Lost) -> Self::Answer {
+        Err(lost.into())
     }
 }
 
@@ -247,12 +209,7 @@ fn remark(severity: Severity, message: String) -> Diagnostic {
 
 #[cfg(test)]
 mod tests {
-    use std::{path::PathBuf, sync::mpsc, time::Duration};
-
-    use retrowork_host::{
-        files::Memory,
-        work::{Told, Works},
-    };
+    use retrowork_host::files::Memory;
 
     use super::*;
 
@@ -264,48 +221,6 @@ mod tests {
             units: Vec::new(),
             workspace: None,
         })
-    }
-
-    #[test]
-    fn the_folder_with_what_cargo_built_is_kept_until_the_work_ends() {
-        let files: Files = Arc::new(Memory::new());
-        files.create_dir_all(&std::env::temp_dir()).unwrap();
-        let mut works = Works::default();
-        works.add::<CheckProject>();
-        // Cargo cannot start here.
-        let place = Place::without_programs(Arc::clone(&files), works);
-        let (send, told) = mpsc::channel();
-        let checking = place
-            .start(CheckProject, Arc::new(move |news| send.send(news).is_ok()))
-            .unwrap();
-        let check = || {
-            let wanted = Wanted {
-                project: project(),
-                tool: CheckTool::Check,
-                toolchain: None,
-                build: None,
-            };
-            assert!(checking.send(Order::Check(Box::new(wanted))));
-            let next = || match told.recv_timeout(Duration::from_secs(20)).unwrap() {
-                Told::Event(said) => said,
-                Told::Ended(ended) => panic!("it has ended: {ended:?}"),
-            };
-            let Said::Starts(spec) = next() else {
-                panic!("nobody told how Cargo is started");
-            };
-            assert!(matches!(next(), Said::Checked(Err(_))));
-            let folder = (spec.args.iter()).find_map(|it| it.strip_prefix("--target-dir="));
-            PathBuf::from(folder.unwrap())
-        };
-        let folder = check();
-        assert!(files.is_dir(&folder));
-        // It is too late to stop that one, and the next one is not stopped by it.
-        assert!(checking.send(Order::Stop));
-        assert_eq!(check(), folder);
-        assert!(files.is_dir(&folder));
-        drop(checking);
-        assert!(place.close(Duration::from_secs(20)));
-        assert!(!files.exists(&folder));
     }
 
     /// What is told of a check whose Cargo printed these lines and ended like that.

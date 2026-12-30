@@ -258,6 +258,15 @@ A provider whose commands have options that only serve the IDE, or a launcher,
 returns the command that a person would type from `typed`. Build Output and
 questions show that one.
 
+A language module that runs code of a project to analyse it, such as build scripts or
+checks, implements `RunsCode` and registers it with `ProjectWorkspace::register_code`. It
+names what it would run and what is off. Projects asks the user, keeps the answer and
+shows in the status bar what is off, so the module has no question of its own. It asks
+`ProjectWorkspace::may_run_code` before it runs anything, unless the user has chosen
+something in its settings. An answer counts as a change of the configurations for
+`observe_configurations`. The module can add its settings to the menu `MENU_CODE`, which
+opens from the status bar.
+
 With `ProjectWorkspace::register_references` a language module changes the code that
 refers to a file when the user renames that in Projects. `References::check` says
 before the name is asked for whether this is possible, or why the code stays as it

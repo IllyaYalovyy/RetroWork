@@ -60,6 +60,8 @@ pub struct WorkspaceDetails {
     pub cache_roots: BTreeSet<PathBuf>,
     /// Canonical library files reached through links outside a dependency directory.
     pub linked_sources: BTreeSet<PathBuf>,
+    /// The folder in which the build tool keeps what it builds.
+    pub build_folder: PathBuf,
     /// Cargo may report library examples, which cannot be run as executables.
     pub non_executable_examples: BTreeSet<(String, String)>,
     /// Why only declared dependencies are available.

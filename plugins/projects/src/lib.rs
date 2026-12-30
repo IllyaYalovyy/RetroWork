@@ -7,6 +7,8 @@
 //! - the **Projects** tree (left dock), showing packages, targets and modules;
 //! - commands that create, rename, delete and find files, with buttons, keys
 //!   and context menu items in both trees;
+//! - a question above both trees, asked once for each project, whether its code may run
+//!   to analyse it, and a status bar item that names what is off;
 //! - **Git Changes** (left dock), where check boxes choose what the next commit
 //!   contains, and the review of all changed files of a worktree;
 //! - **Build**, **Run**, **Test** and **Stop** (Run menu, toolbar, F11, F6,

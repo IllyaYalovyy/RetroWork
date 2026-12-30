@@ -374,6 +374,8 @@ pub struct TreeModel {
     pub moves_files: bool,
     /// Shown instead of an empty tree.
     pub empty_hint: String,
+    /// A question above the tree that the user can leave open.
+    pub question: Option<QuestionModel>,
     /// Controls above the tree that decide what it lists.
     pub bar: Option<BarModel>,
     /// A single-line field above the tree. Pressing Enter in it reports
@@ -382,6 +384,16 @@ pub struct TreeModel {
     /// Buttons below the tree. They send [`ViewEvent::InputAction`] without a
     /// text.
     pub actions: Vec<InputAction>,
+}
+
+/// A question with a button for each answer, in the place that it is about. It takes no
+/// focus and stays until the view leaves it out.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct QuestionModel {
+    /// The question, shown in full.
+    pub text: String,
+    /// The answers. They send [`ViewEvent::InputAction`] without a text.
+    pub answers: Vec<InputAction>,
 }
 
 /// A text field whose content is submitted with Enter.

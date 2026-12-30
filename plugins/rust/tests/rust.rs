@@ -135,6 +135,25 @@ fn platform() -> Platform {
     platform_builder().build()
 }
 
+/// Starts with what is in the folder `state` from the last time.
+fn platform_with_state(state: &Path) -> Platform {
+    let projects =
+        retrowork_projects::ProjectsModule::with_local_state(Some(state.join("projects")));
+    Platform::builder()
+        .module(EditorModule)
+        .module(projects)
+        .module(CargoModule)
+        .module(LanguageServerModule)
+        .module(RustModule)
+        .state_file(state.join("state.json"))
+        .build()
+}
+
+fn quit(platform: Platform) {
+    let ending = platform.begin_shutdown().unwrap();
+    ending.shutdown(Duration::from_secs(20)).unwrap();
+}
+
 /// Writes a save, as its work does, and tells the window.
 fn finish_save(platform: &mut Platform, save: PendingSave, path: PathBuf) {
     let saved = save.request().write(here().files());
@@ -2695,6 +2714,121 @@ fn policy_consent_is_local_and_generated_rust_resolves_after_restart() {
     assert!(policy_row(&reopened, "generated").is_some());
 }
 
+/// What the question above the rows of Projects says, and its answers.
+fn code_question(platform: &Platform) -> Option<(String, Vec<String>)> {
+    let projects = platform.view_content(&ViewId::literal(retrowork_projects::VIEW_TREE))?;
+    let question = projects.into_tree()?.question?;
+    let answers = question.answers.into_iter().map(|answer| answer.label);
+    Some((question.text, answers.collect()))
+}
+
+fn answer_code_question(platform: &mut Platform, answer: &str) {
+    assert!(code_question(platform).is_some());
+    let answer = ViewEvent::InputAction {
+        action: answer.into(),
+        text: String::new(),
+    };
+    platform
+        .view_event(
+            &ViewTarget::View(ViewId::literal(retrowork_projects::VIEW_TREE)),
+            answer,
+        )
+        .unwrap();
+}
+
+fn code_status(platform: &Platform) -> Option<String> {
+    let mut entries = (platform.contributions()).status_entries(platform.shell());
+    entries.find_map(|(id, label, _)| (id == Some("status.code")).then_some(label.text))
+}
+
+#[test]
+fn projects_are_asked_about_once_and_checked_when_they_open() {
+    let folder = tempfile::tempdir().unwrap();
+    let state = folder.path().join("state");
+    let parent = folder.path().canonicalize().unwrap().join("code");
+    let order = parent.join("order");
+    let roots = ["first", "second", "third"].map(|name| {
+        let root = parent.join(name);
+        fs::create_dir_all(root.join("src")).unwrap();
+        let manifest = format!("[package]\nname = \"{name}\"\nedition = \"2024\"\n");
+        fs::write(root.join("Cargo.toml"), manifest).unwrap();
+        // Tells which project is checked, and when. It runs in each check, because the file
+        // that it waits for is never there. rust-analyzer runs it as well, in another folder.
+        let script = format!(
+            "use std::io::Write as _;\nfn main() {{\n    \
+             println!(\"cargo:rerun-if-changed=missing\");\n    \
+             if !std::env::var(\"OUT_DIR\").unwrap().contains(\"retrowork-check\") {{ return; }}\n    \
+             let mut order = std::fs::OpenOptions::new().create(true).append(true).open({order:?}).unwrap();\n    \
+             writeln!(order, \"{name}\").unwrap();\n}}\n"
+        );
+        fs::write(root.join("build.rs"), script).unwrap();
+        let moved = "pub fn twice(text: String) -> usize {\n    drop(text);\n    text.len()\n}\n";
+        fs::write(root.join("src/lib.rs"), moved).unwrap();
+        root
+    });
+    let [first, second, third] = &roots;
+    const MOVED: &str = "borrow of moved value";
+
+    let mut platform = platform_with_state(&state);
+    open_project(&mut platform, third);
+    let (question, answers) = code_question(&platform).unwrap();
+    assert_eq!(
+        question,
+        "May RetroWork run the code of third to analyse it: build scripts, macros and checks?"
+    );
+    assert_eq!(answers, ["Allow", "Allow for All in code", "Not Now"]);
+    answer_code_question(&mut platform, "refuse-code");
+    assert_eq!(code_question(&platform), None);
+    assert_eq!(
+        code_status(&platform).as_deref(),
+        Some("Macros and checks are off")
+    );
+
+    // An answer for all counts for the project that is asked about and for later ones, but
+    // not for one with an answer of its own.
+    open_project(&mut platform, second);
+    answer_code_question(&mut platform, "allow-code-in-folder");
+    checked(&mut platform, "cargo check", MOVED);
+    open_project(&mut platform, first);
+    assert_eq!(code_question(&platform), None);
+    assert_eq!(code_status(&platform), None);
+    checked(&mut platform, "cargo check", MOVED);
+    open_policy(&mut platform);
+    for (row, shown) in [
+        ("build-scripts", "Build scripts · On"),
+        ("proc-macros", "Procedural macros · On"),
+        ("check-cargo", "(x) Check on open and save · cargo check"),
+    ] {
+        assert_eq!(policy_row(&platform, row).as_deref(), Some(shown));
+    }
+    open(&mut platform, &second.join("src/lib.rs"));
+    quit(platform);
+
+    // The file in front is of the second project, while the first one is active.
+    fs::remove_file(&order).unwrap();
+    let mut platform = platform_with_state(&state);
+    settle(&mut platform, "both projects are checked again", |_| {
+        fs::read_to_string(&order).is_ok_and(|order| order.lines().count() == 2)
+    });
+    assert_eq!(fs::read_to_string(&order).unwrap(), "second\nfirst\n");
+    checked(&mut platform, "cargo check", MOVED);
+    assert_eq!(code_question(&platform), None);
+
+    // What the user turned off stays off, and the status bar switches it on again.
+    activate_policy(&mut platform, "proc-macros");
+    activate_policy(&mut platform, "check-clippy");
+    activate_policy(&mut platform, "enable");
+    assert_eq!(code_status(&platform).as_deref(), Some("Macros are off"));
+    let allow = CommandId::literal("projects.allow-code");
+    platform.execute(&allow, None).unwrap();
+    assert_eq!(code_status(&platform), None);
+    assert_eq!(
+        policy_row(&platform, "check-clippy").as_deref(),
+        Some("(x) Check on open and save · cargo clippy")
+    );
+    checked(&mut platform, "cargo clippy", MOVED);
+}
+
 #[test]
 fn check_reports_when_the_diagnostic_limit_omits_records() {
     let fixture = policy_fixture();
@@ -3786,7 +3920,7 @@ fn saving_a_sibling_workspace_member_marks_its_editor_until_checks_are_disabled(
 }
 
 #[test]
-fn completed_save_checks_reuse_artifacts_until_disabled_or_closed() {
+fn checks_reuse_what_they_built_also_after_a_restart() {
     let fixture = policy_fixture();
     let root = fixture.path().canonicalize().unwrap();
     let script = root.join("build.rs");
@@ -3805,7 +3939,8 @@ fn completed_save_checks_reuse_artifacts_until_disabled_or_closed() {
     )
     .unwrap();
 
-    let mut platform = platform();
+    let state = tempfile::tempdir().unwrap();
+    let mut platform = platform_with_state(state.path());
     open_project(&mut platform, &root);
     open_policy(&mut platform);
     let (document, session) = open_policy_source(&mut platform, &root);
@@ -3851,40 +3986,23 @@ fn completed_save_checks_reuse_artifacts_until_disabled_or_closed() {
     check(&mut platform, "second save");
     assert_eq!(runs(), first, "the unchanged build script ran again");
     assert!(output.join("generated.rs").is_file());
-    activate_policy(&mut platform, "check-off");
-    settle(
-        &mut platform,
-        "artifacts removed after disabling checks",
-        |_| !output.exists(),
-    );
 
     let mark = platform.shell().trace().last_seq();
+    activate_policy(&mut platform, "check-off");
     activate_policy(&mut platform, "check-cargo");
     activate_policy(&mut platform, "enable");
-    settle(
-        &mut platform,
-        "re-enabled checks run on the saved sources",
-        |platform| {
-            platform
-                .shell()
-                .trace()
-                .since(mark)
-                .iter()
-                .any(|event| event.kind == "rust.check.published")
-        },
-    );
-    let all = runs();
-    let new_output = Path::new(all.strip_prefix(&first).unwrap().trim());
-    assert_ne!(new_output, output);
-    assert!(new_output.join("generated.rs").is_file());
-    platform
-        .execute(&CommandId::literal(COMMAND_CLOSE), None)
-        .unwrap();
-    settle(
-        &mut platform,
-        "artifacts removed after closing the project",
-        |_| !new_output.exists(),
-    );
+    let published = |platform: &Platform| {
+        let events = platform.shell().trace().since(mark);
+        (events.iter()).any(|event| event.kind == "rust.check.published")
+    };
+    settle(&mut platform, "checks that are on again", published);
+    quit(platform);
+
+    let mut platform = platform_with_state(state.path());
+    settle(&mut platform, "the check after a restart", |platform| {
+        cargo_status(platform, "Cargo: Check passed")
+    });
+    assert_eq!(runs(), first, "a later check built everything again");
 }
 
 #[test]
@@ -3967,7 +4085,7 @@ exec "$REAL_CARGO" "$@"
     fs::write(
         &configuration,
         format!(
-            "{}\n[[build]]\nname = \"Debug\"\ncargo-arguments = [\"--target-dir=target/retrowork-check\"]\n",
+            "{}\n[[build]]\nname = \"Debug\"\ncargo-arguments = [\"--target-dir=target/own\"]\n",
             fs::read_to_string(&configuration).unwrap(),
         ),
     )
@@ -4042,7 +4160,7 @@ exec "$REAL_CARGO" "$@"
         platform.pump();
     }
     assert!(trace(&platform, "task.finished")[0].contains("succeeded"));
-    assert!(root.join("target/retrowork-check/debug").is_dir());
+    assert!(root.join("target/own/debug").is_dir());
     assert!(directories()[0].is_dir());
     assert!(trace(&platform, "rust.check.published").is_empty());
 
@@ -4090,12 +4208,9 @@ exec "$REAL_CARGO" "$@"
     assert!(leader.is_dir());
     assert!(directories[0].is_dir());
     fs::remove_file(root.join("hold-check")).unwrap();
-    settle(
-        &mut platform,
-        "artifacts removed after disabling checks",
-        |_| !directories[0].exists(),
-    );
-    assert!(!leader.exists());
+    settle(&mut platform, "the stopped check ends", |_| {
+        !leader.exists()
+    });
     assert!(cancelled(&platform));
     assert_eq!(trace(&platform, "rust.check.published").len(), 1);
 

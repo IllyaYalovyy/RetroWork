@@ -72,7 +72,10 @@ pub(super) fn workspace(
     directory: &Path,
     metadata: Metadata,
 ) -> Result<Project, String> {
-    let mut details = WorkspaceDetails::default();
+    let mut details = WorkspaceDetails {
+        build_folder: metadata.target_directory.into_std_path_buf(),
+        ..WorkspaceDetails::default()
+    };
     let mut units = Vec::new();
     let members: BTreeSet<_> = metadata.workspace_members.iter().collect();
     let member_roots: BTreeSet<_> = metadata

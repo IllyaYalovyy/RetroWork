@@ -176,7 +176,7 @@ fn restart_three_times(run: &mut Restarts<'_>) -> Outcome {
         }
         ui.expect_selected(&expected[0], true)?;
         ui.expect_selected(&project_node("target:app:bin:app"), true)?;
-        ui.expect_present("view.projects.tree.node.p2/project")?;
+        reveal_project_item(ui, "view.projects.tree.node.p2/project")?;
         ui.expect_absent("view.projects.tree.node.p3/project")?;
         ui.click(BOTTOM_OUTPUT)?;
         ui.expect_output_contains(&format!(
@@ -199,7 +199,7 @@ fn restart_three_times(run: &mut Restarts<'_>) -> Outcome {
         ui.click("menu.file.close-project")?;
         ui.expect_absent("view.projects.tree.node.p2/project")?;
         reopen_recent(ui, "finder-alpha", "Opened alpha (")?;
-        ui.expect_present("view.projects.tree.node.p3/project")?;
+        reveal_project_item(ui, "view.projects.tree.node.p3/project")?;
         reopen_recent(
             ui,
             "finder-beta",

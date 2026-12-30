@@ -40,6 +40,9 @@ struct SavedSession {
     /// Recently opened projects, newest first.
     #[serde(default)]
     recent: Vec<PathBuf>,
+    /// The folders of all whose projects the code may run.
+    #[serde(default)]
+    code_folders: Vec<PathBuf>,
 }
 
 /// Projects of the last session that are still being reopened.
@@ -92,6 +95,7 @@ impl SessionState for ProjectWorkspace {
             open,
             active,
             recent: state.recent.clone(),
+            code_folders: state.code_folders.clone(),
         })
         .unwrap_or_default()
     }
@@ -108,6 +112,7 @@ impl SessionState for ProjectWorkspace {
         }
         let mut state = self.state.borrow_mut();
         state.recent = recent;
+        state.code_folders = saved.code_folders;
         if reopen && !saved.open.is_empty() {
             state.restoring = Some(Restoring {
                 queue: saved.open.into(),
@@ -180,7 +185,8 @@ impl ProjectWorkspace {
     /// Stops reopening after the user cancelled the discovery of one of the
     /// projects; the rest stay closed.
     pub(super) fn stop_restoring(&self, cx: &mut CommandContext<'_>) {
-        if let Some(restoring) = self.state.borrow_mut().restoring.take() {
+        let restoring = self.state.borrow_mut().restoring.take();
+        if let Some(restoring) = restoring {
             let left = restoring.queue.len() + usize::from(restoring.current.is_some());
             cx.shell.output().append(
                 format!(
@@ -189,7 +195,13 @@ impl ProjectWorkspace {
                 ),
                 Tone::Warning,
             );
+            self.configurations_changed(cx);
         }
+    }
+
+    /// Whether projects of the last session are still being reopened.
+    pub fn is_restoring(&self) -> bool {
+        self.state.borrow().restoring.is_some()
     }
 
     /// Starts discovering the next project of the last session. When none is

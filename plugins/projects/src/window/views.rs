@@ -8,6 +8,9 @@ pub(super) struct TreeView {
     pub(super) workspace: Rc<ProjectWorkspace>,
     pub(super) git: Rc<git::Git>,
     pub(super) files: bool,
+    /// The project that the question above the rows was about when they were last shown.
+    /// Another one can become the active project before the user presses an answer.
+    pub(super) asked: Cell<Option<u64>>,
 }
 
 /// The most severe diagnostic on each path, shared by both trees.
@@ -186,8 +189,11 @@ impl ViewProvider for TreeView {
         }
         let view = if self.files { VIEW_FILES } else { VIEW_TREE };
         let (selected, follows) = (state.follow).shown(view, state.active.selected.as_deref());
+        let (asked, question) = self.workspace.code_question().unzip();
+        self.asked.set(asked);
         ViewContent::Tree(TreeModel {
             roots,
+            question,
             selected,
             follows,
             busy,
@@ -340,6 +346,12 @@ impl TreeView {
                 (self.workspace).search_rows(self.files, typed, ignored, cx);
                 Ok(())
             }
+            ViewEvent::InputAction { action, .. } => {
+                if let Some(asked) = self.asked.take() {
+                    self.workspace.answer_code_question(asked, &action, cx);
+                }
+                Ok(())
+            }
             ViewEvent::TreeMove { node, into } => self.workspace.drop_item(&node, &into, cx),
             // Folders toggle on click; they are also what the user selects to
             // build a unit or the whole project.
@@ -429,7 +441,6 @@ impl TreeView {
             | ViewEvent::FilterChanged(_)
             | ViewEvent::InputEdited(_)
             | ViewEvent::FieldChanged(..)
-            | ViewEvent::InputAction { .. }
             | ViewEvent::OpenLink(_)
             | ViewEvent::OpenPlace(..)
             | ViewEvent::TreeCheck(_) => Ok(()),

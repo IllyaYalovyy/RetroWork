@@ -16,8 +16,8 @@ use gpui::{
     list,
 };
 use retrowork_platform::{
-    CodeLine, MenuContext, RowAction, RowKind, TreeNode, changes::Staged, counted, nodes_to,
-    typed_letters,
+    CodeLine, MenuContext, QuestionModel, RowAction, RowKind, TreeNode, changes::Staged, counted,
+    nodes_to, typed_letters,
 };
 
 /// Height of a row whose label does not wrap.
@@ -379,6 +379,8 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let question = (model.question.take())
+            .map(|question| self.render_question(&prefix, &target, question, cx));
         let bar =
             (model.bar.take()).map(|bar| self.render_list_bar(&prefix, &target, bar, window, cx));
         let input = self.render_view_input(&prefix, &target, model.input.as_ref(), window, cx);
@@ -388,6 +390,7 @@ impl Workbench {
             .size_full()
             .flex()
             .flex_col()
+            .children(question)
             .children(bar)
             .children(input)
             .child(div().flex_1().min_h_0().child(body))
@@ -396,6 +399,36 @@ impl Workbench {
                 tree.child(buttons.flex_none().gap_1().p_2())
             })
             .into_any_element()
+    }
+
+    /// The question with its answers below it. Both take as many rows as they need in a
+    /// narrow dock.
+    fn render_question(
+        &self,
+        prefix: &str,
+        target: &ViewTarget,
+        question: QuestionModel,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let answers = self.form_buttons(prefix, target, &question.answers, cx);
+        let id = format!("{prefix}.question");
+        let probe = Probe::new(id, Role::Text, question.text.clone());
+        div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .p_2()
+            .bg(chrome())
+            .border_b_1()
+            .border_color(border_light())
+            .child(
+                div()
+                    .relative()
+                    .child(question.text)
+                    .child(probe.element(&self.frame)),
+            )
+            .child(div().flex().flex_wrap().gap_1().children(answers))
     }
 
     /// The rows, or the reason why there are none. A tree can have the keyboard

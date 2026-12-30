@@ -1,4 +1,5 @@
-//! Runs one Cargo save check at a time and coalesces requests per workspace.
+//! Checks projects with Cargo when they open and after a save: one at a time, with at most
+//! one waiting request for each workspace.
 
 use std::{
     cell::RefCell,
@@ -9,9 +10,9 @@ use std::{
 };
 
 use retrowork_cargo::{CheckTool, Toolchain};
-use retrowork_host::work::Told;
+use retrowork_host::{Stop, work::Told};
 use retrowork_platform::{
-    CommandContext, Shell, Tone,
+    CommandContext, Document, Shell, Tone,
     host::{Host, Running},
 };
 use retrowork_projects::{
@@ -20,7 +21,7 @@ use retrowork_projects::{
 };
 
 use crate::{
-    check::{CheckProject, Checked, Order, Said, Wanted, failure},
+    check::{CheckProject, Checked, Said, failure},
     window::policy::Policy,
 };
 
@@ -55,6 +56,7 @@ struct Check {
     request: Request,
     verification: VerificationRun,
     superseded: bool,
+    work: Running<Stop>,
 }
 
 impl Check {
@@ -87,10 +89,10 @@ struct State {
     pending: BTreeMap<PathBuf, Request>,
     /// Cargo has exited, but a later save might invalidate its result.
     awaiting_ownership: BTreeMap<PathBuf, (Check, Checked)>,
+    /// What checks each open project whose checks are on.
+    tools: BTreeMap<PathBuf, CheckTool>,
     /// The settings of each project's last result.
     published: BTreeMap<PathBuf, Settings>,
-    /// Check each project while that is enabled. They keep Cargo's private files.
-    checkers: BTreeMap<PathBuf, Running<Order>>,
 }
 
 impl State {
@@ -100,26 +102,14 @@ impl State {
             return;
         };
         check.superseded = true;
+        // Its end is told if it is not there any more.
+        let _ = check.work.send(Stop);
         let root = &check.request.project.root;
-        if let Some(checker) = self.checkers.get(root) {
-            // Its end is told if it is not there any more.
-            let _ = checker.send(Order::Stop);
-        }
         (shell.trace_mut()).record("rust.check.cancelled", root.display().to_string());
-    }
-
-    /// Lets the private files go of projects that are not checked any more. A running
-    /// check still needs them.
-    fn drop_unused(&mut self, workspace: &ProjectWorkspace) {
-        let running = self.running.as_ref();
-        self.checkers.retain(|root, _| {
-            Policy::at(workspace, root).check.tool().is_some()
-                || running.is_some_and(|check| check.is_of(root))
-        });
     }
 }
 
-/// Owns save checks until completion, cancellation, or module shutdown.
+/// Owns these checks until completion, cancellation, or module shutdown.
 pub(crate) struct SaveChecks {
     workspace: Rc<ProjectWorkspace>,
     host: Host,
@@ -135,7 +125,8 @@ impl SaveChecks {
         }
     }
 
-    /// Discards requests and results whose settings or open project changed.
+    /// Discards requests and results whose settings or open project changed, and checks the
+    /// projects whose checks came on.
     pub(crate) fn configurations_changed(&self, cx: &mut CommandContext<'_>) {
         let mut state = self.state.borrow_mut();
         let is_outdated = (state.running.as_ref())
@@ -149,7 +140,6 @@ impl SaveChecks {
         state
             .pending
             .retain(|_, request| request.still_enabled(&self.workspace));
-        state.drop_unused(&self.workspace);
         state.published.retain(|root, settings| {
             let same = Settings::at(&self.workspace, root).as_ref() == Some(settings);
             if !same {
@@ -157,6 +147,32 @@ impl SaveChecks {
             }
             same
         });
+        drop(state);
+        self.check_switched_on(cx.shell);
+    }
+
+    /// Checks each project that has opened with its checks on, or whose checks the user has
+    /// switched on or given another tool. Waits until all projects of the last session are
+    /// open, to begin with the one of the file in front.
+    fn check_switched_on(&self, shell: &mut Shell) {
+        if self.workspace.is_restoring() {
+            return;
+        }
+        let tools: BTreeMap<_, _> = (self.workspace.open_projects().into_iter())
+            .filter_map(|open| {
+                let tool = Policy::at(&self.workspace, &open.root).check.tool()?;
+                Some((open.root, tool))
+            })
+            .collect();
+        let before = std::mem::replace(&mut self.state.borrow_mut().tools, tools.clone());
+        for (root, tool) in tools {
+            if before.get(&root) != Some(&tool)
+                && let Some(project) = self.workspace.project_for_package("cargo", &root)
+            {
+                self.request(project, shell);
+            }
+        }
+        self.start_next(shell);
     }
 
     fn start(&self, request: Request) {
@@ -169,7 +185,7 @@ impl SaveChecks {
         let Some(verification) = verification else {
             return;
         };
-        let wanted = Wanted {
+        let check = CheckProject {
             tool: settings.tool,
             toolchain: (self.workspace)
                 .with_project_facts(root, Toolchain::from_facts)
@@ -177,32 +193,24 @@ impl SaveChecks {
             build: settings.build.clone(),
             project: Arc::clone(&project),
         };
-        let mut state = self.state.borrow_mut();
-        state.running = Some(Check {
+        let work = self.host.start(check, |told, cx| {
+            if let Some(checks) = cx.services.get::<Self>() {
+                checks.hear(told, cx.shell);
+            }
+        });
+        self.state.borrow_mut().running = Some(Check {
             request,
             verification,
             superseded: false,
+            work,
         });
-        let checker = (state.checkers.entry(root.clone())).or_insert_with(|| {
-            let root = root.clone();
-            self.host.start(CheckProject, move |told, cx| {
-                if let Some(checks) = cx.services.get::<Self>() {
-                    checks.hear(&root, told, cx.shell);
-                }
-            })
-        });
-        // Its end is told if it cannot check anything.
-        let _ = checker.send(Order::Check(Box::new(wanted)));
     }
 
-    /// Takes up what the check of the project at `root` tells.
-    fn hear(&self, root: &Path, told: Told<Said, Result<(), String>>, shell: &mut Shell) {
-        let running = |state: &State| {
-            let check = state.running.as_ref()?;
-            let counts = check.is_of(root) && !check.superseded;
-            counts.then_some((check.verification, check.request.settings.tool))
-        };
-        let running = running(&self.state.borrow());
+    /// Takes up what the running check tells.
+    fn hear(&self, told: Told<Said, Result<Checked, String>>, shell: &mut Shell) {
+        let running = (self.state.borrow().running.as_ref())
+            .filter(|check| !check.superseded)
+            .map(|check| (check.verification, check.request.settings.tool));
         match told {
             Told::Event(Said::Starts(spec)) => {
                 if let Some((verification, tool)) = running {
@@ -222,21 +230,13 @@ impl SaveChecks {
                         .verification_source_error(verification, error);
                 }
             }
-            Told::Event(Said::Checked(checked)) => {
-                self.finished(root, checked.map(|checked| *checked), shell);
-            }
-            Told::Ended(ended) => {
-                self.state.borrow_mut().checkers.remove(root);
-                let reason = ended.err().unwrap_or_else(|| "it has ended".into());
-                self.finished(root, Err(reason), shell);
-            }
+            Told::Ended(checked) => self.finished(checked, shell),
         }
     }
 
-    /// Ends the running check, if it is the one of the project at `root`, and starts the
-    /// next one that waits.
-    fn finished(&self, root: &Path, checked: Result<Checked, String>, shell: &mut Shell) {
-        let check = (self.state.borrow_mut().running).take_if(|check| check.is_of(root));
+    /// Takes up the result of the running check, and starts the next one that waits.
+    fn finished(&self, checked: Result<Checked, String>, shell: &mut Shell) {
+        let check = self.state.borrow_mut().running.take();
         let Some(check) = check else {
             return;
         };
@@ -245,10 +245,23 @@ impl SaveChecks {
             Ok(checked) => self.complete_or_wait(check, checked, shell),
             Err(reason) => self.failed(&check, reason, shell),
         }
-        self.state.borrow_mut().drop_unused(&self.workspace);
+        self.start_next(shell);
+    }
+
+    /// Starts a check that waits, unless one is running. The project of the file in front
+    /// goes first, or else the active one.
+    fn start_next(&self, shell: &Shell) {
+        let front = (shell.active_document())
+            .and_then(Document::backing_file)
+            .and_then(|file| self.workspace.root_of(file))
+            .or_else(|| Some(self.workspace.project()?.root.clone()));
         while self.state.borrow().running.is_none() {
-            let pending = self.state.borrow_mut().pending.pop_first();
-            let Some((_, request)) = pending else { break };
+            let next = {
+                let pending = &mut self.state.borrow_mut().pending;
+                (front.as_ref().and_then(|root| pending.remove(root)))
+                    .or_else(|| Some(pending.pop_first()?.1))
+            };
+            let Some(request) = next else { break };
             if request.still_enabled(&self.workspace) {
                 self.start(request);
             }
@@ -316,28 +329,30 @@ impl SaveChecks {
         }
     }
 
-    /// Checks already saved sources after consent or an explicit retry.
+    /// Checks the saved sources of a project, after a save or an explicit retry.
     pub(crate) fn check_saved(&self, project: Arc<Project>, shell: &mut Shell) {
+        self.request(project, shell);
+        self.start_next(shell);
+    }
+
+    /// Has a project checked as soon as its turn comes. An older check of it does not count
+    /// any more.
+    fn request(&self, project: Arc<Project>, shell: &mut Shell) {
         let Some(settings) = Settings::at(&self.workspace, &project.root) else {
             return;
         };
-        let request = Request { project, settings };
-        {
-            let mut state = self.state.borrow_mut();
-            let root = &request.project.root;
-            if let Some((check, _)) = state.awaiting_ownership.remove(root) {
-                self.workspace.discard_verification(check.verification);
-            }
-            if let Some(running) = &state.running {
-                if running.is_of(root) {
-                    self.workspace.discard_verification(running.verification);
-                    state.cancel_running(shell);
-                }
-                state.pending.insert(root.clone(), request);
-                return;
-            }
+        let mut state = self.state.borrow_mut();
+        let root = project.root.clone();
+        if let Some((check, _)) = state.awaiting_ownership.remove(&root) {
+            self.workspace.discard_verification(check.verification);
         }
-        self.start(request);
+        if let Some(running) = &state.running
+            && running.is_of(&root)
+        {
+            self.workspace.discard_verification(running.verification);
+            state.cancel_running(shell);
+        }
+        state.pending.insert(root, Request { project, settings });
     }
 
     /// Hands what the check found to Problems, once for each problem: Cargo

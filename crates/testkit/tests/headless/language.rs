@@ -759,3 +759,88 @@ fn outline_goes_where_the_user_moves_the_caret_but_not_where_typing_does(cx: &mu
     Ui::new(&mut driver).press("down").unwrap();
     assert!((rests(&mut driver).iter()).any(|(_, name, _)| name == "work_0"));
 }
+
+/// The modules for Rust, which keep everything that outlives a restart in `state`.
+fn rust_platform_with_state(state: &Path) -> Platform {
+    let projects = retrowork_projects::ProjectsModule::with_local_state(Some(state.join("local")));
+    Platform::builder()
+        .module(retrowork_editor::EditorModule)
+        .module(projects)
+        .module(retrowork_cargo::CargoModule)
+        .module(retrowork_language_server::LanguageServerModule)
+        .module(retrowork_rust::RustModule)
+        .state_file(state.join("state.json"))
+        .build()
+}
+
+/// Waits until a check has found that the source uses a moved value.
+fn expect_moved_value(ui: &mut Ui<'_>) {
+    const MOVED: &str = "borrow of moved value";
+    ui.allowing(Duration::from_secs(60), |ui| {
+        ui.expect_text_contains("status.cargo", "Check source errors")
+    })
+    .unwrap();
+    // Next Problem in the text goes to it, so it stands under the code.
+    ui.click("doc.source").unwrap();
+    ui.press("ctrl-home").unwrap();
+    ui.press("ctrl-.").unwrap();
+    ui.expect_text_contains("status.problem", MOVED).unwrap();
+    ui.click(scenarios::PROBLEMS_TAB).unwrap();
+    ui.expect_text_contains("view.projects.problems.row.0", MOVED)
+        .unwrap();
+}
+
+#[gpui::test]
+fn a_project_is_checked_after_one_answer_and_whenever_it_opens(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let folder = folder.path().canonicalize().unwrap();
+    let root = folder.join("rust-policy");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/projects/rust-policy");
+    copy_dir(&fixture, &root);
+    let source = root.join("src/lib.rs");
+    let moved = "\npub fn twice(text: String) -> usize {\n    drop(text);\n    text.len()\n}\n";
+    let text = fs::read_to_string(&source).unwrap() + moved;
+    fs::write(&source, text).unwrap();
+    let state = folder.join("state");
+    let question = "view.projects.files.question";
+    {
+        let mut platform = rust_platform_with_state(&state);
+        platform
+            .execute(
+                &CommandId::literal(retrowork_projects::COMMAND_OPEN),
+                Some(&serde_json::json!({ "directory": root })),
+            )
+            .unwrap();
+        let platform = open_test_source(platform, &source);
+        let mut window = Headless::launch_sized(cx, platform, (1400, 900));
+        let mut ui = Ui::new(&mut window);
+        ui.allowing(Duration::from_secs(60), |ui| ui.expect_present(question))
+            .unwrap();
+        ui.expect_text("status.code", "Macros and checks are off")
+            .unwrap();
+        ui.click(scenarios::PROJECTS_TAB).unwrap();
+        ui.expect_present("view.projects.tree.question").unwrap();
+        ui.click("view.projects.tree.button.allow-code").unwrap();
+        ui.expect_absent("view.projects.tree.question").unwrap();
+        ui.expect_absent("status.code").unwrap();
+        expect_moved_value(&mut ui);
+        window.quit();
+    }
+
+    let mut window = Headless::launch_sized(cx, rust_platform_with_state(&state), (1400, 900));
+    let mut ui = Ui::new(&mut window);
+    expect_moved_value(&mut ui);
+    ui.expect_absent("view.projects.tree.question").unwrap();
+
+    // The status bar switches on again what the settings switched off.
+    ui.click("menu.run").unwrap();
+    ui.click("menu.run.rust-project-settings").unwrap();
+    ui.double_click("view.rust.project-policy.node.check-off")
+        .unwrap();
+    ui.press("escape").unwrap();
+    ui.expect_text("status.code", "Checks are off").unwrap();
+    ui.click("status.code").unwrap();
+    ui.click("menu.project-code.allow").unwrap();
+    ui.expect_absent("status.code").unwrap();
+    expect_moved_value(&mut ui);
+}

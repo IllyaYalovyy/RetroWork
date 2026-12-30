@@ -34,7 +34,7 @@ impl Module for CargoModule {
         cx.menu_item(
             MenuId::literal(MENU_CARGO),
             "check",
-            "Check Now",
+            "Check",
             CommandId::literal("projects.action.cargo.check"),
             None,
             0,

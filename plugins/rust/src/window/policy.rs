@@ -1,4 +1,4 @@
-//! Machine-local permission to run project code, and the project settings dialog.
+//! What runs of the code of a Cargo project to analyse it, and the project settings dialog.
 
 use std::{
     cell::RefCell,
@@ -12,7 +12,7 @@ use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, CommandDefinition, CommandError, CommandId,
     MenuId, Shell, TreeModel, TreeNode, ViewContent, ViewEvent, ViewId, ViewLocation, ViewProvider,
 };
-use retrowork_projects::{MENU_RUN, ProjectWorkspace};
+use retrowork_projects::{MENU_CODE, MENU_RUN, Project, ProjectWorkspace, RunsCode};
 use serde::{Deserialize, Serialize};
 
 use crate::window::save_checks::SaveChecks;
@@ -32,11 +32,21 @@ pub(crate) struct Policy {
 }
 
 impl Policy {
+    /// What an answer that allows to run the code of a project switches on.
+    const ALLOWED: Self = Self {
+        build_scripts: true,
+        proc_macros: true,
+        check: Check::Cargo,
+    };
+
+    /// What the user has chosen in the settings of the project or, as long as they have
+    /// not, what their answer in Projects allows.
     pub(crate) fn at(workspace: &ProjectWorkspace, root: &Path) -> Self {
-        let mut policy: Self = workspace
-            .local_setting(root, COMMAND_POLICY)
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default();
+        let mut policy: Self = match workspace.local_setting(root, COMMAND_POLICY) {
+            Some(chosen) => serde_json::from_str(&chosen).unwrap_or_default(),
+            None if workspace.may_run_code(root) => Self::ALLOWED,
+            None => Self::default(),
+        };
         policy.proc_macros &= policy.build_scripts;
         policy
     }
@@ -112,16 +122,6 @@ impl PolicyView {
                 Some(serde_json::json!({ "root": root, "name": "rust-analyzer" })),
             );
         }
-        if before.check != policy.check
-            && policy.check != Check::Off
-            && let Some(project) = self
-                .workspace
-                .project()
-                .filter(|project| project.root == root)
-            && let Some(checks) = cx.services.get::<SaveChecks>()
-        {
-            checks.check_saved(project, cx.shell);
-        }
         cx.shell
             .trace_mut()
             .record("rust.policy.changed", format!("{policy:?}"));
@@ -184,6 +184,42 @@ impl PolicyView {
     }
 }
 
+impl RunsCode for PolicyView {
+    fn runs(&self, project: &Project) -> &'static [&'static str] {
+        match project.provider.as_str() {
+            "cargo" => &["build scripts", "macros", "checks"],
+            _ => &[],
+        }
+    }
+
+    fn is_chosen(&self, root: &Path) -> bool {
+        (self.workspace.local_setting(root, COMMAND_POLICY)).is_some()
+    }
+
+    fn off(&self, root: &Path) -> Vec<&'static str> {
+        let policy = Policy::at(&self.workspace, root);
+        // Macros are off whenever build scripts are, so they stand for both.
+        (!policy.proc_macros)
+            .then_some("macros")
+            .into_iter()
+            .chain((policy.check == Check::Off).then_some("checks"))
+            .collect()
+    }
+
+    fn switch_on(&self, root: &Path, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
+        let before = Policy::at(&self.workspace, root);
+        let check = match before.check {
+            Check::Off => Policy::ALLOWED.check,
+            chosen => chosen,
+        };
+        let policy = Policy {
+            check,
+            ..Policy::ALLOWED
+        };
+        self.apply(root, before, policy, cx)
+    }
+}
+
 impl ViewProvider for PolicyView {
     fn content(&self, _shell: &Shell) -> ViewContent {
         let mut tree = TreeModel {
@@ -199,7 +235,7 @@ impl ViewProvider for PolicyView {
             let policy = Policy::at(&self.workspace, &project.root);
             let check_choice = |id, label, check| {
                 let mark = if policy.check == check { "(x)" } else { "( )" };
-                TreeNode::leaf(id, format!("{mark} Check on save · {label}"))
+                TreeNode::leaf(id, format!("{mark} Check on open and save · {label}"))
             };
             tree.roots.extend([
                 TreeNode::leaf(
@@ -229,7 +265,7 @@ impl ViewProvider for PolicyView {
                 && proposal.before == policy
             {
                 let warning = if proposal.after.check != policy.check {
-                    "Checking on save will run project code, including scripts and macros."
+                    "Checks will run project code, including scripts and macros."
                 } else if proposal.after.proc_macros {
                     "Procedural macros require build scripts. Both will run project code."
                 } else {
@@ -267,6 +303,7 @@ pub(crate) fn contribute(
         selected: RefCell::default(),
         confirmation: RefCell::default(),
     });
+    workspace.register_code(cx, view.clone())?;
     cx.view(
         ViewId::literal(VIEW_POLICY),
         "Rust Project Settings",
@@ -337,12 +374,15 @@ pub(crate) fn contribute(
         })
         .hide_when_unavailable(),
     )?;
-    cx.menu_item(
-        MenuId::literal(MENU_RUN),
-        "rust-project-settings",
-        "Rust Project Settings…",
-        command,
-        None,
-        439,
-    )
+    for (menu, order) in [(MENU_RUN, 439), (MENU_CODE, 10)] {
+        cx.menu_item(
+            MenuId::literal(menu),
+            "rust-project-settings",
+            "Rust Project Settings…",
+            command.clone(),
+            None,
+            order,
+        )?;
+    }
+    Ok(())
 }

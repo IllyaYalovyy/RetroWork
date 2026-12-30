@@ -2180,7 +2180,7 @@ modules and a file to 8 MiB.
 After the editor publishes a successful save and delivers its baseline, the
 platform notifies document observers. The Rust plugin matches Rust sources
 and manifests to open Cargo workspaces and runs the selected Cargo check
-in the work `CheckProject`, one for each project. Its active task and single pending
+in the work `CheckProject`, one for each check. Its active task and single pending
 request are independent of explicit project actions. A newer eligible save
 supersedes the running task and replaces the pending request. Only an
 unsuperseded result is published, and the pending check starts after process
@@ -2188,12 +2188,11 @@ cleanup. Closing the project or changing the check mode or build
 configuration invalidates its previous request and result.
 
 Save checks use the active profile, features, target and environment, and
-cover the workspace's targets, including members outside its root. The first
-check allocates a private temporary directory for Cargo's build and target
-artifacts. Later checks reuse it and omit additional build-command arguments.
-Disabling checks or closing the project ends the work. It removes the directory once
-the process group of a check that still runs is stopped, and the window waits for that
-before it closes.
+cover the workspace's targets, including members outside its root. They omit additional
+build-command arguments. Cargo's build and target artifacts go to the folder
+`retrowork-check` in the target directory that the metadata of the workspace names
+(`WorkspaceDetails::build_folder`). It stays there, so a check after a restart compiles only
+what has changed.
 Cargo invocations still share their package cache. The task runner limits the
 size of Cargo records. Problems reports an incomplete result when a record
 is too large or Cargo reports more than 1,000 diagnostics.
@@ -2865,12 +2864,11 @@ the requested revision, a new failure, or its deadline.
 Normal File > Exit, the quit shortcut, and window close stop input and close
 the completion inbox. The platform asks modules to stop and takes ownership
 of their cleanup workers without waiting. The exit thread gives session
-persistence up to ten minutes and then waits for those workers, including
-the worker that removes released Cargo check artifacts, and for the works of
+persistence up to ten minutes and then waits for those workers and for the works of
 all places. This also works
 when the session has no persistence writer. A second quit request kills the
-programs of this computer and skips the wait, so the latest session or artifact
-cleanup may be incomplete. Only a program that is just being started holds it up,
+programs of this computer and skips the wait, so the latest session may be
+incomplete. Only a program that is just being started holds it up,
 as it can only be killed after that.
 The status bar shows that shutdown is in progress, and `workbench.quit`
 records how the wait ended.

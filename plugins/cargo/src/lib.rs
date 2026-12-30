@@ -67,6 +67,8 @@ const CARGO: &str = "cargo";
 /// terminal.
 const MESSAGE_FORMAT: &str = "--message-format=json-diagnostic-rendered-ansi";
 const COLOR: &str = "--color=always";
+/// Has what the checks build, in the folder with the build output of the project.
+const CHECK_FOLDER: &str = "retrowork-check";
 /// Goes on with the other test programs after one that failed, so that no
 /// result is missing.
 const KEEP_TESTING: &str = "--no-fail-fast";
@@ -491,15 +493,18 @@ impl CheckTool {
         }
     }
 
-    /// Plans a workspace check in a separate build directory so an explicit
-    /// build can use its own artifacts concurrently.
+    /// Plans a check of the workspace. It keeps what it builds in a folder of its own among
+    /// the build output of the project. So the next check is quick, also after a restart,
+    /// and an explicit build can run beside it.
     pub fn plan(
         self,
         project: &Project,
         toolchain: Option<&Toolchain>,
         configuration: Option<&BuildConfiguration>,
-        artifacts: &Path,
     ) -> Result<ProcessSpec, String> {
+        let details = project.workspace.as_ref();
+        let details = details.ok_or("the folder with the build output is not known")?;
+        let folder = details.build_folder.join(CHECK_FOLDER);
         let mut spec = ProcessSpec::new(CARGO, &project.root).args([
             match self {
                 Self::Check => "check",
@@ -516,7 +521,7 @@ impl CheckTool {
             spec.args.extend(settings.options());
             spec.env.clone_from(&configuration.environment);
         }
-        let target = artifacts
+        let target = folder
             .to_str()
             .ok_or("check build directory is not valid UTF-8")?;
         spec.args.extend([

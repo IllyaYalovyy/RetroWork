@@ -107,6 +107,9 @@ pub(crate) struct Local {
     pub(crate) root: PathBuf,
     pub(crate) active_build: Option<String>,
     pub(crate) active_run: Option<String>,
+    /// Whether the user lets RetroWork run the code of the project to analyse it.
+    /// `None` until they have answered.
+    pub(crate) runs_code: Option<bool>,
     pub(crate) build_environment: BTreeMap<String, BTreeMap<String, String>>,
     pub(crate) run_environment: BTreeMap<String, BTreeMap<String, String>>,
     /// Absolute working directories that replace the shared ones.
@@ -171,6 +174,7 @@ impl Local {
             &changed.active_build,
         );
         back(&mut self.active_run, former.active_run, &changed.active_run);
+        back(&mut self.runs_code, former.runs_code, &changed.runs_code);
         back(
             &mut self.build_environment,
             former.build_environment,

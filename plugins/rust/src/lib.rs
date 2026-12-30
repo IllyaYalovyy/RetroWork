@@ -10,9 +10,10 @@
 //! restarts the affected servers, which get the open documents again with
 //! their unsaved text.
 //!
-//! Cargo build scripts and procedural macros run code from the project. This
-//! module leaves both off until enabled for an open Cargo project. Optional
-//! checks on save use the Cargo module's compiler diagnostics.
+//! Cargo build scripts, procedural macros and checks run code from the project.
+//! They stay off until the user allows that in Projects or enables them for an
+//! open Cargo project. Checks run when a project opens and after a save, and use
+//! the Cargo module's compiler diagnostics.
 //!
 //! **Go to Test or Tested Code** (Ctrl+Shift+T) switches between the code at the
 //! caret and a test in the same source that mentions it.
