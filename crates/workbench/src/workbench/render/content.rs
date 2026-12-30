@@ -59,7 +59,7 @@ impl Workbench {
                         &model,
                         (prefix.clone(), target.clone()),
                         Rc::clone(&self.frame),
-                        &mut self.native_focus,
+                        (&mut self.native_focus, &mut self.entered_pane),
                         window,
                         cx,
                     )
@@ -86,7 +86,7 @@ impl Workbench {
             }
             ViewContent::TreeMarkdown(tree, text) => {
                 let list = self.render_tree(prefix.clone(), target.clone(), tree, window, cx);
-                let text = self.render_markdown(prefix.clone(), target, text, cx);
+                let text = self.render_markdown(prefix.clone(), target, text, window, cx);
                 self.with_text(&prefix, list, text, cx)
             }
             ViewContent::ComponentTable(model) => {
@@ -131,7 +131,7 @@ impl Workbench {
             }
             ViewContent::Chooser(_) => self.hint(&prefix, "This list opens over the window"),
             ViewContent::Text(model) => self.render_text(prefix, target, model, window, cx),
-            ViewContent::Markdown(model) => self.render_markdown(prefix, target, model, cx),
+            ViewContent::Markdown(model) => self.render_markdown(prefix, target, model, window, cx),
             ViewContent::Properties(model) => self.render_properties(prefix, model),
         }
     }
@@ -151,7 +151,7 @@ impl Workbench {
         if is_empty {
             return table;
         }
-        let text = self.render_markdown(prefix.clone(), target, text, cx);
+        let text = self.render_markdown(prefix.clone(), target, text, window, cx);
         self.with_text(&prefix, table, text, cx)
     }
 

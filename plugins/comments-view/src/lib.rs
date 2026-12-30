@@ -220,6 +220,21 @@ impl Drawn {
         }
     }
 
+    /// Gives the keyboard to the field of the comment at the caret, or else to
+    /// the first field, if the user is writing any.
+    fn enter(&mut self, window: &mut Window, cx: &mut App) {
+        let first = self.rows.iter().filter_map(|row| match row {
+            Row::Card(card) => Some(&card.id),
+            Row::File(..) => None,
+        });
+        let mut ids = self.active.iter().chain(first);
+        let Some((id, field)) = ids.find_map(|id| Some((id, self.fields.get(id)?))) else {
+            return;
+        };
+        *self.wanted.borrow_mut() = Some(Part::Field(id.clone()));
+        field.input.update(cx, |input, cx| input.focus(window, cx));
+    }
+
     /// Makes a text field for each draft, and drops the others.
     fn update_fields(&mut self, ask: &Ask, window: &mut Window, cx: &mut App) {
         let mut before = std::mem::take(&mut self.fields);
@@ -301,6 +316,9 @@ impl ViewRenderer for CommentsRenderer {
         let mut drawn = self.0.borrow_mut();
         let drawn = drawn.get_or_insert_with(|| Drawn::new(context.app));
         drawn.update(model, &ask, context.window, context.app);
+        if context.take_keyboard() {
+            drawn.enter(context.window, context.app);
+        }
         let observer = context.observer();
         let cards = Cards {
             rows: Rc::clone(&drawn.rows),

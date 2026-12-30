@@ -716,6 +716,7 @@ fn use_context_menus(ui: &mut Ui<'_>) -> Outcome {
 
     // The menu key opens the menu of the selected node; Enter runs the
     // highlighted item.
+    ui.click("dock.left.tab.test.items")?;
     let mark = ui.trace_mark()?;
     ui.press("menu")?;
     ui.expect_present(ITEMS_MENU)?;
@@ -771,9 +772,10 @@ fn context_menus_act_on_the_item_under_the_pointer(cx: &mut TestAppContext) {
     }
 }
 
-/// A pane on the right that links to the line of the caret.
+/// Two panes on the right that link to the line of the caret. Their text is
+/// dropped while the first one is hidden, until the caret moves to another line.
 #[derive(Clone, Default)]
-struct CaretPane(Rc<std::cell::Cell<usize>>);
+struct CaretPane(Rc<std::cell::Cell<(usize, bool)>>);
 
 impl Module for CaretPane {
     fn manifest(&self) -> ModuleManifest {
@@ -782,24 +784,31 @@ impl Module for CaretPane {
 
     fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
         cx.observe_documents(Rc::new(self.clone()));
-        let view = ViewId::literal("test.caret");
         let pane = Rc::new(self.clone());
-        cx.view(view, "Caret", ViewLocation::Right, 1, pane)
+        let view = ViewId::literal("test.caret");
+        cx.view(view, "Caret", ViewLocation::Right, 1, pane.clone())?;
+        let view = ViewId::literal("test.other");
+        cx.view(view, "Other", ViewLocation::Right, 2, pane)
     }
 }
 
 impl retrowork_platform::DocumentObserver for CaretPane {
     fn documents_changed(&self, shell: &Shell) {
         let caret = (shell.active_document()).and_then(|document| shell.cursor(document.id));
-        self.0.set(caret.map_or(0, |caret| caret.line));
+        let line = caret.map_or(0, |caret| caret.line);
+        let (seen, has_text) = self.0.get();
+        let has_text = shell.is_view_shown("test.caret") && (has_text || line != seen);
+        self.0.set((line, has_text));
     }
 }
 
 impl ViewProvider for CaretPane {
     fn content(&self, _: &Shell) -> ViewContent {
-        let line = self.0.get();
+        let (line, has_text) = self.0.get();
+        let text = format!("[Line {line}](https://example.com/{line})");
         ViewContent::Markdown(MarkdownModel {
-            text: format!("[Line {line}](https://example.com/{line})").into(),
+            text: if has_text { text } else { String::new() }.into(),
+            empty_hint: "Waiting".into(),
             ..MarkdownModel::default()
         })
     }
@@ -852,4 +861,50 @@ fn a_pane_on_the_right_follows_the_caret_and_opens_its_links(cx: &mut TestAppCon
     ui.press("ctrl-shift-b").unwrap();
     ui.expect_selected("dock.right.tab.test.caret", true)
         .unwrap();
+}
+
+#[gpui::test]
+fn a_click_on_the_tab_of_formatted_text_never_types_into_the_source(cx: &mut TestAppContext) {
+    const TAB: &str = "dock.right.tab.test.caret";
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("note.txt");
+    fs::write(&path, "one\ntwo\n").unwrap();
+    let mut platform = Platform::builder()
+        .module(retrowork_workbench::views::WorkbenchModule)
+        .module(retrowork_editor::EditorModule)
+        .module(CaretPane::default())
+        .build();
+    retrowork_editor::open_source_file(platform.shell_mut(), &path);
+    platform.flush_requests().unwrap();
+    let mut driver = Headless::launch(cx, platform);
+    let mut ui = Ui::new(&mut driver);
+    ui.click("doc.source").unwrap();
+    ui.press("ctrl-home").unwrap();
+    ui.press("down").unwrap();
+    driver
+        .cx
+        .executor()
+        .advance_clock(Duration::from_millis(500));
+    let mut ui = Ui::new(&mut driver);
+    ui.expect_text_contains("view.test.caret.text", "Line 2")
+        .unwrap();
+
+    // The text takes the keyboard when it is there.
+    ui.click(TAB).unwrap();
+    ui.type_text("x").unwrap();
+    ui.expect_text("doc.save-state", "Saved").unwrap();
+
+    // Coming back, the pane has only its hint.
+    ui.click("dock.right.tab.test.other").unwrap();
+    ui.click("doc.source").unwrap();
+    driver
+        .cx
+        .executor()
+        .advance_clock(Duration::from_millis(500));
+    let mut ui = Ui::new(&mut driver);
+    ui.click(TAB).unwrap();
+    ui.expect_absent("view.test.caret.text").unwrap();
+    ui.type_text("y").unwrap();
+    ui.press("delete").unwrap();
+    ui.expect_text("doc.save-state", "Saved").unwrap();
 }

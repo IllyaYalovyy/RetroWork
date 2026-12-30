@@ -91,4 +91,9 @@ fn a_problem_is_found_from_the_editor_and_read_in_full(cx: &mut TestAppContext) 
     ui.press("ctrl->").unwrap();
     ui.expect_selected(SECOND, true).unwrap();
     ui.expect_text("doc.source", "the xodd words").unwrap();
+
+    // A click on the tab gives the keyboard to the list.
+    ui.click("dock.bottom.tab.projects.problems").unwrap();
+    ui.press("up").unwrap();
+    ui.expect_selected(FIRST, true).unwrap();
 }

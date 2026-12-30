@@ -157,6 +157,37 @@ pub fn formatted(
 /// Module that owns the native renderer registry.
 pub const MODULE_ID: &str = "retrowork.workbench";
 
+/// A pane whose tab the user clicked and that takes the keyboard when it next
+/// draws what can have it.
+pub(crate) struct EnteredPane {
+    prefix: String,
+    /// What had the keyboard after the click. If something else has it by
+    /// then, the user went elsewhere.
+    focused: Option<FocusHandle>,
+}
+
+impl EnteredPane {
+    /// The pane drawn with `prefix`, clicked just now.
+    pub(crate) fn new(prefix: String, window: &Window, cx: &App) -> Self {
+        Self {
+            prefix,
+            focused: window.focused(cx),
+        }
+    }
+
+    /// Whether the pane drawn with `prefix` is the one that is `waiting` and
+    /// takes the keyboard now. It is asked only once.
+    pub(crate) fn take(
+        waiting: &mut Option<Self>,
+        prefix: &str,
+        window: &Window,
+        cx: &App,
+    ) -> bool {
+        (waiting.take_if(|pane| pane.prefix == prefix))
+            .is_some_and(|pane| pane.focused == window.focused(cx))
+    }
+}
+
 /// An event destination bound to one provider and one observed control.
 pub struct EventSink<E> {
     owner: WeakEntity<Workbench>,
@@ -193,6 +224,7 @@ pub struct ViewContext<'a, E> {
     pub app: &'a mut App,
     raw: ScopedView,
     focus: &'a mut HashMap<String, FocusHandle>,
+    entered: &'a mut Option<EnteredPane>,
     event: PhantomData<E>,
 }
 
@@ -230,6 +262,12 @@ impl<E: Clone + std::fmt::Debug + PartialEq + 'static> ViewContext<'_, E> {
             prefix: self.raw.prefix.clone(),
             frame: self.raw.frame.clone(),
         }
+    }
+    /// Whether the user clicked the tab of this view to work in it, so what takes
+    /// its keys should take the keyboard. True once: ask only when the view has
+    /// drawn that.
+    pub fn take_keyboard(&mut self) -> bool {
+        EnteredPane::take(self.entered, &self.raw.prefix, self.window, self.app)
     }
     /// Retains keyboard focus identity across frames of this view.
     pub fn focus_handle(&mut self, id: &str) -> FocusHandle {
@@ -293,6 +331,13 @@ pub trait ViewRenderer: 'static {
     ) -> AnyElement;
 }
 
+/// The keyboard focus that views keep across frames, and the pane that waits
+/// for it.
+type Keyboard<'a> = (
+    &'a mut HashMap<String, FocusHandle>,
+    &'a mut Option<EnteredPane>,
+);
+
 /// Erases a renderer only after its model/event relationship has been checked by Rust.
 trait ErasedRenderer {
     fn model_type(&self) -> std::any::TypeId;
@@ -300,7 +345,7 @@ trait ErasedRenderer {
         &self,
         model: &NativeValue,
         raw: ScopedView,
-        focus: &mut HashMap<String, FocusHandle>,
+        keyboard: Keyboard<'_>,
         window: &mut Window,
         app: &mut App,
     ) -> AnyElement;
@@ -313,7 +358,7 @@ impl<T: ViewRenderer> ErasedRenderer for T {
         &self,
         model: &NativeValue,
         raw: ScopedView,
-        focus: &mut HashMap<String, FocusHandle>,
+        (focus, entered): Keyboard<'_>,
         window: &mut Window,
         app: &mut App,
     ) -> AnyElement {
@@ -334,6 +379,7 @@ impl<T: ViewRenderer> ErasedRenderer for T {
                 app,
                 raw,
                 focus,
+                entered,
                 event: PhantomData,
             },
         )
@@ -376,7 +422,7 @@ impl ViewRenderers {
         model: &NativeValue,
         destination: (String, ViewTarget),
         frame: SharedFrame,
-        focus: &mut HashMap<String, FocusHandle>,
+        keyboard: Keyboard<'_>,
         window: &mut Window,
         cx: &mut Context<Workbench>,
     ) -> Option<AnyElement> {
@@ -391,7 +437,7 @@ impl ViewRenderers {
             owner: cx.weak_entity(),
             frame,
         };
-        Some(renderer.render(model, raw, focus, window, cx))
+        Some(renderer.render(model, raw, keyboard, window, cx))
     }
 }
 

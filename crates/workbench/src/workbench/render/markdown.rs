@@ -4,7 +4,7 @@ use super::{
     text::{joined, looks},
     *,
 };
-use crate::views::formatted;
+use crate::views::{EnteredPane, formatted};
 use gpui::{
     ListOffset,
     base::SelectableText,
@@ -34,8 +34,14 @@ impl Workbench {
         prefix: String,
         target: ViewTarget,
         model: MarkdownModel,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let entered = EnteredPane::take(&mut self.entered_pane, &prefix, window, cx);
+        let shown = prefix.clone();
+        // A hint takes no keyboard. The text of an earlier visit is kept, but
+        // focus on what is not drawn goes to the editor.
+        let is_drawn = !model.report.is_empty() || !model.text.is_empty();
         let header = model.header.map(|line| self.text_header(&prefix, line));
         let body = if !model.report.is_empty() {
             self.report_body(prefix, target, &model.report, &model.text, cx)
@@ -44,6 +50,9 @@ impl Workbench {
         } else {
             self.markdown_body(prefix, target, &model.text, cx)
         };
+        if let Some(text) = self.markdown.get(&shown).filter(|_| entered && is_drawn) {
+            text.state.read(cx).focus_handle().clone().focus(window, cx);
+        }
         div()
             .size_full()
             .flex()

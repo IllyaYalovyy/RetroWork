@@ -3,12 +3,13 @@
 
 use super::carry::{Carried, CarriedView, Zone};
 use super::*;
+use crate::views::EnteredPane;
 use gpui::{
     Anchor,
     component::{ResizablePanel, ResizableState, h_resizable, resizable_panel, v_resizable},
 };
 use retrowork_platform::{
-    DockLayout,
+    DockLayout, FieldValue,
     core::{
         COMMAND_SHOW_ON_RIGHT, COMMAND_SHOW_PANEL, COMMAND_TOGGLE_BOTTOM_DOCK,
         COMMAND_TOGGLE_RIGHT_DOCK,
@@ -297,6 +298,7 @@ impl Workbench {
                     return;
                 }
                 this.platform.activate_view(&clicked);
+                this.enter_pane(&clicked, window, cx);
                 this.after_change(window, cx);
             }));
         let tab = Self::carried(tab, CarriedView(view.clone()), Carried::View, title, cx);
@@ -328,6 +330,55 @@ impl Workbench {
             }),
         )
         .children(button)
+    }
+
+    /// Asks for the keyboard to go where the user works in `view`: its tree, its
+    /// field or its text. A pane that draws what takes the keyboard itself gets
+    /// it then. Other panes are left as a click into an empty place leaves them.
+    fn enter_pane(&mut self, view: &ViewId, window: &Window, cx: &App) {
+        self.entered_pane = None;
+        let Some(content) = self.platform.view_content(view) else {
+            return;
+        };
+        let target = match content {
+            ViewContent::Tree(tree)
+            | ViewContent::TreeForm(tree, _)
+            | ViewContent::TreeText(tree, _)
+            | ViewContent::TreeMarkdown(tree, _) => {
+                // A tree without rows has nothing to move in, so a field
+                // above it comes first.
+                let empty = tree.roots.is_empty();
+                let field = (tree.bar.iter().flat_map(|bar| &bar.fields))
+                    .find(|field| matches!(field.value, FieldValue::Text { .. }));
+                if let Some(field) = field.filter(|_| empty) {
+                    let shell = self.platform.shell_mut();
+                    shell.request_field(view.clone(), field.id.clone());
+                    return;
+                }
+                if empty && tree.input.is_some() {
+                    FocusTarget::ViewInput(view.clone())
+                } else {
+                    FocusTarget::ViewTree(view.clone())
+                }
+            }
+            ViewContent::InputText(_, Some(_))
+            | ViewContent::InputForm(..)
+            | ViewContent::Table(TableModel {
+                filter: Some(_), ..
+            }) => FocusTarget::ViewInput(view.clone()),
+            ViewContent::Text(_)
+            | ViewContent::InputText(_, None)
+            | ViewContent::EditPreview(_) => FocusTarget::ViewText(view.clone()),
+            ViewContent::Native(_)
+            | ViewContent::ComponentTable(_)
+            | ViewContent::TableText(..)
+            | ViewContent::Markdown(_) => {
+                self.entered_pane = Some(EnteredPane::new(format!("view.{view}"), window, cx));
+                return;
+            }
+            _ => return,
+        };
+        self.platform.shell_mut().request_focus(target);
     }
 
     /// A part of a row of tabs beside the tabs themselves.

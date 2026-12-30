@@ -114,7 +114,8 @@ impl TerminalRenderer {
         context: &mut ViewContext<'_, TerminalEvent>,
     ) -> Div {
         let focus = context.focus_handle("screen");
-        if model.wishes.keyboard.take() {
+        let entered = context.take_keyboard();
+        if model.wishes.keyboard.take() || entered {
             focus.focus(context.window, context.app);
         }
         if model.wishes.paste.take() {

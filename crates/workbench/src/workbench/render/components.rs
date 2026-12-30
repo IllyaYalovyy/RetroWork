@@ -5,7 +5,7 @@ use super::{
     tree::TREE_ROW_HEIGHT,
     *,
 };
-use crate::views::row_icon;
+use crate::views::{EnteredPane, row_icon};
 use gpui::{
     KeyBinding,
     component::{
@@ -55,6 +55,7 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let entered = EnteredPane::take(&mut self.entered_pane, &prefix, window, cx);
         if model.rows.is_empty() {
             self.component_tables.remove(&prefix);
             return self.hint(&prefix, &model.summary);
@@ -119,6 +120,9 @@ impl Workbench {
             });
         }
         let state = table.state.clone();
+        if entered {
+            state.focus_handle(cx).focus(window, cx);
+        }
         let summary = state.read(cx).delegate().model.summary.clone();
         let open = cx.listener({
             let state = state.clone();

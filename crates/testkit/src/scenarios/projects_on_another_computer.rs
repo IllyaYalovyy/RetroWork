@@ -148,7 +148,7 @@ fn work_there(ui: &mut Ui<'_>) -> Outcome {
     ui.expect_file_with(MAIN, "with a new line", |text| {
         text.starts_with("// Written from elsewhere.\n")
     })?;
-    ui.press("ctrl-`")?;
+    ui.click("dock.bottom.tab.terminal")?;
     ui.expect_focused("view.terminal.screen")?;
     ui.type_text("pwd > ~/told")?;
     ui.press("enter")?;

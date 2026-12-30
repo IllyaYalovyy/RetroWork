@@ -274,6 +274,8 @@ pub struct Workbench {
     /// The open reviews, one for each editor group that has it as a tab.
     reviews: HashMap<review::ReviewKey, review::ReviewView>,
     native_focus: HashMap<String, FocusHandle>,
+    /// The pane whose clicked tab waits for it to take the keyboard.
+    entered_pane: Option<crate::views::EnteredPane>,
     /// Whether what the last input in a tree shows leaves the keyboard there.
     tree_keeps_keyboard: bool,
     edit_preview: Option<edit_preview::EditPreview>,
@@ -514,6 +516,7 @@ impl Workbench {
             source_choices_scroll: None,
             reviews: HashMap::new(),
             native_focus: HashMap::new(),
+            entered_pane: None,
             tree_keeps_keyboard: false,
             edit_preview: None,
             appearance,
