@@ -126,7 +126,7 @@ sudo dnf install gcc ninja-build acl pkgconf-pkg-config libxcb-devel libxkbcommo
    affected revisions still match.
 3. Format the source with **Alt+Shift+F**. Select a project, package or
    target in Projects and use **Run > Build**, **Run > Run** or **Run > Test**.
-   Use **Run > Edit Configurations** to manage named build and run settings.
+   Use **Run > Edit Configurations** to manage named build, run and test settings.
    **Run > Test at Cursor** targets a recognized test. Accept the save prompt
    to test the current editor revisions. Build Output shows compiler and
    test output. Open compiler diagnostics through Problems and use **Run >
@@ -237,8 +237,8 @@ project policy. The action reports when rust-analyzer cannot expand the call.
 When rust-analyzer reports expansion errors, a read-only plain-text report
 tab shows the full reply, including any partial Rust and diagnostics.
 
-**Run > Test with Coverage** measures the selected Cargo workspace or package,
-or the active run configuration when one is selected. Open a file from the
+**Run > Test with Coverage** measures the selected Cargo workspace, package or
+target, or the test configuration that is chosen beside Test. Open a file from the
 Coverage dock to see its measured lines in the gutter: the number of a covered
 line is green, and that of an uncovered line is red.
 **Next Uncovered Line** (Alt+Shift+F8) and **Previous Uncovered Line**
@@ -905,9 +905,9 @@ the command palette and the settings, each with its shortcut.
 
 Select a package or target under *Workspace Packages* for Cargo or *Build Targets* for Ninja,
 then Build (`F11`), Run (`F6`), Test (`Alt+F6`) or Stop (`Ctrl+F2`) from the
-Run menu or toolbar. On the toolbar, Build and Run sit beside the *Build
-Configuration* and *Run Configuration* selectors they use, and their tooltips
-say what they would start, such as `Run bin app (app, workspace) with Debug (F6)`.
+Run menu or toolbar. On the toolbar, Build, Run and Test sit beside the *Build
+Configuration*, *Run Configuration* and *Test Configuration* selectors they use, and
+their tooltips say what they would start, such as `Run bin app (app, workspace) with Debug (F6)`.
 View > Toolbar shows the buttons as icons with tooltips, the default, as icons
 with their titles below, or as titles alone; the choice is kept with the
 session. Tabs of files with the same name also show the folders that tell
@@ -1157,8 +1157,8 @@ why it cannot run. Other items that cannot run just now are shown disabled,
 with the reason beside them. The `Menu` key or `Shift+F10` opens the menu of
 the editor while it has the keyboard, and otherwise of the node or row
 selected in the tree or list you clicked last. `Escape` or a click outside
-closes a menu without running anything. Run keeps running the target of the
-active run configuration when one is chosen. Log tables have no context menu.
+closes a menu without running anything. Run and Test there start the
+row under the menu, also when a configuration is chosen. Log tables have no context menu.
 
 **File > Settings…** (`Ctrl+,`) shows every setting with a control that changes
 it. Type words into the field at the top left to find a setting by its name or
@@ -1293,7 +1293,18 @@ choice that Run cannot start, such as a library or a project without a binary,
 is marked with a warning and the reason in the selector, its menu and Run's
 tooltip.
 
-Run > Edit Configurations… (`Alt+Shift+F10`), also at the end of both lists on
+A *test configuration* names tests: those of the whole project, of some packages, of
+one target or of one module of a target, or single tests by their names. It has its own
+arguments, working directory and environment, and may pin a build configuration. The
+*Test Configuration* selector after Test chooses the one that Test (`Alt+F6`) and Test
+with Coverage use. Its first choice, *Selection*, stands for what is selected in
+Projects. **Save as Configuration…** at the top of *Test Results* gives the run that is
+shown there a name, such as three tests that failed in Release, so that you can choose
+it again on another day. A configuration holds one run: tests of several targets are
+chosen by their names. If a named test has no result, because it was renamed or removed,
+Test Results says so.
+
+Run > Edit Configurations… (`Alt+Shift+F10`), also at the end of the three lists on
 the toolbar, opens a dialog with the configurations on the left and the values
 of the selected one on the right. A value applies as soon as you choose it; a
 text applies when you press Enter or leave its field, and Escape takes back
@@ -1310,7 +1321,8 @@ open, your next change is refused and the dialog shows the new content.
 
 A run configuration whose target does not exist now, such as on another branch,
 is kept. The dialog marks it *target missing*, and you can change or delete it
-there. The toolbar offers it again when the target is back. Ninja projects have no build
+there. The toolbar offers it again when the target is back. The same is true for a
+test configuration, which is marked *cannot run now*. Ninja projects have no build
 configurations.
 
 *Test Results* lists the run, its test programs and their tests, each with an
@@ -1322,7 +1334,7 @@ all passed stay closed, and those without tests are left out. All programs
 run, also after one of them failed. Type to find a test by its name. Rerun
 Tests (`Shift+F6`) repeats the selected test, program or the whole run, and
 Rerun Failed Tests (`Ctrl+Shift+F6`) the failures, in the same package and
-with the same arguments and run configuration. Each row has a button for
+with the same arguments and run or test configuration. Each row has a button for
 Rerun Tests. At the top of the pane, **Rerun All** repeats the whole run and
 **Rerun Failed** the failures, with their number.
 

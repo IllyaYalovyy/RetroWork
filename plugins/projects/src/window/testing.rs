@@ -14,7 +14,7 @@ use crate::{
     languages::FindTest,
     model::{TestCounts, TestEvent, TestOutcome},
     module_tests::MAX_TESTS,
-    window::actions::Launch,
+    window::actions::{Launch, Settings},
 };
 
 /// Captured output lines kept per test, which are its last ones.
@@ -320,6 +320,8 @@ pub(crate) struct TestRun {
     /// What the run launched, so a rerun runs the same tests in the same
     /// project whatever is selected now.
     pub(crate) launch: Launch,
+    /// The configurations that the run used.
+    pub(super) settings: Settings,
     title: String,
     error: Option<String>,
     suites: Vec<Suite>,
@@ -352,10 +354,11 @@ pub(crate) struct TestRun {
 }
 
 impl TestRun {
-    pub(crate) fn new(generation: u64, title: String, launch: Launch) -> Self {
+    pub(crate) fn new(generation: u64, title: String, launch: Launch, settings: Settings) -> Self {
         Self {
             generation,
             launch,
+            settings,
             title,
             error: None,
             suites: Vec::new(),
@@ -846,20 +849,35 @@ impl TestRun {
     /// Whether tests that were to run have no result, although the tool may report success.
     /// Only a run that has ended can tell.
     pub(super) fn is_incomplete(&self) -> bool {
-        self.missing_source_result() || self.suites.iter().any(|suite| suite.cut_off() > 0)
+        !self.missing_names().is_empty() || self.suites.iter().any(|suite| suite.cut_off() > 0)
     }
 
-    /// Whether a source test has no finished result in its requested target.
-    fn missing_source_result(&self) -> bool {
-        let name = match &self.launch.source {
-            Some(SourceRunnable::Item(name) | SourceRunnable::Test(name, _)) => name,
-            _ => return false,
-        };
-        !self.suites.iter().any(|suite| {
+    /// The tests that were asked for by name and have no finished result: a test of the
+    /// source in its target, or those that a test configuration names.
+    fn missing_names(&self) -> Vec<&str> {
+        let has_result = |suite: &Suite, name: &str| {
             let test = suite.index.get(name).map(|index| &suite.tests[*index]);
-            suite.debug_scope.as_ref() == Some(&self.launch.scope)
-                && test.is_some_and(|test| matches!(test.state, TestState::Done(_)))
-        })
+            test.is_some_and(|test| matches!(test.state, TestState::Done(_)))
+        };
+        if let Some(SourceRunnable::Item(name) | SourceRunnable::Test(name, _)) =
+            &self.launch.source
+        {
+            let is_target = |suite: &&Suite| suite.debug_scope.as_ref() == Some(&self.launch.scope);
+            let mut suites = self.suites.iter().filter(is_target);
+            return match suites.any(|suite| has_result(suite, name)) {
+                true => Vec::new(),
+                false => vec![name],
+            };
+        }
+        let chosen = self.launch.selected_tests.as_ref();
+        let Some(chosen) = chosen.filter(|_| self.launch.test.is_some() && self.dropped_tests == 0)
+        else {
+            return Vec::new();
+        };
+        let names = chosen.names.iter().map(String::as_str);
+        names
+            .filter(|name| !self.suites.iter().any(|suite| has_result(suite, name)))
+            .collect()
     }
 
     fn state(&self) -> RunState {
@@ -879,10 +897,17 @@ impl TestRun {
         match self.outcome() {
             None if self.suites.is_empty() => parts.push("building\u{2026}".to_owned()),
             None => parts.push("running\u{2026}".to_owned()),
-            Some(TaskOutcome::Exited(0)) if self.missing_source_result() => {
-                parts.push("the selected test has no result".to_owned());
-            }
-            Some(TaskOutcome::Exited(code)) if *code != 0 && counts.failed == 0 => {
+            Some(TaskOutcome::Exited(0)) => match &self.missing_names()[..] {
+                [] => {}
+                [_] if self.launch.source.is_some() => {
+                    parts.push("the selected test has no result".to_owned());
+                }
+                [name] => parts.push(format!("{name} has no result")),
+                [name, more @ ..] => {
+                    parts.push(format!("{name} and {} more have no result", more.len()));
+                }
+            },
+            Some(TaskOutcome::Exited(code)) if counts.failed == 0 => {
                 parts.push(format!("failed with exit code {code}"));
             }
             Some(TaskOutcome::Exited(_)) => {}
@@ -1195,7 +1220,12 @@ mod tests {
     use super::*;
 
     fn run() -> TestRun {
-        TestRun::new(1, "Test app".into(), Launch::of(Scope::Project))
+        TestRun::new(
+            1,
+            "Test app".into(),
+            Launch::of(Scope::Project),
+            Settings::default(),
+        )
     }
 
     fn finish(run: &mut TestRun, outcome: TaskOutcome) {
@@ -1779,7 +1809,7 @@ mod tests {
 
         // A suite scope outside the run's scope never widens it.
         let core = Launch::of(Scope::Unit("core".into()));
-        let mut narrow = TestRun::new(2, "Test core".into(), core);
+        let mut narrow = TestRun::new(2, "Test core".into(), core, Settings::default());
         event(&mut narrow, suite_of("elsewhere", Some(target("first"))));
         event(&mut narrow, finished("alone", TestOutcome::Failed));
         finish(&mut narrow, TaskOutcome::Exited(0));
@@ -1866,7 +1896,7 @@ mod tests {
         };
         let mut launch = Launch::of(target.clone());
         launch.source = Some(SourceRunnable::Item("same_case".into()));
-        let mut run = TestRun::new(1, "Test app".into(), launch);
+        let mut run = TestRun::new(1, "Test app".into(), launch, Settings::default());
         let other = Scope::Target {
             unit: "app".into(),
             target: "test:other".into(),
@@ -1880,8 +1910,36 @@ mod tests {
         );
         run.apply(suite_of("unit", Some(target)));
         run.apply(finished("same_case", TestOutcome::Passed));
-        assert!(!run.missing_source_result());
+        assert!(!run.is_incomplete());
         assert_eq!(rows(&run)[0], "passed Test app: 2 passed · 2.5 s");
+    }
+
+    #[test]
+    fn a_test_that_a_configuration_names_needs_a_result() {
+        let names = ["a", "gone", "lost"].map(str::to_owned).to_vec();
+        let launch = Launch {
+            test: Some(crate::TestConfiguration::default()),
+            selected_tests: Some(
+                serde_json::from_value(serde_json::json!({ "names": names, "batched": false }))
+                    .unwrap(),
+            ),
+            ..Launch::of(Scope::Project)
+        };
+        let mut run = TestRun::new(1, "Test app".into(), launch, Settings::default());
+        run.apply(suite("app"));
+        run.apply(finished("a", TestOutcome::Passed));
+        finish(&mut run, TaskOutcome::Exited(0));
+        assert_eq!(
+            rows(&run)[0],
+            "no result Test app: gone and 1 more have no result · 1 passed · 2.5 s"
+        );
+        run.apply(finished("gone", TestOutcome::Passed));
+        assert_eq!(
+            rows(&run)[0],
+            "no result Test app: lost has no result · 2 passed · 2.5 s"
+        );
+        run.apply(finished("lost", TestOutcome::Ignored));
+        assert!(!run.is_incomplete());
     }
 
     #[test]
@@ -1891,7 +1949,7 @@ mod tests {
             source,
             ..Launch::of(Scope::Project)
         };
-        let mut run = TestRun::new(1, "Test app".into(), launch);
+        let mut run = TestRun::new(1, "Test app".into(), launch, Settings::default());
         for (name, outcome) in [("a", TestOutcome::Passed), ("b", TestOutcome::Failed)] {
             event(&mut run, suite("app"));
             event(&mut run, TestEvent::Planned(1));
@@ -1933,7 +1991,7 @@ mod tests {
         };
         // The tests of one suite run in two parts. A test ends the program with success.
         let run = |ends: [bool; 2]| {
-            let mut run = TestRun::new(1, "Test app".into(), launch.clone());
+            let mut run = TestRun::new(1, "Test app".into(), launch.clone(), Settings::default());
             for (names, has_end) in [["a", "b"], ["c", "d"]].into_iter().zip(ends) {
                 event(&mut run, suite("app"));
                 event(&mut run, TestEvent::Planned(2));
@@ -2016,7 +2074,12 @@ mod tests {
         assert_eq!(stopped[5], "  no result y: ");
         assert_eq!(run.shown(), None, "no test failed");
 
-        let mut empty = TestRun::new(2, "Test x".into(), Launch::of(Scope::Project));
+        let mut empty = TestRun::new(
+            2,
+            "Test x".into(),
+            Launch::of(Scope::Project),
+            Settings::default(),
+        );
         assert_eq!(rows(&empty), ["running Test x: building…"]);
         finish(&mut empty, TaskOutcome::Signalled(9));
         assert_eq!(rows(&empty), ["failed Test x: ended by signal 9 · 2.5 s"]);

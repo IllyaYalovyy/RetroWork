@@ -31,12 +31,13 @@ use retrowork_platform::{
 use retrowork_projects::{
     ActionId, BuildConfiguration, COMMAND_BUILD, COMMAND_CLOSE, COMMAND_EDIT_CONFIGURATIONS,
     COMMAND_OPEN, COMMAND_OPEN_ITEM, COMMAND_RERUN_FAILED, COMMAND_RERUN_LAST, COMMAND_RERUN_TESTS,
-    COMMAND_RUN, COMMAND_SELECT_BUILD, COMMAND_SELECT_RUN, COMMAND_STOP, COMMAND_TEST,
-    CompilerInputs, Diagnostic, DiagnosticDetails, Fix, FixPart, Interpretation, Language,
-    Location, Project, ProjectProvider, ProjectRegistry, ProjectWorkspace, ProjectsModule,
-    RelatedInformation, Request, Scope, SettingField, SettingKind, Severity, SourceRunnable,
-    Target, TargetKind, TestEvent, TestOutcome, Tools, Unit, VIEW_CONFIGURATIONS, VIEW_OUTPUT,
-    VIEW_PROBLEMS, VIEW_TESTS, VIEW_TREE, VerificationOutcome, share_language, share_provider,
+    COMMAND_RUN, COMMAND_SAVE_TESTS, COMMAND_SELECT_BUILD, COMMAND_SELECT_RUN, COMMAND_SELECT_TEST,
+    COMMAND_STOP, COMMAND_TEST, CompilerInputs, Diagnostic, DiagnosticDetails, Fix, FixPart,
+    Interpretation, Language, Location, Project, ProjectProvider, ProjectRegistry,
+    ProjectWorkspace, ProjectsModule, RelatedInformation, Request, Scope, SettingField,
+    SettingKind, Severity, SourceRunnable, Target, TargetKind, TestEvent, TestOutcome, Tools, Unit,
+    VIEW_CONFIGURATIONS, VIEW_OUTPUT, VIEW_PROBLEMS, VIEW_TESTS, VIEW_TREE, VerificationOutcome,
+    share_language, share_provider,
 };
 use semver::Version;
 
@@ -45,7 +46,7 @@ use semver::Version;
 /// scope as its argument. Output lines `E <file>:<line> <message>` and
 /// `W …` are diagnostics; `RUNS <count>`, `PASS <test>`, `FAIL <test> <file>:<line>`,
 /// `failures:` and `OUT <test>` are test events. It cannot select single tests, but those
-/// that `list.sh` prints as `<test>: test`, which are arguments after the scope. An
+/// of a module that `list.sh` prints as `<test>: test`, which are arguments after the scope. An
 /// argument `program=<path>` replaces the shell that runs the scripts. Build
 /// configurations hold a `speed`, one of those `/bin/echo` lists; `slow` is
 /// given to the script as an argument after the scope.
@@ -245,6 +246,10 @@ impl ProjectProvider for FakeProvider {
     }
     fn listed_test<'a>(&self, line: &'a OutputLine) -> Option<&'a str> {
         line.text.strip_suffix(": test")
+    }
+    fn is_test_in_module(&self, module: &str, test: &str) -> bool {
+        test.strip_prefix(module)
+            .is_some_and(|rest| rest.starts_with("::"))
     }
     fn plan_exact_test_batches(
         &self,
@@ -3771,6 +3776,8 @@ fn the_dialog_creates_duplicates_renames_edits_and_deletes_configurations() {
             "SLOW",
             "Run Configurations",
             "Selected Target [active]",
+            "Test Configurations",
+            "Selected Tests [active]",
         ]
     );
     // What Run starts now is shown first.
@@ -3949,7 +3956,9 @@ fn the_dialog_creates_duplicates_renames_edits_and_deletes_configurations() {
         [
             "Build Configurations",
             "Run Configurations",
-            "Selected Target [active]"
+            "Selected Target [active]",
+            "Test Configurations",
+            "Selected Tests [active]",
         ]
     );
     assert_eq!(form.title, "Build Configurations");
@@ -3962,7 +3971,7 @@ fn the_dialog_creates_duplicates_renames_edits_and_deletes_configurations() {
         "select a configuration first"
     );
     dialog(&mut platform, ViewEvent::TreeToggle("builds".into())).unwrap();
-    assert_eq!(configurations(&platform).0.len(), 4);
+    assert_eq!(configurations(&platform).0.len(), 6);
     dialog(&mut platform, ViewEvent::RowSelect(0)).unwrap();
     platform.close_dialog();
     assert_eq!(platform.shell().active_view(ViewLocation::Dialog), None);
@@ -4647,6 +4656,372 @@ fn changes_keep_a_run_configuration_whose_target_is_missing() {
     written(&mut platform, directory.path(), |text| {
         !text.contains("bin:feature")
     });
+}
+
+const TESTS: &str = r#"
+# The tests that everyone runs before a commit.
+[[test]]
+name = "Commit" # short
+units = ["core"]
+target = "bin:tool"
+arguments = ["--quiet"] # less to read
+environment = { LEVEL = "2" }
+build = "SLOW"
+
+# Its target is on another branch.
+[[test]]
+name = "Feature"
+units = ["core"]
+target = "bin:feature"
+
+[[test]]
+name = "Two at once"
+units = ["core"]
+target = "bin:tool"
+module = "tests"
+tests = [
+    "tests::one", # slow on the old parser
+    # Since the outage.
+    "tests::two",
+]
+
+[test.environment]
+LEVEL = "3" # enough to see the queries
+AREA = "eu"
+"#;
+
+/// A project with [`TESTS`], whose tests tell their arguments and variables.
+fn project_with_tests() -> tempfile::TempDir {
+    let directory = project("echo ok\n");
+    let test = "echo \"PASS $*,$LEVEL,$TOKEN,$(basename \"$PWD\")\"\n";
+    fs::write(directory.path().join("test.sh"), test).unwrap();
+    let builds = "\n[[build]]\nname = \"FAST\"\nspeed = \"fast\"\n\n[[build]]\nname = \"SLOW\"\nspeed = \"slow\"\n";
+    let text = shared_file(directory.path());
+    replace_shared(directory.path(), format!("{text}{builds}{TESTS}"));
+    directory
+}
+
+/// Runs `id` and tells what the only test has printed.
+fn tested(platform: &mut Platform, id: &str, args: Option<&serde_json::Value>) -> String {
+    platform.execute(&command(id), args).unwrap();
+    finish(platform);
+    lines(platform).last().unwrap().clone()
+}
+
+#[test]
+fn test_configurations_are_chosen_edited_and_kept_with_their_comments() {
+    let directory = project_with_tests();
+    let local = tempfile::tempdir().unwrap();
+    let (mut platform, _) = platform_with_local_state(local.path());
+    open(&mut platform, directory.path());
+    let test = command(COMMAND_TEST);
+    let offered = |platform: &Platform| {
+        let choices = choices(platform, COMMAND_SELECT_TEST).into_iter();
+        choices.map(|(name, _)| name).collect::<Vec<_>>()
+    };
+
+    // The selection comes first, and what cannot run is not offered.
+    assert_eq!(offered(&platform), ["Selection: demo", "Commit"]);
+    let described = |platform: &Platform| platform.command_description(&test).unwrap();
+    assert_eq!(described(&platform), "Test demo with FAST");
+    assert_eq!(
+        tested(&mut platform, COMMAND_TEST, None),
+        "PASS project,,,".to_owned() + &folder_name(directory.path())
+    );
+    let refused = |platform: &mut Platform, name: &str| {
+        let refused = select_configuration(platform, COMMAND_SELECT_TEST, name.into());
+        refused.unwrap_err().to_string()
+    };
+    assert_eq!(
+        refused(&mut platform, "Feature"),
+        "test configuration `Feature`: the project has no target `bin:feature` in `core`"
+    );
+    assert!(refused(&mut platform, "Two at once").contains("a module and single tests"));
+
+    // The chosen one counts for Test, but not where the user points at something else.
+    select_configuration(&mut platform, COMMAND_SELECT_TEST, "Commit".into()).unwrap();
+    assert_eq!(platform.shell().status(), "Test configuration: Commit");
+    type_into(&mut platform, "t/Commit/local-environment", "TOKEN=secret").unwrap();
+    assert_eq!(
+        described(&platform),
+        "Test Commit: bin tool (demo) with SLOW"
+    );
+    let commit =
+        "PASS target-tool slow --quiet,2,secret,".to_owned() + &folder_name(directory.path());
+    assert_eq!(tested(&mut platform, COMMAND_TEST, None), commit);
+    assert_eq!(
+        lines(&platform)[0],
+        "Configuration: SLOW (test configuration Commit)"
+    );
+    assert!(!lines(&platform)[1].contains("secret"));
+    let selection = serde_json::json!({ "selection": true });
+    let pointed = tested(&mut platform, COMMAND_TEST, Some(&selection));
+    assert!(pointed.starts_with("PASS project,,,"), "{pointed}");
+    assert_eq!(descriptions(&platform)[1], "Run demo with FAST");
+
+    // It is still chosen after a restart.
+    close(platform);
+    let (mut platform, _) = platform_with_local_state(local.path());
+    open(&mut platform, directory.path());
+    assert_eq!(tested(&mut platform, COMMAND_TEST, None), commit);
+
+    // The dialog lists all of them and says why some cannot run.
+    execute(&mut platform, COMMAND_EDIT_CONFIGURATIONS).unwrap();
+    let (rows, _) = configurations(&platform);
+    assert_eq!(
+        rows[5..],
+        [
+            "Test Configurations",
+            "Selected Tests",
+            "Commit [active]",
+            "Feature [cannot run now]",
+            "Two at once [cannot run now]",
+        ]
+    );
+    dialog(&mut platform, ViewEvent::TreeSelect("t/Feature".into())).unwrap();
+    assert_eq!(
+        configurations(&platform).1.problem.unwrap(),
+        "This cannot run now: the project has no target `bin:feature` in `core`. The \
+         configuration is kept."
+    );
+    assert_eq!(
+        press(&mut platform, "b/SLOW", "delete").unwrap_err(),
+        "test configuration Commit uses SLOW"
+    );
+
+    // A change leaves everything else in the file as it was.
+    type_into(&mut platform, "t/Commit/arguments", "--loud").unwrap();
+    type_into(&mut platform, "t/Commit/module", "tests").unwrap();
+    type_into(&mut platform, "b/SLOW/name", "Slowest").unwrap();
+    let changed = TESTS
+        .replace("[\"--quiet\"]", "[\"--loud\"]")
+        .replace("\"SLOW\"", "\"Slowest\"");
+    let (above, below) = changed.split_once("\n# Its").unwrap();
+    let text = written(&mut platform, directory.path(), |text| {
+        text.contains("Slowest") && text.contains("module = \"tests\"\n")
+    });
+    assert!(text.contains(above), "{text}");
+    assert!(text.contains(&format!("\n# Its{below}")), "{text}");
+    assert!(!text.contains("secret"), "{text}");
+
+    // So does a change of one entry in a list or among the variables.
+    type_into(
+        &mut platform,
+        "t/Two at once/tests",
+        "tests::one tests::two tests::three",
+    )
+    .unwrap();
+    type_into(
+        &mut platform,
+        "t/Two at once/environment",
+        "LEVEL=3 AREA=us",
+    )
+    .unwrap();
+    let below = below
+        .replace(
+            "    \"tests::two\",\n",
+            "    \"tests::two\",\n    \"tests::three\",\n",
+        )
+        .replace("\"eu\"", "\"us\"");
+    let text = written(&mut platform, directory.path(), |text| {
+        text.contains("three") && text.contains("us")
+    });
+    assert!(text.contains(&format!("\n# Its{below}")), "{text}");
+    type_into(
+        &mut platform,
+        "t/Two at once/tests",
+        "tests::one tests::three",
+    )
+    .unwrap();
+    let below = below.replace("    # Since the outage.\n    \"tests::two\",\n", "");
+    let text = written(&mut platform, directory.path(), |text| {
+        !text.contains("::two")
+    });
+    assert!(text.contains(&format!("\n# Its{below}")), "{text}");
+
+    // Another target has other modules, and all targets have none.
+    choose(&mut platform, "t/Commit/target", 2).unwrap();
+    assert_eq!(
+        text_or_none(&mut platform, "t/Commit/module"),
+        Some(String::new())
+    );
+    choose(&mut platform, "t/Commit/target", 0).unwrap();
+    assert_eq!(text_or_none(&mut platform, "t/Commit/module"), None);
+    choose(&mut platform, "t/Commit/units", 0).unwrap();
+    assert_eq!(described(&platform), "Test Commit: demo with Slowest");
+
+    // A new one has what is selected in Projects.
+    let core = "p1/target:core:lib:core";
+    let select = ViewEvent::TreeSelect(core.into());
+    platform.view_event(&view(VIEW_TREE), select).unwrap();
+    create(&mut platform, "new-test", "Mine");
+    press(&mut platform, "t/Mine", "use").unwrap();
+    assert_eq!(described(&platform), "Test Mine: lib core (demo) with FAST");
+    press(&mut platform, "t/Mine", "duplicate").unwrap();
+    type_into(&mut platform, "t/Mine/name", "Ours").unwrap();
+    assert_eq!(offered(&platform)[1..], ["Commit", "Ours", "Mine copy"]);
+    assert!(described(&platform).starts_with("Test Ours: "));
+    press(&mut platform, "selected-tests", "use").unwrap();
+    assert_eq!(described(&platform), "Test lib core (demo) with FAST");
+}
+
+fn folder_name(directory: &Path) -> String {
+    directory
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// The text of a field, if the form has it now.
+fn text_or_none(platform: &mut Platform, item: &str) -> Option<String> {
+    let (row, field) = row_and_field(item);
+    dialog(platform, ViewEvent::TreeSelect(row.into())).unwrap();
+    let sections = configurations(platform).1.sections.into_iter();
+    let mut fields = sections.flat_map(|section| section.fields);
+    match fields.find(|shown| shown.id == field)?.value {
+        FieldValue::Text { text, .. } => Some(text),
+        other => panic!("{item} is no text: {other:?}"),
+    }
+}
+
+#[test]
+fn test_refuses_a_chosen_configuration_that_is_gone_until_the_user_chooses() {
+    let directory = project_with_tests();
+    let (mut platform, _) = platform_with_local_state(tempfile::tempdir().unwrap().path());
+    open(&mut platform, directory.path());
+    select_configuration(&mut platform, COMMAND_SELECT_TEST, "Commit".into()).unwrap();
+    let text = shared_file(directory.path());
+    let mark = platform.shell().trace().last_seq();
+    let renamed = text.replace("\"Commit\"", "\"Committed\"");
+    edit_shared(&mut platform, directory.path(), renamed);
+    assert_eq!(
+        refusal(&mut platform, COMMAND_TEST),
+        "Test configuration `Commit` is missing. Choose a test configuration."
+    );
+    // A target that is gone is no reason to run something else, either.
+    let gone = text.replace("bin:tool", "bin:gone");
+    edit_shared(&mut platform, directory.path(), gone);
+    let error = refusal(&mut platform, COMMAND_TEST);
+    assert!(error.contains("no target `bin:gone`"), "{error}");
+    assert!(!task_started_since(&platform, mark));
+    // One target can run tests by name in several goes.
+    let named = text.replace("module = \"tests\"\n", "");
+    edit_shared(&mut platform, directory.path(), named);
+    select_configuration(&mut platform, COMMAND_SELECT_TEST, "Two at once".into()).unwrap();
+    tested(&mut platform, COMMAND_TEST, None);
+    let printed = lines(&platform);
+    assert!(
+        (printed.iter()).any(|line| line.starts_with("PASS target-tool tests::one tests::two,")),
+        "{printed:?}"
+    );
+    select_configuration(&mut platform, COMMAND_SELECT_TEST, serde_json::Value::Null).unwrap();
+    let tested = tested(&mut platform, COMMAND_TEST, None);
+    assert!(tested.starts_with("PASS project,"), "{tested}");
+
+    // A table with a word that nobody knows is a mistake in the file.
+    let mistaken = text.replace("target = \"bin:tool\"", "targets = \"bin:tool\"");
+    edit_shared(&mut platform, directory.path(), mistaken);
+    let status = platform.shell().status();
+    assert!(
+        status.contains("test configuration `Commit`: ") && status.contains("targets"),
+        "{status}"
+    );
+}
+
+#[test]
+fn the_run_in_test_results_is_saved_as_a_configuration() {
+    let directory = project_with_tests();
+    let root = directory.path().canonicalize().unwrap();
+    fs::create_dir(root.join("data")).unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let elsewhere = elsewhere.path().canonicalize().unwrap();
+    let (mut platform, _) = platform_with_local_state(tempfile::tempdir().unwrap().path());
+    open(&mut platform, &root);
+    let disabled = platform.command_disabled_reason(&command(COMMAND_SAVE_TESTS), None);
+    assert_eq!(disabled.unwrap(), "no tests have run in this project yet");
+    let save = |platform: &mut Platform, name: &str| {
+        execute(platform, COMMAND_SAVE_TESTS).unwrap();
+        let question = asked_name(platform);
+        platform.answer_name(question.clone(), name.into());
+        question
+    };
+
+    // What this computer adds to the run stays on it.
+    select_configuration(&mut platform, COMMAND_SELECT_TEST, "Commit".into()).unwrap();
+    type_into(&mut platform, "t/Commit/local-environment", "TOKEN=secret").unwrap();
+    type_into(&mut platform, "t/Commit/directory", "data").unwrap();
+    let printed = tested(&mut platform, COMMAND_TEST, None);
+    assert_eq!(printed, "PASS target-tool slow --quiet,2,secret,data");
+    // The run counts, and not what the configuration has become since.
+    type_into(&mut platform, "t/Commit/arguments", "--loud").unwrap();
+    type_into(&mut platform, "t/Commit/local-environment", "TOKEN=other").unwrap();
+    let question = save(&mut platform, "Mine");
+    assert_eq!(question.name, "Commit 2");
+    assert_eq!(
+        question.detail,
+        "Test Commit: bin tool (demo) with SLOW. Kept in .retrowork/project.toml, for everyone \
+         who works on the project."
+    );
+    let text = written(&mut platform, &root, |text| text.contains("\"Mine\""));
+    let table = "[[test]]\nname = \"Mine\"\nunits = [\"core\"]\ntarget = \"bin:tool\"\n\
+                 arguments = [\"--quiet\"]\nworking-directory = \"data\"\nbuild = \"SLOW\"\n";
+    let table = toml::from_str::<toml::Table>(table).unwrap()["test"][0].clone();
+    let saved = toml::from_str::<toml::Table>(&text).unwrap()["test"][3].clone();
+    let mut expected = table.as_table().unwrap().clone();
+    expected.insert(
+        "environment".into(),
+        toml::from_str::<toml::Table>("LEVEL = \"2\"")
+            .unwrap()
+            .into(),
+    );
+    assert_eq!(saved, expected.into());
+    assert!(!text.contains("secret"), "{text}");
+    select_configuration(&mut platform, COMMAND_SELECT_TEST, "Mine".into()).unwrap();
+    assert_eq!(tested(&mut platform, COMMAND_TEST, None), printed);
+
+    // So does a folder of this computer.
+    let folder = elsewhere.display().to_string();
+    type_into(&mut platform, "t/Mine/local-directory", &folder).unwrap();
+    let printed = tested(&mut platform, COMMAND_TEST, None);
+    assert!(printed.ends_with(&folder_name(&elsewhere)), "{printed}");
+    save(&mut platform, "Elsewhere");
+    let text = written(&mut platform, &root, |text| text.contains("Elsewhere"));
+    assert!(!text.contains(&folder), "{text}");
+    select_configuration(&mut platform, COMMAND_SELECT_TEST, "Elsewhere".into()).unwrap();
+    assert_eq!(tested(&mut platform, COMMAND_TEST, None), printed);
+
+    // A name that is taken is asked for once more.
+    save(&mut platform, "Commit");
+    let again = asked_name(&mut platform);
+    assert_eq!(
+        again.problem.as_deref(),
+        Some("a test configuration is already named Commit")
+    );
+
+    // A module is listed again whenever it runs.
+    fs::write(
+        root.join("list.sh"),
+        "echo 'tests::one: test'; echo 'other::two: test'\n",
+    )
+    .unwrap();
+    let argument = serde_json::json!({ "directory": root });
+    tested(&mut platform, "test.test-module", Some(&argument));
+    save(&mut platform, "Module");
+    written(&mut platform, &root, |text| {
+        text.contains("name = \"Module\"") && text.contains("module = \"tests\"")
+    });
+    fs::write(
+        root.join("list.sh"),
+        "echo 'tests::one: test'; echo 'tests::new: test'\n",
+    )
+    .unwrap();
+    select_configuration(&mut platform, COMMAND_SELECT_TEST, "Module".into()).unwrap();
+    let printed = tested(&mut platform, COMMAND_TEST, None);
+    assert!(
+        printed.starts_with("PASS target-tool tests::new tests::one,"),
+        "{printed}"
+    );
 }
 
 /// What another program did to the shared file just before stays, and so does the

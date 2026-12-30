@@ -1,21 +1,24 @@
-//! Checks named build and run configurations, and changes the shared ones.
+//! Checks named build, run and test configurations, and changes the shared ones.
 //!
-//! Shared configurations are `[[build]]` and `[[run]]` tables of
+//! Shared configurations are `[[build]]`, `[[run]]` and `[[test]]` tables of
 //! `.retrowork/project.toml`, which people may also edit by hand. A write
 //! changes only the values that differ, through `toml_edit`, so comments and
 //! layout survive.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Component, Path},
 };
 
+use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
 use crate::{
-    BuildConfiguration, Project, ProjectProvider, RunConfiguration, Target, TargetKind,
+    BuildConfiguration, Project, ProjectProvider, RunConfiguration, Scope, Target, TargetKind,
+    TestConfiguration,
     config::{CONFIG_PATH, ProjectConfig},
-    configurations::Kind,
+    configurations::{Kind, Launched, LaunchedMut},
+    window::written_list::{to_written, update_list},
 };
 
 /// Most configurations of each kind a project may have.
@@ -155,6 +158,100 @@ impl BuildConfiguration {
 pub(crate) struct Set {
     pub(crate) builds: Vec<BuildConfiguration>,
     pub(crate) runs: Vec<RunConfiguration>,
+    pub(crate) tests: Vec<TestConfiguration>,
+}
+
+impl TestConfiguration {
+    /// The tests of `scope`, without more about them.
+    pub(crate) fn of(name: String, scope: &Scope) -> Self {
+        Self {
+            name,
+            units: scope.units().to_vec(),
+            target: match scope {
+                Scope::Target { target, .. } => Some(target.clone()),
+                _ => None,
+            },
+            ..Self::default()
+        }
+    }
+
+    /// The part of the project that has its tests.
+    pub(crate) fn scope(&self) -> Scope {
+        match (&self.units[..], &self.target) {
+            ([unit], Some(target)) => Scope::Target {
+                unit: unit.clone(),
+                target: target.clone(),
+            },
+            ([], _) => Scope::Project,
+            ([unit], None) => Scope::Unit(unit.clone()),
+            (units, _) => Scope::Units(units.to_vec()),
+        }
+    }
+
+    /// Why it cannot run now, if it names what `project` does not have, or more than one
+    /// run can have. A target that is missing may exist again later, such as on another
+    /// branch.
+    pub(crate) fn obstacle(&self, project: &Project) -> Option<String> {
+        let missing = self.units.iter().find(|unit| project.unit(unit).is_none());
+        if let Some(unit) = missing {
+            Some(format!("the project has no package `{unit}`"))
+        } else if let Some(target) = &self.target {
+            Some(match &self.units[..] {
+                [_] if self.module.is_some() && !self.tests.is_empty() => {
+                    "it names a module and single tests, and can have only one of them".to_owned()
+                }
+                [_] if project.contains_scope(&self.scope()) => return None,
+                [unit] => format!("the project has no target `{target}` in `{unit}`"),
+                _ => format!("the target `{target}` needs exactly one package"),
+            })
+        } else {
+            let module = self.module.as_ref()?;
+            Some(format!("the module `{module}` needs a target"))
+        }
+    }
+
+    /// [`Self::obstacle`] with the name of the configuration before it.
+    pub(crate) fn problem(&self, project: &Project) -> Option<String> {
+        let reason = self.obstacle(project)?;
+        Some(format!("test configuration `{}`: {reason}", self.name))
+    }
+}
+
+/// Reads tables of run or test configurations.
+fn read_tables<T: DeserializeOwned>(kind: Kind, tables: &[toml::Table]) -> Result<Vec<T>, String> {
+    let read = |table: &toml::Table| {
+        let name = table_name(table).unwrap_or("(unnamed)");
+        (toml::Value::Table(table.clone()).try_into())
+            .map_err(|error| format!("{} configuration `{name}`: {error}", kind.key()))
+    };
+    tables.iter().map(read).collect()
+}
+
+/// The table that holds the run or test configuration `name`.
+fn to_table(kind: Kind, name: &str, configuration: &impl Serialize) -> Result<toml::Table, String> {
+    toml::Table::try_from(configuration).map_err(|error| {
+        let kind = kind.key();
+        format!("{kind} configuration `{name}` cannot be written: {error}")
+    })
+}
+
+/// Checks that each configuration of `kind` has a name of its own.
+fn check_unique<'a>(kind: Kind, names: impl Iterator<Item = &'a str>) -> Result<(), String> {
+    let mut known = BTreeSet::new();
+    for (index, name) in names.enumerate() {
+        if index == MAX_CONFIGURATIONS {
+            return Err(format!(
+                "a project has at most {MAX_CONFIGURATIONS} configurations of each kind"
+            ));
+        }
+        if !known.insert(name) {
+            return Err(format!(
+                "two {} configurations are named `{name}`",
+                kind.key()
+            ));
+        }
+    }
+    Ok(())
 }
 
 impl RunConfiguration {
@@ -180,8 +277,8 @@ impl RunConfiguration {
 
 impl Set {
     /// The configurations `config` lists, or the provider's defaults when it
-    /// lists no build configurations, after checking every one. A run
-    /// configuration whose target is missing is one of them.
+    /// lists no build configurations, after checking every one. One that names what the
+    /// project does not have is one of them.
     pub(crate) fn read(
         config: &ProjectConfig,
         project: &Project,
@@ -196,17 +293,11 @@ impl Set {
                 provider.default_build_configurations(project)
             });
         }
-        let runs = (config.run.iter().cloned())
-            .map(|table| {
-                let name = (table.get("name").and_then(toml::Value::as_str))
-                    .unwrap_or("(unnamed)")
-                    .to_owned();
-                toml::Value::Table(table)
-                    .try_into()
-                    .map_err(|error| format!("run configuration `{name}`: {error}"))
-            })
-            .collect::<Result<Vec<RunConfiguration>, _>>()?;
-        let set = Self { builds, runs };
+        let set = Self {
+            builds,
+            runs: read_tables(Kind::Run, &config.run)?,
+            tests: read_tables(Kind::Test, &config.test)?,
+        };
         set.check(project, provider, facts)?;
         Ok(set)
     }
@@ -219,33 +310,30 @@ impl Set {
         provider: Option<&dyn ProjectProvider>,
         facts: &Value,
     ) -> Result<(), String> {
-        if self.builds.len() > MAX_CONFIGURATIONS || self.runs.len() > MAX_CONFIGURATIONS {
-            return Err(format!(
-                "a project has at most {MAX_CONFIGURATIONS} configurations of each kind"
-            ));
+        for kind in Kind::ALL {
+            check_unique(kind, self.names(kind).into_iter())?;
         }
-        for (index, build) in self.builds.iter().enumerate() {
-            if self.builds[..index]
-                .iter()
-                .any(|other| other.name == build.name)
-            {
-                return Err(format!(
-                    "two build configurations are named `{}`",
-                    build.name
-                ));
-            }
+        for build in &self.builds {
             self.check_build(build, project, provider, facts)?;
         }
-        for (index, run) in self.runs.iter().enumerate() {
-            if self.runs[..index]
-                .iter()
-                .any(|other| other.name == run.name)
-            {
-                return Err(format!("two run configurations are named `{}`", run.name));
-            }
+        for run in &self.runs {
             self.check_stored_run(run, project)?;
         }
+        for test in &self.tests {
+            self.check_launched(test.launched())?;
+        }
         Ok(())
+    }
+
+    /// Why run and test configurations cannot run now that name what `project` does not
+    /// have.
+    pub(crate) fn missing(&self, project: &Project) -> Vec<String> {
+        let runs = self
+            .runs
+            .iter()
+            .filter_map(|run| run.missing_target(project));
+        let tests = self.tests.iter().filter_map(|test| test.problem(project));
+        runs.chain(tests).collect()
     }
 
     /// Checks one build configuration; the error starts with its name.
@@ -278,22 +366,40 @@ impl Set {
         }
     }
 
+    /// Checks that a test configuration can run with the build configurations; the error
+    /// starts with its name.
+    pub(crate) fn check_test(
+        &self,
+        test: &TestConfiguration,
+        project: &Project,
+    ) -> Result<(), String> {
+        match test.problem(project) {
+            Some(reason) => Err(reason),
+            None => self.check_launched(test.launched()),
+        }
+    }
+
     /// Checks one run configuration, whose target may be missing.
     fn check_stored_run(&self, run: &RunConfiguration, project: &Project) -> Result<(), String> {
+        self.check_launched(run.launched())?;
+        match run.target(project) {
+            Some(target) if !launchable(project, &run.unit, target) => Err(format!(
+                "run configuration `{}`: {} {} cannot be launched; choose a binary, an example or a test",
+                run.name,
+                target.kind.label(),
+                target.name,
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// Checks the values that run and test configurations have in common.
+    fn check_launched(&self, launched: Launched<'_>) -> Result<(), String> {
         let checked = (|| {
-            check_name(&run.name)?;
-            check_environment(&run.environment)?;
-            check_arguments(&run.arguments)?;
-            if let Some(target) = run.target(project)
-                && !launchable(project, &run.unit, target)
-            {
-                return Err(format!(
-                    "{} {} cannot be launched; choose a binary, an example or a test",
-                    target.kind.label(),
-                    target.name,
-                ));
-            }
-            if let Some(directory) = &run.working_directory
+            check_name(launched.name)?;
+            check_environment(launched.environment)?;
+            check_arguments(launched.arguments)?;
+            if let Some(directory) = launched.working_directory
                 && (directory.as_os_str().is_empty()
                     || directory
                         .components()
@@ -304,8 +410,8 @@ impl Set {
                         .into(),
                 );
             }
-            if let Some(build) = &run.build
-                && !self.builds.iter().any(|item| &item.name == build)
+            if let Some(build) = launched.build
+                && self.build(build).is_none()
             {
                 return Err(format!(
                     "it uses build configuration `{build}`, which does not exist"
@@ -313,25 +419,48 @@ impl Set {
             }
             Ok(())
         })();
-        checked.map_err(|reason| format!("run configuration `{}`: {reason}", run.name))
+        checked.map_err(|reason| {
+            let kind = launched.kind.key();
+            format!("{kind} configuration `{}`: {reason}", launched.name)
+        })
     }
 
     /// The tables that hold the configurations of `kind`.
     fn tables(&self, kind: Kind) -> Result<Vec<toml::Table>, String> {
-        let run_table = |run: &RunConfiguration| {
-            toml::Table::try_from(run).map_err(|error| {
-                format!(
-                    "run configuration `{}` cannot be written: {error}",
-                    run.name
-                )
-            })
-        };
         match kind {
             Kind::Build => (self.builds.iter())
                 .map(BuildConfiguration::to_table)
                 .collect(),
-            Kind::Run => self.runs.iter().map(run_table).collect(),
+            Kind::Run => (self.runs.iter())
+                .map(|run| to_table(kind, &run.name, run))
+                .collect(),
+            Kind::Test => (self.tests.iter())
+                .map(|test| to_table(kind, &test.name, test))
+                .collect(),
         }
+    }
+
+    /// The names of the configurations of `kind`.
+    pub(crate) fn names(&self, kind: Kind) -> Vec<&str> {
+        match kind {
+            Kind::Build => (self.builds.iter())
+                .map(|build| build.name.as_str())
+                .collect(),
+            Kind::Run => self.runs.iter().map(|run| run.name.as_str()).collect(),
+            Kind::Test => self.tests.iter().map(|test| test.name.as_str()).collect(),
+        }
+    }
+
+    pub(crate) fn has(&self, kind: Kind, name: &str) -> bool {
+        self.names(kind).contains(&name)
+    }
+
+    /// The run and test configurations that always use the build configuration `build`.
+    pub(crate) fn users(&self, build: &str) -> impl Iterator<Item = Launched<'_>> {
+        let runs = self.runs.iter().map(RunConfiguration::launched);
+        let tests = self.tests.iter().map(TestConfiguration::launched);
+        runs.chain(tests)
+            .filter(move |launched| launched.build == Some(build))
     }
 
     pub(crate) fn build(&self, name: &str) -> Option<&BuildConfiguration> {
@@ -348,6 +477,23 @@ impl Set {
 
     pub(crate) fn run_mut(&mut self, name: &str) -> Option<&mut RunConfiguration> {
         self.runs.iter_mut().find(|run| run.name == name)
+    }
+
+    pub(crate) fn test(&self, name: &str) -> Option<&TestConfiguration> {
+        self.tests.iter().find(|test| test.name == name)
+    }
+
+    pub(crate) fn test_mut(&mut self, name: &str) -> Option<&mut TestConfiguration> {
+        self.tests.iter_mut().find(|test| test.name == name)
+    }
+
+    /// The common values of a run or test configuration.
+    pub(crate) fn launched_mut(&mut self, kind: Kind, name: &str) -> Option<LaunchedMut<'_>> {
+        match kind {
+            Kind::Build => None,
+            Kind::Run => self.run_mut(name).map(RunConfiguration::launched_mut),
+            Kind::Test => self.test_mut(name).map(TestConfiguration::launched_mut),
+        }
     }
 }
 
@@ -374,7 +520,7 @@ impl SharedChange {
             .unwrap_or(&self.empty)
             .parse()
             .map_err(|error| format!("cannot update {CONFIG_PATH}: {error}"))?;
-        for kind in [Kind::Build, Kind::Run] {
+        for kind in Kind::ALL {
             let renamed = (self.renamed.as_ref())
                 .filter(|(of, ..)| *of == kind)
                 .map(|(_, old, new)| (old.as_str(), new.as_str()));
@@ -451,9 +597,10 @@ fn table_name(table: &toml::Table) -> Option<&str> {
 
 /// Changes the values of `table` in which `desired` differs from `old`, the
 /// configuration that it holds. The rest stays as it is written, also a default
-/// that is spelled out, and a changed value keeps the comments around it.
+/// that is spelled out, and a changed value keeps the comments around it and those
+/// of the entries in it that stay.
 fn update_table(
-    table: &mut toml_edit::Table,
+    table: &mut dyn toml_edit::TableLike,
     old: Option<&toml::Table>,
     desired: &toml::Table,
 ) -> Result<(), String> {
@@ -463,23 +610,47 @@ fn update_table(
         }
     }
     for (key, value) in desired {
-        if old.and_then(|old| old.get(key)) == Some(value) {
+        let old = old.and_then(|old| old.get(key));
+        if old == Some(value) {
             continue;
         }
-        let mut edited: toml_edit::Value = value
-            .to_string()
-            .parse()
-            .map_err(|error| format!("setting `{key}` cannot be written: {error}"))?;
         // Inserting it again would drop the comment lines above the key.
         if let Some(item) = table.get_mut(key) {
-            if let Some(previous) = item.as_value() {
-                edited.decor_mut().clone_from(previous.decor());
-            }
-            *item = toml_edit::Item::Value(edited);
+            update_item(item, old, value)
         } else {
-            table.insert(key, toml_edit::Item::Value(edited));
+            to_written(value).map(|value| drop(table.insert(key, toml_edit::Item::Value(value))))
         }
+        .map_err(|error| format!("setting `{key}` cannot be written: {error}"))?;
     }
+    Ok(())
+}
+
+/// Changes `item` from `old` to `desired`. A table or a list that takes several lines
+/// may have comments inside, so only the entries that differ change.
+fn update_item(
+    item: &mut toml_edit::Item,
+    old: Option<&toml::Value>,
+    desired: &toml::Value,
+) -> Result<(), String> {
+    let several_lines = item.is_table() || item.to_string().contains('\n');
+    match desired {
+        toml::Value::Table(desired) if several_lines => {
+            if let Some(table) = item.as_table_like_mut() {
+                return update_table(table, old.and_then(toml::Value::as_table), desired);
+            }
+        }
+        toml::Value::Array(desired) if several_lines => {
+            if let Some(list) = item.as_array_mut() {
+                return update_list(list, desired);
+            }
+        }
+        _ => {}
+    }
+    let mut edited = to_written(desired)?;
+    if let Some(previous) = item.as_value() {
+        edited.decor_mut().clone_from(previous.decor());
+    }
+    *item = toml_edit::Item::Value(edited);
     Ok(())
 }
 
@@ -526,7 +697,7 @@ mod tests {
     fn change(before: &[BuildConfiguration], after: &[BuildConfiguration]) -> SharedChange {
         let set = |builds: &[BuildConfiguration]| Set {
             builds: builds.to_vec(),
-            runs: Vec::new(),
+            ..Set::default()
         };
         let empty = ProjectConfig::new("demo".into(), "cargo".into(), Vec::new());
         SharedChange {

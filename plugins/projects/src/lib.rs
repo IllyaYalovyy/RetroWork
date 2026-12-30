@@ -12,9 +12,9 @@
 //! - **Git Changes** (left dock), where check boxes choose what the next commit
 //!   contains, and the review of all changed files of a worktree;
 //! - **Build**, **Run**, **Test** and **Stop** (Run menu, toolbar, F11, F6,
-//!   Alt+F6, Ctrl+F2) on the selected scope, or for Run, on the target of the
-//!   active run configuration;
-//! - named build and run configurations: toolbar selectors and Run menu items
+//!   Alt+F6, Ctrl+F2) on the selected scope, or for Run and Test, on what
+//!   their active configuration names;
+//! - named build, run and test configurations: toolbar selectors and Run menu items
 //!   choose the active ones, and **Edit Configurations…** (Run menu,
 //!   Alt+Shift+F10) opens a dialog that creates, duplicates, renames, edits
 //!   and deletes them. Every action takes its build settings and environment
@@ -30,7 +30,8 @@
 //! - **Test Results** (bottom dock): each test of the last test run with its
 //!   result, captured output and reported source location, and **Rerun
 //!   Tests** and **Rerun Failed Tests** (Run menu), which repeat that run's
-//!   project scope and options for the chosen tests. **Rerun Last** (Run menu,
+//!   project scope and options for the chosen tests. **Save as Configuration…** gives the
+//!   run a name. **Rerun Last** (Run menu,
 //!   toolbar) repeats the last build, run or test as it was;
 //! - context menus: **Open** (the selected file or target source), **Build**,
 //!   **Run**, **Test** and **Close Project** on nodes of the project trees, and
@@ -76,7 +77,7 @@ use std::{path::Path, time::Duration};
 use retrowork_host::work::Works;
 use retrowork_platform::trial::TrialSpace;
 
-pub use configurations::RunConfiguration;
+pub use configurations::{RunConfiguration, TestConfiguration};
 pub use coverage::{CoverageCounts, CoverageFile, CoverageRead, CoverageReport};
 pub use covering::{CoveringNews, CoveringTest, FindCoveringTests, SourceLines};
 pub use dep_info::{CompilerInputs, DependencyFiles};

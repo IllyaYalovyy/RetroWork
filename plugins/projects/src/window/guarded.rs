@@ -173,6 +173,10 @@ impl ProjectProvider for GuardedProvider {
         (self.ask(|it| it.listed_test(line))).unwrap_or_default()
     }
 
+    fn is_test_in_module(&self, module: &str, test: &str) -> bool {
+        (self.ask(|it| it.is_test_in_module(module, test))).unwrap_or_default()
+    }
+
     fn plan_exact_test_batches(
         &self,
         spec: &ProcessSpec,

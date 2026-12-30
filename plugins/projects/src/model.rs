@@ -734,7 +734,8 @@ pub trait ProjectProvider: Send + Sync {
     /// the environment of the configurations in effect to the result.
     fn plan(&self, project: &Project, request: &Request<'_>) -> Result<ProcessSpec, String>;
 
-    /// Plans an exact source test with feature requirements from its runnable.
+    /// Plans `request` for tests that need `features` besides those of the build
+    /// configuration.
     fn plan_source_test(
         &self,
         project: &Project,
@@ -832,8 +833,15 @@ pub trait ProjectProvider: Send + Sync {
         None
     }
 
+    /// Whether the test that a run or a listing calls `test` is in `module`, which is
+    /// written as in the sources, or in a module of it.
+    fn is_test_in_module(&self, _module: &str, _test: &str) -> bool {
+        false
+    }
+
     /// Builds complete argument lists that run only the given names in the
-    /// resolved target. Each invocation must respect the tool's argument limits.
+    /// resolved target. Each invocation must respect the tool's argument limits. A
+    /// coverage run has to get along with one.
     fn plan_exact_test_batches(
         &self,
         _spec: &ProcessSpec,

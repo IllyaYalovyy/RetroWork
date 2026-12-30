@@ -223,8 +223,9 @@ Providers explicitly declare supported actions; the current project's
 provider decides availability.
 
 `plan` receives a `Request`: the action, scope, program or test arguments,
-the build configuration in effect and the working directory of a run
-configuration. Projects adds the configurations' environment to the planned
+the build configuration in effect and the working directory of a run or test
+configuration. `plan_source_test` receives it instead when the tests need features
+besides those of the build configuration. Projects adds the configurations' environment to the planned
 process. Action commands accept only `{"arguments": [...]}`.
 
 Build configurations belong to the Projects contract; their settings belong
@@ -280,6 +281,12 @@ does not name.
 
 A provider whose harness can list its tests gives the command for that from
 `plan_test_module`, and `listed_test` reads the names from its output.
+`is_test_in_module` tells which of them a module has, since only the provider knows how
+its names are built. `plan_exact_test_batches` then plans the runs of these tests. A
+coverage run has to do with one of them.
+
+Test configurations need nothing more from a provider: they hold a scope, a module or
+test names, and arguments, and Projects hands them to the methods above.
 
 For Rerun Tests and Rerun Failed Tests, Projects picks the scope: the suite's
 own scope when every chosen test belongs to one suite that has one, else the

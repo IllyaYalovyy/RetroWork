@@ -30,11 +30,11 @@ use retrowork_platform::{
 };
 use retrowork_projects::{
     ActionId, BuildConfiguration, COMMAND_BUILD, COMMAND_RERUN_FAILED, COMMAND_RERUN_TESTS,
-    COMMAND_RUN, COMMAND_SELECT_BUILD, COMMAND_SELECT_RUN, COMMAND_STOP, COMMAND_TEST,
-    CoveringNews, FindCoveringTests, Interpretation, Project, ProjectProvider, ProjectRegistry,
-    ProjectWorkspace, ProjectsModule, Request, Scope, SettingField, Severity, TargetKind,
-    TestOutcome, Tools, VIEW_CONFIGURATIONS, VIEW_FILES, VIEW_OUTPUT, VIEW_TESTS, VIEW_TREE,
-    share_provider,
+    COMMAND_RUN, COMMAND_SAVE_TESTS, COMMAND_SELECT_BUILD, COMMAND_SELECT_RUN, COMMAND_SELECT_TEST,
+    COMMAND_STOP, COMMAND_TEST, CoveringNews, FindCoveringTests, Interpretation, Project,
+    ProjectProvider, ProjectRegistry, ProjectWorkspace, ProjectsModule, Request, Scope,
+    SettingField, Severity, TargetKind, TestOutcome, Tools, VIEW_CONFIGURATIONS, VIEW_FILES,
+    VIEW_OUTPUT, VIEW_TESTS, VIEW_TREE, share_provider,
     trial::{Limits, TestPlan},
 };
 use semver::Version;
@@ -2601,6 +2601,79 @@ fn reruns_run_only_the_chosen_target_or_explain_why_they_cannot() {
         "> CARGO_NET_OFFLINE=true cargo test --profile=dev --no-fail-fast -- early late --exact"
     );
     assert_eq!(rows[0], "Test test-names: 2 failed [failed]");
+}
+
+#[test]
+fn chosen_tests_of_several_packages_are_saved_and_run_again_alone() {
+    const COVERAGE: &str = "projects.action.cargo.coverage";
+    let (scratch, root) = fixture("test-names");
+    for (file, name) in [
+        ("alpha/tests/first.rs", "early"),
+        ("alpha/tests/second.rs", "middle"),
+        ("beta/tests/checks.rs", "late"),
+    ] {
+        let test = format!("#[test]\nfn {name}() {{\n    panic!();\n}}\n");
+        fs::write(root.join(file), test).unwrap();
+    }
+    let export = scratch.path().join("report.json");
+    let report = serde_json::json!({
+        "type": "llvm.coverage.json.export", "version": "2.0.1",
+        "data": [{ "files": [], "totals": { "lines": { "count": 1, "covered": 1 } } }]
+    });
+    fs::write(&export, report.to_string()).unwrap();
+    let mut platform = Platform::builder()
+        .module(retrowork_editor::EditorModule)
+        .module(ProjectsModule::default())
+        .module(IsolatedCargo {
+            coverage_export: Some(export),
+            ..IsolatedCargo::default()
+        })
+        .build();
+    open_project(&mut platform, &root);
+    select_configuration(&mut platform, COMMAND_SELECT_BUILD, "Release".into());
+    act(&mut platform, COMMAND_TEST);
+    let (chosen, rows) = rerun(&mut platform, COMMAND_RERUN_FAILED);
+    assert_eq!(rows[0], "Test test-names: 3 failed [failed]");
+    assert!(chosen.ends_with("-- early middle late --exact"), "{chosen}");
+
+    let quick = serde_json::json!({ "name": "Quick" });
+    let save = CommandId::literal(COMMAND_SAVE_TESTS);
+    platform.execute(&save, Some(&quick)).unwrap();
+    select_configuration(&mut platform, COMMAND_SELECT_TEST, "Quick".into());
+    select_configuration(&mut platform, COMMAND_SELECT_BUILD, "Debug".into());
+    let described = |platform: &Platform, command: &str| {
+        let command = CommandId::new(command).unwrap();
+        platform.command_description(&command).unwrap()
+    };
+    let what = "Quick: test-names with Release, 3 tests";
+    assert_eq!(described(&platform, COMMAND_TEST), format!("Test {what}"));
+    assert_eq!(rerun(&mut platform, COMMAND_TEST), (chosen, rows));
+
+    // Test with Coverage measures the same tests.
+    assert_eq!(
+        described(&platform, COVERAGE),
+        format!("Test with Coverage {what}")
+    );
+    run_action(&mut platform, COVERAGE, None);
+    let measured = &output(&platform)[1];
+    assert!(measured.contains(" llvm-cov test "), "{measured}");
+    assert!(measured.contains(" --release "), "{measured}");
+    assert!(
+        measured.ends_with("-- early middle late --exact"),
+        "{measured}"
+    );
+
+    // A test that is gone is named, although the tool reports success.
+    for file in ["alpha/tests/first.rs", "alpha/tests/second.rs"] {
+        let fixed = fs::read_to_string(root.join(file)).unwrap();
+        fs::write(root.join(file), fixed.replace("panic!();", "")).unwrap();
+    }
+    fs::write(root.join("beta/tests/checks.rs"), "").unwrap();
+    let (_, rows) = rerun(&mut platform, COMMAND_TEST);
+    assert_eq!(
+        rows[0],
+        "Test test-names: late has no result \u{b7} 2 passed [no result]"
+    );
 }
 
 /// Replaces the shared configurations in one step, so that nobody reads a part of them.

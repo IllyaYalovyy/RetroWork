@@ -59,6 +59,7 @@ impl ProjectRegistry {
                 let command = CommandId::new(&format!("projects.action.{}", definition.id))
                     .map_err(|error| ActivationError::new(error.to_string()))?;
                 let owner = provider.id();
+                let (title, described) = (definition.title, action.clone());
                 cx.register_command(
                     CommandDefinition::new(command.clone(), definition.title, move |cx| {
                         if action == ActionId::COVERAGE {
@@ -72,10 +73,19 @@ impl ProjectRegistry {
                             .get::<ProjectWorkspace>()
                             .ok_or("project service unavailable")?;
                         if available == ActionId::COVERAGE {
-                            workspace.coverage_available()
+                            workspace.test_available(&available, false)
                         } else {
                             workspace.action_available(&available)
                         }
+                    })
+                    .described_by(move |_, services| {
+                        let workspace = services.get::<ProjectWorkspace>();
+                        workspace
+                            .filter(|_| described == ActionId::COVERAGE)
+                            .map_or_else(
+                                || title.to_owned(),
+                                |workspace| workspace.describe_test(title),
+                            )
                     })
                     .relevant_when(move |_, services| {
                         (services.get::<ProjectWorkspace>())

@@ -1,4 +1,4 @@
-//! Named build and run configurations: what they hold, and the choices and
+//! Named build, run and test configurations: what they hold, and the choices and
 //! values of one computer, which are kept outside the project. These are the active
 //! configurations, secret environment values and absolute paths.
 
@@ -60,6 +60,105 @@ pub struct RunConfiguration {
     pub terminal: bool,
 }
 
+/// A named set of tests: the whole project, some of its units, one target, one module of
+/// a target, or single tests by name.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct TestConfiguration {
+    /// Name that identifies the configuration, unique among the project's test configurations.
+    pub name: String,
+    /// The units, by id, whose tests run. Those of the whole project without any.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub units: Vec<String>,
+    /// The target, by id, of the only unit whose tests run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    /// The module of the target whose tests run, as the provider names it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub module: Option<String>,
+    /// The only tests that run, by the names that a test run reports.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tests: Vec<String>,
+    /// Features that the tests need besides those of the build configuration.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<String>,
+    /// Arguments of the test harness.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub arguments: Vec<String>,
+    /// Relative to the project root. The provider chooses one when unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub working_directory: Option<PathBuf>,
+    /// Variables set for the tests, overriding the build configuration's.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub environment: BTreeMap<String, String>,
+    /// The build configuration it always uses; the active one when unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build: Option<String>,
+}
+
+/// What run and test configurations have in common.
+#[derive(Clone, Copy)]
+pub(crate) struct Launched<'a> {
+    pub(crate) kind: Kind,
+    pub(crate) name: &'a str,
+    pub(crate) arguments: &'a [String],
+    pub(crate) working_directory: Option<&'a Path>,
+    pub(crate) environment: &'a BTreeMap<String, String>,
+    pub(crate) build: Option<&'a str>,
+}
+
+/// The values that run and test configurations have in common, for a change of them.
+pub(crate) struct LaunchedMut<'a> {
+    pub(crate) arguments: &'a mut Vec<String>,
+    pub(crate) working_directory: &'a mut Option<PathBuf>,
+    pub(crate) environment: &'a mut BTreeMap<String, String>,
+    pub(crate) build: &'a mut Option<String>,
+}
+
+impl RunConfiguration {
+    pub(crate) fn launched(&self) -> Launched<'_> {
+        Launched {
+            kind: Kind::Run,
+            name: &self.name,
+            arguments: &self.arguments,
+            working_directory: self.working_directory.as_deref(),
+            environment: &self.environment,
+            build: self.build.as_deref(),
+        }
+    }
+
+    pub(crate) fn launched_mut(&mut self) -> LaunchedMut<'_> {
+        LaunchedMut {
+            arguments: &mut self.arguments,
+            working_directory: &mut self.working_directory,
+            environment: &mut self.environment,
+            build: &mut self.build,
+        }
+    }
+}
+
+impl TestConfiguration {
+    pub(crate) fn launched(&self) -> Launched<'_> {
+        Launched {
+            kind: Kind::Test,
+            name: &self.name,
+            arguments: &self.arguments,
+            working_directory: self.working_directory.as_deref(),
+            environment: &self.environment,
+            build: self.build.as_deref(),
+        }
+    }
+
+    pub(crate) fn launched_mut(&mut self) -> LaunchedMut<'_> {
+        LaunchedMut {
+            arguments: &mut self.arguments,
+            working_directory: &mut self.working_directory,
+            environment: &mut self.environment,
+            build: &mut self.build,
+        }
+    }
+}
+
 /// The control that the configuration dialog has for a provider-owned build
 /// setting.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -107,13 +206,16 @@ pub(crate) struct Local {
     pub(crate) root: PathBuf,
     pub(crate) active_build: Option<String>,
     pub(crate) active_run: Option<String>,
+    pub(crate) active_test: Option<String>,
     /// Whether the user lets RetroWork run the code of the project to analyse it.
     /// `None` until they have answered.
     pub(crate) runs_code: Option<bool>,
     pub(crate) build_environment: BTreeMap<String, BTreeMap<String, String>>,
     pub(crate) run_environment: BTreeMap<String, BTreeMap<String, String>>,
+    pub(crate) test_environment: BTreeMap<String, BTreeMap<String, String>>,
     /// Absolute working directories that replace the shared ones.
     pub(crate) run_directory: BTreeMap<String, PathBuf>,
+    pub(crate) test_directory: BTreeMap<String, PathBuf>,
     /// Extension settings that must never be loaded from a shared project file.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) extensions: BTreeMap<String, String>,
@@ -174,6 +276,11 @@ impl Local {
             &changed.active_build,
         );
         back(&mut self.active_run, former.active_run, &changed.active_run);
+        back(
+            &mut self.active_test,
+            former.active_test,
+            &changed.active_test,
+        );
         back(&mut self.runs_code, former.runs_code, &changed.runs_code);
         back(
             &mut self.build_environment,
@@ -186,55 +293,108 @@ impl Local {
             &changed.run_environment,
         );
         back(
+            &mut self.test_environment,
+            former.test_environment,
+            &changed.test_environment,
+        );
+        back(
             &mut self.run_directory,
             former.run_directory,
             &changed.run_directory,
         );
+        back(
+            &mut self.test_directory,
+            former.test_directory,
+            &changed.test_directory,
+        );
         back(&mut self.extensions, former.extensions, &changed.extensions);
+    }
+
+    /// The name of the chosen configuration of this kind.
+    pub(crate) fn active(&self, kind: Kind) -> Option<&str> {
+        match kind {
+            Kind::Build => self.active_build.as_deref(),
+            Kind::Run => self.active_run.as_deref(),
+            Kind::Test => self.active_test.as_deref(),
+        }
+    }
+
+    pub(crate) fn active_mut(&mut self, kind: Kind) -> &mut Option<String> {
+        match kind {
+            Kind::Build => &mut self.active_build,
+            Kind::Run => &mut self.active_run,
+            Kind::Test => &mut self.active_test,
+        }
+    }
+
+    /// The variables of each configuration of this kind that has some.
+    pub(crate) fn environments(&self, kind: Kind) -> &BTreeMap<String, BTreeMap<String, String>> {
+        match kind {
+            Kind::Build => &self.build_environment,
+            Kind::Run => &self.run_environment,
+            Kind::Test => &self.test_environment,
+        }
+    }
+
+    pub(crate) fn environments_mut(
+        &mut self,
+        kind: Kind,
+    ) -> &mut BTreeMap<String, BTreeMap<String, String>> {
+        match kind {
+            Kind::Build => &mut self.build_environment,
+            Kind::Run => &mut self.run_environment,
+            Kind::Test => &mut self.test_environment,
+        }
+    }
+
+    /// The working directory of the configuration `name`. Those of builds have none.
+    pub(crate) fn directory(&self, kind: Kind, name: &str) -> Option<&PathBuf> {
+        match kind {
+            Kind::Build => None,
+            Kind::Run => self.run_directory.get(name),
+            Kind::Test => self.test_directory.get(name),
+        }
+    }
+
+    /// Gives the configuration `name` another working directory, or none.
+    pub(crate) fn set_directory(&mut self, kind: Kind, name: &str, directory: Option<PathBuf>) {
+        let directories = match kind {
+            Kind::Build => return,
+            Kind::Run => &mut self.run_directory,
+            Kind::Test => &mut self.test_directory,
+        };
+        match directory {
+            Some(directory) => directories.insert(name.to_owned(), directory),
+            None => directories.remove(name),
+        };
+    }
+
+    /// Gives the configuration `to` the values of `from`.
+    pub(crate) fn copy(&mut self, kind: Kind, from: &str, to: &str) {
+        let environments = self.environments_mut(kind);
+        if let Some(environment) = environments.get(from).cloned() {
+            environments.insert(to.to_owned(), environment);
+        }
+        let directory = self.directory(kind, from).cloned();
+        self.set_directory(kind, to, directory);
     }
 
     /// Moves the values of a renamed configuration to its new name.
     pub(crate) fn rename(&mut self, kind: Kind, old: &str, new: &str) {
-        let rename = |map: &mut BTreeMap<String, _>| {
-            if let Some(value) = map.remove(old) {
-                map.insert(new.to_owned(), value);
-            }
-        };
-        match kind {
-            Kind::Build => {
-                rename(&mut self.build_environment);
-                if self.active_build.as_deref() == Some(old) {
-                    self.active_build = Some(new.to_owned());
-                }
-            }
-            Kind::Run => {
-                rename(&mut self.run_environment);
-                if let Some(value) = self.run_directory.remove(old) {
-                    self.run_directory.insert(new.to_owned(), value);
-                }
-                if self.active_run.as_deref() == Some(old) {
-                    self.active_run = Some(new.to_owned());
-                }
-            }
+        self.copy(kind, old, new);
+        let is_active = self.active(kind) == Some(old);
+        self.forget(kind, old);
+        if is_active {
+            *self.active_mut(kind) = Some(new.to_owned());
         }
     }
 
     /// Forgets the values of a deleted configuration.
     pub(crate) fn forget(&mut self, kind: Kind, name: &str) {
-        match kind {
-            Kind::Build => {
-                self.build_environment.remove(name);
-                if self.active_build.as_deref() == Some(name) {
-                    self.active_build = None;
-                }
-            }
-            Kind::Run => {
-                self.run_environment.remove(name);
-                self.run_directory.remove(name);
-                if self.active_run.as_deref() == Some(name) {
-                    self.active_run = None;
-                }
-            }
+        self.environments_mut(kind).remove(name);
+        self.set_directory(kind, name, None);
+        if self.active(kind) == Some(name) {
+            *self.active_mut(kind) = None;
         }
     }
 }
@@ -308,14 +468,19 @@ impl Work for KeepLocal {
 pub(crate) enum Kind {
     Build,
     Run,
+    Test,
 }
 
 impl Kind {
-    /// The array of tables that holds configurations of this kind.
+    pub(crate) const ALL: [Self; 3] = [Self::Build, Self::Run, Self::Test];
+
+    /// The array of tables that holds configurations of this kind, which is also the word
+    /// for them in messages.
     pub(crate) fn key(self) -> &'static str {
         match self {
             Kind::Build => "build",
             Kind::Run => "run",
+            Kind::Test => "test",
         }
     }
 }
@@ -359,6 +524,7 @@ mod tests {
         let mut local = Local {
             active_build: Some("A".into()),
             active_run: Some("r".into()),
+            active_test: Some("t".into()),
             ..Local::default()
         };
         local
@@ -368,14 +534,19 @@ mod tests {
             .run_environment
             .insert("r".into(), BTreeMap::from([("K".into(), "v".into())]));
         local.run_directory.insert("r".into(), "/data".into());
+        local.test_directory.insert("t".into(), "/data".into());
         local.rename(Kind::Build, "A", "B");
         local.rename(Kind::Run, "r", "s");
+        local.rename(Kind::Test, "t", "u");
         assert_eq!(local.active_build.as_deref(), Some("B"));
         assert_eq!(local.active_run.as_deref(), Some("s"));
+        assert_eq!(local.active_test.as_deref(), Some("u"));
         assert!(local.build_environment.contains_key("B"));
         assert!(local.run_directory.contains_key("s"));
+        assert!(local.test_directory.contains_key("u"));
         local.forget(Kind::Build, "B");
         local.forget(Kind::Run, "s");
+        local.forget(Kind::Test, "u");
         assert_eq!(local, Local::default());
     }
 }

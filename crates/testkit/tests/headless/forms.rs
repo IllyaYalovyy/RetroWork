@@ -4,7 +4,7 @@ use super::*;
 use retrowork_platform::{
     FieldInput, FieldValue, FormField, FormModel, FormSection, InputAction, TreeModel, TreeNode,
 };
-use std::cell::RefCell;
+use std::{cell::RefCell, collections::BTreeSet};
 
 /// The values of the test form.
 struct Values {
@@ -302,6 +302,7 @@ fn each_action_on_the_toolbar_stands_before_what_it_uses(cx: &mut TestAppContext
         "projects.run-configuration",
         "rust.debug",
         "projects.test",
+        "projects.test-configuration",
         "projects.rerun-last",
         "projects.stop",
     ]
@@ -310,24 +311,108 @@ fn each_action_on_the_toolbar_stands_before_what_it_uses(cx: &mut TestAppContext
         .map(|pair| pair[1].x - pair[0].x - pair[0].width)
         .collect();
     let (within, between) = (
-        [gaps[0], gaps[2]],
-        [gaps[1], gaps[3], gaps[4], gaps[5], gaps[6]],
+        [gaps[0], gaps[2], gaps[5]],
+        [gaps[1], gaps[3], gaps[4], gaps[6], gaps[7]],
     );
     let widest = within.into_iter().fold(0., f32::max);
     assert!(within.into_iter().all(|gap| gap >= 0.), "{gaps:?}");
     assert!(between.into_iter().all(|gap| gap > widest), "{gaps:?}");
 }
 
-#[gpui::test]
-fn one_click_repeats_the_chosen_tests_as_they_ran(cx: &mut TestAppContext) {
-    let folder = tempfile::tempdir().unwrap();
-    let root = folder.path().join("trio");
+/// Writes a project with three tests that fail and one that does not.
+fn write_trio(root: &Path) {
     fs::create_dir_all(root.join("src")).unwrap();
     let manifest = "[package]\nname = \"trio\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
     fs::write(root.join("Cargo.toml"), manifest).unwrap();
     let source = "#[test]\nfn good() {}\n\n#[test]\nfn one() {\n    panic!();\n}\n\n\
                   #[test]\nfn two() {\n    panic!();\n}\n\n#[test]\nfn three() {\n    panic!();\n}\n";
     fs::write(root.join("src/lib.rs"), source).unwrap();
+}
+
+#[gpui::test]
+fn chosen_tests_get_a_name_and_run_by_it_after_a_restart(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().join("trio");
+    write_trio(&root);
+    let options = Options {
+        settings: Some(folder.path().join("settings.toml")),
+        state_dir: Some(folder.path().join("state")),
+        ..Options::default()
+    };
+    let mut platform = build_platform(&options);
+    let open = CommandId::literal(retrowork_projects::COMMAND_OPEN);
+    let args = serde_json::json!({ "directory": root });
+    platform.execute(&open, Some(&args)).unwrap();
+    let mut first = Headless::launch_sized(cx, platform, (1200, 780));
+    let mut ui = Ui::new(&mut first);
+    let builds = "toolbar.projects.build-configuration";
+    let tests = "toolbar.projects.test-configuration";
+    let action = |name: &str| format!("view.projects.tests.action.projects.{name}");
+    let slowly = Duration::from_secs(60);
+    let results = |ui: &mut Ui<'_>, label: &str| {
+        let shown = ui.allowing(slowly, |ui| {
+            ui.wait_for(label, |window| {
+                window
+                    .find("view.projects.tests.node.run")
+                    .is_some_and(|row| row.label == label)
+            })
+        });
+        shown.unwrap();
+    };
+    ui.allowing(slowly, |ui| ui.expect_text(tests, "Selection: trio"))
+        .unwrap();
+    ui.click(builds).unwrap();
+    ui.click(&format!("{builds}.Release")).unwrap();
+    ui.press("alt-f6").unwrap();
+    results(&mut ui, "Test trio: 3 failed, 1 passed [failed]");
+    ui.click(&action("rerun-failed-tests")).unwrap();
+    results(&mut ui, "Test lib trio: 3 failed [failed]");
+    ui.click(&action("save-test-configuration")).unwrap();
+    ui.expect_text("dialog.save-test-configuration.name", "trio")
+        .unwrap();
+    ui.type_text("Quick").unwrap();
+    ui.press("enter").unwrap();
+    ui.expect_absent("dialog.save-test-configuration.name")
+        .unwrap();
+    ui.click(tests).unwrap();
+    ui.click(&format!("{tests}.Quick")).unwrap();
+    ui.expect_text(tests, "Quick").unwrap();
+    ui.click(builds).unwrap();
+    ui.click(&format!("{builds}.Debug")).unwrap();
+    ui.expect_text(builds, "Debug").unwrap();
+    first.quit();
+
+    let mut second = Headless::launch_sized(cx, build_platform(&options), (1200, 780));
+    let mut ui = Ui::new(&mut second);
+    ui.allowing(slowly, |ui| ui.expect_text(tests, "Quick"))
+        .unwrap();
+    let described = "Test Quick: lib trio (trio) with Release, 3 tests (Alt+F6)";
+    ui.expect_tooltip("toolbar.projects.test", described)
+        .unwrap();
+    let mark = ui.trace_mark().unwrap();
+    ui.press("alt-f6").unwrap();
+    results(&mut ui, "Test lib trio: 3 failed [failed]");
+    ui.expect_trace(mark, &[("task.started", "--lib --release")])
+        .unwrap();
+    // The rows are found by the order in which the tests ended.
+    ui.wait_for("the three tests", |window| {
+        let rows = (0..3).map(|test| format!("view.projects.tests.node.test:0:{test}"));
+        let labels: BTreeSet<_> = rows
+            .filter_map(|row| Some(window.find(&row)?.label.clone()))
+            .collect();
+        labels
+            == ["one [failed]", "three [failed]", "two [failed]"]
+                .map(String::from)
+                .into()
+    })
+    .unwrap();
+}
+
+#[gpui::test]
+fn one_click_repeats_the_chosen_tests_as_they_ran(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().join("trio");
+    write_trio(&root);
     let mut platform = build_platform(&Options {
         settings: Some(folder.path().join("settings.toml")),
         ..Options::default()
@@ -405,9 +490,10 @@ fn one_click_repeats_the_chosen_tests_as_they_ran(cx: &mut TestAppContext) {
         (window.find(id)).is_some_and(|node| node.visible == Some(node.bounds))
     };
     let (all, failed) = (action("rerun-all-tests"), action("rerun-failed-tests"));
+    let save = action("save-test-configuration");
     let hide = "dock.right.hide";
     ui.wait_for("the buttons of the right dock", |window| {
-        ["dock.right.close", hide, &all, &failed]
+        ["dock.right.close", hide, &all, &failed, &save]
             .iter()
             .all(|id| whole(window, id))
     })

@@ -22,6 +22,7 @@ mod project_code;
 mod references;
 mod refresh;
 mod registry;
+mod saved_tests;
 mod session;
 mod source_trees;
 mod terminal;
@@ -29,6 +30,7 @@ mod test_setup;
 mod testing;
 mod verification;
 mod views;
+mod written_list;
 #[cfg(test)]
 use actions::summary;
 pub use covering::TestsOf;
@@ -123,7 +125,7 @@ pub const COMMAND_RELOAD: &str = "projects.reload-project";
 pub const COMMAND_BUILD: &str = "projects.build";
 /// Runs the selected scope.
 pub const COMMAND_RUN: &str = "projects.run";
-/// Runs the tests of the selected scope.
+/// Runs the active test configuration, or the tests of the selected scope.
 pub const COMMAND_TEST: &str = "projects.test";
 /// Cancels the running task.
 pub const COMMAND_STOP: &str = "projects.stop";
@@ -132,7 +134,10 @@ pub const COMMAND_SELECT_BUILD: &str = "projects.select-build-configuration";
 /// Makes the run configuration named by the `name` argument active; a
 /// `null` name runs the target selected in Projects.
 pub const COMMAND_SELECT_RUN: &str = "projects.select-run-configuration";
-/// Opens the build and run configurations dialog.
+/// Makes the test configuration named by the `name` argument active; a
+/// `null` name tests what is selected in Projects.
+pub const COMMAND_SELECT_TEST: &str = "projects.select-test-configuration";
+/// Opens the dialog for build, run and test configurations.
 pub const COMMAND_EDIT_CONFIGURATIONS: &str = "projects.edit-configurations";
 /// Repeats the last build, run or test at once, with its configuration and tests.
 pub const COMMAND_RERUN_LAST: &str = "projects.rerun-last";
@@ -142,6 +147,9 @@ pub const COMMAND_RERUN_ALL: &str = "projects.rerun-all-tests";
 pub const COMMAND_RERUN_TESTS: &str = "projects.rerun-tests";
 /// Reruns the failed tests of the last test run.
 pub const COMMAND_RERUN_FAILED: &str = "projects.rerun-failed-tests";
+/// Keeps the last test run as a test configuration with the name of the `name` argument,
+/// or asks for one.
+pub const COMMAND_SAVE_TESTS: &str = "projects.save-test-configuration";
 
 /// A Cargo-built program and its approved runtime settings.
 pub struct DebugProgram {
@@ -1204,7 +1212,7 @@ impl Module for ProjectsModule {
             510,
         )?;
         cx.toolbar_group(BUTTONS_BUILD, "Build and Run", 10, true)?;
-        // On the toolbar, Build and Run stand before their configuration selectors.
+        // On the toolbar, each stands before the choice of its configuration.
         let actions = [
             (
                 ActionId::BUILD,
@@ -1252,6 +1260,8 @@ impl Module for ProjectsModule {
                         .ok_or("project service unavailable")?;
                     if availability == ActionId::RUN {
                         workspace.run_available(uses_selection(args))
+                    } else if availability == ActionId::TEST {
+                        workspace.test_available(&availability, uses_selection(args))
                     } else {
                         workspace.action_available(&availability)
                     }
@@ -1262,6 +1272,8 @@ impl Module for ProjectsModule {
                     };
                     if described == ActionId::RUN {
                         workspace.describe_run()
+                    } else if described == ActionId::TEST {
+                        workspace.describe_test(title)
                     } else {
                         workspace.describe_selection_action(title)
                     }
@@ -1289,7 +1301,7 @@ impl Module for ProjectsModule {
                 item,
                 title,
                 CommandId::literal(command),
-                (command == COMMAND_RUN).then(|| serde_json::json!({ "selection": true })),
+                (command != COMMAND_BUILD).then(|| serde_json::json!({ "selection": true })),
                 400 + order,
             )?;
             cx.key_binding(key, CommandId::literal(command), None)?;
@@ -1429,7 +1441,7 @@ impl ProjectsModule {
             cx.view_action(results.clone(), icon, command.clone(), None, order)?;
             cx.view_action_in_words(&results, &command)?;
         }
-        Ok(())
+        saved_tests::contribute(cx, workspace)
     }
 
     /// The configurations dialog, the commands that choose the active
@@ -1443,7 +1455,7 @@ impl ProjectsModule {
         let dialog = Rc::new(dialog);
         cx.view(
             ViewId::literal(VIEW_CONFIGURATIONS),
-            "Build and Run Configurations",
+            "Build, Run and Test Configurations",
             ViewLocation::Dialog,
             0,
             dialog.clone(),
@@ -1465,6 +1477,14 @@ impl ProjectsModule {
                 436,
                 37,
             ),
+            (
+                Kind::Test,
+                COMMAND_SELECT_TEST,
+                "Test Configuration",
+                "test-configuration",
+                437,
+                61,
+            ),
         ];
         for (kind, command, title, item, menu_order, order) in selectors {
             let chosen = Rc::clone(workspace);
@@ -1472,7 +1492,7 @@ impl ProjectsModule {
                 CommandDefinition::new(CommandId::literal(command), title, move |cx| {
                     let name = match cx.args.and_then(|args| args.get("name")) {
                         Some(serde_json::Value::String(name)) => Some(name.clone()),
-                        Some(serde_json::Value::Null) if kind == Kind::Run => None,
+                        Some(serde_json::Value::Null) if kind != Kind::Build => None,
                         _ => {
                             return Err(CommandError::InvalidArguments(
                                 "missing string `name`".into(),

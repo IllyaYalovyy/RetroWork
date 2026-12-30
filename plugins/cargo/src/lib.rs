@@ -1316,6 +1316,8 @@ impl ProjectProvider for CargoProvider {
         let (cargo, _) = harness_arguments(&spec.args);
         let mut listing = spec.clone();
         listing.args.truncate(cargo.len());
+        // A coverage run has no report before it has run tests.
+        coverage::leave_out_report(&mut listing.args);
         listing.args.extend(["--".to_owned(), "--list".to_owned()]);
         listing.merge_output = false;
         Ok(listing)
@@ -1323,6 +1325,14 @@ impl ProjectProvider for CargoProvider {
 
     fn listed_test<'a>(&self, line: &'a OutputLine) -> Option<&'a str> {
         (line.text.strip_suffix(": test")).filter(|_| line.stream == Stream::Stdout)
+    }
+
+    fn is_test_in_module(&self, module: &str, test: &str) -> bool {
+        let mut parts = test.split("::");
+        let mut module = module
+            .split("::")
+            .map(|part| part.strip_prefix("r#").unwrap_or(part));
+        module.all(|part| parts.next() == Some(part)) && parts.next().is_some()
     }
 
     fn plan_exact_test_batches(
@@ -1466,24 +1476,33 @@ fn harness_arguments(arguments: &[String]) -> (&[String], &[String]) {
     }
 }
 
-/// Partitions exact names so each invocation stays within the argument limits.
+/// Partitions exact names so each invocation stays within the argument limits. A coverage
+/// report is about one invocation, so that takes as many names as a command line may have.
 fn exact_test_batches(
     spec: &ProcessSpec,
     tests: &[String],
 ) -> Result<std::collections::VecDeque<Vec<String>>, String> {
     const MAX_NAME_BYTES_PER_BATCH: usize = 64 * 1024;
-    if tests
-        .iter()
-        .any(|name| name.is_empty() || name.starts_with('-'))
+    const MAX_NAME_BYTES_OF_COVERAGE: usize = 512 * 1024;
+    if (tests.iter()).any(|name| name.is_empty() || name.starts_with('-'))
+        || tests
+            .chunks(MAX_HARNESS_ARGUMENTS)
+            .any(|names| check_arguments(names).is_err())
     {
         return Err("invalid exact test name".into());
     }
     let (cargo, options) = harness_arguments(&spec.args);
     let add_exact = !options.iter().any(|option| option == "--exact");
-    let names_per_batch = MAX_HARNESS_ARGUMENTS
-        .checked_sub(options.len() + usize::from(add_exact))
-        .filter(|count| *count > 0)
-        .ok_or("too many test harness options for exact selection")?;
+    check_arguments(options)?;
+    let (names_per_batch, bytes_per_batch) = if coverage::has_report(cargo) {
+        (usize::MAX, MAX_NAME_BYTES_OF_COVERAGE)
+    } else {
+        let names = MAX_HARNESS_ARGUMENTS
+            .checked_sub(options.len() + usize::from(add_exact))
+            .filter(|count| *count > 0)
+            .ok_or("too many test harness options for exact selection")?;
+        (names, MAX_NAME_BYTES_PER_BATCH)
+    };
     let mut batches = std::collections::VecDeque::new();
     let mut remaining = tests;
     while !remaining.is_empty() {
@@ -1493,7 +1512,7 @@ fn exact_test_batches(
             .take(names_per_batch)
             .take_while(|name| {
                 bytes += name.len() + 1;
-                bytes <= MAX_NAME_BYTES_PER_BATCH
+                bytes <= bytes_per_batch
             })
             .count();
         if count == 0 {
@@ -1505,7 +1524,6 @@ fn exact_test_batches(
         if add_exact {
             arguments.push("--exact".into());
         }
-        check_arguments(&arguments)?;
         let mut args = cargo.to_vec();
         args.push("--".into());
         args.extend(arguments);
@@ -1585,6 +1603,61 @@ mod tests {
         let many: Vec<String> = (0..200).map(|n| n.to_string()).collect();
         let many: Vec<&str> = many.iter().map(String::as_str).collect();
         assert!(select(&[], &many).is_err());
+    }
+
+    #[test]
+    fn a_module_has_the_tests_below_its_whole_name() {
+        let has = |module, test| CargoProvider.is_test_in_module(module, test);
+        assert!(has("a::r#match", "a::match::works"));
+        assert!(has("a", "a::b::works"));
+        assert!(!has("a", "a"));
+        assert!(!has("a", "ab::works"));
+        assert!(!has("a::b", "a::works"));
+    }
+
+    #[test]
+    fn coverage_lists_a_module_without_a_report_and_measures_it_in_one_run() {
+        let lib = target(TargetKind::Library, "app");
+        let build = configuration(json!({ "features": ["fast"] }));
+        let request = Request {
+            action: &ActionId::COVERAGE,
+            scope: &lib,
+            arguments: &words(&["--include-ignored"]),
+            build: Some(&build),
+            working_directory: None,
+            facts: &Value::Null,
+            in_terminal: false,
+        };
+        let needed = words(&["slow"]);
+        let spec = (CargoProvider.plan_source_test(&project(), &request, &needed)).unwrap();
+        assert!(spec.args.contains(&"--features=fast,slow".to_owned()));
+        let listing = CargoProvider.plan_test_module(&spec).unwrap();
+        assert_eq!(
+            listing.args[..3],
+            words(&["llvm-cov", "test", "--no-report"])
+        );
+        assert_eq!(
+            listing.args[listing.args.len() - 2..],
+            words(&["--", "--list"])
+        );
+        assert!(!listing.args.contains(&"--skip-functions".to_owned()));
+
+        // Several runs would each have a report of their own.
+        let names: Vec<String> = (0..1_000).map(|n| format!("tests::case_{n}")).collect();
+        let runs = CargoProvider
+            .plan_exact_test_batches(&spec, &names)
+            .unwrap();
+        assert_eq!(runs.len(), 1);
+        let (_, harness) = harness_arguments(&runs[0]);
+        assert_eq!(harness.len(), 1_002);
+        let test = plan(&ActionId::TEST, &lib, &[], None).unwrap();
+        let runs = CargoProvider
+            .plan_exact_test_batches(&test, &names)
+            .unwrap();
+        assert_eq!(runs.len(), 8);
+        for name in ["", "-x", "a\0"] {
+            assert!((CargoProvider.plan_exact_test_batches(&test, &words(&[name]))).is_err());
+        }
     }
 
     #[test]

@@ -176,10 +176,10 @@ impl Session {
                         .append(format!("Removed package {}", unit.name), Tone::Warning);
                 }
             }
-            for run in &self.configured.set.runs {
-                if run.missing_target(&current.project).is_none()
-                    && let Some(reason) = run.missing_target(&model.project)
-                {
+            let set = &self.configured.set;
+            let known = set.missing(&current.project);
+            for reason in set.missing(&model.project) {
+                if !known.contains(&reason) {
                     let message = configured::kept(&reason);
                     cx.shell.output().append(message, Tone::Warning);
                 }

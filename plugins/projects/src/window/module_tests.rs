@@ -35,6 +35,9 @@ impl BatchRun {
 
     pub(super) fn queue(&mut self, tests: &[String]) -> Result<(), String> {
         self.remaining = (self.provider).plan_exact_test_batches(&self.tool.spec, tests)?;
+        if self.tool.wanted.coverage && self.remaining.len() > 1 {
+            return Err("there are more tests than one coverage run can take".into());
+        }
         Ok(())
     }
 

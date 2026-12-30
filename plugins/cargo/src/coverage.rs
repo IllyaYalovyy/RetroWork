@@ -23,6 +23,25 @@ const MAX_REPORT_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_REPORT_LINES: usize = 500_000;
 const MAX_FILES: usize = 10_000;
 
+/// The options of an invocation that writes the report.
+const REPORT: [&str; 2] = ["--json", "--skip-functions"];
+
+/// Whether the Cargo arguments `arguments` write a coverage report.
+pub(super) fn has_report(arguments: &[String]) -> bool {
+    report_position(arguments).is_some()
+}
+
+/// Makes `arguments` run without a coverage report, if they write one.
+pub(super) fn leave_out_report(arguments: &mut Vec<String>) {
+    if let Some(at) = report_position(arguments) {
+        arguments.splice(at..at + REPORT.len(), ["--no-report".to_owned()]);
+    }
+}
+
+fn report_position(arguments: &[String]) -> Option<usize> {
+    (arguments.windows(REPORT.len())).position(|options| options == REPORT)
+}
+
 /// Settings which could replace the report, change its labelled scope, or
 /// allow publication even though the tests failed belong to the IDE.
 pub(super) fn check_options(arguments: &[String]) -> Result<(), String> {
@@ -118,7 +137,10 @@ pub(super) fn prepare(
     if settings.all_features {
         features.push("all features");
     }
-    features.extend(settings.features.iter().map(String::as_str));
+    // Tests can need more features than the build configuration has.
+    let options = spec.args.iter().take_while(|argument| *argument != "--");
+    let enabled = options.filter_map(|option| option.strip_prefix("--features="));
+    features.extend(enabled.flat_map(|enabled| enabled.split(',')));
     let features = features.join(", ");
     let private = TemporaryFolder::new(files, &env::temp_dir(), "retrowork-coverage-")
         .map_err(|error| format!("Cannot create a private coverage report directory: {error}"))?;

@@ -173,10 +173,10 @@ for path classification and presents metadata in Projects. Ninja uses its
 conventional roots in Projects. Open Cargo members through their workspace
 root. An edit of the TOML counts as soon as it is saved, also for the logical roots.
 
-Build and run configurations are `[[build]]` and `[[run]]` tables of the same
-file. Run > Edit Configurations… edits them and keeps comments; hand edits
+Build, run and test configurations are `[[build]]`, `[[run]]` and `[[test]]` tables of
+the same file. Run > Edit Configurations… edits them and keeps comments; hand edits
 take effect at once, and a file with errors leaves the last
-valid configurations in effect. A run configuration whose target is missing is
+valid configurations in effect. A run or test configuration whose target is missing is
 no error; it is kept and cannot run until the target is back:
 
 ```toml
@@ -193,6 +193,13 @@ target = "bin:app"
 arguments = ["--port", "8080"]
 working-directory = "app"
 build = "Release"
+
+[[test]]
+name = "Quick"
+units = ["app", "core"]
+tests = ["tests::parses", "tests::prints"]
+arguments = ["--include-ignored"]
+build = "Release"
 ```
 
 A build configuration's `name` and `environment` belong to Projects; the
@@ -200,7 +207,18 @@ other keys belong to the provider. Cargo accepts `profile`, `features`,
 `all-features`, `no-default-features`, `target` and `cargo-arguments`. A run
 configuration names its target by unit and target id; `build` pins a build
 configuration, otherwise the active one is used. With `terminal = true` its
-program runs in the Terminal view after it is built. The active choices and
+program runs in the Terminal view after it is built.
+
+A test configuration needs only a name, and then runs the tests of the whole project.
+`units` limits it to some units. With exactly one of them, `target` limits it to one of
+its targets, and `module` to one module of that target. `tests` lists single tests by
+the names that Test Results shows; it goes with everything but `module`. `features` are
+what the tests need besides those of the build configuration. `arguments`,
+`working-directory`, `environment` and `build` are as for a run configuration, and the
+arguments go to the test harness. A table that names more than one run can have, such
+as a target of two units, is kept like one whose target is missing.
+
+The active choices and
 values of this machine are not stored here.
 
 Project navigation rejects directories above 2,000 entries, admits at most four pending

@@ -11,7 +11,8 @@ use super::*;
 use crate::{
     ActionDefinition, ActionId, BuildConfiguration, CompilerInputs, Diagnostic, Interpretation,
     Project, ProjectProvider, Request, RunConfiguration, Scope, SourceRunnable, Target, TargetKind,
-    VerificationOutcome,
+    TestConfiguration, VerificationOutcome,
+    configurations::Launched,
     run::{Found, RunTool, ShowDocumentation, ToolEnd, ToolEvent, Wanted},
     trial::scope_for_changes,
     window::{module_tests::BatchRun, terminal::TerminalProgram},
@@ -55,7 +56,7 @@ impl ProjectWorkspace {
         }
     }
 
-    /// What `title`, Build or Test, on the selection would start now, such as
+    /// What `title`, Build, Run or Test, on the selection would start now, such as
     /// `Build bin app (app, workspace) with Debug`.
     pub(super) fn describe_selection_action(&self, title: &str) -> String {
         let state = self.state.borrow();
@@ -80,9 +81,7 @@ impl ProjectWorkspace {
         let Some(name) = configured.local.active_run.as_deref() else {
             return self.describe_selection_action("Run");
         };
-        let launch = (configured.set.run(name))
-            .ok_or_else(String::new)
-            .and_then(|run| Self::configured_launch(session, run));
+        let launch = Self::configured_run(session, name);
         let (Some(current), Ok((action, launch))) = (&session.current, launch) else {
             return format!("Run {name}");
         };
@@ -91,12 +90,35 @@ impl ProjectWorkspace {
         } else {
             "Run"
         };
-        let build = (launch.run.as_ref())
-            .and_then(|run| run.build.as_deref())
-            .or_else(|| configured.active_build().map(|build| build.name.as_str()));
         let in_terminal =
             action == ActionId::RUN && launch.run.as_ref().is_some_and(|run| run.terminal);
-        launch.describe_with(title, &current.project, build, in_terminal)
+        launch.describe_with(
+            title,
+            &current.project,
+            launch.build_name(configured),
+            in_terminal,
+        )
+    }
+
+    /// What `title`, Test or Test with Coverage, would start now: the active test
+    /// configuration, such as `Test Quick: lib core (core, workspace) with Release, 3
+    /// tests`, or the selection.
+    pub(super) fn describe_test(&self, title: &str) -> String {
+        let state = self.state.borrow();
+        let session = &state.active;
+        let Some(name) = session.configured.local.active_test.as_deref() else {
+            return self.describe_selection_action(title);
+        };
+        let launch = Self::configured_test(session, name);
+        let (Some(current), Ok((_, launch))) = (&session.current, launch) else {
+            return format!("{title} {name}");
+        };
+        let build = launch.build_name(&session.configured);
+        let what = launch.describe_with(title, &current.project, build, false);
+        match &launch.selected_tests {
+            Some(chosen) => format!("{what}, {}", counted(chosen.names.len(), "test")),
+            None => what,
+        }
     }
 
     /// Explains why an action cannot run against the current selection.
@@ -204,22 +226,13 @@ impl ProjectWorkspace {
             .source_session(root, action, &scope)
             .map_err(CommandError::failed)?;
         self.state.borrow_mut().activate(id)?;
-        let mut base = arguments.clone();
-        if matches!(source, SourceRunnable::TestModule(_)) {
-            base.push("--exact".into());
-        }
-        self.launch(
-            action,
-            Launch {
-                scope,
-                base,
-                arguments,
-                run: None,
-                source: Some(source),
-                selected_tests: None,
-            },
-            cx,
-        )
+        let launch = Launch {
+            base: arguments.clone(),
+            arguments,
+            source: Some(source),
+            ..Launch::of(scope)
+        };
+        self.launch(action, launch, cx)
     }
 
     /// Checks that the active run configuration can launch the pointed test.
@@ -299,7 +312,6 @@ impl ProjectWorkspace {
                 .map_err(|reason| format!("run configuration `{}`: {reason}", run.name))?;
         }
         Ok(Launch {
-            scope,
             base: arguments.clone(),
             arguments,
             run,
@@ -307,7 +319,7 @@ impl ProjectWorkspace {
                 Some(features) => SourceRunnable::Test(name, features),
                 None => SourceRunnable::Item(name),
             }),
-            selected_tests: None,
+            ..Launch::of(scope)
         })
     }
 
@@ -415,7 +427,8 @@ impl ProjectWorkspace {
     }
 
     /// Starts `action` on the selected scope. The command's `arguments`
-    /// argument, a list of strings, goes to the program or test harness.
+    /// argument, a list of strings, goes to the program or test harness. Test starts the
+    /// active test configuration instead, unless it gets arguments or `selection` is true.
     pub(super) fn start(
         &self,
         action: &ActionId,
@@ -425,12 +438,20 @@ impl ProjectWorkspace {
         #[serde(default, deny_unknown_fields)]
         struct Arguments {
             arguments: Vec<String>,
+            selection: bool,
         }
-        let Arguments { arguments } = match cx.args {
+        let Arguments {
+            arguments,
+            selection,
+        } = match cx.args {
             Some(args) => serde_json::from_value(args.clone())
                 .map_err(|error| CommandError::InvalidArguments(error.to_string()))?,
             None => Arguments::default(),
         };
+        if *action == ActionId::TEST && arguments.is_empty() {
+            let launch = self.test_request(selection).map_err(CommandError::Failed)?;
+            return self.launch(action, launch, cx);
+        }
         let scope = self.state.borrow().active.scope.clone();
         self.start_on_scope(action, scope, arguments, cx)
     }
@@ -443,12 +464,9 @@ impl ProjectWorkspace {
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
         let launch = Launch {
-            scope,
             base: arguments.clone(),
             arguments,
-            run: None,
-            source: None,
-            selected_tests: None,
+            ..Launch::of(scope)
         };
         self.launch(action, launch, cx)
     }
@@ -476,18 +494,73 @@ impl ProjectWorkspace {
         else {
             return Ok((ActionId::RUN, Launch::of(session.scope.clone())));
         };
+        Self::configured_run(session, name)
+    }
+
+    /// What Test and Test with Coverage run: the active test configuration of the active
+    /// project, or the tests of the selected scope without one.
+    fn test_request(&self, selected: bool) -> Result<Launch, String> {
+        let state = self.state.borrow();
+        let session = &state.active;
+        match session.configured.local.active_test.as_deref() {
+            Some(name) if !selected => {
+                Self::configured_test(session, name).map(|(_, launch)| launch)
+            }
+            _ => Ok(Launch::of(session.scope.clone())),
+        }
+    }
+
+    /// Explains why `action`, Test or Test with Coverage, cannot start now.
+    pub(super) fn test_available(&self, action: &ActionId, selected: bool) -> Result<(), String> {
+        self.available_on(action, &self.test_request(selected)?.scope)
+    }
+
+    /// What the test configuration `name` starts. Fails when the project no longer has
+    /// what it names.
+    pub(super) fn configured_test(
+        session: &Session,
+        name: &str,
+    ) -> Result<(ActionId, Launch), String> {
+        let test = session.configured.set.test(name).ok_or_else(|| {
+            format!("Test configuration `{name}` is missing. Choose a test configuration.")
+        })?;
+        let current = session.current.as_ref().ok_or("no project is open")?;
+        if let Some(reason) = test.problem(&current.project) {
+            return Err(reason);
+        }
+        let mut launch = Launch {
+            arguments: test.arguments.clone(),
+            base: test.arguments.clone(),
+            test: Some(test.clone()),
+            source: test.module.clone().map(SourceRunnable::TestModule),
+            ..Launch::of(test.scope())
+        };
+        if !test.tests.is_empty() {
+            let provider =
+                (current.provider.as_ref()).ok_or("this project has no build-tool provider")?;
+            let chosen = provider.select_tests(&test.arguments, &launch.scope, &test.tests);
+            // One target can run in batches more tests than one invocation takes.
+            let batched = chosen.is_err() && matches!(launch.scope, Scope::Target { .. });
+            if !batched {
+                launch.arguments = chosen?;
+            }
+            launch.selected_tests = Some(SelectedTests {
+                names: test.tests.clone(),
+                batched,
+            });
+        }
+        Ok((ActionId::TEST, launch))
+    }
+
+    /// What the run configuration `name` starts: Test for a test target, Run
+    /// otherwise. Fails when the project no longer has its target.
+    pub(super) fn configured_run(
+        session: &Session,
+        name: &str,
+    ) -> Result<(ActionId, Launch), String> {
         let run = session.configured.set.run(name).ok_or_else(|| {
             format!("Run configuration `{name}` is missing. Choose a run configuration.")
         })?;
-        Self::configured_launch(session, run)
-    }
-
-    /// What the run configuration `run` starts: Test for a test target, Run
-    /// otherwise. Fails when the project no longer has its target.
-    pub(super) fn configured_launch(
-        session: &Session,
-        run: &RunConfiguration,
-    ) -> Result<(ActionId, Launch), String> {
         let project = &(session.current.as_ref())
             .ok_or("no project is open")?
             .project;
@@ -501,15 +574,13 @@ impl ProjectWorkspace {
             ActionId::RUN
         };
         let launch = Launch {
-            scope: Scope::Target {
-                unit: run.unit.clone(),
-                target: run.target.clone(),
-            },
             arguments: run.arguments.clone(),
             base: run.arguments.clone(),
             run: Some(run.clone()),
-            source: None,
-            selected_tests: None,
+            ..Launch::of(Scope::Target {
+                unit: run.unit.clone(),
+                target: run.target.clone(),
+            })
         };
         Ok((action, launch))
     }
@@ -563,21 +634,11 @@ impl ProjectWorkspace {
         self.launch(&action, launch, cx)
     }
 
-    pub(super) fn coverage_available(&self) -> Result<(), String> {
-        let (_, launch) = self.run_request(false)?;
-        self.available_on(&ActionId::COVERAGE, &launch.scope)
-    }
-
     pub(super) fn test_with_coverage(
         &self,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
-        let (action, mut launch) = self.run_request(false).map_err(CommandError::Failed)?;
-        // A binary or example configuration's arguments belong to its program.
-        if action != ActionId::TEST {
-            launch.arguments.clear();
-            launch.base.clear();
-        }
+        let launch = self.test_request(false).map_err(CommandError::Failed)?;
         self.launch(&ActionId::COVERAGE, launch, cx)
     }
 
@@ -645,6 +706,7 @@ impl ProjectWorkspace {
         let (scope, name) = run.debug_selection()?;
         let mut launch = exact_debug_test(scope, name)?;
         launch.run.clone_from(&run.launch.run);
+        launch.test.clone_from(&run.launch.test);
         Ok(launch)
     }
 
@@ -771,7 +833,7 @@ impl ProjectWorkspace {
     /// failed tests, or the tests selected in Test Results, which is all of it
     /// when nothing is selected there. Chosen tests run in the narrowest scope that holds
     /// only them, with the arguments the run had before any such choice, so
-    /// reruns of reruns do not pile up test names. A rerun keeps the run
+    /// reruns of reruns do not pile up test names. A rerun keeps the run or test
     /// configuration of the run.
     pub(super) fn rerun_request(&self, which: Rerun) -> Result<Launch, String> {
         let state = self.state.borrow();
@@ -871,8 +933,8 @@ impl ProjectWorkspace {
             .ok_or_else(|| CommandError::failed("this project has no build-tool provider"))?;
         let definition = declared(provider.as_ref(), action)?;
         let configured = &session.configured;
-        let run = launch.run.as_ref();
-        let build = match run.and_then(|run| run.build.as_deref()) {
+        let launched = launch.launched();
+        let build = match launched.and_then(|launched| launched.build) {
             Some(name) => Some(configured.set.build(name).ok_or_else(|| {
                 CommandError::failed(format!(
                     "the build configuration `{name}` of this run no longer exists"
@@ -880,23 +942,23 @@ impl ProjectWorkspace {
             })?),
             None => configured.active_build(),
         };
+        let (run, test) = (launch.run.as_ref(), launch.test.as_ref());
         Ok(RequestedAction {
             session: Some(session.id),
             project: Arc::clone(&current.project),
             provider: Arc::clone(provider),
             definition,
             stored_run: run.and_then(|run| configured.set.run(&run.name).cloned()),
+            stored_test: test.and_then(|test| configured.set.test(&test.name).cloned()),
             settings: Settings {
                 build: build.map(|build| configured.effective_build(build)),
-                directory: run
-                    .and_then(|run| configured.working_directory(run, &current.project.root)),
-                environment: run
-                    .map(|run| configured.run_environment(run))
+                directory: launched.and_then(|launched| {
+                    configured.working_directory(launched, &current.project.root)
+                }),
+                environment: launched
+                    .map(|launched| configured.environment(launched))
                     .unwrap_or_default(),
-                local: configured.local_names(
-                    build.map(|build| build.name.as_str()),
-                    run.map(|run| run.name.as_str()),
-                ),
+                local: configured.local_names(build.map(|build| build.name.as_str()), launched),
             },
             frozen: false,
             debug: None,
@@ -989,13 +1051,13 @@ impl ProjectWorkspace {
                 },
             ..
         } = requested;
-        if let Some(run) = &launch.run
-            && !requested.frozen
-        {
-            configured
-                .set
-                .check_run(run, project)
-                .map_err(CommandError::failed)?;
+        if !requested.frozen {
+            let run = launch.run.as_ref();
+            run.map_or(Ok(()), |run| configured.set.check_run(run, project))
+                .map_err(CommandError::Failed)?;
+            let test = launch.test.as_ref();
+            test.map_or(Ok(()), |test| configured.set.check_test(test, project))
+                .map_err(CommandError::Failed)?;
         }
         if let Some(build) = build {
             configured
@@ -1016,11 +1078,9 @@ impl ProjectWorkspace {
             in_terminal: requested.in_terminal && *action == ActionId::RUN,
             facts: &configured.facts,
         };
-        let mut spec = match &launch.source {
-            Some(SourceRunnable::Test(_, features)) => {
-                provider.plan_source_test(project, &request, features)
-            }
-            _ => provider.plan(project, &request),
+        let mut spec = match launch.features() {
+            [] => provider.plan(project, &request),
+            features => provider.plan_source_test(project, &request, features),
         }
         .map_err(CommandError::Failed)?;
         let debug_environment = (action.is_debug()).then(|| {
@@ -1071,7 +1131,7 @@ impl ProjectWorkspace {
         let testing = *action == ActionId::TEST;
         let command = shown_command(&requested.provider.typed(&tool.spec), &project.root, local);
         let warning = prepared.warning.map(|warning| (warning, Tone::Warning));
-        let configuration = configuration_label(build.as_ref(), launch.run.as_ref());
+        let configuration = configuration_label(build.as_ref(), launch.launched());
         let lines = (warning.into_iter())
             .chain(configuration.map(|configuration| (configuration, Tone::Muted)))
             .chain([(format!("> {command}"), Tone::Muted)]);
@@ -1111,7 +1171,13 @@ impl ProjectWorkspace {
                 .map(|(text, tone)| TextLine::new(text, tone))
                 .collect(),
             tests: testing.then(|| {
-                testing::TestRun::new(generation, format!("{title} {target}"), launch.clone())
+                let title = format!("{title} {target}");
+                testing::TestRun::new(
+                    generation,
+                    title,
+                    launch.clone(),
+                    requested.settings.clone(),
+                )
             }),
             event: (event, format!("{title} {}", tool.spec.command_line())),
             status: format!("{started}: {phase}…"),
@@ -1489,9 +1555,12 @@ fn tools(
         },
         project: Arc::clone(project),
         needs: directory.as_ref().map(|directory| {
+            let of = launch.launched().map_or_else(String::new, |launched| {
+                let kind = launched.kind.key();
+                format!("{kind} configuration `{}`: ", launched.name)
+            });
             let reason = format!(
-                "run configuration `{}`: working directory {} does not exist",
-                launch.run.as_ref().map_or("", |run| run.name.as_str()),
+                "{of}working directory {} does not exist",
                 directory.display()
             );
             (directory.clone(), reason)
@@ -1504,6 +1573,7 @@ fn tools(
         listing.spec = spec.map_err(CommandError::failed)?;
         listing.stdout_limit = task::MAX_LINE_BYTES;
         listing.wanted.tests_in = Some(path.clone());
+        listing.wanted.coverage = false;
         return Ok((listing, Some(BatchRun::new(Arc::clone(provider), tool))));
     }
     match &launch.selected_tests {
@@ -1527,8 +1597,8 @@ fn measured_scope(launch: &Launch, project: &Project, target: &str) -> String {
         Scope::Units(_) => target.to_owned(),
         Scope::Target { unit, .. } => format!("{unit} · {target}"),
     };
-    match &launch.run {
-        Some(run) => format!("Run configuration {} · {scope}", run.name),
+    match &launch.test {
+        Some(test) => format!("Test configuration {} · {scope}", test.name),
         None => scope,
     }
 }
@@ -1713,10 +1783,10 @@ impl Session {
 
 /// The build and run settings of a launch, with the values of this computer.
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
-pub(super) struct Settings {
+pub(crate) struct Settings {
     pub(super) build: Option<BuildConfiguration>,
-    directory: Option<PathBuf>,
-    environment: BTreeMap<String, String>,
+    pub(super) directory: Option<PathBuf>,
+    pub(super) environment: BTreeMap<String, String>,
     /// The variables whose values are not shown.
     local: BTreeSet<String>,
 }
@@ -1730,6 +1800,7 @@ pub(super) struct RequestedAction {
     pub(super) definition: &'static ActionDefinition,
     /// The saved definition when preparing the launch, including arguments.
     stored_run: Option<RunConfiguration>,
+    stored_test: Option<TestConfiguration>,
     pub(super) settings: Settings,
     /// Whether the settings are those of an earlier launch, whatever is chosen now.
     pub(super) frozen: bool,
@@ -1755,6 +1826,7 @@ impl RequestedAction {
                 .ok_or_else(|| CommandError::failed("Project provider unavailable"))?,
             definition,
             stored_run: None,
+            stored_test: None,
             settings: Settings::default(),
             frozen: false,
             debug: None,
@@ -1765,7 +1837,8 @@ impl RequestedAction {
 
     /// Reports whether the effective build or run settings changed while waiting.
     pub(super) fn same_configuration(&self, other: &Self) -> bool {
-        self.stored_run == other.stored_run && self.settings == other.settings
+        (&self.stored_run, &self.stored_test) == (&other.stored_run, &other.stored_test)
+            && self.settings == other.settings
     }
 }
 
@@ -1866,20 +1939,21 @@ fn declared(
 
 fn configuration_label(
     build: Option<&BuildConfiguration>,
-    run: Option<&RunConfiguration>,
+    launched: Option<Launched<'_>>,
 ) -> Option<String> {
-    match (build, run) {
-        (Some(build), Some(run)) => Some(format!(
-            "Configuration: {} (run configuration {})",
-            build.name, run.name
+    let build = build.map(|build| build.name.as_str());
+    let own = launched.map(|launched| (launched.kind.key(), launched.name));
+    match (build, own) {
+        (Some(build), Some((kind, name))) => Some(format!(
+            "Configuration: {build} ({kind} configuration {name})"
         )),
-        (Some(build), None) => Some(format!("Configuration: {}", build.name)),
-        (None, Some(run)) => Some(format!("Run configuration: {}", run.name)),
+        (Some(build), None) => Some(format!("Configuration: {build}")),
+        (None, Some((kind, name))) => Some(format!("Configuration: {name} ({kind})")),
         (None, None) => None,
     }
 }
 
-/// What a launch runs: its scope, arguments and run configuration.
+/// What a launch runs: its scope, arguments and run or test configuration.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Launch {
     pub(crate) scope: Scope,
@@ -1889,6 +1963,9 @@ pub(crate) struct Launch {
     pub(crate) base: Vec<String>,
     /// The run configuration it came from, if any.
     pub(crate) run: Option<RunConfiguration>,
+    /// The test configuration it came from, if any.
+    #[serde(default)]
+    pub(crate) test: Option<TestConfiguration>,
     /// The runnable item named by the source adapter.
     pub(crate) source: Option<SourceRunnable>,
     /// Tests explicitly selected for a rerun, displayed separately from the target scope.
@@ -1897,21 +1974,43 @@ pub(crate) struct Launch {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(super) struct SelectedTests {
-    names: Vec<String>,
+    pub(super) names: Vec<String>,
     /// Each name runs exactly once within the resolved target.
     batched: bool,
 }
 
 impl Launch {
-    /// Runs `scope` without arguments and without a run configuration.
+    /// Runs `scope` without arguments and without a configuration of its own.
     pub(crate) fn of(scope: Scope) -> Self {
         Self {
             scope,
             arguments: Vec::new(),
             base: Vec::new(),
             run: None,
+            test: None,
             source: None,
             selected_tests: None,
+        }
+    }
+
+    /// The run or test configuration it came from.
+    pub(super) fn launched(&self) -> Option<Launched<'_>> {
+        let run = self.run.as_ref().map(RunConfiguration::launched);
+        run.or_else(|| Some(self.test.as_ref()?.launched()))
+    }
+
+    /// The build configuration that it uses now.
+    fn build_name<'a>(&'a self, configured: &'a configured::Configured) -> Option<&'a str> {
+        (self.launched().and_then(|launched| launched.build))
+            .or_else(|| Some(configured.active_build()?.name.as_str()))
+    }
+
+    /// The features that its tests need besides those of the build configuration.
+    pub(super) fn features(&self) -> &[String] {
+        match (&self.source, &self.test) {
+            (Some(SourceRunnable::Test(_, features)), _) => features,
+            (_, Some(test)) => &test.features,
+            _ => &[],
         }
     }
 
@@ -1930,15 +2029,15 @@ impl Launch {
 
     /// What the action called `title` does with it, such as `Run Slow greeting: bin
     /// slow (slow, workspace) with Debug in the terminal`.
-    fn describe_with(
+    pub(super) fn describe_with(
         &self,
         title: &str,
         project: &Project,
         build: Option<&str>,
         in_terminal: bool,
     ) -> String {
-        let run = self.run.as_ref();
-        let name = run.map_or_else(String::new, |run| format!("{}: ", run.name));
+        let name =
+            (self.launched()).map_or_else(String::new, |launched| format!("{}: ", launched.name));
         let target = self.with_source(ProjectWorkspace::scope_label(project, &self.scope));
         let build = build.map_or_else(String::new, |build| format!(" with {build}"));
         let place = if in_terminal { " in the terminal" } else { "" };

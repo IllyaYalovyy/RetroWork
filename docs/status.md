@@ -27,8 +27,8 @@ native workbench views still need to be compiled into the application.
 | Workflow | Supported behavior and limits |
 |---|---|
 | Open and edit | Use File > Open Folder to select a Cargo checkout. Open the target from Projects, follow a definition across crates, and return with Alt+Left. Request completion with Ctrl+Space, accept a prefix match with its import, and continue typing in the editor. Code Actions can extract a selection into a function. Multi-file rename offers a preview and can be undone from the Code menu. Analysis depends on the selected toolchain, configuration and rust-analyzer capabilities. |
-| Build, run and test | Cargo builds and runs selected targets with named build and run configurations. The IDE saves changed source before a launch, list Cargo test results, and rerun a test. Results are read from the test harness's text output. Test Changes runs only the tests of the packages with changed files and of those built with them. Run at Cursor and Test at Cursor keep harness capture enabled, so test prints and panic diagnostics do not split parallel result lines. Test Results flags a mismatch when the recognized results differ from the harness summary, and Build Output keeps the harness text. Build scripts and macros execute through Cargo. Analysis of code that needs them requires explicit workspace consent. |
-| Test coverage | Run > Test with Coverage instruments and tests the selected Cargo workspace, package or target. An active named run configuration supplies its target and settings. The Coverage dock shows the latest completed report with its scope, feature options, UTC completion time, line counts and per-file percentages. Select a file to open it with coverage marks. Next and Previous Uncovered Line go through the blocks of uncovered lines and wrap within the active source. Test Changes with Coverage measures only the packages that the changes can affect. The review then shows a red bar beside each uncovered change, counts the covered lines in its toolbar, and the same two commands go through the uncovered changes of all files. Find Changes That No Test Notices runs the tests without each change and marks those that all tests pass without. It covers changed Rust files, not new ones. Uninstrumented lines have no coverage mark. Marks follow their lines through edits. A changed line has none until another successful run, and the report shows an edited file as stale. Clear Coverage removes the report from the open project. Failed or stopped runs leave any last completed report in place. |
+| Build, run and test | Cargo builds and runs selected targets with named build, run and test configurations. The IDE saves changed source before a launch, list Cargo test results, and rerun a test. Results are read from the test harness's text output. Test Changes runs only the tests of the packages with changed files and of those built with them. Run at Cursor and Test at Cursor keep harness capture enabled, so test prints and panic diagnostics do not split parallel result lines. Test Results flags a mismatch when the recognized results differ from the harness summary, and Build Output keeps the harness text. Build scripts and macros execute through Cargo. Analysis of code that needs them requires explicit workspace consent. |
+| Test coverage | Run > Test with Coverage instruments and tests the selected Cargo workspace, package or target. The test configuration that is chosen beside Test supplies its tests and settings instead. The Coverage dock shows the latest completed report with its scope, feature options, UTC completion time, line counts and per-file percentages. Select a file to open it with coverage marks. Next and Previous Uncovered Line go through the blocks of uncovered lines and wrap within the active source. Test Changes with Coverage measures only the packages that the changes can affect. The review then shows a red bar beside each uncovered change, counts the covered lines in its toolbar, and the same two commands go through the uncovered changes of all files. Find Changes That No Test Notices runs the tests without each change and marks those that all tests pass without. It covers changed Rust files, not new ones. Uninstrumented lines have no coverage mark. Marks follow their lines through edits. A changed line has none until another successful run, and the report shows an edited file as stale. Clear Coverage removes the report from the open project. Failed or stopped runs leave any last completed report in place. |
 | Terminal | Run the login shell in the bottom dock, in the project or a selected folder, with the project's toolchain. Several terminals, colours, selection, copy and paste, 10,000 lines of history, and programs that fill the screen or use the mouse. Places in files and web addresses in the text open with a click. Run in Terminal, or Run with a run configuration that asks for it, builds a program and runs it there. Input methods that compose characters do not work there yet, and the text cannot be searched. |
 | External terminal | Open a Linux terminal from the Project menu, palette or Projects tree. The shell starts in the selected directory or project root with the Cargo workspace's toolchain, and survives project and IDE closure. User settings override discovery. Launchers that delegate to a server can report only the handoff. |
 | Check, Clippy, Clean and Build Documentation | The Run and Projects context menus and keyboard shortcuts launch the selected Cargo scope in the shared task runner with Stop and visible commands. Check and Clippy diagnostics open their source from Problems and Clippy includes lint names. Check, Clippy and Doc use Cargo's default members at the workspace root. A target Clean applies to the owning package across profiles. Doc builds HTML for libraries, binaries and examples without dependency docs. A successful Doc offers to open the first reported index through the desktop handler until the next task starts for that project. |
@@ -792,7 +792,7 @@ to closed files, but the marks of such a file are right when it is opened.
   bounded background reads and diagnostic reopen navigation are implemented.
 - Cargo supports discovery, scoped Build/Run/Test/Stop, diagnostics and editable
   source navigation. Every project has named build configurations (Cargo
-  projects start with Debug and Release) and named run configurations. The
+  projects start with Debug and Release) and named run and test configurations. The
   toolbar selectors and the Run menu choose the active ones; Run > Edit
   Configurations… (Alt+Shift+F10) opens a dialog that creates, duplicates,
   renames, edits and deletes them. Every action plans through one path that
@@ -805,7 +805,8 @@ to closed files, but the marks of such a file are right when it is opened.
   what the selected test printed. Enter opens the place of a failure, or the
   test. Rerun Tests (Shift+F6) and Rerun Failed Tests (Ctrl+Shift+F6) repeat
   the run's project and options. Rerun All and Rerun Failed, with the number of
-  failures, are buttons at the top of the pane. Output that the harness did not report in a
+  failures, are buttons at the top of the pane, and so is Save as Configuration…, which
+  keeps the run under a name. Output that the harness did not report in a
   recognized form is flagged, not guessed.
 - Run at Cursor and Test at Cursor use rust-analyzer runnables for the active
   Rust document in an open Cargo project. The innermost runnable supplies the
@@ -1170,7 +1171,7 @@ brings the default back.
   release or a custom profile the workspace manifest declares), features,
   all features, no default features, the target triple and extra Cargo
   arguments. Cargo projects start with Debug (dev) and Release (release);
-  the last build configuration cannot be deleted, nor one a run
+  the last build configuration cannot be deleted, nor one a run or test
   configuration pins.
 - **Run configurations.** A run configuration names a binary, example or test
   target, its program or test arguments, a working directory, its environment,
@@ -1179,9 +1180,24 @@ brings the default back.
   Test Results. Without one, the "Selection" choice runs the target last
   clicked in Projects, which it names with its package when the project has
   several and its project, such as `Selection: bin app (app, workspace)`. Run
-  is unavailable for a project whose default members have no binary. Build and
-  Test always use the selected scope with the active build configuration.
-- **Toolbar.** Build and Run stand before the selectors they use and wrap with
+  is unavailable for a project whose default members have no binary. Build always
+  uses the selected scope with the active build configuration.
+- **Test configurations.** A test configuration names the tests of the project, of some
+  units, of one target or of one module of a target, or single tests by name, with
+  harness arguments, a working directory, an environment, needed features and optionally
+  a pinned build configuration. It holds one run, so tests of several targets are named
+  one by one, and several whole targets or modules need a configuration each. Test and
+  Test with Coverage use the active one; the "Selection" choice stands for what is
+  selected in Projects. Test in the menu of a project tree always tests the row under
+  the pointer. A module is listed again for each run, so new tests in it run too. A
+  named test without a result, such as one that was renamed, makes the run incomplete
+  and is named in Test Results. A coverage run takes the names of one module or list
+  up to 512 KiB, and refuses more.
+- **Save as Configuration.** The button in Test Results asks for a name and keeps the run
+  that is shown: its tests, arguments, features, variables, directory and the build
+  configuration that it used. Variables and folders of this computer stay on it. The new
+  configuration is not chosen by itself.
+- **Toolbar.** Build, Run and Test stand before the selectors they use and wrap with
   them in a narrow window. Their tooltips and semantic values say what they
   would start, such as `Run Slow greeting: bin slow (slow, workspace) with Debug`,
   with the shortcut. A choice Run cannot start, such as a library, is marked
@@ -1194,7 +1210,7 @@ brings the default back.
   folders that tell them apart.
 - **Toolbar tests.** `plugins/projects/tests/projects.rs` checks the
   selector's labels, the reason a library cannot run and what Build, Run
-  and Test say for the selection and for a run configuration; a unit test
+  and Test say for the selection and for a run or test configuration; a unit test
   in `crates/workbench/src/workbench/render.rs` checks the folders tabs
   show.
 - **Cargo options.** Debug passes `--profile=dev` (Cargo would otherwise
@@ -1231,7 +1247,7 @@ brings the default back.
   configuration in use has changed there, nothing starts and the status bar says so. Build Output starts with `Configuration: NAME` and the
   command, with the working directory and variables; values stored on this
   machine are shown as `<value on this machine>`.
-- **Storage.** Shared configurations are `[[build]]` and `[[run]]` tables of
+- **Storage.** Shared configurations are `[[build]]`, `[[run]]` and `[[test]]` tables of
   `.retrowork/project.toml`. People may edit them by hand; the dialog writes
   them with `toml_edit`, changing only values that differ, so comments and
   layout stay. A change in the dialog counts at once and is written after that. If another
@@ -1257,7 +1273,9 @@ brings the default back.
 - **Missing targets.** A run configuration whose target the project does not
   have now, such as on another branch, stays in the file. Edit Configurations
   marks it `target missing`, and it can be changed or deleted there. The Run
-  selector offers it again when the target is back.
+  selector offers it again when the target is back. A test configuration whose package
+  or target is missing, or that names more than one run can have, is kept in the same
+  way and marked `cannot run now`.
 - **Rust analysis.** rust-analyzer gets the features, all-features and
   no-default-features choice, target triple and environment of the active
   build configuration of the project that holds the file. Switching or
@@ -1265,7 +1283,7 @@ brings the default back.
   including unsaved text, are sent again.
 - **Limits.** Cargo may still refuse features of packages a command does not
   build, which it reports in Build Output. Profiles defined only in `.cargo/config.toml` are
-  not offered. Ninja projects have no build or run configurations; their
+  not offered. Ninja projects have no build, run or test configurations; their
   selectors and Edit Configurations are disabled with that reason. The shared
   file may have up to 64 KiB.
 - **Tests.** `plugins/projects/tests/projects.rs` (scripted provider: active
@@ -1278,7 +1296,9 @@ brings the default back.
   run configuration with a pinned build configuration, manifests unchanged,
   hand-edited unknown profile, feature, triple and launch target, refused
   overriding Cargo arguments, a test run configuration whose test reads a
-  file from its working directory in the `directories` fixture), unit
+  file from its working directory in the `directories` fixture, three tests of two
+  packages saved as a test configuration and measured with coverage), a headless test
+  that saves, chooses and restarts with mouse and keyboard, unit
   tests in `plugins/cargo/src/lib.rs` and the native XTEST scenario
   `cargo-configuration-and-test-results`. No performance run was made.
 
@@ -1852,8 +1872,8 @@ the `PopupMenu` of the component library's `menu` module.
 **Limits.** Only docked tree and table views have context menus; log tables
 and other document tables do not. The Menu key does nothing while the selected
 item is scrolled out of view. A disabled item shows its reason beside its
-title. Run keeps running the active run configuration's target when one is
-chosen, whichever node was clicked. The items have no shortcuts of their own;
+title. Run and Test start the node that was clicked, also when a configuration
+is chosen. The items have no shortcuts of their own;
 the component's Ctrl+X, Ctrl+C and Ctrl+V are unchanged.
 
 A headless test runs a module's tree and list menus by pointer, Menu key,

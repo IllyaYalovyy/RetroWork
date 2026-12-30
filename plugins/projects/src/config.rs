@@ -83,6 +83,9 @@ pub struct ProjectConfig {
     /// Named run configurations, as `[[run]]` tables.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub run: Vec<toml::Table>,
+    /// Named test configurations, as `[[test]]` tables.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub test: Vec<toml::Table>,
 }
 impl ProjectConfig {
     /// Constructs metadata for a newly discovered project.
@@ -94,6 +97,7 @@ impl ProjectConfig {
             roots,
             build: Vec::new(),
             run: Vec::new(),
+            test: Vec::new(),
         }
     }
 

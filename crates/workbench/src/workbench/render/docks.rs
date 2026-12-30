@@ -263,10 +263,11 @@ impl Workbench {
                         cx,
                     )),
             )
-            // Words are too wide to stand beside the tabs of a narrow dock.
+            // Words are too wide to stand beside the tabs of a narrow dock, where they can
+            // also need more than one line.
             .when(!words.is_empty(), |dock| {
-                let line = Self::beside_tabs().flex_none().px_1().gap_1();
-                dock.child(line.children(words))
+                let lines = Self::beside_tabs().h_auto().flex_none().flex_wrap();
+                dock.child(lines.px_1().py_0p5().gap_1().children(words))
             })
             .child(
                 div()

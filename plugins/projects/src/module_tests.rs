@@ -6,10 +6,10 @@ use retrowork_host::task::{OutputLine, Stream};
 
 use crate::ProjectProvider;
 
-/// Collects only test paths directly descended from the selected module.
-/// Listing text from Cargo and unrelated test names do not enter the selection.
+/// Collects only the tests that the provider finds in the selected module. Other text of
+/// the listing and unrelated test names do not enter the selection.
 pub(crate) struct Listing {
-    prefix: String,
+    module: String,
     names: BTreeSet<String>,
     bytes: usize,
     overflow: bool,
@@ -17,13 +17,8 @@ pub(crate) struct Listing {
 
 impl Listing {
     pub(crate) fn new(module: &str) -> Self {
-        let path = module
-            .split("::")
-            .map(|part| part.strip_prefix("r#").unwrap_or(part))
-            .collect::<Vec<_>>()
-            .join("::");
         Self {
-            prefix: format!("{path}::"),
+            module: module.to_owned(),
             names: BTreeSet::new(),
             bytes: 0,
             overflow: false,
@@ -39,7 +34,10 @@ impl Listing {
         let Some(name) = provider.listed_test(line) else {
             return true;
         };
-        if !self.overflow && name.starts_with(&self.prefix) && !self.names.contains(name) {
+        if !self.overflow
+            && !self.names.contains(name)
+            && provider.is_test_in_module(&self.module, name)
+        {
             self.bytes += name.len();
             if self.names.len() >= MAX_TESTS || self.bytes > 2 * 1024 * 1024 {
                 self.overflow = true;

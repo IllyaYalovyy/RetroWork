@@ -4,12 +4,12 @@
 use super::*;
 use config::{CONFIG_PATH, LogicalRoot, ProjectConfig};
 use configuration_set::{Set, SharedChange};
-use configurations::{KeepLocal, Kind, Local, SaveLocal};
+use configurations::{KeepLocal, Kind, Launched, Local, SaveLocal};
 use retrowork_host::work::Told;
 use serde_json::{Value, json};
 
 use crate::{
-    ActionId, BuildConfiguration, Project, ProjectProvider, RunConfiguration,
+    ActionId, BuildConfiguration, Project, ProjectProvider, Scope,
     window::configuration_set::launchable,
 };
 
@@ -17,7 +17,7 @@ use crate::{
 /// be read.
 pub(crate) type SharedRead = Result<Option<String>, String>;
 
-/// Tells the user why a run configuration cannot run now, and that it is kept.
+/// Tells the user why a configuration cannot run now, and that it is kept.
 pub(crate) fn kept(reason: &str) -> String {
     format!("{CONFIG_PATH}: {reason}. It is kept.")
 }
@@ -82,11 +82,8 @@ impl Configured {
         });
         let problems = match set {
             Ok(set) => {
-                let missing = set
-                    .runs
-                    .iter()
-                    .filter_map(|run| run.missing_target(project));
-                let problems = missing.map(|reason| kept(&reason)).collect();
+                let missing = set.missing(project);
+                let problems = missing.iter().map(|reason| kept(reason)).collect();
                 configured.set = set;
                 problems
             }
@@ -130,30 +127,35 @@ impl Configured {
         effective
     }
 
-    /// The environment of `run`, with the values of this machine added.
-    pub(crate) fn run_environment(&self, run: &RunConfiguration) -> BTreeMap<String, String> {
-        let mut environment = run.environment.clone();
-        if let Some(local) = self.local.run_environment.get(&run.name) {
+    /// The variables of `launched`, with the values of this machine added.
+    pub(crate) fn environment(&self, launched: Launched<'_>) -> BTreeMap<String, String> {
+        let mut environment = launched.environment.clone();
+        if let Some(local) = self.local.environments(launched.kind).get(launched.name) {
             environment.extend(local.clone());
         }
         environment
     }
 
     /// Names of the variables whose values come from this machine, for
-    /// `build` and `run`. Their values are not shown.
-    pub(crate) fn local_names(&self, build: Option<&str>, run: Option<&str>) -> BTreeSet<String> {
-        let build = build.and_then(|name| self.local.build_environment.get(name));
-        let run = run.and_then(|name| self.local.run_environment.get(name));
-        (build.into_iter().chain(run))
+    /// `build` and `launched`. Their values are not shown.
+    pub(crate) fn local_names(
+        &self,
+        build: Option<&str>,
+        launched: Option<Launched<'_>>,
+    ) -> BTreeSet<String> {
+        let build = build.map(|name| (Kind::Build, name));
+        let launched = launched.map(|launched| (launched.kind, launched.name));
+        (build.into_iter().chain(launched))
+            .filter_map(|(kind, name)| self.local.environments(kind).get(name))
             .flat_map(|environment| environment.keys().cloned())
             .collect()
     }
 
-    /// Where `run` launches: the directory of this machine, the shared one
-    /// under `root`, or `None` for the root.
-    pub(crate) fn working_directory(&self, run: &RunConfiguration, root: &Path) -> Option<PathBuf> {
-        (self.local.run_directory.get(&run.name).cloned())
-            .or_else(|| run.working_directory.as_ref().map(|path| root.join(path)))
+    /// Where `launched` starts: the directory of this machine, the shared one
+    /// under `root`, or `None` for the usual one.
+    pub(crate) fn working_directory(&self, launched: Launched<'_>, root: &Path) -> Option<PathBuf> {
+        (self.local.directory(launched.kind, launched.name).cloned())
+            .or_else(|| launched.working_directory.map(|path| root.join(path)))
     }
 }
 
@@ -163,7 +165,7 @@ pub(crate) type Change<'a> =
     dyn FnOnce(&mut Set, &mut Local, &Project) -> Result<String, String> + 'a;
 
 impl State {
-    /// What Run starts without a run configuration: what is selected in
+    /// What Run and Test start without a configuration of their own: what is selected in
     /// Projects, with its project, such as `bin app (workspace)`.
     fn selection(&self) -> Option<String> {
         let current = self.active.current.as_ref()?;
@@ -175,10 +177,16 @@ impl State {
 }
 
 impl Session {
-    /// Why run configuration `name` cannot run now, if its target is missing.
-    fn missing_target(&self, name: &str) -> Option<String> {
+    /// Why the configuration `name` cannot run now, if it names what the project does not
+    /// have.
+    fn missing(&self, kind: Kind, name: &str) -> Option<String> {
         let project = &self.current.as_ref()?.project;
-        self.configured.set.run(name)?.missing_target(project)
+        let set = &self.configured.set;
+        match kind {
+            Kind::Build => None,
+            Kind::Run => set.run(name)?.missing_target(project),
+            Kind::Test => set.test(name)?.problem(project),
+        }
     }
 }
 
@@ -308,10 +316,9 @@ impl ProjectWorkspace {
                         configured.roots = config.roots;
                         session.refresh.want_tree();
                     }
-                    for run in &set.runs {
-                        if !configured.set.runs.contains(run)
-                            && let Some(reason) = run.missing_target(project)
-                        {
+                    let known = configured.set.missing(project);
+                    for reason in set.missing(project) {
+                        if !known.contains(&reason) {
                             cx.shell.output().append(kept(&reason), Tone::Warning);
                         }
                     }
@@ -452,7 +459,7 @@ impl ProjectWorkspace {
     }
 
     /// Makes the configuration `name` of `kind` the active one; `None`
-    /// chooses the selected target instead of a run configuration.
+    /// chooses what is selected in Projects instead of a run or test configuration.
     pub(crate) fn choose(
         &self,
         kind: Kind,
@@ -461,33 +468,34 @@ impl ProjectWorkspace {
     ) -> Result<(), CommandError> {
         let description = {
             let mut state = self.state.borrow_mut();
-            if let (Kind::Run, Some(name)) = (kind, &name)
-                && let Some(reason) = state.active.missing_target(name)
+            if let Some(reason) = name
+                .as_ref()
+                .and_then(|name| state.active.missing(kind, name))
             {
                 return Err(CommandError::Failed(reason));
             }
             let selection = state.selection().unwrap_or_else(|| "No project".into());
             let configured = &mut state.active.configured;
-            let description = match (kind, name) {
-                (Kind::Build, Some(name)) if configured.set.build(&name).is_some() => {
-                    configured.local.active_build = Some(name.clone());
-                    format!("Build configuration: {name}")
+            let word = match kind {
+                Kind::Build => "Build",
+                Kind::Run => "Run",
+                Kind::Test => "Test",
+            };
+            let description = match &name {
+                Some(name) if configured.set.has(kind, name) => {
+                    format!("{word} configuration: {name}")
                 }
-                (Kind::Run, Some(name)) if configured.set.run(&name).is_some() => {
-                    configured.local.active_run = Some(name.clone());
-                    format!("Run configuration: {name}")
+                None if kind != Kind::Build => {
+                    format!("{word} configuration follows the selection: {selection}")
                 }
-                (Kind::Run, None) => {
-                    configured.local.active_run = None;
-                    format!("Run configuration follows the selection: {selection}")
-                }
-                (_, name) => {
+                _ => {
                     return Err(CommandError::Failed(format!(
                         "there is no such configuration: {}",
                         name.unwrap_or_default()
                     )));
                 }
             };
+            *configured.local.active_mut(kind) = name;
             self.keep_local(
                 configured.local_path.as_deref(),
                 &configured.local,
@@ -506,8 +514,9 @@ impl ProjectWorkspace {
     }
 
     /// The configurations a selector of `kind` offers, with the active one
-    /// marked, and run choices that cannot start marked with the reason. A run
-    /// configuration whose target is missing is not offered.
+    /// marked, and those that cannot start marked with the reason. The first run and test
+    /// choice is what is selected in Projects. A configuration that names what the project
+    /// does not have is not offered.
     pub(crate) fn choices(&self, kind: Kind) -> Vec<Choice> {
         let state = self.state.borrow();
         let session = &state.active;
@@ -526,8 +535,12 @@ impl ProjectWorkspace {
                     .map(|build| choice(&build.name, Some(build.name.as_str()) == active, None))
                     .collect()
             }
-            Kind::Run => {
-                let active = configured.local.active_run.as_deref();
+            Kind::Run | Kind::Test => {
+                let active = configured.local.active(kind);
+                let action = match kind {
+                    Kind::Test => ActionId::TEST,
+                    _ => ActionId::RUN,
+                };
                 let default = Choice {
                     id: "selected-target".into(),
                     label: (state.selection()).map_or_else(
@@ -536,19 +549,23 @@ impl ProjectWorkspace {
                     ),
                     args: json!({ "name": null }),
                     selected: active.is_none(),
-                    unavailable: Self::supported_in(session, &ActionId::RUN, &session.scope).err(),
+                    unavailable: Self::supported_in(session, &action, &session.scope).err(),
                 };
-                let present = (configured.set.runs.iter())
-                    .filter(|run| session.missing_target(&run.name).is_none());
-                let configured_runs = present.map(|run| {
-                    let unavailable = Self::configured_launch(session, run)
+                let present = (configured.set.names(kind).into_iter())
+                    .filter(|name| session.missing(kind, name).is_none());
+                let own = present.map(|name| {
+                    let launch = match kind {
+                        Kind::Test => Self::configured_test(session, name),
+                        _ => Self::configured_run(session, name),
+                    };
+                    let unavailable = launch
                         .and_then(|(action, launch)| {
                             Self::supported_in(session, &action, &launch.scope)
                         })
                         .err();
-                    choice(&run.name, Some(run.name.as_str()) == active, unavailable)
+                    choice(name, Some(name) == active, unavailable)
                 });
-                std::iter::once(default).chain(configured_runs).collect()
+                std::iter::once(default).chain(own).collect()
             }
         }
     }
@@ -572,6 +589,9 @@ impl ProjectWorkspace {
             })
         {
             return Err(format!("{} has nothing to launch", project.name));
+        }
+        if kind == Kind::Test {
+            return Self::supported_in(session, &ActionId::TEST, &Scope::Project);
         }
         Ok(())
     }
