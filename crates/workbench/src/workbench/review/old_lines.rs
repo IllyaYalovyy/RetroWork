@@ -81,6 +81,14 @@ impl OldSource {
 /// fold arrows.
 const NUMBER_MARGIN: Pixels = gpui::px(24.);
 
+/// Where the editor draws the first column of its text, which is left of its
+/// view when it is scrolled sideways. `None` before its first layout.
+fn first_column(state: &EditorState) -> Option<Pixels> {
+    // The bounds of the text include the scrolling, those of the view do not.
+    let origin = state.text_origin_offset()?;
+    Some(state.input_bounds().left() + origin + state.scroll_offset().x)
+}
+
 /// Paints lines of `source` over the editor `input`: each of `rows` is a
 /// zero-based line and the distance of its row from the top of the editor.
 /// `look` tells which bytes and lines are marked, and how. The lines have their
@@ -99,7 +107,7 @@ pub(super) fn old_lines(
         |_, _, _| {},
         move |bounds, (), window, cx| {
             let state = input.read(cx);
-            let (Some(text), Some(origin)) = (state.text_bounds(), state.text_origin_offset())
+            let (Some(left), Some(origin)) = (first_column(state), state.text_origin_offset())
             else {
                 return;
             };
@@ -119,7 +127,6 @@ pub(super) fn old_lines(
                 underline: None,
                 strikethrough: None,
             };
-            let left = text.left() + origin + state.scroll_offset().x;
             let gutter_end = view.left() + origin;
             for (line, down) in rows {
                 let top = bounds.top() + gpui::px(down as f32);
@@ -173,4 +180,46 @@ pub(super) fn old_lines(
     )
     .absolute()
     .inset_0()
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{TestAppContext, component::input::Editor};
+
+    use super::*;
+
+    struct Page(Entity<EditorState>);
+
+    impl Render for Page {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(Editor::new(&self.0))
+        }
+    }
+
+    /// The old lines stand in the columns of the text around them however far
+    /// that is scrolled.
+    #[gpui::test]
+    fn old_lines_start_where_the_editor_starts_its_lines(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (page, cx) = cx.add_window_view(|window, cx| {
+            let input = cx.new(|cx| EditorState::new(window, cx).line_number(true));
+            input.update(cx, |state, cx| {
+                state.set_soft_wrap(false, window, cx);
+                state.set_value("long ".repeat(500), window, cx);
+            });
+            Page(input)
+        });
+        let input = page.read_with(cx, |page, _| page.0.clone());
+        for sideways in [0., -10., -600.] {
+            input.update(cx, |state, cx| {
+                state.set_scroll_offset(point(gpui::px(sideways), gpui::px(0.)), cx);
+            });
+            cx.run_until_parked();
+            input.read_with(cx, |state, _| {
+                assert_eq!(state.scroll_offset().x, gpui::px(sideways));
+                let drawn = state.range_to_bounds(&(0..1)).map(|bounds| bounds.left());
+                assert_eq!(first_column(state), drawn);
+            });
+        }
+    }
 }
