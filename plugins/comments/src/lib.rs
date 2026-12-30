@@ -29,8 +29,9 @@
 //! becomes a reply there. It reads the project and changes nothing.
 //!
 //! It can also review the changes in front, or code that the user chooses: a
-//! file, a module, a folder or the whole project. What it finds becomes
-//! comments. Those on critical mistakes stand out.
+//! file, a module, a folder or the whole project. The user chooses the topics
+//! that it looks for, too. What it finds becomes comments. Those on critical
+//! mistakes stand out.
 //!
 //! The view model of the pane is native. The module of the comments view draws
 //! it.
@@ -46,12 +47,14 @@ mod follow;
 mod keep;
 mod store;
 mod thread;
+mod topic;
 #[cfg(feature = "window")]
 mod window;
 
 use retrowork_host::work::Works;
 
 pub use thread::{Remark, ThreadId};
+pub use topic::Topic;
 
 #[cfg(feature = "window")]
 pub use window::*;

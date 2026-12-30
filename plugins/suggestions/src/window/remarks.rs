@@ -561,6 +561,7 @@ impl Remarks {
             by: self.assistant.signature(MODEL).unwrap_or_default(),
             text: remark.text.clone(),
             critical: remark.critical,
+            topic: Some(retrowork_comments::Topic::Mistake),
         };
         self.comments.add_remark(path, row..row + 1, comment, shell)
     }

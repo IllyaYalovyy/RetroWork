@@ -41,9 +41,10 @@ use crate::{
     store::Home,
     thread::{Author, Change, Entry, Remark, Thread, ThreadId},
     window::{
+        aim::Choices,
         ask,
         documents::{File, ICON, Open},
-        review,
+        review::{self, Compared},
     },
 };
 
@@ -93,8 +94,10 @@ struct State {
     questions: BTreeMap<ThreadId, Question>,
     /// The review by the assistant, until it ends.
     review: Option<Review>,
-    /// The dialog in which the user chooses code for a review.
+    /// The dialog in which the user chooses what is reviewed.
     choice: Choice,
+    /// What reviews look for.
+    choices: Choices,
     /// How many questions there were.
     asked: u64,
     /// Drafts of the last session whose threads were not read yet.
@@ -281,22 +284,11 @@ impl State {
         Ok((open, session.cursor().line - 1, places))
     }
 
-    /// A changed file with the text that its editor has, and whether the file
-    /// on disk is older.
-    fn edited(&self, file: &ReviewFile, shell: &Shell) -> (ReviewFile, bool) {
+    /// Compares a changed file with its base, by the text that its editor has.
+    fn compared(&self, file: &ReviewFile, shell: &Shell) -> Compared {
         let open = (self.documents.iter())
             .find(|(document, open)| open.path == file.file && is_unsaved(**document, shell));
-        let Some((_, open)) = open else {
-            return (file.clone(), false);
-        };
-        let text: Arc<str> = open.text.to_string().into();
-        let changes = file.changes_to(&text);
-        let edited = ReviewFile {
-            working: Some(text),
-            changes: changes.into(),
-            ..file.clone()
-        };
-        (edited, true)
+        Compared::new(file, open.map(|(_, open)| open.text.to_string().into()))
     }
 
     /// The open document in which the lines of a thread are, or could be.
@@ -894,6 +886,7 @@ impl Comments {
     ) {
         let mut thread = Thread::new(path, lines);
         thread.critical = remark.critical;
+        thread.topic = remark.topic;
         let kept = state.kept.entry(home.name.clone()).or_default();
         kept.threads.insert(id.clone(), thread);
         self.change(state, vec![(id, Change::Say(remark.entry(now())))]);
@@ -1646,6 +1639,7 @@ impl SessionState for Comments {
             "all_files": state.scope == Scope::All,
             "show_resolved": state.show_resolved,
             "drafts": drafts,
+            "review": state.choices,
         })
     }
 
@@ -1655,6 +1649,7 @@ impl SessionState for Comments {
             state.scope = Scope::All;
         }
         state.show_resolved = saved["show_resolved"] == Value::Bool(true);
+        state.choices = serde_json::from_value(saved["review"].clone()).unwrap_or_default();
         state.saved_drafts = serde_json::from_value(saved["drafts"].clone()).unwrap_or_default();
         state.revision += 1;
     }
@@ -1787,6 +1782,7 @@ mod tests {
             more: 1,
             resolved: true,
             critical: false,
+            topic: None,
             entries: vec![Said {
                 written: now(),
                 author: "You".into(),

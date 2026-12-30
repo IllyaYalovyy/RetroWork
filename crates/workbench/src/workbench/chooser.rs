@@ -8,11 +8,15 @@ use gpui::{
     component::{
         IndexPath, Selectable as _,
         command::{Command, CommandItem, CommandState},
+        input::Enter,
         kbd::Kbd,
     },
 };
 use palette::{key_text, marked};
 use retrowork_platform::{ChooserCommand, ChooserModel, ChooserRow};
+
+/// The most room that fields below the list take in a window of ordinary width.
+const FIELDS_HEIGHT: f32 = 96.;
 
 /// The list while it is open.
 pub(super) struct OpenChooser {
@@ -64,6 +68,7 @@ impl Workbench {
         };
         self.platform.close_dialog();
         window.close_dialog(cx);
+        self.forget_form(&chooser.view);
         let view = chooser.view.as_str();
         (self.platform.shell_mut().trace_mut()).record("dialog.closed", view);
         // Key dispatch can redraw before a next-frame callback runs.
@@ -92,10 +97,18 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let model = self.chooser_model()?;
+        let mut model = self.chooser_model()?;
         let chooser = self.chooser.as_ref()?;
         let state = chooser.state.clone();
         let prefix = format!("view.{}", chooser.view);
+        let target = ViewTarget::View(chooser.view.clone());
+        let fields: Vec<_> = (std::mem::take(&mut model.fields).into_iter())
+            .map(|field| self.list_field(&prefix, &target, field, window, cx))
+            .collect();
+        let room = match fields.is_empty() {
+            true => px(0.),
+            false => px(FIELDS_HEIGHT),
+        };
         let query = state.read(cx).query(cx);
         let highlighted = (state.read(cx).selected_index()).map_or(0, |index| index.row);
         let rows = (model.rows.iter().enumerate()).map(|(index, row)| {
@@ -108,7 +121,12 @@ impl Workbench {
             .items(rows)
             .filterable(false)
             .bordered(false)
-            .max_h(self.palette_choices.bounds(window.viewport_size().height).1)
+            .max_h(
+                (self
+                    .palette_choices
+                    .bounds(window.viewport_size().height - room))
+                .1,
+            )
             .placeholder(model.placeholder.clone())
             .empty({
                 let text = model.empty_hint.clone();
@@ -148,6 +166,7 @@ impl Workbench {
                 this.submit_chooser(window, cx);
             }))
             .child(list)
+            .children((!fields.is_empty()).then(|| self.chooser_fields(fields, cx)))
             .child(self.chooser_footer(&prefix, &model, cx))
             // The search field is the list's first row.
             .child(
@@ -165,6 +184,23 @@ impl Workbench {
                     ),
             );
         Some(chooser.into_any_element())
+    }
+
+    /// The values that go along with the chosen row.
+    fn chooser_fields(&self, fields: Vec<Div>, cx: &mut Context<Self>) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .border_t_1()
+            .border_color(border())
+            .text_size(px(FONT_SIZE))
+            .on_action(cx.listener(|this, _: &Enter, window, cx| {
+                this.submit_chooser(window, cx);
+            }))
+            .children(fields)
     }
 
     /// What the module says about the rows, and the commands it offers.

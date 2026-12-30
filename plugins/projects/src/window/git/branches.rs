@@ -164,6 +164,7 @@ impl Choice {
                 }
                 Some(Ok(_)) => "No branch matches".to_owned(),
             },
+            fields: Vec::new(),
             summary,
             commands: match self.operation {
                 Operation::Switch => vec![new],

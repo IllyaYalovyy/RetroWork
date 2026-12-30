@@ -1,5 +1,6 @@
 //! What only a window needs.
 
+mod aim;
 mod ask;
 mod code;
 mod comments;
@@ -32,7 +33,7 @@ use pane::{PaneEvent, PaneModel, Reviewed};
 pub const MODULE_ID: &str = "retrowork.comments";
 /// The view that lists comments.
 pub const VIEW_COMMENTS: &str = "comments.list";
-/// The dialog in which the user chooses code for a review.
+/// The dialog in which the user chooses what is reviewed, and for which topics.
 pub const VIEW_REVIEW: &str = "comments.review-code";
 /// Shows the comments. With `{"file": path}` it goes to the first open one of that
 /// file.
@@ -47,7 +48,8 @@ pub const COMMAND_PREVIOUS: &str = "comments.previous";
 pub const COMMAND_RESOLVE: &str = "comments.resolve";
 /// Has the assistant answer the comment at the caret.
 pub const COMMAND_ASK: &str = "comments.ask";
-/// Has the assistant comment on the changes of the review in front.
+/// Lets the user choose what the assistant reviews, the changes of the review in front
+/// first.
 pub const COMMAND_REVIEW: &str = "comments.review";
 /// Lets the user choose code that the assistant reviews. With `{"tree": true}`
 /// the highlighted row of a project tree is offered first.
@@ -95,7 +97,7 @@ impl Module for CommentsModule {
         cx.view_on_demand(&view)?;
         cx.view(
             ViewId::literal(VIEW_REVIEW),
-            "Review Code",
+            "Review",
             ViewLocation::Dialog,
             0,
             Rc::new(Choices(Rc::clone(&comments))),
@@ -241,11 +243,13 @@ fn contribute_reviews(
 ) -> Result<(), ActivationError> {
     let changes = CommandId::literal(COMMAND_REVIEW);
     let (known, asked) = (Rc::clone(comments), Rc::clone(comments));
-    let title = "Have Assistant Review Changes";
+    let title = "Have Assistant Review Changes…";
     cx.register_command(
-        CommandDefinition::new(changes.clone(), title, move |cx| asked.review(cx.shell))
-            .available_when(move |shell, _, _| known.can_review(shell))
-            .hide_when_unavailable(),
+        CommandDefinition::new(changes.clone(), title, move |cx| {
+            asked.choose_changes(cx.shell)
+        })
+        .available_when(move |shell, _, _| known.can_review(shell))
+        .hide_when_unavailable(),
     )?;
     cx.command_keywords(&changes, &["claude", "ai", "diff", "check"])?;
     let menu = MenuId::literal(MENU_REVIEW);
@@ -288,6 +292,7 @@ impl ViewProvider for Choices {
         match event {
             ViewEvent::FilterChanged(typed) => self.0.narrow_choices(typed),
             ViewEvent::RowActivate(index) => return self.0.choose(index, cx.shell),
+            ViewEvent::FieldChanged(field, input) => self.0.choose_aim(&field, input),
             // Nothing was listed when Enter was pressed.
             ViewEvent::InputSubmitted(_) => return self.0.choose(0, cx.shell),
             _ => {}
@@ -327,7 +332,7 @@ impl NativeProvider for Pane {
             }
             PaneEvent::Ask(id) => comments.ask(id, cx.shell),
             PaneEvent::StopAsking(id) => comments.stop_asking(id),
-            PaneEvent::Review(Reviewed::Changes) => return comments.review(cx.shell),
+            PaneEvent::Review(Reviewed::Changes) => return comments.choose_changes(cx.shell),
             PaneEvent::Review(Reviewed::Code) => return comments.choose_code(false, cx.shell),
             PaneEvent::ReviewAgain => return comments.review_again(cx.shell),
             PaneEvent::StopReview => comments.stop_review(),

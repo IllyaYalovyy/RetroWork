@@ -192,6 +192,10 @@ with a digest of its path. Each comment is a JSON file in it:
 - `critical` is true if the lines do great harm as they are: they destroy data,
   open a security hole or make the program crash in ordinary use. Such a comment
   is red, and its file comes first. Use it rarely, or it means nothing.
+- `topic` tells what a remark of a review is about, and the card names it:
+  `mistake`, `concurrency`, `performance`, `naming`, `structure`, `idiom`,
+  `nitpick`, or `requested` for what the user asked for in their own words. It can
+  be left out.
 
 To reply, read the file, add an entry, write the result to a new file and
 rename it over the old one. The file name of a new comment is free, except

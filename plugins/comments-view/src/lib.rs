@@ -55,6 +55,9 @@ const REPORT: &str = "report";
 const TEXT: f32 = 13.;
 const SMALL: f32 = 12.;
 
+/// A longer text, in bytes, gets the whole width of a narrow pane.
+const LONG_REPORT: usize = 80;
+
 /// Longer lines are hard to read.
 const WIDEST_CARD: f32 = 920.;
 
@@ -349,7 +352,7 @@ impl ViewRenderer for CommentsRenderer {
         let review = (model.review.as_ref()).map(|asked| {
             let events = (PaneEvent::ReviewAgain, PaneEvent::StopReview);
             let id = match asked {
-                Asked::Done(_) => REPORT,
+                Asked::Done { .. } => REPORT,
                 Asked::Working(_) | Asked::Failed(_) => REVIEW,
             };
             (div().px_2()).child(cards.asked(id, asked, events, context.app))
@@ -506,17 +509,14 @@ impl Cards {
         let control = Control::new(ADD, Role::Button, label).disabled_reason(reason);
         let add = self.observed(add, control, PaneEvent::Add);
         let offered = (model.assistant.as_deref().zip(model.reviews))
-            .filter(|_| matches!(model.review, None | Some(Asked::Done(_))));
+            .filter(|_| matches!(model.review, None | Some(Asked::Done { .. })));
         let review = offered.map(|(assistant, reviewed)| {
-            let (label, tooltip) = match reviewed {
-                Reviewed::Changes => (
-                    format!("Review with {assistant}"),
-                    format!("{assistant} comments on the changes in front"),
-                ),
-                Reviewed::Code => (
-                    format!("Review with {assistant}…"),
-                    format!("{assistant} comments on a file, a module, a folder or the project"),
-                ),
+            let label = format!("Review with {assistant}…");
+            let tooltip = match reviewed {
+                Reviewed::Changes => format!("{assistant} comments on the changes in front"),
+                Reviewed::Code => {
+                    format!("{assistant} comments on a file, a module, a folder or the project")
+                }
             };
             let button = Button::new(REVIEW)
                 .icon(IconName::MessageSquareDiff)
@@ -701,9 +701,14 @@ impl Cards {
             Code::Missing => Some(("not in the file", theme.danger)),
         };
         let critical = (card.critical && !card.resolved).then_some(("critical", theme.danger));
+        let topic = (card.topic).map(|topic| (topic.name(), theme.muted_foreground));
         let resolved = card.resolved.then_some(("resolved", theme.success));
-        let tags = (critical.into_iter().chain(state).chain(resolved))
-            .map(|(text, color)| self.tag(index, text, color));
+        let tags = (critical
+            .into_iter()
+            .chain(topic)
+            .chain(state)
+            .chain(resolved))
+        .map(|(text, color)| self.tag(index, text, color));
         let started = !card.entries.is_empty();
         let attach = (card.state != Code::Same)
             .then(|| self.target.clone().ok())
@@ -793,20 +798,27 @@ impl Cards {
                 ];
                 (problem, theme.danger, None, buttons)
             }
-            Asked::Done(result) => {
-                let buttons = vec![button("dismiss", "Dismiss", stop)];
+            Asked::Done { result, held_back } => {
+                let mut buttons = vec![button("dismiss", "Dismiss", stop)];
+                if *held_back {
+                    buttons.insert(0, button("again", "Review from Scratch", again));
+                }
                 (result, theme.muted_foreground, None, buttons)
             }
         };
         let control = Control::new(id.to_owned(), Role::Text, text.clone());
+        // The buttons then come below. The text still shrinks to a narrower pane.
+        let width = if text.len() > LONG_REPORT { 280. } else { 0. };
         div()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap_1()
             .text_size(px(SMALL))
             .children(spinner)
             .child(
-                (div().relative().flex_1().min_w_0().text_color(color))
+                (div().relative().flex_1().flex_basis(px(width)).min_w_0())
+                    .text_color(color)
                     .child(text.clone())
                     .child(self.observer.observe(control)),
             )

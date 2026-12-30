@@ -70,6 +70,23 @@ struct OpenFile {
 /// since. They are known by their details, which all copies of a problem share.
 type Moved = HashMap<*const DiagnosticDetails, (TextPoint, bool)>;
 
+/// What a tool reports on a line of a file, in short.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reported {
+    /// The file.
+    pub file: PathBuf,
+    /// The line where it is now, counted from one.
+    pub line: usize,
+    /// How serious it is.
+    pub severity: Severity,
+    /// The name of the tool.
+    pub source: String,
+    /// The tool's name for problems of this kind, such as `dead_code`.
+    pub code: Option<String>,
+    /// The first line of the message.
+    pub message: String,
+}
+
 /// The problem that was chosen last.
 #[derive(Clone, Debug)]
 pub(super) struct Choice {
@@ -353,6 +370,38 @@ impl Session {
     fn found_mut(&mut self) -> impl Iterator<Item = &mut Diagnostic> {
         let background = (self.background_problems.iter_mut()).flat_map(|(_, problems)| problems);
         self.problems.iter_mut().chain(background)
+    }
+}
+
+impl ProjectWorkspace {
+    /// What the tools of all open projects and the language servers report on these
+    /// files, errors first.
+    pub fn reported_on(&self, files: &[PathBuf], shell: &Shell) -> Vec<Reported> {
+        let state = self.state.borrow();
+        let open = open_files(shell);
+        let moved = moved(&open);
+        let found = (std::iter::once(&state.active).chain(state.others.values()))
+            .flat_map(Session::found)
+            .map(|(problem, source)| Problem::reported(problem, source, None, &moved));
+        let analyzed = open.iter().flat_map(|file| {
+            (file.analysis.iter()).map(|problem| Problem::analyzed(problem, &file.path, None))
+        });
+        let is_on_them = |problem: &Problem| {
+            (problem.place).is_some_and(|(file, _)| files.iter().any(|wanted| wanted == file))
+        };
+        (ordered(found.chain(analyzed).filter(is_on_them)).iter())
+            .filter_map(|problem| {
+                let (file, point) = problem.place?;
+                Some(Reported {
+                    file: file.to_owned(),
+                    line: point.line,
+                    severity: problem.severity,
+                    source: problem.source.to_owned(),
+                    code: problem.details.code.clone(),
+                    message: problem.title().to_owned(),
+                })
+            })
+            .collect()
     }
 }
 

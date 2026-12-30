@@ -301,8 +301,12 @@ fn the_assistant_comments_on_the_changes_in_the_review(cx: &mut TestAppContext) 
     ui.press("end").unwrap();
     ui.type_text(" // Not saved").unwrap();
     ui.press("ctrl-alt-shift-c").unwrap();
-    ui.expect_text(&id("review"), "Review with Claude").unwrap();
+    ui.expect_text(&id("review"), "Review with Claude…")
+        .unwrap();
     ui.click(&id("review")).unwrap();
+    let changes = "of the review in front 3 files";
+    ui.expect_text(&reviewed(0), changes).unwrap();
+    ui.press("enter").unwrap();
     ui.expect_text_contains(&id("review"), "reads the changes")
         .unwrap();
     // The remarks stay with the changes, wherever the user is meanwhile.
@@ -312,8 +316,10 @@ fn the_assistant_comments_on_the_changes_in_the_review(cx: &mut TestAppContext) 
     fs::write(&go, "").unwrap();
     ui.expect_text(
         "status.message",
-        "Claude (sonnet) has 3 remarks on the changes, worth $0.050. The output has 1 remark on \
-         files outside of the project. It did not get 1 hidden file",
+        "Claude (sonnet) has 3 remarks on the changes. The output has 1 remark on files outside of \
+         the project. It read 2 files with 302 lines for mistakes, concurrency, performance, \
+         names, structure and idiom. Left out: 1 file that the assistant may not see. That is \
+         worth $0.050",
     )
     .unwrap();
     ui.expect_absent(&id("row.0")).unwrap();
@@ -347,12 +353,18 @@ fn the_assistant_comments_on_the_changes_in_the_review(cx: &mut TestAppContext) 
     assert!(!asked.contains("KEY=1"), "{asked}");
 }
 
-/// The user chooses code for a review: a folder in the tree, then selected lines
-/// in the editor. Remarks on critical mistakes come first.
+/// A row of the dialog in which the user chooses what is reviewed.
+fn reviewed(row: usize) -> String {
+    format!("view.comments.review-code.row.{row}")
+}
+
+/// The user chooses code for a review: a folder in one tree, the project in the
+/// other, then selected lines in the editor. They also choose what it looks for.
+/// Remarks on critical mistakes come first.
 #[gpui::test]
 fn the_assistant_reviews_code_that_the_user_chooses(cx: &mut TestAppContext) {
     let folder = tempfile::tempdir().unwrap();
-    let remark = |file: &str, line: usize, text: &str, critical: bool| serde_json::json!({ "file": file, "first_line": line, "last_line": line, "text": text, "critical": critical });
+    let remark = |file: &str, line: usize, text: &str, critical: bool| serde_json::json!({ "file": file, "first_line": line, "last_line": line, "topic": "mistake", "text": text, "critical": critical });
     let remarks = [
         remark("src/main.rs", 4, "`part` can be empty.", false),
         remark("src/steps.rs", 148, "This one never ends.", true),
@@ -362,10 +374,13 @@ fn the_assistant_reviews_code_that_the_user_chooses(cx: &mut TestAppContext) {
         "structured_output": { "remarks": remarks },
         "total_cost_usd": 0.05,
     });
-    let go = folder.path().join("go");
+    let [asked, go] = ["asked", "go"].map(|file| folder.path().join(file));
     answer_with(
         folder.path(),
-        &format!("read -r question\nuntil [ -e {go:?} ]; do sleep 0.05; done\necho '{answer}'\n"),
+        &format!(
+            "printf '%s\\n' \"$@\" > {asked:?}\nread -r question\n\
+             until [ -e {go:?} ]; do sleep 0.05; done\necho '{answer}'\n"
+        ),
     );
     let mut platform = comments_platform(folder.path());
     let root = folder.path().join("repository").canonicalize().unwrap();
@@ -378,11 +393,12 @@ fn the_assistant_reviews_code_that_the_user_chooses(cx: &mut TestAppContext) {
     let platform = open_test_source(platform, &test);
     let mut driver = Headless::launch_sized(cx, platform, (1600, 900));
     let mut ui = Ui::new(&mut driver);
-    let entry = |row: usize| format!("view.comments.review-code.row.{row}");
+    let entry = reviewed;
+    let field = |name: &str| format!("view.comments.review-code.field.{name}");
     ui.click("dock.left.tab.projects.files").unwrap();
     ui.right_click(&row("src")).unwrap();
     ui.click("context.tree.projects.files.review-code").unwrap();
-    let src = "2 files, about $0.06";
+    let src = "2 files, about $0.07";
     ui.expect_text(&entry(0), src).unwrap();
     ui.expect_text_contains(&entry(1), "the whole project 3 files")
         .unwrap();
@@ -390,25 +406,60 @@ fn the_assistant_reviews_code_that_the_user_chooses(cx: &mut TestAppContext) {
     ui.expect_text_contains(&entry(0), "tests about").unwrap();
     ui.press_repeatedly("backspace", 3).unwrap();
     ui.expect_text(&entry(0), src).unwrap();
+    // All topics but the last are on. Enter also starts the review from the text.
+    for (topic, state) in [(0, "on"), (3, "on"), (5, "on"), (6, "off")] {
+        ui.expect_text(&field(&format!("topics.{topic}")), state)
+            .unwrap();
+    }
+    ui.click(&field("topics.3")).unwrap();
+    ui.expect_text(&field("topics.3"), "off").unwrap();
+    ui.click(&field("wish")).unwrap();
+    ui.type_text("magic numbers").unwrap();
     ui.press("enter").unwrap();
     ui.expect_absent(&entry(0)).unwrap();
     ui.expect_text_contains(&id("review"), "reads the code")
         .unwrap();
     fs::write(&go, "").unwrap();
-    let result = "Claude (sonnet) has 2 remarks on src/, worth $0.050";
+    let result = "Claude (sonnet) has 2 remarks on src/. It read 2 files with 302 lines for \
+                  mistakes, concurrency, performance, structure, idiom and “magic numbers”. That \
+                  is worth $0.050";
     ui.expect_text(&id("report"), result).unwrap();
+    ui.expect_absent(&id("report.again")).unwrap();
+    let instructions = fs::read_to_string(&asked).unwrap();
+    assert!(instructions.contains("- idiom:") && !instructions.contains("- naming:"));
     ui.expect_text("status.message", result).unwrap();
     ui.click(&id("report.dismiss")).unwrap();
     ui.expect_absent(&id("report")).unwrap();
     ui.expect_text(&id("row.1.said.0"), "This one never ends.")
         .unwrap();
     ui.visible(&id("row.1.tag.critical")).unwrap();
+    ui.visible(&id("row.1.tag.mistake")).unwrap();
     ui.expect_text(&id("row.3.said.0"), "`part` can be empty.")
         .unwrap();
     ui.expect_absent(&id("row.3.tag.critical")).unwrap();
     ui.click(&id("row.1.go")).unwrap();
     ui.expect_text("status.position", "Ln 148, Col 1").unwrap();
     ui.expect_text("doc.tints", "148 strong").unwrap();
+
+    // The whole project, from the other tree. What was remarked before is kept back,
+    // until a click asks for all of it.
+    ui.click("dock.left.tab.projects.tree").unwrap();
+    ui.right_click("view.projects.tree.node.p1/project")
+        .unwrap();
+    ui.click("context.tree.projects.tree.review-code").unwrap();
+    ui.expect_text(&entry(0), "the whole project 3 files, about $0.07")
+        .unwrap();
+    ui.expect_text(&field("topics.3"), "off").unwrap();
+    ui.expect_text(&field("wish"), "magic numbers").unwrap();
+    ui.press("enter").unwrap();
+    let beside = "2 new remarks on the project beside 2 earlier remarks. It read 3 files";
+    ui.expect_text_contains(&id("report"), beside).unwrap();
+    ui.click(&id("report.again")).unwrap();
+    ui.expect_text_contains(&id("report"), "has 2 remarks on the project. It")
+        .unwrap();
+    ui.expect_absent(&id("report.again")).unwrap();
+    ui.click(&id("row.1.go")).unwrap();
+    ui.expect_focused("doc.source").unwrap();
 
     fs::remove_file(&go).unwrap();
     ui.expect_text(&id("review"), "Review with Claude…")
@@ -421,7 +472,7 @@ fn the_assistant_reviews_code_that_the_user_chooses(cx: &mut TestAppContext) {
     ui.press_repeatedly("shift-down", 2).unwrap();
     ui.press("shift-f10").unwrap();
     ui.click("context.editor.review-code").unwrap();
-    ui.expect_text(&entry(0), "src/steps.rs about $0.05")
+    ui.expect_text(&entry(0), "src/steps.rs about $0.06")
         .unwrap();
     ui.click(&entry(0)).unwrap();
     ui.expect_text_contains(&id("review"), "reads the code")

@@ -2026,6 +2026,13 @@ projects, up to 115 KB each, such questions found 8 of 9 known mistakes. On whol
 modules of 24 to 74 KB they made one to five remarks each, which all look right.
 Smaller parts would pay again and again for reading what is around them.
 
+**Why one question for all topics.** A question for each topic would pay for reading
+the same code up to eight times. In a file of 107 lines with eight known
+weaknesses, one question for six topics and the user's own words made 16 remarks. They
+named all eight, and the two critical ones were a race and a deadlock. The
+finding of Clippy that went along was not repeated. Five reviews of files from 3 to
+93 KB cost $0.055 and $0.003 for each kilobyte. The dialog tells that before a review.
+
 **Hidden files are closed.** In a Rust project they are settings of tools that a
 question about code hardly ever needs, and some hold secrets. So none is read or
 sent, not even as a part of the changes in a review, unless the user lists its

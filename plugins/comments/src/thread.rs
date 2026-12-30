@@ -5,7 +5,7 @@ use std::fmt;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::anchor::Anchor;
+use crate::{anchor::Anchor, topic::Topic};
 
 /// The version of the thread files. Files with a newer one are left alone.
 pub(crate) const SCHEMA: u32 = 1;
@@ -69,6 +69,8 @@ pub struct Remark {
     pub text: String,
     /// Whether the lines do great harm as they are.
     pub critical: bool,
+    /// What it is about, if the program said so.
+    pub topic: Option<Topic>,
 }
 
 impl Remark {
@@ -106,6 +108,9 @@ pub struct Thread {
     /// other comments.
     #[serde(default, skip_serializing_if = "is_false")]
     pub critical: bool,
+    /// What the remark of a program is about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic: Option<Topic>,
     /// The comment and the replies to it, the oldest first.
     pub entries: Vec<Entry>,
 }
@@ -125,6 +130,7 @@ impl Thread {
             deleted: false,
             resolved: false,
             critical: false,
+            topic: None,
             entries: Vec::new(),
         }
     }

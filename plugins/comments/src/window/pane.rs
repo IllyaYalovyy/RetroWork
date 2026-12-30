@@ -5,7 +5,10 @@ use std::{ops::Range, rc::Rc};
 use chrono::{DateTime, Utc};
 use retrowork_platform::{NativeModel, ago};
 
-use crate::thread::{Author, Thread, ThreadId, differ};
+use crate::{
+    thread::{Author, Thread, ThreadId, differ},
+    topic::Topic,
+};
 
 /// The most lines of code shown with a comment.
 const MAX_CODE_LINES: usize = 6;
@@ -54,12 +57,12 @@ pub struct PaneModel {
     pub problems: Rc<[String]>,
 }
 
-/// What a review is about.
+/// What a review from here is about at first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reviewed {
     /// The changes in front.
     Changes,
-    /// Code that the user chooses in a dialog.
+    /// Other code.
     Code,
 }
 
@@ -102,6 +105,8 @@ pub struct Card {
     pub resolved: bool,
     /// Whether the lines do great harm as they are.
     pub critical: bool,
+    /// What the remark of the assistant is about.
+    pub topic: Option<Topic>,
     /// What was said, the oldest first.
     pub entries: Vec<Said>,
     /// A question to the assistant that has no answer.
@@ -117,8 +122,13 @@ pub enum Asked {
     Working(String),
     /// There will be no answer, for this reason.
     Failed(String),
-    /// The review is over. The text says what came of it.
-    Done(String),
+    /// The review is over.
+    Done {
+        /// What it read and what came of it.
+        result: String,
+        /// Whether it kept back what had been remarked before.
+        held_back: bool,
+    },
 }
 
 /// One remark in a comment.
@@ -170,10 +180,11 @@ pub enum PaneEvent {
     Ask(ThreadId),
     /// Withdraw the question to the assistant.
     StopAsking(ThreadId),
-    /// Have the assistant review the changes in front, or let the user choose
-    /// code for a review.
+    /// Let the user choose what the assistant reviews: the changes in front, or
+    /// other code.
     Review(Reviewed),
-    /// Go on with a review that ended without a result.
+    /// Go on with a review that ended without a result, or repeat one that kept
+    /// back earlier remarks, as if there were none.
     ReviewAgain,
     /// End the review, or put away what came of it.
     StopReview,
@@ -237,6 +248,7 @@ impl Card {
             more: code.len().saturating_sub(MAX_CODE_LINES),
             resolved: thread.resolved,
             critical: thread.critical,
+            topic: thread.topic,
             entries: (thread.entries.iter())
                 .map(|entry| Said {
                     written: entry.written,

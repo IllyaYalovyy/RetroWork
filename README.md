@@ -464,7 +464,7 @@ in the header of a file goes to the first of them.
 | Settle a comment, or open it again | Ctrl+Alt+Enter on its lines, or the button of its card |
 | See the comments on all files, or the settled ones | The controls above the list |
 | Ask the assistant, and get the answer as a reply | Ctrl+Shift+Enter instead of Ctrl+Enter, or the buttons of the card, such as Ask Claude |
-| Have the assistant comment on your changes | Review with Claude above the list, while a review is in front |
+| Have the assistant comment on your changes | Review with Claude… above the list, or Have Assistant Review Changes… in the Git menu, while a review is in front |
 | Have the assistant comment on code that you choose | Review with Claude… above the list, or Have Assistant Review Code… in the Tools menu, the editor's context menu or that of the project trees |
 | Take the listed comments along as Markdown | Copy Listed Comments in the command palette |
 
@@ -491,16 +491,30 @@ change or run anything. While it works, the pane tells how far it is, and Stop
 ends it. It is told which comments you resolved or answered, so that it does not
 make them again.
 
-**Review code, not a change.** The list that opens has the selected lines, the
-file, its module, the folders around it and the whole project. Type to find any
-other file or folder. Each entry tells how much text it has, or about what its
-review is worth with Claude. The assistant gets the files in parts of about 100 KB,
-three at the same time, and makes up to five remarks for each part, or fewer if
-there are many parts. After a failure, such as a used up limit, Ask Again goes on
-with the parts that are left. The result stays above the list until you dismiss it.
-The assistant gets only files with code: not what Git ignores, hidden and generated
-files, dependencies, and files of more than 300 KB. A file without code is reviewed
-if you choose it itself.
+**Choose what is reviewed.** The dialog that opens has the changes of the review in
+front, the selected lines, the file, its module, the folders around it and the whole
+project. Type to find any other file or folder. Each entry tells how much text it
+has, or about what its review is worth with Claude. The assistant gets the files in
+parts of about 100 KB, three at the same time. After a failure, such as a used up
+limit, Ask Again goes on with the parts that are left. The assistant gets only files
+with code: not what Git ignores, hidden and generated files, dependencies, and files
+of more than 300 KB. A file without code is reviewed if you choose it itself.
+
+**Choose what it looks for.** Below the list are the topics: mistakes, concurrency,
+performance, names, structure, idiom and nitpicks. All but the nitpicks are on at
+first. *Also look for* takes your own words, such as `magic numbers`. The topics are
+kept for all reviews, and your words for each repository. The assistant also gets
+what the compiler and the linter found in these files, so that it does not say the
+same.
+
+A file gets up to 20 remarks. If there is more to say, the most important ones are
+kept. The pane lists them by line, and each card names its topic. A review of a
+large project can bring hundreds of cards.
+
+**See what it did.** The result stays above the list until you dismiss it. It says
+which model read how many files and lines, for which topics, and what was left out.
+A review does not repeat earlier remarks. When there are some, the result counts
+them, and *Review from Scratch* reviews again as if there were none.
 
 Remarks on critical mistakes, which destroy data, open a security hole or make the
 program crash in ordinary use, are red in the editor. In All Files they come

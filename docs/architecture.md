@@ -896,7 +896,9 @@ typed text as `ViewEvent::FilterChanged` and the chosen row as
 `ViewEvent::RowActivate`, and closes the list when the module calls
 `Shell::close_dialog`. While the rows do not answer the typed text yet, Enter
 sends the text itself as `ViewEvent::InputSubmitted`, so that nothing is opened
-that the user has not asked for.
+that the user has not asked for. The `fields` of the model, if it has any, are
+controls between the rows and the footer. A change of one is reported as
+`ViewEvent::FieldChanged`, and Enter in a text field chooses the highlighted row.
 
 What the user decides about the palette is in `palette_choices.rs`: settings for
 its size and place, and the pinned, hidden and recent commands, which the
@@ -1857,6 +1859,19 @@ the model as the author, and the caret and the keyboard stay where they are. A
 question ends with its thread, with Stop, or with the session, and what went
 wrong is said in the card.
 
+**What a review looks for.** The dialog that starts a review has a field for the
+topics (`topic.rs`) and one for the user's own words. `aim.rs` keeps both in the
+session: the topics for all reviews, the words for each repository, whose worktrees
+share them. The question names only the chosen topics, and an answer about another
+one is dropped. It also has what the open projects' tasks and the language servers
+report on the files (`ProjectWorkspace::reported_on`), so that the assistant does not
+say it again. It asks for the most important remarks first, and the first 20 on each
+file are kept.
+
+The result tells the model, the files and lines that were sent, the topics, and what
+was left out. It counts the earlier remarks that the question told. A review without
+them is one click away. It uses the same topics and words.
+
 **Remarks on changes.** `review.rs` does the same for the changes of the review
 in front, whoever made its model. The question has the changed lines with ten
 lines on each side, numbered as they are now, also those that are not saved yet.
@@ -1867,6 +1882,12 @@ review, wherever the user is by then. A remark can be about a file without
 changes, such as a caller that was forgotten, and about one that is gone or
 missing. One about a file outside the worktree goes to the output, and the status
 bar says so. Changes of more than 256 KB are refused.
+Of a file that the review cannot show as text, such as an image, or that has no
+changed lines, the question has only the name. The result does not count it as read
+and says why. If there is no other file, nothing is sent.
+A file that Git could not merge is compared as the review shows it, with
+`compare_merged`. Both the counts and what was left out come from the function that
+writes the file into the question.
 
 **Remarks on code.** The user can also have code reviewed that did not change.
 `code.rs` lists the files of the open project with code, with the question
@@ -1878,11 +1899,9 @@ name, such as `git/` and `git.rs`, are one module.
 
 The files go to the assistant in the order of their paths, about 100 KB for each
 question and three questions at a time. A part is read when its turn comes, from
-the editors if they have changes that are not saved. The more parts there are, the
-fewer remarks each question asks for, so that a whole project gets about a hundred
-at most. When a question fails, no further ones are put. The parts that have no
-answer wait until the user asks again or stops the review. What was found so far
-stays. A review can take minutes, so its result stays above the list until the
+the editors if they have changes that are not saved. When a question fails, no
+further ones are put. The parts that have no answer wait until the user asks again or
+stops the review. What was found so far stays. A review can take minutes, so its result stays above the list until the
 user puts it away.
 
 **Critical remarks.** A remark of the assistant can be marked as critical. The

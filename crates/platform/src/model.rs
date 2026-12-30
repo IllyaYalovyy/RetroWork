@@ -725,7 +725,8 @@ pub struct ChooserCommand {
 /// [`ViewEvent::FilterChanged`]. A row that is clicked, or highlighted when
 /// Enter is pressed, is reported as [`ViewEvent::RowActivate`]. If Enter is
 /// pressed while there is no row or the rows are not up to date, the typed text
-/// is reported as [`ViewEvent::InputSubmitted`].
+/// is reported as [`ViewEvent::InputSubmitted`]. Enter in a text of the `fields`
+/// does the same.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ChooserModel {
     /// Shown while nothing is typed.
@@ -738,6 +739,10 @@ pub struct ChooserModel {
     pub busy: bool,
     /// Shown instead of the rows if there are none.
     pub empty_hint: String,
+    /// Values below the list that go along with the row that the user chooses. A
+    /// change is reported as [`ViewEvent::FieldChanged`], that of a text with each
+    /// key.
+    pub fields: Vec<crate::FormField>,
     /// One line below the list, such as how much was found.
     pub summary: String,
     /// Offered below the list. Their shortcuts work while it is open.

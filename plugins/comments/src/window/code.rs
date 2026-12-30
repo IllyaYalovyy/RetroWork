@@ -5,6 +5,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
     ops::{Bound, Range},
+    path::{Path, PathBuf},
 };
 
 use nucleo::{
@@ -12,13 +13,17 @@ use nucleo::{
     pattern::{CaseMatching, Normalization, Pattern},
 };
 use retrowork_platform::{ChooserRow, RowKind};
+use retrowork_projects::Reported;
 use ropey::Rope;
 
 use crate::{
     code::Listing,
     pane::lines,
     thread::Thread,
-    window::{ask::UNSAVED, review::write_made},
+    window::{
+        ask::UNSAVED,
+        review::{Amount, write_made, write_reported},
+    },
 };
 
 /// The most entries that match a typed text.
@@ -27,46 +32,14 @@ const MAX_MATCHES: usize = 200;
 const PART: u64 = 100 * 1024;
 /// Larger files are left out. A model could not look at anything else beside
 /// one, and most of them were not written by hand.
-const MAX_FILE: u64 = 300 * 1024;
-/// The most remarks that all questions of a review ask for together, and the
-/// most that one asks for.
-const MAX_REMARKS: (usize, usize) = (100, 5);
+pub(crate) const MAX_FILE: u64 = 300 * 1024;
 /// The length of a line, in bytes, to tell the price of some lines.
 const LINE: u64 = 40;
 /// The model whose price is known.
 pub(crate) const PRICED: &str = "Claude (sonnet)";
-/// What a question costs with it, as measured with files of 4 to 115 KB: a part
+/// What a question costs with it, as measured with files of 3 to 93 KB: a part
 /// that is always the same, and one for each kilobyte of text.
-const PRICE: (f64, f64) = (0.05, 0.0023);
-
-const INSTRUCTIONS: &str = "\
-You review code for the programmer who wrote it. They read your remarks beside the code, and \
-decide and edit themselves.
-
-Report what they would want to fix: behaviour that is wrong, a case that is not handled, an error \
-that gets lost, a race, a leak, a security hole. Report nothing else: no style, no names, no \
-praise, no summary, no wishes, and nothing that a compiler or a linter finds. A document counts \
-only if it leads its readers to a mistake.
-
-Make sure of each problem before you report it. Read what the code calls, what calls it and its \
-tests with your tools, and think of a case in which it goes wrong. Leave out what you cannot \
-confirm. Much code is right as it is; then there are no remarks.
-
-A remark says in one to three sentences what goes wrong in which case. It is Markdown. Name other \
-places as links with the path from the folder of the project and the line, such as \
-[src/main.rs:12](src/main.rs:12). It is about the files that you were given, and its lines are as \
-few as possible.";
-
-/// What the assistant is to do in a review that has this many questions.
-pub(crate) fn instructions(questions: usize) -> String {
-    let (all, most) = MAX_REMARKS;
-    let most = (all / questions.max(1)).clamp(1, most);
-    let limit = match most {
-        1 => "Give at most one remark, the most important one.".to_owned(),
-        _ => format!("Give at most {most} remarks, the most important ones."),
-    };
-    format!("{INSTRUCTIONS} {limit}")
-}
+const PRICE: (f64, f64) = (0.055, 0.003);
 
 /// Something that the user can have reviewed. Paths start from the root of the
 /// home and have `/` between their parts.
@@ -101,12 +74,12 @@ impl Subject {
 }
 
 /// A review of some code, as questions.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Parts {
     /// The files that each question is about.
     pub(crate) questions: Vec<Vec<String>>,
     /// How many files are too large.
-    pub(crate) left_out: usize,
+    pub(crate) too_large: usize,
     /// How much text there is, in bytes.
     size: u64,
 }
@@ -176,7 +149,7 @@ impl Listing {
         let mut room = 0;
         for (path, size) in self.files(subject) {
             if size > MAX_FILE {
-                parts.left_out += 1;
+                parts.too_large += 1;
                 continue;
             }
             if size > room {
@@ -369,12 +342,15 @@ impl Told {
 }
 
 /// Puts `files` as a question, or only some `rows` of the one that there is, with
-/// the remarks that were made on them before.
+/// the remarks that were made on them before and what tools have `reported`. The
+/// files are below `root`.
 pub(crate) fn question<'a>(
     files: &[Told],
     rows: Option<&Range<usize>>,
     threads: impl Iterator<Item = &'a Thread>,
-) -> String {
+    (root, reported): (&Path, &[Reported]),
+) -> (String, Amount) {
+    let mut lines = 0;
     let mut question = String::from(if rows.is_some() {
         "Review these lines of a file. Each has its number.\n"
     } else {
@@ -388,12 +364,30 @@ pub(crate) fn question<'a>(
         for (row, line) in file.text.lines().enumerate() {
             if rows.is_none_or(|rows| rows.contains(&row)) {
                 let _ = writeln!(question, "{:>6} {}", row + 1, line.trim_end());
+                lines += 1;
             }
         }
     }
-    let is_told = |thread: &&Thread| files.iter().any(|file| file.path == thread.path);
-    write_made(&mut question, threads.filter(is_told));
-    question
+    let paths: Vec<_> = files.iter().map(|file| root.join(&file.path)).collect();
+    let names = files.iter().map(|file| &*file.path);
+    write_reported(
+        &mut question,
+        paths.iter().map(PathBuf::as_path).zip(names),
+        reported,
+    );
+    let is_told = |thread: &Thread| files.iter().any(|file| file.path == thread.path);
+    let (earlier, elsewhere) = write_made(
+        &mut question,
+        threads.filter(|thread| is_told(thread)),
+        is_told,
+    );
+    let amount = Amount {
+        files: files.len(),
+        lines,
+        earlier,
+        elsewhere,
+    };
+    (question, amount)
 }
 
 #[cfg(test)]
@@ -526,17 +520,13 @@ mod tests {
         let parts = listing.parts(&folder(""));
         let questions: Vec<_> = parts.questions.iter().map(|part| part.join(" ")).collect();
         assert_eq!(questions, ["a.rs b.rs", "c.rs", "e.rs", "f.rs g.rs"]);
-        assert_eq!(parts.left_out, 1);
+        assert_eq!(parts.too_large, 1);
         let detail = |subject: &Subject| listing.row(subject, &[], "app", true).detail;
-        assert_eq!(detail(&folder("")), "6 files, about $0.89");
-        assert_eq!(detail(&file("c.rs")), "about $0.05");
+        assert_eq!(detail(&folder("")), "6 files, about $1.1");
+        assert_eq!(detail(&file("c.rs")), "about $0.06");
         assert_eq!(detail(&file("d.rs")), "too large");
-        assert_eq!(detail(&Subject::Rows("d.rs".into(), 0..9)), "about $0.05");
+        assert_eq!(detail(&Subject::Rows("d.rs".into(), 0..9)), "about $0.06");
         assert_eq!([0.7, 1.84, 21.7].map(dollars), ["$0.70", "$1.8", "$22"]);
-        for (questions, remarks) in [(1, "5 remarks"), (30, "3 remarks"), (400, "one remark")] {
-            let instructions = instructions(questions);
-            assert!(instructions.contains(&format!("at most {remarks}")));
-        }
     }
 
     #[test]
@@ -568,10 +558,14 @@ mod tests {
             "Review these files. Each line has its number.\n\n## a.rs\n\n     1 one\n     2 two\n\n\
              ## b.rs\n\n{UNSAVED}\n\n     1 three\n"
         );
-        assert_eq!(question(&files, None, std::iter::empty()), expected);
-        assert_eq!(
-            question(&files[..1], Some(&(1..2)), std::iter::empty()),
-            "Review these lines of a file. Each has its number.\n\n## a.rs\n\n     2 two\n"
-        );
+        let asked = |files, rows| {
+            let nothing = (Path::new("/repository"), &[][..]);
+            let (text, amount) = question(files, rows, std::iter::empty(), nothing);
+            (text, amount.lines)
+        };
+        assert_eq!(asked(&files[..], None), (expected, 3));
+        let expected =
+            "Review these lines of a file. Each has its number.\n\n## a.rs\n\n     2 two\n";
+        assert_eq!(asked(&files[..1], Some(&(1..2))), (expected.into(), 1));
     }
 }

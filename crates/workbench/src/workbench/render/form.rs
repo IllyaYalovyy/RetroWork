@@ -236,6 +236,31 @@ impl Workbench {
         .relative()
     }
 
+    /// A field below a list that is narrowed by typing. Its name stands before a
+    /// text, and options speak for themselves.
+    pub(in crate::workbench) fn list_field(
+        &mut self,
+        prefix: &str,
+        target: &ViewTarget,
+        field: FormField,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let place = Place::new(prefix, target, &field.id);
+        let FieldValue::Text { text, hint, secret } = field.value else {
+            return self.bar_field(prefix, target, field, window, cx);
+        };
+        let sent = Sent::WithEveryChange;
+        let input = self.form_text(&place, text, (hint, secret), sent, window, cx);
+        let probe = self.text_probe(&place, field.label.clone(), &input, secret, window, cx);
+        let text = (div().relative().flex_1().min_w_0())
+            .child(Input::new(&input).small())
+            .child(probe.element(&self.frame));
+        (div().flex().items_center().gap_2())
+            .child(div().flex_none().child(field.label))
+            .child(text)
+    }
+
     /// A tree and beside it the form about its selected row.
     pub(super) fn render_tree_form(
         &mut self,

@@ -37,6 +37,7 @@ pub use covering::TestsOf;
 pub use dependencies::DependencyPackage;
 pub use files::{COMMAND_NEW_FILE, COMMAND_SELECT_OPENED};
 pub use health::ProjectIssue;
+pub use problems::Reported;
 pub use project_code::RunsCode;
 pub use references::{References, RenameAlone};
 pub use registry::ProjectRegistry;
