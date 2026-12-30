@@ -436,9 +436,9 @@ fn the_missing_fields_of_a_value_are_added_with_a_key(cx: &mut TestAppContext) {
     ui.type_text("2").unwrap();
     ui.expect_text_contains("doc.source", "Order { customer: name, count: 2 }")
         .unwrap();
-    ui.expect_text(
-        "view.suggestions.list.header",
-        "Nothing is missing in Order",
+    ui.expect_text_contains(
+        "view.suggestions.list.text",
+        "Nothing is missing in `Order`.",
     )
     .unwrap();
 

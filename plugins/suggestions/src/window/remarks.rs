@@ -155,9 +155,6 @@ struct State {
     serial: u64,
     /// What came of the last question.
     outcome: Option<Outcome>,
-    /// How many questions there were, and what the answers cost in US dollars.
-    questions: usize,
-    spent: f64,
 }
 
 /// What came of a question.
@@ -165,8 +162,11 @@ struct State {
 pub(crate) enum Outcome {
     /// How many remarks there are on the function of this name.
     Remarks(String, usize),
-    /// Why there was no answer, and when that was.
-    Failed(String, Instant),
+    /// A critical mistake in the function of this name became a comment.
+    Commented(String),
+    /// Why there was no answer about the function of this name, and when that
+    /// was.
+    Failed(String, String, Instant),
 }
 
 /// What the pane tells about the remarks.
@@ -404,7 +404,8 @@ impl State {
     /// again.
     fn fail(&mut self, reading: &Reading, problem: String) {
         let now = Instant::now();
-        self.outcome = Some(Outcome::Failed(problem, now));
+        let name = reading.subject.name.clone();
+        self.outcome = Some(Outcome::Failed(name, problem, now));
         let Function { key, digest, .. } = &reading.function;
         if let Some(file) = self.files.get_mut(&reading.document)
             && file.known.get(key) == Some(digest)
@@ -474,12 +475,6 @@ impl Remarks {
         }
     }
 
-    /// How many questions there were, and what the answers were worth.
-    pub(crate) fn spent(&self) -> (usize, f64) {
-        let state = self.state.borrow();
-        (state.questions, state.spent)
-    }
-
     pub(crate) fn shown(&self) -> Shown {
         let state = self.state.borrow();
         let read: Vec<_> = (state.asked.iter())
@@ -493,7 +488,13 @@ impl Remarks {
             open: state.open.clone(),
             here: here.map(str::to_owned),
             read,
-            outcome: state.outcome.clone(),
+            // Remarks that are all gone leave nothing to tell of them.
+            outcome: (state.outcome.clone()).filter(|outcome| match outcome {
+                Outcome::Remarks(name, 1..) => {
+                    state.open.iter().any(|open| open.subject.name == *name)
+                }
+                _ => true,
+            }),
             comments: self.comments_on_critical(),
         }
     }
@@ -650,7 +651,7 @@ impl Remarks {
     /// Asks about the functions that the user has left, the first one first.
     fn ask_next(&self, shell: &Shell, state: &mut State) {
         let now = Instant::now();
-        if let Some(Outcome::Failed(_, when)) = &state.outcome {
+        if let Some(Outcome::Failed(_, _, when)) = &state.outcome {
             let left = PAUSE.saturating_sub(when.elapsed());
             if !left.is_zero() {
                 return self.alarm.set(left);
@@ -759,7 +760,6 @@ impl Remarks {
             }
         })?;
         self.alarm.set(LIMIT);
-        state.questions += 1;
         state.asked.push(Asked {
             number,
             reading: reading.clone(),
@@ -778,8 +778,6 @@ impl Remarks {
             return;
         };
         let Asked { reading, claim, .. } = state.asked.remove(index);
-        let price = answer.as_ref().ok().and_then(|answer| answer.price);
-        state.spent += price.unwrap_or_default();
         let Some(claim) = claim else {
             return match answer.and_then(overlooked::remarks) {
                 Ok(remarks) => self.told(state, &reading, remarks, shell),
@@ -797,8 +795,12 @@ impl Remarks {
     /// before. What is critical is checked first.
     fn told(&self, state: &mut State, reading: &Reading, remarks: Vec<Remark>, shell: &Shell) {
         state.open.retain(|open| open.subject != reading.subject);
-        state.outcome = Some(Outcome::Remarks(reading.subject.name.clone(), 0));
-        let Some((now, is_same)) = reading.now(shell) else {
+        let now = reading.now(shell);
+        // Remarks on a function that was changed or removed since may all be
+        // dropped, so that nothing can be said about what was found.
+        let is_known = remarks.is_empty() || now.as_ref().is_some_and(|(_, is_same)| *is_same);
+        state.outcome = is_known.then(|| Outcome::Remarks(reading.subject.name.clone(), 0));
+        let Some((now, is_same)) = now else {
             return;
         };
         // A function that was changed since is asked about once more. Until then,
@@ -829,6 +831,7 @@ impl Remarks {
             let line = row + 1;
             let news = format!("{by} commented on a critical mistake in {file}:{line}");
             shell.set_failure(news, ViewId::literal(VIEW_COMMENTS));
+            state.outcome = Some(Outcome::Commented(reading.subject.name.clone()));
             state.settle(reading.subject, remark.text);
         } else {
             state.add(0, &reading, remark);

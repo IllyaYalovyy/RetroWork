@@ -1,23 +1,26 @@
 //! What the pane shows, and what its links do.
 
-use std::rc::Rc;
+use std::{cell::Cell, rc::Rc};
 
 use retrowork_assistant::Assistant;
 use retrowork_comments::Comments;
 use retrowork_platform::{
-    CommandContext, CommandError, FocusTarget, MarkdownModel, Shell, TableColumn, TableModel,
-    TableRow, TextLine, Tone, ViewContent, ViewEvent, ViewId, ViewProvider, counted, markdown_text,
+    CommandContext, CommandError, FocusTarget, MarkdownModel, SessionState, Shell, TableColumn,
+    TableModel, TableRow, Tone, ViewContent, ViewEvent, ViewId, ViewProvider, counted,
+    markdown_text,
 };
+use serde_json::{Value, json};
 
 use crate::{
     VIEW_SUGGESTIONS,
     known::Known,
     window::{
         code::Kind,
+        edited,
         needs::{self, Needs, Proposals},
         overlooked,
         remarks::{self, Open, Outcome, Remarks},
-        reuse::{self, Function, Reuse},
+        reuse::{self, Function, Progress, Reuse},
     },
 };
 
@@ -37,19 +40,28 @@ const DISMISS: &str = "dismiss/";
 const KNOWN: &str = "known/";
 
 /// Sets off a part of the text from what is above it.
-const RULE: &str = "\n---\n";
+const RULE: &str = "---";
+
+/// Why nothing is listed where the caret can lack nothing.
+const NOWHERE: &str =
+    "Nothing to suggest here: the caret is in no struct value, `match` or `impl` of a trait.";
+/// Why nothing is listed without a file to look at.
+const NO_FILE: &str = "Nothing to suggest here: no Rust file that you can edit is in front.";
 
 const LACKS: &str = "\
 This pane tells what the code at the caret still lacks: the fields of a value, the arms of a \
 `match`, and the items of an `impl`. While you begin a function, it lists similar ones of the \
 project.";
-const ABOUT_MODELS: &str = "\
+const MODELS_DO: &str = "\
 A model can also tell whether a function that you begin is there already, in the project or in \
 Rust, and what you may have overlooked in one that you changed. It proposes fields and values for \
-structs. For that it gets the signature of a new function with up to 20 similar ones, a function \
-that you changed when you leave it while this pane is open, and a struct when you pause in it, \
-with the code around it up to 12 KB. Before it calls a mistake critical, it may read other files \
-of the project.";
+structs.";
+/// What goes to a model, which the user reads before they choose one.
+const MODELS_GET: &str = "\
+A model that you choose gets the signature of a new function with up to 20 similar ones, a \
+function that you changed when you leave it while this pane is open, and a struct when you pause \
+in it, with the code around it up to 12 KB. Before it calls a mistake critical, it may read other \
+files of the project.";
 
 /// Shows the suggestions and the remarks, and carries out what the user asks for
 /// there.
@@ -59,6 +71,24 @@ pub(crate) struct Pane {
     pub(crate) remarks: Rc<Remarks>,
     pub(crate) assistant: Rc<Assistant>,
     pub(crate) comments: Rc<Comments>,
+    /// Whether it had something to suggest, now or before a restart. It says no
+    /// more what it is for then.
+    pub(crate) has_suggested: Cell<bool>,
+}
+
+/// The name of [`Pane::has_suggested`] in the saved session.
+const HAS_SUGGESTED: &str = "has_suggested";
+
+impl SessionState for Pane {
+    fn save(&self) -> Value {
+        json!({ HAS_SUGGESTED: self.has_suggested.get() })
+    }
+
+    fn restore(&self, saved: &Value, _reopen: bool, _: &mut CommandContext<'_>) {
+        if saved[HAS_SUGGESTED] == Value::Bool(true) {
+            self.has_suggested.set(true);
+        }
+    }
 }
 
 fn link(title: &str, action: &str) -> String {
@@ -70,37 +100,131 @@ fn code(name: &str) -> String {
     format!("`{}`", name.trim_matches('`'))
 }
 
-/// One line about what is listed for the code at the caret.
-fn summary(shown: &needs::Shown, by: Option<&str>) -> String {
-    let name = &shown.code.name;
-    let is_definition = matches!(shown.code.kind, Kind::Definition { .. });
-    let line = match &shown.is_known {
-        _ if is_definition => format!("Fields for {name}"),
-        _ if !shown.listed.is_empty() => format!("Missing in {name}"),
-        Ok(true) => return format!("Nothing is missing in {name}"),
-        Ok(false) => return format!("Looking for the fields of {name}…"),
-        Err(problem) => return problem.clone(),
+/// What the model that proposes for structs, `by`, did about the code at the
+/// caret. `None` if that says nothing about what the pane shows.
+fn proposed(shown: &needs::Shown, by: &str) -> Option<String> {
+    let name = code(&shown.code.name);
+    let is_listed = !shown.listed.is_empty();
+    let (what, is_definition) = match shown.code.kind {
+        Kind::Definition { .. } => ("field", true),
+        _ => ("value", false),
     };
-    match (by, &shown.proposals) {
-        (Some(by), Some(Proposals::Known)) => format!("{line}, by {by}"),
-        (Some(by), Some(Proposals::Failed(_))) => format!("{line}, without {by}"),
-        (Some(by), Some(Proposals::Expected)) => format!("{line}, asking {by}…"),
-        _ => line,
+    if !is_listed && !is_definition {
+        return None;
+    }
+    Some(match shown.proposals.as_ref()? {
+        Proposals::Expected => format!("{by} is looking for {what}s for {name}…"),
+        Proposals::Known(true) if is_listed => format!("{by} proposed {what}s for {name}."),
+        Proposals::Known(true) => {
+            format!("Nothing to suggest here: {name} has every field that {by} proposed.")
+        }
+        Proposals::Known(false) => format!("{by} found no {what} to add to {name}."),
+        Proposals::Failed(problem) => format!(
+            "{by} could not propose {what}s for {name}.\n\n{}",
+            markdown_text(problem)
+        ),
+    })
+}
+
+/// Why nothing is listed for the code at the caret, unless a model says that.
+fn unlisted(shown: &needs::Shown) -> String {
+    let name = code(&shown.code.name);
+    match &shown.is_known {
+        _ if matches!(shown.code.kind, Kind::Definition { .. }) => {
+            format!("Nothing to suggest here: no code uses a field that {name} lacks.")
+        }
+        // The server names no arm for some patterns, such as numbers.
+        Ok(true) if matches!(shown.code.kind, Kind::Match { .. }) => {
+            format!("Nothing to suggest here: rust-analyzer names no arm that {name} lacks.")
+        }
+        Ok(true) => format!("Nothing is missing in {name}."),
+        Ok(false) => {
+            let parts = match shown.code.kind {
+                Kind::Match { .. } => "arms",
+                Kind::Impl { .. } => "items",
+                _ => "fields",
+            };
+            format!("Looking for the missing {parts} of {name}…")
+        }
+        Err(problem) => markdown_text(problem),
     }
 }
 
-/// One line about the remarks, if there is something to say.
-fn state_of(shown: &remarks::Shown) -> Option<String> {
+/// What the model that reads functions is doing or did last, if anything.
+fn read(shown: &remarks::Shown) -> Option<String> {
     let by = shown.by.as_deref()?;
-    match (&*shown.read, &shown.outcome) {
-        ([], Some(Outcome::Remarks(name, count))) => Some(match count {
-            0 => format!("No remarks on {name}, by {by}"),
-            count => format!("{} on {name}, by {by}", counted(*count, "remark")),
-        }),
-        ([], Some(Outcome::Failed(..))) => Some(format!("No answer from {by}")),
-        ([], None) => None,
-        (names, _) => Some(format!("{by} reads {}…", names.join(" and "))),
+    if !shown.read.is_empty() {
+        let names: Vec<_> = shown.read.iter().map(|name| code(name)).collect();
+        return Some(format!("{by} is reading {}…", names.join(" and ")));
     }
+    Some(match shown.outcome.as_ref()? {
+        Outcome::Remarks(name, 0) => format!(
+            "{by} read {} and found nothing that you overlooked.",
+            code(name)
+        ),
+        Outcome::Remarks(name, count) => format!(
+            "{by} read {} and found {} that you may have overlooked.",
+            code(name),
+            counted(*count, "thing")
+        ),
+        Outcome::Commented(name) => format!(
+            "{by} read {} and commented on a critical mistake in it.",
+            code(name)
+        ),
+        Outcome::Failed(name, problem, _) => format!(
+            "{by} gave no answer about {}.\n\n{}\n\n{}",
+            code(name),
+            markdown_text(problem),
+            link("Go on", GO_ON)
+        ),
+    })
+}
+
+/// What there is to say about the new function at the caret, in a sentence.
+/// The model `by` was asked about it. Without a model, only a reason why nothing
+/// is listed is worth a sentence, and only if the caret `is_alone` with the
+/// function: in no code that lacks something.
+fn begun(shown: &reuse::Shown, by: Option<&str>, is_alone: bool) -> Option<String> {
+    let (name, progress) = shown.new.as_ref()?;
+    let name = code(name);
+    let nothing = "Nothing to suggest here:";
+    match progress {
+        Progress::Searching => is_alone.then(|| format!("Looking for functions like {name}…")),
+        Progress::Alike | Progress::Same => None,
+        Progress::AlikeCalled => {
+            is_alone.then(|| format!("{nothing} {name} calls what is like it already."))
+        }
+        Progress::Unlike => {
+            is_alone.then(|| format!("{nothing} no function of the project is much like {name}."))
+        }
+        Progress::Asked => Some(format!(
+            "{} is looking for a function that does what {name} does…",
+            by?
+        )),
+        Progress::NoneSame => Some(format!(
+            "{} looked for a function that does what {name} does and found none.",
+            by?
+        )),
+        Progress::SameCalled => Some(format!(
+            "{} found a function that does what {name} does, and {name} calls it.",
+            by?
+        )),
+        Progress::PutAway => Some(format!("You put away what {} found for {name}.", by?)),
+        Progress::Failed(problem) => Some(format!(
+            "{} gave no answer about whether {name} is there already.\n\n{}",
+            by?,
+            markdown_text(problem)
+        )),
+    }
+}
+
+/// The blocks of a Markdown text, one below the other.
+fn joined(blocks: impl IntoIterator<Item = String>) -> String {
+    let blocks: Vec<_> = (blocks.into_iter())
+        .map(|block| block.trim().to_owned())
+        .filter(|block| !block.is_empty())
+        .collect();
+    blocks.join("\n\n") + "\n"
 }
 
 /// The function with this `number` among those of the project that are shown,
@@ -148,9 +272,6 @@ fn reuse(shown: &reuse::Shown, by: &str) -> String {
             text += &format!("\n{}\n", markdown_text(&function.head.docs));
         }
     }
-    if let Some(problem) = &shown.problem {
-        text += &format!("\n{}\n", markdown_text(problem));
-    }
     text
 }
 
@@ -170,7 +291,7 @@ fn remark(open: &Open) -> String {
     let comment = link("Make it a comment", &format!("{COMMENT}{number}"));
     let dismiss = link("Dismiss", &format!("{DISMISS}{number}"));
     format!(
-        "{RULE}\n{critical}{place}\n\n{}\n\n{comment} · {dismiss}\n",
+        "{RULE}\n\n{critical}{place}\n\n{}\n\n{comment} · {dismiss}",
         open.remark.text.trim()
     )
 }
@@ -195,43 +316,37 @@ impl Pane {
         }
     }
 
-    /// What to say about the model and what it says, as Markdown. `is_begun` tells
-    /// whether there is something about a new function above it.
-    fn about_model(
-        &self,
-        needs: Option<&needs::Shown>,
-        is_begun: bool,
-        remarks: &remarks::Shown,
-    ) -> String {
-        let is_listed = is_begun || needs.is_some_and(|needs| !needs.listed.is_empty());
-        let proposals = needs.and_then(|needs| needs.proposals.as_ref());
+    /// What the pane is for, and whom the user can ask to help, as Markdown.
+    /// `offers` tells whether the code at the caret is something that a model
+    /// helps with.
+    fn about(&self, remarks: &remarks::Shown, offers: bool) -> String {
+        let is_new = !self.has_suggested.get();
+        let mut blocks = Vec::new();
+        if is_new {
+            blocks.push(LACKS.to_owned());
+        }
         if remarks.by.is_none() {
-            let offer = Assistant::offer();
-            return match needs {
-                None if !is_begun => format!("{LACKS}\n\n{ABOUT_MODELS}\n\n{offer}\n"),
-                Some(needs) if !matches!(needs.code.kind, Kind::Definition { .. }) => String::new(),
-                _ => format!("{RULE}\n{ABOUT_MODELS}\n\n{offer}\n"),
-            };
+            if offers {
+                if is_new {
+                    blocks.push(MODELS_DO.to_owned());
+                }
+                blocks.extend([MODELS_GET.to_owned(), Assistant::offer()]);
+            }
+        } else if is_new {
+            blocks.push(self.explanation(remarks.comments));
         }
-        let mut text = String::new();
-        if let Some(Proposals::Failed(problem)) = proposals {
-            text += &format!("\n{}\n", markdown_text(problem));
+        if blocks.is_empty() {
+            return String::new();
         }
-        if let Some(Outcome::Failed(problem, _)) = &remarks.outcome {
-            let again = link("Go on", GO_ON);
-            text += &format!("\n{}\n\n{again}\n", markdown_text(problem));
-        }
-        if !is_listed && remarks.open.is_empty() {
-            text += &self.explanation(remarks);
-        }
-        text.extend(remarks.open.iter().map(remark));
-        text + &self.footer(proposals, remarks)
+        blocks.insert(0, RULE.to_owned());
+        joined(blocks)
     }
 
-    /// What the model does by itself.
-    fn explanation(&self, remarks: &remarks::Shown) -> String {
+    /// What the model does by itself. `comments` tells whether it comments on
+    /// critical mistakes.
+    fn explanation(&self, comments: bool) -> String {
         let name = self.assistant.name(overlooked::MODEL).unwrap_or_default();
-        let critical = if remarks.comments {
+        let critical = if comments {
             let stop = link("Stop that", CRITICAL);
             format!(
                 "It comments on the line when it finds an extremely critical mistake, also while \
@@ -245,33 +360,28 @@ impl Pane {
             )
         };
         format!(
-            "{LACKS}\n\nWhen you leave a function that you changed, {name} reads it and tells \
-             here what you may have overlooked. Most functions are right, and then it says \
-             nothing.\n\n{critical}\n"
+            "When you leave a function that you changed, {name} reads it and tells here what you \
+             may have overlooked. Most functions are right, and then it says so.\n\n{critical}"
         )
     }
 
-    /// What the user can ask for, and what the questions were worth so far.
-    fn footer(&self, proposals: Option<&Proposals>, remarks: &remarks::Shown) -> String {
-        let mut parts = Vec::new();
-        if let Some(name) = &remarks.here {
-            parts.push(link(&format!("Check {} now", code(name)), CHECK));
-        }
-        if matches!(proposals, Some(Proposals::Known | Proposals::Failed(_))) {
-            parts.push(link("Propose others", ASK_AGAIN));
-        }
-        let asked = [self.needs.spent(), self.reuse.spent(), self.remarks.spent()];
-        let questions = asked.iter().map(|(count, _)| count).sum::<usize>();
-        if questions > 0 {
-            let spent: f64 = asked.iter().map(|(_, spent)| spent).sum();
-            let worth = (spent > 0.).then(|| format!(", worth ${spent:.3}"));
-            let questions = counted(questions, "question");
-            parts.push(format!("{questions} so far{}", worth.unwrap_or_default()));
-        }
-        if parts.is_empty() {
+    /// What the user can ask for.
+    fn actions(needs: Option<&needs::Shown>, remarks: &remarks::Shown) -> String {
+        if remarks.by.is_none() {
             return String::new();
         }
-        format!("{RULE}\n{}\n", parts.join(" · "))
+        let mut links = Vec::new();
+        if let Some(name) = &remarks.here {
+            links.push(link(&format!("Check {} now", code(name)), CHECK));
+        }
+        let proposals = needs.and_then(|needs| needs.proposals.as_ref());
+        if matches!(proposals, Some(Proposals::Known(_) | Proposals::Failed(_))) {
+            links.push(link("Propose others", ASK_AGAIN));
+        }
+        if links.is_empty() {
+            return String::new();
+        }
+        format!("{RULE}\n\n{}", links.join(" · "))
     }
 
     /// Does what a link of the pane stands for.
@@ -319,27 +429,55 @@ impl Pane {
 }
 
 impl ViewProvider for Pane {
-    fn content(&self, _: &Shell) -> ViewContent {
+    fn content(&self, shell: &Shell) -> ViewContent {
         let needs = self.needs.shown();
         let remarks = self.remarks.shown();
         let by = self.needs.signature();
-        let begun = reuse(&self.reuse.shown(), by.as_deref().unwrap_or_default());
-        let about = self.about_model(needs.as_ref(), !begun.is_empty(), &remarks);
-        let about = begun + &about;
-        let summary = needs.as_ref().map(|needs| summary(needs, by.as_deref()));
-        let listed = needs.filter(|needs| !needs.listed.is_empty());
-        let Some((needs, summary)) = listed.zip(summary.clone()) else {
-            let line = state_of(&remarks).or(summary);
+        let reuse_by = self.assistant.signature(reuse::MODEL);
+        let reused = self.reuse.shown();
+        let is_begun = !reused.same.is_empty() || !reused.alike.is_empty();
+        let is_listed = needs.as_ref().is_some_and(|needs| !needs.listed.is_empty());
+        if is_listed || is_begun || !remarks.open.is_empty() {
+            self.has_suggested.set(true);
+        }
+        let read = read(&remarks);
+        let proposed =
+            (needs.as_ref().zip(by.as_deref())).and_then(|(needs, by)| proposed(needs, by));
+        let begun = begun(&reused, reuse_by.as_deref(), needs.is_none());
+        // With nothing listed and nothing done, the first line says why.
+        let why = match &needs {
+            Some(needs) => (!is_listed && proposed.is_none()).then(|| unlisted(needs)),
+            None => {
+                let is_silent =
+                    read.is_none() && begun.is_none() && !is_begun && remarks.open.is_empty();
+                let why = if edited(shell).is_some() {
+                    NOWHERE
+                } else {
+                    NO_FILE
+                };
+                is_silent.then(|| why.to_owned())
+            }
+        };
+        // Where nothing is listed for the caret, there is room to offer a model.
+        let offers = !is_listed
+            || (needs.as_ref())
+                .is_some_and(|needs| matches!(needs.code.kind, Kind::Definition { .. }));
+        let rest = [
+            reuse(&reused, reuse_by.as_deref().unwrap_or_default()),
+            (remarks.open.iter().map(remark).collect::<Vec<_>>()).join("\n\n"),
+            Self::actions(needs.as_ref(), &remarks),
+            self.about(&remarks, offers),
+        ];
+        let happened = [read, proposed, begun, why].into_iter().flatten();
+        let Some(needs) = needs.filter(|_| is_listed) else {
             return ViewContent::Markdown(MarkdownModel {
-                header: line.map(|line| TextLine::new(line, Tone::Muted)),
-                text: about.strip_prefix(RULE).unwrap_or(&about).into(),
+                text: joined(happened.chain(rest)).into(),
                 ..MarkdownModel::default()
             });
         };
         let chosen = needs.listed[needs.selected].text(&needs.code);
-        let state = state_of(&remarks).map(|line| format!("\n{}\n", markdown_text(&line)));
         let text = MarkdownModel {
-            text: (chosen + &state.unwrap_or_default() + &about).into(),
+            text: joined([chosen].into_iter().chain(happened).chain(rest)).into(),
             ..MarkdownModel::default()
         };
         let rows = (needs.listed.iter())
@@ -349,8 +487,15 @@ impl ViewProvider for Pane {
                 kind: None,
             })
             .collect();
+        let title = match needs.code.kind {
+            Kind::Definition { .. } => "Fields for",
+            _ => "Missing in",
+        };
         let table = TableModel {
-            columns: vec![TableColumn::new(&summary, None)],
+            columns: vec![TableColumn::new(
+                &format!("{title} {}", needs.code.name),
+                None,
+            )],
             rows: Rc::new(rows),
             selected: Some(needs.selected),
             filter: None,

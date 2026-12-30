@@ -115,6 +115,7 @@ impl Fixture {
             "[package]\nname = \"order\"\nedition = \"2024\"\n\n[lib]\npath = \"order.rs\"\n";
         fs::write(path("Cargo.toml"), manifest).unwrap();
         let platform = modules
+            .state_file(path("state.json"))
             .user_settings(path("settings.toml"))
             .module(AssistantModule)
             .module(CommentsModule::default())
@@ -129,6 +130,27 @@ impl Fixture {
         fixture.open("order.rs", text);
         fixture.answer(&[("customer", "u64"), ("lines", "Vec<Line>")]);
         fixture
+    }
+
+    /// Ends the program and starts it again, with the session as it was.
+    fn restart(&mut self) {
+        drop(std::mem::replace(
+            &mut self.platform,
+            Platform::builder().build(),
+        ));
+        self.platform = Platform::builder()
+            .module(EditorModule)
+            .module(ProjectsModule::default())
+            .module(LanguageServerModule)
+            .state_file(self.path("state.json"))
+            .user_settings(self.path("settings.toml"))
+            .module(AssistantModule)
+            .module(CommentsModule::default())
+            .module(SuggestionsModule)
+            .build();
+        self.settle("the file is open again", |fixture| {
+            fixture.is_in_front("order.rs")
+        });
     }
 
     /// Opens a file with `text`.
@@ -300,14 +322,8 @@ impl Fixture {
                 let text = format!("{}\n{}", table.columns[0].title, text.text);
                 (rows.collect(), table.selected, text)
             }
-            ViewContent::Markdown(MarkdownModel {
-                header,
-                text,
-                empty_hint,
-                ..
-            }) => {
-                let header = header.map_or(empty_hint, |header| header.text);
-                (Vec::new(), None, format!("{header}\n{text}"))
+            ViewContent::Markdown(MarkdownModel { text, .. }) => {
+                (Vec::new(), None, text.to_string())
             }
             other => panic!("{other:?}"),
         }
@@ -357,15 +373,17 @@ fn fields_are_proposed_on_a_pause_and_inserted_with_a_key() {
     assert!(question.contains("The struct is `Order`") && question.contains("What a customer"));
     let (_, selected, text) = fixture.pane();
     assert_eq!(selected, Some(0));
+    assert!(text.starts_with("Fields for Order\n"), "{text}");
     assert!(
-        text.starts_with("Fields for Order, by Claude (haiku)\n"),
+        text.contains("Claude (haiku) proposed fields for `Order`."),
         "{text}"
     );
     assert!(
         text.contains("/// The customer.\npub customer: u64,"),
         "{text}"
     );
-    assert!(text.contains("1 question so far, worth $0.001"), "{text}");
+    // What the pane is for is not said beside suggestions.
+    assert!(!text.contains("This pane tells"), "{text}");
     assert_eq!(fixture.text(), TEXT);
 
     fixture.execute(COMMAND_INSERT).unwrap();
@@ -399,6 +417,12 @@ fn nothing_is_asked_while_the_pane_is_hidden_or_nobody_was_chosen() {
     let mut fixture = Fixture::new("none", TEXT);
     fixture.execute(COMMAND_SHOW).unwrap();
     let (_, _, idle) = fixture.pane();
+    assert!(
+        idle.starts_with(
+            "Nothing to suggest here: the caret is in no struct value, `match` or `impl` of a trait.\n"
+        ),
+        "{idle}"
+    );
     assert!(idle.contains("the arms of a `match`") && idle.contains("to Anthropic"));
     fixture.caret("struct Order {");
     fixture.execute(COMMAND_SHOW).unwrap();
@@ -533,7 +557,10 @@ pub fn first(count: u32) -> Order {
     fixture.caret("note: default()");
     fixture.execute(COMMAND_SHOW).unwrap();
     fixture.settle("nothing is missing", |fixture| {
-        fixture.pane().2.starts_with("Nothing is missing in Order")
+        fixture
+            .pane()
+            .2
+            .starts_with("Nothing is missing in `Order`.")
     });
     // A field that is taken out is missing again.
     let code = code.replace(", count, note", ", note");
@@ -590,6 +617,11 @@ pub fn corners(shape: &Shape) -> u32 {
         fixture.session().replacement_blanks().concat().first(),
         Some(&(start..start + "todo!()".len()))
     );
+    // The last one is listed, too.
+    fixture.go("Shape::Circle { radius } => todo!(),");
+    fixture.settle("one arm is left", |fixture| {
+        fixture.pane().0 == ["Shape::Point"]
+    });
     // A pattern that covers the others leaves nothing to add.
     fixture.retype("Shape::Circle { radius }", "_");
     fixture.settle("nothing is missing", |fixture| fixture.names().is_empty());
@@ -609,6 +641,16 @@ pub fn corners(shape: &Shape) -> u32 {
     assert!(code.contains(size), "{code}");
     fixture.go("fn size(&self) -> f32 {\n        todo!()\n    }");
     fixture.settle("one is there", |fixture| fixture.names() == ["type Unit"]);
+    // An `impl` that lacks nothing is not taken for no `impl` at all.
+    fixture.execute(COMMAND_INSERT).unwrap();
+    fixture.go("type Unit = ");
+    fixture.settle("nothing is missing", |fixture| {
+        let why = "Nothing is missing in `impl Measure for Shape`.";
+        fixture.pane().2.starts_with(why)
+    });
+    // A model helps with functions here, so it can still be chosen.
+    let (_, _, text) = fixture.pane();
+    assert!(text.contains("[Use Claude]("), "{text}");
 }
 
 const FUNCTIONS: &str = "\
@@ -653,10 +695,11 @@ fn a_changed_function_is_read_once_the_caret_has_left_it() {
     });
     let (_, _, text) = fixture.pane();
     assert!(
-        text.starts_with("1 remark on total, by Claude (sonnet)\n"),
+        text.starts_with(
+            "Claude (sonnet) read `total` and found 1 thing that you may have overlooked.\n"
+        ),
         "{text}"
     );
-    assert!(text.contains("1 question so far, worth $0.001"), "{text}");
     let question = &fixture.questions()[0];
     assert!(question.contains("The function is `total`") && question.contains("let mut sum = 1;"));
 
@@ -676,7 +719,11 @@ fn a_changed_function_is_read_once_the_caret_has_left_it() {
         fixture.pane().2.contains("order\\.rs:7")
     });
     fixture.follow("Make it a comment");
-    assert!(!fixture.pane().2.contains("overflow"));
+    let (_, _, text) = fixture.pane();
+    assert!(!text.contains("overflow"), "{text}");
+    // The pane had something to suggest, so it does not say what it is for.
+    assert!(text.starts_with("Nothing to suggest here"), "{text}");
+    assert!(!text.contains("This pane tells"), "{text}");
     assert_eq!(
         fixture.comments(),
         [(7, false, "It can `overflow`.".into())]
@@ -687,7 +734,10 @@ fn a_changed_function_is_read_once_the_caret_has_left_it() {
     fixture.retype("sum += price;", "sum += *price;");
     fixture.go("let known");
     fixture.settle("the function is right", |fixture| {
-        fixture.pane().2.starts_with("No remarks on total")
+        fixture
+            .pane()
+            .2
+            .starts_with("Claude (sonnet) read `total` and found nothing that you overlooked.")
     });
     let question = &fixture.questions()[1];
     assert!(
@@ -810,7 +860,6 @@ fn a_model_tells_which_function_does_the_same() {
     let how = markdown_text("It *reads* the same.");
     assert!(text.contains(&format!("\n\n{how}\n")), "{text}");
     assert!(!text.contains("Similar"), "{text}");
-    assert!(text.contains("1 question so far, worth $0.001"), "{text}");
 
     // The answer stays while the body is written, until it is not wanted.
     fixture.retype("Option<Duration> {\n}", "Option<Duration> {\n    None\n}");
@@ -970,7 +1019,10 @@ fn a_critical_remark_is_checked_before_it_becomes_a_comment() {
     });
     fixture.execute(COMMAND_SHOW).unwrap();
     fixture.settle("the claim is dropped", |fixture| {
-        fixture.pane().2.starts_with("No remarks on total")
+        fixture
+            .pane()
+            .2
+            .starts_with("Claude (sonnet) read `total` and found nothing that you overlooked.")
     });
     assert_eq!(fixture.comments().len(), 1);
 
@@ -1005,7 +1057,7 @@ fn after_a_failure_nothing_is_asked_until_the_user_goes_on() {
         fixture
             .pane()
             .2
-            .starts_with("No answer from Claude (sonnet)")
+            .starts_with("Claude (sonnet) gave no answer about `total`.")
     });
     fixture.retype("let known =", "let known: Option<u32> =");
     fixture.go(".min(99)\n}\n");
@@ -1016,4 +1068,48 @@ fn after_a_failure_nothing_is_asked_until_the_user_goes_on() {
         fixture.pane().2.matches("It is wrong.").count() == 2
     });
     assert_eq!(fixture.questions().len(), 3);
+}
+
+#[test]
+fn what_the_pane_is_for_stays_away_after_a_restart() {
+    let mut fixture = Fixture::new("claude", TEXT);
+    fixture.caret("fn main");
+    fixture.execute(COMMAND_SHOW).unwrap();
+    assert!(fixture.pane().2.contains("This pane tells"));
+    fixture.caret("struct Order {");
+    fixture.execute(COMMAND_SHOW).unwrap();
+    fixture.settle("the model answers", |fixture| !fixture.names().is_empty());
+    fixture.restart();
+    fixture.go("fn main");
+    let (_, _, text) = fixture.pane();
+    assert!(text.starts_with("Nothing to suggest here"), "{text}");
+    assert!(!text.contains("This pane tells"), "{text}");
+}
+
+#[test]
+fn what_came_of_asking_about_a_new_function_is_said() {
+    let mut fixture = Fixture::in_project("claude", "// Here.\n");
+    let answer = serde_json::json!({ "project": [], "standard_library": [] });
+    fixture.say("same", answer);
+    fixture.execute(COMMAND_SHOW).unwrap();
+    fixture.retype("// Here.\n", "fn parse_duration(text: &str) {\n}\n");
+    fixture.go("fn parse_duration");
+    fixture.settle("the model found nothing", |fixture| {
+        fixture.pane().2.starts_with(
+            "Claude (haiku) looked for a function that does what `parse_duration` does and \
+             found none.\n",
+        )
+    });
+    // Without an answer, the program ends without one.
+    fs::remove_file(fixture.path("same")).unwrap();
+    fixture.retype(
+        "fn parse_duration",
+        "fn read_date(text: &str) {\n}\n\nfn parse_duration",
+    );
+    fixture.go("fn read_date(text: &str) {");
+    fixture.settle("the failure is told", |fixture| {
+        fixture.pane().2.starts_with(
+            "Claude (haiku) gave no answer about whether `read_date` is there already.\n",
+        )
+    });
 }

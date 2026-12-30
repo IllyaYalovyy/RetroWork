@@ -103,19 +103,16 @@ struct State {
     ready: Option<(Kind, Listener)>,
     asked: Option<Asked>,
     answers: BTreeMap<Key, Result<Vec<Part>, String>>,
-    /// Numbers the questions to the language server.
+    /// Numbers the questions to the language server and to a model.
     serial: usize,
-    /// How many questions a model was asked, and what the answers cost in US
-    /// dollars.
-    questions: usize,
-    spent: f64,
 }
 
 /// How far the answer of a model about a struct is.
 pub(crate) enum Proposals {
     /// The model is asked, or will be.
     Expected,
-    Known,
+    /// Whether it proposed anything.
+    Known(bool),
     Failed(String),
 }
 
@@ -239,18 +236,16 @@ impl State {
     }
 
     /// The code to show, with what it may need: the innermost that lacks
-    /// something, or a struct of which that is not known yet. If nothing is
-    /// missing, a struct at the caret says so.
+    /// something, or a struct of which that is not known yet. Otherwise it is the
+    /// innermost, so that the pane can say why nothing is listed.
     fn shown(&self) -> Option<(&Subject, Vec<Suggestion>)> {
         let with_needs = |subject| (subject, self.listed(subject));
         let is_shown = |(subject, listed): &(&Subject, Vec<Suggestion>)| {
             let is_open = subject.is_struct() && !subject.facts.is_known();
             !listed.is_empty() || is_open
         };
-        (self.subjects.iter().map(with_needs).find(is_shown)).or_else(|| {
-            let first = self.subjects.first()?;
-            first.is_struct().then(|| with_needs(first))
-        })
+        (self.subjects.iter().map(with_needs).find(is_shown))
+            .or_else(|| self.subjects.first().map(with_needs))
     }
 
     fn row(&self, listed: &[Suggestion]) -> usize {
@@ -298,7 +293,7 @@ impl Needs {
         })
     }
 
-    /// What the pane shows, if the code at the caret can lack something.
+    /// What the pane shows, if the caret is in code that can lack something.
     pub(crate) fn shown(&self) -> Option<Shown> {
         let state = self.state.borrow();
         let (subject, listed) = state.shown()?;
@@ -315,7 +310,7 @@ impl Needs {
                 .is_struct()
                 .then(|| match state.answers.get(&subject.key) {
                     None => Proposals::Expected,
-                    Some(Ok(_)) => Proposals::Known,
+                    Some(Ok(proposed)) => Proposals::Known(!proposed.is_empty()),
                     Some(Err(problem)) => Proposals::Failed(problem.clone()),
                 }),
         })
@@ -324,12 +319,6 @@ impl Needs {
     /// Who makes the proposals, if somebody does.
     pub(crate) fn signature(&self) -> Option<String> {
         self.assistant.signature(fields::MODEL)
-    }
-
-    /// How many questions a model was asked, and what they were worth.
-    pub(crate) fn spent(&self) -> (usize, f64) {
-        let state = self.state.borrow();
-        (state.questions, state.spent)
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -537,8 +526,6 @@ impl Needs {
     fn answered(&self, number: usize, answer: Result<Answer, String>) {
         let mut state = self.state.borrow_mut();
         if let Some(asked) = state.asked.take_if(|asked| asked.number == number) {
-            let price = answer.as_ref().ok().and_then(|answer| answer.price);
-            state.spent += price.unwrap_or_default();
             let fields = answer.and_then(|answer| fields::proposed(&asked.kind, answer));
             state.remember(asked.key, fields);
         }
@@ -591,7 +578,7 @@ impl Needs {
             state.ready = Some((kind, listener));
             return self.alarm.set(PAUSE - rested);
         }
-        let number = state.questions + 1;
+        let number = state.serial + 1;
         let lines = lines_around(&session.text().to_string(), code.range.clone());
         let question = fields::question(code, &lines, used, &facts.missing);
         let asked = listener.ask(&question, move |heard, cx| {
@@ -604,7 +591,7 @@ impl Needs {
         if let Err(problem) = asked {
             return state.remember(key, Err(problem));
         }
-        state.questions = number;
+        state.serial = number;
         state.asked = Some(Asked {
             key,
             kind,
@@ -634,8 +621,6 @@ impl DocumentObserver for Needs {
                 asked: state.asked.take(),
                 answers: mem::take(&mut state.answers),
                 serial: state.serial,
-                questions: state.questions,
-                spent: state.spent,
                 ..State::default()
             };
             return;

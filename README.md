@@ -524,8 +524,8 @@ Settings…**:
 | `server` | Any model with OpenAI's interface for chats, on your machine or elsewhere | The program `curl`, and the address in `server` |
 
 Claude and Codex use the subscription that you logged in with, so your questions
-count towards its limits. For Claude the panes also tell what the answers are worth
-at the prices of its API.
+count towards its limits. For Claude, comments, reviews and written tests also tell
+what the answers are worth at the prices of its API.
 
 A server on your machine keeps your code there. The address is that of Ollama
 unless you set another one, such as `http://localhost:1234/v1` for LM Studio. A
@@ -1595,8 +1595,7 @@ pane:
 Each question sends the function or the struct to the assistant, with the code
 around it up to 12 KB, or the signature of a new function with those of the 20
 functions that are most like it. With Claude, one about a function that you changed
-is worth about 2 cents at the public prices, and any other a tenth of a cent. The
-pane shows how many questions there were and what they are worth.
+is worth about 2 cents at the public prices, and any other a tenth of a cent.
 
 Before the model calls a mistake critical, it has to try to refute that in a second
 look, for which it may read the project. With Code > Let Assistant Comment on

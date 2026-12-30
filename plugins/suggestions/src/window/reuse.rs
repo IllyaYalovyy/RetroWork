@@ -103,6 +103,8 @@ struct Told {
     /// How often it was asked.
     count: usize,
     answer: Result<Vec<Same>, String>,
+    /// Whether the user writes the function although there is one.
+    is_put_away: bool,
 }
 
 /// A function that can be called instead of writing a new one.
@@ -123,12 +125,39 @@ pub(crate) enum Function {
 /// What the pane tells about the new function at the caret.
 #[derive(Default)]
 pub(crate) struct Shown {
+    /// Its name and how far it is known whether it is there already. `None` if
+    /// the caret is in no new function.
+    pub(crate) new: Option<(String, Progress)>,
     /// What does the same, as a model says.
     pub(crate) same: Vec<Same>,
     /// What is alike, as long as no model said more.
     pub(crate) alike: Vec<Known>,
-    /// Why a model did not answer.
-    pub(crate) problem: Option<String>,
+}
+
+/// How far it is known whether a new function is there already.
+pub(crate) enum Progress {
+    // No model was asked.
+    /// The project is being searched.
+    Searching,
+    /// Similar functions are listed.
+    Alike,
+    /// The function calls all that are similar.
+    AlikeCalled,
+    /// The project has nothing similar.
+    Unlike,
+    // A model was asked.
+    /// It has not answered yet.
+    Asked,
+    /// It found nothing that does the same.
+    NoneSame,
+    /// What it found is listed.
+    Same,
+    /// The function calls what it found.
+    SameCalled,
+    /// The user writes the function although it found one.
+    PutAway,
+    /// It gave no answer, for this reason.
+    Failed(String),
 }
 
 #[derive(Default)]
@@ -150,10 +179,8 @@ struct State {
     sent: ToldTexts,
     asked: Option<Asked>,
     told: BTreeMap<(PathBuf, Key), Told>,
-    /// How many questions a model was asked, and what the answers cost in US
-    /// dollars.
-    questions: usize,
-    spent: f64,
+    /// Numbers the questions to a model.
+    serial: usize,
 }
 
 /// Follows the caret and knows what there is already.
@@ -340,6 +367,7 @@ impl State {
                 head,
                 count,
                 answer,
+                is_put_away: false,
             },
         );
     }
@@ -369,23 +397,43 @@ impl Reuse {
         };
         let is_open = |function: &Function| !new.uses.contains(function.name());
         let mut shown = Shown::default();
-        match state.told().map(|told| &told.answer) {
-            Some(Ok(same)) => {
-                shown.same = same.clone();
-                shown.same.retain(|same| is_open(&same.function));
-                return shown;
-            }
-            Some(Err(problem)) => shown.problem = Some(problem.clone()),
-            None => {}
-        }
         let is_it = |found: &&Alike| found.path == new.path && found.head.start == new.head.start;
         let found = state.found.as_ref().filter(is_it);
-        shown.alike = (found.iter().flat_map(|found| &found.functions))
+        let alike: Vec<_> = (found.iter().flat_map(|found| &found.functions))
             .filter(|(alike, _)| *alike >= ALIKE)
-            .map(|(_, known)| known.clone())
-            .filter(|known| is_open(&Function::Project(known.clone())))
-            .take(MAX_SHOWN)
+            .map(|(_, known)| known)
             .collect();
+        let told = state.told();
+        let progress = match told.map(|told| (&told.answer, told.is_put_away)) {
+            Some((_, true)) => Progress::PutAway,
+            Some((Ok(same), _)) => {
+                shown.same = same.clone();
+                shown.same.retain(|same| is_open(&same.function));
+                match (same.is_empty(), shown.same.is_empty()) {
+                    (true, _) => Progress::NoneSame,
+                    (false, true) => Progress::SameCalled,
+                    (false, false) => Progress::Same,
+                }
+            }
+            answer => {
+                shown.alike = (alike.iter().copied())
+                    .filter(|known| is_open(&Function::Project((*known).clone())))
+                    .take(MAX_SHOWN)
+                    .cloned()
+                    .collect();
+                match answer {
+                    Some((Err(problem), _)) => Progress::Failed(problem.clone()),
+                    _ if found.is_none() => Progress::Searching,
+                    _ if !shown.alike.is_empty() => Progress::Alike,
+                    _ if !alike.is_empty() => Progress::AlikeCalled,
+                    _ => Progress::Unlike,
+                }
+            }
+        };
+        let is_asked = (state.asked.as_ref())
+            .is_some_and(|asked| asked.new.path == new.path && asked.new.key == new.key);
+        let progress = if is_asked { Progress::Asked } else { progress };
+        shown.new = Some((new.head.name.clone(), progress));
         shown
     }
 
@@ -402,12 +450,6 @@ impl Reuse {
         }
     }
 
-    /// How many questions a model was asked, and what they were worth.
-    pub(crate) fn spent(&self) -> (usize, f64) {
-        let state = self.state.borrow();
-        (state.questions, state.spent)
-    }
-
     /// Puts away what a model said about the new function at the caret.
     pub(crate) fn dismiss(&self) {
         let mut state = self.state.borrow_mut();
@@ -418,6 +460,7 @@ impl Reuse {
         if let Some(told) = key.and_then(|key| state.told.get_mut(&key)) {
             told.answer = Ok(Vec::new());
             told.count = MAX_QUESTIONS;
+            told.is_put_away = true;
         }
     }
 
@@ -514,10 +557,10 @@ impl Reuse {
             .map(|(_, known)| known.clone())
             .filter(|known| self.may_see(&known.path).is_ok())
             .collect();
-        let (new, number) = (new.clone(), state.questions + 1);
+        let (new, number) = (new.clone(), state.serial + 1);
         match self.put(number, &question(&new, &choice)) {
             Ok(listener) => {
-                state.questions = number;
+                state.serial = number;
                 state.asked = Some(Asked {
                     number,
                     new,
@@ -551,8 +594,6 @@ impl Reuse {
     fn answered(&self, number: usize, answer: Result<Answer, String>) {
         let mut state = self.state.borrow_mut();
         if let Some(asked) = state.asked.take_if(|asked| asked.number == number) {
-            let price = answer.as_ref().ok().and_then(|answer| answer.price);
-            state.spent += price.unwrap_or_default();
             let same = answer.and_then(|answer| same(answer, &asked.choice));
             state.remember(asked.new, same);
         }

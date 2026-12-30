@@ -211,8 +211,12 @@ fn adds_all(title: &str, kind: &Kind) -> bool {
     match kind {
         Kind::Definition { .. } => false,
         Kind::Value { .. } => title == "Fill struct fields",
-        // The title can tell how many there are.
-        Kind::Match { .. } => title.ends_with(" match arms"),
+        // The title can tell how many there are, or which one it is.
+        Kind::Match { .. } => {
+            // One arm can be the one that catches all others.
+            let is_one = title.starts_with("Add missing ") && title.contains(" match arm `");
+            title.ends_with(" match arms") || is_one
+        }
         Kind::Impl { .. } => title == "Implement missing members",
     }
 }

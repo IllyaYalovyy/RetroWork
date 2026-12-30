@@ -11,7 +11,7 @@ mod pane;
 mod remarks;
 mod reuse;
 
-use std::{path::Path, rc::Rc};
+use std::{cell::Cell, path::Path, rc::Rc};
 
 use retrowork_assistant::Assistant;
 use retrowork_comments::Comments;
@@ -116,6 +116,7 @@ impl Module for SuggestionsModule {
             remarks: Rc::clone(&remarks),
             assistant,
             comments,
+            has_suggested: Cell::default(),
         });
         let view = ViewId::literal(VIEW_SUGGESTIONS);
         cx.view(
@@ -126,6 +127,7 @@ impl Module for SuggestionsModule {
             pane.clone(),
         )?;
         cx.view_on_demand(&view)?;
+        cx.session_state(pane.clone())?;
         contribute_pane_commands(cx, pane)?;
         contribute_remark_commands(cx, &remarks)
     }
