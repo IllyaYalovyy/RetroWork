@@ -256,6 +256,7 @@ pub(super) fn mirror_edits(
             state.set_value(after.to_string(), window, cx);
         }
     });
+    mirror.folds.borrow_mut().follow(edits);
     mirror.semantic.text_replaced(&new, after, cx);
     mirror.show_view(view, cx);
 }

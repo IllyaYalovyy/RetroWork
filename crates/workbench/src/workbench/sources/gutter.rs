@@ -7,7 +7,7 @@ use gpui::{
     AvailableSpace, BorderStyle, Bounds, CursorStyle, DispatchPhase, HitboxBehavior, Hsla,
     PathBuilder, WeakEntity,
     component::input::{
-        GutterColumn, GutterDecoration, GutterDecorationCollection, LineDecoration,
+        GutterColumn, GutterDecoration, GutterDecorationCollection, InputHitArea, LineDecoration,
         LineDecorationCollection, LineDecorationProvider,
     },
     outline, point, size,
@@ -25,6 +25,8 @@ const BAR_GAP: Pixels = gpui::px(4.);
 /// Room between the line numbers and the text: the bars with their gap, and
 /// the margin of the text.
 const BESIDE_NUMBERS: Pixels = gpui::px(3. + 4. + 6.);
+/// Width of the editor's column for the arrows that fold, right of the numbers.
+const FOLD_COLUMN: Pixels = gpui::px(18.);
 /// Side of a disc or an arrow.
 const SIGN: f32 = 11.;
 /// Width of the editor's column for signs, as a part of the line height.
@@ -182,8 +184,9 @@ impl SourceGutter {
 
     /// What stands over the gutter: the signs, the buttons and the texts about
     /// the marks. With `clickable`, a press beside a line is reported to the
-    /// plugins, and one with the right button opens the menu of the line's mark.
-    /// Without `explained` the marks have no tooltips, which would cover a menu.
+    /// plugins unless it is on an arrow that folds, and one with the right button
+    /// opens the menu of the line's mark. Without `explained` the marks have no
+    /// tooltips, which would cover a menu.
     pub(super) fn controls(
         &self,
         view: DocumentView,
@@ -217,11 +220,16 @@ impl SourceGutter {
                 let hitbox = window.insert_hitbox(clicked, HitboxBehavior::Normal);
                 let height = state.line_height().unwrap_or_default();
                 let lines: Vec<_> = (state.visible_row_range().into_iter().flatten())
-                    .filter_map(|row| Some((row + 1, state.row_bounds(row)?)))
+                    .filter_map(|row| {
+                        let folds = state.display_map();
+                        let is_folded =
+                            (folds.is_fold_candidate(row)).then(|| folds.is_folded_at(row));
+                        Some((row + 1, state.row_bounds(row)?, is_folded))
+                    })
                     .collect();
                 let (mut shades, mut signs) = (Vec::new(), Vec::new());
                 let mut controls = Vec::new();
-                for (line, row) in lines {
+                for (line, row, is_folded) in lines {
                     let at = gpui::point(editor.left(), row.top());
                     let column = Bounds::new(at, size(height * SIGN_COLUMN, height));
                     let numbers = Bounds::from_corners(
@@ -247,6 +255,21 @@ impl SourceGutter {
                         .or_else(|| strongest(row_marks, |shape| shape == GutterShape::Arrow));
                     signs.extend(sign.map(|mark| (mark.mark.shape, mark.tone, column.center())));
                     let icon = strongest(row_marks, is_icon).filter(|_| sign.is_none());
+                    let beside_arrow = Bounds::from_corners(
+                        numbers.origin,
+                        numbers.bottom_right() - point(FOLD_COLUMN, px(0.)),
+                    );
+                    if let Some(is_folded) = is_folded.filter(|_| clickable) {
+                        let arrow =
+                            Bounds::from_corners(beside_arrow.top_right(), numbers.bottom_right());
+                        Probe::new(
+                            format!("{prefix}.fold.{line}"),
+                            Role::Button,
+                            format!("Fold line {line}"),
+                        )
+                        .selected(is_folded)
+                        .record(&frame, arrow, viewport);
+                    }
                     let id = format!("{prefix}.gutter.{line}");
                     let described: Vec<_> = (others.iter())
                         .map(|item| {
@@ -264,8 +287,8 @@ impl SourceGutter {
                     .record(
                         &frame,
                         match icon {
-                            Some(_) => numbers,
-                            None => column.union(&numbers),
+                            Some(_) => beside_arrow,
+                            None => column.union(&beside_arrow),
                         },
                         viewport,
                     );
@@ -352,9 +375,27 @@ impl SourceGutter {
                         return;
                     }
                     let hit = pressed.read(cx).hit_test(press.position);
-                    let Some(row) = hit.filter(|hit| !hit.spacer).and_then(|hit| hit.row) else {
+                    let Some((area, row)) =
+                        (hit.filter(|hit| !hit.spacer)).and_then(|hit| Some((hit.area, hit.row?)))
+                    else {
                         return;
                     };
+                    let is_arrow_column = matches!(
+                        area,
+                        InputHitArea::Gutter {
+                            column: Some(GutterColumn::FoldIcons),
+                            ..
+                        }
+                    );
+                    if press.button == MouseButton::Left
+                        && is_arrow_column
+                        && pressed.read(cx).display_map().is_fold_candidate(row)
+                    {
+                        pressed.update(cx, |state, cx| lines::toggle_fold(state, row, cx));
+                        cx.stop_propagation();
+                        window.prevent_default();
+                        return;
+                    }
                     let click = GutterClick {
                         document,
                         line: row + 1,

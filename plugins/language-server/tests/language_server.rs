@@ -1768,6 +1768,39 @@ fn the_name_at_the_caret_is_marked_where_the_file_mentions_it() {
 }
 
 #[test]
+fn the_lines_that_fold_are_asked_for_after_each_edit() {
+    const METHOD: &str = "textDocument/foldingRange";
+    let project = Project::new();
+    fs::write(project.file("main.fake"), "one\ntwo\nthree").unwrap();
+    let answers = json!({ METHOD: [
+        { "startLine": 0, "endLine": 2 },
+        { "startLine": 0, "startCharacter": 1, "endLine": 1, "endCharacter": 2 },
+    ] });
+    let mut platform = project.platform(&[
+        "--answers",
+        &answering(&project, &answers)[1],
+        "--capabilities",
+        r#"{"foldingRangeProvider":true}"#,
+    ]);
+    let id = open_ready(&mut platform, &project);
+    let session = session(&platform, id).unwrap();
+    settle(&mut platform, "the ranges arrive", |_| {
+        session.folding_ranges().is_some()
+    });
+    assert_eq!(*session.folding_ranges().unwrap(), [0..13, 1..6]);
+
+    // One that knows none leaves the file with those of its grammar.
+    answering(&project, &json!({ METHOD: null }));
+    edit(&mut platform, id, "one\ntwo");
+    assert_eq!(session.folding_ranges(), None);
+    settle_log(&mut platform, &project, "the lines are asked for", |log| {
+        log.iter().filter(|entry| entry["method"] == METHOD).count() == 2
+    });
+    server_control(&mut platform, id, "fake/echo", Value::Null);
+    assert_eq!(session.folding_ranges(), None);
+}
+
+#[test]
 fn requests_are_refused_with_a_reason() {
     let project = Project::new();
     let replies = Replies::default();

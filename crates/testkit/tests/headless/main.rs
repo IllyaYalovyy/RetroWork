@@ -33,8 +33,8 @@ use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, CommandError, CommandId, Dependency,
     DesktopRequest, GutterMark, GutterShape, LoadOutcome, MarkdownModel, MenuContext, MenuId,
     Module, ModuleManifest, NameKind, Platform, PlatformBuilder, Shell, SourceChoice,
-    SourceChoiceEvent, SourceChoices, StateStore, Tone, TraceEvent, ViewContent, ViewEvent, ViewId,
-    ViewLocation, ViewProvider, core::MENU_TOOLS,
+    SourceChoiceEvent, SourceChoices, SourceLanguage, SourceLanguages, StateStore, Tone,
+    TraceEvent, ViewContent, ViewEvent, ViewId, ViewLocation, ViewProvider, core::MENU_TOOLS,
 };
 use retrowork_testkit::{
     driver::{FileChange, Outcome, Ui, UiDriver},

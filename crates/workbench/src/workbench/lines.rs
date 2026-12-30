@@ -228,7 +228,8 @@ fn fold(
 ) -> Result<(), &'static str> {
     let line = editor.cursor_position().line as usize;
     let folded = editor.display_map().folded_ranges().to_vec();
-    let is_around = |block: &&FoldRange| (block.start_line..=block.end_line).contains(&line);
+    let text = editor.text().clone();
+    let is_around = |block: &&FoldRange| sources::is_around(block, line, &text);
     match command {
         FoldCommand::Fold => {
             // The candidates are in the order of their first lines, so the last
@@ -247,17 +248,35 @@ fn fold(
         FoldCommand::FoldAll => editor.fold_all(cx),
         FoldCommand::UnfoldAll => editor.unfold_all(cx),
     }
+    if !leave_hidden_line(editor, cx) {
+        let caret = editor.cursor();
+        editor.set_selected_range(caret..caret, cx);
+    }
+    sources::scroll_to_caret(editor, 0, cx);
+    Ok(())
+}
+
+/// Folds the block that starts at `line`, or opens it.
+pub(super) fn toggle_fold(editor: &mut EditorState, line: usize, cx: &mut Context<EditorState>) {
+    let is_folded = editor.display_map().is_folded_at(line);
+    editor.set_folded(line, !is_folded, cx);
+    leave_hidden_line(editor, cx);
+}
+
+/// Moves a caret in a line that is hidden to the line that stays. Returns whether
+/// it was in one.
+fn leave_hidden_line(editor: &mut EditorState, cx: &mut Context<EditorState>) -> bool {
+    let line = editor.cursor_position().line as usize;
     let hidden_in = (editor.display_map().folded_ranges().iter())
         .find(|block| block.start_line < line && line < block.end_line)
         .map(|block| block.start_line);
-    let position = match hidden_in {
-        Some(first) => Position::new(first as u32, u32::MAX),
-        None => editor.cursor_position(),
+    let Some(first) = hidden_in else {
+        return false;
     };
+    let position = Position::new(first as u32, u32::MAX);
     let caret = editor.text().position_to_offset(&position);
     editor.set_selected_range(caret..caret, cx);
-    sources::scroll_to_caret(editor, 0, cx);
-    Ok(())
+    true
 }
 
 /// Adds the next place of `editor` with the text that is selected last. With

@@ -520,6 +520,14 @@ impl Server {
                 caps.document_highlight_provider,
                 Some(OneOf::Left(true) | OneOf::Right(_))
             ),
+            FoldingRangeRequest::METHOD => matches!(
+                caps.folding_range_provider,
+                Some(
+                    FoldingRangeProviderCapability::Simple(true)
+                        | FoldingRangeProviderCapability::FoldingProvider(_)
+                        | FoldingRangeProviderCapability::Options(_)
+                )
+            ),
             DocumentDiagnosticRequest::METHOD => caps.diagnostic_provider.is_some(),
             DocumentSymbolRequest::METHOD => matches!(
                 caps.document_symbol_provider,
@@ -3331,6 +3339,10 @@ fn initialize_params(root: &Path, root_uri: Uri, options: Value) -> InitializePa
                 }),
                 document_highlight: Some(DocumentHighlightClientCapabilities {
                     dynamic_registration: Some(false),
+                }),
+                folding_range: Some(lsp_types::FoldingRangeClientCapabilities {
+                    dynamic_registration: Some(false),
+                    ..Default::default()
                 }),
                 document_symbol: Some(DocumentSymbolClientCapabilities {
                     hierarchical_document_symbol_support: Some(true),

@@ -15,6 +15,7 @@ mod blanks;
 mod crumbs;
 mod definition;
 mod exchange;
+mod folds;
 mod gutter;
 mod keys;
 mod mirror;
@@ -23,6 +24,7 @@ mod semantic;
 mod tints;
 
 pub(super) use exchange::{exchange, exchange_all};
+pub(super) use folds::is_around;
 pub(super) use keys::reading_keys;
 pub(super) use mirror::{caret_in_view, keep_in_place, row_height, scroll_to_caret};
 pub(super) use tints::signal;
@@ -53,7 +55,7 @@ use retrowork_platform::{
         SemanticHighlighting, SemanticKind, SourceEdit,
     },
 };
-use std::{cmp::Reverse, sync::Arc};
+use std::{cell::RefCell, cmp::Reverse, sync::Arc};
 
 /// How long the caret stays in place before the modules are told.
 const CARET_REST: Duration = Duration::from_millis(100);
@@ -108,6 +110,7 @@ pub(super) struct SourceEditor {
     /// The errors and warnings along the scroll bar.
     problems: Option<OverviewRulerDecorationCollection>,
     semantic: semantic::SemanticColors,
+    folds: Rc<RefCell<folds::Folds>>,
     brackets: BracketMatch,
     /// What a tool left to fill in.
     blanks: Entity<blanks::Blanks>,
@@ -154,6 +157,8 @@ pub(super) struct SyncedSource {
     reduced: bool,
     /// The marks and buttons beside the text.
     gutter: Option<AnyElement>,
+    /// What keeps the folds, except in a review, which hides lines itself.
+    folds: Option<AnyElement>,
     /// Where the marked brackets are.
     brackets: String,
     /// Which lines are tinted.
@@ -282,6 +287,7 @@ impl Workbench {
             underlines: None,
             problems: None,
             semantic: Default::default(),
+            folds: Default::default(),
             brackets: BracketMatch::default(),
             gutter: None,
             tints: None,
@@ -311,6 +317,7 @@ impl Workbench {
                 }
                 if let Some(editor) = this.source_editors.get_mut(&id) {
                     editor.brackets.cursor = None;
+                    editor.folds.borrow_mut().follow(event.edits());
                     if let [(edit, text)] = event.edits()
                         && edit.old_end_byte > edit.start_byte
                     {
@@ -650,6 +657,17 @@ impl Workbench {
                 None
             }
         };
+        let folds = place.review.is_none().then(|| {
+            let served = (semantic.as_ref())
+                .filter(|session| session.text() == *editor.input.read(cx).text())
+                .and_then(DocumentSession::folding_ranges);
+            let languages = self.platform.services().get::<SourceLanguages>();
+            let comment = (languages.zip(model.language))
+                .and_then(|(languages, name)| languages.get(name))
+                .filter(|language| language.line_comment_end.is_empty())
+                .and_then(|language| language.line_comment);
+            folds::keep(&editor.folds, served, comment, &editor.input).into_any_element()
+        });
         let brackets = editor.show_brackets(cx);
         let input = editor.input.clone();
         // Observers of the editor are not told what changes while a frame is
@@ -672,6 +690,7 @@ impl Workbench {
                 .and_then(|session| session.semantic_highlighting())
                 .is_some_and(|shown| matches!(shown, SemanticHighlighting::Reduced)),
             gutter,
+            folds,
             brackets,
             tints,
             occurrences,
@@ -730,6 +749,7 @@ impl Workbench {
             }))
             .on_modifiers_changed(|_, window, _| window.refresh())
         })
+        .children(source.folds.take())
         .child(
             Editor::new(&input)
                 .when_some(row_height, |editor, height| {

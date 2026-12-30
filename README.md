@@ -1806,8 +1806,10 @@ language server and in a read-only file.
 **Edit > Add Caret** puts more carets into the text, and typing goes to all of
 them. The status bar says how many there are, one **Ctrl+Z** takes back the edit
 in all places, and Escape returns to one caret. **View > Code Folds** hides the
-body of a block; the arrow beside its first line does the same with the mouse.
-Both also work in a read-only file:
+body of a block; the arrow beside its first line does the same with the mouse, and
+a second click shows it again. Comments on lines below each other fold to the first
+of them, and so does a run of `use` lines once the language server is ready. Both
+also work in a read-only file:
 
 | Command | Shortcut |
 | --- | --- |

@@ -168,6 +168,7 @@ const SCRIPTED: &[&str] = &[
     "workspace/symbol",
     "textDocument/references",
     "textDocument/documentHighlight",
+    "textDocument/foldingRange",
     "textDocument/documentSymbol",
     "textDocument/inlayHint",
     "textDocument/completion",

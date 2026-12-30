@@ -322,6 +322,9 @@ impl Dressing {
             state.set_scroll_beyond_last_line(None, window, cx);
             state.set_cursor_surrounding_lines(None, window, cx);
             state.unfold_all(cx);
+            // Reading the text again finds its own places to fold.
+            let language = state.language_name();
+            state.set_highlighter(language, cx);
         });
     }
 }

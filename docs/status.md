@@ -519,8 +519,9 @@ to closed files, but the marks of such a file are right when it is opened.
   hides the line above the text; View > Code Folds folds and unfolds blocks; Edit > Add Caret adds a
   caret above, below, at the next or at every occurrence of the selected text. An
   edit at several carets is one change for undo, the language server and the
-  file. Folds come from the grammar of the file's language and are not kept
-  after a restart. View > Window Zoom sizes everything in the window.
+  file. Folds come from the language server, or from the grammar of the file's
+  language until it answers. They stay while text around them is edited and are not
+  kept after a restart. View > Window Zoom sizes everything in the window.
 - Editor and appearance settings: `editor.font-family`, `editor.font-size`,
   `editor.tab-width`, `editor.insert-spaces`, `editor.soft-wrap`,
   `editor.show-whitespace`, `editor.indent-guides`, `workbench.scale` and

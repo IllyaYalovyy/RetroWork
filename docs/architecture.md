@@ -1506,7 +1506,11 @@ document reports them in `SourceModel::style`, a `SourceStyle` of font family, f
 size, an `Indentation` (width, tabs or spaces, and its `IndentationOrigin`), wrapping,
 marks and the line above the text. Its commands Source Text, Code Folds and Add Caret
 each offer their variants as choices. The first writes the settings; the other two ask
-the front end with a `LineCommand`, because folds and carets live in the editor. Reading
+the front end with a `LineCommand`, because folds and carets live in the editor. The
+language-server plugin asks for `textDocument/foldingRange` after each edit of the source
+in front and gives the ranges to `DocumentSession::set_folding_ranges`; `sources/folds.rs`
+offers them to the editor, or those of the grammar with one range for each block of
+comments, and folds again what the component opened beside an edit. Reading
 the settings on each request makes a saved settings file reach open documents without a
 restart. The indentation of a file is decided part by part (width, tabs) by the first
 of: `rustfmt.toml` or `.rustfmt.toml` found in the file's folder or above it (Rust files

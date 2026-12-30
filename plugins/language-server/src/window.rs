@@ -6,6 +6,7 @@ mod baseline;
 mod connection;
 mod documentation;
 mod edits;
+mod folding;
 mod formatting;
 mod navigation;
 mod occurrences;
@@ -228,6 +229,7 @@ impl Module for LanguageServerModule {
         cx.observe_documents(servers.clone());
         semantic::contribute(cx, &servers)?;
         occurrences::contribute(cx, &servers)?;
+        folding::contribute(cx, &servers);
         outline::contribute(cx, Rc::clone(&servers))?;
         let status = Rc::clone(&servers);
         let show = CommandId::literal("language-server.show-status");

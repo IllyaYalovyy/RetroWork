@@ -257,6 +257,7 @@ struct State {
     diagnostics: Diagnostics,
     semantic_highlighting: Option<(u64, SemanticHighlighting)>,
     occurrences: Option<(u64, Rc<[Occurrence]>)>,
+    folding_ranges: Option<(u64, Rc<[Range<usize>]>)>,
     gutter: GutterMarks,
     tints: BTreeMap<ModuleId, Tints>,
 }
@@ -369,6 +370,7 @@ impl DocumentSession {
             selection: None,
             diagnostics: Diagnostics::default(),
             semantic_highlighting: None,
+            folding_ranges: None,
             occurrences: None,
             gutter: GutterMarks::default(),
             tints: BTreeMap::new(),
@@ -1065,6 +1067,19 @@ impl DocumentSession {
     pub fn set_occurrences(&self, revision: u64, places: Vec<Occurrence>) {
         let marked = (!places.is_empty()).then(|| (revision, places.into()));
         self.0.borrow_mut().occurrences = marked;
+    }
+
+    /// The bytes that belong together, unless the text was edited since they were
+    /// found. Folding leaves the first line of a range in view.
+    pub fn folding_ranges(&self) -> Option<Rc<[Range<usize>]>> {
+        let state = self.0.borrow();
+        let (revision, ranges) = state.folding_ranges.as_ref()?;
+        (*revision == state.revision).then(|| ranges.clone())
+    }
+
+    /// Sets the bytes that belong together in the text with this `revision`.
+    pub fn set_folding_ranges(&self, revision: u64, ranges: Vec<Range<usize>>) {
+        self.0.borrow_mut().folding_ranges = Some((revision, ranges.into()));
     }
 
     /// What the analysis of the edited text found.

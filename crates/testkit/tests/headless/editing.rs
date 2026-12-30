@@ -78,6 +78,170 @@ fn typing_moves_no_text_while_gutter_buttons_are_refreshed(cx: &mut TestAppConte
     ui.expect_absent("doc.gutter-action.1").unwrap();
 }
 
+/// Counts the clicks beside the lines, as the debugger does, and tells the ranges
+/// of a language server.
+struct BesideLines(Rc<std::cell::Cell<usize>>, Vec<std::ops::Range<usize>>);
+
+impl Module for BesideLines {
+    fn manifest(&self) -> ModuleManifest {
+        ModuleManifest::bundled(
+            "test.beside-lines",
+            "Beside Lines",
+            semver::Version::new(0, 1, 0),
+        )
+        .depends_on(Dependency::literal(retrowork_editor::MODULE_ID, "^0.1"))
+    }
+
+    fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+        let rust = SourceLanguage {
+            name: "rust",
+            extensions: &["rs"],
+            line_comment: Some("//"),
+            ..SourceLanguage::default()
+        };
+        cx.require_service::<SourceLanguages>()?
+            .register(cx, rust)?;
+        let clicks = self.0.clone();
+        cx.on_gutter_click(move |_, _| {
+            clicks.set(clicks.get() + 1);
+            Ok(())
+        })?;
+        let command = CommandId::literal("test.beside-lines.serve");
+        let ranges = self.1.clone();
+        cx.command(command.clone(), "Serve Ranges", move |cx| {
+            let document = cx.shell.active_document().expect("an open source");
+            let session = document.provider.session().expect("a source");
+            session.set_folding_ranges(session.revision(), ranges.clone());
+            Ok(())
+        })?;
+        cx.key_binding("ctrl-alt-shift-y", command, None)
+    }
+}
+
+#[gpui::test]
+fn arrows_fold_uses_comments_and_functions_until_they_are_clicked_again(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("main.rs");
+    let uses: String = (0..5).map(|n| format!("use a{n};\n")).collect();
+    // The uses are lines 1 to 5, the comment is 7 to 9 and the function 11 to 13.
+    let comment = "/// About it.\n".repeat(3);
+    let code = "#[test]\nfn item() {\n    work();\n}\n// Alone.\n";
+    let text = format!("{uses}\n{comment}{code}");
+    fs::write(&path, &text).unwrap();
+    let body = text.find("{\n    work").unwrap()..text.find("}\n//").unwrap() + 1;
+    let about = uses.len() + 1..uses.len() + comment.len();
+    let ranges = vec![0..uses.len() - 1, about, body];
+    let clicks = Rc::new(std::cell::Cell::new(0));
+    let mut platform = Platform::builder()
+        .module(retrowork_workbench::views::WorkbenchModule)
+        .module(retrowork_editor::EditorModule)
+        .module(BesideLines(clicks.clone(), ranges))
+        .build();
+    retrowork_editor::open_source_file(platform.shell_mut(), &path);
+    platform.flush_requests().unwrap();
+    let mut driver = Headless::launch(cx, platform);
+    let mut ui = Ui::new(&mut driver);
+    // The lines with an arrow, and whether they are folded.
+    let expect_arrows = |ui: &mut Ui<'_>, expected: &[(usize, bool)]| {
+        ui.wait_for(&format!("the arrows {expected:?}"), |snapshot| {
+            let arrows = snapshot.with_prefix("doc.fold.");
+            arrows.len() == expected.len()
+                && expected.iter().all(|(line, folded)| {
+                    (arrows.iter()).any(|arrow| {
+                        arrow.id == format!("doc.fold.{line}") && arrow.selected == *folded
+                    })
+                })
+        })
+        .unwrap();
+    };
+
+    // The grammar knows no run of uses.
+    ui.visible("doc.fold.11").unwrap();
+    expect_arrows(&mut ui, &[(7, false), (11, false)]);
+    ui.click("doc.fold.7").unwrap();
+    ui.expect_absent("doc.gutter.8").unwrap();
+    ui.expect_present("doc.gutter.10").unwrap();
+
+    // The server knows it, and what is folded stays so.
+    ui.click("doc.source").unwrap();
+    ui.press("ctrl-alt-shift-y").unwrap();
+    ui.visible("doc.fold.1").unwrap();
+    ui.click("doc.fold.1").unwrap();
+    ui.click("doc.fold.11").unwrap();
+    ui.expect_absent("doc.gutter.2").unwrap();
+    ui.expect_absent("doc.gutter.12").unwrap();
+    let folded = [(1, true), (7, true), (11, true)];
+    expect_arrows(&mut ui, &folded);
+    assert_eq!(clicks.get(), 0, "an arrow is no place for a mark");
+
+    // Typing right below what is folded opens nothing, and neither does an answer.
+    ui.press("ctrl-end").unwrap();
+    ui.type_text("x").unwrap();
+    expect_arrows(&mut ui, &folded);
+    ui.press("ctrl-home").unwrap();
+    ui.press("down").unwrap();
+    ui.type_text("// y").unwrap();
+    ui.press("down").unwrap();
+    ui.press("down").unwrap();
+    ui.press("home").unwrap();
+    ui.press("enter").unwrap();
+    let moved = [(1, true), (7, true), (12, true)];
+    expect_arrows(&mut ui, &moved);
+
+    for line in [1, 7, 12] {
+        ui.click(&format!("doc.fold.{line}")).unwrap();
+        ui.expect_present(&format!("doc.gutter.{}", line + 1))
+            .unwrap();
+    }
+    assert_eq!(clicks.get(), 0);
+    ui.click("doc.gutter.12").unwrap();
+    assert_eq!(clicks.get(), 1);
+}
+
+#[gpui::test]
+fn the_fold_keys_act_on_the_block_around_the_caret(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("main.rs");
+    let uses = "use a::{\n    b::{\n        C,\n    },\n};\nuse d;\n";
+    let code = "// One.\n// Two.\nfn item() {\n    // Three.\n    // Four.\n    work();\n}\n";
+    fs::write(&path, format!("{uses}\n{code}")).unwrap();
+    let nested = 7..uses.find(";\nuse d").unwrap();
+    let mut platform = Platform::builder()
+        .module(retrowork_workbench::views::WorkbenchModule)
+        .module(retrowork_editor::EditorModule)
+        .module(BesideLines(Rc::default(), vec![nested]))
+        .build();
+    retrowork_editor::open_source_file(platform.shell_mut(), &path);
+    platform.flush_requests().unwrap();
+    let mut driver = Headless::launch(cx, platform);
+    let mut ui = Ui::new(&mut driver);
+    ui.visible("doc.fold.10").unwrap();
+    ui.click("doc.source").unwrap();
+    ui.press("ctrl-home").unwrap();
+
+    // Right below the comment in the function, the function folds.
+    ui.press_repeatedly("down", 12).unwrap();
+    ui.expect_text("doc.source", "    work();").unwrap();
+    ui.press("ctrl--").unwrap();
+    ui.expect_text("doc.source", "fn item() {").unwrap();
+    ui.expect_selected("doc.fold.10", true).unwrap();
+    ui.expect_absent("doc.gutter.11").unwrap();
+    // The comment above it is folded too, and stays so when the function opens.
+    ui.press("ctrl-_").unwrap();
+    ui.expect_selected("doc.fold.8", true).unwrap();
+    ui.press("ctrl-=").unwrap();
+    ui.expect_selected("doc.fold.10", false).unwrap();
+    ui.expect_selected("doc.fold.8", true).unwrap();
+
+    // Of a list in a list, only the last line of the outer one stays.
+    ui.press("ctrl-+").unwrap();
+    ui.press("ctrl-alt-shift-y").unwrap();
+    ui.press("ctrl-home").unwrap();
+    ui.press("ctrl--").unwrap();
+    ui.expect_absent("doc.gutter.4").unwrap();
+    ui.expect_present("doc.gutter.5").unwrap();
+}
+
 #[gpui::test]
 fn source_gutter_toggles_with_pointer_input_and_tracks_undo(cx: &mut TestAppContext) {
     let directory = tempfile::tempdir().unwrap();
