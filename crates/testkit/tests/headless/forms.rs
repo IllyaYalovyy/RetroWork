@@ -274,3 +274,42 @@ fn a_configuration_that_the_file_lost_holds_nothing_up(cx: &mut TestAppContext) 
     ui.expect_absent(close).unwrap();
     assert_eq!(fs::read_to_string(&file).unwrap(), rest);
 }
+
+#[gpui::test]
+fn each_action_on_the_toolbar_stands_before_what_it_uses(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().join("workspace");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/projects/workspace");
+    copy_dir(&fixture, &root);
+    let mut platform = build_platform(&Options {
+        settings: Some(folder.path().join("settings.toml")),
+        ..Options::default()
+    });
+    let open = CommandId::literal(retrowork_projects::COMMAND_OPEN);
+    let args = serde_json::json!({ "directory": root });
+    platform.execute(&open, Some(&args)).unwrap();
+    let mut driver = Headless::launch_sized(cx, platform, (1500, 900));
+    let mut ui = Ui::new(&mut driver);
+    ui.allowing(Duration::from_secs(30), |ui| {
+        ui.expect_text("toolbar.projects.run-configuration", "Selection: workspace")
+    })
+    .unwrap();
+
+    let places = [
+        "projects.build",
+        "projects.build-configuration",
+        "projects.run",
+        "projects.run-configuration",
+        "rust.debug",
+        "projects.test",
+        "projects.stop",
+    ]
+    .map(|item| ui.visible(&format!("toolbar.{item}")).unwrap().bounds);
+    let gaps: Vec<f32> = (places.windows(2))
+        .map(|pair| pair[1].x - pair[0].x - pair[0].width)
+        .collect();
+    let (within, between) = ([gaps[0], gaps[2]], [gaps[1], gaps[3], gaps[4], gaps[5]]);
+    let widest = within.into_iter().fold(0., f32::max);
+    assert!(within.into_iter().all(|gap| gap >= 0.), "{gaps:?}");
+    assert!(between.into_iter().all(|gap| gap > widest), "{gaps:?}");
+}

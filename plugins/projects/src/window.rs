@@ -1200,7 +1200,7 @@ impl Module for ProjectsModule {
             510,
         )?;
         cx.toolbar_group(BUTTONS_BUILD, "Build and Run", 10, true)?;
-        // Build and Run follow their configuration selectors on the toolbar.
+        // On the toolbar, Build and Run stand before their configuration selectors.
         let actions = [
             (
                 ActionId::BUILD,
@@ -1209,7 +1209,7 @@ impl Module for ProjectsModule {
                 "build",
                 "f11",
                 0,
-                (35, "hammer"),
+                (34, "hammer"),
             ),
             (
                 ActionId::RUN,
@@ -1218,7 +1218,7 @@ impl Module for ProjectsModule {
                 "run",
                 "f6",
                 10,
-                (37, "play"),
+                (36, "play"),
             ),
             (
                 ActionId::TEST,
@@ -1427,17 +1427,19 @@ impl ProjectsModule {
                 COMMAND_SELECT_BUILD,
                 "Build Configuration",
                 "build-configuration",
-                34,
+                434,
+                35,
             ),
             (
                 Kind::Run,
                 COMMAND_SELECT_RUN,
                 "Run Configuration",
                 "run-configuration",
-                36,
+                436,
+                37,
             ),
         ];
-        for (kind, command, title, item, order) in selectors {
+        for (kind, command, title, item, menu_order, order) in selectors {
             let chosen = Rc::clone(workspace);
             cx.register_command(
                 CommandDefinition::new(CommandId::literal(command), title, move |cx| {
@@ -1472,7 +1474,7 @@ impl ProjectsModule {
                 title,
                 CommandId::literal(command),
                 None,
-                400 + order,
+                menu_order,
             )?;
             cx.toolbar_item(
                 &format!("projects.{item}"),

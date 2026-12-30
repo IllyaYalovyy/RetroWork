@@ -212,8 +212,8 @@ impl Workbench {
         self.render_selector(&item, choices, style, cx)
     }
 
-    /// The buttons of one group. A selector keeps the button after it on its
-    /// line, so a choice and the action it configures wrap together.
+    /// The buttons of one group. A button keeps the selector after it on its
+    /// line, so an action and what it uses wrap together.
     fn render_toolbar_group(
         &self,
         items: &[ToolbarItem],
@@ -226,16 +226,19 @@ impl Workbench {
         let mut groups = Vec::new();
         while let Some((item, choices)) = items.next() {
             let group = div().flex().flex_none().items_center().gap_1();
-            let Some(choices) = choices else {
-                let button = group.child(self.render_toolbar_button(item, style, cx));
-                groups.push(button.into_any_element());
-                continue;
+            let group = match choices {
+                Some(choices) => group.child(self.render_selector(item, choices, style, cx)),
+                None => {
+                    let button = self.render_toolbar_button(item, style, cx);
+                    let selector = items
+                        .next_if(|(next, choices)| choices.is_some() && next.owner == item.owner)
+                        .and_then(|(next, choices)| {
+                            Some(self.render_selector(next, choices?, style, cx))
+                        });
+                    group.child(button).children(selector)
+                }
             };
-            let selector = self.render_selector(item, choices, style, cx);
-            let action = items
-                .next_if(|(next, choices)| choices.is_none() && next.owner == item.owner)
-                .map(|(next, _)| self.render_toolbar_button(next, style, cx));
-            groups.push(group.child(selector).children(action).into_any_element());
+            groups.push(group.into_any_element());
         }
         groups
     }

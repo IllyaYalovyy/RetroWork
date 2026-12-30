@@ -287,7 +287,7 @@ pub const HEADLESS_TESTS: &[HeadlessTests] = &[
     },
     HeadlessTests {
         module: "forms",
-        crates: &["retrowork-cargo", "retrowork-projects"],
+        crates: &["retrowork-cargo", "retrowork-projects", "retrowork-rust"],
     },
     HeadlessTests {
         module: "language",
