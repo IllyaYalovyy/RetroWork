@@ -20,7 +20,8 @@ use retrowork_editor::{COMMAND_SAVE, DOCUMENT_SOURCE, EditorModule};
 use retrowork_platform::{
     ChooserModel, CommandError, CommandId, DesktopRequest, DiagnosticDetails, DocumentId,
     DocumentKind, FieldInput, FieldValue, FileCount, FocusTarget, GutterShape, NativeValue,
-    Platform, Severity, TextPoint, Tone, ViewContent, ViewEvent, ViewId, ViewLocation, ViewTarget,
+    Platform, PlatformBuilder, Severity, TextPoint, Tone, ViewContent, ViewEvent, ViewId,
+    ViewLocation, ViewTarget,
     document_session::{DocumentSession, LineTint, SourceEvent},
     review::ReviewFile,
     test_support::write_script,
@@ -99,7 +100,16 @@ impl Fixture {
     }
 
     fn platform(&self) -> Platform {
-        let platform = Platform::builder()
+        loaded(self.modules())
+    }
+
+    /// A platform with Git as well, which shows the changes that the assistant reviews.
+    fn platform_with_git(&self) -> Platform {
+        loaded(self.modules().module(retrowork_git::GitModule))
+    }
+
+    fn modules(&self) -> PlatformBuilder {
+        Platform::builder()
             .user_settings(self.settings())
             .module(AssistantModule)
             .module(EditorModule)
@@ -108,9 +118,6 @@ impl Fixture {
                 self.state.join("comments"),
             )))
             .state_file(self.state.join("state.json"))
-            .build();
-        assert!(platform.modules().iter().all(|module| module.is_active()));
-        platform
     }
 
     /// The files of the threads, with their contents.
@@ -613,25 +620,6 @@ fn files_tell_how_many_open_comments_they_have() {
         ("2 comments".into(), Tone::Muted)
     );
     assert_eq!(both.command, CommandId::literal(COMMAND_SHOW));
-
-    // Git > Changes tells it at the end, which a narrow view shows.
-    let directory = serde_json::json!({ "directory": fixture.root });
-    let open_project = CommandId::literal(retrowork_projects::COMMAND_OPEN);
-    platform.execute(&open_project, Some(&directory)).unwrap();
-    let detail = |platform: &Platform| {
-        let Some(ViewContent::Tree(changes)) =
-            platform.view_content(&ViewId::literal("git.changes"))
-        else {
-            panic!("a tree")
-        };
-        let rows = changes.visible();
-        let main = rows.iter().find(|(_, row)| row.label == "main.rs");
-        main.and_then(|(_, row)| row.detail.clone())
-    };
-    settle(&mut platform, "the changes are listed", |platform| {
-        detail(platform).is_some()
-    });
-    assert_eq!(detail(&platform).as_deref(), Some("src · 2 comments"));
 
     // It leads to the first of them from another file.
     open(&mut platform, &other);
@@ -1219,6 +1207,13 @@ impl Fixture {
     }
 }
 
+/// Builds the platform and checks that every module was accepted.
+fn loaded(modules: PlatformBuilder) -> Platform {
+    let platform = modules.build();
+    assert!(platform.modules().iter().all(|module| module.is_active()));
+    platform
+}
+
 /// The files of the review in front.
 fn shown_files(platform: &Platform) -> Vec<Arc<ReviewFile>> {
     let document = platform.shell().active_document().unwrap();
@@ -1261,7 +1256,7 @@ fn a_review_of_changes_tells_what_it_left_out_and_stays_until_it_is_repeated() {
     }
     fixture.git(&["add", "."]);
     fixture.git(&["rm", "--cached", "src/other.rs"]);
-    let mut platform = fixture.platform();
+    let mut platform = fixture.platform_with_git();
     let refuse = |platform: &mut Platform, reason: &str| {
         let before = pane(platform).review;
         let asked = fixture.questions().len();
@@ -1330,7 +1325,7 @@ fn a_file_from_a_merge_conflict_is_reviewed() {
     fixture.git(&["checkout", "-"]);
     assert!(!fixture.try_git(&["merge", "theirs"]).status.success());
 
-    let mut platform = fixture.platform();
+    let mut platform = fixture.platform_with_git();
     fixture.open_changes(&mut platform, 1);
     let topics = "mistakes, concurrency, performance, names, structure and idiom";
     let read = |platform: &mut Platform, expected: &str| {

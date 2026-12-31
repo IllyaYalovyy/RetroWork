@@ -631,12 +631,7 @@ impl Platform {
         if let Err(error) = self.run(&request.command, Some(&args.into())) {
             let problem = error.to_string();
             self.shell.requests.clear();
-            self.shell.trace_mut().record("name.refused", &problem);
-            self.shell.ask_name(NameRequest {
-                name,
-                problem: Some(problem),
-                ..request
-            });
+            (self.shell).ask_name_again(NameRequest { name, ..request }, problem);
         }
         self.save_if_changed();
     }

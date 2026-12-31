@@ -10,7 +10,6 @@ use crate::{
     dependencies::FindManifests,
     discovery::OpenFolder,
     files::{Delete, FindDestination, FindModule, MakeFolder},
-    git,
     languages::FindTest,
     links::CheckLinks,
     navigation::{ReadFolder, ReadFolders},
@@ -54,7 +53,6 @@ pub(crate) fn add_to(works: &mut Works) {
         .add::<FindCoveringTests>()
         .add::<FindTerminalCommand>()
         .add::<OpenTerminal>();
-    git::add_to(works);
 }
 
 /// The provider with this id.

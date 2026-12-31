@@ -722,6 +722,15 @@ impl Shell {
         self.path_request = Some(PathRequest::Name(request));
     }
 
+    /// Asks once more for a name, because of the `problem` with the one in `request`.
+    pub fn ask_name_again(&mut self, request: NameRequest, problem: String) {
+        self.trace_mut().record("name.refused", &problem);
+        self.ask_name(NameRequest {
+            problem: Some(problem),
+            ..request
+        });
+    }
+
     /// Changes the question of the same `kind` that is asked now, for example to tell why
     /// nothing can be renamed. A name that the user has changed stays. After the answer
     /// this does nothing.

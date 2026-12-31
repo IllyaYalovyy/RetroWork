@@ -39,21 +39,21 @@ impl Seen {
 
 /// What the navigation tree in front highlights.
 #[derive(Default)]
-pub(crate) struct Follow {
+pub struct Follow {
     seen: Seen,
     /// The file or folder that the user asked for since the document came to the front.
     wanted: Option<PathBuf>,
     /// Whether the user chose a row since then.
     picked: bool,
     /// The row of the file, once the tree has one.
-    pub(crate) row: Option<String>,
+    pub row: Option<String>,
     /// Folders read to reach that row. A failed read is not repeated.
     requested: BTreeSet<(u64, String)>,
 }
 
 impl Follow {
     /// Highlights `wanted`, or the active document without one.
-    pub(crate) fn new(wanted: Option<PathBuf>, shell: &Shell) -> Self {
+    pub fn new(wanted: Option<PathBuf>, shell: &Shell) -> Self {
         Self {
             seen: Seen::now(shell, &[VIEW_TREE, VIEW_FILES]),
             wanted,
@@ -63,7 +63,7 @@ impl Follow {
 
     /// Starts over when a document comes to the front or another of `views` is
     /// shown. Returns the view whose highlight follows the active document.
-    pub(crate) fn update(&mut self, shell: &Shell, views: &[&'static str]) -> Option<&'static str> {
+    pub fn update(&mut self, shell: &Shell, views: &[&'static str]) -> Option<&'static str> {
         let seen = Seen::now(shell, views);
         if self.seen != seen {
             // The view of what the user asked for comes to the front only now.
@@ -79,7 +79,7 @@ impl Follow {
     }
 
     /// Shows the user's own selection until a document comes to the front.
-    pub(crate) fn pick(&mut self) {
+    pub fn pick(&mut self) {
         self.picked = true;
     }
 
@@ -92,13 +92,13 @@ impl Follow {
 
     /// What is highlighted: the file or folder that was asked for, or the file of the
     /// active document.
-    pub(crate) fn path(&self) -> Option<&Path> {
+    pub fn path(&self) -> Option<&Path> {
         (self.wanted.as_deref()).or_else(|| self.seen.document.as_ref()?.1.as_deref())
     }
 
     /// The row that the view in front shows as selected, where `selected` is
     /// the user's own selection.
-    pub(crate) fn highlighted<'a>(&'a self, selected: Option<&'a str>) -> Option<&'a str> {
+    pub fn highlighted<'a>(&'a self, selected: Option<&'a str>) -> Option<&'a str> {
         match self.view() {
             Some(_) => self.row.as_deref(),
             None => selected,
@@ -107,11 +107,7 @@ impl Follow {
 
     /// The row that `view` shows as selected and what that row follows, if
     /// anything.
-    pub(crate) fn shown(
-        &self,
-        view: &str,
-        selected: Option<&str>,
-    ) -> (Option<String>, Option<Followed>) {
+    pub fn shown(&self, view: &str, selected: Option<&str>) -> (Option<String>, Option<Followed>) {
         if self.view() == Some(view) {
             let follows = Followed::Document(self.seen.activations);
             (self.row.clone(), Some(follows))

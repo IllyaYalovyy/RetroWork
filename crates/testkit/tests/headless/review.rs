@@ -314,6 +314,7 @@ fn open_review(cx: &mut TestAppContext, root: &Path) -> Headless {
         .module(retrowork_workbench::views::WorkbenchModule)
         .module(retrowork_editor::EditorModule)
         .module(retrowork_projects::ProjectsModule::default())
+        .module(retrowork_git::GitModule)
         .module(Callers(root.to_owned()))
         .module(Tests)
         .user_settings(root.join(".git/retrowork.toml"))

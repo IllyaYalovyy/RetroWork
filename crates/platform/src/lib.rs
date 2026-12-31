@@ -59,6 +59,7 @@ pub mod framing;
 pub mod id;
 mod line_breaks;
 mod list_folder;
+mod neighbor;
 pub mod own_log;
 pub mod places;
 pub mod recovery;
@@ -154,6 +155,7 @@ pub use computer::{Computer, TRASH_TOOL};
 pub use editor_text::EditorText;
 pub use id::{CommandId, DocumentId, DocumentKind, IdError, MenuId, ModuleId, ViewId};
 pub use line_breaks::{LineBreak, MENU_LINE_BREAKS};
+pub use neighbor::neighbor;
 pub use state::{LoadOutcome, StateStore};
 pub use text::{
     CodeMark, DiagnosticDetails, Fix, FixPart, Indentation, IndentationOrigin, MAX_GUTTER_MARKS,

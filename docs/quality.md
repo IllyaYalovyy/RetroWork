@@ -48,7 +48,7 @@ branch, edits and new files. A manifest in which only a version changed does not
 | What changed | What runs |
 |---|---|
 | a package | its tests, those of all packages that depend on it, and the UI tests that name it |
-| only the tests of a plugin | these tests |
+| only the tests of a plugin | these tests, and those of Git when it is the made-up build tool of the Projects tests, which Git's tests use too |
 | platform, host, workbench or the application | in addition all UI tests, since all go through them |
 | a package that no UI test names | in addition all UI tests |
 | a UI scenario, or a module of the headless suite | that scenario or module |
@@ -150,21 +150,22 @@ reviewed by hand.
 
 The local check requires at least 90% aggregate line coverage in each scope.
 
-- All twenty measured packages are `retrowork-host`, `retrowork-helper`, `retrowork-platform`,
+- All twenty-one measured packages are `retrowork-host`, `retrowork-helper`, `retrowork-platform`,
   `retrowork-editor`, `retrowork-logs`, `retrowork-log-stats`,
-  `retrowork-projects`, `retrowork-assistant`, `retrowork-suggestions`,
+  `retrowork-projects`, `retrowork-git`, `retrowork-assistant`, `retrowork-suggestions`,
   `retrowork-test-writer`, `retrowork-line-tests`, `retrowork-comments`,
   `retrowork-local-history`, `retrowork-file-finder`, `retrowork-remote`, `retrowork-cargo`,
   `retrowork-ninja`, `retrowork-language-server`, `retrowork-rust` and
   `retrowork-terminal`.
-- The required six packages are `retrowork-host`, `retrowork-platform`,
-  `retrowork-projects`, `retrowork-cargo`, `retrowork-logs` and `retrowork-log-stats`.
+- The required seven packages are `retrowork-host`, `retrowork-platform`,
+  `retrowork-projects`, `retrowork-git`, `retrowork-cargo`, `retrowork-logs` and
+  `retrowork-log-stats`. Git was a part of Projects and is still required.
 
 Each percentage is the sum of covered lines divided by the sum of measured
 lines in that scope. A scope at exactly 90% meets its floor. The gate tests
 both independent failures and the exact boundary with controlled inputs.
 
-Cargo-llvm-cov builds the twenty packages' unit and integration tests and
+Cargo-llvm-cov builds the twenty-one packages' unit and integration tests and
 `cargo-nextest` runs each of them once, in a process of its own and as many at a time as
 there are processors. The build in `target/llvm-cov-target` is kept between runs, so only
 what changed is built again. The report reads every program in that folder, so the script

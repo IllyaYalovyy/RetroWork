@@ -562,6 +562,8 @@ fn path_kind(directory: bool, generated: bool) -> RowKind {
     }
 }
 
-pub(super) fn file_kind(roots: &[PathBuf], relative: &Path) -> RowKind {
+/// The kind of the file at `relative` in a project whose folders of generated files are
+/// `roots`.
+pub fn file_kind(roots: &[PathBuf], relative: &Path) -> RowKind {
     path_kind(false, under_generated_root(roots, relative))
 }

@@ -36,7 +36,7 @@ pub(crate) fn disk_id(path: &Path) -> String {
 }
 
 /// Identifies a relative path without folding raw filename bytes into display text.
-pub(crate) fn file_id(path: &Path) -> String {
+pub fn file_id(path: &Path) -> String {
     if let Some(path) = path.to_str() {
         return format!("{FILE_ID}{path}");
     }
@@ -61,7 +61,7 @@ fn has_text(id: &str) -> bool {
 }
 
 /// Recovers a relative path from a saved row key.
-pub(crate) fn file_id_path(id: &str) -> Option<Cow<'_, Path>> {
+pub fn file_id_path(id: &str) -> Option<Cow<'_, Path>> {
     let id = id.strip_prefix(DISK_PREFIX).unwrap_or(id);
     if let Some(path) = id.strip_prefix(FILE_ID) {
         return Some(Cow::Borrowed(Path::new(path)));

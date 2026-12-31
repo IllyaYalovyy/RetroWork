@@ -57,6 +57,7 @@ apps/demo ──────────────► crates/workbench (GPUI) 
    │                                                     ▲
    ├──► plugins/editor ──────────────────────────────────┤
    ├──► plugins/projects ──► plugins/editor ─────────────┤
+   ├──► plugins/git ──► plugins/projects ────────────────┤
    ├──► plugins/cargo ──► plugins/projects ──────────────┤
    ├──► plugins/ninja ──► plugins/projects ──────────────┤
    ├──► plugins/language-server ─────────────────────────┤
@@ -324,14 +325,19 @@ terminal. Neither active configuration contributes environment variables.
 
 ## Git status
 
-The Projects plugin maps each configured project root to the nearest Git
+Git is a plugin of its own, `plugins/git`. It asks the service of Projects for the
+open projects, their tests and their languages, and Projects does not know it: Git
+registers with that service to mark the rows of the project trees
+(`FileMarks`) and to lead through what the tests leave out of a review (`Gaps`).
+
+The Git plugin maps each configured project root to the nearest Git
 worktree and shares one snapshot among projects in the same worktree. Nested
 projects use their nearest repository, and linked worktrees use their own
 index and HEAD. The repository reader is independent of the workbench and
 uses gix for both sides of the index and for ignore and attribute processing.
 
 Everything that reads a repository or starts Git runs beside the files of the
-project, in works of `plugins/projects/src/git`. `WatchGit` is the one that
+project, in works of `plugins/git/src`. `WatchGit` is the one that
 goes on for as long as the window is open. The window tells it what it shows: the
 open projects, the file in front and the worktrees under review. It collects such
 requests for 120 ms, reads everything every two seconds, and tells only what is
@@ -439,7 +445,7 @@ text. The names of the folders before them come from `Shell::named_folders`: Pro
 sets it to the open projects and their libraries, with the command that shows a path
 in its tree. The title of the window uses these names, too.
 
-The plugin puts the files in the order to read them (`git/workbench/order.rs`).
+The plugin puts the files in the order to read them (`plugins/git/src/window/order.rs`).
 The dependencies between the units of the project tell which code comes first.
 Until the project is known, the files are listed by their paths. The front end
 keeps the text in view where it is when the order changes.
@@ -761,7 +767,10 @@ opens a menu with Alt from the title: the first that no menu before it has. A
 command with choices opens them in a submenu, with the commands that change
 them below. `ActivationContext::submenu` adds a menu that opens from a row of
 another one, as those for the review in front and for conflicts open from the Git
-menu. It has no row while it has nothing to show. A command that hides itself
+menu. It has no row while it has nothing to show. `ActivationContext::optional_menu_item`
+adds an item to a menu of a module that the item's module does not depend on, as Comments
+does with the assistant's review in the menu of the review; without that module the item
+shows nowhere. A command that hides itself
 while it is unavailable (`CommandDefinition::hide_when_unavailable`) is left
 out, and so is one that is about something that is not open, such as the actions
 of Ninja in a Cargo project (`relevant_when`); any other disabled item carries

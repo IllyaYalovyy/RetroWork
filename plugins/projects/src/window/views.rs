@@ -6,7 +6,6 @@ use super::*;
 
 pub(super) struct TreeView {
     pub(super) workspace: Rc<ProjectWorkspace>,
-    pub(super) git: Rc<git::Git>,
     pub(super) files: bool,
     /// The project that the question above the rows was about when they were last shown.
     /// Another one can become the active project before the user presses an answer.
@@ -129,8 +128,8 @@ fn shown(row: &TreeNode, session: &Session, typed: Option<&str>) -> TreeNode {
 fn qualify(node: &mut TreeNode, session: &Session) {
     node.kind.get_or_insert(RowKind::Unknown);
     node.expanded = is_open(node, session);
-    node.previews =
-        !node.is_folder && (navigation::is_file_id(&node.id) || node.id.starts_with(git::DELETED));
+    node.previews = !node.is_folder
+        && (navigation::is_file_id(&node.id) || node.id.starts_with(file_marks::GONE));
     for child in &mut node.children {
         qualify(child, session);
     }
@@ -238,7 +237,7 @@ impl TreeView {
             (session.navigation.rows(self.files).iter()).map(|row| shown(row, session, typed));
         let mut root = if self.files {
             let mut root = { rows }.next().expect("the project's folder");
-            self.git.decorate(
+            self.workspace.mark_files(
                 &project.root,
                 &session.navigation.generated,
                 &mut root.children,
@@ -253,8 +252,11 @@ impl TreeView {
                 rows.collect()
             };
             if !package_tree {
-                self.git
-                    .decorate(&project.root, &session.navigation.generated, &mut children);
+                (self.workspace).mark_files(
+                    &project.root,
+                    &session.navigation.generated,
+                    &mut children,
+                );
             }
             diagnostics.files(&project.root, &mut children);
             if !project.units.is_empty() {
@@ -342,7 +344,7 @@ impl TreeView {
         match event {
             ViewEvent::InputSubmitted(text) => self.workspace.open(&text, cx),
             ViewEvent::TreeSearch(typed) => {
-                let ignored = |project: &Path| self.git.ignored(project);
+                let ignored = |project: &Path| self.workspace.ignored(project);
                 (self.workspace).search_rows(self.files, typed, ignored, cx);
                 Ok(())
             }
@@ -390,13 +392,13 @@ impl TreeView {
                 Ok(())
             }
             ViewEvent::TreeSelect(node) => {
-                if let Some(project) = git::deleted_project(&node) {
+                if let Some(project) = file_marks::gone_project(&node) {
                     self.workspace.pick(&format!("{project}/{PROJECT_NODE}"))
                 } else {
                     self.workspace.pick(&node)
                 }
             }
-            ViewEvent::TreePreview(node) if git::deleted_project(&node).is_none() => {
+            ViewEvent::TreePreview(node) if file_marks::gone_project(&node).is_none() => {
                 self.workspace.pick(&node)?;
                 if let Ok((file, root)) = self.workspace.selected_source() {
                     cx.shell.use_dependency_workspace(&file, &root);
@@ -405,10 +407,10 @@ impl TreeView {
                 Ok(())
             }
             ViewEvent::TreeActivate(node) | ViewEvent::TreePreview(node) => {
-                if let Some((project, path)) = git::deleted_file(&node) {
+                if let Some((project, path)) = file_marks::gone_file(&node) {
                     self.workspace.pick(&format!("{project}/{PROJECT_NODE}"))?;
                     let project = self.workspace.project().expect("selected project");
-                    return self.git.review_file(&project.root.join(path), cx.shell);
+                    return self.workspace.show_gone(&project.root.join(path), cx);
                 }
                 self.workspace.pick(&node)?;
                 let (_, local) = node.split_once('/').expect("selected tree item");

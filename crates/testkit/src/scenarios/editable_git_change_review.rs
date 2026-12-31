@@ -11,7 +11,7 @@ use crate::{
 pub(super) const SCENARIO: NativeScenario = NativeScenario {
     name: "editable-git-change-review",
     proves: "edits, stages and undoes changes in the review of a worktree, follows them in the Changes view and the ordinary editor, and commits",
-    crates: &["retrowork-editor", "retrowork-projects"],
+    crates: &["retrowork-editor", "retrowork-git", "retrowork-projects"],
     run: NativeRun::GitProject(git_changes),
     checkpoints: &[
         "changes-checklist",

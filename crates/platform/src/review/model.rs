@@ -331,6 +331,11 @@ pub enum ReviewEvent {
     OpenTab(String),
 }
 
+/// The menu for the review in front. The module that opens reviews adds it, and others
+/// put items of their own there with
+/// [`optional_menu_item`](crate::ActivationContext::optional_menu_item).
+pub const MENU_REVIEW: &str = "review";
+
 /// Something a command asks of the review in front, which the front end
 /// carries out because it knows where the user is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

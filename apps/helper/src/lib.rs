@@ -16,6 +16,7 @@ pub fn works(state: &Path) -> Works {
     retrowork_comments::works(&mut works);
     retrowork_editor::works(&mut works);
     retrowork_file_finder::works(&mut works);
+    retrowork_git::works(&mut works);
     retrowork_language_server::works(&mut works);
     retrowork_local_history::works(&mut works);
     retrowork_logs::works(&mut works);

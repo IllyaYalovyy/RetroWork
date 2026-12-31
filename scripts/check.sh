@@ -338,7 +338,7 @@ else
     step "License policy for private path dependencies"
     bash scripts/test-install-licenses.sh
 
-    step "Line coverage (at least 90% across host, helper, platform, editor, projects, assistant, suggestions, test-writer, line-tests, comments, local-history, file-finder, remote, cargo, ninja, language-server, rust, terminal, logs and log-stats, and at least 90% across host, platform, projects, cargo, logs and log-stats)"
+    step "Line coverage (at least 90% across host, helper, platform, editor, projects, git, assistant, suggestions, test-writer, line-tests, comments, local-history, file-finder, remote, cargo, ninja, language-server, rust, terminal, logs and log-stats, and at least 90% across host, platform, projects, git, cargo, logs and log-stats)"
     bash scripts/test-coverage.sh
     bash scripts/coverage.sh
 

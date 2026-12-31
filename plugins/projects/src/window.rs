@@ -8,9 +8,9 @@ mod coverage;
 pub(crate) mod covering;
 mod dependencies;
 mod discovery;
+mod file_marks;
 mod files;
 mod follow;
-pub(crate) mod git;
 mod guarded;
 mod health;
 mod launch_save;
@@ -33,10 +33,14 @@ mod views;
 mod written_list;
 #[cfg(test)]
 use actions::summary;
+pub use coverage::{COMMAND_NEXT_UNCOVERED, Coverage, Gap, Gaps, NOT_MEASURED};
 pub use covering::TestsOf;
 pub use dependencies::DependencyPackage;
+pub use file_marks::{FileMarks, gone_row};
 pub use files::{COMMAND_NEW_FILE, COMMAND_SELECT_OPENED};
+pub use follow::Follow;
 pub use health::ProjectIssue;
+pub use navigation::file_kind;
 pub use problems::Reported;
 pub use project_code::RunsCode;
 pub use references::{References, RenameAlone};
@@ -101,11 +105,6 @@ pub const MENU_CARGO: &str = "cargo";
 /// The menu that opens from what is off in the status bar, for the settings of the modules
 /// that run code of projects.
 pub const MENU_CODE: &str = "project-code";
-/// The menu for everything about Git, which the branch in the status bar opens
-/// too.
-pub const MENU_GIT: &str = "git";
-/// The menu for the review in front, which opens from the Git menu.
-pub const MENU_REVIEW: &str = "review";
 
 /// Opens the folder in the `directory` argument, or asks for one with the
 /// system picker. A folder that its provider cannot open without
@@ -408,6 +407,8 @@ pub struct ProjectWorkspace {
     languages: BTreeMap<&'static str, Language>,
     references: retrowork_platform::Registry<Rc<dyn References>>,
     code: retrowork_platform::Registry<Rc<dyn RunsCode>>,
+    file_marks: retrowork_platform::Registry<Rc<dyn FileMarks>>,
+    gaps: retrowork_platform::Registry<Rc<dyn Gaps>>,
     /// Finds out what the open question for a name still has to say.
     explaining: RefCell<Option<Running>>,
     coverage_editor: RefCell<coverage::Editor>,
@@ -461,6 +462,8 @@ impl ProjectWorkspace {
             languages,
             references: retrowork_platform::Registry::new(ModuleId::literal(MODULE_ID)),
             code: retrowork_platform::Registry::new(ModuleId::literal(MODULE_ID)),
+            file_marks: retrowork_platform::Registry::new(ModuleId::literal(MODULE_ID)),
+            gaps: retrowork_platform::Registry::new(ModuleId::literal(MODULE_ID)),
             explaining: RefCell::default(),
             state: RefCell::new(State {
                 last_launch: None,
@@ -494,6 +497,16 @@ impl ProjectWorkspace {
             .current
             .as_ref()
             .map(|session| Arc::clone(&session.project))
+    }
+
+    /// Where this computer keeps the local state of projects, if that outlasts the window.
+    pub fn local_state(&self) -> Option<&Path> {
+        self.local_state.as_deref()
+    }
+
+    /// Whether the user wants to be asked before files are saved for them.
+    pub fn asks_before_saving(&self) -> bool {
+        self.ask_before_saving.get()
     }
 
     /// Finds an open project by its workspace root or a discovered member manifest.
@@ -566,7 +579,7 @@ impl ProjectWorkspace {
     }
 
     /// The project that the user works on in the folder `root`.
-    pub(crate) fn project_near(&self, root: &Path) -> Option<Arc<Project>> {
+    pub fn project_near(&self, root: &Path) -> Option<Arc<Project>> {
         let state = self.state.borrow();
         let open = state.session_near(root)?.current.as_ref()?;
         Some(Arc::clone(&open.project))
@@ -960,12 +973,10 @@ impl Module for ProjectsModule {
         cx.manage(workspace.clone());
         cx.session_state(workspace.clone())?;
         cx.observe_documents(workspace.clone());
-        let git = git::Git::contribute(cx, workspace.clone())?;
 
         let trees = [VIEW_FILES, VIEW_TREE].map(|view| {
             let tree = TreeView {
                 workspace: workspace.clone(),
-                git: git.clone(),
                 files: view == VIEW_FILES,
                 asked: Cell::default(),
             };

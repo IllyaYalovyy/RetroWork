@@ -287,7 +287,7 @@ impl ProjectWorkspace {
         let made = move |made: Result<PathBuf, String>, cx: &mut CommandContext<'_>| {
             let path = match made {
                 Ok(path) => path,
-                Err(problem) => return ask_again(request, problem, cx.shell),
+                Err(problem) => return cx.shell.ask_name_again(request, problem),
             };
             if !is_folder {
                 let command = CommandId::literal(retrowork_editor::COMMAND_NEW_FILE);
@@ -774,12 +774,6 @@ fn creation_request(is_folder: bool, directory: &str) -> NameRequest {
         command: CommandId::literal(command),
         args: args.into_iter().collect(),
     }
-}
-
-/// Asks once more for a name, because the one in `request` cannot be used.
-pub(crate) fn ask_again(request: NameRequest, problem: String, shell: &mut Shell) {
-    let request = refused(request, problem, shell);
-    shell.ask_name(request);
 }
 
 /// The question once more, with what is wrong with the name in it.

@@ -43,6 +43,8 @@ url = { workspace = true, optional = true }
 uuid = { version = "1", features = ["v7"] }
 
 [dev-dependencies]
+# For the tests of a review of the changes that Git shows.
+retrowork-git = { workspace = true, features = ["window"] }
 retrowork-host = { workspace = true, features = ["test-support"] }
 retrowork-platform = { workspace = true, features = ["test-support"] }
 tempfile = { workspace = true }

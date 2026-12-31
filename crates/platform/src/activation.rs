@@ -81,6 +81,8 @@ pub struct ActivationContext<'a> {
     pub(crate) staged_resources: Vec<Rc<dyn ModuleResource>>,
     pub(crate) read_only_source_roots: BTreeSet<PathBuf>,
     registration_keys: BTreeSet<(ModuleId, String)>,
+    /// The menu and id of each staged item whose menu may be missing.
+    optional_items: BTreeSet<(MenuId, String)>,
 }
 
 impl<'a> ActivationContext<'a> {
@@ -99,6 +101,7 @@ impl<'a> ActivationContext<'a> {
             staged_resources: Vec::new(),
             read_only_source_roots: BTreeSet::new(),
             registration_keys: BTreeSet::new(),
+            optional_items: BTreeSet::new(),
         }
     }
 
@@ -393,6 +396,23 @@ impl<'a> ActivationContext<'a> {
             key: None,
             owner: self.manifest.id.clone(),
         });
+        Ok(())
+    }
+
+    /// Adds an item that runs `command` without arguments to a menu of a module that
+    /// this one does not depend on. The item shows while that module is active, in
+    /// whatever order the two are activated, and nowhere without it. Apart from that it
+    /// is an item like those of [`menu_item`](Self::menu_item).
+    pub fn optional_menu_item(
+        &mut self,
+        menu: MenuId,
+        id: &str,
+        title: &str,
+        command: CommandId,
+        order: i32,
+    ) -> Result<(), ActivationError> {
+        self.menu_item(menu.clone(), id, title, command, None, order)?;
+        self.optional_items.insert((menu, id.to_owned()));
         Ok(())
     }
 
@@ -904,7 +924,8 @@ impl<'a> ActivationContext<'a> {
             }
         };
         for item in &self.staged.menu_items {
-            if !self.menu_exists(&item.menu) {
+            let optional = (self.optional_items).contains(&(item.menu.clone(), item.id.clone()));
+            if !optional && !self.menu_exists(&item.menu) {
                 return Err(ActivationError::new(format!(
                     "menu item `{}` refers to unknown menu `{}`",
                     item.id, item.menu

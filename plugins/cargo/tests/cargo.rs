@@ -638,6 +638,7 @@ fn cargo_platform() -> retrowork_platform::PlatformBuilder {
         .user_settings(ASK_BEFORE_SAVING)
         .module(retrowork_editor::EditorModule)
         .module(ProjectsModule::default())
+        .module(retrowork_git::GitModule)
         .module(IsolatedCargo::default())
 }
 

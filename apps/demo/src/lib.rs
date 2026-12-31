@@ -31,6 +31,7 @@ use retrowork_comments::CommentsModule;
 use retrowork_comments_view::CommentsViewModule;
 use retrowork_editor::EditorModule;
 use retrowork_file_finder::FileFinderModule;
+use retrowork_git::GitModule;
 use retrowork_language_server::LanguageServerModule;
 use retrowork_line_tests::LineTestsModule;
 use retrowork_local_history::LocalHistoryModule;
@@ -283,6 +284,7 @@ pub fn build_platform_on(options: &Options, remote: RemoteModule) -> Platform {
         .module(ProjectsModule::with_local_state(
             (options.state_dir.as_ref()).map(|directory| directory.join("projects")),
         ))
+        .module(GitModule)
         .module(FileFinderModule)
         .module(CommentsModule::with_folder(
             (options.state_dir.as_ref()).map(|directory| directory.join("comments")),

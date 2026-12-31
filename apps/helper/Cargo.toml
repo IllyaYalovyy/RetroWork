@@ -13,6 +13,7 @@ retrowork-cargo = { workspace = true }
 retrowork-comments = { workspace = true }
 retrowork-editor = { workspace = true }
 retrowork-file-finder = { workspace = true }
+retrowork-git = { workspace = true }
 retrowork-host = { workspace = true }
 retrowork-language-server = { workspace = true }
 retrowork-local-history = { workspace = true }

@@ -189,7 +189,7 @@ pub struct SettingField {
 }
 
 /// Stands for `path` in the name of a file or a folder of local state.
-pub(crate) fn digest(path: &Path) -> String {
+pub fn digest(path: &Path) -> String {
     let digest = sha2::Sha256::digest(path.as_os_str().as_encoded_bytes());
     (digest.iter().take(8))
         .map(|byte| format!("{byte:02x}"))

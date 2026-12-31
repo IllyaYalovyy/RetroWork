@@ -15,6 +15,7 @@ members = [
     "plugins/editor",
     "plugins/external-sample",
     "plugins/file-finder",
+    "plugins/git",
     "plugins/language-server",
     "plugins/line-tests",
     "plugins/local-history",
@@ -35,7 +36,7 @@ exclude = ["fixtures"]
 [workspace.package]
 # The version of the application. Only the crates that show it take it from here. The
 # others keep 0.0.0: Cargo builds a crate and all that use it again when its version changes.
-version = "0.15.0"
+version = "0.15.1"
 edition = "2024"
 # The version in rust-toolchain.toml, for those who build without rustup.
 rust-version = "1.100"
@@ -52,6 +53,7 @@ retrowork-comments-view = { path = "plugins/comments-view" }
 retrowork-demo = { path = "apps/demo" }
 retrowork-editor = { path = "plugins/editor", default-features = false }
 retrowork-file-finder = { path = "plugins/file-finder", default-features = false }
+retrowork-git = { path = "plugins/git", default-features = false }
 retrowork-host = { path = "crates/host" }
 retrowork-language-server = { path = "plugins/language-server", default-features = false }
 retrowork-line-tests = { path = "plugins/line-tests" }
@@ -187,7 +189,7 @@ tree-sitter = { opt-level = 1 }
 # libraries only read small files, so they are small, which also takes less time to build.
 # What goes through many files is fast. A crate in one piece takes much less processor time
 # than one in many, and there are enough crates to keep all cores busy, except at the end,
-# when only Projects is left.
+# when only Git is left.
 [profile.helper]
 inherits = "release"
 codegen-units = 1
@@ -202,12 +204,13 @@ retrowork-assistant = { opt-level = "s" }
 retrowork-cargo = { opt-level = "s" }
 retrowork-comments = { opt-level = "s" }
 retrowork-editor = { opt-level = "s" }
+retrowork-git = { codegen-units = 4, opt-level = "s" }
 retrowork-language-server = { opt-level = "s" }
 retrowork-local-history = { opt-level = "s" }
 retrowork-logs = { opt-level = "s" }
 retrowork-ninja = { opt-level = "s" }
 retrowork-platform = { opt-level = "s" }
-retrowork-projects = { codegen-units = 4, opt-level = "s" }
+retrowork-projects = { opt-level = "s" }
 retrowork-remote = { opt-level = "s" }
 retrowork-rust = { opt-level = "s" }
 retrowork-suggestions = { opt-level = "s" }

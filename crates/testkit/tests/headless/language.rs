@@ -182,6 +182,7 @@ fn rust_modules() -> PlatformBuilder {
     Platform::builder()
         .module(retrowork_editor::EditorModule)
         .module(retrowork_projects::ProjectsModule::default())
+        .module(retrowork_git::GitModule)
         .module(retrowork_cargo::CargoModule)
         .module(retrowork_language_server::LanguageServerModule)
         .module(retrowork_rust::RustModule)

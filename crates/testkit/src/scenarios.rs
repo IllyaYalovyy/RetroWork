@@ -277,6 +277,7 @@ pub const HEADLESS_TESTS: &[HeadlessTests] = &[
             "retrowork-comments",
             "retrowork-comments-view",
             "retrowork-editor",
+            "retrowork-git",
             "retrowork-projects",
             "retrowork-suggestions",
         ],
@@ -295,6 +296,7 @@ pub const HEADLESS_TESTS: &[HeadlessTests] = &[
             "retrowork-assistant",
             "retrowork-cargo",
             "retrowork-editor",
+            "retrowork-git",
             "retrowork-language-server",
             "retrowork-line-tests",
             "retrowork-projects",
@@ -331,7 +333,7 @@ pub const HEADLESS_TESTS: &[HeadlessTests] = &[
     },
     HeadlessTests {
         module: "review",
-        crates: &["retrowork-editor", "retrowork-projects"],
+        crates: &["retrowork-editor", "retrowork-git", "retrowork-projects"],
     },
     HeadlessTests {
         module: "search",
@@ -346,6 +348,7 @@ pub const HEADLESS_TESTS: &[HeadlessTests] = &[
         module: "sidebar",
         crates: &[
             "retrowork-editor",
+            "retrowork-git",
             "retrowork-language-server",
             "retrowork-local-history",
             "retrowork-projects",
@@ -359,6 +362,7 @@ pub const HEADLESS_TESTS: &[HeadlessTests] = &[
         module: "tabs",
         crates: &[
             "retrowork-editor",
+            "retrowork-git",
             "retrowork-language-server",
             "retrowork-projects",
         ],
@@ -391,7 +395,7 @@ const PROVIDED: &[(&str, &[&str])] = &[
     ("editor", &["retrowork-editor"]),
     ("file-finder", &["retrowork-file-finder"]),
     ("finder", &["retrowork-file-finder"]),
-    ("git", &["retrowork-projects"]),
+    ("git", &["retrowork-git"]),
     ("language-server", &["retrowork-language-server"]),
     ("line-tests", &["retrowork-line-tests"]),
     ("local-history", &["retrowork-local-history"]),

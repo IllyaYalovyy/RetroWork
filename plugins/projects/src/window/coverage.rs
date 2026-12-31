@@ -4,34 +4,36 @@
 use std::{ops::Range, time::SystemTime};
 
 use retrowork_editor::MENU_GO;
-use retrowork_platform::{DocumentId, GutterMark, GutterShape, review::MeasuredLines};
+use retrowork_platform::{DocumentId, GutterMark, GutterShape, neighbor, review::MeasuredLines};
 
-use super::{git::Git, *};
+use super::*;
 use crate::{
     ActionId, CoverageCounts, Scope,
     coverage::{Measured, MeasuredFiles},
 };
 
 pub(super) const VIEW: &str = "projects.coverage";
-/// Goes to the next lines that no test runs.
-pub(crate) const NEXT_UNCOVERED: &str = "projects.next-uncovered-line";
-/// Why a review cannot go to an uncovered line.
-pub(crate) const NOT_MEASURED: &str = "Run Test Changes with Coverage first";
+/// Goes to the next lines that no test runs. In a document that [`Gaps`] know, it goes to
+/// the next gap of the kind that the argument `gap` names, `uncovered` or `unnoticed`, or
+/// of any kind without one.
+pub const COMMAND_NEXT_UNCOVERED: &str = "projects.next-uncovered-line";
+/// Why a document that shows changes cannot go to an uncovered line.
+pub const NOT_MEASURED: &str = "Run Test Changes with Coverage first";
 
 /// What is known of the tests that run the files of a folder.
 #[derive(Clone, Default, PartialEq, Eq)]
-pub(crate) struct Coverage {
+pub struct Coverage {
     /// Whether the project there has a command that runs its tests.
-    pub(crate) has_tests: bool,
+    pub has_tests: bool,
     /// Whether it can measure which lines they run.
-    pub(crate) has_coverage: bool,
+    pub has_coverage: bool,
     /// The last report of each open project, first that of the active one.
     reports: Vec<Rc<MeasuredFiles>>,
 }
 
 impl Coverage {
     /// The measured lines of `file`.
-    pub(crate) fn of(&self, file: &Path) -> Option<&Arc<MeasuredLines>> {
+    pub fn of(&self, file: &Path) -> Option<&Arc<MeasuredLines>> {
         self.reports.iter().find_map(|report| report.get(file))
     }
 }
@@ -136,7 +138,7 @@ pub(super) struct Editor {
 
 impl ProjectWorkspace {
     /// What is known of the tests that run the files below `root`.
-    pub(crate) fn coverage_in(&self, root: &Path) -> Coverage {
+    pub fn coverage_in(&self, root: &Path) -> Coverage {
         let state = self.state.borrow();
         let measured = |session: &Session| Some(Rc::clone(&session.coverage.as_ref()?.files));
         let offers = |action| {
@@ -239,23 +241,6 @@ impl ProjectWorkspace {
     }
 }
 
-/// The place after the user, or the one before, out of `places` in order. From
-/// the last one it goes on with the first. `side` tells where a place is.
-pub(crate) fn neighbor<T>(
-    places: impl DoubleEndedIterator<Item = T> + Clone,
-    side: impl Fn(&T) -> std::cmp::Ordering,
-    forward: bool,
-) -> Option<T> {
-    let (mut all, mut others) = (places.clone(), places);
-    if forward {
-        others
-            .find(|place| side(place).is_gt())
-            .or_else(|| all.next())
-    } else {
-        (others.rfind(|place| side(place).is_lt())).or_else(|| all.next_back())
-    }
-}
-
 /// The marks of a run of lines that the tests ran or did not run.
 fn line_marks((run, covered): (Range<usize>, bool)) -> impl Iterator<Item = (GutterMark, Tone)> {
     let (kind, description, tone) = if covered {
@@ -342,7 +327,7 @@ impl ViewProvider for CoverageView {
 
 /// What the tests can leave out of a change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Gap {
+pub enum Gap {
     /// No test runs it.
     Uncovered,
     /// No test fails without it.
@@ -357,6 +342,56 @@ impl Gap {
             "unnoticed" => Some(Self::Unnoticed),
             _ => None,
         }
+    }
+}
+
+/// Goes through what the tests leave out in documents of its own, such as a review of
+/// changes, where the commands for uncovered lines then go.
+pub trait Gaps {
+    /// Whether the tests of what the document in front shows were measured. `None` if
+    /// that document is of another kind.
+    fn is_measured(&self, shell: &Shell) -> Option<bool>;
+
+    /// Goes to the next gap of this kind, or of any, in the document in front, or to the
+    /// one before. `None` if that document is of another kind.
+    fn go_to_gap(
+        &self,
+        forward: bool,
+        kind: Option<Gap>,
+        cx: &mut CommandContext<'_>,
+    ) -> Option<Result<(), String>>;
+}
+
+impl ProjectWorkspace {
+    /// Adds a module that shows what the tests leave out in documents of its own.
+    pub fn register_gaps(
+        &self,
+        cx: &mut ActivationContext<'_>,
+        gaps: Rc<dyn Gaps>,
+    ) -> Result<(), ActivationError> {
+        let key = format!("gaps:{}", cx.module());
+        self.gaps.register(cx, &key, gaps)
+    }
+
+    /// Whether the tests of what the document in front shows were measured, if a module
+    /// knows that document.
+    fn front_is_measured(&self, shell: &Shell) -> Option<bool> {
+        let gaps = self.gaps.values().into_iter();
+        { gaps }.find_map(|gaps| gaps.call(|it| it.is_measured(shell)).ok().flatten())
+    }
+
+    /// Goes to a gap in the document in front, if a module knows that document.
+    fn go_to_gap(
+        &self,
+        forward: bool,
+        kind: Option<Gap>,
+        cx: &mut CommandContext<'_>,
+    ) -> Option<Result<(), String>> {
+        let gaps = self.gaps.values().into_iter();
+        { gaps }.find_map(|gaps| {
+            let went = gaps.call_with(cx, |it, cx| it.go_to_gap(forward, kind, cx));
+            went.ok().flatten()
+        })
     }
 }
 
@@ -375,7 +410,7 @@ pub(super) fn contribute(
     for (order, id, title, key, forward) in [
         (
             310,
-            NEXT_UNCOVERED,
+            COMMAND_NEXT_UNCOVERED,
             "Next Uncovered Line",
             "alt-shift-f8",
             true,
@@ -392,9 +427,8 @@ pub(super) fn contribute(
         let projects = workspace.clone();
         cx.register_command(
             CommandDefinition::new(command.clone(), title, move |cx| {
-                let git = cx.services.get::<Git>();
                 let kind = Gap::wanted(cx.args);
-                if let Some(went) = git.and_then(|git| git.go_to_gap(cx.shell, forward, kind)) {
+                if let Some(went) = projects.go_to_gap(forward, kind, cx) {
                     return went.map_err(CommandError::failed);
                 }
                 let (path, line) = projects
@@ -404,15 +438,13 @@ pub(super) fn contribute(
                 Ok(())
             })
             .available_when(move |shell, services, _| {
-                let git = services.get::<Git>();
-                if let Some(measured) = git.and_then(|git| git.front_review_is_measured(shell)) {
+                let projects = services
+                    .get::<ProjectWorkspace>()
+                    .ok_or("project service unavailable")?;
+                if let Some(measured) = projects.front_is_measured(shell) {
                     return measured.then_some(()).ok_or_else(|| NOT_MEASURED.into());
                 }
-                services
-                    .get::<ProjectWorkspace>()
-                    .ok_or("project service unavailable")?
-                    .uncovered(shell, forward)
-                    .map(drop)
+                projects.uncovered(shell, forward).map(drop)
             }),
         )?;
         cx.menu_item(

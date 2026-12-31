@@ -87,6 +87,7 @@ impl Window {
             .module(ErrandsModule)
             .module(EditorModule)
             .module(ProjectsModule::default())
+            .module(retrowork_git::GitModule)
             .module(remote);
         Self {
             platform: platform.build(),

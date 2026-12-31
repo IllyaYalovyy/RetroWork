@@ -5,7 +5,7 @@ use super::*;
 pub(super) const SCENARIO: HeadlessScenario = HeadlessScenario {
     name: "dock-layout-controls",
     proves: "dragging a dock's divider resizes it within its limits; Window menu items and shortcuts hide, show and reset the docks",
-    crates: &["retrowork-logs", "retrowork-projects"],
+    crates: &["retrowork-git", "retrowork-logs", "retrowork-projects"],
     start: HeadlessStart::Samples,
     steps: dock_layout_controls,
 };

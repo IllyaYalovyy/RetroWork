@@ -62,7 +62,7 @@ pub(crate) fn languages(host: &retrowork_platform::host::Host) -> BTreeMap<&'sta
 }
 
 /// The language of the source `file`, if a module knows it.
-pub(crate) fn language(place: &Place, file: &Path) -> Option<Language> {
+pub fn language(place: &Place, file: &Path) -> Option<Language> {
     let extension = file.extension()?;
     (place.shared::<Shared>())
         .find(|Shared(known, _)| extension == *known)

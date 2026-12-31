@@ -395,11 +395,7 @@ impl ProjectWorkspace {
     }
 
     /// Explains why `action` cannot run now on what changed below `root`.
-    pub(super) fn available_for_changes(
-        &self,
-        action: &ActionId,
-        root: &Path,
-    ) -> Result<(), String> {
+    pub fn available_for_changes(&self, action: &ActionId, root: &Path) -> Result<(), String> {
         self.idle()?;
         let state = self.state.borrow();
         let session = state.session_near(root).ok_or(NOT_OPEN)?;
@@ -408,7 +404,7 @@ impl ProjectWorkspace {
 
     /// Starts `action`, which runs tests, on the units whose tests can run the
     /// code in `files`. These are the changed files below `root`.
-    pub(super) fn start_for_changes(
+    pub fn start_for_changes(
         &self,
         action: &ActionId,
         root: &Path,

@@ -20,8 +20,8 @@ cargo() {
     esac
     local package
     {
-        printf 'SF:%s/crates/platform/src/lib.rs\nLF:96\nLH:%s\nend_of_record\n' "$PWD" "$(( required_hit - 4 ))"
-        for package in projects cargo logs log-stats; do
+        printf 'SF:%s/crates/platform/src/lib.rs\nLF:95\nLH:%s\nend_of_record\n' "$PWD" "$(( required_hit - 5 ))"
+        for package in projects git cargo logs log-stats; do
             printf 'SF:%s/plugins/%s/src/lib.rs\nLF:1\nLH:1\nend_of_record\n' "$PWD" "$package"
         done
         printf 'SF:%s/plugins/editor/src/lib.rs\nLF:100\nLH:%s\nend_of_record\n' "$PWD" "$editor_hit"

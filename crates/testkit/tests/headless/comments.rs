@@ -303,6 +303,13 @@ fn the_assistant_comments_on_the_changes_in_the_review(cx: &mut TestAppContext) 
     ui.press("ctrl-alt-shift-c").unwrap();
     ui.expect_text(&id("review"), "Review with Claude…")
         .unwrap();
+    // The menu of the review, which Git brings, offers the same.
+    ui.click("menu.git").unwrap();
+    ui.point_at("menu.review").unwrap();
+    let item = "menu.review.review-with-assistant";
+    ui.expect_text(item, "Have Assistant Review Changes…")
+        .unwrap();
+    ui.press("escape").unwrap();
     ui.click(&id("review")).unwrap();
     let changes = "of the review in front 3 files";
     ui.expect_text(&reviewed(0), changes).unwrap();

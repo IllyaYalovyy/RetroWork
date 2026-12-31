@@ -161,7 +161,7 @@ impl Project {
 
     /// How many units are below each unit, one built on the other. What only
     /// tests need does not count.
-    pub(crate) fn levels(&self) -> BTreeMap<String, usize> {
+    pub fn levels(&self) -> BTreeMap<String, usize> {
         let users = self.users();
         let mut levels = BTreeMap::<&str, usize>::new();
         // A chain has at most all units.
@@ -232,7 +232,7 @@ pub struct Unit {
 impl Unit {
     /// The targets that `file` can be a part of, as the folders tell: the one
     /// whose main file it is, or else those whose main file is nearest above it.
-    pub(crate) fn targets_with(&self, file: &Path) -> Vec<&Target> {
+    pub fn targets_with(&self, file: &Path) -> Vec<&Target> {
         let nearness = |target: &Target| {
             let main = target.source.as_deref()?;
             let folder = main.parent().filter(|folder| file.starts_with(folder))?;
@@ -245,7 +245,7 @@ impl Unit {
     }
 
     /// Whether `file` is only built into tests, examples or benchmarks.
-    pub(crate) fn only_tests_need(&self, file: &Path) -> bool {
+    pub fn only_tests_need(&self, file: &Path) -> bool {
         let targets = self.targets_with(file);
         let for_tests = |target: &&Target| {
             matches!(

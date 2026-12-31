@@ -454,6 +454,7 @@ pub(crate) fn project_window(cx: &mut TestAppContext, root: &Path) -> Headless {
         .module(retrowork_workbench::views::WorkbenchModule)
         .module(retrowork_editor::EditorModule)
         .module(retrowork_projects::ProjectsModule::default())
+        .module(retrowork_git::GitModule)
         .module(retrowork_local_history::LocalHistoryModule::with_folder(
             history,
         ))

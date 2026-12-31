@@ -29,8 +29,9 @@ pub(crate) const NO_TOOL: &str = "The project has no build tool";
 /// What it takes to run tests of a project: its build tool and the build
 /// configuration that is chosen.
 #[derive(Debug, Serialize, Deserialize)]
-pub(crate) struct TestSetup {
-    pub(crate) project: Arc<Project>,
+pub struct TestSetup {
+    /// The project of the tests.
+    pub project: Arc<Project>,
     pub(crate) build: Option<BuildConfiguration>,
     #[serde(with = "retrowork_host::json")]
     pub(crate) facts: Value,
@@ -47,11 +48,7 @@ pub struct TestPlan {
 
 impl TestSetup {
     /// Runs all tests that can run the code in `files`.
-    pub(crate) fn plan_for_changes(
-        self,
-        place: &Place,
-        files: &[PathBuf],
-    ) -> Result<TestPlan, String> {
+    pub fn plan_for_changes(self, place: &Place, files: &[PathBuf]) -> Result<TestPlan, String> {
         let provider = works::provider_of(place, &self.project)?.ok_or(NO_TOOL)?;
         let scope = scope_for_changes(&self.project, Some(&**provider), files)?;
         self.plan(&**provider, &scope, &[])

@@ -33,6 +33,7 @@ retrowork-assistant = { workspace = true, features = ["window"] }
 retrowork-comments = { workspace = true, features = ["window"] }
 retrowork-editor = { workspace = true, features = ["window"] }
 retrowork-file-finder = { workspace = true, features = ["window"] }
+retrowork-git = { workspace = true, features = ["window"] }
 retrowork-language-server = { workspace = true, features = ["window"] }
 retrowork-line-tests = { workspace = true }
 retrowork-local-history = { workspace = true, features = ["window"] }

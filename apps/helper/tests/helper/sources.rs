@@ -17,7 +17,7 @@ fn the_version_of_a_helper_leaves_out_what_only_a_window_needs() {
         "crates/platform/src/recovery.rs",
         "plugins/projects/src/lib.rs",
         "plugins/projects/src/works.rs",
-        "plugins/projects/src/git/history.rs",
+        "plugins/git/src/history.rs",
     ] {
         assert!(counts(file), "{file} does not count");
     }
@@ -25,7 +25,7 @@ fn the_version_of_a_helper_leaves_out_what_only_a_window_needs() {
         "crates/platform/src/shell.rs",
         "crates/platform/src/recovery/session.rs",
         "plugins/projects/src/window.rs",
-        "plugins/projects/src/window/git/order.rs",
+        "plugins/git/src/window/order.rs",
     ] {
         assert!(!counts(file), "{file} counts");
     }

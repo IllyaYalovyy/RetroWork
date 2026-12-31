@@ -28,6 +28,7 @@ toml = { workspace = true }
 
 [dev-dependencies]
 retrowork-editor = { workspace = true, features = ["window"] }
+retrowork-git = { workspace = true, features = ["window"] }
 retrowork-host = { workspace = true, features = ["test-support"] }
 retrowork-platform = { workspace = true, features = ["test-support"] }
 shlex = { workspace = true }

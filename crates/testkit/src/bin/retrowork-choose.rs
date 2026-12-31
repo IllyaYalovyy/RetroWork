@@ -39,6 +39,10 @@ const INSTALLATION: &[&str] = &["scripts/build-helpers.sh", "scripts/install.sh"
 /// Sources of the helper that the application is built with as well.
 const SHARED_SOURCES: &str = "apps/helper/sources.rs";
 
+/// Sources in the tests of a plugin, with the other package whose tests are built from
+/// them as well.
+const SHARED_TESTS: &[(&str, &str)] = &[("plugins/projects/tests/fake/", "retrowork-git")];
+
 /// A package of the workspace.
 struct Package {
     name: String,
@@ -146,10 +150,16 @@ impl Change {
             Some(owner) if owner.name == TESTKIT => self.add_ui_test(path),
             Some(owner) => {
                 self.add_package(&owner.name, path);
-                // The tests of a plugin use no sources in the tests of another package.
+                // Apart from `SHARED_TESTS`, the tests of a plugin use no sources in the
+                // tests of another package.
                 let tests = format!("{}/tests/", owner.folder);
                 if !path.starts_with("plugins/") || !path.starts_with(&tests) {
                     self.used.insert(owner.name.clone());
+                }
+                for (_, user) in
+                    (SHARED_TESTS.iter()).filter(|(shared, _)| path.starts_with(shared))
+                {
+                    self.add_package(user, path);
                 }
                 if path == SHARED_SOURCES {
                     self.add_package("retrowork-demo", path);

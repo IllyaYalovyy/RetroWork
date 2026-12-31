@@ -350,7 +350,7 @@ impl ProjectWorkspace {
 
 impl ProjectWorkspace {
     /// The language of the source `file`, if a module knows it.
-    pub(crate) fn language(&self, file: &Path) -> Option<Language> {
+    pub fn language(&self, file: &Path) -> Option<Language> {
         self.languages.get(file.extension()?.to_str()?).copied()
     }
 }

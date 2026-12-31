@@ -1972,6 +1972,7 @@ UI test; [docs/quality.md](docs/quality.md) explains the gates and budgets.
 | `crates/workbench` | GPUI presentation: the workbench window, the Settings document, the semantic element registry and the opt-in automation channel. |
 | `plugins/editor` | Bundled module: editable source documents, Save, Save As, Save All, Reload from Disk, Find, Replace, Go to Line, the line commands, Back and Forward and `open_source`. |
 | `plugins/projects` | Bundled module: build-tool independent projects, Build/Run/Test/Stop, Build Output, Problems and the provider contract. |
+| `plugins/git` | Bundled module: Git status, the review of changes, staging, commits, conflicts, history, blame, branches and remotes. It uses Projects through its service. |
 | `plugins/comments` | Bundled module: comments on lines of code, kept outside the code, how they find their lines again, and reviews by the assistant. |
 | `plugins/comments-view` | The Comments view, drawn with GPUI. |
 | `plugins/assistant` | Bundled module: answers questions about code with a language model that the user chose. |

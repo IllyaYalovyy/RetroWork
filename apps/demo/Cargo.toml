@@ -24,6 +24,7 @@ retrowork-comments = { workspace = true, features = ["window"] }
 retrowork-comments-view = { workspace = true }
 retrowork-editor = { workspace = true, features = ["window"] }
 retrowork-file-finder = { workspace = true, features = ["window"] }
+retrowork-git = { workspace = true, features = ["window"] }
 retrowork-host = { workspace = true }
 retrowork-language-server = { workspace = true, features = ["window"] }
 retrowork-line-tests = { workspace = true }

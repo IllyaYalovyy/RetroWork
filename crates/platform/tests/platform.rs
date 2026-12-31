@@ -267,6 +267,33 @@ fn contributions_may_only_refer_to_commands_of_declared_dependencies() {
 }
 
 #[test]
+fn an_optional_item_shows_once_another_module_brings_its_menu() {
+    let late = || MenuId::literal("late");
+    let early = || {
+        module("early", &[], move |cx| {
+            cx.command(command("early.run"), "Run", |_| Ok(()))?;
+            cx.optional_menu_item(late(), "run", "Run", command("early.run"), 0)
+        })
+    };
+    let alone = Platform::builder().module(early()).build();
+    assert_eq!(state(&alone, "early"), ModuleState::Active);
+
+    // The module of the menu is activated after the one of the item.
+    let both = Platform::builder()
+        .module(early())
+        .module(module("late", &[], move |cx| {
+            cx.submenu(late(), "Late", tools(), 0)
+        }))
+        .build();
+    assert_eq!(state(&both, "early"), ModuleState::Active);
+    let commands = both.palette_commands();
+    let run = commands
+        .iter()
+        .find(|entry| entry.command == command("early.run"));
+    assert_eq!(run.unwrap().path(), "Tools › Late › Run");
+}
+
+#[test]
 fn a_menu_opens_from_a_row_of_a_registered_one() {
     let platform = Platform::builder()
         .module(module("owner", &[], |cx| {

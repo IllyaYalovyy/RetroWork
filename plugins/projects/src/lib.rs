@@ -9,8 +9,6 @@
 //!   and context menu items in both trees;
 //! - a question above both trees, asked once for each project, whether its code may run
 //!   to analyse it, and a status bar item that names what is off;
-//! - **Git Changes** (left dock), where check boxes choose what the next commit
-//!   contains, and the review of all changed files of a worktree;
 //! - **Build**, **Run**, **Test** and **Stop** (Run menu, toolbar, F11, F6,
 //!   Alt+F6, Ctrl+F2) on the selected scope, or for Run and Test, on what
 //!   their active configuration names;
@@ -56,7 +54,6 @@ mod dep_info;
 mod dependencies;
 mod discovery;
 mod files;
-mod git;
 mod languages;
 mod links;
 pub mod model;
@@ -81,13 +78,14 @@ pub use configurations::{RunConfiguration, TestConfiguration};
 pub use coverage::{CoverageCounts, CoverageFile, CoverageRead, CoverageReport};
 pub use covering::{CoveringNews, CoveringTest, FindCoveringTests, SourceLines};
 pub use dep_info::{CompilerInputs, DependencyFiles};
-pub use languages::{Language, ModuleParts, ReadSource, share_language};
+pub use languages::{Language, ModuleParts, ReadSource, language, share_language};
 pub use model::{
     ActionDefinition, ActionId, BuildConfiguration, Diagnostic, DiagnosticDetails, Fix, FixPart,
     Interpretation, Location, OpenProject, Project, ProjectProvider, RelatedInformation, Request,
     STANDARD_ACTIONS, Scope, SettingField, SettingKind, Severity, SourceRunnable, Target,
     TargetKind, TestCounts, TestEvent, TestOutcome, Tools, Unit,
 };
+pub use navigation::{file_id, file_id_path};
 pub use source_trees::SourceTreeTarget;
 pub use terminal::{FindTerminalCommand, ShellPlace, TerminalCommand};
 pub use verification::{CargoOutput, VerificationOutcome};

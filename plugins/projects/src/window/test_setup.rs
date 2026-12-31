@@ -20,7 +20,7 @@ impl ProjectWorkspace {
     }
 
     /// Runs tests of the project that the user works on in the folder `root`.
-    pub(crate) fn test_setup(&self, root: &Path) -> Result<TestSetup, String> {
+    pub fn test_setup(&self, root: &Path) -> Result<TestSetup, String> {
         let state = self.state.borrow();
         TestSetup::of(state.session_near(root).ok_or(actions::NOT_OPEN)?).map(|(setup, _)| setup)
     }
