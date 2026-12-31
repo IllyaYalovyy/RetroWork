@@ -1005,6 +1005,13 @@ pub trait ViewProvider {
         false
     }
 
+    /// The file or folder that the document is about if it is not the document of a
+    /// file, such as the folder whose changes it shows. With it, the document belongs to
+    /// a project.
+    fn subject(&self) -> Option<std::path::PathBuf> {
+        None
+    }
+
     /// Whether the document shows the working file at `path` as a part of
     /// itself, open for editing. A jump to a place in that file then stays in
     /// this document.

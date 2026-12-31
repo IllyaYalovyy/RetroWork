@@ -211,21 +211,24 @@ mod tests {
     fn sample() -> PersistedState {
         PersistedState {
             schema: STATE_SCHEMA_VERSION,
-            documents: vec![PersistedDocument {
-                kind: "logs.source".into(),
-                resource: "sample.auth".into(),
-                opened_paths: vec![],
-                state: Some(serde_json::json!({ "filter": "level:error" })),
-            }],
-            active_document: Some(0),
-            split: Some(PersistedSplit {
-                axis: crate::SplitAxis::Down,
-                share: 0.4,
-                tabs: [vec![0], vec![0]],
-                active: [Some(0), Some(0)],
-                second_focused: true,
-            }),
-            pinned: vec![vec![0]],
+            tabs: SavedTabs {
+                documents: vec![PersistedDocument {
+                    kind: "logs.source".into(),
+                    resource: "sample.auth".into(),
+                    opened_paths: vec![],
+                    state: Some(serde_json::json!({ "filter": "level:error" })),
+                }],
+                active_document: Some(0),
+                split: Some(PersistedSplit {
+                    axis: crate::SplitAxis::Down,
+                    share: 0.4,
+                    tabs: [vec![0], vec![0]],
+                    active: [Some(0), Some(0)],
+                    second_focused: true,
+                }),
+                pinned: vec![vec![0]],
+                closed_groups: vec![],
+            },
             active_views: BTreeMap::from([("bottom".into(), "output".into())]),
             layout: Some(serde_json::json!({ "version": 1 })),
             profiles: Some(crate::profiles::SavedProfiles {
@@ -274,7 +277,7 @@ mod tests {
     fn a_window_size_that_cannot_be_read_costs_nothing_else() {
         let saved = r#"{"schema":1,"window":{"width":"wide"},"active_document":3}"#;
         let state: PersistedState = serde_json::from_str(saved).unwrap();
-        assert_eq!((state.window, state.active_document), (None, Some(3)));
+        assert_eq!((state.window, state.tabs.active_document), (None, Some(3)));
     }
 
     #[test]
@@ -294,7 +297,7 @@ mod tests {
         assert_eq!(entries(path.parent().unwrap()), ["state.json"]);
 
         let mut changed = sample();
-        changed.active_document = None;
+        changed.tabs.active_document = None;
         assert!(store.save(&changed).unwrap());
         assert_eq!(store.load().unwrap(), LoadOutcome::Loaded(changed));
     }
@@ -336,12 +339,12 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("state.json");
         let mut large = sample();
-        large.documents[0].state = Some(serde_json::json!({ "filter": "f".repeat(17 << 20) }));
+        large.tabs.documents[0].state = Some(serde_json::json!({ "filter": "f".repeat(17 << 20) }));
         let mut store = StateStore::new(&disk(), &path);
         assert!(store.save(&large).unwrap());
         assert!(fs::metadata(&path).unwrap().len() > 17 << 20);
         assert!(store.load().unwrap() == LoadOutcome::Loaded(large.clone()));
-        large.active_document = None;
+        large.tabs.active_document = None;
         assert!(store.save(&large).unwrap());
         assert!(StateStore::new(&disk(), &path).load().unwrap() == LoadOutcome::Loaded(large));
         assert_eq!(entries(directory.path()), ["state.json"]);
@@ -404,7 +407,7 @@ mod tests {
         let writable = fs::metadata(directory.path()).unwrap().permissions();
         fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o555)).unwrap();
         let mut changed = sample();
-        changed.documents.clear();
+        changed.tabs.documents.clear();
         let error = store.save(&changed).unwrap_err();
         fs::set_permissions(directory.path(), writable).unwrap();
 
@@ -423,7 +426,7 @@ mod tests {
         let variants: Vec<PersistedState> = (0..8)
             .map(|n| {
                 let mut state = sample();
-                state.documents[0].resource = format!("resource-{n}");
+                state.tabs.documents[0].resource = format!("resource-{n}");
                 state
             })
             .collect();

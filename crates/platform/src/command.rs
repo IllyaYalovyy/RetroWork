@@ -9,6 +9,7 @@ use crate::{
     id::{CommandId, ModuleId},
     services::ServiceAccess,
     shell::{Question, Shell},
+    state::SavedTabs,
 };
 
 /// A registered command, without its handler.
@@ -150,6 +151,21 @@ impl CommandContext<'_> {
     ) -> Result<(), String> {
         self.shell
             .confirm_action(self.services.owner().cloned(), question, action)
+    }
+
+    /// Closes documents together, after one question about all that have unsaved edits,
+    /// which `question` words for these. Then runs `then` with their tabs for
+    /// [`Shell::reopen_tabs`]. Nothing happens if the user cancels or a save fails. A
+    /// document that is also a part of another one stays open there. Fails while one of
+    /// them is busy.
+    pub fn close_documents(
+        &mut self,
+        documents: Vec<crate::DocumentId>,
+        question: impl FnOnce(&[&crate::Document]) -> Question,
+        then: impl FnOnce(SavedTabs, &mut CommandContext<'_>) -> Result<(), CommandError> + 'static,
+    ) -> Result<(), CommandError> {
+        let owner = self.services.owner().cloned();
+        (self.shell).close_together(documents, question, owner, Box::new(then))
     }
 
     /// Reads a required string argument.

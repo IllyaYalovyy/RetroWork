@@ -263,6 +263,10 @@ impl ViewProvider for Versions {
         true
     }
 
+    fn subject(&self) -> Option<PathBuf> {
+        Some(self.file())
+    }
+
     fn shows_file(&self, path: &Path) -> bool {
         let state = self.state.borrow();
         state.file == path && !state.model.files.is_empty()

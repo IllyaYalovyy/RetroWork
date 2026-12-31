@@ -203,6 +203,10 @@ impl ProjectWorkspace {
     fn read_local(&self, mut pending: Discovery, new: NewProject, cx: &mut CommandContext<'_>) {
         let root = new.project.root.clone();
         let path = (self.local_state.as_deref()).map(|folder| Local::path(folder, &root));
+        let kept = self.kept_local.borrow().get(&root).cloned();
+        if let Some(local) = kept {
+            return self.opened(&pending, new, path, Ok(local), cx);
+        }
         let Some(path) = path else {
             let local = Local {
                 root,
@@ -210,10 +214,6 @@ impl ProjectWorkspace {
             };
             return self.opened(&pending, new, None, Ok(local), cx);
         };
-        let kept = self.kept_local.borrow().get(&path).cloned();
-        if let Some(local) = kept {
-            return self.opened(&pending, new, Some(path), Ok(local), cx);
-        }
         let read = ReadLocal {
             path: path.clone(),
             root,
@@ -381,6 +381,8 @@ impl ProjectWorkspace {
             }
         });
         configured.local_path = local_path;
+        // After a restart, the window has brought back its tabs itself.
+        self.reopen_tabs(&mut configured, restoring.is_none(), cx.shell);
         let message = format!(
             "Opened {} ({} {}, {})",
             project.name,

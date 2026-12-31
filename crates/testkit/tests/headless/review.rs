@@ -401,6 +401,40 @@ fn changes_are_edited_staged_and_undone_in_the_review(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn exit_goes_on_after_one_answer_about_a_file_in_the_review(cx: &mut TestAppContext) {
+    for (answer, saves) in [("confirm", false), ("save", true)] {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path().canonicalize().unwrap();
+        let mut driver = review_window(cx, &root, None);
+        let mut ui = Ui::new(&mut driver);
+        ui.expect_text("doc.review.place", "1 of 4 changes")
+            .unwrap();
+        ui.press("ctrl-alt-pagedown").unwrap();
+        ui.expect_text("doc.review.place", "2 of 4 changes")
+            .unwrap();
+        ui.expect_focused(&id(".source")).unwrap();
+        ui.type_text("typed").unwrap();
+        ui.expect_text_contains(FILE, "unsaved").unwrap();
+        ui.press("ctrl-q").unwrap();
+        ui.click(&format!("dialog.discard.{answer}")).unwrap();
+        let has_quit = |driver: &Headless| {
+            let workbench = driver.workbench.clone();
+            (driver.cx).read(|cx| workbench.read(cx).platform().shell().quit_requested())
+        };
+        for _ in 0..200 {
+            if has_quit(&driver) {
+                break;
+            }
+            Ui::new(&mut driver).wait_for("a frame", |_| true).unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(has_quit(&driver), "after {answer}");
+        let text = fs::read_to_string(root.join("list.txt")).unwrap();
+        assert_eq!(text.contains("typed"), saves);
+    }
+}
+
+#[gpui::test]
 fn a_merge_with_conflicts_is_finished_in_the_review(cx: &mut TestAppContext) {
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path().canonicalize().unwrap();

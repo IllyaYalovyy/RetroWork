@@ -921,6 +921,10 @@ impl ViewProvider for Review {
         true
     }
 
+    fn subject(&self) -> Option<PathBuf> {
+        Some(self.root.clone())
+    }
+
     fn shows_file(&self, path: &Path) -> bool {
         (self.state.borrow().model.files.iter())
             .any(|file| file.file == path && file.working.is_some() && file.problem.is_none())

@@ -27,6 +27,7 @@ mod saved_tests;
 mod session;
 mod source_tests;
 mod source_trees;
+mod tabs;
 mod terminal;
 mod test_setup;
 mod testing;
@@ -121,7 +122,7 @@ pub const COMMAND_OPEN_RECENT: &str = "projects.open-recent";
 pub const COMMAND_OPEN_ITEM: &str = "projects.open-item";
 /// Gives the selected file or folder another name.
 pub const COMMAND_RENAME_FILE: &str = "projects.rename-file";
-/// Closes the selected project without deleting files.
+/// Closes the selected project and its tabs without deleting files.
 pub const COMMAND_CLOSE: &str = "projects.close";
 /// Rediscovers the active project without closing its session.
 pub const COMMAND_RELOAD: &str = "projects.reload-project";
@@ -389,6 +390,8 @@ pub struct ProjectWorkspace {
     state: RefCell<State>,
     /// Whether the user wants to be asked before a launch saves files.
     ask_before_saving: Setting<bool>,
+    /// Whether the files of a project come back when it opens again.
+    reopen_files: Setting<bool>,
     preparing: RefCell<Option<launch_save::PendingLaunch>>,
     terminal_launches: Rc<()>,
     /// Shows programs that run in a terminal, if the window has terminals.
@@ -400,7 +403,7 @@ pub struct ProjectWorkspace {
     local_state: Option<PathBuf>,
     /// Saves the local state.
     local: RefCell<Option<Running<configurations::SaveLocal>>>,
-    /// The local state of each project as it was last given to be saved, by its file. A
+    /// The local state of each project as it was last given to be saved, by its root. A
     /// project that is opened again gets it from here, whether it is saved or not.
     kept_local: RefCell<BTreeMap<PathBuf, configurations::Local>>,
     observers: retrowork_platform::Registry<ConfigurationObserver>,
@@ -453,7 +456,7 @@ impl ProjectWorkspace {
     fn new(
         registry: Rc<ProjectRegistry>,
         local_state: Option<PathBuf>,
-        ask_before_saving: Setting<bool>,
+        [ask_before_saving, reopen_files]: [Setting<bool>; 2],
         languages: BTreeMap<&'static str, Language>,
     ) -> Self {
         Self {
@@ -463,6 +466,7 @@ impl ProjectWorkspace {
             local: RefCell::default(),
             kept_local: RefCell::default(),
             ask_before_saving,
+            reopen_files,
             observers: retrowork_platform::Registry::new(ModuleId::literal(MODULE_ID)),
             refresh_observers: retrowork_platform::Registry::new(ModuleId::literal(MODULE_ID)),
             cargo_save_observers: retrowork_platform::Registry::new(ModuleId::literal(MODULE_ID)),
@@ -973,11 +977,19 @@ impl Module for ProjectsModule {
             false,
             "Ask before Build, Run, Test, Debug and Git save the files you changed.",
         ))?;
+        let reopen_files = cx.setting(
+            SettingDefinition::new(
+                "projects.reopen-files",
+                true,
+                "Reopen the files of a project when it opens again.",
+            )
+            .user_only(),
+        )?;
         let local_state = self.local_state.clone();
         let workspace = Rc::new(ProjectWorkspace::new(
             registry,
             local_state,
-            ask_before_saving,
+            [ask_before_saving, reopen_files],
             languages::languages(&cx.host()),
         ));
         workspace.keep_configurations(cx);
@@ -1102,27 +1114,7 @@ impl Module for ProjectsModule {
         cx.register_command(
             CommandDefinition::new(CommandId::literal(COMMAND_CLOSE), "Close Project", {
                 let workspace = workspace.clone();
-                move |cx| {
-                    let mut state = workspace.state.borrow_mut();
-                    if let Some(project) = state.active.project() {
-                        workspace
-                            .shared
-                            .forget(&project.root.join(config::CONFIG_PATH));
-                    }
-                    state
-                        .active
-                        .refresh
-                        .report_unfinished_creations("the workspace was closed", cx);
-                    state.active = state
-                        .others
-                        .pop_first()
-                        .map(|(_, session)| session)
-                        .unwrap_or_default();
-                    drop(state);
-                    cx.shell.set_status("Project closed");
-                    workspace.configurations_changed(cx);
-                    Ok(())
-                }
+                move |cx| workspace.close_project(cx)
             })
             .available_when(move |_, _, _| {
                 let state = closing.state.borrow();

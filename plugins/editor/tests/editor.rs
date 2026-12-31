@@ -426,7 +426,7 @@ fn save_as_retargets_the_same_document_and_keeps_failures_at_the_old_path() {
         "Save As must not reset the editor"
     );
     assert_eq!(
-        platform.persisted_state().documents[0].resource,
+        platform.persisted_state().tabs.documents[0].resource,
         destination.to_str().unwrap()
     );
     platform
@@ -1633,7 +1633,7 @@ fn every_alias_of_a_file_opens_the_one_editing_session() {
         root.join("tool.src").to_str().unwrap()
     );
     assert_eq!(
-        platform.persisted_state().documents[0].resource,
+        platform.persisted_state().tabs.documents[0].resource,
         root.join("tool.src").to_str().unwrap()
     );
 }

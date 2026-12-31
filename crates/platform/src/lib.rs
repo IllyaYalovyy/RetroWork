@@ -218,7 +218,7 @@ pub use {
         SavePathRequest, Shell, Trace, TraceEvent,
     },
     source_language::{ClosingPair, SourceLanguage, SourceLanguages},
-    state::{PersistedState, WindowSize},
+    state::{PersistedState, SavedTabs, WindowSize},
 };
 
 use retrowork_host::{place::Place, work::Works};

@@ -82,6 +82,9 @@ fn project_text_search(ui: &mut Ui<'_>) -> Outcome {
 
     ui.click("menu.file")?;
     ui.click("menu.file.close-project")?;
+    // Its source has the text that was never saved.
+    ui.expect_text_contains("dialog.close-project.message", "src/reader.rs")?;
+    ui.click("dialog.close-project.confirm")?;
     ui.expect_text(SUMMARY, "2 matches in 2 files")?;
     ui.visible(&found("generated/schema.rs:1"))?;
     ui.visible(&found("src/reader.rs:1"))?;

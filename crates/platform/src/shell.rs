@@ -25,13 +25,17 @@ use crate::{
     profiles::{Arrangement, Profiles},
     recovery::FinishedEdit,
     review::ReviewCommand,
-    state::WindowSize,
+    state::{PersistedDocument, SavedTabs, WindowSize},
     tabs::ClosedDocuments,
     text::{TextPoint, Tone},
     text_log::{TextLine, TextLog},
 };
 
 pub(crate) const DETACHED_RESOURCE_PREFIX: &str = "retrowork:detached:";
+
+/// Why an answer about unsaved edits does not count.
+const CHANGED_MEANWHILE: &str =
+    "Document changed while confirmation was open; request the action again";
 
 /// The wording of a question that requires explicit consent.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -82,10 +86,17 @@ impl Confirmation {
 
 type ConfirmedAction = Box<dyn FnOnce(&mut CommandContext<'_>) -> Result<(), CommandError>>;
 
+/// What a module does once documents that it asked to close are closed. It gets their
+/// tabs.
+type ClosedAction = Box<dyn FnOnce(SavedTabs, &mut CommandContext<'_>) -> Result<(), CommandError>>;
+
 /// Work authorized by agreeing; only the platform retains its payload.
 enum Consent {
-    /// Close a document and lose the edits of one revision.
-    Close { quitting: bool, revision: u64 },
+    /// Close documents and lose the edits of these revisions.
+    Close {
+        closing: Closing,
+        unsaved: Vec<(DocumentId, u64)>,
+    },
     /// Deliver an event that loses the edits of one revision.
     Discard { event: ViewEvent, revision: u64 },
     /// Deliver an event that a module asked about.
@@ -94,10 +105,22 @@ enum Consent {
     Action(Option<ModuleId>, ConfirmedAction),
 }
 
-/// A document that closes once its edits are saved.
+/// Documents that close together, once their edits are saved or given up.
 struct Closing {
-    document: DocumentId,
-    quitting: bool,
+    /// The documents that end, also where another one shows them as its parts.
+    ending: Vec<DocumentId>,
+    /// The documents that lose only their tabs and go on as parts of others.
+    going_on: Vec<DocumentId>,
+    then: AfterClosing,
+}
+
+/// What follows once documents are closed.
+enum AfterClosing {
+    Nothing,
+    /// Go on with the end of the window.
+    Quit,
+    /// Tell the module that asked for it.
+    Action(Option<ModuleId>, ClosedAction),
 }
 
 /// A document open in the centre area.
@@ -141,9 +164,24 @@ impl Document {
         self.opened_paths.iter().map(PathBuf::as_path)
     }
 
+    /// The same paths as they are saved.
+    pub(crate) fn saved_open_paths(&self) -> Vec<String> {
+        (self.opened_paths())
+            .filter_map(|path| path.to_str().map(str::to_owned))
+            .collect()
+    }
+
     /// The normalized path recorded for this tab, if it has a backing file.
     pub fn backing_file(&self) -> Option<&Path> {
         self.backing_file.as_deref()
+    }
+
+    /// The file or folder that the document is about: its file, also one that is gone, or
+    /// what it was made of.
+    pub fn subject(&self) -> Option<PathBuf> {
+        (self.backing_file.clone())
+            .or_else(|| self.provider.subject())
+            .or_else(|| Some(self.provider.analysis_session()?.path()))
     }
 }
 
@@ -210,6 +248,7 @@ pub(crate) enum ShellRequest {
         kind: DocumentKind,
         path: PathBuf,
     },
+    ReopenTabs(SavedTabs),
     ShowView(ViewId, Option<NativeValue>),
     RunCommand {
         command: CommandId,
@@ -1359,11 +1398,6 @@ impl Shell {
         self.groups.settle();
     }
 
-    /// Forgets which tabs were used, except those in front.
-    pub(crate) fn forget_tab_use(&mut self) {
-        self.groups.forget_use();
-    }
-
     /// Brings the tab on the right of the one in front to the front, or the one
     /// on the left. The first follows the last.
     pub(crate) fn show_tab_beside(&mut self, right: bool) {
@@ -1509,20 +1543,6 @@ impl Shell {
         }
     }
 
-    /// Divides the document area as a saved session left it. `tabs` and
-    /// `active` describe the first and the second group.
-    pub(crate) fn restore_split(
-        &mut self,
-        axis: SplitAxis,
-        share: f32,
-        tabs: [Vec<DocumentId>; 2],
-        active: [Option<DocumentId>; 2],
-        second_focused: bool,
-    ) {
-        self.groups
-            .restore_split(axis, share, tabs, active, second_focused);
-    }
-
     /// Closes the tab of `id` in `group`. A document that is also shown in the
     /// other group or as a part of another document stays open there without a
     /// question; otherwise this closes the document as
@@ -1553,15 +1573,138 @@ impl Shell {
             return false;
         }
         if let Err(reason) = self.document_can_close(index) {
-            self.request_discard(index, &reason, |revision| Consent::Close {
-                quitting: false,
-                revision,
-            });
+            self.request_close(index, &reason, AfterClosing::Nothing);
             self.set_status(format!("{}: {reason}", self.documents[index].title));
             return false;
         }
         self.remove_document(index);
         true
+    }
+
+    /// Closes documents together and then runs `then` with their tabs, which
+    /// [`Self::reopen_tabs`] brings back. If some have unsaved edits, the user is asked
+    /// once about all of them, with the question that `question` makes for these. Nothing
+    /// closes if they cancel or a save fails. A document that is also a part of another
+    /// one, such as a review, stays open there. Fails while one of them is busy.
+    pub(crate) fn close_together(
+        &mut self,
+        documents: Vec<DocumentId>,
+        question: impl FnOnce(&[&Document]) -> Question,
+        owner: Option<ModuleId>,
+        then: ClosedAction,
+    ) -> Result<(), CommandError> {
+        let goes_on = |id: &DocumentId| {
+            (self.held.iter())
+                .any(|(host, held)| held.documents.contains(id) && !documents.contains(host))
+        };
+        let (going_on, ending) = documents.iter().partition::<Vec<_>, _>(|id| goes_on(id));
+        let mut unsaved = Vec::new();
+        for index in self.positions(&ending) {
+            match self.document_can_close(index) {
+                Ok(()) => {}
+                Err(crate::CloseError::Unsaved { revision }) => unsaved.push((index, revision)),
+                Err(reason) => {
+                    let title = &self.documents[index].title;
+                    return Err(CommandError::failed(format!("{title}: {reason}")));
+                }
+            }
+        }
+        let closing = Closing {
+            ending,
+            going_on,
+            then: AfterClosing::Action(owner, then),
+        };
+        if unsaved.is_empty() {
+            self.close_now(closing);
+            return Ok(());
+        }
+        self.check_question().map_err(CommandError::failed)?;
+        let asked: Vec<_> = (unsaved.iter())
+            .map(|(index, _)| &self.documents[*index])
+            .collect();
+        let question = question(&asked);
+        let unsaved = (unsaved.into_iter())
+            .map(|(index, revision)| (self.documents[index].id, revision))
+            .collect();
+        self.ask(None, question, Consent::Close { closing, unsaved });
+        Ok(())
+    }
+
+    /// The positions of those of `documents` that are open.
+    fn positions(&self, documents: &[DocumentId]) -> Vec<usize> {
+        (documents.iter())
+            .filter_map(|id| self.document_index(*id))
+            .collect()
+    }
+
+    /// Closes documents whose edits are saved or given up, and goes on with what follows.
+    fn close_now(&mut self, closing: Closing) {
+        let Closing {
+            ending,
+            going_on,
+            then,
+        } = closing;
+        let tabs = self.saved_tabs(|id| ending.contains(&id) || going_on.contains(&id));
+        // A part goes before the document that shows it, which would give it a tab.
+        let (hosts, parts): (Vec<_>, Vec<_>) =
+            (ending.into_iter()).partition(|id| self.held.contains_key(id));
+        for id in parts.into_iter().chain(hosts) {
+            if let Some(index) = self.document_index(id) {
+                self.remove_document(index);
+            }
+        }
+        for id in going_on {
+            self.groups.remove_document(id);
+        }
+        match then {
+            AfterClosing::Nothing => {}
+            AfterClosing::Quit => self.go_on_quitting(),
+            AfterClosing::Action(owner, action) => {
+                let action = Box::new(move |cx: &mut CommandContext<'_>| action(tabs, cx));
+                self.requests
+                    .push_back(ShellRequest::ConfirmedAction(owner, action));
+            }
+        }
+    }
+
+    /// The tabs of the documents that `is_wanted` names, as far as they can be opened again.
+    pub(crate) fn saved_tabs(&self, is_wanted: impl Fn(DocumentId) -> bool) -> SavedTabs {
+        let mut positions = BTreeMap::new();
+        let mut documents = Vec::new();
+        // One without a tab is opened again by the document that shows it.
+        let tabs = self.groups.groups().iter().flat_map(|group| group.tabs());
+        for document in tabs.filter_map(|id| self.document(*id)) {
+            if !is_wanted(document.id)
+                || !document.provider.reopen_with_session()
+                || positions.contains_key(&document.id)
+            {
+                continue;
+            }
+            positions.insert(document.id, documents.len());
+            documents.push(PersistedDocument {
+                kind: document.kind.to_string(),
+                resource: document.resource.clone(),
+                opened_paths: document.saved_open_paths(),
+                state: document.provider.persisted_state(),
+            });
+        }
+        (self.groups).save(documents, |id| positions.get(&id).copied(), is_wanted)
+    }
+
+    /// Opens tabs again once the current handler returns: beside those that are open, in
+    /// their groups and with the same ones in front. A document that cannot be opened any
+    /// more is left out and named in Output.
+    pub fn reopen_tabs(&mut self, tabs: SavedTabs) {
+        self.requests.push_back(ShellRequest::ReopenTabs(tabs));
+    }
+
+    /// Gives the documents of saved tabs their tabs. `opened` has the document of each
+    /// saved one.
+    pub(crate) fn show_saved_tabs(&mut self, saved: &SavedTabs, opened: &[Option<DocumentId>]) {
+        let before = self.active_document_index();
+        self.groups.reopen(saved, opened);
+        self.document_activations += 1;
+        self.record_activation(before);
     }
 
     /// Brings the document at `index` to the front. A tab that is new takes
@@ -1731,6 +1874,19 @@ impl Shell {
         Ok(())
     }
 
+    /// Asks about the edits of the document at `index` before it closes.
+    fn request_close(&mut self, index: usize, reason: &crate::CloseError, then: AfterClosing) {
+        let document = self.documents[index].id;
+        self.request_discard(index, reason, |revision| Consent::Close {
+            closing: Closing {
+                ending: vec![document],
+                going_on: Vec::new(),
+                then,
+            },
+            unsaved: vec![(document, revision)],
+        });
+    }
+
     /// Queues a question only for edits; busy providers cannot authorize discard.
     /// It replaces an unanswered question, because the user has since asked for
     /// something else.
@@ -1785,46 +1941,44 @@ impl Shell {
         self.confirmation.take()
     }
 
-    /// Saves the document that `confirmation` is about, and closes it once that
+    /// Saves the documents that `confirmation` is about, and closes them once that
     /// is done.
     pub(crate) fn save_and_close(&mut self, confirmation: &Confirmation) {
         if self.consent.as_ref().map(|(asked, _)| asked) != Some(confirmation) {
             return;
         }
         let (_, consent) = self.consent.take().expect("matching confirmation");
-        let (Consent::Close { quitting, .. }, Some(document)) = (consent, confirmation.document)
-        else {
+        let Consent::Close { closing, unsaved } = consent else {
             return;
         };
-        self.closing = Some(Closing { document, quitting });
-        let event = crate::document_session::SourceEvent::SaveDocument {
-            document,
-            through: Vec::new(),
-        };
-        self.requests.push_back(ShellRequest::DocumentEvent {
-            document,
-            event: event.into(),
-        });
+        self.closing = Some(closing);
+        for (document, _) in unsaved {
+            let event = crate::document_session::SourceEvent::SaveDocument {
+                document,
+                through: Vec::new(),
+            };
+            self.send_to_document(document, event.into());
+        }
     }
 
-    /// Closes the document that waited for its edits to be saved. It stays open
-    /// if they were not, or if it was edited again.
-    pub(crate) fn finish_closing(&mut self) {
+    /// Closes the documents that waited for their edits to be saved. They stay open
+    /// if some were not, or if one was edited again. Returns whether they closed.
+    pub(crate) fn finish_closing(&mut self) -> bool {
         let Some(closing) = &self.closing else {
-            return;
+            return false;
         };
-        let index = self.document_index(closing.document);
-        let ready = index.map(|index| (index, self.document_can_close(index)));
-        if matches!(ready, Some((_, Err(crate::CloseError::Blocked(_))))) {
-            return;
+        let states: Vec<_> = (self.positions(&closing.ending).into_iter())
+            .map(|index| self.document_can_close(index))
+            .collect();
+        if (states.iter()).any(|state| matches!(state, Err(crate::CloseError::Blocked(_)))) {
+            return false;
         }
-        let quitting = self.closing.take().is_some_and(|closing| closing.quitting);
-        if let Some((index, Ok(()))) = ready {
-            self.remove_document(index);
-            if quitting {
-                self.go_on_quitting();
-            }
+        let closing = (self.closing.take()).filter(|_| states.iter().all(Result::is_ok));
+        let closes = closing.is_some();
+        if let Some(closing) = closing {
+            self.close_now(closing);
         }
+        closes
     }
 
     /// Applies an explicit response. Newer edits or an in-flight save invalidate
@@ -1842,50 +1996,62 @@ impl Shell {
             self.set_status(format!("{action} cancelled"));
             return;
         }
-        if let Consent::Action(owner, action) = consent {
-            self.requests
-                .push_back(ShellRequest::ConfirmedAction(owner, action));
-            return;
-        }
+        let (event, revision) = match consent {
+            Consent::Action(owner, action) => {
+                self.requests
+                    .push_back(ShellRequest::ConfirmedAction(owner, action));
+                return;
+            }
+            Consent::Close { closing, unsaved } => {
+                return self.discard_and_close(closing, &unsaved);
+            }
+            Consent::Discard { event, revision } => (event, Some(revision)),
+            Consent::Event(event) => (event, None),
+        };
         let Some(document) = confirmation.document else {
             return;
         };
         let Some(index) = self.document_index(document) else {
             return;
         };
-        if let Consent::Close { revision, .. } | Consent::Discard { revision, .. } = &consent
-            && self.document_can_close(index)
-                != Err(crate::CloseError::Unsaved {
-                    revision: *revision,
-                })
+        if let Some(revision) = revision
+            && self.document_can_close(index) != Err(crate::CloseError::Unsaved { revision })
         {
-            self.set_status(
-                "Document changed while confirmation was open; request the action again",
-            );
+            self.set_status(CHANGED_MEANWHILE);
             return;
         }
-        self.trace.record(
-            match &consent {
-                Consent::Close { .. } => "document.discarded",
-                Consent::Discard { .. } => "document.discard-approved",
-                Consent::Event(_) => "document.confirmed",
-                Consent::Action(..) => unreachable!(),
-            },
-            self.documents[index].resource.clone(),
-        );
-        match consent {
-            Consent::Close { quitting, .. } => {
-                self.remove_document(index);
-                if quitting {
-                    self.go_on_quitting();
-                }
-            }
-            Consent::Discard { event, .. } | Consent::Event(event) => {
-                self.requests
-                    .push_back(ShellRequest::DocumentEvent { document, event });
-            }
-            Consent::Action(..) => unreachable!(),
+        let kind = match revision {
+            Some(_) => "document.discard-approved",
+            None => "document.confirmed",
+        };
+        (self.trace).record(kind, self.documents[index].resource.clone());
+        self.send_to_document(document, event);
+    }
+
+    /// Closes documents whose edits the user gives up: those of the revisions in
+    /// `unsaved` and no others.
+    fn discard_and_close(&mut self, closing: Closing, unsaved: &[(DocumentId, u64)]) {
+        let is_agreed = |index: &usize| {
+            let id = self.documents[*index].id;
+            let agreed = unsaved.iter().find(|(document, _)| *document == id);
+            let expected = agreed.map_or(Ok(()), |(_, revision)| {
+                Err(crate::CloseError::Unsaved {
+                    revision: *revision,
+                })
+            });
+            self.document_can_close(*index) == expected
+        };
+        if !self.positions(&closing.ending).iter().all(is_agreed) {
+            self.set_status(CHANGED_MEANWHILE);
+            return;
         }
+        for (document, _) in unsaved {
+            if let Some(index) = self.document_index(*document) {
+                self.trace
+                    .record("document.discarded", self.documents[index].resource.clone());
+            }
+        }
+        self.close_now(closing);
     }
 
     pub(crate) fn find_document(&self, kind: &DocumentKind, resource: &str) -> Option<usize> {
@@ -2532,10 +2698,7 @@ impl Shell {
     fn go_on_quitting(&mut self) {
         for index in 0..self.documents.len() {
             if let Err(reason) = self.document_can_end(index) {
-                self.request_discard(index, &reason, |revision| Consent::Close {
-                    quitting: true,
-                    revision,
-                });
+                self.request_close(index, &reason, AfterClosing::Quit);
                 self.set_status(format!("{}: {reason}", self.documents[index].title));
                 return;
             }
@@ -3162,6 +3325,67 @@ mod tests {
         shell.finish_closing();
         assert_eq!(shell.documents.len(), 1);
         assert!(!shell.quit_requested());
+    }
+
+    #[test]
+    fn quitting_ends_with_one_answer_for_a_file_that_a_review_shows() {
+        for saves in [false, true] {
+            let mut shell = shell_with(&["review", "file"]);
+            let [review, file] = [0, 1].map(|index| shell.documents[index].id);
+            let unsaved = Err(crate::CloseError::Unsaved { revision: 0 });
+            let guard = Rc::new(Guard(RefCell::new(unsaved)));
+            shell.documents[1].provider = guard.clone();
+            shell.hold(review, file);
+            shell.request_quit();
+            let question = shell.take_confirmation().unwrap();
+            if saves {
+                shell.save_and_close(&question);
+                *guard.0.borrow_mut() = Err(crate::CloseError::Blocked("saving".into()));
+                shell.finish_closing();
+                assert!(!shell.quit_requested());
+                *guard.0.borrow_mut() = Ok(());
+                shell.finish_closing();
+            } else {
+                shell.answer_confirmation(&question, true);
+            }
+            assert!(shell.quit_requested());
+        }
+    }
+
+    #[test]
+    fn documents_that_close_together_take_their_parts_along() {
+        let mut shell = shell_with(&["review", "file", "other"]);
+        let [review, file, other] = [0, 1, 2].map(|index| shell.documents[index].id);
+        let unsaved = Err(crate::CloseError::Unsaved { revision: 0 });
+        shell.documents[1].provider = Rc::new(Guard(RefCell::new(unsaved)));
+        shell.hold(review, file);
+        let close = |shell: &mut Shell, documents: &[DocumentId]| {
+            let question = |asked: &[&Document]| Question {
+                kind: "close",
+                title: asked.iter().map(|it| it.title.as_str()).collect(),
+                detail: String::new(),
+                agree: "Don't Save",
+                enter: Answer::Save,
+            };
+            let then = Box::new(|_, _: &mut CommandContext<'_>| Ok(()));
+            shell
+                .close_together(documents.to_vec(), question, None, then)
+                .unwrap();
+            shell.take_confirmation()
+        };
+        // It goes on in the review, so there is nothing to ask.
+        assert_eq!(close(&mut shell, &[file]), None);
+        assert!(shell.document(file).is_some() && shell.has_no_tab(file));
+
+        let question = close(&mut shell, &[review, file]).unwrap();
+        assert_eq!(question.question().title, "file");
+        shell.answer_confirmation(&question, false);
+        assert_eq!(shell.documents.len(), 3);
+        let question = close(&mut shell, &[review, file]).unwrap();
+        shell.answer_confirmation(&question, true);
+        let left: Vec<_> = shell.documents.iter().map(|it| it.id).collect();
+        assert_eq!(left, [other]);
+        assert_eq!(shell.groups.focused().tabs(), [other]);
     }
 
     #[test]

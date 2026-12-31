@@ -847,8 +847,7 @@ fn closing_a_workspace_reaps_its_server_and_reopening_restores_only_one() {
     open(&mut platform, &standalone.join("src/lib.rs"));
     open(&mut platform, &root.join("app/src/main.rs"));
     let lib = open(&mut platform, &root.join("greeter/src/lib.rs"));
-    let others = [(&nested_root as &Path, 1), (&standalone as &Path, 1)];
-    let all = [(&root as &Path, 2), others[0], others[1]];
+    let all = [(&root as &Path, 2), (&nested_root, 1), (&standalone, 1)];
     ready_roots(&mut platform, &all);
     assert!(rust_analyzers_in(&nested).is_empty());
     let leader = rust_analyzers_in(&root).pop().unwrap();
@@ -866,7 +865,8 @@ fn closing_a_workspace_reaps_its_server_and_reopening_restores_only_one() {
     platform
         .execute(&CommandId::literal(COMMAND_CLOSE), None)
         .unwrap();
-    ready_roots(&mut platform, &others);
+    let question = platform.shell_mut().take_confirmation().unwrap();
+    platform.save_and_close(&question);
     settle(
         &mut platform,
         "the old workspace group stops and its leader is reaped",
@@ -877,12 +877,13 @@ fn closing_a_workspace_reaps_its_server_and_reopening_restores_only_one() {
                     .all(|process| ended(&process))
         },
     );
-    assert_eq!(platform.shell().documents().len(), 4);
+    assert!(platform.shell().documents().is_empty());
     assert!(rust_analyzers_in(&root).is_empty());
-    assert_eq!(text(&platform, lib), "pub fn unsaved() {}\n");
 
     open_project(&mut platform, &root);
     ready_roots(&mut platform, &all);
+    let lib = platform.shell().active_document().unwrap().id;
+    assert_eq!(text(&platform, lib), "pub fn unsaved() {}\n");
     assert_eq!(symbols(&mut platform, lib), ["unsaved"]);
     assert_eq!(
         other_leaders,
@@ -2467,8 +2468,8 @@ pub fn panic_report(_: TokenStream) -> TokenStream {
     assert!(model.editing.is_none());
     assert_eq!(model.language, Some("rust"));
     assert_eq!(model.message, "Macro expansion · Read-only");
-    assert_eq!(platform.persisted_state().documents.len(), 1);
-    assert_eq!(platform.persisted_state().active_document, None);
+    assert_eq!(platform.persisted_state().tabs.documents.len(), 1);
+    assert_eq!(platform.persisted_state().tabs.active_document, Some(0));
     assert!(
         platform
             .command_disabled_reason(&CommandId::literal(retrowork_editor::COMMAND_SAVE_AS), None)

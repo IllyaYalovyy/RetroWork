@@ -101,6 +101,41 @@ fn configurations_are_not_written_while_git_has_their_file() {
 }
 
 #[test]
+fn the_review_of_a_repository_closes_with_its_last_project_and_comes_back() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = canonical(&folder);
+    let result = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&root)
+        .status();
+    assert!(result.unwrap().success());
+    let projects = ["one", "two"].map(|name| root.join(name));
+    for path in &projects {
+        fs::rename(project("echo ok\n").keep(), path).unwrap();
+    }
+    let mut platform = platform();
+    for path in &projects {
+        open(&mut platform, path);
+    }
+    let kind = || DocumentKind::literal("git.review");
+    (platform.shell_mut()).open_document(kind(), root.to_str().unwrap());
+    platform.flush_requests().unwrap();
+    let reviews = |platform: &Platform| {
+        let documents = platform.shell().documents().iter();
+        documents.filter(|it| it.kind == kind()).count()
+    };
+    assert_eq!(reviews(&platform), 1);
+    execute(&mut platform, "projects.close").unwrap();
+    assert_eq!(reviews(&platform), 1, "the other project is in it too");
+    execute(&mut platform, "projects.close").unwrap();
+    assert_eq!(reviews(&platform), 0);
+    open(&mut platform, &projects[1]);
+    assert_eq!(reviews(&platform), 0, "the project that was closed first");
+    open(&mut platform, &projects[0]);
+    assert_eq!(reviews(&platform), 1);
+}
+
+#[test]
 fn the_rows_of_both_project_trees_offer_the_history_of_their_file() {
     let platform = platform();
     let contributions = platform.contributions();

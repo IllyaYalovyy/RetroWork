@@ -328,6 +328,10 @@ impl ViewProvider for Guarded<dyn ViewProvider> {
         self.call(|inner| inner.is_review()).unwrap_or_default()
     }
 
+    fn subject(&self) -> Option<PathBuf> {
+        self.ask("subject", |inner| inner.subject()).flatten()
+    }
+
     fn shows_file(&self, path: &Path) -> bool {
         self.call(|inner| inner.shows_file(path))
             .unwrap_or_default()

@@ -27,7 +27,7 @@ pub struct PersistedDocument {
 }
 
 /// Two editor groups as saved. Documents are named by their position in
-/// [`PersistedState::documents`].
+/// [`SavedTabs::documents`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PersistedSplit {
     /// Which way the groups are arranged.
@@ -53,13 +53,11 @@ pub struct WindowSize {
     pub maximized: bool,
 }
 
-/// Everything restored at the next start.
+/// Tabs as saved: those of the whole window, or those that were closed together.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct PersistedState {
-    /// The schema version the file was written with.
-    pub schema: u32,
+pub struct SavedTabs {
     #[serde(default)]
-    /// The open documents, in tab order.
+    /// The documents, in tab order.
     pub documents: Vec<PersistedDocument>,
     /// The front tab of the focused editor group.
     #[serde(default)]
@@ -67,9 +65,23 @@ pub struct PersistedState {
     /// The pinned tabs of each editor group, by position in `documents`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pinned: Vec<Vec<usize>>,
-    /// The editor groups, when the documents were shown in two.
+    /// The editor groups, when the window had two.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub split: Option<PersistedSplit>,
+    /// The groups of a split whose tabs all closed, also those that cannot be opened
+    /// again, 0 for the first one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub closed_groups: Vec<usize>,
+}
+
+/// Everything restored at the next start.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PersistedState {
+    /// The schema version the file was written with.
+    pub schema: u32,
+    /// All tabs of the window.
+    #[serde(flatten)]
+    pub tabs: SavedTabs,
     /// Active view id per dock location, as [`crate::ViewLocation::as_str`] names it.
     #[serde(default)]
     pub active_views: BTreeMap<String, String>,

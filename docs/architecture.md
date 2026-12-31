@@ -2222,9 +2222,9 @@ on save stays disabled.
 Save-mode changes restart the project's server through the same scoped
 restart command used by the Language Servers view. RetroWork schedules the
 selected Cargo check.
-Closing a workspace project stops its server and retains the documents
-and their unsaved text. Analysis resumes on reopening the project. Once
-the retained tabs have all closed, a fresh file open can start analysis
+Closing a workspace project closes its documents and stops its server. A
+library that stays open in a tab does not start the server again; analysis resumes
+on reopening the project. Once the retained tabs have all closed, a fresh file open can start analysis
 again, even if it arrived during shutdown. On restart or rapid reopening
 the client waits for the old process to be reaped before starting another.
 
@@ -3004,6 +3004,23 @@ tabs were open; the recovery file holds unsaved text. Restoring a draft opens
 its document by its key, so a tab that the session already reopened receives
 the text and no second tab appears. A draft whose file is gone stays offered
 even though the session skipped the file.
+
+### The tabs of a project
+
+A document belongs to the innermost open project around its
+`Document::subject`: its file, or what `ViewProvider::subject` names, such as
+the folder of a review or the file of a history. The review of a repository around several
+open projects closes with the last of them. Close Project hands the documents of the
+project to `CommandContext::close_documents`, which asks once about all unsaved edits,
+saves or discards them, closes the documents together and returns their `SavedTabs`. If the user
+cancels or a save fails, nothing closes. A file that a review of another project shows
+too loses only its tab.
+
+Projects keeps the `SavedTabs` with the local state of the project on this computer, but
+only while the project is closed; while it is open, the session of the window has its
+tabs. `Shell::reopen_tabs` puts them behind the tabs that are open, each in its group. A
+group that closed with the project opens again on its side. A restart uses the same code
+for the tabs of the whole window.
 
 ### Crash recovery
 

@@ -685,7 +685,7 @@ fn restore_documents_off_opens_no_saved_documents() {
         schema: STATE_SCHEMA_VERSION,
         ..PersistedState::default()
     };
-    saved.documents.push(PersistedDocument {
+    saved.tabs.documents.push(PersistedDocument {
         kind: "missing.kind".into(),
         resource: "r".into(),
         opened_paths: vec![],

@@ -107,7 +107,7 @@ fn each_file_with_a_match_shows_it_in_the_same_tab(cx: &mut TestAppContext) {
 
 /// A window with the finder fixture projects `alpha` and `beta` already open,
 /// copied into `folder`.
-fn finder_window(cx: &mut TestAppContext, folder: &Path) -> Headless {
+pub(crate) fn finder_window(cx: &mut TestAppContext, folder: &Path) -> Headless {
     let fixtures = Path::new(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../fixtures/projects"

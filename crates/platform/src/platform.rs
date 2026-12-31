@@ -25,7 +25,7 @@ use crate::{
     contribution::{Contributions, OpenRequest, ViewLocation},
     core::{CoreModule, VIEW_MESSAGES, VIEW_OUTPUT},
     document_file::{CreateFile, FindNewPath},
-    groups::{EditorGroup, GroupId, SplitAxis},
+    groups::{GroupId, SplitAxis},
     guard::{ModuleFailure, caught, core_id},
     host::{Routes, Started, Unheard},
     id::{CommandId, DocumentId, DocumentKind, ModuleId, ViewId},
@@ -47,10 +47,7 @@ use crate::{
     services::{ServiceAccess, Services},
     settings::{Setting, Settings},
     shell::{DETACHED_RESOURCE_PREFIX, Document, NameRequest, PathRequest, Shell, ShellRequest},
-    state::{
-        LoadOutcome, PersistedDocument, PersistedSplit, PersistedState, STATE_SCHEMA_VERSION,
-        StateStore,
-    },
+    state::{LoadOutcome, PersistedState, STATE_SCHEMA_VERSION, SavedTabs, StateStore},
     text::Tone,
     workspace_edit::{EditJournals, ForgetEdit, RecoveredEdits},
 };
@@ -510,11 +507,11 @@ pub struct Platform {
     restore_documents: Option<Setting<bool>>,
     /// Saved sessions of modules that are not loaded, kept for a later start.
     retained_sessions: BTreeMap<String, Value>,
-    /// The documents reopened from the last session.
+    /// The saved documents that were reopened last.
     restoring: RestoredDocuments,
 }
 
-/// The documents reopened from the last session and how many came back.
+/// The documents of saved tabs that were reopened and how many came back.
 #[derive(Default)]
 struct RestoredDocuments {
     /// Reopened documents whose content is still loading.
@@ -961,6 +958,12 @@ impl Platform {
                     if self.shell.document(host).is_some() {
                         let index = self.load_document(&kind, resource, false, true)?;
                         self.shell.hold(host, self.shell.documents()[index].id);
+                    }
+                }
+                ShellRequest::ReopenTabs(tabs) => {
+                    self.reopen_tabs(&tabs);
+                    if self.restoring.skipped > 0 {
+                        self.show_restore_status();
                     }
                 }
                 ShellRequest::ShowView(view, context) => {
@@ -1477,46 +1480,10 @@ impl Platform {
 
     /// The state that would be written by a save right now.
     pub fn persisted_state(&self) -> PersistedState {
-        let mut positions = BTreeMap::new();
-        let mut documents = Vec::new();
-        let groups = self.shell.editor_groups();
-        // One without a tab is opened again by the document that shows it.
-        let tabs = groups.groups().iter().flat_map(EditorGroup::tabs);
-        for document in tabs.filter_map(|id| self.shell.document(*id)) {
-            if !document.provider.reopen_with_session() || positions.contains_key(&document.id) {
-                continue;
-            }
-            positions.insert(document.id, documents.len());
-            documents.push(PersistedDocument {
-                kind: document.kind.to_string(),
-                resource: document.resource.clone(),
-                opened_paths: saved_open_paths(document),
-                state: document.provider.persisted_state(),
-            });
-        }
-        let saved = |id: Option<DocumentId>| id.and_then(|id| positions.get(&id).copied());
-        let saved_tabs = |tabs: &[DocumentId]| -> Vec<usize> {
-            (tabs.iter()).filter_map(|&id| saved(Some(id))).collect()
-        };
-        let split = groups.split().map(|(axis, share)| {
-            let [first, second] = [0, 1].map(|index| &groups.groups()[index]);
-            PersistedSplit {
-                axis,
-                share,
-                tabs: [first, second].map(|group| saved_tabs(group.tabs())),
-                active: [first, second].map(|group| saved(group.active())),
-                second_focused: groups.focused().id() == second.id(),
-            }
-        });
         let (shown, profiles) = self.shell.kept_profiles();
         PersistedState {
             schema: STATE_SCHEMA_VERSION,
-            documents,
-            active_document: saved(groups.focused().active()),
-            pinned: (groups.groups().iter())
-                .map(|group| saved_tabs(group.pinned_tabs()))
-                .collect(),
-            split,
+            tabs: self.shell.saved_tabs(|_| true),
             active_views: (shown.front.iter())
                 .chain(
                     (self.shell.active_view(ViewLocation::Output))
@@ -1662,7 +1629,11 @@ impl Platform {
             self.offer_recovered(found);
         }
         self.close_failed_restores();
-        self.shell.finish_closing();
+        if self.shell.finish_closing()
+            && let Err(error) = self.drain_requests()
+        {
+            self.report_failure("Closing failed", &error);
+        }
         self.shell.keep_edited_preview();
         if self.shell.is_view_shown(VIEW_MESSAGES) {
             self.shell.output().mark_seen();
@@ -1719,7 +1690,7 @@ impl Platform {
                 continue;
             };
             let kind = document.kind.as_str();
-            let opened_paths = saved_open_paths(document);
+            let opened_paths = document.saved_open_paths();
             let cost = recovery::live_cost(kind, &document.resource, unsaved.text.len())
                 + recovery::aliases_cost(&opened_paths);
             if cost > budget {
@@ -2106,78 +2077,18 @@ impl Platform {
             self.shell.set_window_size(size);
         }
         self.recovery.is_agreed = state.begins_again;
-        let mut active = None;
-        let mut reopened = Vec::new();
-        let documents = if !reopen {
-            self.shell
-                .trace_mut()
-                .record("state.documents_skipped", "empty start");
-            &[]
-        } else if self.restore_documents.as_ref().is_none_or(Setting::get) {
-            &state.documents[..]
+        let skipped = if !reopen {
+            Some("empty start")
+        } else if !(self.restore_documents.as_ref()).is_none_or(Setting::get) {
+            Some(crate::core::SETTING_RESTORE_DOCUMENTS)
         } else {
-            self.shell.trace_mut().record(
-                "state.documents_skipped",
-                crate::core::SETTING_RESTORE_DOCUMENTS,
-            );
-            &[]
+            None
         };
-        for (position, document) in documents.iter().enumerate() {
-            let opened = DocumentKind::new(&document.kind)
-                .map_err(|error| CommandError::Failed(error.to_string()))
-                .and_then(|kind| {
-                    check_saved_resource(&document.resource)?;
-                    self.open_document(&kind, &document.resource, false, false)
-                });
-            match opened {
-                Ok(index) => {
-                    self.shell.restore_open_paths(
-                        index,
-                        &document.opened_paths,
-                        &document.resource,
-                    );
-                    let opened = &self.shell.documents()[index];
-                    if let Some(saved) = &document.state {
-                        opened.provider.restore_state(saved);
-                    }
-                    self.restoring.loading.push(opened.id);
-                    reopened.push(Some(opened.id));
-                    if state.active_document == Some(position) {
-                        active = Some(index);
-                    }
-                    self.restoring.restored += 1;
-                }
-                Err(error) => {
-                    reopened.push(None);
-                    self.shell.requests.clear();
-                    self.skip_document(&document.kind, &document.resource, &error.to_string());
-                }
-            }
+        if let Some(reason) = skipped {
+            (self.shell.trace_mut()).record("state.documents_skipped", reason);
+        } else {
+            self.reopen_tabs(&state.tabs);
         }
-        if let Some(index) = active {
-            self.shell.activate_document(index);
-        }
-        let reopened = |position: &usize| reopened.get(*position).copied().flatten();
-        if let Some(split) = &state.split {
-            self.shell.restore_split(
-                split.axis,
-                split.share,
-                (split.tabs.each_ref()).map(|tabs| tabs.iter().filter_map(reopened).collect()),
-                split
-                    .active
-                    .map(|active| active.as_ref().and_then(reopened)),
-                split.second_focused,
-            );
-        }
-        let groups: Vec<_> = (self.shell.editor_groups().groups().iter())
-            .map(EditorGroup::id)
-            .collect();
-        for (group, pinned) in groups.into_iter().zip(&state.pinned) {
-            for document in pinned.iter().filter_map(reopened) {
-                self.shell.pin_tab(group, document, true);
-            }
-        }
-        self.shell.forget_tab_use();
         self.shell.trace_mut().record(
             "state.restored",
             crate::counted(self.restoring.restored, "document"),
@@ -2223,7 +2134,53 @@ impl Platform {
         self.retained_sessions = sessions;
     }
 
-    /// Names a document of the last session that cannot come back, and counts it.
+    /// Opens saved tabs beside those that are open. Names each document in Output that
+    /// cannot come back, also when that shows only later.
+    fn reopen_tabs(&mut self, saved: &SavedTabs) {
+        if self.restoring.loading.is_empty() {
+            self.restoring = RestoredDocuments::default();
+        }
+        let mut reopened = Vec::new();
+        for document in &saved.documents {
+            let waiting = self.shell.requests.len();
+            let opened = DocumentKind::new(&document.kind)
+                .map_err(|error| CommandError::Failed(error.to_string()))
+                .and_then(|kind| {
+                    check_saved_resource(&document.resource)?;
+                    let before = self.shell.documents().len();
+                    let index = self.load_document(&kind, &document.resource, false, false)?;
+                    Ok((index, index == before))
+                });
+            match opened {
+                Ok((index, is_new)) => {
+                    let opened = &self.shell.documents()[index];
+                    let id = opened.id;
+                    // One that is open already stays as the user has it.
+                    if is_new {
+                        if let Some(state) = &document.state {
+                            opened.provider.restore_state(state);
+                        }
+                        self.shell.restore_open_paths(
+                            index,
+                            &document.opened_paths,
+                            &document.resource,
+                        );
+                        self.restoring.loading.push(id);
+                    }
+                    reopened.push(Some(id));
+                    self.restoring.restored += 1;
+                }
+                Err(error) => {
+                    reopened.push(None);
+                    self.shell.requests.truncate(waiting);
+                    self.skip_document(&document.kind, &document.resource, &error.to_string());
+                }
+            }
+        }
+        self.shell.show_saved_tabs(saved, &reopened);
+    }
+
+    /// Names a saved document that cannot come back, and counts it.
     fn skip_document(&mut self, kind: &str, resource: &str, reason: &str) {
         self.restoring.skipped += 1;
         self.shell
@@ -2235,7 +2192,7 @@ impl Platform {
         );
     }
 
-    /// Says in the status bar how many documents of the last session came back.
+    /// Says in the status bar how many saved documents came back.
     fn show_restore_status(&mut self) {
         let RestoredDocuments {
             restored, skipped, ..
@@ -2250,7 +2207,7 @@ impl Platform {
         }
     }
 
-    /// Closes the documents of the last session whose first load failed,
+    /// Closes the reopened documents whose first load failed,
     /// names each in Output and corrects the restore status. Documents that
     /// loaded or were closed are no longer followed.
     fn close_failed_restores(&mut self) {
@@ -2303,13 +2260,6 @@ impl Platform {
             }
         }
     }
-}
-
-fn saved_open_paths(document: &Document) -> Vec<String> {
-    document
-        .opened_paths()
-        .filter_map(|path| path.to_str().map(str::to_owned))
-        .collect()
 }
 
 /// Detached keys are kept for draft recovery and do not name restorable files.

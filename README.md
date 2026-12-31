@@ -900,8 +900,19 @@ choose **Retry Discovery** in Project Health.
 
 Each opened project joins the current window. Opening a folder that is already
 open selects its project. If its `.retrowork/project.toml` cannot be used, the
-last valid settings stay in effect; fix the file and open the folder again. Close Project removes the selected
-project from the window without deleting its files. Sources, Tests, Resources,
+last valid settings stay in effect; fix the file and open the folder again.
+
+**File > Close Project** takes the selected project out of the window without
+deleting anything. The tabs of its files and its review close with it, and all
+others stay. If some of its files have unsaved changes, one question lists them:
+Enter saves them, **Don't Save** gives them up, and Escape keeps the project open.
+When you open the project again, its tabs come back in their groups and order, with
+the same one in front, the pinned ones and the carets. A file that is gone is named in
+Output. To open projects without their files, set `reopen-files = false` inside
+`[projects]` in your settings. The tabs are remembered on this computer, not in
+the project.
+
+Sources, Tests, Resources,
 Libraries, Documentation and Project Files organize logical roots; custom mappings
 are supported in the [project configuration](docs/project-workspace.md).
 Double-click a file to edit text with line numbers, selection, copying
@@ -1482,8 +1493,8 @@ their limit or are unavailable.
 The first Rust file opened from a Cargo workspace starts one rust-analyzer
 for the workspace. Open files from its packages share unsaved edits with
 that server. Standalone Cargo packages and nested workspaces have their own
-servers. Closing a project stops its workspace server and leaves its tabs
-and unsaved edits open. Reopen the project to resume analysis in those tabs.
+servers. Closing a project closes its tabs and stops its workspace server. Open the
+project again to get both back.
 Cargo must be able to resolve the workspace from its manifests.
 
 The status bar names the project and shows when analysis is loading, working,

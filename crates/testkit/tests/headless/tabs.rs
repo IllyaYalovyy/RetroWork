@@ -368,3 +368,49 @@ fn tabs_of_the_same_name_in_two_groups_name_their_projects(cx: &mut TestAppConte
     ui.expect_tooltip(&second, &format!("shop\n{}", shop.1))
         .unwrap();
 }
+
+#[gpui::test]
+fn a_project_takes_its_tabs_along_and_brings_them_back(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let mut driver = search::finder_window(cx, folder.path());
+    let mut ui = Ui::new(&mut driver);
+    let file =
+        |project: u8, name: &str| format!("view.projects.files.node.p{project}/files/file:{name}");
+    ui.click(&file(2, "src")).unwrap();
+    ui.double_click(&file(1, "ignored.rs")).unwrap();
+    ui.double_click(&file(2, "src/reader.rs")).unwrap();
+    ui.click(&file(1, "src")).unwrap();
+    ui.double_click(&file(1, "src/reader.rs")).unwrap();
+    ui.expect_text("doc.source", "alpha source").unwrap();
+    ui.type_text("new ").unwrap();
+    let both = ["ignored.rs", "reader.rs", "reader.rs *"];
+    expect_tabs(&mut ui, "doc.tab.", &both);
+
+    let close = |ui: &mut Ui<'_>| {
+        ui.click("menu.file").unwrap();
+        ui.click("menu.file.close-project").unwrap();
+        ui.expect_text_contains("dialog.close-project.message", "src/reader.rs")
+            .unwrap();
+    };
+    close(&mut ui);
+    ui.press("escape").unwrap();
+    ui.expect_absent("dialog.close-project.message").unwrap();
+    expect_tabs(&mut ui, "doc.tab.", &both);
+    close(&mut ui);
+    ui.press("enter").unwrap();
+    expect_tabs(&mut ui, "doc.tab.", &["reader.rs"]);
+    ui.expect_text("doc.source", "beta source").unwrap();
+
+    ui.click("menu.file").unwrap();
+    ui.click("menu.file.recent-projects").unwrap();
+    // The project that was opened last is the first one.
+    ui.click("menu.file.recent-projects.1").unwrap();
+    expect_tabs(
+        &mut ui,
+        "doc.tab.",
+        &["reader.rs", "ignored.rs", "reader.rs"],
+    );
+    ui.expect_text("doc.source", "new alpha source").unwrap();
+    ui.expect_text_contains("doc.position", "Ln 1, Col 5")
+        .unwrap();
+}

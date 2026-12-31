@@ -210,6 +210,9 @@ pub(crate) struct Local {
     /// Whether the user lets RetroWork run the code of the project to analyse it.
     /// `None` until they have answered.
     pub(crate) runs_code: Option<bool>,
+    /// The tabs that the project had when it was closed, as JSON text. `None` while it
+    /// is open, as the window saves them then.
+    pub(crate) tabs: Option<String>,
     pub(crate) build_environment: BTreeMap<String, BTreeMap<String, String>>,
     pub(crate) run_environment: BTreeMap<String, BTreeMap<String, String>>,
     pub(crate) test_environment: BTreeMap<String, BTreeMap<String, String>>,

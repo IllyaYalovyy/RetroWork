@@ -69,6 +69,10 @@ struct Snapshot {
 }
 
 impl ViewProvider for Snapshot {
+    fn subject(&self) -> Option<PathBuf> {
+        Some(self.origin.path.clone())
+    }
+
     fn reopen_with_session(&self) -> bool {
         false
     }

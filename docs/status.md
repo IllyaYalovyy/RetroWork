@@ -345,7 +345,9 @@ to closed files, but the marks of such a file are right when it is opened.
   or cannot be read are skipped and named in Output; restoring only opens
   projects and never creates or changes one. File > Recent Projects
   lists up to ten recently opened projects, reopens one, and removes an entry
-  whose folder or configuration is gone. `--no-restore` starts with an empty
+  whose folder or configuration is gone. Close Project closes the tabs of the
+  project after one question about all its unsaved files, and opening it again
+  brings them back unless `projects.reopen-files` is off. `--no-restore` starts with an empty
   window and keeps the recent projects. See [Session restore](#session-restore).
 - While no document is open, its place lists what to begin with, with the
   shortcuts: Find File, Find in Projects, Go to Symbol, Review Changes, Open Folder,
@@ -655,9 +657,9 @@ to closed files, but the marks of such a file are right when it is opened.
   Health shows the timeout until a new action gets a reply or the server is
   restarted.
   Results from a cancelled request or replaced process are discarded.
-- Closing a workspace project stops and reaps its rust-analyzer while
-  keeping source tabs and unsaved text open. Reopening the project starts
-  the workspace server again with those edits. Each server uses one
+- Closing a workspace project closes its tabs and stops and reaps its
+  rust-analyzer. Reopening the project brings back the tabs and starts
+  the workspace server again. Each server uses one
   workspace-root build configuration. Cargo resolves membership from the
   manifests on file open. Project Health shows a failed lookup for its owning
   project. Retry Workspace Lookup reruns the resolver after a manifest repair.
@@ -1006,8 +1008,10 @@ of `--samples` and while a view paints or takes a click.
   their own check reject the module; a module that fails later leaves no
   setting behind. Bundled settings: `file-finder.result-limit` (Find File
   lists at most this many matches, 1–200, default 200, applied on the next
-  draw) and `workbench.restore-documents` (reopen the last session's
-  documents, default true, needs a restart, user file only).
+  draw), `workbench.restore-documents` (reopen the last session's
+  documents, default true, needs a restart, user file only) and
+  `projects.reopen-files` (a project opens with the files it had when it was
+  closed, default true, user file only).
 - **Files and precedence.** Default, then the user file, then the active
   project's `.retrowork/settings.toml`. The project file follows Projects:
   opening, closing and selecting another project's tree item switch it.

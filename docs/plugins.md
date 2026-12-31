@@ -618,6 +618,10 @@ before something is lost and delivers the event to the document only if the user
 presses the button named by `Question::agree`. It refuses a second question
 while one awaits its answer. Time passes before the answer, so the receiver
 checks again what it asked about.
+`CommandContext::close_documents` closes several documents after one question about all
+that have unsaved edits, and gives the tabs to a callback; `Shell::reopen_tabs` opens
+these again. A document that is about a file or folder without being that file says so
+with `ViewProvider::subject`, so that it closes with its project.
 `ViewContent::Source(SourceModel)` carries shared text, the last `Reveal`
 request (a one-based line and character column with a serial), and a
 loading/error message. The workbench owns the editor component, cursor,

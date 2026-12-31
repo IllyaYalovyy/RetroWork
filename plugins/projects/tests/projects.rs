@@ -1893,7 +1893,7 @@ fn renaming_a_dirty_file_in_files_preserves_the_session_after_a_collision() {
     );
     assert!(!source.exists());
     assert_eq!(
-        platform.persisted_state().documents[0].resource,
+        platform.persisted_state().tabs.documents[0].resource,
         destination.to_str().unwrap()
     );
     execute(&mut platform, COMMAND_SAVE).unwrap();
@@ -6235,4 +6235,229 @@ fn a_language_that_panics_leaves_projects_working() {
         let failed: Vec<_> = failed.map(|module| &*module.manifest.name).collect();
         assert_eq!(failed, ["Bad Language"], "{place}");
     }
+}
+
+/// A window with the settings `settings` that keeps its session and what it knows of
+/// projects in `state`.
+fn window_with_state(state: &Path, settings: &str) -> Platform {
+    fs::write(state.join("settings.toml"), settings).unwrap();
+    let mut platform = Platform::builder()
+        .module(retrowork_editor::EditorModule)
+        .module(ProjectsModule::with_local_state(Some(state.join("local"))))
+        .module(FakeModule)
+        .state_file(state.join("state.json"))
+        .user_settings(state.join("settings.toml"))
+        .build();
+    settle(&mut platform, "the last session is reopened", |platform| {
+        !workspace(platform).is_discovering()
+    });
+    platform
+}
+
+/// Opens a file with the caret in `line`.
+fn open_at(platform: &mut Platform, path: &Path, line: usize) {
+    retrowork_editor::open_source(platform.shell_mut(), path, TextPoint::new(line, 2));
+    platform.flush_requests().unwrap();
+    loaded_source(platform);
+}
+
+/// The tabs of each group by the folder and name of their files, with `!` for a pinned
+/// one, `*` for the one in front and the line of the caret, once all are loaded.
+fn tabs(platform: &mut Platform) -> Vec<Vec<String>> {
+    settle(platform, "all tabs are loaded", |platform| {
+        (platform.shell().documents().iter()).all(|it| it.provider.loaded().is_some())
+    });
+    let shell = platform.shell();
+    (shell.editor_groups().groups().iter())
+        .map(|group| {
+            (group.tabs().iter())
+                .map(|id| {
+                    let document = shell.document(*id).unwrap();
+                    let file = document.backing_file().unwrap();
+                    let folder = file.parent().unwrap().file_name().unwrap();
+                    let line = document.provider.session().unwrap().cursor().line;
+                    let pinned = if group.is_pinned(*id) { "!" } else { "" };
+                    let front = if group.active() == Some(*id) { "*" } else { "" };
+                    let folder = folder.to_str().unwrap();
+                    format!("{pinned}{folder}/{}:{line}{front}", document.title)
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// The folders `one` and `two` with a project each, and `loose` with one file.
+fn two_projects() -> (tempfile::TempDir, [PathBuf; 3]) {
+    let folder = tempfile::tempdir().unwrap();
+    let paths = ["one", "two", "loose"].map(|name| canonical(&folder).join(name));
+    for path in &paths[..2] {
+        fs::rename(project("echo ok\n").keep(), path).unwrap();
+    }
+    fs::create_dir(&paths[2]).unwrap();
+    fs::write(paths[2].join("notes.src"), "a\nb\nc\n").unwrap();
+    (folder, paths)
+}
+
+#[test]
+fn a_project_closes_with_its_tabs_and_brings_them_back_beside_the_others() {
+    let (_folder, [one, two, loose]) = two_projects();
+    let state = tempfile::tempdir().unwrap();
+    let mut platform = window_with_state(state.path(), "");
+    open(&mut platform, &two);
+    open(&mut platform, &one);
+    open_at(&mut platform, &one.join("main.src"), 3);
+    execute(&mut platform, "view.pin-tab").unwrap();
+    open_at(&mut platform, &two.join("main.src"), 2);
+    open_at(&mut platform, &loose.join("notes.src"), 2);
+    open_at(&mut platform, &one.join("build.sh"), 1);
+    execute(&mut platform, "view.split-right").unwrap();
+    open_at(&mut platform, &one.join("fake.project"), 2);
+    let main = "!one/main.src:3";
+    let others = ["two/main.src:2", "loose/notes.src:2"];
+    let before = [
+        vec![main, others[0], others[1], "one/build.sh:1*"],
+        vec!["one/build.sh:1", "one/fake.project:2*"],
+    ];
+    assert_eq!(tabs(&mut platform), before);
+
+    execute(&mut platform, COMMAND_CLOSE).unwrap();
+    assert_eq!(platform.shell().status(), "Project closed");
+    assert_eq!(roots(&platform), std::slice::from_ref(&two));
+    let alone = [vec![others[0], "loose/notes.src:2*"]];
+    assert_eq!(tabs(&mut platform), alone);
+    assert_eq!(platform.shell().documents().len(), 2);
+
+    let again = [
+        vec![main, others[0], others[1], "one/build.sh:1*"],
+        before[1].clone(),
+    ];
+    open_recent(&mut platform, &one);
+    assert_eq!(tabs(&mut platform), again);
+    assert_eq!(
+        platform.shell().active_document().unwrap().title,
+        "fake.project"
+    );
+
+    // Another window reads it from the disk, and a restart brings back all tabs.
+    drop(platform);
+    let mut platform = window_with_state(state.path(), "");
+    assert_eq!(tabs(&mut platform), again);
+    view_select(&mut platform, "p2/project");
+    execute(&mut platform, COMMAND_CLOSE).unwrap();
+    close(platform);
+    fs::remove_file(one.join("build.sh")).unwrap();
+    let mut platform = window_with_state(state.path(), "");
+    assert_eq!(tabs(&mut platform), alone);
+    open(&mut platform, &one);
+    settle(
+        &mut platform,
+        "the file that is gone has no tab",
+        |platform| platform.shell().documents().len() == 4,
+    );
+    assert_eq!(
+        tabs(&mut platform),
+        [
+            vec!["!one/main.src:3", others[0], "loose/notes.src:2*"],
+            vec!["one/fake.project:2*"]
+        ]
+    );
+    let gone = one.join("build.sh").display().to_string();
+    assert!(
+        output_lines(&platform)
+            .iter()
+            .any(|line| line.contains(&gone))
+    );
+}
+
+#[test]
+fn closing_a_project_asks_once_about_all_its_unsaved_files() {
+    let (_folder, [one, two, _]) = two_projects();
+    let mut platform = platform();
+    open(&mut platform, &two);
+    open(&mut platform, &one);
+    let edit = |platform: &mut Platform, path: &Path| {
+        open_at(platform, path, 1);
+        let id = platform.shell().active_document().unwrap().id;
+        let edited = document_session::SourceEvent::Edited("edited\n".into());
+        (platform.view_event(&ViewTarget::Document(id), edited.into())).unwrap();
+    };
+    let files = ["main.src", "tool.src"].map(|name| one.join(name));
+    let other = two.join("main.src");
+    for file in files.iter().chain([&other]) {
+        edit(&mut platform, file);
+    }
+    let close = |platform: &mut Platform| {
+        execute(platform, COMMAND_CLOSE).unwrap();
+        platform.shell_mut().take_confirmation().unwrap()
+    };
+    let question = close(&mut platform);
+    assert_eq!(
+        question.question().title,
+        "Save changes before closing demo?"
+    );
+    assert!(
+        question
+            .question()
+            .detail
+            .ends_with(":\nmain.src\ntool.src")
+    );
+    platform.answer_confirmation(&question, false);
+    assert!(platform.shell_mut().take_confirmation().is_none());
+    assert_eq!(platform.shell().documents().len(), 3);
+    assert_eq!(roots(&platform).len(), 2);
+
+    // A file that cannot be saved keeps the project open.
+    fs::write(&files[1], "changed by another program\n").unwrap();
+    let question = close(&mut platform);
+    platform.save_and_close(&question);
+    settle(&mut platform, "the save has failed", |_| {
+        fs::read_to_string(&files[0]).unwrap() == "edited\n"
+    });
+    settle(&mut platform, "both saves have ended", |platform| {
+        let blocked = |it: &retrowork_platform::Document| {
+            matches!(
+                it.provider.can_close(),
+                Err(retrowork_platform::CloseError::Blocked(_))
+            )
+        };
+        !platform.shell().documents().iter().any(blocked)
+    });
+    assert_eq!(platform.shell().documents().len(), 3);
+    assert_eq!(roots(&platform).len(), 2);
+
+    let question = close(&mut platform);
+    assert!(question.question().detail.ends_with(":\ntool.src"));
+    platform.answer_confirmation(&question, true);
+    assert_eq!(roots(&platform), [two]);
+    assert_eq!(platform.shell().documents().len(), 1);
+    let kept = platform.shell().active_document().unwrap();
+    assert_eq!(kept.backing_file(), Some(&*other));
+    assert!(kept.provider.can_close().is_err());
+    let disk = fs::read_to_string(&files[1]).unwrap();
+    assert_eq!(disk, "changed by another program\n");
+
+    // Saved edits let the project close by itself.
+    let question = close(&mut platform);
+    platform.save_and_close(&question);
+    settle(
+        &mut platform,
+        "the project closes after the save",
+        |platform| roots(platform).is_empty(),
+    );
+    assert!(platform.shell().documents().is_empty());
+    assert_eq!(fs::read_to_string(&other).unwrap(), "edited\n");
+}
+
+#[test]
+fn a_project_opens_without_its_files_if_the_user_wants_that() {
+    let directory = project("echo ok\n");
+    let state = tempfile::tempdir().unwrap();
+    let settings = "[projects]\nreopen-files = false\n";
+    let mut platform = window_with_state(state.path(), settings);
+    open(&mut platform, directory.path());
+    open_at(&mut platform, &canonical(&directory).join("main.src"), 2);
+    execute(&mut platform, COMMAND_CLOSE).unwrap();
+    assert!(platform.shell().documents().is_empty());
+    open(&mut platform, directory.path());
+    assert!(platform.shell().documents().is_empty());
 }
