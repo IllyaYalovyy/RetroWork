@@ -164,6 +164,7 @@ impl Candidate {
             kind: item.kind.map(|kind| name_kind(kind, &item.label)),
             deprecated: item.deprecated == Some(true)
                 || (item.tags.iter().flatten()).any(|tag| *tag == CompletionItemTag::DEPRECATED),
+            ..SourceChoice::default()
         }
     }
 
@@ -228,7 +229,7 @@ impl Candidate {
                     .map(|blank| (0, blank))
                     .collect(),
             })],
-            ambiguous: false,
+            ..Choice::default()
         })
     }
 }

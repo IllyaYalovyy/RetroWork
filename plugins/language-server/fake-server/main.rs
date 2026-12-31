@@ -18,6 +18,11 @@
 //!   `null`;
 //! - navigation and assistance requests with the value for that method in
 //!   the `--answers` JSON file, or `null`;
+//! - `codeAction/resolve` with the value for the title of the action in the value for
+//!   that method;
+//! - `workspace/executeCommand` with `null`, after the client has made the changes that
+//!   the value for that method has under the name of the command, one after the other. A
+//!   change that the client refuses ends the command with an error;
 //! - `experimental/ssr` with the value for the `query` in the value for that
 //!   method, or `null`.
 //!
@@ -184,6 +189,26 @@ const SCRIPTED: &[&str] = &[
     "textDocument/semanticTokens/full",
 ];
 
+const EXECUTE: &str = "workspace/executeCommand";
+
+/// A command that runs: its request, and the changes that the client has yet to make.
+type Command = (RequestId, Vec<Value>);
+
+/// Asks for the next change of `command`, or ends it.
+fn go_on(mut command: Command) -> Option<Command> {
+    if command.1.is_empty() {
+        send(Response::new_ok(command.0, Value::Null));
+        return None;
+    }
+    let edit = command.1.remove(0);
+    send(Request::new(
+        RequestId::from("edit".to_owned()),
+        "workspace/applyEdit".into(),
+        json!({ "edit": edit }),
+    ));
+    Some(command)
+}
+
 fn send(message: impl Into<Message>) {
     let mut stdout = io::stdout().lock();
     message
@@ -259,6 +284,13 @@ fn initialize_result(options: &Options) -> Value {
     if options.capabilities.is_none() && options.answers.is_some() {
         capabilities["documentFormattingProvider"] = json!(true);
         capabilities["documentRangeFormattingProvider"] = json!(true);
+        if let Value::Object(commands) = navigation_answer(options, EXECUTE) {
+            let names: Vec<_> = commands.keys().collect();
+            capabilities["executeCommandProvider"] = json!({ "commands": names });
+        }
+        if !navigation_answer(options, "codeAction/resolve").is_null() {
+            capabilities["codeActionProvider"]["resolveProvider"] = json!(true);
+        }
         let actions = navigation_answer(options, "codeActionProvider");
         if !actions.is_null() {
             capabilities["codeActionProvider"] = actions;
@@ -352,6 +384,7 @@ fn main() {
     let mut held: Vec<RequestId> = Vec::new();
     let mut deferred: Vec<(RequestId, String)> = Vec::new();
     let mut progress_active = false;
+    let mut command: Option<Command> = None;
     let mut texts: HashMap<String, String> = HashMap::new();
     let shut_down = Arc::new(AtomicBool::new(false));
     while let Some(message) = Message::read(&mut input).expect("a valid message") {
@@ -475,6 +508,26 @@ fn main() {
                     } else {
                         send(Response::new_ok(request.id, reply));
                     }
+                }
+                "codeAction/resolve" => {
+                    let answers = navigation_answer(&options, &request.method);
+                    let title = request.params["title"].as_str().unwrap_or_default();
+                    send(Response::new_ok(request.id, &answers[title]));
+                }
+                EXECUTE => {
+                    let answers = navigation_answer(&options, &request.method);
+                    let name = request.params["command"].as_str().unwrap_or_default();
+                    let edits = answers[name].as_array().cloned().unwrap_or_default();
+                    command = go_on((request.id, edits));
+                }
+                "fake/edit" => {
+                    let id = RequestId::from("unasked".to_owned());
+                    send(Request::new(
+                        id,
+                        "workspace/applyEdit".into(),
+                        request.params,
+                    ));
+                    send(Response::new_ok(request.id, Value::Null));
                 }
                 "experimental/ssr" => {
                     let answers = navigation_answer(&options, &request.method);
@@ -611,6 +664,18 @@ fn main() {
                     );
                     progress_active = true;
                 }
+            }
+            Message::Response(response) if response.id == RequestId::from("edit".to_owned()) => {
+                let answer = response.response_result.unwrap_or_default();
+                command = command.take().and_then(|command| {
+                    if answer["applied"] == true {
+                        return go_on(command);
+                    }
+                    let reason = format!("change refused: {}", answer["failureReason"]);
+                    let code = ErrorCode::RequestFailed as i32;
+                    send(Response::new_err(command.0, code, reason));
+                    None
+                });
             }
             Message::Response(_) => {}
         }

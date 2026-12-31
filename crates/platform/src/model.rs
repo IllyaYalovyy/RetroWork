@@ -839,6 +839,8 @@ pub struct SourceChoice {
     pub kind: Option<NameKind>,
     /// Whether the name should no longer be used.
     pub deprecated: bool,
+    /// Whether it cannot be chosen here. [`Self::detail`] says why.
+    pub unavailable: bool,
 }
 
 impl From<String> for SourceChoice {

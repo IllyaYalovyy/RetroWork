@@ -4727,6 +4727,15 @@ struct Pair {
 
 impl Pair {
     fn new(flags: &[&str]) -> Self {
+        Self::start(flags, &json!({}))
+    }
+
+    /// The server advertises what it has `answers` for when it starts.
+    fn with_answers(answers: &Value) -> Self {
+        Self::start(&[], answers)
+    }
+
+    fn start(flags: &[&str], answers: &Value) -> Self {
         let project = Project::new();
         fs::write(project.file("main.fake"), "greet(); greet();").unwrap();
         fs::write(project.file("lib.fake"), "fn greet() {}").unwrap();
@@ -4735,7 +4744,7 @@ impl Pair {
         fs::write(project.file("other-package/project.fake"), "").unwrap();
         fs::write(project.file("other-package/closed.fake"), "greet").unwrap();
         let path = project.directory.path().join("answers.json");
-        fs::write(&path, "{}").unwrap();
+        fs::write(&path, answers.to_string()).unwrap();
         let mut all = vec!["--answers", path.to_str().unwrap()];
         all.extend_from_slice(flags);
         let guard = Guarded::disk();
@@ -6155,7 +6164,7 @@ fn a_language_edit_is_not_undone_after_one_of_its_files_changed() {
 }
 
 #[test]
-fn code_actions_list_edit_only_actions_and_apply_when_picked() {
+fn code_actions_list_what_the_server_can_do_and_apply_when_picked() {
     let project = Project::new();
     fs::write(project.file("main.fake"), "one bad").unwrap();
     let uri = project.uri("main.fake");
@@ -6182,9 +6191,16 @@ fn code_actions_list_edit_only_actions_and_apply_when_picked() {
     run_until(
         &mut platform,
         COMMAND_CODE_ACTIONS,
-        "2 code actions at `bad` (2 more",
+        "2 code actions at `bad` (1 not available here) (1 more",
     );
-    assert_eq!(offered(&platform), ["Fix bad", "Move the file"]);
+    assert_eq!(offered(&platform), ["Fix bad", "Move the file", "Disabled"]);
+    // One that the server does not allow says why, and leaves the list open.
+    let rows = &platform.shell().source_choices().unwrap().rows;
+    assert!(rows[2].unavailable && !rows[1].unavailable);
+    assert_eq!(rows[2].detail, "no");
+    pick_code_action(&mut platform, 2).unwrap();
+    assert_eq!(platform.shell().status(), "`Disabled`: no");
+    assert!(platform.shell().source_choices().is_some());
     let sent = &project.received_of("textDocument/codeAction")[0]["params"];
     assert_eq!(
         sent["range"],
@@ -6217,6 +6233,200 @@ fn code_actions_list_edit_only_actions_and_apply_when_picked() {
     assist_event(&mut platform, ViewEvent::TreeActivate("summary".into())).unwrap();
     assist_event(&mut platform, ViewEvent::TreeActivate("choice:9".into())).unwrap();
     assist_event(&mut platform, ViewEvent::RowSelect(0)).unwrap();
+}
+
+#[test]
+fn the_change_of_an_action_is_computed_when_it_is_chosen() {
+    const RESOLVE: &str = "codeAction/resolve";
+    let mut pair = Pair::with_answers(&json!({ RESOLVE: {} }));
+    let closed = pair.project.file("closed.fake");
+    let action = |title: &str| json!({ "title": title, "kind": "refactor", "data": title });
+    let changed = |title: &str, uri: String| {
+        let mut action = action(title);
+        action["edit"] = json!({ "changes": { uri: [replace_at(0, 5, "hello")] } });
+        action
+    };
+    answering(
+        &pair.project,
+        &json!({
+            // The same title and kind do not matter: each action has its own data.
+            "textDocument/codeAction": [
+                action("Here"), action("Elsewhere"), action("Elsewhere"), action("Nothing"),
+            ],
+            RESOLVE: {
+                "Here": changed("Here", pair.project.uri("main.fake")),
+                "Elsewhere": changed("Elsewhere", uri_of(&closed)),
+                "Nothing": action("Nothing"),
+            },
+        }),
+    );
+    let capabilities = &pair.project.received_of("initialize")[0]["params"]["capabilities"];
+    let support = &capabilities["textDocument"]["codeAction"];
+    assert_eq!(support["resolveSupport"]["properties"], json!(["edit"]));
+    assert_eq!(support["dataSupport"], true);
+
+    let choose = |pair: &mut Pair, row| {
+        run_until(&mut pair.platform, COMMAND_CODE_ACTIONS, "4 code actions");
+        pick_code_action(&mut pair.platform, row).unwrap();
+    };
+    run_until(&mut pair.platform, COMMAND_CODE_ACTIONS, "4 code actions");
+    assert!(pair.project.received_of(RESOLVE).is_empty());
+    choose(&mut pair, 0);
+    pair.wait_for_status("Applied `Here` in 1 file");
+    assert_eq!(
+        pair.project.received_of(RESOLVE)[0]["params"],
+        action("Here")
+    );
+    assert_eq!(pair.text(pair.main), "hello(); greet();");
+    run(&mut pair.platform, COMMAND_UNDO_EDIT).unwrap();
+    assert_eq!(pair.text(pair.main), "greet(); greet();");
+
+    // The server computes the change of a closed file with its text.
+    choose(&mut pair, 2);
+    pair.wait_for_status("Review changes to 1 file");
+    assert_eq!(pair.project.received_of(RESOLVE).len(), 3);
+    assert!(
+        (pair.project.received_of("textDocument/didOpen").iter())
+            .any(|open| open["params"]["textDocument"]["uri"] == uri_of(&closed))
+    );
+    assert_eq!(fs::read_to_string(&closed).unwrap(), "greet");
+    assist_event(&mut pair.platform, PreviewDecision::Apply.into()).unwrap();
+    pair.wait_for_status("Applied `Elsewhere` in 1 file");
+    assert_eq!(fs::read_to_string(&closed).unwrap(), "hello");
+    run(&mut pair.platform, COMMAND_UNDO_EDIT).unwrap();
+    pair.wait_for_status("Undid");
+    assert_eq!(fs::read_to_string(&closed).unwrap(), "greet");
+
+    choose(&mut pair, 3);
+    pair.wait_for_status("Code Actions: `Nothing` was not applied: the server did not say");
+}
+
+/// The answers of the client to the changes that the server asked for.
+fn edit_answers(project: &Project, id: &str) -> Vec<Value> {
+    (project.received().into_iter())
+        .filter(|message| message["id"] == id)
+        .map(|message| message["result"].clone())
+        .collect()
+}
+
+#[test]
+fn a_command_changes_files_like_any_action() {
+    const EXECUTE: &str = "workspace/executeCommand";
+    let commands = json!({ EXECUTE: {
+        "fake.here": [], "fake.twice": [], "fake.files": [], "fake.nothing": [],
+        "fake.stale": [],
+    } });
+    let mut pair = Pair::with_answers(&commands);
+    let closed = pair.project.file("closed.fake");
+    let created = pair.project.file("new.fake");
+    let changes = |uri: String, edit| json!({ "changes": { uri: [edit] } });
+    let main = pair.project.uri("main.fake");
+    let command = |name: &str| json!({ "title": name, "command": name, "arguments": [7] });
+    // As gopls does, some name an empty edit beside the command.
+    let action = |name: &str| json!({ "title": name, "edit": {}, "command": command(name) });
+    let mut both = action("fake.here");
+    both["title"] = json!("Both");
+    both["edit"] = changes(main.clone(), replace_at(9, 14, "later"));
+    answering(
+        &pair.project,
+        &json!({
+            "textDocument/codeAction": [
+                command("fake.here"), action("fake.twice"), action("fake.files"),
+                action("fake.nothing"), action("fake.stale"), both,
+            ],
+            EXECUTE: {
+                "fake.here": [changes(main.clone(), replace_at(0, 5, "hello"))],
+                "fake.twice": [
+                    changes(main.clone(), replace_at(0, 5, "one")),
+                    changes(main.clone(), replace_at(0, 3, "two")),
+                ],
+                "fake.files": [{ "documentChanges": [
+                    pair.file_edit("closed.fake", json!(0), json!([replace_at(0, 5, "hello")])),
+                    { "kind": "create", "uri": uri_of(&created) },
+                    pair.file_edit("new.fake", json!(0), json!([replace_at(0, 0, "new")])),
+                ] }],
+                "fake.nothing": [],
+                "fake.stale": [changes(main.clone(), json!({ "range": range(9, 0), "newText": "x" }))],
+            },
+        }),
+    );
+    let choose = |pair: &mut Pair, row| {
+        run_until(&mut pair.platform, COMMAND_CODE_ACTIONS, "6 code actions");
+        pick_code_action(&mut pair.platform, row).unwrap();
+    };
+    let applied = |pair: &mut Pair, count: usize| {
+        settle(&mut pair.platform, "the server heard of it", |_| {
+            edit_answers(&pair.project, "edit").len() == count
+        });
+        edit_answers(&pair.project, "edit")[count - 1].clone()
+    };
+    let original = "greet(); greet();";
+
+    // A change of the file in front is made at once, and one undo takes it back.
+    choose(&mut pair, 0);
+    pair.wait_for_status("Applied `fake.here` in 1 file");
+    let sent = &pair.project.received_of(EXECUTE)[0]["params"];
+    assert_eq!(
+        (&sent["command"], &sent["arguments"]),
+        (&json!("fake.here"), &json!([7]))
+    );
+    assert_eq!(pair.text(pair.main), "hello(); greet();");
+    assert_eq!(applied(&mut pair, 1), json!({ "applied": true }));
+    run(&mut pair.platform, COMMAND_UNDO_EDIT).unwrap();
+    assert_eq!(pair.text(pair.main), original);
+
+    // The second change counts on the first.
+    choose(&mut pair, 1);
+    assert_eq!(applied(&mut pair, 3), json!({ "applied": true }));
+    assert_eq!(pair.text(pair.main), "two(); greet();");
+    edit(&mut pair.platform, pair.main, original);
+
+    // The user decides about closed files, and the server waits for that.
+    choose(&mut pair, 2);
+    pair.wait_for_status("Review changes to 2 files");
+    assert_eq!(edit_answers(&pair.project, "edit").len(), 3);
+    assist_event(&mut pair.platform, PreviewDecision::Cancel.into()).unwrap();
+    assert_eq!(pair.platform.shell().status(), "Language edit cancelled");
+    assert_eq!(applied(&mut pair, 4)["applied"], false);
+    choose(&mut pair, 2);
+    assert_eq!(
+        pair.platform.shell().status(),
+        "`fake.files`: reading the workspace…"
+    );
+    pair.wait_for_status("Review changes to 2 files");
+    assert_eq!(fs::read_to_string(&closed).unwrap(), "greet");
+    assist_event(&mut pair.platform, PreviewDecision::Apply.into()).unwrap();
+    pair.wait_for_status("Applied `fake.files` in 2 files");
+    assert_eq!(applied(&mut pair, 5), json!({ "applied": true }));
+    assert_eq!(fs::read_to_string(&closed).unwrap(), "hello");
+    assert_eq!(fs::read_to_string(&created).unwrap(), "new");
+    run(&mut pair.platform, COMMAND_UNDO_EDIT).unwrap();
+    pair.wait_for_status("Undid the language edit in 2 files");
+    assert_eq!(fs::read_to_string(&closed).unwrap(), "greet");
+    assert!(!created.exists());
+
+    // A command need not change anything, and may ask for what cannot be done.
+    choose(&mut pair, 3);
+    pair.wait_for_status("Ran `fake.nothing`");
+    choose(&mut pair, 4);
+    pair.wait_for_status("Code Actions: `fake.stale` was not applied: ");
+    assert_eq!(applied(&mut pair, 6)["applied"], false);
+    assert_eq!(pair.text(pair.main), original);
+
+    // The command of an action comes after its own change.
+    choose(&mut pair, 5);
+    pair.wait_for_status("Applied `Both` in 1 file");
+    assert_eq!(applied(&mut pair, 7), json!({ "applied": true }));
+    assert_eq!(pair.text(pair.main), "hello(); later();");
+
+    // Nothing is changed that the user has not asked for.
+    let unasked = json!({ "edit": changes(main.clone(), replace_at(0, 5, "sneaky")) });
+    server_control(&mut pair.platform, pair.main, "fake/edit", unasked);
+    settle(&mut pair.platform, "the refusal", |_| {
+        !edit_answers(&pair.project, "unasked").is_empty()
+    });
+    assert_eq!(edit_answers(&pair.project, "unasked")[0]["applied"], false);
+    assert_eq!(pair.text(pair.main), "hello(); later();");
 }
 
 #[test]

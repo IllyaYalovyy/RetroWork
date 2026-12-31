@@ -455,7 +455,7 @@ impl Needs {
         // The code can have changed since a question that had no answer.
         facts.had.clone_from(&code.parts);
         let code = (&session.text(), &code.kind);
-        let reply = self.reply(move |me, answers, shell| me.found(number, answers, shell));
+        let reply = self.reply(move |me, answers, shell| me.listed(number, answers, shell));
         match facts::ask(&self.servers, shell, place.document, code, reply) {
             Ok(requests) => facts.step = Step::Asked(number, requests),
             Err(error) => {
@@ -463,6 +463,31 @@ impl Needs {
                 self.alarm.set(AGAIN);
             }
         }
+    }
+
+    /// Has the language server complete what it said about code at the caret.
+    fn listed(&self, number: usize, answers: Result<Vec<Value>, RequestError>, shell: &Shell) {
+        let mut state = self.state.borrow_mut();
+        let document = state.seen.map(|place| place.document);
+        let (Some(Subject { code, facts, .. }), Some(document)) =
+            (state.asked_about(number), document)
+        else {
+            return;
+        };
+        if let Ok(known) = &answers {
+            let reply = self.reply(move |me, answers, shell| me.found(number, answers, shell));
+            let known = (known.as_slice(), &code.kind);
+            match facts::complete(&self.servers, shell, document, known, reply) {
+                Ok(requests) if requests.is_empty() => {}
+                Ok(requests) => {
+                    facts.step = Step::Asked(number, requests);
+                    return;
+                }
+                Err(error) => return facts.fail(&error),
+            }
+        }
+        drop(state);
+        self.found(number, answers, shell);
     }
 
     /// Takes what code at the caret lacks, and asks for the documentation of

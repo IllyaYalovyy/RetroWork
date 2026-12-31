@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use retrowork_host::work::Works;
 use retrowork_language_server::{ServerRoots, share_roots};
+use retrowork_platform::test_support::write_script;
 
 use super::*;
 
@@ -15,10 +16,10 @@ const OWN_FOLDER: ServerRoots = ServerRoots {
     workspace: None,
 };
 
-/// Registers a language server for `.fake` files whose program does not exist.
-struct MissingServer;
+/// Registers this program as the language server for `.fake` files.
+struct FakeServer(PathBuf);
 
-impl Module for MissingServer {
+impl Module for FakeServer {
     fn manifest(&self) -> ModuleManifest {
         ModuleManifest::bundled(
             "test.missing-server",
@@ -53,7 +54,7 @@ impl Module for MissingServer {
                 name: MISSING.into(),
                 language_title: "Fake".into(),
                 languages: vec!["fake".into()],
-                program: "/nonexistent/retrowork-language-server".into(),
+                program: self.0.display().to_string(),
                 args: Vec::new(),
                 initialization_options: std::rc::Rc::new(|_, _| serde_json::Value::Null),
                 roots: OWN_FOLDER,
@@ -70,14 +71,14 @@ impl Module for MissingServer {
     }
 }
 
-/// A window with `source.fake` open, whose language server cannot start.
-fn missing_server_window(cx: &mut TestAppContext, folder: &Path) -> Headless {
+/// A window with `source.fake` open, whose language server is `program`.
+fn fake_server_window(cx: &mut TestAppContext, folder: &Path, program: &str) -> Headless {
     let path = folder.join("source.fake");
     fs::write(&path, "text").unwrap();
     let mut platform = Platform::builder()
         .module(retrowork_editor::EditorModule)
         .module(retrowork_language_server::LanguageServerModule)
-        .module(MissingServer)
+        .module(FakeServer(program.into()))
         .build();
     assert!(platform.modules().iter().all(|module| module.is_active()));
     platform.shell_mut().open_document(
@@ -139,8 +140,98 @@ fn a_language_server_that_cannot_start_is_listed_and_restarted_from_the_tools_me
 ) {
     let folder = tempfile::tempdir().unwrap();
     let folder = fs::canonicalize(folder.path()).unwrap();
-    let mut driver = missing_server_window(cx, &folder);
+    let mut driver = fake_server_window(cx, &folder, "/nonexistent/retrowork-language-server");
     restart_failed_server(&mut Ui::new(&mut driver), &folder).unwrap();
+}
+
+/// Offers an action whose change it computes on demand, a command that asks for a change,
+/// and an action that it does not allow.
+const ACTIONS_SERVER: &str = r#"
+import json, sys
+
+def send(**message):
+    body = json.dumps({"jsonrpc": "2.0", **message}).encode()
+    sys.stdout.buffer.write(b"Content-Length: %d\r\n\r\n" % len(body) + body)
+    sys.stdout.buffer.flush()
+
+def edit(text):
+    start, end = {"line": 0, "character": 0}, {"line": 0, "character": 4}
+    return {"changes": {uri: [{"range": {"start": start, "end": end}, "newText": text}]}}
+
+command = {"title": "Run", "command": "fake.run"}
+running = None
+while line := sys.stdin.buffer.readline():
+    size = int(line.split(b":")[1])
+    sys.stdin.buffer.readline()
+    message = json.loads(sys.stdin.buffer.read(size))
+    method, id = message.get("method"), message.get("id")
+    if method == "initialize":
+        send(id=id, result={"capabilities": {
+            "textDocumentSync": 1,
+            "codeActionProvider": {"resolveProvider": True},
+            "executeCommandProvider": {"commands": ["fake.run"]},
+        }})
+    elif method == "textDocument/didOpen":
+        uri = message["params"]["textDocument"]["uri"]
+    elif method == "textDocument/codeAction":
+        send(id=id, result=[
+            {"title": "Not here", "disabled": {"reason": "Select an expression first"}},
+            {"title": "Compute", "data": 1},
+            {"title": "Run a command", "command": command},
+        ])
+    elif method == "codeAction/resolve":
+        action = message["params"]
+        change = {} if "command" in action else {"edit": edit("computed")}
+        send(id=id, result={**action, **change})
+    elif method == "workspace/executeCommand":
+        running = id
+        send(id="edit", method="workspace/applyEdit", params={"edit": edit("commanded")})
+    elif id == "edit":
+        send(id=running, result=None)
+    elif method == "shutdown":
+        send(id=id, result=None)
+    elif method == "exit":
+        break
+"#;
+
+#[gpui::test]
+fn an_action_is_computed_or_run_when_it_is_chosen_and_undone(cx: &mut TestAppContext) {
+    const ROW: &str = "source.choices.row.";
+    let folder = tempfile::tempdir().unwrap();
+    let folder = fs::canonicalize(folder.path()).unwrap();
+    let program = folder.join("server");
+    fs::write(folder.join("server.py"), ACTIONS_SERVER).unwrap();
+    write_script(&program, r#"exec python3 "$0.py""#);
+    let mut driver = fake_server_window(cx, &folder, program.to_str().unwrap());
+    let mut ui = Ui::new(&mut driver);
+    ui.allowing(Duration::from_secs(20), |ui| {
+        ui.expect_output_contains("is ready")
+    })
+    .unwrap();
+    ui.click("doc.source").unwrap();
+    ui.press("ctrl-home").unwrap();
+
+    // What cannot be done here stands last, with the reason.
+    ui.press("alt-enter").unwrap();
+    ui.expect_text(&format!("{ROW}2"), "Select an expression first")
+        .unwrap();
+    ui.click(&format!("{ROW}2")).unwrap();
+    ui.expect_text("status.message", "`Not here`: Select an expression first")
+        .unwrap();
+    ui.expect_selected(&format!("{ROW}0"), true).unwrap();
+    ui.press("enter").unwrap();
+    ui.expect_text("doc.source", "computed").unwrap();
+    ui.press("ctrl-z").unwrap();
+    ui.expect_text("doc.source", "text").unwrap();
+
+    ui.press("alt-enter").unwrap();
+    ui.click(&format!("{ROW}1")).unwrap();
+    ui.expect_text("doc.source", "commanded").unwrap();
+    ui.expect_text("status.message", "Applied `Run a command` in 1 file")
+        .unwrap();
+    ui.click("menu.code").unwrap();
+    ui.click("menu.code.undo-edit").unwrap();
+    ui.expect_text("doc.source", "text").unwrap();
 }
 
 /// The workspace fixture copied into `folder`, with `app/src/main.rs` open

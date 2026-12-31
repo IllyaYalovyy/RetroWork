@@ -368,6 +368,8 @@ impl Planned {
             ));
         }
         self.file = Some(file);
+        // Servers count from the empty file that they create.
+        self.version = Some(OVERLAY_VERSION);
         self.edited = false;
         Ok(())
     }

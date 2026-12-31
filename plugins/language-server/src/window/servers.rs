@@ -15,23 +15,25 @@ use std::{
 
 use lsp_server::{ErrorCode, Notification, RequestId, Response};
 use lsp_types::{
-    ClientCapabilities, ClientInfo, CodeActionClientCapabilities, CodeActionKind,
-    CodeActionKindLiteralSupport, CodeActionLiteralSupport, CompletionClientCapabilities,
-    CompletionItemCapability, CompletionItemCapabilityResolveSupport, CompletionItemTag,
-    DiagnosticSeverity, DocumentDiagnosticParams, DocumentDiagnosticReport,
-    DocumentHighlightClientCapabilities, DocumentSymbolClientCapabilities,
-    GeneralClientCapabilities, GotoCapability, HoverClientCapabilities, InitializeParams,
-    InitializeResult, InitializedParams, InlayHintClientCapabilities, InsertTextMode,
-    InsertTextModeSupport, MarkupKind, NumberOrString, ParameterInformationSettings,
-    PublishDiagnosticsClientCapabilities, PublishDiagnosticsParams, ReferenceClientCapabilities,
-    RenameClientCapabilities, SignatureHelpClientCapabilities, SignatureInformationSettings,
-    TagSupport, TextDocumentClientCapabilities, TextDocumentIdentifier, TextDocumentSyncCapability,
-    TextDocumentSyncClientCapabilities, TextDocumentSyncKind, Uri, WorkspaceClientCapabilities,
-    WorkspaceEditClientCapabilities, WorkspaceFolder,
+    ClientCapabilities, ClientInfo, CodeActionCapabilityResolveSupport,
+    CodeActionClientCapabilities, CodeActionKind, CodeActionKindLiteralSupport,
+    CodeActionLiteralSupport, CompletionClientCapabilities, CompletionItemCapability,
+    CompletionItemCapabilityResolveSupport, CompletionItemTag, DiagnosticSeverity,
+    DocumentDiagnosticParams, DocumentDiagnosticReport, DocumentHighlightClientCapabilities,
+    DocumentSymbolClientCapabilities, GeneralClientCapabilities, GotoCapability,
+    HoverClientCapabilities, InitializeParams, InitializeResult, InitializedParams,
+    InlayHintClientCapabilities, InsertTextMode, InsertTextModeSupport, MarkupKind, NumberOrString,
+    ParameterInformationSettings, PublishDiagnosticsClientCapabilities, PublishDiagnosticsParams,
+    ReferenceClientCapabilities, RenameClientCapabilities, SignatureHelpClientCapabilities,
+    SignatureInformationSettings, TagSupport, TextDocumentClientCapabilities,
+    TextDocumentIdentifier, TextDocumentSyncCapability, TextDocumentSyncClientCapabilities,
+    TextDocumentSyncKind, Uri, WorkspaceClientCapabilities, WorkspaceEditClientCapabilities,
+    WorkspaceFolder,
     notification::{Cancel, Initialized, Notification as _},
     request::{
-        CallHierarchyIncomingCalls, DocumentDiagnosticRequest, GotoImplementation, Initialize,
-        References, Rename, Request as _, WillRenameFiles, WorkspaceSymbolRequest,
+        CallHierarchyIncomingCalls, CodeActionResolveRequest, DocumentDiagnosticRequest,
+        ExecuteCommand, GotoImplementation, Initialize, References, Rename, Request as _,
+        WillRenameFiles, WorkspaceSymbolRequest,
     },
 };
 use retrowork_editor::SourceLanguages;
@@ -59,6 +61,8 @@ use crate::{
     text::{self, Encoding},
     window::{
         AnalysisHealth, AnalysisStatus, DocumentedItemOf, FormattingHint, StatusNotification,
+        answers::Abilities,
+        assist::Assist,
         connection::Connection,
         edits::{Known, KnownDocument},
         progress::Progress,
@@ -301,11 +305,22 @@ enum Pending {
     Request {
         question: Question,
         asked: Instant,
-        /// How long the answer may take.
-        limit: Duration,
+        /// How long the answer may take. A command may take as long as its work does, and
+        /// as long as the user looks at the changes that it asks for.
+        limit: Option<Duration>,
         loading: bool,
         reply: Reply,
     },
+}
+
+impl Pending {
+    /// When it is given up, if ever.
+    fn deadline(&self) -> Option<Instant> {
+        match self {
+            Self::Initialize { until } => Some(*until),
+            Self::Request { asked, limit, .. } => limit.map(|limit| *asked + limit),
+        }
+    }
 }
 
 /// The document notifications a server asked for in `initialize`.
@@ -572,6 +587,12 @@ impl Server {
                         | CodeActionProviderCapability::Options(_)
                 )
             ),
+            CodeActionResolveRequest::METHOD => matches!(
+                &caps.code_action_provider,
+                Some(CodeActionProviderCapability::Options(options))
+                    if options.resolve_provider == Some(true)
+            ),
+            ExecuteCommand::METHOD => caps.execute_command_provider.is_some(),
             Formatting::METHOD => matches!(
                 caps.document_formatting_provider,
                 Some(OneOf::Left(true) | OneOf::Right(_))
@@ -676,6 +697,7 @@ impl Server {
         if !self.answered.contains(method) {
             limit = limit.max(self.spec.first_answer_timeout);
         }
+        let limit = (method != ExecuteCommand::METHOD).then_some(limit);
         self.record(&format!("Sent {method} ({id})"));
         self.pending.insert(
             RequestId::from(id),
@@ -703,10 +725,7 @@ impl Server {
 
     /// Sets the alarm for what is due next.
     fn arm_deadline(&self) {
-        let pending = self.pending.values().map(|pending| match pending {
-            Pending::Request { asked, limit, .. } => *asked + *limit,
-            Pending::Initialize { until } => *until,
-        });
+        let pending = self.pending.values().filter_map(Pending::deadline);
         if let Some(next) = pending.chain(self.observer_wake).min() {
             (self.alarm).set(next.saturating_duration_since(Instant::now()));
         }
@@ -719,7 +738,7 @@ impl Server {
             if let Pending::Request {
                 question,
                 asked,
-                limit,
+                limit: Some(limit),
                 loading,
                 ..
             } = pending
@@ -954,24 +973,25 @@ impl State {
         asked
     }
 
-    /// Closes the documents of a server, so that the next synchronization opens
-    /// them again. At the end of its indexing, a server may drop the search
-    /// for problems that is under way, and not repeat that before the next
-    /// edit, except for documents that are opened.
-    fn reopen_documents(&mut self, index: usize, output: &OutputLog) {
+    /// Closes the documents of a server and returns them, to be opened again. At the
+    /// end of its indexing, a server may drop the search for problems that is under
+    /// way, and not repeat that before the next edit, except for documents that are
+    /// opened.
+    fn close_documents(&mut self, index: usize, output: &OutputLog) -> Vec<DocumentId> {
         let generation = self.servers[index].generation;
         let open: Vec<_> = (self.documents.iter())
             .filter(|(_, tracked)| tracked.server == Some(index))
             .filter(|(_, tracked)| tracked.generation == generation)
             .map(|(id, _)| *id)
             .collect();
-        for id in open {
+        for &id in &open {
             if close(self, id, output)
                 && let Some(tracked) = self.documents.get_mut(&id)
             {
                 tracked.generation = 0;
             }
         }
+        open
     }
 
     fn retire_server(&mut self, index: usize, reason: &str) -> Vec<Finished> {
@@ -1913,6 +1933,35 @@ impl LanguageServers {
         Known(documents)
     }
 
+    /// What the server of `document` does for a code action that the user has chosen.
+    pub(crate) fn abilities(&self, document: DocumentId) -> Abilities {
+        let state = self.state.borrow();
+        let Some(server) =
+            (state.documents.get(&document)).and_then(|tracked| state.servers.get(tracked.server?))
+        else {
+            return Abilities::default();
+        };
+        let commands = &server.capabilities.execute_command_provider;
+        Abilities {
+            resolves: server
+                .check_method(CodeActionResolveRequest::METHOD)
+                .is_ok(),
+            commands: (commands.as_ref())
+                .map(|provider| provider.commands.clone())
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Answers the request `id` of the process `generation`, if that still runs.
+    pub(crate) fn answer(&self, generation: u64, id: RequestId, answer: impl serde::Serialize) {
+        let state = self.state.borrow();
+        let server = (state.servers.iter()).find(|server| server.generation == generation);
+        if let Some(connection) = server.and_then(Server::connection) {
+            let response = Response::new_ok(id, answer);
+            let _ = connection.send(Outgoing::Message(response.into()));
+        }
+    }
+
     /// The folder the server of `document` analyses.
     pub(crate) fn root(&self, document: DocumentId) -> Option<PathBuf> {
         let state = self.state.borrow();
@@ -2419,10 +2468,12 @@ impl LanguageServers {
             }
             match event {
                 Event::Response(response)
-                    if matches!(
-                        server.pending.get(&response.id),
-                        Some(Pending::Request { asked, limit, .. }) if *asked + *limit <= Instant::now()
-                    ) =>
+                    if (server.pending.get(&response.id)).is_some_and(|pending| {
+                        matches!(pending, Pending::Request { .. })
+                            && pending
+                                .deadline()
+                                .is_some_and(|when| when <= Instant::now())
+                    }) =>
                 {
                     replies = request_deadline(server, cx.shell);
                 }
@@ -2477,6 +2528,14 @@ impl LanguageServers {
                     let before = server.analysis_status.replace(status);
                     came_to_rest = is_at_rest && !before.is_some_and(|before| before.is_at_rest);
                 }
+                Event::ApplyEdit(request) => {
+                    server.record("The server asks for a change of files");
+                    drop(state);
+                    if let Some(assist) = cx.services.get::<Assist>() {
+                        assist.server_edit(generation, request, cx);
+                    }
+                    return;
+                }
                 Event::SemanticRefresh => server.semantic_refreshes += 1,
                 Event::Trace(text) => server.record(&text),
                 Event::Diagnostics(params) => {
@@ -2500,7 +2559,12 @@ impl LanguageServers {
             }
             let output = cx.shell.output();
             if !state.reload_at_rest(index, output) && came_to_rest {
-                state.reopen_documents(index, output);
+                // They open at once: a request that is sent once more is about their text.
+                for id in state.close_documents(index, output) {
+                    if let Some(session) = session_of(cx.shell, id) {
+                        self.sync(&mut state, id, &session, output);
+                    }
+                }
             }
         }
         finish(replies, cx);
@@ -3307,6 +3371,10 @@ fn answer(
                 && (loading || server.progress.is_active()))
             .then(|| server.spec.name.clone());
             let result = match (result, loading) {
+                (result, _) if method == ExecuteCommand::METHOD => result.map(|value| Answered {
+                    value,
+                    loading: None,
+                }),
                 // It may refuse only because it does not know the project yet.
                 (Err(RequestError::Server { .. }), Some(name)) => Err(RequestError::Loading(name)),
                 (result, loading) => result.map(|value| Answered { value, loading }),
@@ -3339,7 +3407,12 @@ fn ask_again(
     let interrupted =
         (response.response_result.as_ref()).is_err_and(|error| error.code == INTERRUPTED);
     let again = match &pending {
-        Pending::Request { question, .. } if interrupted && !is_outdated(question, shell) => {
+        // What a command has done so far must not happen twice.
+        Pending::Request { question, .. }
+            if interrupted
+                && question.method != ExecuteCommand::METHOD
+                && !is_outdated(question, shell) =>
+        {
             let Question { method, params, .. } = question;
             server.record(&format!("Sent {method} again ({})", response.id));
             lsp_server::Request::new(response.id.clone(), method.clone(), params.clone())
@@ -3360,13 +3433,10 @@ fn request_deadline(server: &mut Server, shell: &mut Shell) -> Vec<Finished> {
     if server.observer_wake.is_some_and(|deadline| deadline <= now) {
         server.observer_wake = None;
     }
-    let expired: Vec<_> = server
-        .pending
-        .iter()
-        .filter_map(|(id, pending)| match pending {
-            Pending::Request { asked, limit, .. } if *asked + *limit <= now => Some(id.clone()),
-            _ => None,
-        })
+    let expired: Vec<_> = (server.pending.iter())
+        .filter(|(_, pending)| matches!(pending, Pending::Request { .. }))
+        .filter(|(_, pending)| pending.deadline().is_some_and(|when| when <= now))
+        .map(|(id, _)| id.clone())
         .collect();
     let mut replies = Vec::new();
     for id in expired {
@@ -3374,7 +3444,7 @@ fn request_deadline(server: &mut Server, shell: &mut Shell) -> Vec<Finished> {
             question: Question {
                 method, background, ..
             },
-            limit,
+            limit: Some(limit),
             reply,
             ..
         }) = server.pending.remove(&id)
@@ -3542,11 +3612,20 @@ fn initialize_params(
                             .to_vec(),
                         },
                     }),
+                    disabled_support: Some(true),
+                    data_support: Some(true),
+                    resolve_support: Some(CodeActionCapabilityResolveSupport {
+                        properties: vec!["edit".into()],
+                    }),
                     ..CodeActionClientCapabilities::default()
                 }),
                 ..TextDocumentClientCapabilities::default()
             }),
             workspace: Some(WorkspaceClientCapabilities {
+                apply_edit: Some(true),
+                execute_command: Some(lsp_types::DynamicRegistrationClientCapabilities {
+                    dynamic_registration: Some(false),
+                }),
                 semantic_tokens: Some(lsp_types::SemanticTokensWorkspaceClientCapabilities {
                     refresh_support: Some(true),
                 }),

@@ -1728,8 +1728,11 @@ and created files, and closes the tab of a created file. If the file or its tab
 has changed since, Undo is refused and the tab stays. RetroWork sends the
 language server the exact text of affected closed files and asks again before
 showing the preview. If the retry names another existing closed file, RetroWork
-refuses the whole edit and names that file. A code action must have a unique
-title and kind in both responses to be retried. Apply and Undo check the affected buffers
+refuses the whole edit and names that file. A code action that came with its edit must
+have a unique title and kind in both responses to be retried. Some actions run a command
+of the language server: what it changes is shown and undone in the same way, and
+**Cancel** also ends the command. Actions that cannot be used at this place stand at the
+end of the list with the reason. Apply and Undo check the affected buffers
 and files while disk work runs in the background. Refactoring cannot start
 another language edit until that operation finishes. If an affected buffer
 changes during the operation, RetroWork restores its disk writes and

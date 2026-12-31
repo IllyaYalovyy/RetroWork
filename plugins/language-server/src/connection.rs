@@ -23,7 +23,7 @@ use lsp_types::{
         DidChangeTextDocument, DidCloseTextDocument, DidOpenTextDocument, Exit, LogMessage,
         LogTrace, Notification as _, Progress, PublishDiagnostics, ShowMessage,
     },
-    request::{Request as _, Shutdown, WorkDoneProgressCreate},
+    request::{ApplyWorkspaceEdit, Request as _, Shutdown, WorkDoneProgressCreate},
 };
 use retrowork_host::{
     place::Place,
@@ -157,6 +157,8 @@ pub(crate) enum Event {
     Progress(ProgressParams),
     /// The parameters of the notification that [`RunServer::status_method`] names.
     Status(#[serde(with = "retrowork_host::json")] serde_json::Value),
+    /// The server asks for a change of files and waits for the answer of the window.
+    ApplyEdit(#[serde(with = "retrowork_host::json")] lsp_server::Request),
     /// The server invalidated previously returned semantic tokens.
     SemanticRefresh,
     /// A server log or trace message, cut before delivery.
@@ -385,8 +387,8 @@ fn shutdown_id() -> RequestId {
     RequestId::from("shutdown".to_owned())
 }
 
-/// Reads messages until the output ends. Answers supported server requests,
-/// sends `exit` once `shutdown` is
+/// Reads messages until the output ends. Answers supported server requests, except for
+/// changes of files, which the window answers. Sends `exit` once `shutdown` is
 /// answered, and passes on other responses and messages meant for the user.
 /// Returns why reading stopped early: a malformed message, or a request whose
 /// answer did not fit in the queue, since the server would wait for it.
@@ -407,6 +409,9 @@ fn read_messages(
                 let _ = replies.try_send(exit.into());
             }
             Ok(Some(Message::Response(response))) => deliver(Event::Response(response)),
+            Ok(Some(Message::Request(request))) if request.method == ApplyWorkspaceEdit::METHOD => {
+                deliver(Event::ApplyEdit(request));
+            }
             Ok(Some(Message::Request(request))) => {
                 let method = request.method;
                 let response = if method == WorkDoneProgressCreate::METHOD {

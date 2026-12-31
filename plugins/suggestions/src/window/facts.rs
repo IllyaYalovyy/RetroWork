@@ -6,7 +6,10 @@ use std::{cell::RefCell, rc::Rc};
 
 use lsp_types::{
     CompletionItem, CompletionItemKind, Documentation, Position,
-    request::{CodeActionRequest, Completion, Request as _, ResolveCompletionItem},
+    request::{
+        CodeActionRequest, CodeActionResolveRequest, Completion, Request as _,
+        ResolveCompletionItem,
+    },
 };
 use retrowork_language_server::{LanguageServers, RequestError, RequestHandle, text_edits};
 use retrowork_platform::{CommandContext, DocumentId, Shell};
@@ -132,6 +135,36 @@ pub(crate) fn ask(
         (CodeActionRequest::METHOD, action),
     ];
     send(servers, shell, document, requests, then)
+}
+
+/// Has the server compute the changes that it left out of the actions among the `answers`
+/// to [`ask`]. `then` gets the answers with these. Returns no request if nothing is left
+/// out, and the answers are complete.
+pub(crate) fn complete(
+    servers: &LanguageServers,
+    shell: &Shell,
+    document: DocumentId,
+    (answers, kind): (&[Value], &Kind),
+    then: impl FnOnce(Result<Vec<Value>, RequestError>, &mut CommandContext<'_>) + 'static,
+) -> Result<Vec<RequestHandle>, RequestError> {
+    let actions = answers.get(1).and_then(Value::as_array);
+    let requests: Vec<_> = (actions.into_iter().flatten())
+        .filter(|action| {
+            action["title"]
+                .as_str()
+                .is_some_and(|title| adds_all(title, kind))
+        })
+        .filter(|action| action.get("edit").is_none())
+        .map(|action| (CodeActionResolveRequest::METHOD, action.clone()))
+        .collect();
+    if requests.is_empty() {
+        return Ok(Vec::new());
+    }
+    let completions = answers[0].clone();
+    send(servers, shell, document, requests, move |actions, cx| {
+        let answers = actions.map(|actions| vec![completions, Value::Array(actions)]);
+        then(answers, cx);
+    })
 }
 
 /// What `code` lacks by the answers to [`ask`], in the order of the server.

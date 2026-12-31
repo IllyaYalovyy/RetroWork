@@ -5,8 +5,10 @@
 //! probe only determines whether the Organize Imports command can be offered.
 //! Changes to the text still require a user command.
 //! Edits to multiple files or closed files require confirmation. Undo Language
-//! Edit takes a change back across all its files.
+//! Edit takes a change back across all its files. This also holds for what a server
+//! changes while it runs the command of a code action.
 
+mod command;
 mod completion;
 mod moved;
 mod rename;
@@ -15,6 +17,7 @@ pub(crate) mod replace;
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeSet,
+    fmt::Display,
     ops,
     path::PathBuf,
     rc::Rc,
@@ -26,7 +29,7 @@ use lsp_types::{
     CodeActionContext, CodeActionKind, CodeActionParams, CodeActionTriggerKind,
     Diagnostic as ProtocolDiagnostic, DiagnosticSeverity, Position, Range, RenameParams,
     TextDocumentIdentifier, TextDocumentPositionParams, TextEdit,
-    request::{CodeActionRequest, Completion, Rename, Request as _},
+    request::{CodeActionRequest, CodeActionResolveRequest, Completion, Rename, Request as _},
 };
 use retrowork_platform::{
     CommandContext, CommandError, DocumentId, DocumentObserver as _, FocusTarget, InputModel,
@@ -37,6 +40,7 @@ use retrowork_platform::{
 };
 use serde_json::Value;
 
+use command::{Next, Running};
 use rename::question;
 
 use crate::{
@@ -45,11 +49,11 @@ use crate::{
     edit_error::EditError,
     text::{self, Encoding},
     window::{
-        answers::{self, Choice, Choices},
+        answers::{self, Abilities, Choice, Choices},
         baseline::Baseline,
         edits::{self, FileEdit, Known, Operation},
         navigation::{active_session, available, served},
-        servers::{OrganizeImports, file_name},
+        servers::{Answered, OrganizeImports, file_name},
     },
 };
 
@@ -271,6 +275,7 @@ impl Shown {
                 applied_summary,
                 created: None,
                 in_tree: false,
+                next: None,
             }),
             ..Self::default()
         }
@@ -293,6 +298,8 @@ struct Preview {
     created: Option<Created>,
     /// Whether the user asked for it at a file in a navigation view.
     in_tree: bool,
+    /// What follows once it is made for the first time.
+    next: Option<Next>,
 }
 
 impl Preview {
@@ -351,6 +358,8 @@ enum ImportProbe {
 pub struct Assist {
     servers: Rc<LanguageServers>,
     pending: RefCell<Option<RequestHandle>>,
+    /// The command that the server runs for a code action.
+    command: RefCell<Option<Running>>,
     completion: RefCell<completion::CompletionState>,
     presentation: Cell<u64>,
     /// Renames the files that a request is about without the code.
@@ -371,6 +380,7 @@ impl Assist {
         Self {
             servers,
             pending: RefCell::default(),
+            command: RefCell::default(),
             completion: RefCell::default(),
             presentation: Cell::default(),
             alone: RefCell::default(),
@@ -468,9 +478,10 @@ impl Assist {
         }
     }
 
-    /// Withdraws the request still waiting for an answer.
+    /// Withdraws the request still waiting for an answer, and the command that runs.
     fn withdraw(&self) {
         self.cancel_requests();
+        self.cancel_command();
         self.alone.take();
         let mut shown = self.shown.borrow_mut();
         shown.preview = None;
@@ -559,10 +570,7 @@ impl Assist {
         &self,
         asked: &Asked,
         name: &str,
-        reply: impl FnOnce(
-            Result<crate::window::servers::Answered, RequestError>,
-            &mut CommandContext<'_>,
-        ) + 'static,
+        reply: impl FnOnce(Result<Answered, RequestError>, &mut CommandContext<'_>) + 'static,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), RequestError> {
         let (action, spot) = (asked.action, &asked.spot);
@@ -663,7 +671,7 @@ impl Assist {
         cx: &mut CommandContext<'_>,
     ) -> Result<bool, CommandError> {
         let action = asked.action;
-        let fail = |error: &dyn std::fmt::Display| CommandError::failed(error.to_string());
+        let fail = |error: &dyn Display| CommandError::failed(error.to_string());
         if self.servers.generation(asked.spot.document) != Some(asked.generation) {
             return Err(fail(&RequestError::Outdated));
         }
@@ -671,7 +679,9 @@ impl Assist {
         if overlay.is_empty() {
             return Ok(false);
         }
+        let deferred = choice.as_ref().and_then(|choice| choice.deferred.clone());
         if let Some(choice) = &choice
+            && deferred.is_none()
             && choice.ambiguous
         {
             return Err(CommandError::failed(format!(
@@ -689,20 +699,37 @@ impl Assist {
         self.servers.documents_changed(cx.shell);
         let this = Rc::clone(self);
         let request_spot = asked.spot.clone();
+        let abilities = self.servers.abilities(asked.spot.document);
+        // An action whose change is computed on demand is known without asking for the list.
+        let is_deferred = deferred.is_some();
+        let method = if is_deferred {
+            CodeActionResolveRequest::METHOD
+        } else {
+            action.method()
+        };
         let handle = self
             .servers
             .request_with_overlay(
                 cx.shell,
-                (asked.spot.document, action.method()),
+                (asked.spot.document, method),
                 Some((asked.generation, overlay)),
-                |identifier| action.params(identifier, &request_spot, &session, name),
+                |identifier| {
+                    deferred
+                        .unwrap_or_else(|| action.params(identifier, &request_spot, &session, name))
+                },
                 move |result, cx| {
                     this.pending.take();
                     if let Some(choice) = choice {
                         follow_editor(cx.shell);
                         let shown = result
                             .map_err(|error| error.to_string())
-                            .and_then(|answer| answers::retried_code_action(answer.value, &choice))
+                            .and_then(|answer| {
+                                if is_deferred {
+                                    computed(answer, &choice, &abilities)
+                                } else {
+                                    answers::retried_code_action(answer.value, &choice, &abilities)
+                                }
+                            })
                             .map_err(CommandError::failed)
                             .and_then(|found| this.look_and_offer(asked, found, cx));
                         if let Err(error) = shown {
@@ -726,7 +753,7 @@ impl Assist {
         self: &Rc<Self>,
         asked: Asked,
         name: Option<&str>,
-        result: Result<crate::window::servers::Answered, RequestError>,
+        result: Result<Answered, RequestError>,
         cx: &mut CommandContext<'_>,
     ) {
         self.pending.take();
@@ -761,7 +788,7 @@ impl Assist {
     fn files_to_rename(
         self: &Rc<Self>,
         asked: &Asked,
-        result: Result<crate::window::servers::Answered, RequestError>,
+        result: Result<Answered, RequestError>,
         cx: &mut CommandContext<'_>,
     ) -> Result<Option<Renames>, String> {
         let action = asked.action;
@@ -868,7 +895,7 @@ impl Assist {
         action: Action,
         spot: &Spot,
         name: &str,
-        error: &dyn std::fmt::Display,
+        error: &dyn Display,
         shell: &mut Shell,
     ) {
         if action == Action::Rename
@@ -885,7 +912,7 @@ impl Assist {
         self: &Rc<Self>,
         action: Action,
         asked: Asked,
-        result: Result<crate::window::servers::Answered, RequestError>,
+        result: Result<Answered, RequestError>,
         cx: &mut CommandContext<'_>,
     ) {
         self.pending.take();
@@ -909,7 +936,12 @@ impl Assist {
                 let rows: Vec<_> = shown
                     .choices
                     .iter()
-                    .map(|choice| SourceChoice::from(choice.label.clone()))
+                    .map(|choice| SourceChoice {
+                        label: choice.label.clone(),
+                        detail: choice.disabled.clone().unwrap_or_default(),
+                        unavailable: choice.disabled.is_some(),
+                        ..SourceChoice::default()
+                    })
                     .collect();
                 if !rows.is_empty() {
                     self.publish_choices(action, &asked.spot, rows, Some(0), cx.shell);
@@ -1013,6 +1045,13 @@ impl Assist {
                     && spot.is_some_and(|spot| Self::current_choices(cx.shell, presentation, &spot))
                 {
                     self.idle().map_err(CommandError::failed)?;
+                    if let Some(choice) = self.shown.borrow().choices.get(row)
+                        && let Some(reason) = &choice.disabled
+                    {
+                        // The others can still be chosen.
+                        (cx.shell).set_status(format!("`{}`: {reason}", choice.label));
+                        return Ok(());
+                    }
                     cx.shell.set_source_choices(None);
                     return self.choose(row, cx);
                 }
@@ -1040,10 +1079,10 @@ impl Assist {
         &self,
         action: Action,
         asked: Asked,
-        answer: crate::window::servers::Answered,
+        answer: Answered,
         shell: &mut Shell,
     ) -> Result<Shown, String> {
-        let crate::window::servers::Answered { value, loading } = answer;
+        let Answered { value, loading } = answer;
         let spot = &asked.spot;
         let current = if action == Action::CodeActions {
             shell
@@ -1058,7 +1097,7 @@ impl Assist {
         let Choices {
             mut choices,
             hidden,
-        } = answers::code_actions(value, |kind| {
+        } = answers::code_actions(value, &self.servers.abilities(spot.document), |kind| {
             action != Action::OrganizeImports || is_organize_imports(kind)
         })?;
         if action == Action::CodeActions
@@ -1071,7 +1110,11 @@ impl Assist {
         {
             return Err(RequestError::Loading(name).to_string());
         }
-        let mut summary = action.summary(choices.len(), &asked.word);
+        let disabled = (choices.iter().filter(|choice| choice.disabled.is_some())).count();
+        let mut summary = action.summary(choices.len() - disabled, &asked.word);
+        if disabled > 0 {
+            summary.push_str(&format!(" ({disabled} not available here)"));
+        }
         if hidden > 0 {
             summary.push_str(&format!(" ({hidden} more require unsupported operations)"));
         }
@@ -1118,6 +1161,7 @@ impl Assist {
                 applied_summary: applied_summary.clone(),
                 created: None,
                 in_tree: false,
+                next: None,
             });
         }
         Ok(Shown {
@@ -1149,6 +1193,7 @@ impl Assist {
             applied_summary,
             created,
             in_tree,
+            next,
         } = preview;
         let in_front = Rc::new(Cell::new(None));
         let was_in_front = Rc::clone(&in_front);
@@ -1171,6 +1216,7 @@ impl Assist {
                 applied_summary,
                 created,
                 in_tree,
+                next,
             };
             assist.finish(preview, forward, result, was_in_front.get(), cx.shell);
         });
@@ -1180,7 +1226,7 @@ impl Assist {
     /// it became final. Where that document was closed, the one that the edit was asked
     /// for in comes to the front.
     fn finish(
-        &self,
+        self: &Rc<Self>,
         preview: Preview,
         forward: bool,
         result: Result<usize, retrowork_platform::workspace_edit::EditError>,
@@ -1210,7 +1256,8 @@ impl Assist {
         }
     }
 
-    fn record_applied(&self, preview: Preview, shell: &mut Shell) {
+    fn record_applied(self: &Rc<Self>, mut preview: Preview, shell: &mut Shell) {
+        let next = preview.next.take();
         self.shown
             .borrow_mut()
             .summary
@@ -1222,6 +1269,9 @@ impl Assist {
         *self.last_edit.borrow_mut() = Some(preview);
         shell.set_status(&self.shown.borrow().summary);
         shell.request_focus(FocusTarget::DocumentEditor);
+        if let Some(next) = next {
+            self.go_on(next, shell);
+        }
     }
 
     fn record_undone(&self, changed: usize, applied_summary: &str, shell: &mut Shell) {
@@ -1235,7 +1285,9 @@ impl Assist {
 
     fn cancel_preview(&self, shell: &mut Shell) {
         let mut shown = self.shown.borrow_mut();
-        if let Some(preview) = shown.preview.take() {
+        if let Some(mut preview) = shown.preview.take() {
+            preview.next = None;
+            self.cancel_command();
             shown.summary = "Language edit cancelled".into();
             shell.set_status(&shown.summary);
             preview.highlight(shell);
@@ -1267,9 +1319,7 @@ impl Assist {
         asked: Asked,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
-        let not_applied = |reason: &dyn std::fmt::Display| {
-            CommandError::failed(format!("`{}` was not applied: {reason}", choice.label))
-        };
+        let not_applied = |reason: &dyn Display| not_applied(&choice.label, reason);
         follow_editor(cx.shell);
         if cx.shell.active_document().map(|document| document.id) != Some(asked.spot.document) {
             return Err(not_applied(&format!(
@@ -1277,7 +1327,78 @@ impl Assist {
                 file_name(&asked.spot.path)
             )));
         }
+        if let Some(reason) = &choice.disabled {
+            return Err(not_applied(reason));
+        }
         self.cancel_requests();
+        if let Some(sent) = choice.deferred.clone() {
+            return self.resolve(asked, choice, sent, cx);
+        }
+        self.perform(asked, choice, cx)
+    }
+
+    /// Whether the document and the server are still those that `asked` is about.
+    fn is_current(&self, asked: &Asked, shell: &Shell) -> bool {
+        shell.active_document().map(|document| document.id) == Some(asked.spot.document)
+            && asked.spot.session(shell).is_some()
+            && self.servers.generation(asked.spot.document) == Some(asked.generation)
+    }
+
+    /// Asks the server what the chosen action changes, which it has `sent` without that.
+    fn resolve(
+        self: &Rc<Self>,
+        asked: Asked,
+        choice: Choice,
+        sent: Value,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<(), CommandError> {
+        if !self.is_current(&asked, cx.shell) {
+            return Err(not_applied(&choice.label, &RequestError::Outdated));
+        }
+        let label = choice.label.clone();
+        let abilities = self.servers.abilities(asked.spot.document);
+        let this = Rc::clone(self);
+        let handle = self.servers.request_with_loading(
+            cx.shell,
+            asked.spot.document,
+            CodeActionResolveRequest::METHOD,
+            |_| sent,
+            move |result, cx| {
+                this.pending.take();
+                let action = asked.action;
+                let done = result
+                    .map_err(|error| error.to_string())
+                    .and_then(|answer| computed(answer, &choice, &abilities))
+                    .map_err(|error| not_applied(&choice.label, &error))
+                    .and_then(|choice| this.perform(asked, choice, cx));
+                if let Err(error) = done {
+                    report(cx.shell, action, &error);
+                }
+            },
+        );
+        let handle = handle.map_err(|error| not_applied(&label, &error))?;
+        *self.pending.borrow_mut() = Some(handle);
+        cx.shell
+            .set_status(format!("Code Actions: asking about `{label}`…"));
+        Ok(())
+    }
+
+    /// Makes the change of an action, and has the server run its command.
+    fn perform(
+        self: &Rc<Self>,
+        asked: Asked,
+        choice: Choice,
+        cx: &mut CommandContext<'_>,
+    ) -> Result<(), CommandError> {
+        if choice.files.is_empty()
+            && let Some(command) = choice.command
+        {
+            if !self.is_current(&asked, cx.shell) {
+                return Err(not_applied(&choice.label, &RequestError::Outdated));
+            }
+            self.run_command(choice.label, command, asked.spot, cx.shell);
+            return Ok(());
+        }
         if matches!(choice.files.as_slice(), [Operation::Edit(file)] if file.path == asked.spot.path)
         {
             return self.offer_choice(&asked, &choice, &Looked::default(), cx);
@@ -1308,48 +1429,34 @@ impl Assist {
     }
 
     fn offer_choice(
-        &self,
+        self: &Rc<Self>,
         asked: &Asked,
         choice: &Choice,
         looked: &Looked,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
-        let not_applied = |reason: &dyn std::fmt::Display| {
-            CommandError::failed(format!("`{}` was not applied: {reason}", choice.label))
-        };
-        if cx.shell.active_document().map(|document| document.id) != Some(asked.spot.document)
-            || asked.spot.session(cx.shell).is_none()
-            || self.servers.generation(asked.spot.document) != Some(asked.generation)
-        {
-            return Err(not_applied(&RequestError::Outdated));
+        if !self.is_current(asked, cx.shell) {
+            return Err(not_applied(&choice.label, &RequestError::Outdated));
         }
-        let plan = self
-            .plan(asked, &choice.files, looked, cx.shell)
-            .map_err(|e| not_applied(&e))?;
-        let summary = if plan.is_empty() {
-            format!("`{}` changed nothing", choice.label)
-        } else {
-            format!(
-                "Applied `{}` in {}",
-                choice.label,
-                counted(plan.len(), "file")
-            )
-        };
         let mut shown = self
-            .offer(plan, summary, cx.shell)
-            .map_err(|e| not_applied(&e))?;
-        if let Some(preview) = &mut shown.preview {
-            preview.created = self.created_source(&choice.files).map(|path| Created {
-                path,
-                origin: asked.spot.document,
-            });
-        }
+            .offer_files(asked, &choice.label, &choice.files, looked, cx.shell)
+            .map_err(|error| not_applied(&choice.label, &error))?;
+        let next = choice.command.clone().map(|command| Next::Run {
+            label: choice.label.clone(),
+            command,
+            document: asked.spot.document,
+        });
         cx.shell.set_status(&shown.summary);
-        if shown.preview.is_some() {
+        if let Some(preview) = &mut shown.preview {
+            preview.next = next;
             self.show(shown, cx.shell);
             return Ok(());
         }
         cx.shell.request_focus(FocusTarget::DocumentEditor);
+        if let Some(next) = next {
+            self.go_on(next, cx.shell);
+            return Ok(());
+        }
         // The server made up a name for what it extracted and put the caret there.
         if choice.detail == CodeActionKind::REFACTOR_EXTRACT.as_str()
             && let (_, session) = active_session(cx.shell)?
@@ -1361,6 +1468,32 @@ impl Assist {
             }
         }
         Ok(())
+    }
+
+    /// Applies the changes of the action `label` to `files`, or prepares them for the
+    /// user to check.
+    fn offer_files(
+        &self,
+        asked: &Asked,
+        label: &str,
+        files: &[Operation],
+        looked: &Looked,
+        shell: &mut Shell,
+    ) -> Result<Shown, EditError> {
+        let plan = self.plan(asked, files, looked, shell)?;
+        let summary = if plan.is_empty() {
+            format!("`{label}` changed nothing")
+        } else {
+            format!("Applied `{label}` in {}", counted(plan.len(), "file"))
+        };
+        let mut shown = self.offer(plan, summary, shell)?;
+        if let Some(preview) = &mut shown.preview {
+            preview.created = self.created_source(files).map(|path| Created {
+                path,
+                origin: asked.spot.document,
+            });
+        }
+        Ok(shown)
     }
 
     /// The source file that `files` create, unless another file is new too.
@@ -1451,6 +1584,7 @@ impl retrowork_platform::DocumentObserver for Assist {
         let action = Action::OrganizeImports;
         let pending = Rc::downgrade(&self.imports);
         spot.encoding = self.servers.encoding(spot.document);
+        let abilities = self.servers.abilities(spot.document);
         let requested = target.clone();
         let reply = self.servers.probe_synced(
             shell,
@@ -1469,11 +1603,13 @@ impl retrowork_platform::DocumentObserver for Assist {
                     return;
                 }
                 *probe = match result {
-                    Ok(answer) => match answers::code_actions(answer.value, is_organize_imports) {
+                    Ok(answer) => match answers::code_actions(answer.value, &abilities, is_organize_imports) {
                         Ok(choices)
                             if choices.choices.iter().any(|choice| {
-                                choice.files.iter().any(|file|
-                            matches!(file, Operation::Edit(edit) if !edit.edits.is_empty()))
+                                let is_edit = |file: &Operation| matches!(file, Operation::Edit(edit) if !edit.edits.is_empty());
+                                choice.deferred.is_some()
+                                    || choice.command.is_some()
+                                    || choice.files.iter().any(is_edit)
                             }) =>
                         {
                             ImportProbe::Known(true)
@@ -1516,7 +1652,19 @@ fn follow_editor(shell: &mut Shell) {
     }
 }
 
-fn report(shell: &mut Shell, action: Action, error: &dyn std::fmt::Display) {
+/// The `chosen` action with the change that the server computed for it. A server that reads
+/// the project again can answer with an empty action.
+fn computed(answer: Answered, chosen: &Choice, abilities: &Abilities) -> Result<Choice, String> {
+    let Answered { value, loading } = answer;
+    answers::resolved_code_action(value, chosen, abilities)
+        .map_err(|error| loading.map_or(error, |name| RequestError::Loading(name).to_string()))
+}
+
+fn not_applied(label: &str, reason: &dyn Display) -> CommandError {
+    CommandError::failed(format!("`{label}` was not applied: {reason}"))
+}
+
+fn report(shell: &mut Shell, action: Action, error: &dyn Display) {
     let message = format!("{}: {error}", action.title());
     shell
         .output()
@@ -1553,7 +1701,7 @@ fn suggested_fixes(session: &DocumentSession, spot: &Spot) -> Vec<Choice> {
                     edits: edits.collect(),
                     blanks: Vec::new(),
                 })],
-                ambiguous: false,
+                ..Choice::default()
             }
         })
         .collect()
@@ -1609,7 +1757,8 @@ impl ViewProvider for AssistView {
                     .is_some_and(|asked| asked.action == Action::OrganizeImports)
             })
             .map(|(index, choice)| {
-                let label = format!("{}  {}", choice.label, choice.detail);
+                let detail = choice.disabled.as_ref().unwrap_or(&choice.detail);
+                let label = format!("{}  {detail}", choice.label);
                 TreeNode::leaf(format!("choice:{index}"), label.trim_end())
             });
         let notes = (shown.notes.iter().enumerate())

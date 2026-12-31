@@ -1499,7 +1499,8 @@ their checked text through temporary document opens and repeats the rename
 or selected code action. The retry must come from the same server generation
 and may address only existing closed files that were synchronized. The
 temporary documents close when the retry finishes or is withdrawn.
-Code action retries require a unique title and kind in both server responses.
+Code action retries require a unique title and kind in both server responses, unless the
+server computes the edit when the action is chosen.
 
 Apply and Undo reserve disk paths and run disk reads, staging, writes, and
 rollback on a worker. Refactoring blocks new edits while that worker holds
@@ -1522,7 +1523,11 @@ and build output. It reads up to 25,000 entries and 64 MiB, including rejected
 contents and growth probes. Each file has the editor's 4 MiB limit. An answer
 can address up to 256 paths and 10,000 edits, with 16 MiB for before and after
 text combined.
-Code actions that also execute a server command remain unavailable.
+Code actions that run a server command are listed too. What the server changes while it
+runs is applied, shown for confirmation and undone like any other edit; Undo Language Edit
+takes back the last one if a command makes several. Actions that the server does not allow
+are listed last, with its reason. Actions with a command that the server expects of the
+editor are counted but not listed.
 Individual disk writes are atomic. The transaction does not provide crash
 recovery or isolation from a concurrent external writer between the
 filesystem check and publication.

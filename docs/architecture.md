@@ -2621,7 +2621,8 @@ whose marks are annotations. The editor never gets them.
 `assist.rs` runs Complete, Rename Symbol
 and Code Actions for the active document's cursor, one request at a time; a
 new request withdraws the one waiting. Answers are read in `answers.rs` with
-`lsp-types` into choices, capped at 1000 items.
+`lsp-types` into choices, capped at 1000 items. Actions that the server does not allow
+stand last, with its reason.
 `assist/replace.rs` sends a rule of rust-analyzer's structural replace the same
 way. It first asks which code has the new form already and leaves that alone,
 since `load($x)?` still has `load($x)` in it. The edit is always shown before it
@@ -2661,8 +2662,21 @@ identities match the snapshot, the adapter queues temporary document opens
 and the retry in order on the same server generation. The adapter closes
 the temporary documents after the result, cancellation, or timeout. A
 retry that introduces an unsynchronized existing closed file is refused.
-To retry a code action, the adapter requires a unique title and kind in
-both complete server responses, including actions beyond the display limit.
+To retry a code action that came with its edit, the adapter requires a unique title and
+kind in both complete server responses, including actions beyond the display limit.
+
+The client declares `codeAction/resolve` for `edit`, so a server lists its actions
+without computing what they change. `Assist::resolve` asks for the edit of the chosen one.
+If that edit names closed files, only this request is repeated with their texts.
+
+The command of an action runs with `workspace/executeCommand` (`assist/command.rs`),
+after the edit that the action itself may have. While it runs, the server asks for its
+changes with `workspace/applyEdit`. These go through the same checks, preview and undo.
+The server hears whether a change was made once the user has decided, so a command has no
+time limit. Closed files are compared with how they were before the command. They cannot
+be opened for the server first, because a command cannot be repeated. An edit that no
+command of the user asked for is refused. A command that the server does not advertise is
+one for the editor, and its action is not listed.
 
 The edit that comes out of this is a [`WorkspaceEdit`](#edits-across-files). Files can
 only change in the server's root and must be regular and UTF-8. The adapter carries the

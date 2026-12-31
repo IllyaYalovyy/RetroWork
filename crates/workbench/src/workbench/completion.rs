@@ -295,6 +295,7 @@ impl Workbench {
         });
         let probe = Probe::new(id.clone(), Role::MenuItem, choice.label.clone())
             .value(choice.detail.clone())
+            .disabled_reason(choice.unavailable.then(|| choice.detail.clone()))
             .selected(active);
         ListItem::new(id.clone())
             .w_full()
@@ -331,8 +332,9 @@ impl Workbench {
                                             .flex_none()
                                             .max_w_full()
                                             .truncate()
-                                            .when(choice.deprecated, |name| {
-                                                name.line_through().text_color(text_muted())
+                                            .when(choice.deprecated, |name| name.line_through())
+                                            .when(choice.deprecated || choice.unavailable, |name| {
+                                                name.text_color(text_muted())
                                             })
                                             .child(marked(&choice.label, &choice.letters)),
                                     )

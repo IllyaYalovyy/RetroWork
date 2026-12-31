@@ -1904,8 +1904,7 @@ fn rust_analyzer_fills_missing_trait_members_and_match_arms() {
             + 1;
         for round in 0..2 {
             session.set_cursor(TextPoint::new(line, line_start.len()));
-            let pick = code_action(&mut platform, title);
-            assistance_event(&mut platform, pick.into()).unwrap();
+            choose_code_action(&mut platform, title, is_applied);
             let after = session.text().to_string();
             assert!(after.contains(added), "{after}");
             // What is missing in each arm is to be typed over.
@@ -1950,8 +1949,7 @@ fn an_extracted_function_is_named() {
     let session = session.unwrap();
     let start = source.find("side * side").unwrap();
     session.set_selection(TextPoint::new(2, 5), start..start + "side * side".len());
-    let choice = code_action(&mut platform, "Extract into function");
-    assistance_event(&mut platform, choice.into()).unwrap();
+    choose_code_action(&mut platform, "Extract into function", is_applied);
     let question = |platform: &mut Platform| match platform.shell_mut().take_path_request() {
         Some(PathRequest::Name(request)) => Some(request),
         _ => None,
@@ -2020,6 +2018,28 @@ fn code_action(platform: &mut Platform, title: &str) -> SourceChoiceEvent {
     }
 }
 
+/// Chooses the action titled `title`, or starting with it, until the server has computed
+/// its change and `is_done`.
+fn choose_code_action(platform: &mut Platform, title: &str, is_done: impl Fn(&Platform) -> bool) {
+    loop {
+        let choice = code_action(platform, title);
+        assistance_event(platform, choice.into()).unwrap();
+        settle(platform, "the end of the action", |platform| {
+            is_done(platform) || platform.shell().status().contains("was not applied")
+        });
+        if is_done(platform) {
+            return;
+        }
+        // The server computes nothing while it reads the workspace again.
+        let status = platform.shell().status();
+        assert!(status.contains("loading"), "{status}");
+    }
+}
+
+fn is_applied(platform: &Platform) -> bool {
+    platform.shell().status().starts_with("Applied")
+}
+
 #[test]
 fn rust_analyzer_extracts_an_inline_module_after_confirmation() {
     let workspace = package();
@@ -2038,9 +2058,7 @@ fn rust_analyzer_extracts_an_inline_module_after_confirmation() {
         .session()
         .unwrap()
         .set_cursor(TextPoint::new(1, 6));
-    let choice = code_action(&mut platform, "Extract module to file");
-    assistance_event(&mut platform, choice.into()).unwrap();
-    settle(&mut platform, "the extraction can be reviewed", has_preview);
+    choose_code_action(&mut platform, "Extract module to file", has_preview);
     let Some(ViewContent::EditPreview(files)) =
         platform.view_content(&ViewId::literal(VIEW_ASSIST))
     else {
@@ -6593,16 +6611,14 @@ fn projects_follow_the_active_file_into_closed_modules_and_to_a_created_one() {
         "pub mod deeper;\npub mod fresh;\npub struct Plain;\n",
     );
     let created = root.join("src/nested/fresh.rs");
-    let pick = |platform: &mut Platform, (title, line)| {
+    let pick = |platform: &mut Platform, (title, line), is_done: fn(&Platform) -> bool| {
         let source = platform.shell().document(parent).unwrap();
         let session = source.provider.session().unwrap();
         session.set_cursor(TextPoint::new(line, 12));
-        let choice = code_action(platform, title);
-        assistance_event(platform, choice.into()).unwrap();
+        choose_code_action(platform, title, is_done);
     };
     let preview = |platform: &mut Platform, action| {
-        pick(platform, action);
-        settle(platform, "the module can be created", has_preview);
+        pick(platform, action, has_preview);
         // The user looks around in the tree before deciding.
         toggle_library(platform);
         assert!(!shows(platform, &nested));
@@ -6616,7 +6632,7 @@ fn projects_follow_the_active_file_into_closed_modules_and_to_a_created_one() {
         shows(p, &nested)
     });
     toggle_library(&mut platform);
-    pick(&mut platform, ("Generate impl for", 3));
+    pick(&mut platform, ("Generate impl for", 3), is_applied);
     settle(&mut platform, "the impl is there", |platform| {
         text(platform, parent).contains("impl Plain")
     });
