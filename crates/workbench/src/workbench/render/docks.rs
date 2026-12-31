@@ -197,9 +197,13 @@ impl Workbench {
                 self.dock_tab(location, id, &title, front, cx)
             })
             .collect();
-        let [mut buttons, words] = [false, true].map(|in_words| match &active {
-            Some(view) => self.view_actions(view, in_words, location, cx),
-            None => Vec::new(),
+        // The buttons of a pane, and those of the source in it.
+        let shown = (active.as_ref()).map(|pane| self.platform.shell().view_in_pane(pane));
+        let of_source = shown.clone().filter(|view| Some(view) != active.as_ref());
+        let [mut buttons, words] = [false, true].map(|in_words| {
+            (active.iter().chain(&of_source))
+                .flat_map(|view| self.view_actions(view, in_words, location, cx))
+                .collect::<Vec<_>>()
         });
         let more = match location {
             ViewLocation::Bottom => {
@@ -222,7 +226,7 @@ impl Workbench {
             self.tab_list(id, "All panels", command, list_side(location), cx)
         });
         let strip = strip.children(tabs);
-        let content = active.and_then(|view| {
+        let content = shown.and_then(|view| {
             let content = self.platform.view_content(&view)?;
             Some(self.render_content(
                 format!("view.{view}"),
@@ -240,6 +244,14 @@ impl Workbench {
             .bg(surface())
             .capture_any_mouse_down(cx.listener(move |this, _: &MouseDownEvent, _, _| {
                 this.platform.shell_mut().use_dock(location);
+            }))
+            .track_focus(&self.dock_focus[&location])
+            // A click that nothing here takes gives the keyboard to the window as elsewhere.
+            .on_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                if !window.default_prevented() {
+                    this.focus.focus(window, cx);
+                    window.prevent_default();
+                }
             }))
             .child(
                 div()
@@ -343,8 +355,9 @@ impl Workbench {
     /// Asks for the keyboard to go where the user works in `view`: its tree, its
     /// field or its text. A pane that draws what takes the keyboard itself gets
     /// it then. Other panes are left as a click into an empty place leaves them.
-    fn enter_pane(&mut self, view: &ViewId, window: &Window, cx: &App) {
+    pub(in crate::workbench) fn enter_pane(&mut self, pane: &ViewId, window: &Window, cx: &App) {
         self.entered_pane = None;
+        let view = &self.platform.shell().view_in_pane(pane);
         let Some(content) = self.platform.view_content(view) else {
             return;
         };
@@ -415,6 +428,7 @@ impl Workbench {
         let button = self.choice_button(
             id,
             IconName::Ellipsis,
+            None,
             title.to_owned(),
             command,
             choices,
@@ -424,13 +438,15 @@ impl Workbench {
         Self::beside_tabs().flex_none().px_1().child(button)
     }
 
-    /// A button in the row of tabs that lists the `choices` of `command`. `side` is
-    /// the corner of the list that is at the button.
+    /// A button of a dock or an editor group that lists the `choices` of `command`. It
+    /// shows `words` if there are any, else `icon`. `side` is the corner of the list that
+    /// is at the button.
     #[allow(clippy::too_many_arguments)]
     fn choice_button(
         &self,
         id: String,
         icon: IconName,
+        words: Option<String>,
         title: String,
         command: CommandId,
         choices: Vec<Choice>,
@@ -439,19 +455,25 @@ impl Workbench {
     ) -> Div {
         let items = self.choice_items(id.clone(), command, choices, Scope::Workbench, cx);
         let button = Button::new(eid(id.clone()))
-            .ghost()
             .xsmall()
-            .icon(Icon::new(icon))
+            .map(|button| match &words {
+                Some(words) => button.outline().label(words.clone()).dropdown_caret(true),
+                None => button.ghost().icon(Icon::new(icon)),
+            })
             .tooltip(title.clone())
             .dropdown_menu_with_anchor(side, move |menu, window, _| {
                 let height = window.viewport_size().height - px(CHROME_HEIGHT);
                 items(menu.scrollable(true).max_h(height))
             });
+        let mut probe = Probe::new(id, Role::Button, title);
+        if let Some(words) = words {
+            probe = probe.value(words);
+        }
         div()
             .relative()
             .flex_none()
             .child(button)
-            .child(Probe::new(id, Role::Button, title).element(&self.frame))
+            .child(probe.element(&self.frame))
     }
 
     /// The button that hides the dock at `location` with its command `toggle`.
@@ -491,7 +513,11 @@ impl Workbench {
                 if let Some(choices) = self.platform.command_choices(&command) {
                     let icon = toolbar::icon_named(&action.icon)?;
                     let (id, side) = (action.control(), list_side(location));
-                    let button = self.choice_button(id, icon, tip, command, choices, side, cx);
+                    let chosen = choices.iter().find(|choice| choice.selected);
+                    let words = in_words
+                        .then(|| chosen.map_or_else(|| tip.clone(), |choice| choice.label.clone()));
+                    let button =
+                        self.choice_button(id, icon, words, tip, command, choices, side, cx);
                     return Some(button.into_any_element());
                 }
                 if let Some(chord) = self.keymap.chord(Scope::Workbench, &command, args.as_ref()) {

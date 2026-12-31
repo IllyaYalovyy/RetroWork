@@ -129,3 +129,97 @@ fn printed_lines_are_copied_searched_and_followed_to_their_places(cx: &mut TestA
     ui.type_text("z").unwrap();
     ui.expect_text("doc.source", "two yzxwords").unwrap();
 }
+
+/// A source of the Output pane that has a line for each time its command failed.
+struct ToolModule;
+
+impl Module for ToolModule {
+    fn manifest(&self) -> ModuleManifest {
+        ModuleManifest::bundled("test.tool", "Tool", semver::Version::new(1, 0, 0))
+    }
+
+    fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+        let (view, lines) = (ViewId::literal("test.tool"), Rc::default());
+        let printer = Printer {
+            lines: Rc::clone(&lines),
+            folder: PathBuf::new(),
+        };
+        let place = ViewLocation::Output;
+        cx.view(view.clone(), "Tool", place, 10, Rc::new(printer))?;
+        let command = CommandId::literal("test.tool.fail");
+        cx.command(command.clone(), "Fail", move |cx| {
+            let line = TextLine::new("the tool failed", Tone::Error);
+            lines.borrow_mut().push(line);
+            cx.shell.output().append("the tool ran", Tone::Normal);
+            cx.shell.show_view(view.clone());
+            Ok(())
+        })?;
+        cx.key_binding(PRINT, command, None)
+    }
+}
+
+#[gpui::test]
+fn the_source_of_output_is_chosen_and_the_keyboard_stays_in_place(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("note.txt");
+    fs::write(&path, "one\n").unwrap();
+    let platform = Platform::builder()
+        .module(retrowork_workbench::views::WorkbenchModule)
+        .module(retrowork_editor::EditorModule)
+        .module(ToolModule)
+        .build();
+    let platform = open_test_source(platform, &path);
+    let mut driver = Headless::launch_sized(cx, platform, (900, 780));
+    let mut ui = Ui::new(&mut driver);
+    const SOURCE: &str = "view.output.action.output.source";
+    const TOOL_LINE: &str = "view.test.tool.line.0";
+    const MESSAGE: &str = "view.output.messages.line.0";
+
+    // The mouse chooses a source without text. What is typed then goes nowhere.
+    ui.click("doc.source").unwrap();
+    ui.expect_text(SOURCE, "Messages").unwrap();
+    ui.click(SOURCE).unwrap();
+    ui.click(&format!("{SOURCE}.test.tool")).unwrap();
+    ui.expect_text(SOURCE, "Tool").unwrap();
+    ui.expect_present("view.test.tool.empty").unwrap();
+    ui.press("ctrl-4").unwrap();
+    ui.expect_text(SOURCE, "Messages").unwrap();
+
+    // A failure shows its source, and the keyboard stays in the editor.
+    ui.click("doc.source").unwrap();
+    ui.press("ctrl-home").unwrap();
+    ui.press(PRINT).unwrap();
+    ui.expect_text(SOURCE, "Tool").unwrap();
+    ui.expect_text(TOOL_LINE, "the tool failed").unwrap();
+    ui.type_text("x").unwrap();
+    let text = "xone";
+    ui.expect_text("doc.source", text).unwrap();
+
+    // It stays in the Output pane if it was there, and does not reach the document.
+    ui.press("ctrl-4").unwrap();
+    ui.expect_present(MESSAGE).unwrap();
+    ui.expect_focused("view.output.messages.lines").unwrap();
+    ui.press(PRINT).unwrap();
+    ui.expect_focused("view.test.tool.lines").unwrap();
+    ui.type_text("y").unwrap();
+    ui.expect_text("doc.source", text).unwrap();
+
+    // The keyboard chooses a source in the menu and in the command palette.
+    ui.press("ctrl-shift-p").unwrap();
+    ui.type_text("output source messages").unwrap();
+    ui.press("enter").unwrap();
+    ui.expect_text(SOURCE, "Messages").unwrap();
+    ui.expect_focused("view.output.messages.lines").unwrap();
+
+    // The mouse does so with the keyboard in the pane, also for a source without text.
+    ui.press("ctrl-l").unwrap();
+    ui.expect_present("view.output.messages.empty").unwrap();
+    ui.click(SOURCE).unwrap();
+    ui.click(&format!("{SOURCE}.test.tool")).unwrap();
+    ui.expect_focused("view.test.tool.lines").unwrap();
+    ui.click(SOURCE).unwrap();
+    ui.click(&format!("{SOURCE}.output.messages")).unwrap();
+    ui.expect_present("view.output.messages.empty").unwrap();
+    ui.type_text("z").unwrap();
+    ui.expect_text("doc.source", text).unwrap();
+}

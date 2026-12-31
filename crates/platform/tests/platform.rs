@@ -841,12 +841,12 @@ fn documents_open_once_and_core_commands_act_on_them() {
     platform.execute(&clear, None).unwrap();
     assert_eq!(
         platform.command_disabled_reason(&clear, None).as_deref(),
-        Some("Output is already empty")
+        Some("There are no messages")
     );
     platform.shell_mut().run_command(clear, None);
     assert_eq!(
         platform.flush_requests(),
-        Err(CommandError::failed("Output is already empty"))
+        Err(CommandError::failed("There are no messages"))
     );
 
     assert!(!platform.shell().quit_requested());

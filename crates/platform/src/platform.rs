@@ -23,7 +23,7 @@ use crate::{
     command::{CommandContext, CommandError, CommandSpec, RegisteredCommand},
     computer::DescribeComputer,
     contribution::{Contributions, OpenRequest, ViewLocation},
-    core::{CoreModule, VIEW_OUTPUT},
+    core::{CoreModule, VIEW_MESSAGES, VIEW_OUTPUT},
     document_file::{CreateFile, FindNewPath},
     groups::{EditorGroup, GroupId, SplitAxis},
     guard::{ModuleFailure, caught, core_id},
@@ -377,6 +377,8 @@ impl PlatformBuilder {
             .cloned()
             .collect();
         platform.shell.dock_views(docked);
+        let sources = platform.contributions.views(ViewLocation::Output);
+        (platform.shell).set_output_sources(sources.into_iter().cloned().collect());
         let items = &platform.contributions.toolbar;
         let filled = (platform.contributions.toolbar_groups.iter()).filter(|group| {
             items
@@ -1209,7 +1211,7 @@ impl Platform {
         self.save_if_changed();
     }
 
-    /// Current content of a docked view.
+    /// Current content of a view.
     pub fn view_content(&self, view: &ViewId) -> Option<ViewContent> {
         self.contributions
             .view_provider(view)
@@ -1223,8 +1225,8 @@ impl Platform {
             .map(|document| document.provider.content(&self.shell))
     }
 
-    /// Brings a docked view to the front of its dock. Returns `false` for an
-    /// unknown view.
+    /// Brings a docked view to the front of its dock, or shows a source of the Output
+    /// pane. Returns `false` for an unknown view.
     pub fn activate_view(&mut self, view: &ViewId) -> bool {
         self.activate_view_with_context(view, None)
     }
@@ -1242,6 +1244,10 @@ impl Platform {
         };
         let location = self.shell.dock_of(view).unwrap_or(spec.location);
         self.shell.set_active_view(location, view.clone());
+        if location == ViewLocation::Output {
+            let pane = ViewId::literal(VIEW_OUTPUT);
+            return self.activate_view_with_context(&pane, context);
+        }
         self.shell.set_dock_visible(location, true);
         self.shell.use_dock(location);
         self.shell.set_view_context(location, context);
@@ -1512,6 +1518,10 @@ impl Platform {
                 .collect(),
             split,
             active_views: (shown.front.iter())
+                .chain(
+                    (self.shell.active_view(ViewLocation::Output))
+                        .map(|it| (&ViewLocation::Output, it)),
+                )
                 .map(|(location, view)| (location.as_str().to_owned(), view.to_string()))
                 .collect(),
             window: self.shell.window_size(),
@@ -1654,7 +1664,7 @@ impl Platform {
         self.close_failed_restores();
         self.shell.finish_closing();
         self.shell.keep_edited_preview();
-        if self.shell.is_view_shown(VIEW_OUTPUT) {
+        if self.shell.is_view_shown(VIEW_MESSAGES) {
             self.shell.output().mark_seen();
         }
         if !self.shutting_down.get() {
@@ -2181,12 +2191,16 @@ impl Platform {
         }
         // After the layout, which says which view is in the right dock.
         for (location, view) in &state.active_views {
-            let (Some(location), Ok(view)) = (ViewLocation::parse(location), ViewId::new(view))
-            else {
+            let Ok(view) = ViewId::new(view) else {
                 continue;
             };
-            if self.shell.dock_of(&view) == Some(location) {
-                self.shell.set_active_view(location, view);
+            // Before the sources of Output shared a pane, one could be in front of a dock.
+            self.shell.choose_output(&view);
+            let pane = self.shell.pane_of(&view);
+            if let Some(location) = ViewLocation::parse(location)
+                && self.shell.dock_of(&pane) == Some(location)
+            {
+                self.shell.set_active_view(location, pane);
             }
         }
         let mut sessions = std::mem::take(&mut state.modules);

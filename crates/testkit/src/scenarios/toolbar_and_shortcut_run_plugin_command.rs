@@ -35,8 +35,8 @@ fn toolbar_and_shortcut_run_plugin_command(ui: &mut Ui<'_>) -> Outcome {
     // Keyboard: clear the Output, then summarize again with the shortcut.
     let mark = ui.trace_mark()?;
     ui.press("ctrl-l")?;
-    ui.expect_present("view.output.empty")?;
-    ui.expect_text("status.message", "Output cleared")?;
+    ui.expect_present("view.output.messages.empty")?;
+    ui.expect_text("status.message", "Messages cleared")?;
     ui.press("ctrl-shift-m")?;
     ui.expect_output_contains("Summary of auth.log: 12 of 12 records shown")?;
     ui.expect_trace(

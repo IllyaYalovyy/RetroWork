@@ -2898,12 +2898,7 @@ fn cargo_result(platform: &mut Platform, view: &'static str) -> ViewContent {
     platform
         .execute(&CommandId::literal("projects.show-cargo-status"), None)
         .unwrap();
-    assert_eq!(
-        platform
-            .shell()
-            .active_view(retrowork_platform::ViewLocation::Bottom),
-        Some(&view)
-    );
+    assert!(platform.shell().is_view_shown(view.as_str()));
     platform.view_content(&view).unwrap()
 }
 
@@ -3381,7 +3376,7 @@ fn a_cancelled_check_preparation_explains_the_launch_that_never_started() {
     let view = ViewId::literal(retrowork_projects::VIEW_OUTPUT);
     assert!(platform.activate_view(&view));
     let Some(ViewContent::Text(live)) = platform.view_content(&view) else {
-        panic!("expected live Build Output after opening its tab");
+        panic!("expected live build output after choosing it");
     };
     assert!(live.header.unwrap().text.contains("Build"));
 
@@ -5886,7 +5881,7 @@ fn selected_{package}() {{
         assert!(printed.lines.iter().any(|line| bounded(&line.text)));
         let output = ViewId::literal(retrowork_projects::VIEW_OUTPUT);
         let Some(ViewContent::Text(output)) = platform.view_content(&output) else {
-            panic!("expected Build Output");
+            panic!("expected the build output");
         };
         let verbose: Vec<_> = output
             .lines

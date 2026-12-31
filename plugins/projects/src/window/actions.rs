@@ -1319,6 +1319,7 @@ impl ProjectWorkspace {
         }
         let mut incomplete_test = false;
         let mut tests_ran = None;
+        let mut has_tests = false;
         if let Some(run) = session.tests_of_task() {
             if let Some(reason) = &problem {
                 run.set_error(reason.clone());
@@ -1326,6 +1327,7 @@ impl ProjectWorkspace {
             run.finish(outcome.clone(), duration);
             incomplete_test = outcome.succeeded() && run.is_incomplete();
             tests_ran = run.count_of_all();
+            has_tests = run.has_tests();
         }
         if incomplete_test {
             session.output.push(TextLine::new(
@@ -1382,6 +1384,7 @@ impl ProjectWorkspace {
             });
         }
         cx.shell.trace_mut().record("task.finished", &summary);
+        let has_failed = header.tone == Tone::Error && !running.stopped;
         match header.tone {
             _ if !is_active => {}
             Tone::Error => (cx.shell).set_failure(summary, ViewId::literal(VIEW_OUTPUT)),
@@ -1405,13 +1408,14 @@ impl ProjectWorkspace {
             last.tests.get_or_insert(count);
         }
         drop(state);
-        // Problems shows each error in full. It replaces the view that
-        // the task brought up, not one the user turned to since.
-        let shows_task = [VIEW_OUTPUT, VIEW_TESTS]
-            .iter()
-            .any(|view| cx.shell.is_view_shown(view));
-        if is_active && has_errors && shows_task {
-            cx.shell.show_view(ViewId::literal(VIEW_PROBLEMS));
+        if is_active && has_failed {
+            cx.shell.show_failure(&ViewId::literal(VIEW_OUTPUT));
+            // These tell more, and come in front of the output.
+            if has_errors {
+                cx.shell.show_failure(&ViewId::literal(VIEW_PROBLEMS));
+            } else if has_tests {
+                cx.shell.show_failure(&ViewId::literal(VIEW_TESTS));
+            }
         }
         if let Some(id) = reload {
             self.reload_project(Some(id)).ok();
@@ -2055,7 +2059,7 @@ impl Launch {
     }
 }
 
-/// The command line of `spec` as Build Output shows it: the working
+/// The command line of `spec` as Build in Output shows it: the working
 /// directory when it is not the project root, the variables it sets, and
 /// the program with its arguments. Values of the variables named in
 /// `local` stay on this machine and are not shown.

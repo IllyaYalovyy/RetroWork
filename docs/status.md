@@ -27,7 +27,7 @@ native workbench views still need to be compiled into the application.
 | Workflow | Supported behavior and limits |
 |---|---|
 | Open and edit | Use File > Open Folder to select a Cargo checkout. Open the target from Projects, follow a definition across crates, and return with Alt+Left. Request completion with Ctrl+Space, accept a prefix match with its import, and continue typing in the editor. Code Actions can extract a selection into a function. Multi-file rename offers a preview and can be undone from the Code menu. Analysis depends on the selected toolchain, configuration and rust-analyzer capabilities. |
-| Build, run and test | Cargo builds and runs selected targets with named build, run and test configurations. The IDE saves changed source before a launch, list Cargo test results, and rerun a test. Results are read from the test harness's text output. Test Changes runs only the tests of the packages with changed files and of those built with them. Run at Cursor and Test at Cursor keep harness capture enabled, so test prints and panic diagnostics do not split parallel result lines. Test Results flags a mismatch when the recognized results differ from the harness summary, and Build Output keeps the harness text. Build scripts and macros execute through Cargo. Analysis of code that needs them requires explicit workspace consent. |
+| Build, run and test | Cargo builds and runs selected targets with named build, run and test configurations. The IDE saves changed source before a launch, list Cargo test results, and rerun a test. Results are read from the test harness's text output. Test Changes runs only the tests of the packages with changed files and of those built with them. Run at Cursor and Test at Cursor keep harness capture enabled, so test prints and panic diagnostics do not split parallel result lines. Test Results flags a mismatch when the recognized results differ from the harness summary, and Build in Output keeps the harness text. Build scripts and macros execute through Cargo. Analysis of code that needs them requires explicit workspace consent. |
 | Test coverage | Run > Test with Coverage instruments and tests the selected Cargo workspace, package or target. The test configuration that is chosen beside Test supplies its tests and settings instead. The Coverage dock shows the latest completed report with its scope, feature options, UTC completion time, line counts and per-file percentages. Select a file to open it with coverage marks. Next and Previous Uncovered Line go through the blocks of uncovered lines and wrap within the active source. Test Changes with Coverage measures only the packages that the changes can affect. The review then shows a red bar beside each uncovered change, counts the covered lines in its toolbar, and the same two commands go through the uncovered changes of all files. Find Changes That No Test Notices runs the tests without each change and marks those that all tests pass without. It covers changed Rust files, not new ones. Uninstrumented lines have no coverage mark. Marks follow their lines through edits. A changed line has none until another successful run, and the report shows an edited file as stale. Clear Coverage removes the report from the open project. Failed or stopped runs leave any last completed report in place. |
 | Terminal | Run the login shell in the bottom dock, in the project or a selected folder, with the project's toolchain. Several terminals, colours, selection, copy and paste, 10,000 lines of history, and programs that fill the screen or use the mouse. Places in files and web addresses in the text open with a click. Run in Terminal, or Run with a run configuration that asks for it, builds a program and runs it there. Input methods that compose characters do not work there yet, and the text cannot be searched. |
 | External terminal | Open a Linux terminal from the Project menu, palette or Projects tree. The shell starts in the selected directory or project root with the Cargo workspace's toolchain, and survives project and IDE closure. User settings override discovery. Launchers that delegate to a server can report only the handoff. |
@@ -60,7 +60,7 @@ their own evidence. The [scope](scope-of-work.md#after-the-rust-mvp) lists
 work beyond the MVP.
 
 Coverage requires cargo-llvm-cov 0.9 and LLVM tools for the selected Rust
-toolchain. Build Output shows installation commands for missing tools. The
+toolchain. Build in Output shows installation commands for missing tools. The
 report covers the exported, instrumented source lines. Feature-gated code
 that was omitted from the build and files absent from the tool's export
 have no measurements. Standard coverage uses Cargo's supported test
@@ -242,7 +242,7 @@ to closed files, but the marks of such a file are right when it is opened.
   The list of branches opens at once, has those first that were left last, shows the
   last commit of each and leads to a new branch if there is none of the typed name.
   Merge Branch and Rebase Onto take a branch from this list, too. Fetch, Pull and
-  Push use native Git, with cancellable execution and diagnostics in Git Output.
+  Push use native Git, with cancellable execution and diagnostics under Git in Output.
   The indicator and a bar above the changed files tell how many commits wait to be
   pushed or pulled. Push makes a remote branch for a new one, and asks before it
   replaces commits there, for example after a rebase. Pull offers a rebase when both
@@ -427,7 +427,9 @@ to closed files, but the marks of such a file are right when it is opened.
   its dock module is not used. Tabs keep their width: a row of tabs that does
   not fit scrolls sideways with the mouse wheel, and a selected tab is
   scrolled into view.
-- The bottom dock starts with Output, Problems, Test Results and Build Output.
+- The bottom dock starts with Output, Problems and Test Results. Output shows one
+  source at a time, Messages, Build, Git or Language Server, and keeps the choice over
+  a restart. Modules can add sources.
   Other views get a tab when something shows them: Search, References with the
   uses of a name, Assistance with an answer of the language server.
   A tab closes with its ×
@@ -452,7 +454,7 @@ to closed files, but the marks of such a file are right when it is opened.
 - Source editing is the Editor module (`plugins/editor`), separate from
   Projects. It owns source documents, Save, Save As, Save All, Reload from
   Disk, external-change detection and recovered-text restoration, and needs
-  no other module. Projects keeps discovery, actions, Build Output and Problems
+  no other module. Projects keeps discovery, actions, their output and Problems
   and opens files through the editor's `open_source`.
 - Bundled Rust plugins can add marks beside the line numbers of an editable
   source and receive pointer clicks with the line and document revision.
@@ -697,7 +699,7 @@ to closed files, but the marks of such a file are right when it is opened.
   a Cargo package specification or refreshes the entire workspace lockfile
   when left blank. The confirmation displays the command and working directory.
   Save or discard unsaved workspace manifest or lockfile changes first.
-  Build Output shows Cargo's output and errors. The project refreshes on
+  Build in Output shows Cargo's output and errors. The project refreshes on
   completion, failure or cancellation and preserves Cargo's writes. Cargo
   configuration supplies registries and credentials. Use the manifest editor
   for path, Git, renamed and target-specific declarations.
@@ -1230,7 +1232,7 @@ brings the default back.
   `target/TRIPLE/`); set the target in the build configuration instead. That runner takes the place of the user's own
   runner for the run; doc tests are not moved; an unknown host triple
   refuses the test with the reason.
-- **Displayed command lines.** Build Output shows a command as it would be
+- **Displayed command lines.** Build in Output shows a command as it would be
   typed: without the launcher and the variables that pin the toolchain, and
   without the options that make Cargo report to the IDE. It quotes every
   argument that a shell would change, with shlex; values stored on this
@@ -1245,7 +1247,7 @@ brings the default back.
   `ProjectWorkspace::launch`, which checks the
   configurations, passes the build configuration to the provider's `plan` and
   adds the environment. It has the shared file looked at again first. If the
-  configuration in use has changed there, nothing starts and the status bar says so. Build Output starts with `Configuration: NAME` and the
+  configuration in use has changed there, nothing starts and the status bar says so. Build in Output starts with `Configuration: NAME` and the
   command, with the working directory and variables; values stored on this
   machine are shown as `<value on this machine>`.
 - **Storage.** Shared configurations are `[[build]]`, `[[run]]` and `[[test]]` tables of
@@ -1283,7 +1285,7 @@ brings the default back.
   editing it restarts only servers whose settings changed; open documents,
   including unsaved text, are sent again.
 - **Limits.** Cargo may still refuse features of packages a command does not
-  build, which it reports in Build Output. Profiles defined only in `.cargo/config.toml` are
+  build, which it reports under Build in Output. Profiles defined only in `.cargo/config.toml` are
   not offered. Ninja projects have no build, run or test configurations; their
   selectors and Edit Configurations are disabled with that reason. The shared
   file may have up to 64 KiB.
@@ -1452,7 +1454,7 @@ in a selection.
   When the server leaves the kinds unspecified, RetroWork looks for an
   applicable edit for the current revision before showing the item.
 - A null rust-analyzer reply leaves the outcome unconfirmed. RetroWork
-  keeps any separate diagnostic in the Language Server Log and reports
+  keeps any separate diagnostic in the log of the language server and reports
   `rustup component add rustfmt` as guidance if the component is missing.
   An explicit empty edit list is a successful no-op.
 
@@ -1548,8 +1550,7 @@ server, `plugins/rust/tests/rust.rs` with the real rust-analyzer, and the native
 
 ### Text of tools
 
-Output, Build Output, Git Output, the debug console, the log of a language
-server and About show their lines in an editor that takes no typing. Text can be
+All sources of Output, the debug console and About show their lines in an editor that takes no typing. Text can be
 selected and copied with the mouse, the keyboard and the context menu, scrolled
 sideways and searched with Ctrl+F. Cargo, rustc and the program that runs give
 the text its colours. A place in a file of the project, such as
@@ -1557,7 +1558,7 @@ the text its colours. A place in a file of the project, such as
 opens it, and Enter opens the one at the caret or the first in its line.
 
 New lines scroll into view while the end of the text is visible, unless the user
-is at work above it. Ctrl+4 gives the keyboard to Output, and Escape gives it
+is at work above it. Ctrl+4 gives the keyboard to the messages in Output, and Escape gives it
 back to the editor.
 
 ### Problems in full
@@ -1567,7 +1568,7 @@ when the dock is narrow. The divider between them can be dragged. Cargo's parser
 keeps rustc's code and its explanation, span labels, child notes and help with
 their suggestions, and the rendered text on each diagnostic; the Language
 Servers module keeps the code, its explanation link and related locations.
-Nothing is read back from Build Output. The rendered text is shown line for line
+Nothing is read back from Build in Output. The rendered text is shown line for line
 in the fixed-width font, so the marks under a quoted line stay aligned, and in
 the colours that rustc gives it. It can be selected, and a button copies all of
 it. A tool without such a text gets one in the same form.
@@ -1682,7 +1683,7 @@ The Editor module contributes an Edit menu with Find (Ctrl+F) and Replace
 workbench for a bar above the active source's editor (`FocusTarget::Find`,
 `DocumentReplace`, `DocumentGoToLine`); Find and Go to Line are available for
 every loaded source, Replace only for one with an editing session. While the
-lines of a view such as Build Output have the keyboard, Find searches these.
+lines of a view such as Build in Output have the keyboard, Find searches these.
 
 - **Search.** `retrowork_platform::text_search::Pattern` (the engine of the
   `regex` crate) finds the matches for all options. The bar highlights them in

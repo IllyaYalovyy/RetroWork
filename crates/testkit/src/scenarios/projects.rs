@@ -1,4 +1,4 @@
-//! Steps in the Projects and Files trees, Build Output, Recent Projects and
+//! Steps in the Projects and Files trees, Build in Output, Recent Projects and
 //! the recovery of unsaved drafts.
 
 use super::*;
@@ -89,11 +89,11 @@ pub(super) fn type_project(ui: &mut Ui<'_>, name: &str, first_unit: &str) -> Out
     }
 }
 
-/// Waits until some visible Build Output line contains `part`.
+/// Waits until some visible Build in Output line contains `part`.
 pub(super) fn expect_build_line(ui: &mut Ui<'_>, part: &str) -> Outcome {
     ui.allowing(CARGO_PATIENCE, |ui| {
         ui.wait_for(
-            &format!("a Build Output line containing {part:?}"),
+            &format!("a Build in Output line containing {part:?}"),
             |snapshot| {
                 snapshot
                     .with_prefix(OUTPUT_LINE)
@@ -105,13 +105,13 @@ pub(super) fn expect_build_line(ui: &mut Ui<'_>, part: &str) -> Outcome {
     })
 }
 
-/// Prefix of the lines of Build Output.
+/// Prefix of the lines of Build in Output.
 const OUTPUT_LINE: &str = "view.projects.output.line.";
 
-/// Most wheel turns for a traversal of Build Output.
+/// Most wheel turns for a traversal of Build in Output.
 const MAX_OUTPUT_SCROLLS: usize = 400;
 
-/// With the task stopped, so that Build Output no longer follows new lines,
+/// With the task stopped, so that Build in Output no longer follows new lines,
 /// scrolls it back to its first line and then down until a line containing
 /// each of `parts` has been seen. A running program's early lines can scroll
 /// out of view before a busy host draws the next frame, so they are read
@@ -128,7 +128,9 @@ pub(super) fn expect_stopped_output(ui: &mut Ui<'_>, parts: &[&str]) -> Outcome 
     };
     let area = ui.visible("dock.bottom")?;
     let area = area.visible.expect("visible returned it").center();
-    let mut snapshot = ui.wait_for("Build Output lines", |snapshot| !shown(snapshot).is_empty())?;
+    let mut snapshot = ui.wait_for("Build in Output lines", |snapshot| {
+        !shown(snapshot).is_empty()
+    })?;
     for _ in 0..MAX_OUTPUT_SCROLLS {
         let first = shown(&snapshot)
             .iter()
@@ -141,12 +143,12 @@ pub(super) fn expect_stopped_output(ui: &mut Ui<'_>, parts: &[&str]) -> Outcome 
         ui.scroll_at(area, -10)?;
         snapshot = ui.wait_for_up_to(
             Duration::from_secs(5),
-            "Build Output to scroll up",
+            "Build in Output to scroll up",
             |snapshot| shown(snapshot).iter().any(|(index, _)| *index < first),
         )?;
     }
     if !shown(&snapshot).iter().any(|(index, _)| *index == 0) {
-        return Err("Build Output did not scroll back to its first line".into());
+        return Err("Build in Output did not scroll back to its first line".into());
     }
 
     let mut missing = parts.to_vec();
@@ -164,11 +166,13 @@ pub(super) fn expect_stopped_output(ui: &mut Ui<'_>, parts: &[&str]) -> Outcome 
         ui.scroll_at(area, 1)?;
         snapshot = ui.wait_for_up_to(
             Duration::from_secs(5),
-            &format!("more Build Output while looking for {missing:?}"),
+            &format!("more Build in Output while looking for {missing:?}"),
             |snapshot| shown(snapshot).iter().any(|(index, _)| *index > bottom),
         )?;
     }
-    Err(format!("Build Output has no line containing {missing:?}"))
+    Err(format!(
+        "Build in Output has no line containing {missing:?}"
+    ))
 }
 
 pub(super) fn expect_task(ui: &mut Ui<'_>, part: &str) -> Outcome {

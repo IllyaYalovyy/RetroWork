@@ -684,20 +684,35 @@ impl Workbench {
         }
         self.menu_target = None;
         // Whether Copy is available depends on it before the next frame tells.
-        self.report_focused_text(window, cx);
+        self.report_keyboard(window, cx);
         let position = window.mouse_position();
         self.open_context_menu(MenuContext::Text, position, None, window, cx);
     }
 
-    /// Tells the platform whether a view's text has the keyboard. An open menu
-    /// or dialog acts for what had it before.
-    pub(in crate::workbench) fn report_focused_text(&mut self, window: &Window, cx: &App) {
+    /// Tells the platform which dock has the keyboard, and whether a view's text has it.
+    /// An open menu or dialog acts for what had it before, and gives it back.
+    pub(in crate::workbench) fn report_keyboard(&mut self, window: &Window, cx: &App) {
+        let shell = self.platform.shell_mut();
         if self.menu.is_some() || self.dialog_open {
+            shell.set_keyboard(self.keyboard_dock, true);
             return;
         }
         let focused = (self.texts.iter()).find(|(_, text)| text.has_keyboard(window, cx));
         self.focused_text = focused.map(|(prefix, _)| prefix.clone());
-        (self.platform.shell_mut()).set_text_focused(self.focused_text.is_some());
+        shell.set_text_focused(focused.is_some());
+        let mut docks = self.dock_focus.iter();
+        self.keyboard_dock = docks
+            .find(|(_, focus)| focus.contains_focused(window, cx))
+            .map(|(dock, _)| *dock);
+        // Whatever else has the keyboard, such as a terminal, may take text.
+        let takes_text = !(focused.is_some_and(|(_, text)| !text.bar.has_keyboard(window, cx))
+            || self
+                .trees
+                .values()
+                .any(|tree| tree.focus.is_focused(window))
+            || self.focused_component_table(window, cx).is_some());
+        let shell = self.platform.shell_mut();
+        shell.set_keyboard(self.keyboard_dock, takes_text);
     }
 }
 

@@ -680,6 +680,11 @@ impl TestRun {
             .collect()
     }
 
+    /// Whether any test was reported, also one without a result.
+    pub(super) fn has_tests(&self) -> bool {
+        self.suites.iter().any(|suite| !suite.tests.is_empty())
+    }
+
     /// How many tests failed.
     pub(super) fn failed_count(&self) -> usize {
         self.totals().0.failed

@@ -1523,7 +1523,7 @@ impl Git {
     ) {
         let number = self.count_write();
         if let Err(error) = &result {
-            cx.shell.report_failure(error);
+            self.report_failed_write(error.clone(), cx.shell);
         }
         for review in self.reviews.list() {
             if review.root == root {

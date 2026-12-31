@@ -17,8 +17,8 @@
 //!   Alt+Shift+F10) opens a dialog that creates, duplicates, renames, edits
 //!   and deletes them. Every action takes its build settings and environment
 //!   from the active build configuration;
-//! - **Build Output** (bottom dock): the running task's output, bounded, with
-//!   its state on top;
+//! - **Build** (a source of the Output pane): the running task's output, bounded,
+//!   with its state on top;
 //! - **Problems** (bottom dock): diagnostics from the last task and those
 //!   that tools such as language servers report for open documents, beside
 //!   everything the tool printed about the chosen one; selecting one opens its

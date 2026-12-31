@@ -1,4 +1,5 @@
-//! Runs Git for the active project's worktree and shows what it prints.
+//! Runs Git for the active project's worktree and shows what it prints in the Output
+//! pane.
 
 use std::{cell::RefCell, path::PathBuf, rc::Rc, sync::Arc};
 
@@ -23,7 +24,7 @@ use crate::{
     upstream::Apart,
 };
 
-const OUTPUT: &str = "git.output";
+pub(super) const OUTPUT: &str = "git.output";
 const COMMIT: &str = "git.commit";
 pub(super) const UNDO_COMMIT: &str = "git.undo-commit";
 const PULL: &str = "git.pull";
@@ -181,8 +182,8 @@ pub(super) struct Sync {
     /// The list of branches that was opened last.
     pub(super) choice: RefCell<Option<Choice>>,
     waiting: RefCell<Option<Waiting>>,
-    output: RefCell<TextLog>,
-    summary: RefCell<Option<TextLine>>,
+    pub(super) output: RefCell<TextLog>,
+    pub(super) summary: RefCell<Option<TextLine>>,
     /// The task that Git does now.
     running: GitWork,
 }
@@ -255,8 +256,7 @@ impl Git {
         }
         self.contribute_branches(cx)?;
         let (view, printed) = (ViewId::literal(OUTPUT), Rc::new(Printed(self.clone())));
-        cx.view(view, "Git Output", ViewLocation::Bottom, 56, printed)?;
-        cx.view_on_demand(&ViewId::literal(OUTPUT))
+        cx.view(view, "Git", ViewLocation::Output, 56, printed)
     }
 
     /// Registers Commit, which leads to the message of the next commit.
@@ -819,7 +819,7 @@ impl Git {
     /// the rest.
     fn finish_sync(&self, message: String, tone: Tone, cx: &mut CommandContext<'_>) {
         if tone == Tone::Error {
-            cx.shell.show_view(ViewId::literal(OUTPUT));
+            cx.shell.show_failure(&ViewId::literal(OUTPUT));
         }
         self.sync.running.replace(None);
         self.actions.busy.set(false);
@@ -829,7 +829,7 @@ impl Git {
         self.refresh_after_write(cx);
     }
 
-    fn report_sync(&self, message: String, tone: Tone, shell: &mut Shell) {
+    pub(super) fn report_sync(&self, message: String, tone: Tone, shell: &mut Shell) {
         let summary = TextLine::new(message.as_str(), tone);
         self.sync.summary.replace(Some(summary));
         match tone {

@@ -228,6 +228,10 @@ pub struct Workbench {
     /// those that have the keyboard.
     texts: HashMap<String, render::ShownText>,
     focused_text: Option<String>,
+    /// What contains all of a dock that can have the keyboard.
+    dock_focus: BTreeMap<ViewLocation, FocusHandle>,
+    /// The dock that has the keyboard, or gets it back from an open menu or dialog.
+    keyboard_dock: Option<ViewLocation>,
     /// The editor and the place in its text that a click with the middle button
     /// inserts, as long as nothing else was selected.
     offered: Option<(EntityId, Range<usize>)>,
@@ -355,6 +359,8 @@ impl Workbench {
                     if this.shutdown.is_some() {
                         return;
                     }
+                    // A failure must not replace the pane in which the user types.
+                    this.report_keyboard(window, cx);
                     this.platform.pump();
                     this.after_change(window, cx);
                 });
@@ -494,6 +500,10 @@ impl Workbench {
             markdown: HashMap::new(),
             texts: HashMap::new(),
             focused_text: None,
+            dock_focus: (ViewLocation::DOCKS.into_iter())
+                .map(|dock| (dock, cx.focus_handle()))
+                .collect(),
+            keyboard_dock: None,
             offered: None,
             last_search: None,
             past_searches: Vec::new(),
@@ -619,7 +629,7 @@ impl Workbench {
         if self.path_prompt.is_some() || self.dialog_open {
             return;
         }
-        self.report_focused_text(window, cx);
+        self.report_keyboard(window, cx);
         if let Some(menu) = self.focused_tree_menu(window)
             && self.tree_menu_key(&menu, action.chord.as_str(), window, cx)
         {
@@ -986,6 +996,11 @@ impl Workbench {
             (shell.editor_groups().group(*group)).is_some_and(|group| group.tabs().contains(id))
         });
         self.sync_filter_input(window, cx);
+        if let Some(pane) = self.platform.shell_mut().take_pane_to_enter() {
+            // It stays here if nothing in the pane can have it.
+            self.focus.focus(window, cx);
+            self.enter_pane(&pane, window, cx);
+        }
         let focus_request = self.platform.shell_mut().take_focus_request();
         if focus_request.is_some() {
             self.focus_requested_frame = Some(self.frame.borrow().frame);
@@ -1098,12 +1113,27 @@ impl Workbench {
         if self.dialog_open || self.path_prompt.is_some() || self.shutdown.is_some() {
             return;
         }
+        if let Some(source) = self.next_source() {
+            // It stays here for a source without text.
+            self.focus.focus(window, cx);
+            return self.enter_text(source, window, cx);
+        }
         let editor = (self.platform.shell().active_document())
             .and_then(|document| self.source_editors.get(&document.id));
         match editor {
             Some(editor) => (editor.input).update(cx, |input, cx| input.focus(window, cx)),
             None => self.focus.focus(window, cx),
         }
+    }
+
+    /// The source that the Output pane shows now in the place of the one whose text had the
+    /// keyboard.
+    fn next_source(&self) -> Option<ViewId> {
+        let shell = self.platform.shell();
+        let before = ViewId::new(self.focused_text.as_ref()?.strip_prefix("view.")?).ok()?;
+        let pane = shell.pane_of(&before);
+        let is_replaced = pane != before && !shell.is_view_shown(before.as_str());
+        (is_replaced && shell.is_view_shown(pane.as_str())).then(|| shell.view_in_pane(&pane))
     }
 
     /// Creates the view's table filter on first focus and synchronizes it

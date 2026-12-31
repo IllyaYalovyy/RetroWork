@@ -20,6 +20,7 @@ use retrowork_platform::{
     PathRequest, Platform, RowKind, SourceModel, TRASH_TOOL, TableModel, TextLine, TextLog,
     TextModel, TextPoint, Tone, TreeModel, ViewContent, ViewEvent, ViewId, ViewLocation,
     ViewTarget,
+    core::{self, VIEW_MESSAGES},
     document_session::{self, PendingSave},
     here, nodes_to,
 };
@@ -400,12 +401,10 @@ fn a_successful_build_streams_output_and_reports_success() {
     started(&mut platform);
     assert_eq!(header(&platform), "Build demo: running");
     assert_eq!(
-        platform
-            .shell()
-            .active_view(ViewLocation::Bottom)
-            .map(|view| view.as_str()),
-        Some(VIEW_OUTPUT)
+        platform.shell().active_view(ViewLocation::Output),
+        Some(&ViewId::literal(VIEW_OUTPUT))
     );
+    assert!(platform.shell().is_view_shown(VIEW_OUTPUT));
     fs::write(directory.path().join("release"), "").unwrap();
     finish(&mut platform);
     // Lines of the two streams come through separate pipes, so only the
@@ -422,6 +421,43 @@ fn a_successful_build_streams_output_and_reports_success() {
     );
     assert_eq!(platform.shell().status(), header);
     assert!(problems(&platform).rows.is_empty());
+}
+
+#[test]
+fn a_failed_build_shows_what_tells_why_wherever_the_user_turned() {
+    let failing = "[ -e errors ] && echo 'E main.src:3 cannot compile'; exit 2\n";
+    let directory = project(&format!("{UNTIL_RELEASED}; {failing}"));
+    let mut platform = platform();
+    open(&mut platform, directory.path());
+    const HIDDEN: &str = VIEW_MESSAGES;
+    let mut fail_after_showing = |view: &'static str| {
+        execute(&mut platform, COMMAND_BUILD).unwrap();
+        started(&mut platform);
+        // The user turns to something else meanwhile, or hides the dock.
+        platform.shell_mut().show_view(ViewId::literal(view));
+        platform.flush_requests().unwrap();
+        if view == HIDDEN {
+            execute(&mut platform, core::COMMAND_TOGGLE_BOTTOM_DOCK).unwrap();
+            assert!(!platform.shell().is_view_shown(view));
+        }
+        platform.shell_mut().take_focus_request();
+        fs::write(directory.path().join("release"), "").unwrap();
+        finish(&mut platform);
+        fs::remove_file(directory.path().join("release")).unwrap();
+        let shell = platform.shell_mut();
+        assert_eq!(shell.take_focus_request(), None, "the keyboard stays");
+        let source = shell.active_view(ViewLocation::Output).unwrap().to_string();
+        assert_eq!(source, VIEW_OUTPUT);
+        let front = shell.active_view(ViewLocation::Bottom).unwrap().to_string();
+        assert!(shell.is_view_shown(&front));
+        front
+    };
+    assert_eq!(fail_after_showing(HIDDEN), core::VIEW_OUTPUT);
+    assert_eq!(fail_after_showing(VIEW_PROBLEMS), core::VIEW_OUTPUT);
+    fs::write(directory.path().join("errors"), "").unwrap();
+    assert_eq!(fail_after_showing(VIEW_OUTPUT), VIEW_PROBLEMS);
+    assert_eq!(fail_after_showing(VIEW_TESTS), VIEW_PROBLEMS);
+    assert_eq!(fail_after_showing(HIDDEN), VIEW_PROBLEMS);
 }
 
 #[test]

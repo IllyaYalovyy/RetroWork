@@ -68,7 +68,7 @@ pub const COMMAND_RESTART_SERVER: &str = "language-server.restart-server";
 /// Opens the active project's server log.
 pub const COMMAND_SHOW_LOG: &str = "language-server.show-log";
 
-/// Id of the Language Server Log view.
+/// Id of the source of the Output pane with the log of a language server.
 pub const VIEW_LOG: &str = "language-server.log";
 
 /// Id of the Language Servers view in the bottom dock.
@@ -251,12 +251,11 @@ impl Module for LanguageServerModule {
         );
         cx.view(
             ViewId::literal(VIEW_LOG),
-            "Language Server Log",
-            ViewLocation::Bottom,
+            "Language Server",
+            ViewLocation::Output,
             66,
             Rc::new(ServerLog(Rc::clone(&servers))),
         )?;
-        cx.view_on_demand(&ViewId::literal(VIEW_LOG))?;
         let for_log = Rc::clone(&servers);
         cx.register_command(
             CommandDefinition::new(

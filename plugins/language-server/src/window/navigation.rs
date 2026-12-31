@@ -1061,7 +1061,7 @@ mod tests {
         asked.platform.shell().output().append("Row", Tone::Normal);
         let clear = CommandId::literal(retrowork_platform::core::COMMAND_CLEAR_OUTPUT);
         asked.platform.execute(&clear, None).unwrap();
-        assert_eq!(asked.platform.shell().status(), "Output cleared");
+        assert_eq!(asked.platform.shell().status(), "Messages cleared");
         assert_eq!(
             asked.platform.shell().documents().len(),
             1,

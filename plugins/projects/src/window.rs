@@ -90,7 +90,7 @@ pub const VIEW_PROBLEMS: &str = "projects.problems";
 /// Id of the Project Health view.
 pub const VIEW_HEALTH: &str = "projects.health";
 
-/// Id of the Build Output view in the bottom dock.
+/// Id of the source of the Output pane with what the last task printed.
 pub const VIEW_OUTPUT: &str = "projects.output";
 /// Id of the Test Results view in the bottom dock.
 pub const VIEW_TESTS: &str = "projects.tests";
@@ -998,8 +998,8 @@ impl Module for ProjectsModule {
         problems::contribute(cx, &workspace)?;
         cx.view(
             ViewId::literal(VIEW_OUTPUT),
-            "Build Output",
-            ViewLocation::Bottom,
+            "Build",
+            ViewLocation::Output,
             40,
             Rc::new(OutputView(Rc::clone(&workspace))),
         )?;

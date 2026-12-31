@@ -205,7 +205,8 @@ pub struct ViewAction {
     /// catalog, such as `refresh-cw`.
     pub icon: String,
     /// Whether the button shows words instead of the icon: what the command says it
-    /// would do now, or else its title. Such buttons have a line below the tabs.
+    /// would do now, or else its title. For a command with choices they are the selected
+    /// one. Such buttons have a line below the tabs.
     pub in_words: bool,
     /// Command that runs when the button is pressed.
     pub command: CommandId,
@@ -254,6 +255,9 @@ pub enum ViewLocation {
     /// Not docked: [`crate::Shell::show_view`] opens the view in a modal
     /// dialog, which stays until the user closes it.
     Dialog,
+    /// A source of the Output pane, which shows one of them at a time.
+    /// [`crate::Shell::show_view`] chooses the source and brings the pane to the front.
+    Output,
 }
 
 impl ViewLocation {
@@ -268,11 +272,13 @@ impl ViewLocation {
             ViewLocation::Bottom => "bottom",
             ViewLocation::Right => "right",
             ViewLocation::Dialog => "dialog",
+            ViewLocation::Output => "output",
         }
     }
 
     /// The docked location named `value`, as written by [`Self::as_str`].
-    /// Dialogs are never restored, so `dialog` is not parsed.
+    /// Dialogs are never restored, so `dialog` is not parsed. Nor is `output`, which is
+    /// not a dock.
     pub fn parse(value: &str) -> Option<Self> {
         Self::DOCKS
             .into_iter()

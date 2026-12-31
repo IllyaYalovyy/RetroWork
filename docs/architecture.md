@@ -674,7 +674,7 @@ first. These three are about the worktree of the review in front, else of the
 active project or of the row chosen in Changes. Whatever stops at conflicts brings
 Changes to the front and opens the review at the first file to decide.
 
-Git Output keeps the latest command's bounded output and exit state, and comes
+The source Git of the Output pane keeps the latest command's bounded output and exit state, and comes
 to the front only when that fails. Git actions are serialized with index and
 commit actions. Cancellation signals Git's process group. Once it exits, the
 workbench releases the document lease and rereads Git and editor state.
@@ -981,7 +981,15 @@ A front end:
   something is registered as shown on demand
   (`ActivationContext::view_on_demand`): it gets its tab when something shows it
   and keeps it until the user or its module closes it. Window > Panel lists every
-  view. A module adds
+  view. What a tool prints is a view at `ViewLocation::Output`, a source of the Output
+  pane: it has no tab, `show_view` chooses it and brings the pane to the front.
+  `Shell::show_failure` does so for what failed, but leaves a pane in front in which
+  the user may be typing. The front end reports the dock with the keyboard, and whether
+  what has it there is a list, a tree or read-only text. Such a pane gives way, and the
+  keyboard goes to the one in its place, never to the editor. `Shell::view_in_pane` tells the front
+  end which view to draw in a pane. The chosen source is saved with the active
+  views, and a source that an older layout has in front of a dock is chosen.
+  A module adds
   buttons to the front view of a
   dock with `ActivationContext::view_action`; they stand beside its tabs, show
   an icon and are disabled with the reason of their command. After
@@ -1130,8 +1138,8 @@ list when it quits normally.
 
 `plugins/projects` owns everything that is the same for every build tool:
 Open Folder and Close Project, portable project configuration, the logical Projects tree, the standard actions Build, Run,
-Test and Stop, one running task at a time, Build Output with the task's
-state, and Problems, which also lists the diagnostics on open documents'
+Test and Stop, one running task at a time, the source Build of the Output pane with
+the task's state, and Problems, which also lists the diagnostics on open documents'
 editing sessions, errors first. Selecting a diagnostic shows its place through
 the Editor module's `look_at_source`, in a tab that the next one takes over.
 Opening a diagnostic or a target uses `open_source`. Problems is a
@@ -1275,7 +1283,7 @@ configuration for source selection and authentication. Path, Git, rename
 and target-specific declarations use the manifest editor.
 
 Projects displays the planned command and working directory before starting
-the usual Build Output task. It looks for the manifests beside the files before it asks,
+the usual task, whose output is under Build in Output. It looks for the manifests beside the files before it asks,
 and at approval it checks these, the originating package, the planned invocation and
 the editor state again. Unsaved or saving
 workspace manifests and lockfiles block the command. An edit reservation
@@ -1316,7 +1324,7 @@ Run and Test use the Projects save and admission pipeline. It has the shared fil
 at once more while the links of the sources are checked, and starts nothing if the
 configuration in use has changed. It checks the configurations, gives the build configuration and working
 directory to `plan` in a `Request`, adds the environment and writes the
-configuration name and the command line to Build Output. Shared
+configuration name and the command line to the output of the task. Shared
 configurations are `[[build]]` and `[[run]]` tables of `.retrowork/project.toml`,
 written with `toml_edit` so hand edits and comments stay; a file with errors
 leaves the last valid set in effect. The window follows the files of all open projects
@@ -1356,14 +1364,14 @@ Replay uses the captured settings and current project metadata. A launch that is
 cancelled or refused leaves the previous one available. A closed project, removed
 scope or invalid tool setting prevents replay. What was debugged last is kept
 apart, and only in memory. A program run at the cursor
-shows its output in Build Output, and the project keeps the previous test run
+shows its output under Build in Output, and the project keeps the previous test run
 for the two test-specific rerun commands.
 
 `testing.rs` keeps the last test run of each project. It reads the provider's
 test events and gives every test the lines between the start and the end of
 its captured output. Test Results is a `ViewContent::TreeText`: rows for the
 run, its suites and the tests of the open suites, and beside them the lines of
-the selected test, or the whole Build Output when these are empty for a
+the selected test, or the whole output of the task when these are empty for a
 failure or no test is selected. Suites sort their tests once for each change
 of a result. To open a test without a known place, Projects asks the
 `Language` of the suite's main file for its declaration (`FindTest`). Rust answers by
@@ -2043,7 +2051,7 @@ work:
   source changed during the build, so that the lines belong to a text that is known.
 - **Projects** (`covering.rs`) saves the files as before every launch, chooses the
   packages, and gives the work (`FindCoveringTests`) to the module that asked. It is no
-  task: it runs beside builds and other tests, and Build Output does not show it.
+  task: it runs beside builds and other tests, and Build in Output does not show it.
 - **The module** keeps for each test the lines that it ran, and the text that was
   built. `line_changes` leads from the text in the editor to that one. A line that was
   edited stands for the code that it replaced, and a new line for the lines around
@@ -2312,7 +2320,7 @@ documents. A read after initial watch registration catches tool changes before
 the first watch was attached. Initial discovery failures include available
 toolchain diagnostics alongside the manifest error. On reload, toolchain
 facts can still update while the last valid target tree and profiles stay
-in use. A running action keeps its original process specification. Build Output keeps the latest background tool
+in use. A running action keeps its original process specification. Build in Output keeps the latest background tool
 invocation when it starts a new foreground action. Component recovery
 commands apply to rustup-managed toolchains. PATH and custom installations
 use their own package or distribution instructions.
@@ -2544,7 +2552,7 @@ remains dirty. Save As uses its destination transaction, and project launches
 save their approved revisions directly. Explicit request errors retain their
 diagnostic. A null rust-analyzer result leaves formatting unconfirmed and
 uses the original snapshot. Separate process diagnostics remain in the
-bounded Language Server Log. An explicit empty edit list completes
+bounded log of the server, a source of the Output pane. An explicit empty edit list completes
 formatting without a replacement.
 
 ### Explicit assistance
@@ -2707,7 +2715,7 @@ of up to 512 lines wait to be consumed, and a batch is held until the UI has
 applied it, so a tool that floods its output is slowed by its own pipe
 instead of growing memory. Partial batches are delivered after 30 ms.
 Cargo can read larger structured stdout records to identify test executables.
-It keeps rendered lines within the 8 KiB limit before Build Output or Test
+It keeps rendered lines within the 8 KiB limit before Build in Output or Test
 Results stores them.
 The task owns its process group: when it ends, by itself or by
 cancellation, every process still in the group is killed before `Finished`
@@ -2730,7 +2738,7 @@ exit and reading both pipes; it applies the same leftover rule and kills the
 group on every error. Processes that leave the group (`setsid`, `setpgid`)
 are not stopped or waited for; if one keeps a pipe open, the thread reading
 that pipe stays alive until it exits, but the task or capture still ends on
-time. Build Output keeps the newest 10,000 lines and says how many were
+time. Build in Output keeps the newest 10,000 lines and says how many were
 dropped. A `TextLog` holds them. The workbench reads from it what was added
 since the last frame, so a new line does not copy the ones before it.
 

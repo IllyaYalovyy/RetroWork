@@ -25,7 +25,7 @@ use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, CommandDefinition, CommandError, CommandId,
     DocumentObserver, GutterClick, GutterMark, GutterShape, MenuContext, MenuId, ModuleResource,
     SessionState, Setting, SettingDefinition, Settings, Shell, Tone, ViewId,
-    core::VIEW_OUTPUT,
+    core::VIEW_MESSAGES,
     dap::{self, Client, Said, requests::Command},
     host::{Host, Rest, Running},
 };
@@ -410,7 +410,7 @@ impl Debugger {
                     }
                 });
                 if attached && error {
-                    cx.shell.show_view(ViewId::literal(VIEW_OUTPUT));
+                    cx.shell.show_failure(&ViewId::literal(VIEW_MESSAGES));
                 }
                 self.finish(message, error, cx);
                 return;

@@ -301,7 +301,7 @@ impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let watched = Watched::start("Drawing the window");
         use_theme(cx);
-        self.report_focused_text(window, cx);
+        self.report_keyboard(window, cx);
         self.follow_message(cx);
         self.refresh_menu(window, cx);
         self.end_left_search(window, cx);

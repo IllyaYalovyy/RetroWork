@@ -15,7 +15,7 @@ use serde_json::Value;
 use crate::{
     CommandContext, CommandError, Computer, NamedFolders, NativeValue, ViewTarget,
     contribution::{ViewLocation, ViewSpec},
-    core::VIEW_OUTPUT,
+    core::{VIEW_MESSAGES, VIEW_OUTPUT},
     document_file::FileIdentity,
     groups::{EditorGroups, GroupId, SplitAxis},
     id::{CommandId, DocumentId, DocumentKind, ModuleId, ViewId},
@@ -445,8 +445,8 @@ impl Trace {
     }
 }
 
-/// The Output panel's content. Shared between the shell (writers) and the
-/// Output view (reader).
+/// The messages of the application, a source of the Output pane. Shared between the
+/// shell (writers) and the view of them (reader).
 #[derive(Default)]
 pub struct OutputLog {
     lines: RefCell<TextLog>,
@@ -560,6 +560,8 @@ pub struct Shell {
     source_choices: Option<SourceChoices>,
     /// The views modules registered for a dock, in display order.
     dockable_views: Vec<ViewSpec>,
+    /// What the Output pane can show, in display order.
+    output_sources: Vec<ViewSpec>,
     active_views: BTreeMap<ViewLocation, ViewId>,
     /// The dock that the user worked in last.
     dock_in_use: Option<ViewLocation>,
@@ -583,6 +585,10 @@ pub struct Shell {
     /// What each module counts in files.
     pub(crate) file_counts: BTreeMap<ModuleId, BTreeMap<PathBuf, FileCount>>,
     text_focused: bool,
+    /// The dock with the keyboard, and whether what has it there may take text.
+    keyboard: Option<(ViewLocation, bool)>,
+    /// The dock whose pane had the keyboard and gave way to a failure, and that pane.
+    replaced_pane: Option<(ViewLocation, ViewId)>,
     pub(crate) requests: VecDeque<ShellRequest>,
 }
 
@@ -619,6 +625,7 @@ impl Default for Shell {
             closed: ClosedDocuments::default(),
             source_choices: None,
             dockable_views: Vec::new(),
+            output_sources: Vec::new(),
             active_views: BTreeMap::new(),
             dock_in_use: None,
             view_contexts: BTreeMap::new(),
@@ -642,6 +649,8 @@ impl Default for Shell {
             cursors: BTreeMap::new(),
             file_counts: BTreeMap::new(),
             text_focused: false,
+            keyboard: None,
+            replaced_pane: None,
             requests: VecDeque::new(),
         }
     }
@@ -1147,10 +1156,10 @@ impl Shell {
     pub fn report_failure(&mut self, message: impl Into<String>) {
         let message = message.into();
         self.output.append(&message, Tone::Error);
-        self.set_failure(message, ViewId::literal(VIEW_OUTPUT));
+        self.set_failure(message, ViewId::literal(VIEW_MESSAGES));
     }
 
-    /// The Output view's lines.
+    /// The messages in the Output pane.
     pub fn output(&self) -> &Rc<OutputLog> {
         &self.output
     }
@@ -2098,10 +2107,43 @@ impl Shell {
         Ok(())
     }
 
-    /// Brings a docked view to the front, or opens a dialog view, once the
-    /// current handler returns.
+    /// Brings a docked view to the front, opens a dialog view, or shows a source of the
+    /// Output pane, once the current handler returns.
     pub fn show_view(&mut self, view: ViewId) {
         self.requests.push_back(ShellRequest::ShowView(view, None));
+    }
+
+    /// Shows `view`, which tells why something that the user started has failed. A pane in
+    /// which the user may be typing stays: then a source of Output is only chosen behind
+    /// it. Any other pane gives way, and the keyboard goes from it to the one shown.
+    pub fn show_failure(&mut self, view: &ViewId) {
+        let pane = self.pane_of(view);
+        let dock = self.dock_of(&pane);
+        let front = dock.and_then(|dock| self.active_view(dock)).cloned();
+        let keyboard = self.keyboard.filter(|(place, _)| Some(*place) == dock);
+        if let Some((dock, takes_text)) = keyboard {
+            if takes_text {
+                // In Output it is a search in the source there, which stays too.
+                if front.as_ref() != Some(&pane) {
+                    self.choose_output(view);
+                }
+                return;
+            }
+            let before = front.map(|front| self.view_in_pane(&front));
+            if self.replaced_pane.is_none() {
+                self.replaced_pane = before.map(|before| (dock, before));
+            }
+        }
+        self.choose_output(view);
+        self.show_view(view.clone());
+    }
+
+    /// The pane that a failure brought to the front in the place of the one with the
+    /// keyboard, which it gets now. Called by the front end.
+    pub fn take_pane_to_enter(&mut self) -> Option<ViewId> {
+        let (dock, before) = self.replaced_pane.take()?;
+        let front = self.active_view(dock)?;
+        (self.view_in_pane(front) != before).then(|| front.clone())
     }
 
     /// Opens a view with temporary context. Ordinary activation or hiding the dock clears it.
@@ -2112,6 +2154,10 @@ impl Shell {
 
     /// Returns the context supplied when this currently displayed view was opened.
     pub fn view_context<T: 'static>(&self, view: &str) -> Option<&T> {
+        let is_source =
+            (self.active_view(ViewLocation::Output)).is_some_and(|source| source.as_str() == view);
+        // The Output pane has the context of the source in it.
+        let view = if is_source { VIEW_OUTPUT } else { view };
         let (location, _) =
             (self.active_views.iter()).find(|(_, active)| active.as_str() == view)?;
         self.view_contexts.get(location)?.get()
@@ -2135,17 +2181,67 @@ impl Shell {
             .push_back(ShellRequest::RunCommand { command, args });
     }
 
-    /// The view in front at `location`.
+    /// The view in front at `location`. At [`ViewLocation::Output`] it is the chosen source
+    /// of the Output pane, also while that is not shown.
     pub fn active_view(&self, location: ViewLocation) -> Option<&ViewId> {
         self.active_views.get(&location)
     }
 
-    /// Whether `view` is in front in a dock that is shown, or is the open dialog.
+    /// Whether `view` is in front in a dock that is shown, is the open dialog, or is the
+    /// source that the Output pane shows.
     pub fn is_view_shown(&self, view: &str) -> bool {
         self.active_views.iter().any(|(&location, active)| {
             active.as_str() == view
-                && (location == ViewLocation::Dialog || self.layout.is_visible(location))
+                && match location {
+                    ViewLocation::Dialog => true,
+                    ViewLocation::Output => self.is_view_shown(VIEW_OUTPUT),
+                    _ => self.layout.is_visible(location),
+                }
         })
+    }
+
+    /// Takes the views modules registered as sources of the Output pane, in display
+    /// order. The first one is chosen.
+    pub(crate) fn set_output_sources(&mut self, sources: Vec<ViewSpec>) {
+        if let Some(first) = sources.first() {
+            self.set_active_view(ViewLocation::Output, first.id.clone());
+        }
+        self.output_sources = sources;
+    }
+
+    /// What the Output pane can show, in display order.
+    pub(crate) fn output_sources(&self) -> &[ViewSpec] {
+        &self.output_sources
+    }
+
+    /// Has the Output pane show `source` from now on, without bringing the pane to the
+    /// front. A view that is not a source changes nothing.
+    pub(crate) fn choose_output(&mut self, source: &ViewId) {
+        if self.is_output_source(source) {
+            self.set_active_view(ViewLocation::Output, source.clone());
+        }
+    }
+
+    fn is_output_source(&self, view: &ViewId) -> bool {
+        self.output_sources.iter().any(|source| source.id == *view)
+    }
+
+    /// The pane with `view`: the Output pane for one of its sources, else the view itself.
+    pub fn pane_of(&self, view: &ViewId) -> ViewId {
+        if self.is_output_source(view) {
+            ViewId::literal(VIEW_OUTPUT)
+        } else {
+            view.clone()
+        }
+    }
+
+    /// The view whose content the pane `view` has: the chosen source for the Output pane,
+    /// else the view itself.
+    pub fn view_in_pane(&self, view: &ViewId) -> ViewId {
+        let source = (view.as_str() == VIEW_OUTPUT)
+            .then(|| self.active_view(ViewLocation::Output))
+            .flatten();
+        source.unwrap_or(view).clone()
     }
 
     /// Brings `view` to the front at `location`. Records `view.activated`
@@ -2156,7 +2252,11 @@ impl Shell {
         if self.active_views.get(&location) != Some(&view) {
             self.trace.record("view.activated", view.as_str());
             self.active_views.insert(location, view);
-            self.view_contexts.remove(&location);
+            let dock = match location {
+                ViewLocation::Output => self.dock_of(&ViewId::literal(VIEW_OUTPUT)),
+                dock => Some(dock),
+            };
+            dock.and_then(|dock| self.view_contexts.remove(&dock));
         }
     }
 
@@ -2555,6 +2655,12 @@ impl Shell {
     /// program, have the keyboard. Called by the front end.
     pub fn set_text_focused(&mut self, focused: bool) {
         self.text_focused = focused;
+    }
+
+    /// Records which dock has the keyboard, if any, and whether what has it there may take
+    /// text, such as a field or a terminal. Called by the front end.
+    pub fn set_keyboard(&mut self, dock: Option<ViewLocation>, takes_text: bool) {
+        self.keyboard = dock.map(|dock| (dock, takes_text));
     }
 
     /// Whether the lines of text in a view have the keyboard, as the front end

@@ -29,7 +29,7 @@ fn tabs_and_panels_switch(ui: &mut Ui<'_>) -> Outcome {
     ui.expect_selected(BOTTOM_OUTPUT, false)?;
     ui.expect_text("view.logstats.statistics.prop.shown", "12 of 12")?;
     ui.expect_text("view.logstats.statistics.prop.error", "3")?;
-    ui.expect_absent("view.output.line.0")?;
+    ui.expect_absent("view.output.messages.line.0")?;
     ui.checkpoint("statistics-panel")?;
     // The panel follows the active document.
     ui.click(TAB_API)?;

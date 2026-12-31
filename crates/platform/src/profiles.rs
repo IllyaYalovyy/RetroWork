@@ -281,9 +281,10 @@ impl Shell {
         self.set_layout(arrangement.layout);
         self.profiles.toolbar = arrangement.toolbar;
         for dock in ViewLocation::DOCKS {
+            let front = (arrangement.front.get(&dock)).map(|view| self.pane_of(view));
             let tabs = self.docked_views(dock);
-            let front = arrangement.front.get(&dock);
-            let front = (tabs.iter().find(|view| Some(&view.id) == front)).or(tabs.first());
+            let front =
+                (tabs.iter().find(|view| Some(&view.id) == front.as_ref())).or(tabs.first());
             if let Some(view) = front.map(|view| view.id.clone()) {
                 self.set_active_view(dock, view);
             }

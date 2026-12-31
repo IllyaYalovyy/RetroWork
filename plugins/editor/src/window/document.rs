@@ -23,7 +23,7 @@ use retrowork_platform::{
     Caller, CommandContext, CommandError, DesktopRequest, DocumentFactory, DocumentId, InputAction,
     NativeValue, OpenRequest, OpenedDocument, Question, ResourceChange, Reveal, Shell, SourceModel,
     TextPoint, Tone, ViewContent, ViewEvent, ViewId, ViewProvider,
-    core::VIEW_OUTPUT,
+    core::VIEW_MESSAGES,
     document_file::{
         self, Baseline, CreateFile, Destination, Digest, Disk, FileIdentity, FileView, FindNewPath,
     },
@@ -90,7 +90,7 @@ fn report_file_error(
         .to_string_lossy();
     let message = format!("Cannot {action} {name}: {error}");
     (cx.shell.output()).append(format!("{message} ({})", path.display()), Tone::Error);
-    (cx.shell).set_failure(message, ViewId::literal(VIEW_OUTPUT));
+    (cx.shell).set_failure(message, ViewId::literal(VIEW_MESSAGES));
 }
 
 /// Makes an empty file and opens it, unless something is there already.

@@ -448,6 +448,14 @@ mod tests {
         Arc::new(Repositories::read(&place(), projects, None, &over))
     }
 
+    /// What the Output pane has of Git.
+    fn printed_by_git(platform: &Platform) -> TextLog {
+        match platform.view_content(&ViewId::literal(sync::OUTPUT)) {
+            Some(ViewContent::Text(text)) => text.lines,
+            _ => panic!("Git must be lines of text"),
+        }
+    }
+
     /// The rows of the Changes view.
     pub(super) fn changes_rows(platform: &Platform) -> TreeModel {
         match platform.view_content(&ViewId::literal(VIEW)) {
@@ -959,7 +967,7 @@ mod tests {
             fs::read(root.join(".git/observed")).unwrap(),
             b"published\n"
         );
-        let output = platform.shell().output().lines();
+        let output = printed_by_git(&platform);
         assert!(output.iter().any(|line| line.text == "hook started"));
         assert!(output.iter().any(|line| line.text == "hook finished"));
     }
@@ -1212,11 +1220,10 @@ mod tests {
         };
         submit(&mut platform);
         wait(&mut platform, "Git commit failed");
+        // What Git printed comes to the front.
+        assert!(platform.shell().is_view_shown(sync::OUTPUT));
         assert!(
-            platform
-                .shell()
-                .output()
-                .lines()
+            printed_by_git(&platform)
                 .iter()
                 .any(|line| line.text.contains("fixture signer rejected the key"))
         );
@@ -1225,7 +1232,27 @@ mod tests {
         let input = changes_rows(&platform).input.unwrap();
         assert_eq!(input.initial_text, "Keep staged snapshot");
 
+        // A hook that says nothing leaves no text of the commit before.
         git(&root, &["config", "commit.gpgsign", "false"]);
+        let hook = root.join(".git/hooks/pre-commit");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let messages = ViewId::literal(retrowork_platform::core::VIEW_MESSAGES);
+        assert!(platform.activate_view(&messages));
+        submit(&mut platform);
+        assert!(!platform.shell().status().contains("failed"));
+        wait(&mut platform, "Git commit failed");
+        assert!(platform.shell().is_view_shown(sync::OUTPUT));
+        let Some(ViewContent::Text(text)) = platform.view_content(&ViewId::literal(sync::OUTPUT))
+        else {
+            panic!("Git must be lines of text");
+        };
+        assert!(text.lines.is_empty());
+        let header = text.header.unwrap().text;
+        assert!(header.starts_with("Git commit failed"), "{header}");
+
+        std::fs::remove_file(&hook).unwrap();
         submit(&mut platform);
         wait(&mut platform, "Created commit");
         assert!(

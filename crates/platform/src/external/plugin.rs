@@ -18,7 +18,7 @@ use super::{Effect, Invoke, MAX_EXPORTED_ROWS, PluginError, PluginProcess, Reply
 use crate::{
     activation::ActivationContext,
     command::{CommandContext, CommandDefinition},
-    core::VIEW_OUTPUT,
+    core::VIEW_MESSAGES,
     host::{Host, Running},
     id::{CommandId, DocumentKind, ViewId},
     module::ActivationError,
@@ -160,7 +160,7 @@ pub(crate) fn register_command(
                             for line in lines {
                                 cx.shell.output().append(line, Tone::Normal);
                             }
-                            cx.shell.show_view(ViewId::literal(VIEW_OUTPUT));
+                            cx.shell.show_view(ViewId::literal(VIEW_MESSAGES));
                         }
                         Effect::Status { text } => cx.shell.set_status(text),
                     }
@@ -170,7 +170,7 @@ pub(crate) fn register_command(
             Err(error) => {
                 let message = format!("{title} failed (plugin `{plugin}`): {error}");
                 cx.shell.trace_mut().record("plugin.failed", &message);
-                cx.shell.show_view(ViewId::literal(VIEW_OUTPUT));
+                cx.shell.show_failure(&ViewId::literal(VIEW_MESSAGES));
                 cx.shell.report_failure(message);
             }
         };

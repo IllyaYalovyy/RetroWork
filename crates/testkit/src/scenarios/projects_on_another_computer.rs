@@ -193,8 +193,6 @@ fn work_there(ui: &mut Ui<'_>) -> Outcome {
     }
 
     ui.change_file("computer/away", FileChange::Remove)?;
-    ui.click(COMPUTER)?;
-    ui.click("menu.remote.try")?;
     ui.expect_text(COMPUTER, NAME)?;
     ui.expect_file_with(MAIN, "with both lines", |text| {
         text.starts_with("// Written without a connection.\n// Written from elsewhere.\n")

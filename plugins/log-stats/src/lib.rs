@@ -14,7 +14,7 @@ use retrowork_logs::{FilteredRecords, LogWorkspace, record::Level};
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandDefinition, CommandId, Dependency, MenuId, Module,
     ModuleManifest, PropertyModel, Shell, Tone, ViewContent, ViewId, ViewLocation, ViewProvider,
-    core::{MENU_TOOLS, VIEW_OUTPUT},
+    core::{MENU_TOOLS, VIEW_MESSAGES},
 };
 use semver::Version;
 
@@ -159,7 +159,7 @@ impl Module for LogStatsModule {
                     for (name, count) in &summary.top_components {
                         output.append(format!("  {name}: {count}"), Tone::Normal);
                     }
-                    cx.shell.show_view(ViewId::literal(VIEW_OUTPUT));
+                    cx.shell.show_view(ViewId::literal(VIEW_MESSAGES));
                     cx.shell
                         .set_status(format!("Summarized {} records of {title}", summary.shown));
                     Ok(())

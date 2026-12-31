@@ -7,9 +7,9 @@ use retrowork_platform::{
     ActivationContext, ActivationError, CommandId, DockLayout, Module, ModuleManifest, Platform,
     Shell, TextModel, ViewContent, ViewId, ViewLocation, ViewProvider,
     core::{
-        COMMAND_CLOSE_PANEL, COMMAND_MOVE_PANEL, COMMAND_RESET_LAYOUT, COMMAND_SHOW_ON_RIGHT,
-        COMMAND_SHOW_OUTPUT, COMMAND_SHOW_PANEL, COMMAND_TOGGLE_BOTTOM_DOCK,
-        COMMAND_TOGGLE_LEFT_DOCK, COMMAND_TOGGLE_RIGHT_DOCK, MENU_WINDOW,
+        COMMAND_CLOSE_PANEL, COMMAND_MOVE_PANEL, COMMAND_OUTPUT_SOURCE, COMMAND_RESET_LAYOUT,
+        COMMAND_SHOW_ON_RIGHT, COMMAND_SHOW_OUTPUT, COMMAND_SHOW_PANEL, COMMAND_TOGGLE_BOTTOM_DOCK,
+        COMMAND_TOGGLE_LEFT_DOCK, COMMAND_TOGGLE_RIGHT_DOCK, MENU_WINDOW, VIEW_MESSAGES,
     },
 };
 use serde_json::{Value, json};
@@ -644,4 +644,143 @@ fn a_session_saved_with_two_docks_opens_with_the_lower_pane_and_an_empty_right()
     assert_eq!((layout.left.size, layout.left.visible), (301., true));
     assert_eq!((layout.bottom.size, layout.bottom.visible), (123., false));
     assert!(output(&platform).is_empty());
+}
+
+/// Two sources of the Output pane, the second of which fails when it is asked.
+struct Sources;
+impl Module for Sources {
+    fn manifest(&self) -> ModuleManifest {
+        ModuleManifest::bundled("sources", "Sources", semver::Version::new(1, 0, 0))
+    }
+    fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+        let place = ViewLocation::Output;
+        cx.view(ViewId::literal(TOOL), "Tool", place, 10, Rc::new(Blank))
+    }
+}
+
+struct FailingSource;
+impl ViewProvider for FailingSource {
+    fn content(&self, _: &Shell) -> ViewContent {
+        panic!("no text")
+    }
+}
+impl Module for FailingSource {
+    fn manifest(&self) -> ModuleManifest {
+        ModuleManifest::bundled("failing", "Failing", semver::Version::new(1, 0, 0))
+    }
+    fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+        let (view, place) = (ViewId::literal(FAILING), ViewLocation::Output);
+        cx.view(view, "Failing", place, 20, Rc::new(FailingSource))
+    }
+}
+
+const TOOL: &str = "sources.tool";
+const FAILING: &str = "failing.log";
+
+fn with_sources(path: &std::path::Path) -> Platform {
+    Platform::builder()
+        .module(Views)
+        .module(Sources)
+        .module(FailingSource)
+        .state_file(path)
+        .build()
+}
+
+#[test]
+fn output_shows_one_of_its_sources_and_keeps_it_over_a_restart() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("state.json");
+    let mut platform = with_sources(&path);
+    let command = CommandId::literal(COMMAND_OUTPUT_SOURCE);
+    let sources = |platform: &Platform| {
+        let choices = platform.command_choices(&command).unwrap().into_iter();
+        choices
+            .map(|choice| (choice.label, choice.selected))
+            .collect::<Vec<_>>()
+    };
+    let named = |chosen: &str| {
+        ["Messages", "Tool", "Failing"].map(|name| (name.to_owned(), name == chosen))
+    };
+    assert_eq!(sources(&platform), named("Messages"));
+    assert!(platform.shell().is_view_shown(VIEW_MESSAGES));
+
+    // Showing a source shows the pane, wherever that is. The sources have no tabs.
+    pick_right(&mut platform, "output");
+    show_panel(&mut platform, "views.extra");
+    run(&mut platform, COMMAND_TOGGLE_RIGHT_DOCK);
+    assert!(!platform.shell().is_view_shown(VIEW_MESSAGES));
+    platform
+        .execute(&command, Some(&json!({ "view": TOOL })))
+        .unwrap();
+    assert_eq!(tabs(&platform, ViewLocation::Right), "[output]");
+    assert_eq!(tabs(&platform, ViewLocation::Bottom), "[extra] last");
+    assert!(platform.shell().is_view_shown(TOOL));
+    assert!(!platform.shell().is_view_shown(VIEW_MESSAGES));
+
+    // A failure is shown too, but not in the place of a pane in which the user types, where
+    // the source is only chosen. Nor does it take away a search field in a source. Another
+    // pane gives way, and the one shown gets its keyboard.
+    let fail = |platform: &mut Platform, view, keyboard, takes_text| {
+        let shell = platform.shell_mut();
+        shell.set_keyboard(Some(keyboard), takes_text);
+        shell.show_failure(&ViewId::literal(view));
+        platform.flush_requests().unwrap();
+        platform.shell_mut().take_pane_to_enter()
+    };
+    let right = ViewLocation::Right;
+    run(&mut platform, COMMAND_TOGGLE_RIGHT_DOCK);
+    let bottom = ViewLocation::Bottom;
+    assert_eq!(fail(&mut platform, VIEW_MESSAGES, bottom, true), None);
+    assert!(platform.shell().is_view_shown(VIEW_MESSAGES));
+    assert_eq!(fail(&mut platform, TOOL, right, true), None);
+    assert!(platform.shell().is_view_shown(VIEW_MESSAGES));
+    pick_right(&mut platform, "views.extra");
+    let entered = fail(&mut platform, VIEW_MESSAGES, right, false);
+    assert_eq!(entered, Some(ViewId::literal("output")));
+    assert!(platform.shell().is_view_shown(VIEW_MESSAGES));
+    show_panel(&mut platform, "views.extra");
+    assert_eq!(fail(&mut platform, TOOL, right, true), None);
+    assert_eq!(tabs(&platform, right), "output [extra]");
+    assert_eq!(sources(&platform), named("Tool"));
+    flush(&platform);
+    drop(platform);
+
+    let mut platform = with_sources(&path);
+    assert_eq!(sources(&platform), named("Tool"));
+    // The command of each source chooses it.
+    run(&mut platform, COMMAND_SHOW_OUTPUT);
+    assert_eq!(sources(&platform), named("Messages"));
+
+    // A failed module costs only its own source.
+    show_panel(&mut platform, FAILING);
+    let content = |platform: &Platform, view: &str| {
+        let pane = platform.shell().view_in_pane(&ViewId::literal("output"));
+        assert_eq!(pane.as_str(), view);
+        platform.view_content(&pane).unwrap()
+    };
+    let failed = content(&platform, FAILING);
+    assert!(matches!(failed, ViewContent::Failed(_)), "{failed:?}");
+    show_panel(&mut platform, TOOL);
+    assert!(matches!(content(&platform, TOOL), ViewContent::Text(_)));
+}
+
+#[test]
+fn a_layout_from_when_each_source_was_a_pane_shows_the_source_in_output() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("state.json");
+    let mut platform = with_sources(&path);
+    platform.set_dock_size(ViewLocation::Bottom, 300.);
+    flush(&platform);
+    drop(platform);
+    let mut saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    saved["active_views"] = json!({ "bottom": TOOL, "left": "views.two" });
+    saved["layout"]["tabs"] = json!({ TOOL: true, "output": false });
+    saved["layout"]["order"] = json!({ "bottom": ["views.last", TOOL, "output"] });
+    fs::write(&path, saved.to_string()).unwrap();
+
+    let platform = with_sources(&path);
+    assert_eq!(platform.shell().layout().bottom.size, 300.);
+    assert_eq!(tabs(&platform, ViewLocation::Left), "one [two]");
+    assert_eq!(tabs(&platform, ViewLocation::Bottom), "last [output] extra");
+    assert!(platform.shell().is_view_shown(TOOL));
 }

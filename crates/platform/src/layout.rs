@@ -161,7 +161,7 @@ impl DockLayout {
     /// The dock that holds `view`.
     pub fn place_of(&self, view: &ViewSpec) -> ViewLocation {
         match view.location {
-            ViewLocation::Dialog => ViewLocation::Dialog,
+            own @ (ViewLocation::Dialog | ViewLocation::Output) => own,
             own => self.moved.get(&view.id).copied().unwrap_or(own),
         }
     }
@@ -222,7 +222,7 @@ impl DockLayout {
             ViewLocation::LeftLower => Some(self.left_lower.size),
             ViewLocation::Bottom => Some(self.bottom.size),
             ViewLocation::Right => Some(self.right.size),
-            ViewLocation::Dialog => None,
+            ViewLocation::Dialog | ViewLocation::Output => None,
         }
     }
 
@@ -233,7 +233,7 @@ impl DockLayout {
             ViewLocation::LeftLower => self.left.visible && self.left_lower.visible,
             ViewLocation::Bottom => self.bottom.visible,
             ViewLocation::Right => self.right.visible,
-            ViewLocation::Dialog => false,
+            ViewLocation::Dialog | ViewLocation::Output => false,
         }
     }
 
@@ -259,7 +259,7 @@ impl DockLayout {
             ViewLocation::LeftLower => &mut self.left_lower.size,
             ViewLocation::Bottom => &mut self.bottom.size,
             ViewLocation::Right => &mut self.right.size,
-            ViewLocation::Dialog => return false,
+            ViewLocation::Dialog | ViewLocation::Output => return false,
         };
         if !size.is_finite() {
             return false;
@@ -292,7 +292,7 @@ impl DockLayout {
             }
             ViewLocation::Bottom => self.bottom.visible = visible,
             ViewLocation::Right => self.right.visible = visible,
-            ViewLocation::Dialog => {}
+            ViewLocation::Dialog | ViewLocation::Output => {}
         }
         before != shown(self)
     }
@@ -323,7 +323,7 @@ impl DockLayout {
         for view in std::mem::take(&mut layout.on_right) {
             layout.moved.insert(view, ViewLocation::Right);
         }
-        layout.moved.retain(|_, dock| *dock != ViewLocation::Dialog);
+        (layout.moved).retain(|_, dock| ViewLocation::DOCKS.contains(dock));
         Ok(layout)
     }
 }

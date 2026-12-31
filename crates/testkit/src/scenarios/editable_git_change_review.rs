@@ -346,7 +346,7 @@ fn exercise_git_writes(ui: &mut Ui<'_>) -> Outcome {
     let mark = ui.trace_mark()?;
     ui.press("ctrl-enter")?;
     ui.expect_text_contains("status.message", "Git commit failed")?;
-    ui.expect_output_contains("fixture hook refused the commit")?;
+    ui.expect_text_contains("view.git.output.line.0", "fixture hook refused the commit")?;
     // The key goes to the field only.
     ui.expect_no_trace(mark, "ui.activate")?;
     ui.expect_file(HISTORY, &history)?;

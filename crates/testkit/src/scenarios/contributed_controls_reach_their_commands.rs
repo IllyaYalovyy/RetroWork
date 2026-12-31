@@ -34,13 +34,16 @@ fn contributed_controls_reach_their_commands(ui: &mut Ui<'_>) -> Outcome {
 
     // Reload from the menu and with F5; each reports in the Output.
     choose(ui, "view", "clear-output")?;
-    ui.expect_present("view.output.empty")?;
+    ui.expect_present("view.output.messages.empty")?;
     choose(ui, "view", "reload-log")?;
     ui.expect_text("status.message", "Reloaded auth.log (12 records)")?;
-    ui.expect_count("view.output.line.", 1)?;
+    ui.expect_count("view.output.messages.line.", 1)?;
     ui.press("f5")?;
-    ui.expect_count("view.output.line.", 2)?;
-    ui.expect_text("view.output.line.1", "Reloaded auth.log (12 records)")?;
+    ui.expect_count("view.output.messages.line.", 2)?;
+    ui.expect_text(
+        "view.output.messages.line.1",
+        "Reloaded auth.log (12 records)",
+    )?;
 
     // Tools > Summarize Levels is the menu route to the plugin command.
     choose(ui, "tools", "summarize-levels")?;

@@ -296,7 +296,7 @@ impl ViewProvider for CoverageView {
         let Some(report) = &session.coverage else {
             return ViewContent::Text(TextModel {
                 empty_hint: if session.measuring.is_some() {
-                    "Measuring coverage… See Build Output for progress."
+                    "Measuring coverage… See Build in Output for progress."
                 } else {
                     "Use Run > Test with Coverage to measure this project."
                 }

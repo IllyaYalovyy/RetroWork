@@ -7,7 +7,7 @@ use retrowork_host::{
     work::{Never, Told, Work},
 };
 use retrowork_platform::{
-    Answer, CommandDefinition, InputAction, InputModel, MenuContext, Question, core,
+    Answer, CommandDefinition, InputAction, InputModel, MenuContext, Question,
     document_file::FileIdentity,
     document_session::{DocumentSession, SaveStatus},
     review::left_to_merge,
@@ -18,6 +18,7 @@ use super::{
     changes::Change,
     conflicts::{is_ended_by_commit, prepared_message, refusal},
     history::LISTED,
+    sync::OUTPUT,
     *,
 };
 use crate::{
@@ -44,6 +45,8 @@ pub(super) fn ask(title: &str, asked: Asked, work: &GitWork, cx: &mut CommandCon
 pub(super) struct Actions {
     /// Whether Git does something for the user.
     pub(super) busy: Cell<bool>,
+    /// Whether the Output pane has what the last write printed.
+    is_in_output: Cell<bool>,
     /// The last write that it did.
     writing: GitWork,
     input_root: RefCell<Option<PathBuf>>,
@@ -397,7 +400,8 @@ impl Git {
                         "Created commit"
                     });
                 }
-                cx.shell.show_view(ViewId::literal(core::VIEW_OUTPUT));
+                // A hook can refuse without a word.
+                git.begin_output();
                 Err(format!("Git commit failed ({outcome:?}). See Output."))
             });
             git.finish(&root, result, cx);
@@ -551,7 +555,7 @@ impl Git {
     }
 
     /// Lets Git write, and gives the answer to `done`. No other operation of Git can begin
-    /// before. What Git prints goes to Output.
+    /// before. What Git prints replaces what the last task printed.
     pub(super) fn write<W: Work<Request = Say, Event = News>>(
         &self,
         write: W,
@@ -559,11 +563,15 @@ impl Git {
     ) -> Result<(), CommandError> {
         self.idle()?;
         self.actions.busy.set(true);
+        self.actions.is_in_output.set(false);
         let mut done = Some(done);
         let running = self.host.start(write, move |told, cx| match told {
             Told::Event(News::Printed(lines)) => {
-                let lines = (lines.iter()).map(|line| TextLine::output(line, Tone::Normal));
-                cx.shell.output().extend(lines);
+                if let Some(git) = cx.services.get::<Git>() {
+                    git.begin_output();
+                    let lines = (lines.iter()).map(|line| TextLine::output(line, Tone::Normal));
+                    git.sync.output.borrow_mut().extend(lines);
+                }
             }
             Told::Event(News::Asks(asked)) => {
                 if let Some(git) = cx.services.get::<Git>() {
@@ -581,6 +589,14 @@ impl Git {
         Ok(())
     }
 
+    /// Makes room in the Output pane for the current write, unless it is there already.
+    fn begin_output(&self) {
+        if !self.actions.is_in_output.replace(true) {
+            self.sync.output.borrow_mut().clear();
+            self.sync.summary.take();
+        }
+    }
+
     /// Asks what a write needs to know, and gives the answer to `then`. No operation of
     /// Git can begin before.
     pub(super) fn look<W: Work<Event = Never>>(
@@ -590,6 +606,7 @@ impl Git {
     ) -> Result<(), CommandError> {
         self.idle()?;
         self.actions.busy.set(true);
+        self.actions.is_in_output.set(false);
         let asking = self.host.ask(question, move |answer, cx| {
             if let Some(git) = cx.services.get::<Git>() {
                 git.actions.busy.set(false);
@@ -612,15 +629,31 @@ impl Git {
         }
         let identities = self.repositories.borrow().linked_files(root);
         let unsaved = unsaved_files(cx.shell, root, identities.as_deref());
+        if let Ok(label) = result
+            && self.actions.is_in_output.get()
+        {
+            let summary = TextLine::new(label, Tone::Info);
+            self.sync.summary.replace(Some(summary));
+        }
         match result {
             Ok(label) if unsaved.is_empty() => cx.shell.set_status(label),
             Ok(label) => cx.shell.set_status(format!(
                 "{label}. Staged content may differ from unsaved editor text in {}.",
                 named(&unsaved, root)
             )),
-            Err(error) => cx.shell.report_failure(error),
+            Err(error) => self.report_failed_write(error, cx.shell),
         }
         self.refresh_after_write(cx);
+    }
+
+    /// Tells why a write failed, and shows what Git printed if it is in the Output pane.
+    pub(super) fn report_failed_write(&self, error: String, shell: &mut Shell) {
+        if self.actions.is_in_output.get() {
+            shell.show_failure(&ViewId::literal(OUTPUT));
+            self.report_sync(error, Tone::Error, shell);
+        } else {
+            shell.report_failure(error);
+        }
     }
 
     pub(super) fn refresh_after_write(&self, cx: &mut CommandContext<'_>) {

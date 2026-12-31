@@ -292,7 +292,7 @@ fn unconfirmed_rustfmt(selection: bool) -> String {
         ""
     };
     format!(
-        "No edits returned. Formatting could not be confirmed.{prerequisite} If rustfmt is missing, run `rustup component add rustfmt`. See the Language Server Log for details."
+        "No edits returned. Formatting could not be confirmed.{prerequisite} If rustfmt is missing, run `rustup component add rustfmt`. See Language Server in Output for details."
     )
 }
 

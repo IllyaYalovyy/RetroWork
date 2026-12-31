@@ -278,6 +278,6 @@ conditions when explaining a slow sample. The numbers include observation
 overhead and stop at the painted frame.
 
 Not measured yet: presented-frame latency, frame times while scrolling,
-Build Output while a tool floods it in the window, rendering cost on a
+Build in Output while a tool floods it in the window, rendering cost on a
 software Vulkan driver, cold-cache startup, and anything on macOS or
 Windows.

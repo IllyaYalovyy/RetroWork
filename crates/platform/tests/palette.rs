@@ -249,7 +249,7 @@ fn queries_match_loosely_and_rank_the_closest_first() {
     // Equal matches: the shorter place first.
     let output = paths(&commands, "output");
     assert_eq!(output[0], "View › Output");
-    assert!(output.contains(&"View › Clear Output".to_owned()));
+    assert!(output.contains(&"View › Clear Messages".to_owned()));
     // Only a query with capitals is case sensitive.
     assert_eq!(paths(&commands, "HIGH"), Vec::<String>::new());
     assert_eq!(paths(&commands, "High"), ["Tools › Set High"]);

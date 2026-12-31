@@ -1,4 +1,4 @@
-//! The core module: menus, the Output view and the commands every
+//! The core module: menus, the Output pane and the commands every
 //! application built on the platform has.
 
 use std::{cell::RefCell, rc::Rc};
@@ -42,8 +42,12 @@ pub const MENU_HELP: &str = "help";
 /// open. Those that cannot run then are left out.
 pub const MENU_START: &str = "start";
 
-/// Id of the Output view in the bottom dock.
+/// Id of the Output pane in the bottom dock. It shows one of the views that modules
+/// register at [`ViewLocation::Output`], its sources.
 pub const VIEW_OUTPUT: &str = "output";
+/// Id of the source of the Output pane with the messages of the application, which are
+/// in [`Shell::output`].
+pub const VIEW_MESSAGES: &str = "output.messages";
 
 /// Opens the command palette (View > Command Palette…, Ctrl+Shift+P).
 pub const COMMAND_PALETTE: &str = "workbench.command-palette";
@@ -54,9 +58,12 @@ pub const COMMAND_EXIT: &str = "workbench.exit";
 pub const COMMAND_RESTART: &str = "workbench.restart";
 /// Closes the active document (File > Close, Ctrl+W).
 pub const COMMAND_CLOSE_DOCUMENT: &str = "workbench.close-document";
-/// Brings the Output view forward (View > Output, Ctrl+4).
+/// Shows the messages in the Output pane (View > Output, Ctrl+4).
 pub const COMMAND_SHOW_OUTPUT: &str = "output.show";
-/// Empties the Output view (View > Clear Output, Ctrl+L).
+/// Shows a source in the Output pane (View > Output Source and the button in the pane).
+/// Argument: `view`, the source.
+pub const COMMAND_OUTPUT_SOURCE: &str = "output.source";
+/// Removes the messages in the Output pane (View > Clear Messages, Ctrl+L).
 pub const COMMAND_CLEAR_OUTPUT: &str = "output.clear";
 /// Shows or hides the left dock (Window > Left Dock, Ctrl+B).
 pub const COMMAND_TOGGLE_LEFT_DOCK: &str = "view.toggle-left-dock";
@@ -103,14 +110,37 @@ pub const COMMAND_CLOSE_GROUP: &str = "view.close-group";
 pub const SETTING_RESTORE_DOCUMENTS: &str = "workbench.restore-documents";
 
 /// The module every platform starts with. It shares the shell's
-/// [`OutputLog`] so that its Output view shows what handlers append, and
+/// [`OutputLog`] so that the Output pane shows what handlers append, and
 /// hands the platform the settings it registers.
 pub(crate) struct CoreModule {
     pub(crate) output: Rc<OutputLog>,
     pub(crate) restore_documents: Rc<RefCell<Option<Setting<bool>>>>,
 }
 
-struct OutputView(Rc<OutputLog>);
+/// The Output pane. Each of its sources is a view of its own, which is drawn there.
+struct OutputPane;
+
+struct Messages(Rc<OutputLog>);
+
+/// The sources of the Output pane. The one that it shows is selected.
+fn source_choices(shell: &Shell) -> Vec<Choice> {
+    let chosen = shell.active_view(ViewLocation::Output);
+    (shell.output_sources().iter())
+        .map(|source| Choice {
+            id: source.id.to_string(),
+            label: source.title.clone(),
+            args: json!({"view": source.id}),
+            selected: chosen == Some(&source.id),
+            unavailable: None,
+        })
+        .collect()
+}
+
+/// Shows `source` in the Output pane, for the user to work there.
+fn enter_source(shell: &mut Shell, source: ViewId) {
+    shell.show_view(source.clone());
+    shell.request_focus(FocusTarget::ViewText(source));
+}
 
 /// Every view of a dock. Those with a tab are selected.
 fn panel_choices(shell: &Shell) -> Vec<Choice> {
@@ -126,9 +156,16 @@ fn panel_choices(shell: &Shell) -> Vec<Choice> {
 }
 
 fn show_panel(cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
-    let view = panel(cx)?.id.clone();
+    let name = cx.string_arg("view")?;
+    let source = output_source(cx.shell, name).map(|source| source.id.clone());
+    let view = source.map_or_else(|| panel(cx).map(|panel| panel.id.clone()), Ok)?;
     cx.shell.show_view(view);
     Ok(())
+}
+
+fn output_source<'a>(shell: &'a Shell, name: &str) -> Option<&'a ViewSpec> {
+    let mut sources = shell.output_sources().iter();
+    sources.find(|source| source.id.as_str() == name)
 }
 
 /// The view that the argument `view` names.
@@ -273,7 +310,13 @@ fn show_on_right(cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
     Ok(())
 }
 
-impl ViewProvider for OutputView {
+impl ViewProvider for OutputPane {
+    fn content(&self, _shell: &Shell) -> ViewContent {
+        ViewContent::Text(TextModel::default())
+    }
+}
+
+impl ViewProvider for Messages {
     fn content(&self, _shell: &Shell) -> ViewContent {
         ViewContent::Text(TextModel {
             lines: self.0.lines(),
@@ -311,7 +354,14 @@ impl Module for CoreModule {
             "Output",
             ViewLocation::Bottom,
             0,
-            Rc::new(OutputView(Rc::clone(&self.output))),
+            Rc::new(OutputPane),
+        )?;
+        cx.view(
+            ViewId::literal(VIEW_MESSAGES),
+            "Messages",
+            ViewLocation::Output,
+            0,
+            Rc::new(Messages(Rc::clone(&self.output))),
         )?;
 
         let paths = Rc::<PathList>::default();
@@ -409,9 +459,7 @@ impl Module for CoreModule {
         cx.key_binding("ctrl-w", CommandId::literal(COMMAND_CLOSE_DOCUMENT), None)?;
 
         cx.command(CommandId::literal(COMMAND_SHOW_OUTPUT), "Output", |cx| {
-            let view = ViewId::literal(VIEW_OUTPUT);
-            cx.shell.show_view(view.clone());
-            cx.shell.request_focus(FocusTarget::ViewText(view));
+            enter_source(cx.shell, ViewId::literal(VIEW_MESSAGES));
             Ok(())
         })?;
         cx.menu_item(
@@ -423,6 +471,31 @@ impl Module for CoreModule {
             104,
         )?;
         cx.key_binding("ctrl-4", CommandId::literal(COMMAND_SHOW_OUTPUT), None)?;
+        let choose = CommandId::literal(COMMAND_OUTPUT_SOURCE);
+        cx.register_command(
+            CommandDefinition::new(choose.clone(), "Output Source", |cx| {
+                let name = cx.string_arg("view")?;
+                let source = output_source(cx.shell, name).ok_or_else(|| {
+                    CommandError::InvalidArguments(format!("`{name}` is not a source of Output"))
+                })?;
+                let source = source.id.clone();
+                enter_source(cx.shell, source);
+                Ok(())
+            })
+            .requires_arguments()
+            .choices(|shell, _| source_choices(shell)),
+        )?;
+        cx.menu_item(
+            MenuId::literal(MENU_VIEW),
+            "output-source",
+            "Output Source",
+            choose.clone(),
+            None,
+            105,
+        )?;
+        let pane = ViewId::literal(VIEW_OUTPUT);
+        cx.view_action(pane.clone(), "list", choose.clone(), None, 0)?;
+        cx.view_action_in_words(&pane, &choose)?;
         // Much of what fails in the background is reported nowhere else.
         let show = StatusAction::Command(CommandId::literal(COMMAND_SHOW_OUTPUT));
         cx.status_indicator("status.errors", 50, Some(show), |shell| {
@@ -441,16 +514,16 @@ impl Module for CoreModule {
         cx.register_command(
             CommandDefinition::new(
                 CommandId::literal(COMMAND_CLEAR_OUTPUT),
-                "Clear Output",
+                "Clear Messages",
                 |cx| {
                     cx.shell.output().clear();
-                    cx.shell.set_status("Output cleared");
+                    cx.shell.set_status("Messages cleared");
                     Ok(())
                 },
             )
             .available_when(|shell, _, _| {
                 if shell.output().lines().is_empty() {
-                    return Err("Output is already empty".into());
+                    return Err("There are no messages".into());
                 }
                 Ok(())
             }),
@@ -458,10 +531,10 @@ impl Module for CoreModule {
         cx.menu_item(
             MenuId::literal(MENU_VIEW),
             "clear-output",
-            "Clear Output",
+            "Clear Messages",
             CommandId::literal(COMMAND_CLEAR_OUTPUT),
             None,
-            105,
+            106,
         )?;
         cx.key_binding("ctrl-l", CommandId::literal(COMMAND_CLEAR_OUTPUT), None)?;
 
@@ -589,6 +662,7 @@ impl Module for CoreModule {
             (COMMAND_MOVE_PANEL, &["pane", "dock", "tab"] as &[_]),
             (COMMAND_CLOSE_PANEL, &["pane", "hide", "tab"] as &[_]),
             (COMMAND_SHOW_OUTPUT, &["console"] as &[_]),
+            (COMMAND_CLEAR_OUTPUT, &["output"] as &[_]),
             (COMMAND_RESET_LAYOUT, &["default windows"] as &[_]),
             (COMMAND_SPLIT_RIGHT, &["side by side", "columns"] as &[_]),
             (COMMAND_SPLIT_DOWN, &["rows"] as &[_]),
@@ -624,7 +698,7 @@ impl Module for CoreModule {
                         tone,
                     );
                 }
-                cx.shell.show_view(ViewId::literal(VIEW_OUTPUT));
+                cx.shell.show_view(ViewId::literal(VIEW_MESSAGES));
                 cx.shell
                     .set_status(format!("Listed {} modules", reports.len()));
                 Ok(())

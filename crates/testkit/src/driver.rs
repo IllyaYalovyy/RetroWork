@@ -500,7 +500,7 @@ impl<'a> Ui<'a> {
     pub fn expect_output_contains(&mut self, part: &str) -> Outcome {
         self.wait_for(&format!("an Output line containing {part:?}"), |snapshot| {
             snapshot
-                .with_prefix("view.output.line.")
+                .with_prefix("view.output.messages.line.")
                 .iter()
                 .any(|line| line.label.contains(part))
         })

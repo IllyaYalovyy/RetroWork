@@ -128,7 +128,7 @@ sudo dnf install gcc ninja-build acl pkgconf-pkg-config libxcb-devel libxkbcommo
    target in Projects and use **Run > Build**, **Run > Run** or **Run > Test**.
    Use **Run > Edit Configurations** to manage named build, run and test settings.
    **Run > Test at Cursor** targets a recognized test. Accept the save prompt
-   to test the current editor revisions. Build Output shows compiler and
+   to test the current editor revisions. Build in Output shows compiler and
    test output. Open compiler diagnostics through Problems and use **Run >
    Rerun Tests** after repairing a failure.
 4. Select a Cargo binary or example, click beside a source line's number and
@@ -598,8 +598,8 @@ pulled (↓). Git > Changes has a button for each.
 - Pull moves your branch forward. If both sides have new commits, it offers to
   rebase yours. `pull.rebase` in the settings of Git answers that for good.
 
-Git Output shows progress, exit status and errors, and comes to the front when
-something fails.
+Git in the Output pane shows progress, exit status and errors, also those of a
+commit, and comes to the front when something fails.
 Use **Cancel Git Task** to stop a running command. Git has no terminal in the
 workbench, so authentication needs an agent, helper or askpass program.
 
@@ -927,14 +927,24 @@ View > Toolbar shows the buttons as icons with tooltips, the default, as icons
 with their titles below, or as titles alone; the choice is kept with the
 session. Tabs of files with the same name, in either editor group, also show what
 tells them apart: the project, such as `lib.rs  astro`, when they are of different
-projects or libraries, else the folders, such as `alpha/src`. *Build Output* streams the tool's output with its state.
-A click on a place in a file or on a web address in it goes there;
-*Problems* lists errors first, then warnings and notes, and comes to the
-front when a build fails. Selecting a problem shows its line in a preview tab and
-everything the compiler said about it beside the list: its text line for
-line and in colour, links to the other places it names, and the explanation of
-its error code. The text can be selected and copied. Double-click a problem or
-press `Enter` to go on in the editor.
+projects or libraries, else the folders, such as `alpha/src`.
+
+The *Output* pane shows what tools print, one source at a time: *Messages* of
+RetroWork itself, *Build*, *Git* and *Language Server*. Choose the source with
+the button above the text, in View > Output Source or in the command palette.
+The choice stays over a restart. When a build or a Git command that you started
+fails, its source is chosen and comes to the front, or Problems or Test Results
+in front of it where these tell more. What you type never goes on in another
+place: a pane that takes text, such as the Terminal or a search field, stays in
+front, and the status bar tells of the failure. From a list or from output that
+is only read, the keyboard goes to the pane that comes in front of it. *Build*
+streams the tool's output with its state. A click on a place in a file or on a
+web address in it goes there; *Problems* lists errors first, then warnings and
+notes, and comes to the front when a build fails. Selecting a problem shows its
+line in a preview tab and everything the compiler said about it beside the list:
+its text line for line and in colour, links to the other places it names, and
+the explanation of its error code. The text can be selected and copied.
+Double-click a problem or press `Enter` to go on in the editor.
 
 Where the compiler suggests a change, **Apply** below its text makes it in the
 editor, and one Undo takes it back. In the editor the same changes are the first
@@ -966,7 +976,7 @@ a whole file, is underlined only in its first line.
 Select a workspace, package or target in Projects. The Run menu and the
 selection's context menu offer **Check** (Ctrl+Shift+F8), **Clippy**
 (Ctrl+Shift+F9), **Clean** (Ctrl+Shift+F11) and **Build Documentation**
-(Ctrl+Shift+F12). Build Output shows each Cargo command. Hover over a
+(Ctrl+Shift+F12). Build in Output shows each Cargo command. Hover over a
 command line to read it in full. Check, Clippy and
 Build Documentation use the active build configuration and offer to save
 edited sources as Build does. At a workspace root these commands use
@@ -1328,7 +1338,7 @@ what you typed. A value that cannot be used stays in its field with the reason
 below it. The values go to `.retrowork/project.toml`, which can also be edited
 by hand. Those under *Only on This Computer*, such as machine paths and
 passwords in the environment, stay in the application's state folder, like the
-active choices. Build Output shows the configuration and the command, as you
+active choices. Build in Output shows the configuration and the command, as you
 would type it in a terminal. Names of profiles, features and target triples
 are checked against the workspace manifest, `cargo metadata` and `rustc
 --print target-list`; a hand-edited file with errors is reported and the last
@@ -1363,7 +1373,7 @@ containing the caret. Open the file's Cargo project first. The cursor commands
 use that project's active build configuration and the target identified by
 rust-analyzer. Tests appear in *Test Results*. The test harness captures test
 prints and panic diagnostics to keep parallel result lines intact. Program
-output stays in *Build Output*. Disabled menu items explain when analysis is
+output stays in *Output*, under *Build*. Disabled menu items explain when analysis is
 unavailable or the caret has no supported runnable. Module launches use the
 module path reported by rust-analyzer. RetroWork lists tests in the resolved
 Cargo package and target, then runs the module's fully qualified test names in
@@ -1385,7 +1395,7 @@ compiler version and rustup's selection reason. Rustup can select a toolchain
 through a workspace or ancestor toolchain file, a directory override, the
 environment or its default. It also shows how rust-analyzer was started. A
 workspace uses one toolchain, including when a Run configuration changes
-directories. Build Output leaves out what pins the toolchain, and the options
+directories. Build in Output leaves out what pins the toolchain, and the options
 that make Cargo report to the IDE. Selection and missing components update
 after filesystem changes or **Reload Project**. Existing tasks finish with the
 toolchain they started with.
@@ -1719,7 +1729,7 @@ name declared in the manifest and its kind. **Update Dependencies** takes a
 Cargo package specification. Leave it blank to update the workspace lockfile
 for all packages. Review the command and choose **Run** to start it.
 Save or discard unsaved changes in workspace manifests or the lockfile first.
-Build Output shows Cargo's output, including errors. RetroWork refreshes the
+Build in Output shows Cargo's output, including errors. RetroWork refreshes the
 project after Cargo exits or stops and keeps any files Cargo wrote. Use Cargo
 configuration for registries and credentials. Git and path declarations,
 renames, and target-specific changes can be edited in Cargo.toml.
@@ -1971,7 +1981,7 @@ UI test; [docs/quality.md](docs/quality.md) explains the gates and budgets.
 | `crates/platform` | Toolkit-independent kernel: modules, dependency validation, commands, contributions, view models, shell state, persistence, settings, packages, process plugins. |
 | `crates/workbench` | GPUI presentation: the workbench window, the Settings document, the semantic element registry and the opt-in automation channel. |
 | `plugins/editor` | Bundled module: editable source documents, Save, Save As, Save All, Reload from Disk, Find, Replace, Go to Line, the line commands, Back and Forward and `open_source`. |
-| `plugins/projects` | Bundled module: build-tool independent projects, Build/Run/Test/Stop, Build Output, Problems and the provider contract. |
+| `plugins/projects` | Bundled module: build-tool independent projects, Build/Run/Test/Stop, their output, Problems and the provider contract. |
 | `plugins/git` | Bundled module: Git status, the review of changes, staging, commits, conflicts, history, blame, branches and remotes. It uses Projects through its service. |
 | `plugins/comments` | Bundled module: comments on lines of code, kept outside the code, how they find their lines again, and reviews by the assistant. |
 | `plugins/comments-view` | The Comments view, drawn with GPUI. |

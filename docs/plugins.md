@@ -260,7 +260,7 @@ Projects flags suites whose results do not match what they announced or
 reported.
 
 A provider whose commands have options that only serve the IDE, or a launcher,
-returns the command that a person would type from `typed`. Build Output and
+returns the command that a person would type from `typed`. Build in Output and
 questions show that one.
 
 A language module that runs code of a project to analyse it, such as build scripts or
@@ -384,6 +384,26 @@ platform and the Log Explorer.
 
 Bundled modules are part of the application build. They are not installable
 by users.
+
+### What a tool prints
+
+A module whose tool prints text adds a source to the Output pane, not a pane of its
+own. The source is a view at `ViewLocation::Output`:
+
+```rust
+let (id, order) = (ViewId::literal("example.output"), 70);
+cx.view(id, "Example", ViewLocation::Output, order, Rc::new(Printed(log)))?;
+```
+
+`Shell::show_view` with the id of the source chooses it and brings the pane to the
+front. When an action fails that the user started, call `Shell::show_failure` instead,
+but not for work in the background. It does the same, except that a pane in which the
+user may be typing, such as a terminal or a field, stays in front. From a list or from
+read-only text, the keyboard goes to the pane that is shown. If another view tells
+more about the failure, call it for that view too, after the source. Give the id to
+`Shell::set_failure` too, so that a click on the message shows the source. The lines
+are a `TextModel`: selection, search, colours and links to files work without more
+code.
 
 ## Native view adapters
 
